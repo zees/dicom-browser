@@ -154,7 +154,7 @@ impl ViewerDialog {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "[ DICOM Viewer Placeholder ]\nKein Pixel-Daten im Dummy-Backend",
+                    "[ DICOM Viewer Placeholder ]\nNo pixel data in dummy backend",
                     egui::FontId::proportional(18.0),
                     Color32::from_rgba_unmultiplied(180, 180, 180, 80),
                 );
