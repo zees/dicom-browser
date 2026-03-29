@@ -9,6 +9,16 @@ Ein DICOM-Query-Browser in Rust mit `egui` / `eframe`.
 - **Sidebar** – show Query-Details
 - **Viewer** – View DICOM data (different viewer options: attribute, pixel data, dose overlay...)
 
+### Screenshots
+
+#### Main Window
+
+![Main Window](img/dicom_browser_main.png)
+
+#### Image Viewer
+
+![Image Viewer](img/dicom_viewer.png)
+
 ## Build
 
 ```bash
