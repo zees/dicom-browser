@@ -1,0 +1,90 @@
+use egui::{ComboBox, RichText, Ui};
+use crate::backend::{classify_address, AddressKind};
+
+pub struct AddressBar {
+    pub current: String,
+    pub history: Vec<String>,
+    pub editing: String,
+}
+
+impl Default for AddressBar {
+    fn default() -> Self {
+        let history = vec![
+            "DCMQRSCP@localhost:11112".to_owned(),
+            "http://localhost:8080/dicom/wado".to_owned(),
+            "/home/user/dicom/studies".to_owned(),
+        ];
+        Self {
+            current: history[0].clone(),
+            editing: history[0].clone(),
+            history,
+        }
+    }
+}
+
+impl AddressBar {
+    /// Returns true when the user confirms a connection.
+    pub fn show(&mut self, ui: &mut Ui) -> bool {
+        let mut confirmed = false;
+
+        ui.horizontal(|ui| {
+            ui.label("Server / Path:");
+
+            // Kind badge
+            let (badge_label, badge_color) = match classify_address(&self.editing) {
+                AddressKind::Dimse      => ("DIMSE",    egui::Color32::from_rgb(0x18, 0x5f, 0xa5)),
+                AddressKind::DICOMweb   => ("DICOMweb", egui::Color32::from_rgb(0x0f, 0x6e, 0x56)),
+                AddressKind::FileSystem => ("FS",       egui::Color32::from_rgb(0x85, 0x4f, 0x0b)),
+            };
+            ui.label(
+                RichText::new(badge_label)
+                    .small()
+                    .monospace()
+                    .color(egui::Color32::WHITE)
+                    .background_color(badge_color),
+            );
+
+            // History dropdown
+            let truncated = if self.editing.len() > 40 {
+                format!("…{}", &self.editing[self.editing.len() - 39..])
+            } else {
+                self.editing.clone()
+            };
+            ComboBox::from_id_salt("address_combo")
+                .selected_text(&truncated)
+                .width(250.0)
+                .show_ui(ui, |ui| {
+                    for entry in self.history.clone() {
+                        let sel = entry == self.editing;
+                        if ui.selectable_label(sel, &entry).clicked() {
+                            self.editing = entry;
+                        }
+                    }
+                });
+
+            // Free-text edit field
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.editing)
+                    .desired_width(ui.available_width() - 90.0)
+                    .hint_text("AET@host:port  |  http://...  |  /path/to/folder"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirmed = true;
+            }
+
+            if ui.button("🔍 Connect").clicked() {
+                confirmed = true;
+            }
+        });
+
+        if confirmed && !self.editing.is_empty() {
+            self.current = self.editing.clone();
+            if !self.history.contains(&self.current) {
+                self.history.insert(0, self.current.clone());
+                self.history.truncate(20);
+            }
+        }
+
+        confirmed
+    }
+}
