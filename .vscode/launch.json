@@ -1,0 +1,48 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug DICOM Browser",
+            "cargo": {
+                "args": ["build", "--bin=dicom_browser", "--package=dicom_browser"],
+                "filter": {
+                    "name": "dicom_browser",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_LOG": "debug",
+                "RUST_BACKTRACE": "1"
+            }
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug DICOM Attribute Editor (file)",
+            "cargo": {
+                "args": ["build", "--bin=dicom_browser", "--package=dicom_browser"],
+                "filter": {
+                    "name": "dicom_browser",
+                    "kind": "bin"
+                }
+            },
+            "args": ["${input:dicomFile}"],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_LOG": "debug",
+                "RUST_BACKTRACE": "1"
+            }
+        }
+    ],
+    "inputs": [
+        {
+            "id": "dicomFile",
+            "type": "promptString",
+            "description": "Path to DICOM file to open in attribute editor"
+        }
+    ]
+}
