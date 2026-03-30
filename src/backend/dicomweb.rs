@@ -1,0 +1,288 @@
+//! DICOMweb backend using QIDO-RS for queries and WADO-RS for retrieval.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use dicom_core::{DataDictionary, Tag};
+use reqwest::blocking::Client;
+use serde_json::Value;
+
+use super::{
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
+    StudyQuery,
+};
+
+pub struct DicomwebBackend {
+    base_url: String,
+    client: Client,
+}
+
+impl DicomwebBackend {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            client,
+        }
+    }
+
+    fn endpoint(&self, suffix: &str) -> String {
+        if suffix.is_empty() {
+            self.base_url.clone()
+        } else {
+            format!("{}/{}", self.base_url, suffix.trim_start_matches('/'))
+        }
+    }
+
+    fn send_json_query(
+        &self,
+        suffix: &str,
+        params: &[(String, String)],
+    ) -> Result<Vec<Value>, BackendError> {
+        let url = self.endpoint(suffix);
+        let resp = self
+            .client
+            .get(url.clone())
+            .query(params)
+            .send()
+            .map_err(|e| BackendError(format!("DICOMweb request failed for {url}: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(BackendError(format!(
+                "DICOMweb request failed for {url}: HTTP {status} {body}"
+            )));
+        }
+
+        resp.json::<Vec<Value>>().map_err(|e| {
+            BackendError(format!("Invalid DICOMweb JSON response for {url}: {e}"))
+        })
+    }
+}
+
+impl DicomBackend for DicomwebBackend {
+    fn name(&self) -> &str {
+        &self.base_url
+    }
+
+    fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(v) = &query.patient_name {
+            params.push(("PatientName".to_owned(), v.clone()));
+        }
+        if let Some(v) = &query.patient_id {
+            params.push(("PatientID".to_owned(), v.clone()));
+        }
+        if let Some(v) = query.date_range() {
+            params.push(("StudyDate".to_owned(), v));
+        }
+        if let Some(v) = &query.modality {
+            params.push(("ModalitiesInStudy".to_owned(), v.clone()));
+        }
+        if let Some(v) = &query.accession_number {
+            params.push(("AccessionNumber".to_owned(), v.clone()));
+        }
+        if let Some(v) = &query.study_description {
+            params.push(("StudyDescription".to_owned(), v.clone()));
+        }
+
+        let datasets = self.send_json_query("studies", &params)?;
+
+        let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
+
+        for ds in datasets {
+            let patient_id = get_tag_str(&ds, "00100020");
+            let patient_name = get_tag_str(&ds, "00100010");
+            let birth_date = get_tag_str(&ds, "00100030");
+            let sex = get_tag_str(&ds, "00100040");
+
+            let study = Study {
+                study_instance_uid: get_tag_str(&ds, "0020000D"),
+                study_date: get_tag_str(&ds, "00080020"),
+                study_description: get_tag_str(&ds, "00081030"),
+                accession_number: get_tag_str(&ds, "00080050"),
+                series: Vec::new(),
+                attributes: collect_attributes(&ds),
+                load_state: LoadState::NotLoaded,
+            };
+
+            let key = if patient_id.is_empty() {
+                patient_name.clone()
+            } else {
+                patient_id.clone()
+            };
+
+            grouped
+                .entry(key)
+                .and_modify(|p| p.studies.push(study.clone()))
+                .or_insert_with(|| Patient {
+                    patient_id: patient_id.clone(),
+                    patient_name: patient_name.clone(),
+                    birth_date: birth_date.clone(),
+                    sex: sex.clone(),
+                    studies: vec![study],
+                    attributes: vec![
+                        DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
+                        DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
+                        DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
+                        DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
+                    ],
+                });
+        }
+
+        Ok(grouped.into_values().collect())
+    }
+
+    fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
+        let suffix = format!("studies/{study_instance_uid}/series");
+        let datasets = self.send_json_query(&suffix, &[])?;
+        Ok(datasets
+            .into_iter()
+            .map(|ds| Series {
+                series_instance_uid: get_tag_str(&ds, "0020000E"),
+                series_number: get_tag_str(&ds, "00200011"),
+                modality: get_tag_str(&ds, "00080060"),
+                series_description: get_tag_str(&ds, "0008103E"),
+                instances: Vec::new(),
+                attributes: collect_attributes(&ds),
+                load_state: LoadState::NotLoaded,
+            })
+            .collect())
+    }
+
+    fn query_instances(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> Result<Vec<Instance>, BackendError> {
+        let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
+        let datasets = self.send_json_query(&suffix, &[])?;
+        Ok(datasets
+            .into_iter()
+            .map(|ds| Instance {
+                sop_instance_uid: get_tag_str(&ds, "00080018"),
+                sop_class_uid: get_tag_str(&ds, "00080016"),
+                instance_number: get_tag_str(&ds, "00200013"),
+                attributes: collect_attributes(&ds),
+            })
+            .collect())
+    }
+
+    fn get_instance(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        _sop_class_uid: &str,
+    ) -> Result<PathBuf, BackendError> {
+        let suffix = format!(
+            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
+        );
+        let url = self.endpoint(&suffix);
+
+        let resp = self
+            .client
+            .get(url.clone())
+            .header("Accept", "application/dicom")
+            .send()
+            .map_err(|e| BackendError(format!("WADO-RS request failed for {url}: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(BackendError(format!(
+                "WADO-RS request failed for {url}: HTTP {status} {body}"
+            )));
+        }
+
+        let bytes = resp
+            .bytes()
+            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?;
+
+        let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
+        std::fs::write(&path, bytes.as_ref())
+            .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
+        Ok(path)
+    }
+}
+
+fn get_tag_str(dataset: &Value, tag_hex: &str) -> String {
+    dataset
+        .as_object()
+        .and_then(|obj| obj.get(tag_hex))
+        .and_then(tag_value_to_string)
+        .unwrap_or_default()
+}
+
+fn tag_value_to_string(tag_obj: &Value) -> Option<String> {
+    let values = tag_obj.get("Value")?.as_array()?;
+    let first = values.first()?;
+
+    if let Some(s) = first.as_str() {
+        return Some(s.to_owned());
+    }
+
+    if let Some(obj) = first.as_object() {
+        // Person Name values are represented as nested objects.
+        for key in ["Alphabetic", "Ideographic", "Phonetic"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+        return Some(first.to_string());
+    }
+
+    if first.is_number() || first.is_boolean() {
+        return Some(first.to_string());
+    }
+
+    None
+}
+
+fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
+    let mut attrs = Vec::new();
+
+    let Some(map) = dataset.as_object() else {
+        return attrs;
+    };
+
+    let mut keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+
+    for key in keys {
+        if key.len() != 8 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+
+        let group = u16::from_str_radix(&key[0..4], 16).ok();
+        let element = u16::from_str_radix(&key[4..8], 16).ok();
+        let (group, element) = match (group, element) {
+            (Some(g), Some(e)) => (g, e),
+            _ => continue,
+        };
+
+        let tag = Tag(group, element);
+        let tag_str = format!("({group:04X},{element:04X})");
+        let name = dicom_dictionary_std::StandardDataDictionary
+            .by_tag(tag)
+            .map(|entry| entry.alias.to_owned())
+            .unwrap_or_else(|| tag_str.clone());
+
+        let value = map
+            .get(key)
+            .and_then(tag_value_to_string)
+            .unwrap_or_default();
+
+        attrs.push(DicomAttribute::new(&tag_str, &name, &value));
+    }
+
+    attrs
+}

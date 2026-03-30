@@ -4,6 +4,20 @@ use egui_extras::{Column, TableBuilder};
 use crate::backend::{DicomAttribute, Patient};
 use crate::ui::tree_view::{SelectionLevel, TreeSelection};
 
+const TAG_MAX_CHARS: usize = 28;
+const NAME_MAX_CHARS: usize = 48;
+const VALUE_MAX_CHARS: usize = 80;
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> (String, bool) {
+    let mut it = text.chars();
+    let preview: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        (format!("{preview}..."), true)
+    } else {
+        (preview, false)
+    }
+}
+
 pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection) {
     let level = selection.level();
 
@@ -89,16 +103,35 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
                         for attr in *attrs {
                             body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
                                 row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&attr.tag)
+                                    let (tag_display, tag_truncated) =
+                                        truncate_with_ellipsis(&attr.tag, TAG_MAX_CHARS);
+                                    let resp = ui.label(
+                                        RichText::new(&tag_display)
                                             .monospace()
                                             .small()
                                             .color(Color32::from_rgb(0x88, 0x78, 0x00)),
                                     );
+                                    if tag_truncated {
+                                        resp.on_hover_text(&attr.tag);
+                                    }
                                 });
-                                row.col(|ui| { ui.label(&attr.name); });
                                 row.col(|ui| {
-                                    ui.label(RichText::new(&attr.value).monospace().small());
+                                    let (name_display, name_truncated) =
+                                        truncate_with_ellipsis(&attr.name, NAME_MAX_CHARS);
+                                    let resp = ui.label(&name_display);
+                                    if name_truncated {
+                                        resp.on_hover_text(&attr.name);
+                                    }
+                                });
+                                row.col(|ui| {
+                                    let (value_display, value_truncated) =
+                                        truncate_with_ellipsis(&attr.value, VALUE_MAX_CHARS);
+                                    let resp = ui.label(
+                                        RichText::new(&value_display).monospace().small(),
+                                    );
+                                    if value_truncated {
+                                        resp.on_hover_text(&attr.value);
+                                    }
                                 });
                             });
                         }

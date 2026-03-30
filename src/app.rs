@@ -3,6 +3,7 @@ use egui::{Color32, RichText};
 
 use crate::backend::{classify_address, AddressKind, DicomBackend, LoadState, Patient, StudyQuery};
 use crate::backend::dimse::DimseBackend;
+use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::dummy::DummyBackend;
 use crate::config::{Config, DimseConfig};
 use crate::ui::{
@@ -63,8 +64,8 @@ impl DicomBrowserApp {
             AddressKind::Dimse => {
                 Box::new(DimseBackend::new(addr, self.dimse_config.clone()))
             }
-            // TODO: wire up DICOMweb and FileSystem backends when implemented
-            _ => Box::new(DummyBackend),
+            AddressKind::DICOMweb => Box::new(DicomwebBackend::new(addr)),
+            AddressKind::FileSystem => Box::new(DummyBackend),
         };
         self.refresh_from_backend();
     }
