@@ -15,6 +15,8 @@ const PRIMITIVE_VRS: &[&str] = &[
     "UN", "UR", "US", "UT", "UV",
 ];
 
+const VALUE_PREVIEW_MAX_CHARS: usize = 30;
+
 // VRs whose values must match specific formats for validation
 fn validate_vr(vr: &str, value: &str) -> Option<String> {
     if value.is_empty() {
@@ -71,6 +73,16 @@ fn validate_vr(vr: &str, value: &str) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+fn truncate_preview(value: &str, max_chars: usize) -> String {
+    let mut iter = value.chars();
+    let preview: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{preview}...")
+    } else {
+        preview
     }
 }
 
@@ -461,115 +473,126 @@ impl AttributeEditorDialog {
         };
 
         {
-            let mut toggle_tag: Option<dicom_core::Tag> = None;
+            let mut toggle_row_idx: Option<usize> = None;
             let mut select_and_edit: Option<usize> = None;
 
                     let rows = collect_visible_rows(tree_ref, 0);
                     let row_count = rows.len();
 
-                    TableBuilder::new(ui)
-                        .id_salt("attr_tree_table")
-                        .striped(true)
-                        .resizable(true)
-                        .vscroll(false) // outer ScrollArea drives scrolling
-                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .column(Column::initial(160.0).at_least(120.0))  // Tag
-                        .column(Column::initial(200.0).at_least(100.0))  // Keyword
-                        .column(Column::initial(50.0).at_least(30.0))    // VM
-                        .column(Column::initial(50.0).at_least(30.0))    // VR
-                        .column(Column::remainder().at_least(80.0))      // Value
-                        .header(22.0, |mut h: egui_extras::TableRow<'_, '_>| {
-                            h.col(|ui| { ui.strong("Tag"); });
-                            h.col(|ui| { ui.strong("Keyword"); });
-                            h.col(|ui| { ui.strong("VM"); });
-                            h.col(|ui| { ui.strong("VR"); });
-                            h.col(|ui| { ui.strong("Value"); });
-                        })
-                        .body(|mut body: egui_extras::TableBody<'_>| {
-                            for (row_idx, (node, depth)) in rows.iter().enumerate() {
-                                let tag = node.tag;
-                                let is_selected = self.selected_tag == Some(tag)
-                                    && !matches!(node.value, NodeValue::SequenceItem { .. });
-                                let indent = *depth as f32 * 16.0;
+                    egui::ScrollArea::both()
+                        .id_salt("attr_tree_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            TableBuilder::new(ui)
+                                .id_salt("attr_tree_table")
+                                .striped(true)
+                                .resizable(true)
+                                .vscroll(false) // outer ScrollArea drives scrolling
+                                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                                .column(Column::initial(160.0).at_least(120.0))  // Tag
+                                .column(Column::initial(200.0).at_least(100.0))  // Keyword
+                                .column(Column::initial(50.0).at_least(30.0))    // VM
+                                .column(Column::initial(50.0).at_least(30.0))    // VR
+                                .column(Column::remainder().at_least(80.0))      // Value
+                                .header(22.0, |mut h: egui_extras::TableRow<'_, '_>| {
+                                    h.col(|ui| { ui.strong("Tag"); });
+                                    h.col(|ui| { ui.strong("Keyword"); });
+                                    h.col(|ui| { ui.strong("VM"); });
+                                    h.col(|ui| { ui.strong("VR"); });
+                                    h.col(|ui| { ui.strong("Value"); });
+                                })
+                                .body(|mut body: egui_extras::TableBody<'_>| {
+                                    for (row_idx, (node, depth)) in rows.iter().enumerate() {
+                                        let tag = node.tag;
+                                        let is_selected = self.selected_tag == Some(tag)
+                                            && !matches!(node.value, NodeValue::SequenceItem { .. });
+                                        let indent = *depth as f32 * 16.0;
 
-                                body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
-                                    // Tag column
-                                    row.col(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(indent);
-                                            let has_children = !node.children.is_empty();
-                                            if has_children {
-                                                let arrow = if node.expanded { "▾" } else { "▸" };
-                                                if ui.small_button(arrow).clicked() {
-                                                    toggle_tag = Some(tag);
+                                        body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
+                                            // Tag column
+                                            row.col(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(indent);
+                                                    let has_children = !node.children.is_empty();
+                                                    if has_children {
+                                                        let arrow = if node.expanded { "▾" } else { "▸" };
+                                                        if ui.small_button(arrow).clicked() {
+                                                            toggle_row_idx = Some(row_idx);
+                                                        }
+                                                    } else {
+                                                        ui.add_space(18.0);
+                                                    }
+                                                    let tag_str = format!(
+                                                        "({:04X},{:04X})",
+                                                        tag.group(),
+                                                        tag.element()
+                                                    );
+                                                    let tag_label = RichText::new(&tag_str)
+                                                        .monospace()
+                                                        .small()
+                                                        .color(Color32::from_rgb(0x88, 0x78, 0x00));
+                                                    if ui
+                                                        .add(egui::Button::selectable(is_selected, tag_label))
+                                                        .clicked()
+                                                    {
+                                                        if !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                                                            select_and_edit = Some(row_idx);
+                                                        }
+                                                    }
+                                                });
+                                            });
+
+                                            // Keyword column
+                                            row.col(|ui| { ui.label(&node.keyword); });
+
+                                            // VM column
+                                            let vm_str = match &node.value {
+                                                NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
+                                                NodeValue::Sequence { item_count } => format!("{} item(s)", item_count),
+                                                NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
+                                                NodeValue::Other { .. } => "—".to_owned(),
+                                            };
+                                            row.col(|ui| {
+                                                ui.label(RichText::new(&vm_str).small());
+                                            });
+
+                                            // VR column
+                                            let vr_str = match &node.value {
+                                                NodeValue::Primitive { vr, .. } => vr.clone(),
+                                                NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
+                                                NodeValue::Other { vr } => vr.clone(),
+                                            };
+                                            row.col(|ui| {
+                                                ui.label(RichText::new(&vr_str).small());
+                                            });
+
+                                            // Value column
+                                            let val_str = match &node.value {
+                                                NodeValue::Primitive { display, multiplicity, .. } => {
+                                                    if *multiplicity > 1 {
+                                                        truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
+                                                    } else {
+                                                        display.clone()
+                                                    }
                                                 }
-                                            } else {
-                                                ui.add_space(18.0);
-                                            }
-                                            let tag_str = format!(
-                                                "({:04X},{:04X})",
-                                                tag.group(),
-                                                tag.element()
-                                            );
-                                            let tag_label = RichText::new(&tag_str)
-                                                .monospace()
-                                                .small()
-                                                .color(Color32::from_rgb(0x88, 0x78, 0x00));
-                                            if ui
-                                                .add(egui::Button::selectable(is_selected, tag_label))
-                                                .clicked()
-                                            {
-                                                if !matches!(node.value, NodeValue::SequenceItem { .. }) {
-                                                    select_and_edit = Some(row_idx);
-                                                }
-                                            }
+                                                NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => String::new(),
+                                                NodeValue::Other { .. } => "<binary>".to_owned(),
+                                            };
+                                            row.col(|ui| {
+                                                ui.label(RichText::new(&val_str).small());
+                                            });
                                         });
-                                    });
-
-                                    // Keyword column
-                                    row.col(|ui| { ui.label(&node.keyword); });
-
-                                    // VM column
-                                    let vm_str = match &node.value {
-                                        NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
-                                        NodeValue::Sequence { item_count } => format!("{} item(s)", item_count),
-                                        NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
-                                        NodeValue::Other { .. } => "—".to_owned(),
-                                    };
-                                    row.col(|ui| { 
-                                        ui.label(RichText::new(&vm_str).small());
-                                    });
-
-                                    // VR column
-                                    let vr_str = match &node.value {
-                                        NodeValue::Primitive { vr, .. } => vr.clone(),
-                                        NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
-                                        NodeValue::Other { vr } => vr.clone(),
-                                    };
-                                    row.col(|ui| { 
-                                        ui.label(RichText::new(&vr_str).small());
-                                    });
-
-                                    // Value column
-                                    let val_str = match &node.value {
-                                        NodeValue::Primitive { display, .. } => display.clone(),
-                                        NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => String::new(),
-                                        NodeValue::Other { .. } => "<binary>".to_owned(),
-                                    };
-                                    row.col(|ui| {
-                                        ui.label(RichText::new(&val_str).small());
-                                    });
+                                    }
                                 });
-                            }
                         });
                     let _ = row_count; // suppress unused warning if rows is empty
 
                     // Apply toggle — mutate the right tree
-                    if let Some(tag) = toggle_tag {
+                    if let Some(row_idx) = toggle_row_idx {
                         if let Some(ref mut file) = self.file {
-                            toggle_expanded(&mut file.tree, tag);
+                            toggle_expanded_by_visible_row(&mut file.tree, row_idx);
                         } else if let Some(ref mut vt) = self.view_tree {
-                            toggle_expanded(vt, tag);
+                            toggle_expanded_by_visible_row(vt, row_idx);
                         }
                     }
 
@@ -640,14 +663,13 @@ impl AttributeEditorDialog {
         // Value field
         ui.label("Value:");
         let vr = PRIMITIVE_VRS[edit.vr_idx];
-        let multiline = matches!(vr, "LT" | "ST" | "UT" | "UC");
-        if multiline {
-            ui.text_edit_multiline(&mut edit.value_str);
-        } else {
-            let resp = ui.text_edit_singleline(&mut edit.value_str);
-            if resp.changed() {
-                edit.error = validate_vr(vr, &edit.value_str);
-            }
+        let resp = ui.add(
+            egui::TextEdit::multiline(&mut edit.value_str)
+                .desired_width(f32::INFINITY)
+                .desired_rows(6),
+        );
+        if resp.changed() {
+            edit.error = validate_vr(vr, &edit.value_str);
         }
 
         // Validation error
@@ -733,17 +755,31 @@ fn collect_visible_rows(nodes: &[AttrNode], depth: usize) -> Vec<(&AttrNode, usi
     rows
 }
 
-/// Toggle expanded state of the node with the given tag (first match at any depth).
-fn toggle_expanded(nodes: &mut Vec<AttrNode>, tag: dicom_core::Tag) {
-    for node in nodes.iter_mut() {
-        if node.tag == tag && !node.children.is_empty() {
-            node.expanded = !node.expanded;
-            return;
+/// Toggle expanded state by visible row index in the flattened tree.
+fn toggle_expanded_by_visible_row(nodes: &mut Vec<AttrNode>, target_row: usize) {
+    fn visit(nodes: &mut [AttrNode], target_row: usize, idx: &mut usize) -> bool {
+        for node in nodes {
+            let this_row = *idx;
+            *idx += 1;
+
+            if this_row == target_row {
+                if !node.children.is_empty() {
+                    node.expanded = !node.expanded;
+                }
+                return true;
+            }
+
+            if node.expanded && !node.children.is_empty() {
+                if visit(&mut node.children, target_row, idx) {
+                    return true;
+                }
+            }
         }
-        if !node.children.is_empty() {
-            toggle_expanded(&mut node.children, tag);
-        }
+        false
     }
+
+    let mut idx = 0usize;
+    let _ = visit(nodes.as_mut_slice(), target_row, &mut idx);
 }
 
 /// Parse "(GGGG,EEEE)" hex tag string.

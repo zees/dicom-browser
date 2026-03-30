@@ -15,9 +15,9 @@ Ein DICOM-Query-Browser in Rust mit `egui` / `eframe`.
 
 ![Main Window](img/dicom_browser_main.png)
 
-#### Image Viewer
+#### Attribute Editor
 
-![Image Viewer](img/dicom_viewer.png)
+![Attribute Editor](img/attribute_editor.png)
 
 ## Build
 
