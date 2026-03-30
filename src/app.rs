@@ -1,15 +1,14 @@
 use eframe::CreationContext;
 use egui::{Color32, RichText};
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, Patient, StudyQuery};
 use crate::backend::dummy::DummyBackend;
 use crate::ui::{
     address_bar::AddressBar,
+    attribute_editor::AttributeEditorDialog,
     sidebar,
     tree_view::{self, TreeSelection, TreeViewState},
-    viewer_dialog::ViewerDialog,
 };
-use crate::backend::Patient;
 
 pub struct DicomBrowserApp {
     // Address bar
@@ -23,8 +22,8 @@ pub struct DicomBrowserApp {
     tree_state: TreeViewState,
     selection: TreeSelection,
 
-    // Viewer dialog
-    viewer_dialog: ViewerDialog,
+    // Attribute viewer (read-only when opened from browser)
+    attribute_viewer: AttributeEditorDialog,
 
     // Status bar message
     status: String,
@@ -33,7 +32,9 @@ pub struct DicomBrowserApp {
 impl DicomBrowserApp {
     pub fn new(_cc: &CreationContext) -> Self {
         let backend = Box::new(DummyBackend);
-        let patients = backend.query_patients();
+        let patients = backend
+            .query_studies(&StudyQuery::default())
+            .unwrap_or_default();
         let tree_state = TreeViewState::from_patients(&patients);
 
         Self {
@@ -42,20 +43,27 @@ impl DicomBrowserApp {
             patients,
             tree_state,
             selection: TreeSelection::default(),
-            viewer_dialog: ViewerDialog::default(),
+            attribute_viewer: AttributeEditorDialog::default(),
             status: "Ready – loaded dummy backend".to_owned(),
         }
     }
 
     fn refresh_from_backend(&mut self) {
-        self.patients = self.backend.query_patients();
-        self.tree_state = TreeViewState::from_patients(&self.patients);
-        self.selection = TreeSelection::default();
-        self.status = format!(
-            "Connected with: {}  ({} patients)",
-            self.address_bar.current,
-            self.patients.len()
-        );
+        match self.backend.query_studies(&StudyQuery::default()) {
+            Ok(patients) => {
+                self.patients = patients;
+                self.tree_state = TreeViewState::from_patients(&self.patients);
+                self.selection = TreeSelection::default();
+                self.status = format!(
+                    "Connected: {}  ({} patients)",
+                    self.address_bar.current,
+                    self.patients.len()
+                );
+            }
+            Err(e) => {
+                self.status = format!("Error: {e}");
+            }
+        }
     }
 }
 
@@ -122,13 +130,19 @@ impl eframe::App for DicomBrowserApp {
                         self.refresh_from_backend();
                     }
                     if ui.small_button("▼ Unfold all").clicked() {
-                        for v in &mut self.tree_state.patients_open { *v = true; }
+                        for v in &mut self.tree_state.patients_open {
+                            *v = true;
+                        }
                         for row in &mut self.tree_state.studies_open {
-                            for v in row { *v = true; }
+                            for v in row {
+                                *v = true;
+                            }
                         }
                     }
                     if ui.small_button("▲ Collapse all").clicked() {
-                        for v in &mut self.tree_state.patients_open { *v = false; }
+                        for v in &mut self.tree_state.patients_open {
+                            *v = false;
+                        }
                     }
                 });
             });
@@ -140,22 +154,26 @@ impl eframe::App for DicomBrowserApp {
                 &mut self.tree_state,
                 &mut self.selection,
             ) {
-                // Double-click on instance → open viewer
+                // Double-click on instance → open attribute viewer (read-only)
                 let patient = &self.patients[pi];
                 let study = &patient.studies[si];
                 let series = &study.series[ri];
                 let instance = &series.instances[ii];
-                self.viewer_dialog.open_for(patient, study, series, instance);
+                let title = format!(
+                    "{} | {} | Instance #{}",
+                    patient.patient_name, series.series_description, instance.instance_number
+                );
+                self.attribute_viewer.open_for_instance(instance, title);
                 self.status = format!(
-                    "Opened Viewer: {} | Instance #{}",
+                    "Opened: {} | Instance #{}",
                     series.series_description, instance.instance_number
                 );
             }
         });
 
         // ----------------------------------------------------------------
-        // Viewer dialog (floating window)
+        // Attribute viewer dialog (floating window)
         // ----------------------------------------------------------------
-        self.viewer_dialog.show(ui.ctx());
+        self.attribute_viewer.show(ui.ctx());
     }
 }

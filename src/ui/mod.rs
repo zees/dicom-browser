@@ -1,4 +1,4 @@
 pub mod address_bar;
-pub mod tree_view;
+pub mod attribute_editor;
 pub mod sidebar;
-pub mod viewer_dialog;
+pub mod tree_view;

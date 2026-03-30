@@ -7,8 +7,8 @@ impl DicomBackend for DummyBackend {
         "Dummy Backend"
     }
 
-    fn query_patients(&self) -> Vec<Patient> {
-        vec![
+    fn query_studies(&self, _query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        Ok(vec![
             make_patient(
                 "PAT001",
                 "Mustermann^Max",
@@ -21,21 +21,17 @@ impl DicomBackend for DummyBackend {
                         "CT Thorax",
                         "ACC-001",
                         vec![
-                            make_series(
+                            make_series_stub(
                                 "1.2.840.10008.5.1.4.1.1.999.1.1",
                                 "1",
                                 "CT",
                                 "Axial 3mm",
-                                3,
-                                "1.2.840.10008.5.1.4.1.1.2", // CT Storage SOP Class
                             ),
-                            make_series(
+                            make_series_stub(
                                 "1.2.840.10008.5.1.4.1.1.999.1.2",
                                 "2",
                                 "CT",
                                 "Coronal MPR",
-                                1,
-                                "1.2.840.10008.5.1.4.1.1.2",
                             ),
                         ],
                     ),
@@ -45,29 +41,23 @@ impl DicomBackend for DummyBackend {
                         "MR Brain",
                         "ACC-002",
                         vec![
-                            make_series(
+                            make_series_stub(
                                 "1.2.840.10008.5.1.4.1.1.999.2.1",
                                 "1",
                                 "MR",
                                 "T1 Axial",
-                                20,
-                                "1.2.840.10008.5.1.4.1.1.4", // MR Storage SOP Class
                             ),
-                            make_series(
+                            make_series_stub(
                                 "1.2.840.10008.5.1.4.1.1.999.2.2",
                                 "2",
                                 "MR",
                                 "T2 FLAIR",
-                                20,
-                                "1.2.840.10008.5.1.4.1.1.4",
                             ),
-                            make_series(
+                            make_series_stub(
                                 "1.2.840.10008.5.1.4.1.1.999.2.3",
                                 "3",
                                 "MR",
                                 "DWI",
-                                5,
-                                "1.2.840.10008.5.1.4.1.1.4",
                             ),
                         ],
                     ),
@@ -83,13 +73,11 @@ impl DicomBackend for DummyBackend {
                     "20240201",
                     "XR Chest PA",
                     "ACC-003",
-                    vec![make_series(
+                    vec![make_series_stub(
                         "1.2.840.10008.5.1.4.1.1.999.3.1",
                         "1",
                         "CR",
                         "PA",
-                        1,
-                        "1.2.840.10008.5.1.4.1.1.1", // CR Storage
                     )],
                 )],
             ),
@@ -98,40 +86,85 @@ impl DicomBackend for DummyBackend {
                 "Müller^Klaus",
                 "19510904",
                 "M",
-                vec![
-                    make_study(
-                        "1.2.840.10008.5.1.4.1.1.999.4",
-                        "20240315",
-                        "PT/CT Onkologie",
-                        "ACC-004",
-                        vec![
-                            make_series(
-                                "1.2.840.10008.5.1.4.1.1.999.4.1",
-                                "1",
-                                "PT",
-                                "PET WB",
-                                180,
-                                "1.2.840.10008.5.1.4.1.1.128", // PET Storage
-                            ),
-                            make_series(
-                                "1.2.840.10008.5.1.4.1.1.999.4.2",
-                                "2",
-                                "CT",
-                                "CT Low Dose",
-                                180,
-                                "1.2.840.10008.5.1.4.1.1.2",
-                            ),
-                        ],
-                    ),
-                ],
+                vec![make_study(
+                    "1.2.840.10008.5.1.4.1.1.999.4",
+                    "20240315",
+                    "PT/CT Onkologie",
+                    "ACC-004",
+                    vec![
+                        make_series_stub(
+                            "1.2.840.10008.5.1.4.1.1.999.4.1",
+                            "1",
+                            "PT",
+                            "PET WB",
+                        ),
+                        make_series_stub(
+                            "1.2.840.10008.5.1.4.1.1.999.4.2",
+                            "2",
+                            "CT",
+                            "CT Low Dose",
+                        ),
+                    ],
+                )],
             ),
-        ]
+        ])
+    }
+
+    fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
+        // Return stub series with pre-populated instances for the dummy backend.
+        let series = match study_instance_uid {
+            "1.2.840.10008.5.1.4.1.1.999.1" => vec![
+                make_series("1.2.840.10008.5.1.4.1.1.999.1.1", "1", "CT", "Axial 3mm", 3, "1.2.840.10008.5.1.4.1.1.2"),
+                make_series("1.2.840.10008.5.1.4.1.1.999.1.2", "2", "CT", "Coronal MPR", 1, "1.2.840.10008.5.1.4.1.1.2"),
+            ],
+            "1.2.840.10008.5.1.4.1.1.999.2" => vec![
+                make_series("1.2.840.10008.5.1.4.1.1.999.2.1", "1", "MR", "T1 Axial", 20, "1.2.840.10008.5.1.4.1.1.4"),
+                make_series("1.2.840.10008.5.1.4.1.1.999.2.2", "2", "MR", "T2 FLAIR", 20, "1.2.840.10008.5.1.4.1.1.4"),
+                make_series("1.2.840.10008.5.1.4.1.1.999.2.3", "3", "MR", "DWI", 5, "1.2.840.10008.5.1.4.1.1.4"),
+            ],
+            "1.2.840.10008.5.1.4.1.1.999.3" => vec![
+                make_series("1.2.840.10008.5.1.4.1.1.999.3.1", "1", "CR", "PA", 1, "1.2.840.10008.5.1.4.1.1.1"),
+            ],
+            "1.2.840.10008.5.1.4.1.1.999.4" => vec![
+                make_series("1.2.840.10008.5.1.4.1.1.999.4.1", "1", "PT", "PET WB", 180, "1.2.840.10008.5.1.4.1.1.128"),
+                make_series("1.2.840.10008.5.1.4.1.1.999.4.2", "2", "CT", "CT Low Dose", 180, "1.2.840.10008.5.1.4.1.1.2"),
+            ],
+            _ => vec![],
+        };
+        Ok(series)
+    }
+
+    fn query_instances(&self, series_instance_uid: &str) -> Result<Vec<Instance>, BackendError> {
+        // Infer instance count from the series UID suffix in the dummy data.
+        let count = if series_instance_uid.ends_with(".1.1") || series_instance_uid.ends_with(".3.1") {
+            3
+        } else if series_instance_uid.ends_with(".2.1") {
+            1
+        } else if series_instance_uid.ends_with(".2.3") {
+            5
+        } else {
+            20
+        };
+        let sop_class = "1.2.840.10008.5.1.4.1.1.2"; // CT as default
+        Ok((1..=count)
+            .map(|i| make_instance(series_instance_uid, i, sop_class))
+            .collect())
+    }
+
+    fn get_instance(
+        &self,
+        _study_instance_uid: &str,
+        _series_instance_uid: &str,
+        _sop_instance_uid: &str,
+        _sop_class_uid: &str,
+    ) -> Result<std::path::PathBuf, BackendError> {
+        Err(BackendError(
+            "get_instance not supported by DummyBackend".to_owned(),
+        ))
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+// ── Helpers ──────────────────────────────────────────────────────────────────
 
 fn make_patient(
     id: &str,
@@ -164,7 +197,6 @@ fn make_study(
     series: Vec<Series>,
 ) -> Study {
     let num_series = series.len();
-    let num_instances: usize = series.iter().map(|s| s.instances.len()).sum();
     Study {
         study_instance_uid: uid.to_owned(),
         study_date: date.to_owned(),
@@ -174,14 +206,33 @@ fn make_study(
         attributes: vec![
             DicomAttribute::new("(0020,000D)", "Study Instance UID", uid),
             DicomAttribute::new("(0008,0020)", "Study Date", date),
-            DicomAttribute::new("(0008,0030)", "Study Time", "120000.000"),
             DicomAttribute::new("(0008,1030)", "Study Description", description),
             DicomAttribute::new("(0008,0050)", "Accession Number", accession),
-            DicomAttribute::new("(0020,1206)", "Number of Study Related Series", &num_series.to_string()),
-            DicomAttribute::new("(0020,1208)", "Number of Study Related Instances", &num_instances.to_string()),
-            DicomAttribute::new("(0008,0061)", "Modalities in Study", "CT\\MR\\PT"),
-            DicomAttribute::new("(0008,0090)", "Referring Physician", "Dr. Meier"),
+            DicomAttribute::new(
+                "(0020,1206)",
+                "Number of Study Related Series",
+                &num_series.to_string(),
+            ),
         ],
+        load_state: LoadState::Loaded,
+    }
+}
+
+/// Stub series for `query_studies` results (instances loaded on demand).
+fn make_series_stub(uid: &str, number: &str, modality: &str, description: &str) -> Series {
+    Series {
+        series_instance_uid: uid.to_owned(),
+        series_number: number.to_owned(),
+        modality: modality.to_owned(),
+        series_description: description.to_owned(),
+        instances: Vec::new(),
+        attributes: vec![
+            DicomAttribute::new("(0020,000E)", "Series Instance UID", uid),
+            DicomAttribute::new("(0020,0011)", "Series Number", number),
+            DicomAttribute::new("(0008,0060)", "Modality", modality),
+            DicomAttribute::new("(0008,103E)", "Series Description", description),
+        ],
+        load_state: LoadState::NotLoaded,
     }
 }
 
@@ -196,7 +247,6 @@ fn make_series(
     let instances = (1..=num_instances)
         .map(|i| make_instance(uid, i, sop_class))
         .collect();
-
     Series {
         series_instance_uid: uid.to_owned(),
         series_number: number.to_owned(),
@@ -208,16 +258,13 @@ fn make_series(
             DicomAttribute::new("(0020,0011)", "Series Number", number),
             DicomAttribute::new("(0008,0060)", "Modality", modality),
             DicomAttribute::new("(0008,103E)", "Series Description", description),
-            DicomAttribute::new("(0008,0021)", "Series Date", "20240110"),
-            DicomAttribute::new("(0018,0050)", "Slice Thickness", "3.0"),
-            DicomAttribute::new("(0018,5100)", "Patient Position", "HFS"),
-            DicomAttribute::new("(0028,0030)", "Pixel Spacing", "0.7\\0.7"),
         ],
+        load_state: LoadState::Loaded,
     }
 }
 
 fn make_instance(series_uid: &str, index: usize, sop_class: &str) -> Instance {
-    let sop_uid = format!("{}.{}", series_uid, index);
+    let sop_uid = format!("{series_uid}.{index}");
     Instance {
         sop_instance_uid: sop_uid.clone(),
         sop_class_uid: sop_class.to_owned(),
@@ -226,13 +273,9 @@ fn make_instance(series_uid: &str, index: usize, sop_class: &str) -> Instance {
             DicomAttribute::new("(0008,0018)", "SOP Instance UID", &sop_uid),
             DicomAttribute::new("(0008,0016)", "SOP Class UID", sop_class),
             DicomAttribute::new("(0020,0013)", "Instance Number", &index.to_string()),
-            DicomAttribute::new("(0020,0032)", "Image Position Patient", "0.0\\0.0\\0.0"),
-            DicomAttribute::new("(0020,0037)", "Image Orientation Patient", "1\\0\\0\\0\\1\\0"),
             DicomAttribute::new("(0028,0010)", "Rows", "512"),
             DicomAttribute::new("(0028,0011)", "Columns", "512"),
             DicomAttribute::new("(0028,0100)", "Bits Allocated", "16"),
-            DicomAttribute::new("(0028,1050)", "Window Center", "40"),
-            DicomAttribute::new("(0028,1051)", "Window Width", "400"),
         ],
     }
 }

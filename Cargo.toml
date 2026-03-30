@@ -9,3 +9,11 @@ egui = "0.34"
 egui_extras = { version = "0.34" }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
+dicom-object = "0.7"
+dicom-dictionary-std = "0.7"
+dicom-core = "0.7"
+dicom-ul = "0.7"
+dicom-encoding = "0.7"
+dicom-transfer-syntax-registry = "0.7"
+rfd = "0.15"
+toml = "0.8"
