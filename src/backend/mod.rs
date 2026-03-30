@@ -1,6 +1,5 @@
 pub mod dimse;
 pub mod dicomweb;
-pub mod dummy;
 
 // ---------------------------------------------------------------------------
 // Lazy-load state
@@ -10,7 +9,6 @@ pub mod dummy;
 pub enum LoadState {
     #[default]
     NotLoaded,
-    Loading,
     Loaded,
     Error(String),
 }

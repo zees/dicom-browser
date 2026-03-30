@@ -1,7 +1,6 @@
 use egui::{Color32, Context, RichText, Window};
 use egui_extras::{Column, TableBuilder};
 
-use crate::backend::Instance;
 use crate::dicom_file::{AttrNode, DicomFileState, NodeValue};
 
 // ---------------------------------------------------------------------------
@@ -175,36 +174,6 @@ impl Default for AttributeEditorDialog {
 }
 
 impl AttributeEditorDialog {
-    /// Open in read-only mode from the browser (no file backing, no editing).
-    pub fn open_for_instance(&mut self, instance: &Instance, title: impl Into<String>) {
-        use crate::dicom_file::NodeValue;
-        let nodes: Vec<AttrNode> = instance.attributes.iter().filter_map(|a| {
-            // Parse tag string "(gggg,eeee)"
-            let tag = parse_tag(&a.tag).ok()?;
-            Some(AttrNode {
-                tag,
-                keyword: a.name.clone(),
-                value: NodeValue::Primitive {
-                    vr: String::new(), // VR not stored in the browser model
-                    multiplicity: 1,
-                    display: a.value.clone(),
-                },
-                children: vec![],
-                expanded: false,
-            })
-        }).collect();
-
-        self.file = None;
-        self.view_tree = Some(nodes);
-        self.view_title = Some(title.into());
-        self.read_only = true;
-        self.open = true;
-        self.selected_tag = None;
-        self.editing = None;
-        self.adding = false;
-        self.status_msg = None;
-    }
-
     pub fn open_file(&mut self, path: impl AsRef<std::path::Path>) {
         match DicomFileState::load(path) {
             Ok(state) => {

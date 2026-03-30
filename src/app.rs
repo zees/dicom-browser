@@ -4,7 +4,6 @@ use egui::{Color32, RichText};
 use crate::backend::{classify_address, AddressKind, DicomBackend, LoadState, Patient, StudyQuery};
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
-use crate::backend::dummy::DummyBackend;
 use crate::config::{Config, DimseConfig};
 use crate::ui::{
     address_bar::AddressBar,
@@ -21,7 +20,7 @@ pub struct DicomBrowserApp {
     dimse_config: DimseConfig,
 
     // Active backend + data
-    backend: Box<dyn DicomBackend>,
+    backend: Option<Box<dyn DicomBackend>>,
     patients: Vec<Patient>,
 
     // Tree state
@@ -37,41 +36,73 @@ pub struct DicomBrowserApp {
 
 impl DicomBrowserApp {
     pub fn new(_cc: &CreationContext) -> Self {
-        let dimse_config = Config::load_or_default().dimse;
-        let backend = Box::new(DummyBackend);
-        let patients = backend
-            .query_studies(&StudyQuery::default())
-            .unwrap_or_default();
+        let cfg = Config::load_or_default();
+        let dimse_config = cfg.dimse;
+        let address_bar = AddressBar::from_history(cfg.address_history, cfg.last_address);
+        let patients = Vec::new();
         let tree_state = TreeViewState::from_patients(&patients);
 
-        Self {
-            address_bar: AddressBar::default(),
+        let mut app = Self {
+            address_bar,
             dimse_config,
-            backend,
+            backend: None,
             patients,
             tree_state,
             selection: TreeSelection::default(),
             attribute_viewer: AttributeEditorDialog::default(),
-            status: "Ready – loaded dummy backend".to_owned(),
+            status: "Ready - enter an address and connect".to_owned(),
+        };
+
+        if !app.address_bar.current.is_empty() {
+            app.connect_to_address();
         }
+
+        app
     }
 
     /// Switch to the appropriate backend for the current address bar value,
     /// then refresh data from it.
     fn connect_to_address(&mut self) {
-        let addr = self.address_bar.current.clone();
+        let addr = self.address_bar.current.trim().to_owned();
+        if addr.is_empty() {
+            self.status = "Address is empty".to_owned();
+            return;
+        }
+
+        self.persist_address_history();
+
         self.backend = match classify_address(&addr) {
-            AddressKind::Dimse => {
-                Box::new(DimseBackend::new(addr, self.dimse_config.clone()))
+            AddressKind::Dimse => Some(Box::new(DimseBackend::new(addr, self.dimse_config.clone()))),
+            AddressKind::DICOMweb => Some(Box::new(DicomwebBackend::new(addr))),
+            AddressKind::FileSystem => {
+                self.status = "Filesystem backend is not implemented".to_owned();
+                self.patients.clear();
+                self.tree_state = TreeViewState::from_patients(&self.patients);
+                self.selection = TreeSelection::default();
+                None
             }
-            AddressKind::DICOMweb => Box::new(DicomwebBackend::new(addr)),
-            AddressKind::FileSystem => Box::new(DummyBackend),
         };
-        self.refresh_from_backend();
+
+        if self.backend.is_some() {
+            self.refresh_from_backend();
+        }
+    }
+
+    fn persist_address_history(&self) {
+        let mut cfg = Config::load_or_default();
+        cfg.dimse = self.dimse_config.clone();
+        cfg.address_history = self.address_bar.history.clone();
+        cfg.last_address = self.address_bar.current.clone();
+        let _ = cfg.save();
     }
 
     fn refresh_from_backend(&mut self) {
-        match self.backend.query_studies(&StudyQuery::default()) {
+        let Some(backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+
+        match backend.query_studies(&StudyQuery::default()) {
             Ok(patients) => {
                 self.patients = patients;
                 self.tree_state = TreeViewState::from_patients(&self.patients);
@@ -122,7 +153,7 @@ impl eframe::App for DicomBrowserApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(self.backend.name())
+                            RichText::new(self.backend.as_ref().map(|b| b.name()).unwrap_or("No backend"))
                                 .small()
                                 .color(Color32::from_gray(120)),
                         );
@@ -179,6 +210,10 @@ impl eframe::App for DicomBrowserApp {
             for action in actions {
                 match action {
                     TreeAction::InstanceActivated(pi, si, ri, ii) => {
+                        let Some(backend) = self.backend.as_ref() else {
+                            self.status = "No active backend".to_owned();
+                            continue;
+                        };
                         let patient = &self.patients[pi];
                         let study = &patient.studies[si];
                         let series = &study.series[ri];
@@ -188,7 +223,7 @@ impl eframe::App for DicomBrowserApp {
                         let sop_uid = instance.sop_instance_uid.clone();
                         let sop_class_uid = instance.sop_class_uid.clone();
 
-                        match self.backend.get_instance(
+                        match backend.get_instance(
                             &study_uid,
                             &series_uid,
                             &sop_uid,
@@ -208,8 +243,12 @@ impl eframe::App for DicomBrowserApp {
                         }
                     }
                     TreeAction::LoadSeries(pi, si) => {
+                        let Some(backend) = self.backend.as_ref() else {
+                            self.status = "No active backend".to_owned();
+                            continue;
+                        };
                         let uid = self.patients[pi].studies[si].study_instance_uid.clone();
-                        match self.backend.query_series(&uid) {
+                        match backend.query_series(&uid) {
                             Ok(series) => {
                                 let n = series.len();
                                 self.tree_state.series_open[pi][si] = vec![false; n];
@@ -225,11 +264,15 @@ impl eframe::App for DicomBrowserApp {
                         }
                     }
                     TreeAction::LoadInstances(pi, si, ri) => {
+                        let Some(backend) = self.backend.as_ref() else {
+                            self.status = "No active backend".to_owned();
+                            continue;
+                        };
                         let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
                         let series_uid = self.patients[pi].studies[si].series[ri]
                             .series_instance_uid
                             .clone();
-                        match self.backend.query_instances(&study_uid, &series_uid) {
+                        match backend.query_instances(&study_uid, &series_uid) {
                             Ok(instances) => {
                                 let n = instances.len();
                                 self.patients[pi].studies[si].series[ri].instances = instances;

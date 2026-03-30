@@ -4,6 +4,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub dimse: DimseConfig,
+    #[serde(default)]
+    pub address_history: Vec<String>,
+    #[serde(default)]
+    pub last_address: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +37,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             dimse: DimseConfig::default(),
+            address_history: Vec::new(),
+            last_address: String::new(),
         }
     }
 }
@@ -56,6 +62,16 @@ impl Config {
             }
             cfg
         }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, text)
     }
 }
 

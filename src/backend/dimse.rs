@@ -25,7 +25,6 @@ const STUDY_ROOT_GET: &str = uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_G
 
 /// Transfer syntaxes offered in every negotiation.
 const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
-const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
 /// Common storage SOP classes proposed when acting as storage SCU during C-GET.
 const STORAGE_CLASSES: &[&str] = &[

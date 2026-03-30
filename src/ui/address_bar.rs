@@ -9,20 +9,35 @@ pub struct AddressBar {
 
 impl Default for AddressBar {
     fn default() -> Self {
-        let history = vec![
-            "DCMQRSCP@localhost:11112".to_owned(),
-            "http://localhost:8080/dicom/wado".to_owned(),
-            "/home/user/dicom/studies".to_owned(),
-        ];
         Self {
-            current: history[0].clone(),
-            editing: history[0].clone(),
-            history,
+            current: String::new(),
+            history: Vec::new(),
+            editing: String::new(),
         }
     }
 }
 
 impl AddressBar {
+    pub fn from_history(history: Vec<String>, current: String) -> Self {
+        let current = if current.is_empty() {
+            history.first().cloned().unwrap_or_default()
+        } else {
+            current
+        };
+
+        let mut history = history;
+        if !current.is_empty() && !history.contains(&current) {
+            history.insert(0, current.clone());
+        }
+        history.truncate(20);
+
+        Self {
+            editing: current.clone(),
+            current,
+            history,
+        }
+    }
+
     /// Returns true when the user confirms a connection.
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         let mut confirmed = false;
