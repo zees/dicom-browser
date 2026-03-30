@@ -197,9 +197,14 @@ impl DicomBackend for DimseBackend {
         Ok(series)
     }
 
-    fn query_instances(&self, series_instance_uid: &str) -> Result<Vec<Instance>, BackendError> {
+    fn query_instances(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> Result<Vec<Instance>, BackendError> {
         let id_obj = InMemDicomObject::from_element_iter([
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
             DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_instance_uid),
             DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ""),
             DataElement::new(tags::SOP_CLASS_UID, VR::UI, ""),
@@ -222,11 +227,16 @@ impl DicomBackend for DimseBackend {
     fn get_instance(
         &self,
         study_instance_uid: &str,
-        _series_instance_uid: &str,
+        series_instance_uid: &str,
         sop_instance_uid: &str,
         sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
-        self.do_cget(study_instance_uid, sop_instance_uid, sop_class_uid)
+        self.do_cget(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )
     }
 }
 
@@ -288,14 +298,14 @@ impl DimseBackend {
             match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
                 Pdu::PData { data } => {
                     let (cmd_pdv, data_pdv) = split_command_data(data);
-                    if let Some(cmd_bytes) = cmd_pdv {
+                    if let Some((_, cmd_bytes)) = cmd_pdv {
                         let (status, has_dataset) = parse_status(&cmd_bytes)?;
                         match status {
                             0x0000 => break 'recv, // Final success response.
                             0xFF00 | 0xFF01 => {
                                 // Pending — the identifier follows.
                                 let id_data = match data_pdv {
-                                    Some(d) => d,
+                                    Some((_, d)) => d,
                                     None if has_dataset => collect_data_pdus(&mut assoc)?,
                                     None => continue 'recv,
                                 };
@@ -327,8 +337,9 @@ impl DimseBackend {
     fn do_cget(
         &self,
         study_uid: &str,
+        series_uid: &str,
         sop_uid: &str,
-        _sop_class_uid: &str,
+        sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
         let timeout = Duration::from_secs(self.config.response_timeout_secs);
 
@@ -343,6 +354,9 @@ impl DimseBackend {
         for &sc in STORAGE_CLASSES {
             opts = opts.with_abstract_syntax(sc);
         }
+        if !STORAGE_CLASSES.contains(&sop_class_uid) {
+            opts = opts.with_abstract_syntax(sop_class_uid);
+        }
 
         let mut assoc = opts
             .establish_with(&self.address)
@@ -352,9 +366,9 @@ impl DimseBackend {
         let get_pc = assoc
             .presentation_contexts()
             .iter()
-            .find(|pc| {
-                pc.transfer_syntax == IMPLICIT_VR_LE || pc.transfer_syntax == EXPLICIT_VR_LE
-            })
+            // STUDY_ROOT_GET is offered first and gets context ID 1.
+            .find(|pc| pc.id == 1)
+            .or_else(|| assoc.presentation_contexts().first())
             .cloned()
             .ok_or_else(|| BackendError("No C-GET presentation context accepted".to_owned()))?;
 
@@ -362,6 +376,7 @@ impl DimseBackend {
         let id_obj = InMemDicomObject::from_element_iter([
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"),
             DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
             DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop_uid),
         ]);
         let id_bytes = encode_dataset(&id_obj, &get_pc.transfer_syntax)?;
@@ -395,7 +410,7 @@ impl DimseBackend {
             match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
                 Pdu::PData { data } => {
                     let (cmd_pdv, data_pdv) = split_command_data(data);
-                    if let Some(cmd_bytes) = cmd_pdv {
+                    if let Some((cmd_pc_id, cmd_bytes)) = cmd_pdv {
                         let (command_field, status, has_dataset) =
                             parse_command_field_status(&cmd_bytes)?;
 
@@ -411,7 +426,7 @@ impl DimseBackend {
 
                                 // Receive the dataset.
                                 let store_data = match data_pdv {
-                                    Some(d) => d,
+                                    Some((_, d)) => d,
                                     None if has_dataset => collect_data_pdus(&mut assoc)?,
                                     None => Vec::new(),
                                 };
@@ -419,7 +434,7 @@ impl DimseBackend {
                                 // Find the storage PC's transfer syntax.
                                 let store_ts = find_pc_ts(
                                     assoc.presentation_contexts(),
-                                    cmd_pdv_pc(&cmd_bytes),
+                                    cmd_pc_id,
                                 )
                                 .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
 
@@ -448,7 +463,7 @@ impl DimseBackend {
                                 // Best effort — if this fails, the SCP will abort.
                                 let _ = assoc.send(&Pdu::PData {
                                     data: vec![PDataValue {
-                                        presentation_context_id: get_pc.id,
+                                        presentation_context_id: cmd_pc_id,
                                         value_type: PDataValueType::Command,
                                         is_last: true,
                                         data: rsp,
@@ -622,13 +637,13 @@ fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool), BackendE
 // ── P-DATA helpers ───────────────────────────────────────────────────────────
 
 /// Separate a list of `PDataValue`s into (command_bytes, data_bytes).
-fn split_command_data(pdvs: Vec<PDataValue>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let mut cmd: Option<Vec<u8>> = None;
-    let mut dat: Option<Vec<u8>> = None;
+fn split_command_data(pdvs: Vec<PDataValue>) -> (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>)>) {
+    let mut cmd: Option<(u8, Vec<u8>)> = None;
+    let mut dat: Option<(u8, Vec<u8>)> = None;
     for pdv in pdvs {
         match pdv.value_type {
-            PDataValueType::Command => cmd = Some(pdv.data),
-            PDataValueType::Data => dat = Some(pdv.data),
+            PDataValueType::Command => cmd = Some((pdv.presentation_context_id, pdv.data)),
+            PDataValueType::Data => dat = Some((pdv.presentation_context_id, pdv.data)),
         }
     }
     (cmd, dat)
@@ -698,17 +713,9 @@ fn collect_attributes(obj: &InMemDicomObject) -> Vec<DicomAttribute> {
 
 /// Find the transfer syntax for a given presentation context ID.
 fn find_pc_ts(pcs: &[PresentationContextResult], _pc_id: u8) -> Option<String> {
-    // For simplicity, return the first accepted TS (C-STORE uses its own PC).
     pcs.iter()
-        .find(|pc| {
-            pc.transfer_syntax == IMPLICIT_VR_LE || pc.transfer_syntax == EXPLICIT_VR_LE
-        })
+        .find(|pc| pc.id == _pc_id)
         .map(|pc| pc.transfer_syntax.clone())
-}
-
-/// Dummy helper — we don't track which PC sent a command in the raw bytes.
-fn cmd_pdv_pc(_bytes: &[u8]) -> u8 {
-    1
 }
 
 /// Write a DICOM Part-10 file to a temp path from raw received dataset bytes.

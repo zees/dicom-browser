@@ -1,5 +1,5 @@
 use egui::Ui;
-use crate::backend::Patient;
+use crate::backend::{LoadState, Patient};
 
 // ---------------------------------------------------------------------------
 // Selection
@@ -39,6 +39,19 @@ pub enum SelectionLevel {
 }
 
 // ---------------------------------------------------------------------------
+// Tree actions (signalled back to the caller for lazy loading)
+// ---------------------------------------------------------------------------
+
+pub enum TreeAction {
+    /// User double-clicked an instance – open attribute viewer.
+    InstanceActivated(usize, usize, usize, usize),
+    /// Study node opened for the first time – caller should fetch series.
+    LoadSeries(usize, usize),
+    /// Series node opened for the first time – caller should fetch instances.
+    LoadInstances(usize, usize, usize),
+}
+
+// ---------------------------------------------------------------------------
 // Tree state (open/closed nodes)
 // ---------------------------------------------------------------------------
 
@@ -73,14 +86,14 @@ impl TreeViewState {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// Returns Some((pi, si, ri, ii)) on double-click of an instance.
+/// Returns the list of actions the caller should handle (lazy loads + instance activation).
 pub fn show_tree(
     ui: &mut Ui,
     patients: &[Patient],
     state: &mut TreeViewState,
     selection: &mut TreeSelection,
-) -> Option<(usize, usize, usize, usize)> {
-    let mut dbl_click: Option<(usize, usize, usize, usize)> = None;
+) -> Vec<TreeAction> {
+    let mut actions: Vec<TreeAction> = Vec::new();
 
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
@@ -124,9 +137,7 @@ pub fn show_tree(
                     let stu_open = state.studies_open[pi][si];
                     ui.indent(format!("pat{pi}"), |ui| {
                         ui.horizontal(|ui| {
-                            if ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).clicked() {
-                                state.studies_open[pi][si] = !state.studies_open[pi][si];
-                            }
+                            let expand_clicked = ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).clicked();
                             let resp = ui.selectable_label(study_selected, &study_label);
                             if resp.clicked() {
                                 *selection = TreeSelection {
@@ -136,97 +147,126 @@ pub fn show_tree(
                                     instance_idx: None,
                                 };
                             }
+
+                            let mut will_open = state.studies_open[pi][si];
+                            if expand_clicked {
+                                will_open = !will_open;
+                            }
+                            if resp.clicked() {
+                                // Single-click should behave like opening/selecting this node.
+                                will_open = true;
+                            }
                             if resp.double_clicked() {
-                                state.studies_open[pi][si] = !state.studies_open[pi][si];
+                                will_open = !will_open;
+                            }
+
+                            if will_open != state.studies_open[pi][si] {
+                                state.studies_open[pi][si] = will_open;
+                            }
+                            if will_open && study.load_state == LoadState::NotLoaded {
+                                actions.push(TreeAction::LoadSeries(pi, si));
                             }
                         });
-                    });
-
-                    if !state.studies_open[pi][si] {
-                        continue;
-                    }
-
-                    // ── Series ───────────────────────────────────────────
-                    let series_count = study.series.len();
-                    for ri in 0..series_count {
-                        let series = &patient.studies[si].series[ri];
-                        let series_label = format!(
-                            "🗂 [{}] {} – {} ({} img)",
-                            series.modality, series.series_number,
-                            series.series_description, series.instances.len()
-                        );
-                        let ser_selected = selection.patient_idx == Some(pi)
-                            && selection.study_idx == Some(si)
-                            && selection.series_idx == Some(ri)
-                            && selection.instance_idx.is_none();
-
-                        let ser_open = state.series_open[pi][si][ri];
-                        ui.indent(format!("stu{pi}{si}"), |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).clicked() {
-                                    state.series_open[pi][si][ri] = !state.series_open[pi][si][ri];
-                                }
-                                let resp = ui.selectable_label(ser_selected, &series_label);
-                                if resp.clicked() {
-                                    *selection = TreeSelection {
-                                        patient_idx: Some(pi),
-                                        study_idx: Some(si),
-                                        series_idx: Some(ri),
-                                        instance_idx: None,
-                                    };
-                                }
-                                if resp.double_clicked() {
-                                    state.series_open[pi][si][ri] = !state.series_open[pi][si][ri];
-                                }
-                            });
-                        });
-
-                        if !state.series_open[pi][si][ri] {
-                            continue;
+                        if !state.studies_open[pi][si] {
+                            return;
                         }
 
-                        // ── Instances ────────────────────────────────────
-                        let inst_count = patient.studies[si].series[ri].instances.len();
-                        for ii in 0..inst_count {
-                            let instance = &patient.studies[si].series[ri].instances[ii];
-                            let uid_tail = {
-                                let u = &instance.sop_instance_uid;
-                                &u[u.len().saturating_sub(8)..]
-                            };
-                            let inst_label = format!(
-                                "🖼 Instance #{} […{}]",
-                                instance.instance_number, uid_tail
+                        // ── Series ───────────────────────────────────────────
+                        let series_count = study.series.len();
+                        for ri in 0..series_count {
+                            let series = &patient.studies[si].series[ri];
+                            let series_label = format!(
+                                "🗂 [{}] {} – {} ({} img)",
+                                series.modality, series.series_number,
+                                series.series_description, series.instances.len()
                             );
-                            let inst_selected = selection.patient_idx == Some(pi)
+                            let ser_selected = selection.patient_idx == Some(pi)
                                 && selection.study_idx == Some(si)
                                 && selection.series_idx == Some(ri)
-                                && selection.instance_idx == Some(ii);
+                                && selection.instance_idx.is_none();
 
-                            ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
-                                let resp = ui.selectable_label(inst_selected, &inst_label);
-                                if resp.clicked() {
-                                    *selection = TreeSelection {
-                                        patient_idx: Some(pi),
-                                        study_idx: Some(si),
-                                        series_idx: Some(ri),
-                                        instance_idx: Some(ii),
-                                    };
+                            let ser_open = state.series_open[pi][si][ri];
+                            ui.indent(format!("stu{pi}{si}"), |ui| {
+                                ui.horizontal(|ui| {
+                                    let expand_clicked = ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).clicked();
+                                    let resp = ui.selectable_label(ser_selected, &series_label);
+                                    if resp.clicked() {
+                                        *selection = TreeSelection {
+                                            patient_idx: Some(pi),
+                                            study_idx: Some(si),
+                                            series_idx: Some(ri),
+                                            instance_idx: None,
+                                        };
+                                    }
+
+                                    let mut will_open = state.series_open[pi][si][ri];
+                                    if expand_clicked {
+                                        will_open = !will_open;
+                                    }
+                                    if resp.clicked() {
+                                        // Single-click should behave like opening/selecting this node.
+                                        will_open = true;
+                                    }
+                                    if resp.double_clicked() {
+                                        will_open = !will_open;
+                                    }
+
+                                    if will_open != state.series_open[pi][si][ri] {
+                                        state.series_open[pi][si][ri] = will_open;
+                                    }
+                                    if will_open && series.load_state == LoadState::NotLoaded {
+                                        actions.push(TreeAction::LoadInstances(pi, si, ri));
+                                    }
+                                });
+
+                                if !state.series_open[pi][si][ri] {
+                                    return;
                                 }
-                                if resp.double_clicked() {
-                                    *selection = TreeSelection {
-                                        patient_idx: Some(pi),
-                                        study_idx: Some(si),
-                                        series_idx: Some(ri),
-                                        instance_idx: Some(ii),
+
+                                // ── Instances ────────────────────────────────────
+                                let inst_count = patient.studies[si].series[ri].instances.len();
+                                for ii in 0..inst_count {
+                                    let instance = &patient.studies[si].series[ri].instances[ii];
+                                    let uid_tail = {
+                                        let u = &instance.sop_instance_uid;
+                                        &u[u.len().saturating_sub(8)..]
                                     };
-                                    dbl_click = Some((pi, si, ri, ii));
+                                    let inst_label = format!(
+                                        "🖼 Instance #{} […{}]",
+                                        instance.instance_number, uid_tail
+                                    );
+                                    let inst_selected = selection.patient_idx == Some(pi)
+                                        && selection.study_idx == Some(si)
+                                        && selection.series_idx == Some(ri)
+                                        && selection.instance_idx == Some(ii);
+
+                                    ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
+                                        let resp = ui.selectable_label(inst_selected, &inst_label);
+                                        if resp.clicked() {
+                                            *selection = TreeSelection {
+                                                patient_idx: Some(pi),
+                                                study_idx: Some(si),
+                                                series_idx: Some(ri),
+                                                instance_idx: Some(ii),
+                                            };
+                                        }
+                                        if resp.double_clicked() {
+                                            *selection = TreeSelection {
+                                                patient_idx: Some(pi),
+                                                study_idx: Some(si),
+                                                series_idx: Some(ri),
+                                                instance_idx: Some(ii),
+                                            };
+                                            actions.push(TreeAction::InstanceActivated(pi, si, ri, ii));
+                                        }
+                                    });
                                 }
                             });
                         }
-                    }
+                    });
                 }
             }
         });
 
-    dbl_click
+    actions
 }

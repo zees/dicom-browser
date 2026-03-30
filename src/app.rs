@@ -1,18 +1,23 @@
 use eframe::CreationContext;
 use egui::{Color32, RichText};
 
-use crate::backend::{DicomBackend, Patient, StudyQuery};
+use crate::backend::{classify_address, AddressKind, DicomBackend, LoadState, Patient, StudyQuery};
+use crate::backend::dimse::DimseBackend;
 use crate::backend::dummy::DummyBackend;
+use crate::config::{Config, DimseConfig};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
     sidebar,
-    tree_view::{self, TreeSelection, TreeViewState},
+    tree_view::{self, TreeAction, TreeSelection, TreeViewState},
 };
 
 pub struct DicomBrowserApp {
     // Address bar
     address_bar: AddressBar,
+
+    // Configuration (used when building backends)
+    dimse_config: DimseConfig,
 
     // Active backend + data
     backend: Box<dyn DicomBackend>,
@@ -31,6 +36,7 @@ pub struct DicomBrowserApp {
 
 impl DicomBrowserApp {
     pub fn new(_cc: &CreationContext) -> Self {
+        let dimse_config = Config::load_or_default().dimse;
         let backend = Box::new(DummyBackend);
         let patients = backend
             .query_studies(&StudyQuery::default())
@@ -39,6 +45,7 @@ impl DicomBrowserApp {
 
         Self {
             address_bar: AddressBar::default(),
+            dimse_config,
             backend,
             patients,
             tree_state,
@@ -46,6 +53,20 @@ impl DicomBrowserApp {
             attribute_viewer: AttributeEditorDialog::default(),
             status: "Ready – loaded dummy backend".to_owned(),
         }
+    }
+
+    /// Switch to the appropriate backend for the current address bar value,
+    /// then refresh data from it.
+    fn connect_to_address(&mut self) {
+        let addr = self.address_bar.current.clone();
+        self.backend = match classify_address(&addr) {
+            AddressKind::Dimse => {
+                Box::new(DimseBackend::new(addr, self.dimse_config.clone()))
+            }
+            // TODO: wire up DICOMweb and FileSystem backends when implemented
+            _ => Box::new(DummyBackend),
+        };
+        self.refresh_from_backend();
     }
 
     fn refresh_from_backend(&mut self) {
@@ -80,7 +101,7 @@ impl eframe::App for DicomBrowserApp {
                     ui.heading("🏥");
                     ui.add_space(4.0);
                     if self.address_bar.show(ui) {
-                        self.refresh_from_backend();
+                        self.connect_to_address();
                     }
                 });
                 ui.add_space(4.0);
@@ -129,7 +150,7 @@ impl eframe::App for DicomBrowserApp {
                     if ui.small_button("⟳ Refresh").clicked() {
                         self.refresh_from_backend();
                     }
-                    if ui.small_button("▼ Unfold all").clicked() {
+                    if ui.small_button("+ Unfold all").clicked() {
                         for v in &mut self.tree_state.patients_open {
                             *v = true;
                         }
@@ -139,7 +160,7 @@ impl eframe::App for DicomBrowserApp {
                             }
                         }
                     }
-                    if ui.small_button("▲ Collapse all").clicked() {
+                    if ui.small_button("- Collapse all").clicked() {
                         for v in &mut self.tree_state.patients_open {
                             *v = false;
                         }
@@ -148,26 +169,81 @@ impl eframe::App for DicomBrowserApp {
             });
             ui.separator();
 
-            if let Some((pi, si, ri, ii)) = tree_view::show_tree(
+            let actions = tree_view::show_tree(
                 ui,
                 &self.patients,
                 &mut self.tree_state,
                 &mut self.selection,
-            ) {
-                // Double-click on instance → open attribute viewer (read-only)
-                let patient = &self.patients[pi];
-                let study = &patient.studies[si];
-                let series = &study.series[ri];
-                let instance = &series.instances[ii];
-                let title = format!(
-                    "{} | {} | Instance #{}",
-                    patient.patient_name, series.series_description, instance.instance_number
-                );
-                self.attribute_viewer.open_for_instance(instance, title);
-                self.status = format!(
-                    "Opened: {} | Instance #{}",
-                    series.series_description, instance.instance_number
-                );
+            );
+            for action in actions {
+                match action {
+                    TreeAction::InstanceActivated(pi, si, ri, ii) => {
+                        let patient = &self.patients[pi];
+                        let study = &patient.studies[si];
+                        let series = &study.series[ri];
+                        let instance = &series.instances[ii];
+                        let study_uid = study.study_instance_uid.clone();
+                        let series_uid = series.series_instance_uid.clone();
+                        let sop_uid = instance.sop_instance_uid.clone();
+                        let sop_class_uid = instance.sop_class_uid.clone();
+
+                        match self.backend.get_instance(
+                            &study_uid,
+                            &series_uid,
+                            &sop_uid,
+                            &sop_class_uid,
+                        ) {
+                            Ok(path) => {
+                                self.attribute_viewer.open_file(&path);
+                                self.status = format!(
+                                    "Opened full instance: {} | Instance #{}",
+                                    series.series_description,
+                                    instance.instance_number
+                                );
+                            }
+                            Err(e) => {
+                                self.status = format!("Could not retrieve instance object: {e}");
+                            }
+                        }
+                    }
+                    TreeAction::LoadSeries(pi, si) => {
+                        let uid = self.patients[pi].studies[si].study_instance_uid.clone();
+                        match self.backend.query_series(&uid) {
+                            Ok(series) => {
+                                let n = series.len();
+                                self.tree_state.series_open[pi][si] = vec![false; n];
+                                self.patients[pi].studies[si].series = series;
+                                self.patients[pi].studies[si].load_state = LoadState::Loaded;
+                                self.status = format!("Loaded {n} series");
+                            }
+                            Err(e) => {
+                                self.patients[pi].studies[si].load_state =
+                                    LoadState::Error(e.to_string());
+                                self.status = format!("Error loading series: {e}");
+                            }
+                        }
+                    }
+                    TreeAction::LoadInstances(pi, si, ri) => {
+                        let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
+                        let series_uid = self.patients[pi].studies[si].series[ri]
+                            .series_instance_uid
+                            .clone();
+                        match self.backend.query_instances(&study_uid, &series_uid) {
+                            Ok(instances) => {
+                                let n = instances.len();
+                                self.patients[pi].studies[si].series[ri].instances = instances;
+                                self.patients[pi].studies[si].series[ri].load_state =
+                                    LoadState::Loaded;
+                                self.status = format!("Loaded {n} instances");
+                            }
+                            Err(e) => {
+                                self.patients[pi].studies[si].series[ri].load_state =
+                                    LoadState::Error(e.to_string());
+                                self.status = format!("Error loading instances: {e}");
+                            }
+                        }
+                    }
+                }
             }
         });
 

@@ -149,8 +149,12 @@ pub trait DicomBackend: Send + Sync {
     /// Returns series with `load_state = NotLoaded`; instances are empty.
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError>;
 
-    /// Study Root C-FIND at IMAGE level for a given Series Instance UID.
-    fn query_instances(&self, series_instance_uid: &str) -> Result<Vec<Instance>, BackendError>;
+    /// Study Root C-FIND at IMAGE level for a given Study + Series Instance UID.
+    fn query_instances(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> Result<Vec<Instance>, BackendError>;
 
     /// Retrieve a single SOP instance via C-GET.
     /// Returns the path to a temp DICOM file.

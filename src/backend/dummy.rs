@@ -134,7 +134,11 @@ impl DicomBackend for DummyBackend {
         Ok(series)
     }
 
-    fn query_instances(&self, series_instance_uid: &str) -> Result<Vec<Instance>, BackendError> {
+    fn query_instances(
+        &self,
+        _study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> Result<Vec<Instance>, BackendError> {
         // Infer instance count from the series UID suffix in the dummy data.
         let count = if series_instance_uid.ends_with(".1.1") || series_instance_uid.ends_with(".3.1") {
             3

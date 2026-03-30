@@ -268,8 +268,9 @@ impl AttributeEditorDialog {
         let mut close_requested = false;
         let mut pending: Option<PendingOp> = None;
 
+        let mut window_open = true;
         Window::new(&title)
-            .open(&mut { true }) // we manage close ourselves
+            .open(&mut window_open)
             .resizable(true)
             .default_size([900.0, 650.0])
             .min_size([600.0, 400.0])
@@ -380,6 +381,10 @@ impl AttributeEditorDialog {
                 self.show_tree(ui);
             });
 
+        if !window_open {
+            close_requested = true;
+        }
+
         // Process deferred operations
         if let Some(op) = pending {
             match op {
@@ -471,11 +476,13 @@ impl AttributeEditorDialog {
                         .column(Column::initial(160.0).at_least(120.0))  // Tag
                         .column(Column::initial(200.0).at_least(100.0))  // Keyword
                         .column(Column::initial(50.0).at_least(30.0))    // VM
+                        .column(Column::initial(50.0).at_least(30.0))    // VR
                         .column(Column::remainder().at_least(80.0))      // Value
                         .header(22.0, |mut h: egui_extras::TableRow<'_, '_>| {
                             h.col(|ui| { ui.strong("Tag"); });
                             h.col(|ui| { ui.strong("Keyword"); });
                             h.col(|ui| { ui.strong("VM"); });
+                            h.col(|ui| { ui.strong("VR"); });
                             h.col(|ui| { ui.strong("Value"); });
                         })
                         .body(|mut body: egui_extras::TableBody<'_>| {
@@ -529,16 +536,28 @@ impl AttributeEditorDialog {
                                         NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                                         NodeValue::Other { .. } => "—".to_owned(),
                                     };
-                                    row.col(|ui| { ui.label(RichText::new(&vm_str).small()); });
+                                    row.col(|ui| { 
+                                        ui.label(RichText::new(&vm_str).small());
+                                    });
+
+                                    // VR column
+                                    let vr_str = match &node.value {
+                                        NodeValue::Primitive { vr, .. } => vr.clone(),
+                                        NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
+                                        NodeValue::Other { vr } => vr.clone(),
+                                    };
+                                    row.col(|ui| { 
+                                        ui.label(RichText::new(&vr_str).small());
+                                    });
 
                                     // Value column
                                     let val_str = match &node.value {
-                                        NodeValue::Primitive { vr, display, .. } => format!("[{vr}] {display}"),
+                                        NodeValue::Primitive { display, .. } => display.clone(),
                                         NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => String::new(),
-                                        NodeValue::Other { vr } => format!("[{vr}] <binary>"),
+                                        NodeValue::Other { .. } => "<binary>".to_owned(),
                                     };
                                     row.col(|ui| {
-                                        ui.label(RichText::new(&val_str).small().color(Color32::from_gray(200)));
+                                        ui.label(RichText::new(&val_str).small());
                                     });
                                 });
                             }
