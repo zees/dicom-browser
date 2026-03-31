@@ -60,7 +60,7 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
         SelectionLevel::None     => "",
     };
     ui.horizontal(|ui| {
-        ui.heading("DICOM Attributes");
+        ui.heading("DICOM Query Attributes");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("▸ {}", level_str))

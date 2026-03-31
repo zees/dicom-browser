@@ -139,6 +139,10 @@ pub fn show_tree(
                         ui.horizontal(|ui| {
                             let expand_clicked = ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).clicked();
                             let resp = ui.selectable_label(study_selected, &study_label);
+                            // Spinner shown while series are loading
+                            if study.load_state == LoadState::Loading {
+                                ui.add(egui::Spinner::new().size(14.0));
+                            }
                             if resp.clicked() {
                                 *selection = TreeSelection {
                                     patient_idx: Some(pi),
@@ -165,8 +169,7 @@ pub fn show_tree(
                             }
                             if will_open && study.load_state == LoadState::NotLoaded {
                                 actions.push(TreeAction::LoadSeries(pi, si));
-                            }
-                        });
+                            }                        });
                         if !state.studies_open[pi][si] {
                             return;
                         }
@@ -190,6 +193,10 @@ pub fn show_tree(
                                 ui.horizontal(|ui| {
                                     let expand_clicked = ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).clicked();
                                     let resp = ui.selectable_label(ser_selected, &series_label);
+                                    // Spinner shown while instances are loading
+                                    if series.load_state == LoadState::Loading {
+                                        ui.add(egui::Spinner::new().size(14.0));
+                                    }
                                     if resp.clicked() {
                                         *selection = TreeSelection {
                                             patient_idx: Some(pi),
@@ -216,8 +223,7 @@ pub fn show_tree(
                                     }
                                     if will_open && series.load_state == LoadState::NotLoaded {
                                         actions.push(TreeAction::LoadInstances(pi, si, ri));
-                                    }
-                                });
+                                    }                                });
 
                                 if !state.series_open[pi][si][ri] {
                                     return;

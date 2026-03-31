@@ -154,6 +154,16 @@ pub struct AttributeEditorDialog {
 
     // Status / error banner
     status_msg: Option<(String, bool)>, // (message, is_error)
+
+    // Search
+    search_text: String,
+    /// Indices into `collect_all_rows` of nodes matching the current query.
+    search_matches: Vec<usize>,
+    search_cursor: usize,
+    /// Y scroll offset requested for the next `show_tree` repaint.
+    search_scroll_to: Option<f32>,
+    /// Cached RT-specific summary data; rebuilt once per file load.
+    rt_cache: RtCache,
 }
 
 impl Default for AttributeEditorDialog {
@@ -169,6 +179,11 @@ impl Default for AttributeEditorDialog {
             adding: false,
             confirm_close: false,
             status_msg: None,
+            search_text: String::new(),
+            search_matches: Vec::new(),
+            search_cursor: 0,
+            search_scroll_to: None,
+            rt_cache: RtCache::default(),
         }
     }
 }
@@ -186,6 +201,11 @@ impl AttributeEditorDialog {
                 self.editing = None;
                 self.adding = false;
                 self.status_msg = None;
+                self.search_text = String::new();
+                self.search_matches.clear();
+                self.search_cursor = 0;
+                self.search_scroll_to = None;
+                self.rt_cache = RtCache::default();
             }
             Err(e) => {
                 self.status_msg = Some((format!("Failed to open: {e}"), true));
@@ -198,38 +218,84 @@ impl AttributeEditorDialog {
         self.status_msg = Some((msg.into(), is_error));
     }
 
-    pub fn show(&mut self, ctx: &Context) {
-        if !self.open {
+    /// Open a file for read-only inline viewing (no editing, no save).
+    pub fn view_file(&mut self, path: impl AsRef<std::path::Path>) {
+        self.open_file(path);
+        self.read_only = true;
+        self.editing = None;
+        self.adding = false;
+    }
+
+    /// Whether any content is loaded and available to display.
+    pub fn has_content(&self) -> bool {
+        self.file.is_some() || self.view_tree.is_some()
+    }
+
+    /// Render the attribute table directly into `ui` without any window chrome.
+    /// Intended for use inside an embedded panel in the main window.
+    pub fn show_inline(&mut self, ui: &mut egui::Ui) {
+        // Status banner
+        if let Some((msg, is_err)) = self.status_msg.clone() {
+            let color = if is_err {
+                Color32::from_rgb(200, 60, 60)
+            } else {
+                Color32::from_rgb(60, 160, 60)
+            };
+            let mut clear = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&msg).color(color).small());
+                if ui.small_button("✕").clicked() {
+                    clear = true;
+                }
+            });
+            if clear {
+                self.status_msg = None;
+            }
+            ui.separator();
+        }
+
+        if !self.has_content() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Double-click an instance in the tree to view it here.")
+                        .italics()
+                        .color(Color32::GRAY),
+                );
+            });
             return;
         }
 
-        // --- Unsaved changes close confirmation ---
-        if self.confirm_close {
-            let mut still_open = true;
-            Window::new("Unsaved Changes")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut still_open)
-                .show(ctx, |ui| {
-                    ui.label("There are unsaved changes. Close anyway?");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Close without saving").clicked() {
-                            self.open = false;
-                            self.confirm_close = false;
-                            self.file = None;
-                            self.view_tree = None;
-                            self.read_only = false;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.confirm_close = false;
-                        }
-                    });
+        // File name as a subtle sub-heading
+        if let Some(f) = &self.file {
+            ui.label(
+                RichText::new(
+                    f.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_ref(),
+                )
+                .small()
+                .color(Color32::from_gray(160)),
+            );
+            ui.separator();
+        }
+
+        self.show_search_bar(ui);
+        if self.has_rt_content() {
+            egui::Panel::bottom("rt_summary_inline")
+                .resizable(true)
+                .min_height(80.0)
+                .default_height(220.0)
+                .show_inside(ui, |ui| {
+                    self.show_rt_panel(ui);
                 });
-            if !still_open {
-                self.confirm_close = false;
-            }
+        }
+        self.show_tree(ui, ui.available_height());
+    }
+
+    pub fn show(&mut self, ctx: &Context) {
+        if !self.open {
             return;
         }
 
@@ -246,16 +312,68 @@ impl AttributeEditorDialog {
             "DICOM Attribute Editor".to_owned()
         };
 
-        let mut close_requested = false;
-        let mut pending: Option<PendingOp> = None;
+        let viewport_id = egui::ViewportId::from_hash_of("attribute_editor");
+        let viewport_builder = egui::ViewportBuilder::default()
+            .with_title(&title)
+            .with_inner_size([900.0, 650.0])
+            .with_min_inner_size([600.0, 400.0]);
 
-        let mut window_open = true;
-        Window::new(&title)
-            .open(&mut window_open)
-            .resizable(true)
-            .default_size([900.0, 650.0])
-            .min_size([600.0, 400.0])
-            .show(ctx, |ui| {
+        ctx.show_viewport_immediate(viewport_id, viewport_builder, |ctx, _class| {
+            let os_close = ctx.input(|i| i.viewport().close_requested());
+
+            // --- Unsaved changes close confirmation ---
+            if self.confirm_close {
+                if os_close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                let mut still_open = true;
+                Window::new("Unsaved Changes")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .open(&mut still_open)
+                    .show(ctx, |ui| {
+                        ui.label("There are unsaved changes. Close anyway?");
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Close without saving").clicked() {
+                                self.open = false;
+                                self.confirm_close = false;
+                                self.file = None;
+                                self.view_tree = None;
+                                self.read_only = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_close = false;
+                            }
+                        });
+                    });
+                if !still_open {
+                    self.confirm_close = false;
+                }
+                return;
+            }
+
+            // Handle OS close button (user clicks the window's X)
+            if os_close {
+                if self.file.as_ref().map(|f| f.dirty).unwrap_or(false) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.confirm_close = true;
+                } else {
+                    self.open = false;
+                    self.file = None;
+                    self.view_tree = None;
+                    self.read_only = false;
+                }
+                return;
+            }
+
+            let mut close_requested = false;
+            let mut pending: Option<PendingOp> = None;
+
+            #[allow(deprecated)]
+            egui::CentralPanel::default().show(ctx, |ui| {
                 // ---- Menu bar ----
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
@@ -346,6 +464,8 @@ impl AttributeEditorDialog {
                     ui.separator();
                 }
 
+                self.show_search_bar(ui);
+
                 // ---- Edit panel as right side panel (only when active) ----
                 if self.editing.is_some() {
                     egui::Panel::right("attr_edit_panel")
@@ -358,73 +478,80 @@ impl AttributeEditorDialog {
                         });
                 }
 
-                // ---- Attribute tree fills remaining space ----
-                self.show_tree(ui);
+                // ---- Attribute tree + RT summary ----
+                if self.has_rt_content() {
+                    egui::Panel::bottom("rt_summary_panel")
+                        .resizable(true)
+                        .min_height(80.0)
+                        .default_height(220.0)
+                        .show_inside(ui, |ui| {
+                            self.show_rt_panel(ui);
+                        });
+                }
+                self.show_tree(ui, ui.available_height());
             });
 
-        if !window_open {
-            close_requested = true;
-        }
-
-        // Process deferred operations
-        if let Some(op) = pending {
-            match op {
-                PendingOp::Delete(tag) => {
-                    if let Some(f) = &mut self.file {
-                        f.delete_attribute(tag);
-                        self.selected_tag = None;
-                        self.editing = None;
-                        self.set_status("Attribute deleted.", false);
-                    }
-                }
-                PendingOp::Save => {
-                    if let Some(f) = &mut self.file {
-                        match f.save() {
-                            Ok(()) => self.set_status("Saved.", false),
-                            Err(e) => self.set_status(format!("Save failed: {e}"), true),
+            // Process deferred operations
+            if let Some(op) = pending {
+                match op {
+                    PendingOp::Delete(tag) => {
+                        if let Some(f) = &mut self.file {
+                            f.delete_attribute(tag);
+                            self.selected_tag = None;
+                            self.editing = None;
+                            self.set_status("Attribute deleted.", false);
                         }
                     }
-                }
-                PendingOp::SaveAs => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Save As")
-                        .add_filter("DICOM", &["dcm", "DCM", "dicom"])
-                        .add_filter("All files", &["*"])
-                        .save_file()
-                    {
+                    PendingOp::Save => {
                         if let Some(f) = &mut self.file {
-                            match f.save_as(&path) {
-                                Ok(()) => self.set_status(
-                                    format!("Saved to {}", path.display()),
-                                    false,
-                                ),
-                                Err(e) => {
-                                    self.set_status(format!("Save failed: {e}"), true)
+                            match f.save() {
+                                Ok(()) => self.set_status("Saved.", false),
+                                Err(e) => self.set_status(format!("Save failed: {e}"), true),
+                            }
+                        }
+                    }
+                    PendingOp::SaveAs => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Save As")
+                            .add_filter("DICOM", &["dcm", "DCM", "dicom"])
+                            .add_filter("All files", &["*"])
+                            .save_file()
+                        {
+                            if let Some(f) = &mut self.file {
+                                match f.save_as(&path) {
+                                    Ok(()) => self.set_status(
+                                        format!("Saved to {}", path.display()),
+                                        false,
+                                    ),
+                                    Err(e) => {
+                                        self.set_status(format!("Save failed: {e}"), true)
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if close_requested {
-            if self.file.as_ref().map(|f| f.dirty).unwrap_or(false) {
-                self.confirm_close = true;
-            } else {
-                self.open = false;
-                self.file = None;
-                self.view_tree = None;
-                self.read_only = false;
+            if close_requested {
+                if self.file.as_ref().map(|f| f.dirty).unwrap_or(false) {
+                    self.confirm_close = true;
+                } else {
+                    self.open = false;
+                    self.file = None;
+                    self.view_tree = None;
+                    self.read_only = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
-        }
+        });
     }
 
     // -----------------------------------------------------------------------
     // Tree view
     // -----------------------------------------------------------------------
 
-    fn show_tree(&mut self, ui: &mut egui::Ui) {
+    fn show_tree(&mut self, ui: &mut egui::Ui, max_height: f32) {
         // Borrow either the file tree or the read-only view tree.
         // We clone the read-only tree snapshot to avoid borrow conflicts.
         let tree_snapshot: Option<Vec<AttrNode>> = if self.file.is_some() {
@@ -448,10 +575,24 @@ impl AttributeEditorDialog {
                     let rows = collect_visible_rows(tree_ref, 0);
                     let row_count = rows.len();
 
-                    egui::ScrollArea::both()
+                    // Cap the scroll area's visible width to the allocated panel width so
+                    // its min_rect never exceeds what was given to us — prevents resizable
+                    // parent panels from growing on every spinner repaint.
+                    let scroll_width = ui.available_width();
+                    let scroll_height = max_height;
+                    let mut scroll_area = egui::ScrollArea::both()
                         .id_salt("attr_tree_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                        .min_scrolled_width(0.0)
+                        .min_scrolled_height(scroll_height)
+                        .max_height(scroll_height)
+                        .auto_shrink([false, false]);
+                    if let Some(y) = self.search_scroll_to.take() {
+                        scroll_area = scroll_area.vertical_scroll_offset(y);
+                    }
+                    scroll_area.show(ui, |ui| {
+                            // Constrain the inner ui to exactly the allocated width so the
+                            // table's remainder column never inflates the scroll content rect.
+                            ui.set_max_width(scroll_width);
                             TableBuilder::new(ui)
                                 .id_salt("attr_tree_table")
                                 .striped(true)
@@ -537,9 +678,15 @@ impl AttributeEditorDialog {
 
                                             // Value column
                                             let val_str = match &node.value {
-                                                NodeValue::Primitive { display, multiplicity, .. } => {
+                                                NodeValue::Primitive { vr, display, multiplicity } => {
                                                     if *multiplicity > 1 {
                                                         truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
+                                                    } else if vr == "UI" {
+                                                        if let Some(name) = crate::config::resolve_uid_manufacturer(display) {
+                                                            format!("{display} ({name})")
+                                                        } else {
+                                                            display.clone()
+                                                        }
                                                     } else {
                                                         display.clone()
                                                     }
@@ -706,6 +853,353 @@ impl AttributeEditorDialog {
 
         result
     }
+
+    // -----------------------------------------------------------------------
+    // RT-specific summary panels
+    // -----------------------------------------------------------------------
+
+    /// Ensure the RT cache is built and return true if this file has RT content.
+    fn has_rt_content(&mut self) -> bool {
+        if matches!(self.rt_cache, RtCache::NotComputed) {
+            self.rt_cache = self.build_rt_cache();
+        }
+        !matches!(self.rt_cache, RtCache::NotRt | RtCache::NotComputed)
+    }
+
+    /// Parse the loaded tree once and cache typed summary rows.
+    fn build_rt_cache(&self) -> RtCache {
+        let tree: &[AttrNode] = if let Some(ref f) = self.file {
+            &f.tree
+        } else if let Some(ref vt) = self.view_tree {
+            vt
+        } else {
+            return RtCache::NotRt;
+        };
+        let sop_class = prim_val(tree, 0x0008, 0x0016).unwrap_or_default();
+        let modality  = prim_val(tree, 0x0008, 0x0060).unwrap_or_default();
+        let is_rtstruct = sop_class.starts_with("1.2.840.10008.5.1.2.3.2")
+            || modality.eq_ignore_ascii_case("RTSTRUCT");
+        let is_rtplan = sop_class.starts_with("1.2.840.10008.5.1.2.5")
+            || modality.eq_ignore_ascii_case("RTPLAN");
+        if is_rtstruct {
+            RtCache::RtStruct(build_rtstruct_rows(tree))
+        } else if is_rtplan {
+            RtCache::RtPlan(build_rtplan_rows(tree))
+        } else {
+            RtCache::NotRt
+        }
+    }
+
+    fn show_rt_panel(&mut self, ui: &mut egui::Ui) {
+        match &self.rt_cache {
+            RtCache::NotRt | RtCache::NotComputed => {}
+            RtCache::RtStruct(rows) => {
+                egui::CollapsingHeader::new("RT Structure Set — ROI Overview")
+                    .default_open(true)
+                    .show(ui, |ui| self.show_rtstruct_table(ui, rows));
+            }
+            RtCache::RtPlan(beams) => {
+                egui::CollapsingHeader::new("RT Plan — Beam Overview")
+                    .default_open(true)
+                    .show(ui, |ui| self.show_rtplan_table(ui, beams));
+            }
+        }
+    }
+
+    fn show_rtstruct_table(&self, ui: &mut egui::Ui, rows: &[RoiRow]) {
+        if rows.is_empty() {
+            ui.label(RichText::new("No ROI data found.").color(Color32::GRAY).small());
+            return;
+        }
+
+        egui::ScrollArea::both().id_salt("rtstruct_scroll").show(ui, |ui| {
+            TableBuilder::new(ui)
+                .id_salt("rtstruct_table")
+                .striped(true)
+                .resizable(true)
+                .vscroll(false)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(35.0).at_least(30.0))   // #
+                .column(Column::initial(120.0).at_least(60.0))  // Name
+                .column(Column::initial(120.0).at_least(60.0))  // Description
+                .column(Column::initial(70.0).at_least(40.0))   // Volume
+                .column(Column::initial(100.0).at_least(60.0))  // Gen Algo
+                .column(Column::initial(80.0).at_least(50.0))   // Color
+                .column(Column::initial(50.0).at_least(30.0))   // Pixel Planes
+                .column(Column::initial(55.0).at_least(30.0))   // # Contours
+                .column(Column::initial(100.0).at_least(60.0))  // Geom Type
+                .column(Column::initial(80.0).at_least(50.0))   // Seg Cat
+                .column(Column::initial(100.0).at_least(60.0))  // ROI ID Code
+                .column(Column::initial(100.0).at_least(60.0))  // Ther. Role Cat
+                .column(Column::initial(100.0).at_least(60.0))  // Ther. Role Type
+                .column(Column::remainder().at_least(60.0))     // Interp. Type
+                .header(22.0, |mut h| {
+                    h.col(|ui| { ui.strong("#"); });
+                    h.col(|ui| { ui.strong("Name"); });
+                    h.col(|ui| { ui.strong("Description"); });
+                    h.col(|ui| { ui.strong("Volume (cc)"); });
+                    h.col(|ui| { ui.strong("Gen. Algo"); });
+                    h.col(|ui| { ui.strong("Color (R/G/B)"); });
+                    h.col(|ui| { ui.strong("Pixel Planes"); });
+                    h.col(|ui| { ui.strong("# Contours"); });
+                    h.col(|ui| { ui.strong("Geom. Types"); });
+                    h.col(|ui| { ui.strong("Seg. Category"); });
+                    h.col(|ui| { ui.strong("ROI ID Code"); });
+                    h.col(|ui| { ui.strong("Ther. Role Cat."); });
+                    h.col(|ui| { ui.strong("Ther. Role Type"); });
+                    h.col(|ui| { ui.strong("Interpreted Type"); });
+                })
+                .body(|mut body| {
+                    for row in rows {
+                        body.row(20.0, |mut r| {
+                            r.col(|ui| { ui.label(RichText::new(row.roi_number.to_string()).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.name).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.description).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.volume).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.gen_algo).small()); });
+                            // Color swatch + text
+                            r.col(|ui| {
+                                let parts: Vec<u8> = row.color.split('/')
+                                    .filter_map(|s| s.trim().parse::<u8>().ok())
+                                    .collect();
+                                if parts.len() == 3 {
+                                    let c = Color32::from_rgb(parts[0], parts[1], parts[2]);
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(rect, 2.0, c);
+                                    ui.label(RichText::new(&row.color).small());
+                                } else {
+                                    ui.label(RichText::new(&row.color).small());
+                                }
+                            });
+                            r.col(|ui| {
+                                let s = if row.has_pixel_planes { "Yes" } else { "" };
+                                ui.label(RichText::new(s).small());
+                            });
+                            r.col(|ui| {
+                                let s = if row.num_contours > 0 { row.num_contours.to_string() } else { String::new() };
+                                ui.label(RichText::new(s).small());
+                            });
+                            r.col(|ui| { ui.label(RichText::new(&row.geom_types).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.segment_cat).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.roi_id_code).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.therapeutic_role_cat).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.therapeutic_role_type).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.interpreted_type).small()); });
+                        });
+                    }
+                });
+        });
+    }
+
+    fn show_rtplan_table(&self, ui: &mut egui::Ui, beams: &[BeamRow]) {
+        if beams.is_empty() {
+            ui.label(RichText::new("No beams found.").color(Color32::GRAY).small());
+            return;
+        }
+
+        egui::ScrollArea::both().id_salt("rtplan_scroll").show(ui, |ui| {
+            TableBuilder::new(ui)
+                .id_salt("rtplan_table")
+                .striped(true)
+                .resizable(true)
+                .vscroll(false)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(40.0).at_least(30.0))   // #
+                .column(Column::initial(120.0).at_least(60.0))  // Name
+                .column(Column::initial(150.0).at_least(80.0))  // Description
+                .column(Column::initial(130.0).at_least(80.0))  // Machine
+                .column(Column::initial(80.0).at_least(50.0))   // Type
+                .column(Column::initial(80.0).at_least(50.0))   // Gantry start
+                .column(Column::initial(80.0).at_least(50.0))   // Gantry stop
+                .column(Column::initial(80.0).at_least(50.0))   // PSA
+                .column(Column::remainder().at_least(120.0))    // Isocenter
+                .header(22.0, |mut h| {
+                    h.col(|ui| { ui.strong("#"); });
+                    h.col(|ui| { ui.strong("Beam Name"); });
+                    h.col(|ui| { ui.strong("Description"); });
+                    h.col(|ui| { ui.strong("Machine"); });
+                    h.col(|ui| { ui.strong("Beam Type"); });
+                    h.col(|ui| { ui.strong("Gantry Start°"); });
+                    h.col(|ui| { ui.strong("Gantry Stop°"); });
+                    h.col(|ui| { ui.strong("PSA°"); });
+                    h.col(|ui| { ui.strong("Isocenter (x/y/z mm)"); });
+                })
+                .body(|mut body| {
+                    for b in beams {
+                        body.row(20.0, |mut r| {
+                            r.col(|ui| { ui.label(RichText::new(&b.beam_number).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.beam_name).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.beam_description).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.machine_name).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.beam_type).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.gantry_start).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.gantry_stop).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.patient_support_angle).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.isocenter).small()); });
+                        });
+                    }
+                });
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Search
+    // -----------------------------------------------------------------------
+
+    /// Recompute `search_matches` from the current query over all tree rows
+    /// (ignoring expansion state). Navigates to the first match automatically.
+    fn rebuild_search(&mut self) {
+        if self.search_text.is_empty() {
+            self.search_matches.clear();
+            self.search_cursor = 0;
+            return;
+        }
+        let query = self.search_text.to_lowercase();
+        let matches: Vec<usize> = {
+            let tree_ref: &[AttrNode] = if let Some(ref f) = self.file {
+                &f.tree
+            } else if let Some(ref vt) = self.view_tree {
+                vt
+            } else {
+                self.search_matches.clear();
+                self.search_cursor = 0;
+                return;
+            };
+            collect_all_rows(tree_ref, 0)
+                .iter()
+                .enumerate()
+                .filter(|(_, (node, _))| node_matches_query(node, &query))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        self.search_matches = matches;
+        self.search_cursor = 0;
+        if !self.search_matches.is_empty() {
+            self.apply_current_match();
+        } else {
+            self.selected_tag = None;
+        }
+    }
+
+    fn navigate_search(&mut self, delta: i32) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        self.search_cursor =
+            ((self.search_cursor as i64 + delta as i64).rem_euclid(len as i64)) as usize;
+        self.apply_current_match();
+    }
+
+    /// Expand ancestors of the current search match, select its tag, and
+    /// schedule a scroll to bring it into view.
+    fn apply_current_match(&mut self) {
+        let Some(&flat_idx) = self.search_matches.get(self.search_cursor) else {
+            return;
+        };
+        // Expand ancestors so the match becomes visible.
+        if let Some(ref mut f) = self.file {
+            let mut idx = 0;
+            expand_path_to_flat_idx(&mut f.tree, flat_idx, &mut idx);
+        } else if let Some(ref mut vt) = self.view_tree {
+            let mut idx = 0;
+            expand_path_to_flat_idx(vt, flat_idx, &mut idx);
+        }
+        // Read back tree to get tag and visible-row position.
+        let tag_opt: Option<dicom_core::Tag>;
+        let vis_row_opt: Option<usize>;
+        {
+            let tree_ref: &[AttrNode] = if let Some(ref f) = self.file {
+                &f.tree
+            } else if let Some(ref vt) = self.view_tree {
+                vt
+            } else {
+                return;
+            };
+            let all_rows = collect_all_rows(tree_ref, 0);
+            tag_opt = all_rows.get(flat_idx).map(|(n, _)| n.tag);
+            vis_row_opt = vis_row_for_flat_idx(tree_ref, flat_idx);
+        }
+        if let Some(tag) = tag_opt {
+            self.selected_tag = Some(tag);
+        }
+        if let Some(vis_row) = vis_row_opt {
+            // Header = 22 px, rows = 20 px each. Centre the match vertically.
+            let y = (22.0 + vis_row as f32 * 20.0 - 150.0).max(0.0);
+            self.search_scroll_to = Some(y);
+        }
+    }
+
+    fn show_search_bar(&mut self, ui: &mut egui::Ui) {
+        let (f3_next, f3_prev, ctrl_f) = ui.input(|i| (
+            i.key_pressed(egui::Key::F3) && !i.modifiers.shift,
+            i.key_pressed(egui::Key::F3) && i.modifiers.shift,
+            i.key_pressed(egui::Key::F) && i.modifiers.command,
+        ));
+        let search_id = egui::Id::new("attr_search_edit");
+        if ctrl_f {
+            ui.ctx().memory_mut(|m| m.request_focus(search_id));
+        }
+        // Snapshot immutable state before closure borrows search_text.
+        let has_matches = !self.search_matches.is_empty();
+        let match_count = self.search_matches.len();
+        let cursor = self.search_cursor;
+        let search_empty = self.search_text.is_empty();
+        let mut text_changed = false;
+        let mut nav_next = false;
+        let mut nav_prev = false;
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search_text)
+                    .id(search_id)
+                    .hint_text("🔍 Search… (Ctrl+F / F3)")
+                    .desired_width(200.0),
+            );
+            if resp.changed() {
+                text_changed = true;
+            }
+            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                nav_next = true;
+            }
+            if ui
+                .add_enabled(has_matches, egui::Button::new("◀"))
+                .on_hover_text("Previous match (Shift+F3)")
+                .clicked()
+            {
+                nav_prev = true;
+            }
+            if ui
+                .add_enabled(has_matches, egui::Button::new("▶"))
+                .on_hover_text("Next match (F3 / Enter)")
+                .clicked()
+            {
+                nav_next = true;
+            }
+            if !search_empty {
+                if has_matches {
+                    ui.label(
+                        RichText::new(format!("{} / {}", cursor + 1, match_count)).small(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("No matches")
+                            .color(Color32::from_rgb(200, 60, 60))
+                            .small(),
+                    );
+                }
+            }
+        });
+        if text_changed {
+            self.rebuild_search();
+        } else if nav_next || f3_next {
+            self.navigate_search(1);
+        } else if nav_prev || f3_prev {
+            self.navigate_search(-1);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -763,4 +1257,319 @@ fn parse_tag(s: &str) -> Result<dicom_core::Tag, String> {
     let element = u16::from_str_radix(parts[1].trim(), 16)
         .map_err(|_| "Invalid element hex".to_owned())?;
     Ok(dicom_core::Tag(group, element))
+}
+
+// ---------------------------------------------------------------------------
+// Search helpers
+// ---------------------------------------------------------------------------
+
+/// Collect all rows in the tree regardless of `expanded` state.
+fn collect_all_rows(nodes: &[AttrNode], depth: usize) -> Vec<(&AttrNode, usize)> {
+    let mut rows = Vec::new();
+    for node in nodes {
+        rows.push((node, depth));
+        if !node.children.is_empty() {
+            rows.extend(collect_all_rows(&node.children, depth + 1));
+        }
+    }
+    rows
+}
+
+/// Walk the tree and expand all ancestors of the node at `target_flat_idx`
+/// (index in `collect_all_rows`). Returns `true` when the target is found.
+fn expand_path_to_flat_idx(nodes: &mut [AttrNode], target: usize, idx: &mut usize) -> bool {
+    for node in nodes.iter_mut() {
+        let this = *idx;
+        *idx += 1;
+        if this == target {
+            return true;
+        }
+        if !node.children.is_empty()
+            && expand_path_to_flat_idx(&mut node.children, target, idx)
+        {
+            node.expanded = true;
+            return true;
+        }
+    }
+    false
+}
+
+/// After ancestors are expanded, find which visible row corresponds to
+/// `flat_target` (index in `collect_all_rows`).
+fn vis_row_for_flat_idx(nodes: &[AttrNode], flat_target: usize) -> Option<usize> {
+    let mut flat = 0usize;
+    let mut vis = 0usize;
+    vis_row_inner(nodes, flat_target, &mut flat, &mut vis)
+}
+
+fn vis_row_inner(
+    nodes: &[AttrNode],
+    flat_target: usize,
+    flat: &mut usize,
+    vis: &mut usize,
+) -> Option<usize> {
+    for node in nodes {
+        let this_flat = *flat;
+        *flat += 1;
+        *vis += 1;
+        if this_flat == flat_target {
+            return Some(*vis - 1);
+        }
+        if !node.children.is_empty() {
+            if node.expanded {
+                if let Some(r) = vis_row_inner(&node.children, flat_target, flat, vis) {
+                    return Some(r);
+                }
+            } else {
+                count_all_flat(&node.children, flat);
+            }
+        }
+    }
+    None
+}
+
+/// Advance `counter` by the total number of nodes under `nodes` (all depths).
+fn count_all_flat(nodes: &[AttrNode], counter: &mut usize) {
+    for node in nodes {
+        *counter += 1;
+        if !node.children.is_empty() {
+            count_all_flat(&node.children, counter);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RT cache + data structs
+// ---------------------------------------------------------------------------
+
+enum RtCache {
+    /// Not yet computed for the current file.
+    NotComputed,
+    /// The file is not an RT Structure Set or RT Plan.
+    NotRt,
+    RtStruct(Vec<RoiRow>),
+    RtPlan(Vec<BeamRow>),
+}
+
+impl Default for RtCache {
+    fn default() -> Self {
+        Self::NotComputed
+    }
+}
+
+#[derive(Default)]
+struct RoiRow {
+    roi_number:           u32,
+    name:                 String,
+    description:          String,
+    volume:               String,
+    gen_algo:             String,
+    // from Contour seq
+    color:                String,
+    has_pixel_planes:     bool,
+    num_contours:         usize,
+    geom_types:           String,
+    // from Observations seq
+    segment_cat:          String,
+    roi_id_code:          String,
+    therapeutic_role_cat: String,
+    therapeutic_role_type:String,
+    interpreted_type:     String,
+}
+
+#[derive(Default)]
+struct BeamRow {
+    beam_number:          String,
+    beam_name:            String,
+    beam_description:     String,
+    machine_name:         String,
+    beam_type:            String,
+    gantry_start:         String,
+    gantry_stop:          String,
+    patient_support_angle:String,
+    isocenter:            String,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level tree-navigation helpers used by RT panels
+// ---------------------------------------------------------------------------
+
+/// Extract the display value of a Primitive node with the given (group, element).
+fn prim_val(nodes: &[AttrNode], group: u16, element: u16) -> Option<String> {
+    let tag = dicom_core::Tag(group, element);
+    nodes.iter().find_map(|n| {
+        if n.tag == tag {
+            if let NodeValue::Primitive { display, .. } = &n.value {
+                return Some(display.clone());
+            }
+        }
+        None
+    })
+}
+
+/// Borrow the SequenceItem nodes of a Sequence without cloning their children.
+/// Returns a slice of SequenceItem AttrNodes; the actual item attributes are in
+/// `item_node.children`.
+fn seq_item_refs<'a>(nodes: &'a [AttrNode], group: u16, element: u16) -> &'a [AttrNode] {
+    let tag = dicom_core::Tag(group, element);
+    nodes
+        .iter()
+        .find(|n| n.tag == tag && matches!(n.value, NodeValue::Sequence { .. }))
+        .map(|n| n.children.as_slice())
+        .unwrap_or(&[])
+}
+
+/// Build per-ROI summary rows from an RT Structure Set tree (runs once at load).
+fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
+    let mut rois: std::collections::BTreeMap<u32, RoiRow> = std::collections::BTreeMap::new();
+
+    // (3006,0020) Structure Set ROI Sequence
+    for item_node in seq_item_refs(tree, 0x3006, 0x0020) {
+        let attrs = &item_node.children;
+        let num = prim_val(attrs, 0x3006, 0x0022)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let entry = rois.entry(num).or_default();
+        entry.roi_number = num;
+        entry.name        = prim_val(attrs, 0x3006, 0x0026).unwrap_or_default();
+        entry.description = prim_val(attrs, 0x3006, 0x0028).unwrap_or_default();
+        entry.volume      = prim_val(attrs, 0x3006, 0x002c).unwrap_or_default();
+        entry.gen_algo    = prim_val(attrs, 0x3006, 0x0036).unwrap_or_default();
+    }
+
+    // (3006,0039) ROI Contour Sequence
+    for item_node in seq_item_refs(tree, 0x3006, 0x0039) {
+        let attrs = &item_node.children;
+        let num = prim_val(attrs, 0x3006, 0x0084)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let entry = rois.entry(num).or_default();
+        entry.roi_number = num;
+        entry.color = prim_val(attrs, 0x3006, 0x002a)
+            .map(|s| s.trim().replace('\\', "/"))
+            .unwrap_or_default();
+        // (3006,0040) Contour Sequence — iterate by reference to avoid cloning geometry
+        let contour_nodes = seq_item_refs(attrs, 0x3006, 0x0040);
+        entry.num_contours = contour_nodes.len();
+        entry.has_pixel_planes = contour_nodes.iter().any(|ci| {
+            !seq_item_refs(&ci.children, 0x3006, 0x0016).is_empty()
+        });
+        let mut geom_types: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for ci in contour_nodes {
+            if let Some(gt) = prim_val(&ci.children, 0x3006, 0x0042) {
+                geom_types.insert(gt);
+            }
+        }
+        entry.geom_types = geom_types.into_iter().collect::<Vec<_>>().join(", ");
+    }
+
+    // (3006,0080) RT ROI Observations Sequence
+    for item_node in seq_item_refs(tree, 0x3006, 0x0080) {
+        let attrs = &item_node.children;
+        let num = prim_val(attrs, 0x3006, 0x0084)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let entry = rois.entry(num).or_default();
+        entry.roi_number = num;
+        entry.interpreted_type = prim_val(attrs, 0x3006, 0x00a4).unwrap_or_default();
+        // (0062,0009) Segment Identification Sequence
+        entry.segment_cat = seq_item_refs(attrs, 0x0062, 0x0009)
+            .first()
+            .and_then(|si| prim_val(&si.children, 0x0062, 0x000f))
+            .unwrap_or_default();
+        // (3006,00A8) Therapeutic Role Category Code Sequence
+        entry.therapeutic_role_cat = seq_item_refs(attrs, 0x3006, 0x00a8)
+            .first()
+            .and_then(|si| {
+                prim_val(&si.children, 0x0008, 0x0104)
+                    .or_else(|| prim_val(&si.children, 0x0008, 0x0100))
+            })
+            .unwrap_or_default();
+        // (3006,00AA) Therapeutic Role Type Code Sequence
+        entry.therapeutic_role_type = seq_item_refs(attrs, 0x3006, 0x00aa)
+            .first()
+            .and_then(|si| {
+                prim_val(&si.children, 0x0008, 0x0104)
+                    .or_else(|| prim_val(&si.children, 0x0008, 0x0100))
+            })
+            .unwrap_or_default();
+        entry.roi_id_code = prim_val(attrs, 0x3006, 0x0085).unwrap_or_default();
+    }
+
+    rois.into_values().collect()
+}
+
+/// Build per-beam summary rows from an RT Plan tree (runs once at load).
+fn build_rtplan_rows(tree: &[AttrNode]) -> Vec<BeamRow> {
+    let mut beams: Vec<BeamRow> = Vec::new();
+    for item_node in seq_item_refs(tree, 0x300a, 0x00b0) {
+        let attrs = &item_node.children;
+        let mut b = BeamRow::default();
+        b.beam_number       = prim_val(attrs, 0x300a, 0x00c0).unwrap_or_default();
+        b.beam_name         = prim_val(attrs, 0x300a, 0x00c2).unwrap_or_default();
+        b.beam_description  = prim_val(attrs, 0x300a, 0x00c3).unwrap_or_default();
+        b.machine_name      = prim_val(attrs, 0x300a, 0x00b2).unwrap_or_default();
+        b.beam_type         = prim_val(attrs, 0x300a, 0x00c4).unwrap_or_default();
+        let cp_nodes = seq_item_refs(attrs, 0x300a, 0x0111);
+        if let Some(first_cp) = cp_nodes.first() {
+            let cp = &first_cp.children;
+            b.gantry_start          = prim_val(cp, 0x300a, 0x011e).unwrap_or_default();
+            b.patient_support_angle = prim_val(cp, 0x300a, 0x0122).unwrap_or_default();
+            b.isocenter = prim_val(cp, 0x300a, 0x012c)
+                .map(|s| s.replace('\\', " / "))
+                .unwrap_or_default();
+        }
+        if cp_nodes.len() > 1 {
+            if let Some(last_cp) = cp_nodes.last() {
+                b.gantry_stop = prim_val(&last_cp.children, 0x300a, 0x011e).unwrap_or_default();
+            }
+        }
+        beams.push(b);
+    }
+    beams.sort_by(|a, b| {
+        a.beam_number.trim().parse::<i64>().unwrap_or(i64::MAX)
+            .cmp(&b.beam_number.trim().parse::<i64>().unwrap_or(i64::MAX))
+    });
+    beams
+}
+
+/// Returns `true` if any searchable text in `node` contains `query`
+/// (lower-case, caller must lower-case the query string).
+fn node_matches_query(node: &AttrNode, query: &str) -> bool {
+    let tag_str = format!("({:04x},{:04x})", node.tag.group(), node.tag.element());
+    if tag_str.contains(query) {
+        return true;
+    }
+    if node.keyword.to_lowercase().contains(query) {
+        return true;
+    }
+    match &node.value {
+        NodeValue::Primitive { vr, display, .. } => {
+            if vr.to_lowercase().contains(query) {
+                return true;
+            }
+            if display.to_lowercase().contains(query) {
+                return true;
+            }
+            if vr == "UI" {
+                if let Some(name) = crate::config::resolve_uid_manufacturer(display) {
+                    if name.to_lowercase().contains(query) {
+                        return true;
+                    }
+                }
+            }
+        }
+        NodeValue::Sequence { .. } => {}
+        NodeValue::SequenceItem { index } => {
+            if format!("item {}", index + 1).contains(query) {
+                return true;
+            }
+        }
+        NodeValue::Other { vr } => {
+            if vr.to_lowercase().contains(query) {
+                return true;
+            }
+        }
+    }
+    false
 }

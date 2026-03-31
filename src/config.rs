@@ -1,6 +1,47 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+// ---------------------------------------------------------------------------
+// Manufacturer / organization root UIDs
+// Ordered longest-prefix-first so the most specific match wins.
+// ---------------------------------------------------------------------------
+
+pub static MANUFACTURER_ROOT_UIDS: &[(&str, &str)] = &[
+    ("medPhoton",                          "1.2.826.0.1.3680043.2.940"),
+    ("pydicom",                            "1.2.826.0.1.3680043.8.498"),
+    ("Medical Connections",               "1.2.826.0.1.3680043"),
+    ("Toshiba Medical Systems",           "1.2.392.200036.9116"),
+    ("Siemens (DIN)",                     "1.2.276.0.76.3.1.8"),
+    ("CMS (Elekta)",                      "2.16.840.1.114337"),
+    ("ViewRay",                           "2.16.840.1.114493"),
+    ("OFFIS",                             "1.2.276.0.7230010"),
+    ("Helax (Elekta)",                    "1.3.6.1.4.1.2452"),
+    ("RaySearch",                         "1.2.752.243.1.1"),
+    ("Accuray",                           "1.2.840.114358"),
+    ("Hologic",                           "1.2.840.113681"),
+    ("Elekta",                            "1.2.840.113854"),
+    ("Merge",                             "1.2.840.113669"),
+    ("GE",                                "1.2.840.113619"),
+    ("JIRA",                              "1.2.392.200036"),
+    ("Agfa",                              "1.2.124.113532"),
+    ("Siemens (ECMA)",                    "1.3.12.2.1107"),
+    ("Philips",                           "1.3.46.670589"),
+    ("DICOM Standard",                    "1.2.840.10008"),
+    ("Brainlab",                          "1.2.276.0.20"),
+    ("Varian",                            "1.2.246.352"),
+    ("dcm4che",                           "1.2.40.0.13"),
+    ("Universal Unique Identifier (UUID)", "2.25"),
+];
+
+/// Try to identify the originating manufacturer / organization for a UID by
+/// matching known root prefixes. Returns the name if found.
+pub fn resolve_uid_manufacturer(uid: &str) -> Option<&'static str> {
+    MANUFACTURER_ROOT_UIDS
+        .iter()
+        .find(|(_, root)| uid.starts_with(root))
+        .map(|(name, _)| *name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub dimse: DimseConfig,

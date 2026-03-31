@@ -9,6 +9,7 @@ pub mod dicomweb;
 pub enum LoadState {
     #[default]
     NotLoaded,
+    Loading,
     Loaded,
     Error(String),
 }
