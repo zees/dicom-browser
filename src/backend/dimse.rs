@@ -17,6 +17,7 @@ use super::{
     StudyQuery,
 };
 use crate::config::DimseConfig;
+use crate::private_attributes::lookup_private_name;
 
 // ── SOP class / transfer syntax UIDs ────────────────────────────────────────
 
@@ -697,6 +698,7 @@ fn collect_attributes(obj: &InMemDicomObject) -> Vec<DicomAttribute> {
             let name = dicom_dictionary_std::StandardDataDictionary
                 .by_tag(tag)
                 .map(|e| e.alias.to_owned())
+                .or_else(|| lookup_private_name(tag))
                 .unwrap_or_else(|| tag_str.clone());
             let value = elem
                 .value()

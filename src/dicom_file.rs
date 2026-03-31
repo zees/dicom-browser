@@ -7,6 +7,7 @@ use dicom_core::value::Value as DicomValue;
 use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::{DefaultDicomObject, InMemDicomObject, open_file};
 use dicom_object::mem::InMemElement;
+use crate::private_attributes::lookup_private_keyword;
 
 // ---------------------------------------------------------------------------
 // Tree node model
@@ -51,6 +52,7 @@ fn node_from_element(elem: &InMemElement) -> AttrNode {
     let keyword = StandardDataDictionary
         .by_tag(tag)
         .map(|e| e.alias.to_owned())
+        .or_else(|| lookup_private_keyword(tag))
         .unwrap_or_default();
 
     match elem.value() {

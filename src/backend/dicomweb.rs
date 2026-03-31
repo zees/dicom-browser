@@ -7,6 +7,7 @@ use std::time::Duration;
 use dicom_core::{DataDictionary, Tag};
 use reqwest::blocking::Client;
 use serde_json::Value;
+use crate::private_attributes::lookup_private_name;
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
@@ -274,6 +275,7 @@ fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
         let name = dicom_dictionary_std::StandardDataDictionary
             .by_tag(tag)
             .map(|entry| entry.alias.to_owned())
+            .or_else(|| lookup_private_name(tag))
             .unwrap_or_else(|| tag_str.clone());
 
         let value = map

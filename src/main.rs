@@ -1,7 +1,10 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod backend;
 pub mod config;
 mod dicom_file;
+mod private_attributes;
 mod ui;
 
 use egui::{FontData, FontDefinitions, FontFamily};
