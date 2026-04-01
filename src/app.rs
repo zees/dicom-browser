@@ -20,8 +20,6 @@ use crate::ui::{
     tree_view::{self, TreeAction, TreeSelection, TreeViewState},
 };
 
-use egui_extras;
-
 // ---------------------------------------------------------------------------
 // Results sent back from worker threads
 // ---------------------------------------------------------------------------
@@ -432,10 +430,12 @@ impl eframe::App for DicomBrowserApp {
         // visible; when the browser is off it fills the central panel.
         // ----------------------------------------------------------------
         if self.show_instance_viewer && self.show_browser {
+            let half_screen = ui.ctx().content_rect().width() / 2.0;
             egui::Panel::right("instance_viewer_panel")
                 .resizable(true)
                 .default_size(600.0)
                 .min_size(400.0)
+                .max_size(half_screen)
                 .show_inside(ui, |ui| {
                     show_instance_tabs(
                         &mut self.instance_tabs,
@@ -446,10 +446,12 @@ impl eframe::App for DicomBrowserApp {
         }
 
         if self.show_query_attrs {
+            let thirdscreen = ui.ctx().content_rect().width() / 3.0;
             egui::Panel::right("sidebar")
                 .resizable(true)
                 .default_size(420.0)
                 .min_size(280.0)
+                .max_size(thirdscreen)
                 .show_inside(ui, |ui| {
                     sidebar::show_sidebar(ui, &self.patients, &self.selection);
                 });
@@ -522,6 +524,7 @@ impl eframe::App for DicomBrowserApp {
                             if let Some(idx) = already_open {
                                 self.active_tab = idx;
                                 self.show_instance_viewer = true;
+                                self.show_query_attrs = false;
                             } else {
                                 let tab_idx = self.instance_tabs.len();
                                 self.instance_tabs.push(ViewerTab {
@@ -535,6 +538,7 @@ impl eframe::App for DicomBrowserApp {
                                 });
                                 self.active_tab = tab_idx;
                                 self.show_instance_viewer = true;
+                                self.show_query_attrs = false;
 
                                 let tx = self.task_tx.clone();
                                 let ctx = ui.ctx().clone();
@@ -573,6 +577,7 @@ impl eframe::App for DicomBrowserApp {
                             if let Some(idx) = already_open {
                                 self.active_tab = idx;
                                 self.show_instance_viewer = true;
+                                self.show_query_attrs = false;
                                 continue;
                             }
 
@@ -598,6 +603,7 @@ impl eframe::App for DicomBrowserApp {
                             });
                             self.active_tab = tab_idx;
                             self.show_instance_viewer = true;
+                            self.show_query_attrs = false;
 
                             // Collect all (study_uid, series_uid, sop_uid, sop_class_uid) pairs
                             let study_uid = study.study_instance_uid.clone();
@@ -705,73 +711,72 @@ fn show_instance_tabs(
     let mut close_idx: Option<usize> = None;
     let mut clicked_tab: Option<usize> = None;
 
-    egui_extras::StripBuilder::new(ui)
-        .size(egui_extras::Size::exact(100.0))
-        .size(egui_extras::Size::remainder())
-        .horizontal(|mut strip| {
-            // ── Tab bar ────────────────────────────────────────────────────
-            strip.cell(|ui| {
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("instance_tab_scroll")
-                    .show(ui, |ui| {
-                        for (i, tab) in tabs.iter().enumerate() {
-                            let is_active = *active_tab == i;
-                            let loading = tab_is_loading(tab);
-                            ui.horizontal(|ui| {
-                                let close_resp = ui
-                                    .add(egui::Button::new("✕").small())
-                                    .on_hover_text("Close tab");
-                                if close_resp.clicked() {
-                                    close_idx = Some(i);
-                                }
-                                if loading {
-                                    ui.add(egui::Spinner::new().size(14.0));
-                                    ui.label(&tab.label);
-                                } else {
-                                    let hover = tab_hover_text(tab);
-                                    let label_resp = ui
-                                        .selectable_label(is_active, &tab.label)
-                                        .on_hover_text(hover);
-                                    if label_resp.clicked() {
-                                        clicked_tab = Some(i);
-                                    }
-                                }
-                            });
-                        }
-                    });
-            });
-
-            // ── Content area ───────────────────────────────────────────────
-            strip.cell(|ui| {
-                if let Some(idx) = close_idx {
-                    tabs.remove(idx);
-                    if !tabs.is_empty() && *active_tab >= tabs.len() {
-                        *active_tab = tabs.len() - 1;
-                    }
-                }
-                if let Some(i) = clicked_tab {
-                    *active_tab = i;
-                }
-                if let Some(tab) = tabs.get_mut(*active_tab) {
-                    match &mut tab.content {
-                        TabContent::Attribute { loading: true, .. } => {
-                            show_loading_spinner(ui, "Fetching instance…");
-                        }
-                        TabContent::Attribute { viewer, .. } => {
-                            viewer.show_inline(ui);
-                        }
-                        TabContent::Series { loading, viewer, .. } => {
-                            // Show spinner + any already-decoded frames while still loading
-                            if *loading && viewer.frame_count() == 0 {
-                                show_loading_spinner(ui, "Decoding series…");
-                            } else {
-                                viewer.show(ui);
+    // ── Tab bar (left side panel) ──────────────────────────────────────────
+    egui::Panel::left("instance_tab_bar")
+        .resizable(false)
+        .exact_size(100.0)
+        .show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("instance_tab_scroll")
+                .show(ui, |ui| {
+                    for (i, tab) in tabs.iter().enumerate() {
+                        let is_active = *active_tab == i;
+                        let loading = tab_is_loading(tab);
+                        ui.horizontal(|ui| {
+                            let close_resp = ui
+                                .add(egui::Button::new("✕").small())
+                                .on_hover_text("Close tab");
+                            if close_resp.clicked() {
+                                close_idx = Some(i);
                             }
+                            if loading {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.label(&tab.label);
+                            } else {
+                                let hover = tab_hover_text(tab);
+                                let label_resp = ui
+                                    .selectable_label(is_active, &tab.label)
+                                    .on_hover_text(hover);
+                                if label_resp.clicked() {
+                                    clicked_tab = Some(i);
+                                }
+                            }
+                        });
+                    }
+                });
+        });
+
+    // ── Content area (central panel) ──────────────────────────────────────
+    egui::CentralPanel::default()
+        .show_inside(ui, |ui| {
+            if let Some(idx) = close_idx {
+                tabs.remove(idx);
+                if !tabs.is_empty() && *active_tab >= tabs.len() {
+                    *active_tab = tabs.len() - 1;
+                }
+            }
+            if let Some(i) = clicked_tab {
+                *active_tab = i;
+            }
+            if let Some(tab) = tabs.get_mut(*active_tab) {
+                match &mut tab.content {
+                    TabContent::Attribute { loading: true, .. } => {
+                        show_loading_spinner(ui, "Fetching instance…");
+                    }
+                    TabContent::Attribute { viewer, .. } => {
+                        viewer.show_inline(ui);
+                    }
+                    TabContent::Series { loading, viewer, .. } => {
+                        // Show spinner + any already-decoded frames while still loading
+                        if *loading && viewer.frame_count() == 0 {
+                            show_loading_spinner(ui, "Decoding series…");
+                        } else {
+                            viewer.show(ui);
                         }
                     }
                 }
-            });
+            }
         });
 }
 

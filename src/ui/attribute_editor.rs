@@ -921,40 +921,37 @@ impl AttributeEditorDialog {
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::initial(35.0).at_least(30.0))   // #
                 .column(Column::initial(120.0).at_least(60.0))  // Name
-                .column(Column::initial(120.0).at_least(60.0))  // Description
                 .column(Column::initial(70.0).at_least(40.0))   // Volume
                 .column(Column::initial(100.0).at_least(60.0))  // Gen Algo
                 .column(Column::initial(80.0).at_least(50.0))   // Color
                 .column(Column::initial(50.0).at_least(30.0))   // Pixel Planes
                 .column(Column::initial(55.0).at_least(30.0))   // # Contours
                 .column(Column::initial(100.0).at_least(60.0))  // Geom Type
-                .column(Column::initial(80.0).at_least(50.0))   // Seg Cat
+                .column(Column::initial(80.0).at_least(50.0))   // Interp. Type
+                .column(Column::initial(100.0).at_least(60.0))  // Seg Cat
                 .column(Column::initial(100.0).at_least(60.0))  // ROI ID Code
                 .column(Column::initial(100.0).at_least(60.0))  // Ther. Role Cat
-                .column(Column::initial(100.0).at_least(60.0))  // Ther. Role Type
-                .column(Column::remainder().at_least(60.0))     // Interp. Type
+                .column(Column::remainder().at_least(60.0))     // Ther. Role Type
                 .header(22.0, |mut h| {
                     h.col(|ui| { ui.strong("#"); });
                     h.col(|ui| { ui.strong("Name"); });
-                    h.col(|ui| { ui.strong("Description"); });
                     h.col(|ui| { ui.strong("Volume (cc)"); });
                     h.col(|ui| { ui.strong("Gen. Algo"); });
                     h.col(|ui| { ui.strong("Color (R/G/B)"); });
                     h.col(|ui| { ui.strong("Pixel Planes"); });
                     h.col(|ui| { ui.strong("# Contours"); });
                     h.col(|ui| { ui.strong("Geom. Types"); });
+                    h.col(|ui| { ui.strong("Interpreted Type"); });
                     h.col(|ui| { ui.strong("Seg. Category"); });
                     h.col(|ui| { ui.strong("ROI ID Code"); });
                     h.col(|ui| { ui.strong("Ther. Role Cat."); });
                     h.col(|ui| { ui.strong("Ther. Role Type"); });
-                    h.col(|ui| { ui.strong("Interpreted Type"); });
                 })
                 .body(|mut body| {
                     for row in rows {
                         body.row(20.0, |mut r| {
                             r.col(|ui| { ui.label(RichText::new(row.roi_number.to_string()).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.name).small()); });
-                            r.col(|ui| { ui.label(RichText::new(&row.description).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.volume).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.gen_algo).small()); });
                             // Color swatch + text
@@ -983,11 +980,11 @@ impl AttributeEditorDialog {
                                 ui.label(RichText::new(s).small());
                             });
                             r.col(|ui| { ui.label(RichText::new(&row.geom_types).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&row.interpreted_type).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.segment_cat).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.roi_id_code).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.therapeutic_role_cat).small()); });
                             r.col(|ui| { ui.label(RichText::new(&row.therapeutic_role_type).small()); });
-                            r.col(|ui| { ui.label(RichText::new(&row.interpreted_type).small()); });
                         });
                     }
                 });
@@ -1361,7 +1358,6 @@ impl Default for RtCache {
 struct RoiRow {
     roi_number:           u32,
     name:                 String,
-    description:          String,
     volume:               String,
     gen_algo:             String,
     // from Contour seq
@@ -1370,11 +1366,11 @@ struct RoiRow {
     num_contours:         usize,
     geom_types:           String,
     // from Observations seq
+    interpreted_type:     String,
     segment_cat:          String,
     roi_id_code:          String,
     therapeutic_role_cat: String,
     therapeutic_role_type:String,
-    interpreted_type:     String,
 }
 
 #[derive(Default)]
@@ -1432,7 +1428,6 @@ fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
         let entry = rois.entry(num).or_default();
         entry.roi_number = num;
         entry.name        = prim_val(attrs, 0x3006, 0x0026).unwrap_or_default();
-        entry.description = prim_val(attrs, 0x3006, 0x0028).unwrap_or_default();
         entry.volume      = prim_val(attrs, 0x3006, 0x002c).unwrap_or_default();
         entry.gen_algo    = prim_val(attrs, 0x3006, 0x0036).unwrap_or_default();
     }
