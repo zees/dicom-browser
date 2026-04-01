@@ -116,6 +116,7 @@ pub fn build_tree(obj: &InMemDicomObject) -> Vec<AttrNode> {
 // Loaded file state
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 pub struct DicomFileState {
     pub path: PathBuf,
     pub obj: DefaultDicomObject,
@@ -123,6 +124,7 @@ pub struct DicomFileState {
     pub dirty: bool,
 }
 
+#[allow(dead_code)]
 impl DicomFileState {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();

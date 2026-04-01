@@ -17,6 +17,7 @@ const PRIMITIVE_VRS: &[&str] = &[
 const VALUE_PREVIEW_MAX_CHARS: usize = 30;
 
 // VRs whose values must match specific formats for validation
+#[allow(dead_code)]
 fn validate_vr(vr: &str, value: &str) -> Option<String> {
     if value.is_empty() {
         return None; // empty is always accepted
@@ -89,6 +90,7 @@ fn truncate_preview(value: &str, max_chars: usize) -> String {
 // Edit / Add state
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default)]
 struct EditState {
     /// The tag being edited, as "(gggg,eeee)" hex string.
@@ -121,6 +123,7 @@ impl EditState {
 // Pending operation (deferred to avoid borrowing issues)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 enum PendingOp {
     Delete(dicom_core::Tag),
     Save,
@@ -150,6 +153,7 @@ pub struct AttributeEditorDialog {
     adding: bool,
 
     // Unsaved-changes confirmation
+    #[allow(dead_code)]
     confirm_close: bool,
 
     // Status / error banner
@@ -214,6 +218,7 @@ impl AttributeEditorDialog {
         }
     }
 
+    #[allow(dead_code)]
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_msg = Some((msg.into(), is_error));
     }
@@ -285,8 +290,8 @@ impl AttributeEditorDialog {
         if self.has_rt_content() {
             egui::Panel::bottom("rt_summary_inline")
                 .resizable(true)
-                .min_height(80.0)
-                .default_height(220.0)
+                .min_size(80.0)
+                .default_size(220.0)
                 .show_inside(ui, |ui| {
                     self.show_rt_panel(ui);
                 });
@@ -294,6 +299,7 @@ impl AttributeEditorDialog {
         self.show_tree(ui, ui.available_height());
     }
 
+    #[allow(dead_code)]
     pub fn show(&mut self, ctx: &Context) {
         if !self.open {
             return;
@@ -742,6 +748,7 @@ impl AttributeEditorDialog {
     // -----------------------------------------------------------------------
 
     /// Returns a PendingOp if an operation should be applied.
+    #[allow(dead_code)]
     fn show_edit_panel(&mut self, ui: &mut egui::Ui) -> Option<PendingOp> {
         let Some(edit) = &mut self.editing else {
             return None;
@@ -1243,6 +1250,7 @@ fn toggle_expanded_by_visible_row(nodes: &mut Vec<AttrNode>, target_row: usize) 
 }
 
 /// Parse "(GGGG,EEEE)" hex tag string.
+#[allow(dead_code)]
 fn parse_tag(s: &str) -> Result<dicom_core::Tag, String> {
     let s = s.trim().trim_start_matches('(').trim_end_matches(')');
     let parts: Vec<&str> = s.split(',').collect();

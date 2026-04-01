@@ -42,8 +42,6 @@ enum TaskResult {
     },
     InstanceFileReady {
         tab_idx: usize,
-        sop_uid: String,
-        modality: String,
         series_desc: String,
         inst_num: String,
         result: Result<std::path::PathBuf, BackendError>,
@@ -315,7 +313,7 @@ impl eframe::App for DicomBrowserApp {
                         }
                     }
                 }
-                TaskResult::InstanceFileReady { tab_idx, sop_uid: _, modality: _, series_desc, inst_num, result } => {
+                TaskResult::InstanceFileReady { tab_idx, series_desc, inst_num, result } => {
                     match result {
                         Ok(path) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
@@ -501,7 +499,7 @@ impl eframe::App for DicomBrowserApp {
                 for action in actions {
                     match action {
                         TreeAction::InstanceActivated(pi, si, ri, ii) => {
-                            let Some(backend) = self.backend.as_ref() else {
+                            let Some(_backend) = self.backend.as_ref() else {
                                 self.status = "No active backend".to_owned();
                                 continue;
                             };
@@ -548,10 +546,8 @@ impl eframe::App for DicomBrowserApp {
                                         &study_uid, &series_uid, &sop_uid, &sop_class_uid,
                                     );
                                     let _ = tx.send(TaskResult::InstanceFileReady {
-                                        modality,
                                         series_desc,
                                         inst_num,
-                                        sop_uid,
                                         tab_idx,
                                         result,
                                     });
@@ -560,7 +556,7 @@ impl eframe::App for DicomBrowserApp {
                             }
                         }
                         TreeAction::ViewSeries(pi, si, ri) => {
-                            let Some(backend) = self.backend.as_ref() else {
+                            let Some(_backend) = self.backend.as_ref() else {
                                 self.status = "No active backend".to_owned();
                                 continue;
                             };
