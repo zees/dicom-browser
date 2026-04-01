@@ -269,28 +269,26 @@ impl DimseBackend {
         // Encode the query identifier in the negotiated transfer syntax.
         let id_bytes = encode_dataset(&identifier, &pc.transfer_syntax)?;
 
-        // Send C-FIND-RQ command + identifier.
+        // Send C-FIND-RQ command + identifier in a single P-DATA-TF PDU
+        // so they go out in one TCP write and avoid a Nagle algorithm delay.
         assoc
             .send(&Pdu::PData {
-                data: vec![PDataValue {
-                    presentation_context_id: pc.id,
-                    value_type: PDataValueType::Command,
-                    is_last: true,
-                    data: build_cfind_rq(sop_class_uid, 1),
-                }],
+                data: vec![
+                    PDataValue {
+                        presentation_context_id: pc.id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: build_cfind_rq(sop_class_uid, 1),
+                    },
+                    PDataValue {
+                        presentation_context_id: pc.id,
+                        value_type: PDataValueType::Data,
+                        is_last: true,
+                        data: id_bytes,
+                    },
+                ],
             })
             .map_err(|e| BackendError(format!("Send C-FIND-RQ: {e}")))?;
-
-        assoc
-            .send(&Pdu::PData {
-                data: vec![PDataValue {
-                    presentation_context_id: pc.id,
-                    value_type: PDataValueType::Data,
-                    is_last: true,
-                    data: id_bytes,
-                }],
-            })
-            .map_err(|e| BackendError(format!("Send C-FIND identifier: {e}")))?;
 
         // Collect all Pending identifier datasets.
         let mut results = Vec::new();
@@ -381,27 +379,26 @@ impl DimseBackend {
         ]);
         let id_bytes = encode_dataset(&id_obj, &get_pc.transfer_syntax)?;
 
+        // Send C-GET-RQ command + identifier in a single P-DATA-TF PDU
+        // so they go out in one TCP write and avoid a Nagle algorithm delay.
         assoc
             .send(&Pdu::PData {
-                data: vec![PDataValue {
-                    presentation_context_id: get_pc.id,
-                    value_type: PDataValueType::Command,
-                    is_last: true,
-                    data: build_cget_rq(STUDY_ROOT_GET, 1),
-                }],
+                data: vec![
+                    PDataValue {
+                        presentation_context_id: get_pc.id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: build_cget_rq(STUDY_ROOT_GET, 1),
+                    },
+                    PDataValue {
+                        presentation_context_id: get_pc.id,
+                        value_type: PDataValueType::Data,
+                        is_last: true,
+                        data: id_bytes,
+                    },
+                ],
             })
             .map_err(|e| BackendError(format!("Send C-GET-RQ: {e}")))?;
-
-        assoc
-            .send(&Pdu::PData {
-                data: vec![PDataValue {
-                    presentation_context_id: get_pc.id,
-                    value_type: PDataValueType::Data,
-                    is_last: true,
-                    data: id_bytes,
-                }],
-            })
-            .map_err(|e| BackendError(format!("Send C-GET identifier: {e}")))?;
 
         // Process interleaved C-STORE-RQ sub-ops and C-GET-RSP.
         let mut temp_path: Option<PathBuf> = None;
@@ -489,7 +486,12 @@ impl DimseBackend {
             }
         }
 
-        let _ = assoc.release();
+        // Abort rather than gracefully release: the server initiates its own
+        // A-RELEASE-RQ immediately after the final C-GET-RSP (simultaneous
+        // release), which leaves an unread A-RELEASE-RP in the TCP receive
+        // buffer. Calling shutdown() with buffered unread data causes a ~2 s
+        // OS-level TCP delay on Windows. Sending A-ABORT avoids that entirely.
+        let _ = assoc.abort();
         temp_path.ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
     }
 }

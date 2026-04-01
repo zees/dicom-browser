@@ -62,6 +62,17 @@ enum TaskResult {
         tab_idx: usize,
         error: String,
     },
+    /// Total number of frames expected for a series viewer tab.
+    SeriesViewerTotal {
+        tab_idx: usize,
+        total: usize,
+    },
+    /// Progress of DICOM instance retrieval for a series viewer tab.
+    SeriesViewerRetrieveProgress {
+        tab_idx: usize,
+        retrieved: usize,
+        total: usize,
+    },
     /// All frames have been sent; series viewer is complete.
     SeriesViewerDone {
         tab_idx: usize,
@@ -87,6 +98,12 @@ enum TabContent {
         viewer: SeriesViewer,
         /// Still fetching/decoding frames.
         loading: bool,
+        /// Total expected frame count (0 = unknown).
+        total_frames: usize,
+        /// Number of DICOM instances retrieved so far.
+        retrieved_instances: usize,
+        /// Total number of DICOM instances to retrieve.
+        total_instances: usize,
     },
 }
 
@@ -123,6 +140,13 @@ pub struct DicomBrowserApp {
     // Channel for receiving background task results
     task_rx: Receiver<TaskResult>,
     task_tx: mpsc::Sender<TaskResult>,
+
+    // Frames buffered from the worker; released in small batches per repaint
+    // so the progress bar advances visibly.
+    frame_inbox: std::collections::VecDeque<(usize, RawFrame)>,
+    // Tab indices for which SeriesViewerDone arrived but frame_inbox still
+    // holds frames; finalized once the inbox drains.
+    pending_done: std::collections::HashSet<usize>,
 
     // True while the initial patient/study query is in flight
     loading_patients: bool,
@@ -182,6 +206,8 @@ impl DicomBrowserApp {
             active_tab: 0,
             task_rx,
             task_tx,
+            frame_inbox: std::collections::VecDeque::new(),
+            pending_done: std::collections::HashSet::new(),
             loading_patients: false,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
@@ -347,12 +373,30 @@ impl eframe::App for DicomBrowserApp {
                         }
                     }
                 }
-                TaskResult::SeriesViewerFrame { tab_idx, frame } => {
+                TaskResult::SeriesViewerTotal { tab_idx, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Series { viewer, .. } = &mut tab.content {
-                            viewer.add_frame(frame);
+                        if let TabContent::Series { total_frames, .. } = &mut tab.content {
+                            *total_frames = total;
                         }
                     }
+                }
+                TaskResult::SeriesViewerRetrieveProgress { tab_idx, retrieved, total } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Series {
+                            retrieved_instances,
+                            total_instances,
+                            ..
+                        } = &mut tab.content
+                        {
+                            *retrieved_instances = retrieved;
+                            *total_instances = total;
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerFrame { tab_idx, frame } => {
+                    // Buffer — released in batches below so the progress bar
+                    // advances across multiple repaints.
+                    self.frame_inbox.push_back((tab_idx, frame));
                 }
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
@@ -365,14 +409,43 @@ impl eframe::App for DicomBrowserApp {
                     self.status = format!("Series viewer error: {error}");
                 }
                 TaskResult::SeriesViewerDone { tab_idx } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Series { loading, viewer, .. } = &mut tab.content {
-                            *loading = false;
-                            self.status = format!("Series loaded: {} frames", viewer.frame_count());
-                        }
-                    }
+                    // Mark as done; finalized below once frame_inbox is empty
+                    // for this tab so we don't clear loading prematurely.
+                    self.pending_done.insert(tab_idx);
                 }
             }
+        }
+
+        // Release a small batch of frames per repaint so the progress bar
+        // visibly advances.  Any remaining frames schedule another repaint.
+        const MAX_FRAMES_PER_REPAINT: usize = 4;
+        for _ in 0..MAX_FRAMES_PER_REPAINT {
+            let Some((tab_idx, frame)) = self.frame_inbox.pop_front() else { break };
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                if let TabContent::Series { viewer, .. } = &mut tab.content {
+                    viewer.add_frame(frame);
+                }
+            }
+        }
+
+        // Finalize any tab whose Done arrived and whose inbox is now empty.
+        let finalized: Vec<usize> = self.pending_done
+            .iter()
+            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _)| *i != idx))
+            .copied()
+            .collect();
+        for tab_idx in finalized {
+            self.pending_done.remove(&tab_idx);
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                if let TabContent::Series { loading, viewer, .. } = &mut tab.content {
+                    *loading = false;
+                    self.status = format!("Series loaded: {} frames", viewer.frame_count());
+                }
+            }
+        }
+
+        if !self.frame_inbox.is_empty() || !self.pending_done.is_empty() {
+            ui.ctx().request_repaint();
         }
 
         // ----------------------------------------------------------------
@@ -595,16 +668,26 @@ impl eframe::App for DicomBrowserApp {
                                     series_uid: series_uid.clone(),
                                     viewer: SeriesViewer::new(128.0, 256.0),
                                     loading: true,
+                                    total_frames: 0,
+                                    retrieved_instances: 0,
+                                    total_instances: series.instances.len(),
                                 },
                             });
                             self.active_tab = tab_idx;
                             self.show_instance_viewer = true;
                             self.show_query_attrs = false;
 
-                            // Collect all (study_uid, series_uid, sop_uid, sop_class_uid) pairs
+                            // Collect all identifiers + order key (InstanceNumber).
                             let study_uid = study.study_instance_uid.clone();
-                            let instances: Vec<(String, String)> = series.instances.iter()
-                                .map(|inst| (inst.sop_instance_uid.clone(), inst.sop_class_uid.clone()))
+                            let instances: Vec<(String, String, i32)> = series.instances.iter()
+                                .map(|inst| {
+                                    let num = inst.instance_number.parse::<i32>().unwrap_or(0);
+                                    (
+                                        inst.sop_instance_uid.clone(),
+                                        inst.sop_class_uid.clone(),
+                                        num,
+                                    )
+                                })
                                 .collect();
 
                             let tx = self.task_tx.clone();
@@ -763,11 +846,76 @@ fn show_instance_tabs(
                     TabContent::Attribute { viewer, .. } => {
                         viewer.show_inline(ui);
                     }
-                    TabContent::Series { loading, viewer, .. } => {
-                        // Show spinner + any already-decoded frames while still loading
-                        if *loading && viewer.frame_count() == 0 {
-                            show_loading_spinner(ui, "Decoding series…");
+                    TabContent::Series {
+                        loading,
+                        viewer,
+                        total_frames,
+                        retrieved_instances,
+                        total_instances,
+                        ..
+                    } => {
+                        let loaded = viewer.frame_count();
+                        let frame_total = *total_frames;
+                        let retrieve_total = *total_instances;
+                        let retrieved = *retrieved_instances;
+                        let has_retrieve_progress = *loading && retrieve_total > 0;
+                        let has_decode_progress = *loading && frame_total > 0;
+
+                        if *loading && loaded == 0 {
+                            // Nothing displayable yet — show centered indicator.
+                            ui.centered_and_justified(|ui| {
+                                ui.vertical_centered(|ui| {
+                                    if has_retrieve_progress {
+                                        let progress = retrieved as f32 / retrieve_total as f32;
+                                        ui.add(
+                                            egui::ProgressBar::new(progress)
+                                                .text(format!("Retrieving: {retrieved} / {retrieve_total} instances"))
+                                                .animate(true),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    if has_decode_progress {
+                                        let progress = loaded as f32 / frame_total as f32;
+                                        ui.add(
+                                            egui::ProgressBar::new(progress)
+                                                .text(format!("Decoding: {loaded} / {frame_total} frames"))
+                                                .animate(true),
+                                        );
+                                    }
+                                    if !has_retrieve_progress && !has_decode_progress {
+                                        ui.add(egui::Spinner::new().size(32.0));
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("Retrieving and decoding series…")
+                                            .italics()
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                });
+                            });
+                            // Keep repainting so the drain loop picks up new task results.
+                            ui.ctx().request_repaint();
                         } else {
+                            // Show frames (possibly partial) + stage progress while loading.
+                            if *loading {
+                                if has_retrieve_progress {
+                                    let progress = retrieved as f32 / retrieve_total as f32;
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .text(format!("Retrieving: {retrieved} / {retrieve_total} instances"))
+                                            .animate(true),
+                                    );
+                                }
+                                if has_decode_progress {
+                                    let progress = loaded as f32 / frame_total as f32;
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .text(format!("Decoding: {loaded} / {frame_total} frames"))
+                                            .animate(true),
+                                    );
+                                }
+                                ui.ctx().request_repaint();
+                            }
                             viewer.show(ui);
                         }
                     }
@@ -816,7 +964,7 @@ fn decode_series_frames(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
     series_uid: String,
-    instances: Vec<(String, String)>, // (sop_uid, sop_class_uid)
+    instances: Vec<(String, String, i32)>, // (sop_uid, sop_class_uid, instance_number)
     tab_idx: usize,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
@@ -839,102 +987,107 @@ fn decode_series_frames(
         "1.2.840.10008.5.1.4.1.1.7",     // Secondary Capture (may be multi-frame)
     ];
 
-    // --- Step 1: peek at the first instance to check pixel data presence ---
-    let first_sop = instances[0].0.clone();
-    let first_class = instances[0].1.clone();
-    let (first_sop, first_class) = (&first_sop, &first_class);
-    let first_path = match backend.get_instance(&study_uid, &series_uid, first_sop, first_class) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
-                tab_idx,
-                error: format!("Could not retrieve instance: {e}"),
-            });
-            ctx.request_repaint();
-            return;
-        }
-    };
-
-    let first_obj = match dicom_open_file(&first_path) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
-                tab_idx,
-                error: format!("Could not open DICOM file: {e}"),
-            });
-            ctx.request_repaint();
-            return;
-        }
-    };
-
-    // Check PixelData tag (7FE0,0010) presence
-    if first_obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
-        let _ = tx.send(TaskResult::SeriesViewerError {
+    // Determine ordering from query metadata (no extra metadata I/O).
+    let mut ordered = instances;
+    let is_multiframe = MULTIFRAME_CLASSES.contains(&ordered[0].1.as_str());
+    if !is_multiframe {
+        ordered.sort_by_key(|(_, _, num)| *num);
+        let total = ordered.len();
+        let _ = tx.send(TaskResult::SeriesViewerTotal { tab_idx, total });
+        let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
             tab_idx,
-            error: "This series has no pixel data.".to_owned(),
+            retrieved: 0,
+            total,
         });
         ctx.request_repaint();
-        return;
     }
 
-    let is_multiframe = MULTIFRAME_CLASSES.contains(&first_class.as_str());
+    let total_instances = ordered.len();
 
-    // Read W/L from first instance
-    let window_center: Option<f64> = first_obj
-        .element_opt(Tag(0x0028, 0x1050))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok());
-    let window_width: Option<f64> = first_obj
-        .element_opt(Tag(0x0028, 0x1051))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok());
+    // Retrieval pool: bounded parallel C-GET/WADO/file fetch.
+    let workers = usize::min(10, total_instances.max(1));
+    let (job_tx, job_rx) = mpsc::channel::<(usize, String, String)>();
+    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    let (path_tx, path_rx) = mpsc::channel::<(usize, Result<std::path::PathBuf, String>)>();
 
-    // --- Step 2: build sorted instance list (for non-multi-frame) ---
-    // For multi-frame we only need the list as-is (one instance, many frames).
-    // For single-frame we sort by InstanceNumber (0020,0013).
-    let mut ordered: Vec<(String, String, i32)> = instances
-        .into_iter()
-        .map(|(sop, class)| (sop, class, 0i32))
-        .collect();
-
-    if !is_multiframe && ordered.len() > 1 {
-        // Read instance numbers for all instances (best-effort; keep 0 on failure)
-        // We already have the first file; for the rest we do quick fetches.
-        // For large series this is expensive — we rely on the backend cache.
-        for item in &mut ordered {
-            let path = backend.get_instance(&study_uid, &series_uid, &item.0, &item.1);
-            if let Ok(p) = path {
-                if let Ok(obj) = dicom_open_file(&p) {
-                    if let Ok(Some(e)) = obj.element_opt(Tag(0x0020, 0x0013)) {
-                        item.2 = e.to_int::<i32>().unwrap_or(0);
+    for _ in 0..workers {
+        let backend_r = Arc::clone(&backend);
+        let study_uid_r = study_uid.clone();
+        let series_uid_r = series_uid.clone();
+        let job_rx_r = std::sync::Arc::clone(&job_rx);
+        let path_tx_r = path_tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let guard = job_rx_r.lock();
+                    match guard {
+                        Ok(rx) => rx.recv(),
+                        Err(_) => return,
                     }
-                }
+                };
+                let (idx, sop, class) = match job {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+
+                let out = backend_r
+                    .get_instance(&study_uid_r, &series_uid_r, &sop, &class)
+                    .map_err(|e| format!("Could not retrieve instance {sop}: {e}"));
+                let _ = path_tx_r.send((idx, out));
             }
-        }
-        ordered.sort_by_key(|x| x.2);
+        });
     }
+    drop(path_tx);
 
-    // --- Step 3: decode frames, streaming results ---
+    for (idx, (sop, class, _)) in ordered.iter().enumerate() {
+        let _ = job_tx.send((idx, sop.clone(), class.clone()));
+    }
+    drop(job_tx);
+
+    // Consumer: decode in-order as soon as paths are available.
+    let mut retrieved_count = 0usize;
+    let mut pending_paths: std::collections::BTreeMap<usize, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut next_decode_idx = 0usize;
     let mut wl_sent = false;
+    let mut window_center: Option<f64> = None;
+    let mut window_width: Option<f64> = None;
 
-    for (sop, class, _) in &ordered {
-        let path = if sop == first_sop {
-            first_path.clone()
-        } else {
-            match backend.get_instance(&study_uid, &series_uid, sop, class) {
-                Ok(p) => p,
-                Err(e) => {
+    while next_decode_idx < total_instances {
+        if !pending_paths.contains_key(&next_decode_idx) {
+            let (idx, retrieved) = match path_rx.recv() {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            match retrieved {
+                Ok(path) => {
+                    retrieved_count += 1;
+                    if !is_multiframe {
+                        let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
+                            tab_idx,
+                            retrieved: retrieved_count,
+                            total: total_instances,
+                        });
+                        ctx.request_repaint();
+                    }
+                    pending_paths.insert(idx, path);
+                }
+                Err(err) => {
                     let _ = tx.send(TaskResult::SeriesViewerError {
                         tab_idx,
-                        error: format!("Could not retrieve instance {sop}: {e}"),
+                        error: err,
                     });
                     ctx.request_repaint();
                     return;
                 }
             }
+            continue;
+        }
+
+        let Some(path) = pending_paths.remove(&next_decode_idx) else {
+            continue;
         };
+        next_decode_idx += 1;
 
         let obj = match dicom_open_file(&path) {
             Ok(o) => o,
@@ -947,6 +1100,28 @@ fn decode_series_frames(
                 return;
             }
         };
+
+        if !wl_sent {
+            if obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: "This series has no pixel data.".to_owned(),
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            window_center = obj
+                .element_opt(Tag(0x0028, 0x1050))
+                .ok()
+                .flatten()
+                .and_then(|e| e.to_float64().ok());
+            window_width = obj
+                .element_opt(Tag(0x0028, 0x1051))
+                .ok()
+                .flatten()
+                .and_then(|e| e.to_float64().ok());
+        }
 
         let decoded = match obj.decode_pixel_data() {
             Ok(d) => d,
@@ -995,12 +1170,10 @@ fn decode_series_frames(
             };
 
             let frame = if photometric.contains("RGB") || photometric.contains("YBR") {
-                // Convert to RGBA
                 let rgba: Vec<u8> = if bits == 8 {
                     raw.chunks(3)
                         .flat_map(|px| {
                             let (r, g, b) = if px.len() >= 3 { (px[0], px[1], px[2]) } else { (0, 0, 0) };
-                            // YBR_FULL → RGB (approximate)
                             if photometric.contains("YBR") {
                                 let y = px[0] as f32;
                                 let cb = px[1] as f32 - 128.0;
@@ -1031,7 +1204,6 @@ fn decode_series_frames(
                 }
             };
 
-            // Send W/L before the first frame
             if !wl_sent {
                 let (wc, ww) = match (window_center, window_width) {
                     (Some(c), Some(w)) if w > 0.0 => (c, w),
