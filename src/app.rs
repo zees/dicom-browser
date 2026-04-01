@@ -1,5 +1,6 @@
 use std::sync::{Arc, mpsc::{self, Receiver}};
 
+use dicom_object::open_file as dicom_open_file;
 use eframe::CreationContext;
 use egui::{Color32, RichText};
 
@@ -9,10 +10,12 @@ use crate::backend::{
 };
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
-use crate::config::{Config, DimseConfig};
+use crate::backend::filesystem::FilesystemBackend;
+use crate::config::{self, Config, DimseConfig};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
+    series_viewer::{compute_auto_window, RawFrame, SeriesViewer},
     sidebar,
     tree_view::{self, TreeAction, TreeSelection, TreeViewState},
 };
@@ -43,22 +46,54 @@ enum TaskResult {
         inst_num: String,
         result: Result<std::path::PathBuf, BackendError>,
     },
+    /// Initial window/level determined for a series viewer tab.
+    SeriesViewerWl {
+        tab_idx: usize,
+        wc: f64,
+        ww: f64,
+    },
+    /// One decoded frame ready to append to the series viewer.
+    SeriesViewerFrame {
+        tab_idx: usize,
+        frame: RawFrame,
+    },
+    /// Pixel data absent or decode failed.
+    SeriesViewerError {
+        tab_idx: usize,
+        error: String,
+    },
+    /// All frames have been sent; series viewer is complete.
+    SeriesViewerDone {
+        tab_idx: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
-// One open instance tab
+// One open viewer tab — either an attribute view or a series image view
 // ---------------------------------------------------------------------------
 
-struct InstanceTab {
-    /// Short display label shown on the tab (modality, e.g. "CT").
+enum TabContent {
+    Attribute {
+        /// SOP Instance UID — used for deduplication.
+        sop_uid: String,
+        /// The downloaded file path (empty while loading).
+        path: std::path::PathBuf,
+        viewer: AttributeEditorDialog,
+        loading: bool,
+    },
+    Series {
+        /// Series Instance UID — used for deduplication.
+        series_uid: String,
+        viewer: SeriesViewer,
+        /// Still fetching/decoding frames.
+        loading: bool,
+    },
+}
+
+struct ViewerTab {
+    /// Short display label shown on the tab strip.
     label: String,
-    /// SOP Instance UID — used for deduplication.
-    sop_uid: String,
-    /// The downloaded file path (empty while loading).
-    path: std::path::PathBuf,
-    viewer: AttributeEditorDialog,
-    /// True while the background thread is fetching the file.
-    loading: bool,
+    content: TabContent,
 }
 
 pub struct DicomBrowserApp {
@@ -81,8 +116,8 @@ pub struct DicomBrowserApp {
     show_query_attrs: bool,
     show_instance_viewer: bool,
 
-    // Tabbed instance viewer (read-only, embedded in the main window)
-    instance_tabs: Vec<InstanceTab>,
+    // Tabbed viewer (attribute views + series image views)
+    instance_tabs: Vec<ViewerTab>,
     active_tab: usize,
 
     // Channel for receiving background task results
@@ -112,17 +147,19 @@ impl DicomBrowserApp {
         let patients = Vec::new();
         let tree_state = TreeViewState::from_patients(&patients);
 
-        let mut instance_tabs: Vec<InstanceTab> = Vec::new();
+        let mut instance_tabs: Vec<ViewerTab> = Vec::new();
         if let Some(path) = preload_file {
             let path_buf = std::path::PathBuf::from(path);
             let mut viewer = AttributeEditorDialog::default();
             viewer.view_file(&path_buf);
-            instance_tabs.push(InstanceTab {
+            instance_tabs.push(ViewerTab {
                 label: "—".to_owned(),
-                sop_uid: String::new(),
-                path: path_buf,
-                viewer,
-                loading: false,
+                content: TabContent::Attribute {
+                    sop_uid: String::new(),
+                    path: path_buf,
+                    viewer,
+                    loading: false,
+                },
             });
         }
 
@@ -171,11 +208,8 @@ impl DicomBrowserApp {
             AddressKind::Dimse => Some(Arc::new(DimseBackend::new(addr, self.dimse_config.clone()))),
             AddressKind::DICOMweb => Some(Arc::new(DicomwebBackend::new(addr))),
             AddressKind::FileSystem => {
-                self.status = "Filesystem backend is not implemented".to_owned();
-                self.patients.clear();
-                self.tree_state = TreeViewState::from_patients(&self.patients);
-                self.selection = TreeSelection::default();
-                None
+                let db_path = config::config_dir().join("filesystem_cache.db");
+                Some(Arc::new(FilesystemBackend::new(&addr, db_path)))
             }
         };
 
@@ -258,9 +292,11 @@ impl eframe::App for DicomBrowserApp {
                     match result {
                         Ok(path) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                                tab.viewer.view_file(&path);
-                                tab.path = path;
-                                tab.loading = false;
+                                if let TabContent::Attribute { viewer, path: tab_path, loading, .. } = &mut tab.content {
+                                    viewer.view_file(&path);
+                                    *tab_path = path;
+                                    *loading = false;
+                                }
                             }
                             self.status = format!(
                                 "Opened full instance: {} | Instance #{}",
@@ -269,10 +305,45 @@ impl eframe::App for DicomBrowserApp {
                         }
                         Err(e) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                                tab.loading = false;
+                                if let TabContent::Attribute { loading, .. } = &mut tab.content {
+                                    *loading = false;
+                                }
                                 tab.label = "!".to_owned();
                             }
                             self.status = format!("Could not retrieve instance object: {e}");
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Series { viewer, .. } = &mut tab.content {
+                            viewer.window_center = wc;
+                            viewer.window_width = ww;
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerFrame { tab_idx, frame } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Series { viewer, .. } = &mut tab.content {
+                            viewer.add_frame(frame);
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerError { tab_idx, error } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Series { viewer, loading, .. } = &mut tab.content {
+                            viewer.error = Some(error.clone());
+                            *loading = false;
+                        }
+                        tab.label = "!".to_owned();
+                    }
+                    self.status = format!("Series viewer error: {error}");
+                }
+                TaskResult::SeriesViewerDone { tab_idx } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Series { loading, viewer, .. } = &mut tab.content {
+                            *loading = false;
+                            self.status = format!("Series loaded: {} frames", viewer.frame_count());
                         }
                     }
                 }
@@ -411,22 +482,23 @@ impl eframe::App for DicomBrowserApp {
                             let series_desc = series.series_description.clone();
                             let inst_num = instance.instance_number.clone();
 
-                            // Check for already-open tab by SOP UID before spawning
+                            // Deduplicate by SOP UID
                             let already_open = self.instance_tabs.iter().position(|t| {
-                                t.sop_uid == sop_uid
+                                matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
                             });
                             if let Some(idx) = already_open {
                                 self.active_tab = idx;
                                 self.show_instance_viewer = true;
                             } else {
-                                // Reserve a tab slot in Loading state immediately
                                 let tab_idx = self.instance_tabs.len();
-                                self.instance_tabs.push(InstanceTab {
+                                self.instance_tabs.push(ViewerTab {
                                     label: modality.clone(),
-                                    sop_uid: sop_uid.clone(),
-                                    path: std::path::PathBuf::new(),
-                                    viewer: AttributeEditorDialog::default(),
-                                    loading: true,
+                                    content: TabContent::Attribute {
+                                        sop_uid: sop_uid.clone(),
+                                        path: std::path::PathBuf::new(),
+                                        viewer: AttributeEditorDialog::default(),
+                                        loading: true,
+                                    },
                                 });
                                 self.active_tab = tab_idx;
                                 self.show_instance_viewer = true;
@@ -449,6 +521,71 @@ impl eframe::App for DicomBrowserApp {
                                     ctx.request_repaint();
                                 });
                             }
+                        }
+                        TreeAction::ViewSeries(pi, si, ri) => {
+                            let Some(backend) = self.backend.as_ref() else {
+                                self.status = "No active backend".to_owned();
+                                continue;
+                            };
+                            let study = &self.patients[pi].studies[si];
+                            let series = &study.series[ri];
+                            let series_uid = series.series_instance_uid.clone();
+                            let series_desc = series.series_description.clone();
+                            let modality = series.modality.clone();
+
+                            // Deduplicate by series UID
+                            let already_open = self.instance_tabs.iter().position(|t| {
+                                matches!(&t.content, TabContent::Series { series_uid: u, .. } if *u == series_uid)
+                            });
+                            if let Some(idx) = already_open {
+                                self.active_tab = idx;
+                                self.show_instance_viewer = true;
+                                continue;
+                            }
+
+                            // Ensure instances are loaded — we need at least one to peek at pixel data
+                            if series.load_state != LoadState::Loaded || series.instances.is_empty() {
+                                self.status = "Expand the series first to load instance list.".to_owned();
+                                continue;
+                            }
+
+                            let tab_label = if series_desc.is_empty() {
+                                modality.clone()
+                            } else {
+                                series_desc.clone()
+                            };
+                            let tab_idx = self.instance_tabs.len();
+                            self.instance_tabs.push(ViewerTab {
+                                label: tab_label,
+                                content: TabContent::Series {
+                                    series_uid: series_uid.clone(),
+                                    viewer: SeriesViewer::new(128.0, 256.0),
+                                    loading: true,
+                                },
+                            });
+                            self.active_tab = tab_idx;
+                            self.show_instance_viewer = true;
+
+                            // Collect all (study_uid, series_uid, sop_uid, sop_class_uid) pairs
+                            let study_uid = study.study_instance_uid.clone();
+                            let instances: Vec<(String, String)> = series.instances.iter()
+                                .map(|inst| (inst.sop_instance_uid.clone(), inst.sop_class_uid.clone()))
+                                .collect();
+
+                            let tx = self.task_tx.clone();
+                            let ctx = ui.ctx().clone();
+                            let backend = Arc::clone(self.backend.as_ref().unwrap());
+                            std::thread::spawn(move || {
+                                decode_series_frames(
+                                    backend,
+                                    study_uid,
+                                    series_uid,
+                                    instances,
+                                    tab_idx,
+                                    tx,
+                                    ctx,
+                                );
+                            });
                         }
                         TreeAction::LoadSeries(pi, si) => {
                             if self.patients[pi].studies[si].load_state == LoadState::Loading {
@@ -517,7 +654,7 @@ impl eframe::App for DicomBrowserApp {
 // ---------------------------------------------------------------------------
 
 fn show_instance_tabs(
-    tabs: &mut Vec<InstanceTab>,
+    tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
     ui: &mut egui::Ui,
 ) {
@@ -535,11 +672,9 @@ fn show_instance_tabs(
     let mut close_idx: Option<usize> = None;
     let mut clicked_tab: Option<usize> = None;
 
-    // Use Strip to avoid nested Panel feedback loops that cause the
-    // parent Panel::right to grow with every repaint.
     egui_extras::StripBuilder::new(ui)
-        .size(egui_extras::Size::exact(100.0))  // tab bar
-        .size(egui_extras::Size::remainder())   // content
+        .size(egui_extras::Size::exact(100.0))
+        .size(egui_extras::Size::remainder())
         .horizontal(|mut strip| {
             // ── Tab bar ────────────────────────────────────────────────────
             strip.cell(|ui| {
@@ -549,7 +684,7 @@ fn show_instance_tabs(
                     .show(ui, |ui| {
                         for (i, tab) in tabs.iter().enumerate() {
                             let is_active = *active_tab == i;
-                            // Compact row: label on the left, close button on the right.
+                            let loading = tab_is_loading(tab);
                             ui.horizontal(|ui| {
                                 let close_resp = ui
                                     .add(egui::Button::new("✕").small())
@@ -557,18 +692,14 @@ fn show_instance_tabs(
                                 if close_resp.clicked() {
                                     close_idx = Some(i);
                                 }
-                                if tab.loading {
+                                if loading {
                                     ui.add(egui::Spinner::new().size(14.0));
                                     ui.label(&tab.label);
                                 } else {
+                                    let hover = tab_hover_text(tab);
                                     let label_resp = ui
                                         .selectable_label(is_active, &tab.label)
-                                        .on_hover_text(
-                                            tab.path
-                                                .file_name()
-                                                .unwrap_or_default()
-                                                .to_string_lossy(),
-                                        );
+                                        .on_hover_text(hover);
                                     if label_resp.clicked() {
                                         clicked_tab = Some(i);
                                     }
@@ -580,34 +711,307 @@ fn show_instance_tabs(
 
             // ── Content area ───────────────────────────────────────────────
             strip.cell(|ui| {
-                // Apply close here (inside strip, before we borrow tabs again).
                 if let Some(idx) = close_idx {
                     tabs.remove(idx);
                     if !tabs.is_empty() && *active_tab >= tabs.len() {
                         *active_tab = tabs.len() - 1;
                     }
-                    close_idx = None;
                 }
                 if let Some(i) = clicked_tab {
                     *active_tab = i;
                 }
                 if let Some(tab) = tabs.get_mut(*active_tab) {
-                    if tab.loading {
-                        ui.centered_and_justified(|ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add(egui::Spinner::new().size(32.0));
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new("Fetching instance…")
-                                        .italics()
-                                        .color(egui::Color32::GRAY),
-                                );
-                            });
-                        });
-                    } else {
-                        tab.viewer.show_inline(ui);
+                    match &mut tab.content {
+                        TabContent::Attribute { loading: true, .. } => {
+                            show_loading_spinner(ui, "Fetching instance…");
+                        }
+                        TabContent::Attribute { viewer, .. } => {
+                            viewer.show_inline(ui);
+                        }
+                        TabContent::Series { loading, viewer, .. } => {
+                            // Show spinner + any already-decoded frames while still loading
+                            if *loading && viewer.frame_count() == 0 {
+                                show_loading_spinner(ui, "Decoding series…");
+                            } else {
+                                viewer.show(ui);
+                            }
+                        }
                     }
                 }
             });
         });
+}
+
+fn tab_is_loading(tab: &ViewerTab) -> bool {
+    match &tab.content {
+        TabContent::Attribute { loading, .. } => *loading,
+        TabContent::Series { loading, .. } => *loading,
+    }
+}
+
+fn tab_hover_text(tab: &ViewerTab) -> String {
+    match &tab.content {
+        TabContent::Attribute { path, .. } => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        TabContent::Series { series_uid, .. } => series_uid.clone(),
+    }
+}
+
+fn show_loading_spinner(ui: &mut egui::Ui, msg: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Spinner::new().size(32.0));
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .italics()
+                    .color(egui::Color32::GRAY),
+            );
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Background worker: decode all frames for a series
+// ---------------------------------------------------------------------------
+
+fn decode_series_frames(
+    backend: Arc<dyn DicomBackend>,
+    study_uid: String,
+    series_uid: String,
+    instances: Vec<(String, String)>, // (sop_uid, sop_class_uid)
+    tab_idx: usize,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    use dicom_core::Tag;
+    use dicom_pixeldata::PixelDecoder;
+
+    // Multi-frame IOD SOP class UIDs (Enhanced CT, MR, XA, SC, PET, etc.)
+    // These carry all frames in a single instance and must NOT be sorted by instance number.
+    const MULTIFRAME_CLASSES: &[&str] = &[
+        "1.2.840.10008.5.1.4.1.1.2.1",   // Enhanced CT
+        "1.2.840.10008.5.1.4.1.1.4.1",   // Enhanced MR
+        "1.2.840.10008.5.1.4.1.1.4.2",   // Enhanced MR Color
+        "1.2.840.10008.5.1.4.1.1.12.1.1",// Enhanced XA
+        "1.2.840.10008.5.1.4.1.1.12.2.1",// Enhanced XRF
+        "1.2.840.10008.5.1.4.1.1.20",    // NM Image
+        "1.2.840.10008.5.1.4.1.1.128",   // PET Image (already multi-frame)
+        "1.2.840.10008.5.1.4.1.1.130",   // Enhanced PET
+        "1.2.840.10008.5.1.4.1.1.77.1.5.4", // Ophthalmic Tomography
+        "1.2.840.10008.5.1.4.1.1.7",     // Secondary Capture (may be multi-frame)
+    ];
+
+    // --- Step 1: peek at the first instance to check pixel data presence ---
+    let first_sop = instances[0].0.clone();
+    let first_class = instances[0].1.clone();
+    let (first_sop, first_class) = (&first_sop, &first_class);
+    let first_path = match backend.get_instance(&study_uid, &series_uid, first_sop, first_class) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.send(TaskResult::SeriesViewerError {
+                tab_idx,
+                error: format!("Could not retrieve instance: {e}"),
+            });
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    let first_obj = match dicom_open_file(&first_path) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = tx.send(TaskResult::SeriesViewerError {
+                tab_idx,
+                error: format!("Could not open DICOM file: {e}"),
+            });
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    // Check PixelData tag (7FE0,0010) presence
+    if first_obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
+        let _ = tx.send(TaskResult::SeriesViewerError {
+            tab_idx,
+            error: "This series has no pixel data.".to_owned(),
+        });
+        ctx.request_repaint();
+        return;
+    }
+
+    let is_multiframe = MULTIFRAME_CLASSES.contains(&first_class.as_str());
+
+    // Read W/L from first instance
+    let window_center: Option<f64> = first_obj
+        .element_opt(Tag(0x0028, 0x1050))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok());
+    let window_width: Option<f64> = first_obj
+        .element_opt(Tag(0x0028, 0x1051))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok());
+
+    // --- Step 2: build sorted instance list (for non-multi-frame) ---
+    // For multi-frame we only need the list as-is (one instance, many frames).
+    // For single-frame we sort by InstanceNumber (0020,0013).
+    let mut ordered: Vec<(String, String, i32)> = instances
+        .into_iter()
+        .map(|(sop, class)| (sop, class, 0i32))
+        .collect();
+
+    if !is_multiframe && ordered.len() > 1 {
+        // Read instance numbers for all instances (best-effort; keep 0 on failure)
+        // We already have the first file; for the rest we do quick fetches.
+        // For large series this is expensive — we rely on the backend cache.
+        for item in &mut ordered {
+            let path = backend.get_instance(&study_uid, &series_uid, &item.0, &item.1);
+            if let Ok(p) = path {
+                if let Ok(obj) = dicom_open_file(&p) {
+                    if let Ok(Some(e)) = obj.element_opt(Tag(0x0020, 0x0013)) {
+                        item.2 = e.to_int::<i32>().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        ordered.sort_by_key(|x| x.2);
+    }
+
+    // --- Step 3: decode frames, streaming results ---
+    let mut wl_sent = false;
+
+    for (sop, class, _) in &ordered {
+        let path = if sop == first_sop {
+            first_path.clone()
+        } else {
+            match backend.get_instance(&study_uid, &series_uid, sop, class) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(TaskResult::SeriesViewerError {
+                        tab_idx,
+                        error: format!("Could not retrieve instance {sop}: {e}"),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        };
+
+        let obj = match dicom_open_file(&path) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: format!("Could not open {}: {e}", path.display()),
+                });
+                ctx.request_repaint();
+                return;
+            }
+        };
+
+        let decoded = match obj.decode_pixel_data() {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: format!("Could not decode pixel data: {e}"),
+                });
+                ctx.request_repaint();
+                return;
+            }
+        };
+
+        let nframes = decoded.number_of_frames();
+        let rows = decoded.rows();
+        let cols = decoded.columns();
+        let bits = decoded.bits_allocated();
+        let repr = decoded.pixel_representation() as u16;
+        let photometric = decoded.photometric_interpretation().to_string();
+        let invert = photometric.contains("MONOCHROME1");
+
+        let slope: f64 = obj
+            .element_opt(Tag(0x0028, 0x1053))
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_float64().ok())
+            .unwrap_or(1.0);
+        let intercept: f64 = obj
+            .element_opt(Tag(0x0028, 0x1052))
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_float64().ok())
+            .unwrap_or(0.0);
+
+        for frame_idx in 0..nframes {
+            let raw = match decoded.frame_data(frame_idx) {
+                Ok(d) => d.to_vec(),
+                Err(e) => {
+                    let _ = tx.send(TaskResult::SeriesViewerError {
+                        tab_idx,
+                        error: format!("Frame {frame_idx} decode error: {e}"),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let frame = if photometric.contains("RGB") || photometric.contains("YBR") {
+                // Convert to RGBA
+                let rgba: Vec<u8> = if bits == 8 {
+                    raw.chunks(3)
+                        .flat_map(|px| {
+                            let (r, g, b) = if px.len() >= 3 { (px[0], px[1], px[2]) } else { (0, 0, 0) };
+                            // YBR_FULL → RGB (approximate)
+                            if photometric.contains("YBR") {
+                                let y = px[0] as f32;
+                                let cb = px[1] as f32 - 128.0;
+                                let cr = px[2] as f32 - 128.0;
+                                let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
+                                let g = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
+                                let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
+                                [r, g, b, 255u8]
+                            } else {
+                                [r, g, b, 255u8]
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![128u8; (rows * cols * 4) as usize]
+                };
+                RawFrame::Rgb { rgba, rows, cols }
+            } else {
+                RawFrame::Gray {
+                    bytes: raw,
+                    rows,
+                    cols,
+                    bits_allocated: bits,
+                    pixel_repr: repr,
+                    rescale_slope: slope,
+                    rescale_intercept: intercept,
+                    invert,
+                }
+            };
+
+            // Send W/L before the first frame
+            if !wl_sent {
+                let (wc, ww) = match (window_center, window_width) {
+                    (Some(c), Some(w)) if w > 0.0 => (c, w),
+                    _ => compute_auto_window(&frame),
+                };
+                let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
+                wl_sent = true;
+            }
+
+            let _ = tx.send(TaskResult::SeriesViewerFrame { tab_idx, frame });
+            ctx.request_repaint();
+        }
+    }
+
+    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    ctx.request_repaint();
 }

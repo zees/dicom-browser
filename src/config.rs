@@ -116,7 +116,7 @@ impl Config {
     }
 }
 
-fn config_path() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     #[cfg(unix)]
     {
         std::env::var("XDG_CONFIG_HOME")
@@ -127,16 +127,19 @@ fn config_path() -> PathBuf {
                     .unwrap_or_else(|_| PathBuf::from("."))
             })
             .join("dicom_browser")
-            .join("config.toml")
     }
     #[cfg(windows)]
     {
         std::env::var("APPDATA")
-            .map(|a| PathBuf::from(a).join("dicom_browser").join("config.toml"))
-            .unwrap_or_else(|_| PathBuf::from("dicom_browser.toml"))
+            .map(|a| PathBuf::from(a).join("dicom_browser"))
+            .unwrap_or_else(|_| PathBuf::from("."))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        PathBuf::from("dicom_browser.toml")
+        PathBuf::from(".")
     }
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
 }

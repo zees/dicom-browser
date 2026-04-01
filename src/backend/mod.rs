@@ -1,5 +1,6 @@
 pub mod dimse;
 pub mod dicomweb;
+pub mod filesystem;
 
 // ---------------------------------------------------------------------------
 // Lazy-load state

@@ -49,6 +49,8 @@ pub enum TreeAction {
     LoadSeries(usize, usize),
     /// Series node opened for the first time – caller should fetch instances.
     LoadInstances(usize, usize, usize),
+    /// User selected "View Series" from the series context menu.
+    ViewSeries(usize, usize, usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +207,12 @@ pub fn show_tree(
                                             instance_idx: None,
                                         };
                                     }
+                                    resp.context_menu(|ui| {
+                                        if ui.button("View Series").clicked() {
+                                            actions.push(TreeAction::ViewSeries(pi, si, ri));
+                                            ui.close();
+                                        }
+                                    });
 
                                     let mut will_open = state.series_open[pi][si][ri];
                                     if expand_clicked {
