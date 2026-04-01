@@ -270,14 +270,28 @@ impl DicomBrowserApp {
         self.tree_state = TreeViewState::from_patients(&self.patients);
         self.selection = TreeSelection::default();
         self.loading_patients = true;
-        self.status = "Querying…".to_owned();
+        let search_value = self
+            .address_bar
+            .search_value()
+            .map(|v| if v.starts_with('*') && v.ends_with('*') {
+                v
+            } else {
+                format!("*{}*", v.trim_matches('*'))
+            });
+        self.status = if let Some(v) = &search_value {
+            format!("Querying… (search: {v})")
+        } else {
+            "Querying…".to_owned()
+        };
 
         let tx = self.task_tx.clone();
         let backend = Arc::clone(backend);
         // The spinner in the tree area calls request_repaint() every frame, so
         // the channel will be drained promptly once the query result arrives.
         std::thread::spawn(move || {
-            let result = backend.query_studies(&StudyQuery::default());
+            let mut query = StudyQuery::default();
+            query.patient_name = search_value;
+            let result = backend.query_studies(&query);
             let _ = tx.send(TaskResult::PatientsLoaded { result });
         });
     }

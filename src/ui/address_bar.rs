@@ -5,6 +5,7 @@ pub struct AddressBar {
     pub current: String,
     pub history: Vec<String>,
     pub editing: String,
+    pub search: String,
 }
 
 impl Default for AddressBar {
@@ -13,6 +14,7 @@ impl Default for AddressBar {
             current: String::new(),
             history: Vec::new(),
             editing: String::new(),
+            search: String::new(),
         }
     }
 }
@@ -35,6 +37,16 @@ impl AddressBar {
             editing: current.clone(),
             current,
             history,
+            search: String::new(),
+        }
+    }
+
+    pub fn search_value(&self) -> Option<String> {
+        let value = self.search.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_owned())
         }
     }
 
@@ -77,15 +89,23 @@ impl AddressBar {
                     }
                 });
 
-            // Free-text edit field
-            let resp = ui.add(
+                // Free-text edit field
+                let field_width = ((ui.available_width() - 90.0) / 2.0).max(120.0);
+
+                let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.editing)
-                    .desired_width(ui.available_width() - 90.0)
+                    .desired_width(field_width)
                     .hint_text("AET@host:port  |  http://...  |  /path/to/folder"),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 confirmed = true;
             }
+
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(field_width)
+                    .hint_text("Patient Name / ID"),
+            );
 
             if ui.button("🔍 Connect").clicked() {
                 confirmed = true;

@@ -1,6 +1,6 @@
 //! DICOMweb backend using QIDO-RS for queries and WADO-RS for retrieval.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,27 +73,66 @@ impl DicomBackend for DicomwebBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        let mut params: Vec<(String, String)> = Vec::new();
-        if let Some(v) = &query.patient_name {
-            params.push(("PatientName".to_owned(), v.clone()));
-        }
-        if let Some(v) = &query.patient_id {
-            params.push(("PatientID".to_owned(), v.clone()));
-        }
+        let mut common_params: Vec<(String, String)> = Vec::new();
         if let Some(v) = query.date_range() {
-            params.push(("StudyDate".to_owned(), v));
+            common_params.push(("StudyDate".to_owned(), v));
         }
         if let Some(v) = &query.modality {
-            params.push(("ModalitiesInStudy".to_owned(), v.clone()));
+            common_params.push(("ModalitiesInStudy".to_owned(), v.clone()));
         }
         if let Some(v) = &query.accession_number {
-            params.push(("AccessionNumber".to_owned(), v.clone()));
+            common_params.push(("AccessionNumber".to_owned(), v.clone()));
         }
         if let Some(v) = &query.study_description {
-            params.push(("StudyDescription".to_owned(), v.clone()));
+            common_params.push(("StudyDescription".to_owned(), v.clone()));
         }
 
-        let datasets = self.send_json_query("studies", &params)?;
+        let name_term = query
+            .patient_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let id_term = query
+            .patient_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        // Some servers do not support combining PatientName and PatientID as
+        // an AND query for broad searches, so run them as separate calls.
+        let query_terms: Vec<(String, String)> = match (name_term, id_term) {
+            (Some(name), Some(id)) => vec![
+                ("PatientName".to_owned(), name),
+                ("PatientID".to_owned(), id),
+            ],
+            (Some(term), None) => vec![
+                ("PatientName".to_owned(), term.clone()),
+                ("PatientID".to_owned(), term),
+            ],
+            (None, Some(id)) => vec![("PatientID".to_owned(), id)],
+            (None, None) => Vec::new(),
+        };
+
+        let mut datasets: Vec<Value> = Vec::new();
+        let mut seen_study_uids: HashSet<String> = HashSet::new();
+
+        if query_terms.is_empty() {
+            datasets = self.send_json_query("studies", &common_params)?;
+        } else {
+            for (key, value) in query_terms {
+                let mut params = common_params.clone();
+                params.push((key, value));
+
+                for ds in self.send_json_query("studies", &params)? {
+                    let study_uid = get_tag_str(&ds, "0020000D");
+                    if study_uid.is_empty() || seen_study_uids.insert(study_uid) {
+                        datasets.push(ds);
+                    }
+                }
+            }
+        }
 
         let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
 
