@@ -33,6 +33,8 @@ pub struct SeriesViewer {
     frames: Vec<RawFrame>,
     /// Cached GPU textures, parallel to `frames`.  None = needs (re)creation.
     textures: Vec<Option<TextureHandle>>,
+    /// Index of the currently displayed frame.
+    pub current_frame: usize,
     pub window_center: f64,
     pub window_width: f64,
     pub error: Option<String>,
@@ -43,6 +45,7 @@ impl SeriesViewer {
         Self {
             frames: Vec::new(),
             textures: Vec::new(),
+            current_frame: 0,
             window_center,
             window_width,
             error: None,
@@ -103,51 +106,68 @@ impl SeriesViewer {
             return;
         }
 
+        let n = self.frames.len();
+        // Clamp in case frames were removed.
+        if self.current_frame >= n {
+            self.current_frame = n - 1;
+        }
+
+        // Frame navigation via scroll wheel — check pointer is within this
+        // panel without allocating any space.
+        let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
+        if ui.rect_contains_pointer(ui.max_rect()) && scroll_delta != 0.0 {
+            if scroll_delta < 0.0 && self.current_frame + 1 < n {
+                self.current_frame += 1;
+            } else if scroll_delta > 0.0 && self.current_frame > 0 {
+                self.current_frame -= 1;
+            }
+        }
+
+        // Frame counter label.
+        ui.horizontal(|ui| {
+            if ui.button("◀").clicked() && self.current_frame > 0 {
+                self.current_frame -= 1;
+            }
+            ui.label(format!("{} / {}", self.current_frame + 1, n));
+            if ui.button("▶").clicked() && self.current_frame + 1 < n {
+                self.current_frame += 1;
+            }
+        });
+        ui.separator();
+
+        let i = self.current_frame;
         let wc = self.window_center;
         let ww = self.window_width;
 
-        egui::ScrollArea::vertical()
-            .id_salt("series_viewer_scroll")
-            .show(ui, |ui| {
-                let available_width = ui.available_width();
-                for i in 0..self.frames.len() {
-                    let (rows, cols) = frame_dims(&self.frames[i]);
-                    let scale = if cols > 0 {
-                        (available_width / cols as f32).min(4.0)
-                    } else {
-                        1.0
-                    };
-                    let display_size =
-                        egui::Vec2::new(cols as f32 * scale, rows as f32 * scale);
+        // Lazily create or recreate texture.
+        if self.textures[i].is_none() {
+            let img = frame_to_color_image(&self.frames[i], wc, ww);
+            self.textures[i] = Some(ui.ctx().load_texture(
+                format!("series_frame_{i}"),
+                img,
+                TextureOptions::default(),
+            ));
+        }
 
-                    let (rect, _resp) =
-                        ui.allocate_exact_size(display_size, egui::Sense::hover());
-
-                    if ui.is_rect_visible(rect) {
-                        // Lazily create or recreate texture when visible
-                        if self.textures[i].is_none() {
-                            let img = frame_to_color_image(&self.frames[i], wc, ww);
-                            self.textures[i] = Some(ui.ctx().load_texture(
-                                format!("series_frame_{i}"),
-                                img,
-                                TextureOptions::default(),
-                            ));
-                        }
-                        if let Some(tex) = &self.textures[i] {
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                egui::Rect::from_min_max(
-                                    egui::Pos2::ZERO,
-                                    egui::Pos2::new(1.0, 1.0),
-                                ),
-                                Color32::WHITE,
-                            );
-                        }
-                    }
-                    ui.add_space(2.0);
-                }
-            });
+        if let Some(tex) = &self.textures[i] {
+            let (rows, cols) = frame_dims(&self.frames[i]);
+            let available = ui.available_size();
+            let scale = if cols > 0 && rows > 0 {
+                (available.x / cols as f32)
+                    .min(available.y / rows as f32)
+                    .min(4.0)
+            } else {
+                1.0
+            };
+            let display_size = egui::Vec2::new(cols as f32 * scale, rows as f32 * scale);
+            let (rect, _resp) = ui.allocate_exact_size(display_size, egui::Sense::hover());
+            ui.painter().image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 }
 

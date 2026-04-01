@@ -27,6 +27,10 @@ use egui_extras;
 // ---------------------------------------------------------------------------
 
 enum TaskResult {
+    /// Initial patient/study list loaded from the backend.
+    PatientsLoaded {
+        result: Result<Vec<Patient>, BackendError>,
+    },
     SeriesLoaded {
         pi: usize,
         si: usize,
@@ -124,6 +128,9 @@ pub struct DicomBrowserApp {
     task_rx: Receiver<TaskResult>,
     task_tx: mpsc::Sender<TaskResult>,
 
+    // True while the initial patient/study query is in flight
+    loading_patients: bool,
+
     // Status bar message
     status: String,
 }
@@ -179,6 +186,7 @@ impl DicomBrowserApp {
             active_tab: 0,
             task_rx,
             task_tx,
+            loading_patients: false,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {
@@ -232,21 +240,24 @@ impl DicomBrowserApp {
             return;
         };
 
-        match backend.query_studies(&StudyQuery::default()) {
-            Ok(patients) => {
-                self.patients = patients;
-                self.tree_state = TreeViewState::from_patients(&self.patients);
-                self.selection = TreeSelection::default();
-                self.status = format!(
-                    "Connected: {}  ({} patients)",
-                    self.address_bar.current,
-                    self.patients.len()
-                );
-            }
-            Err(e) => {
-                self.status = format!("Error: {e}");
-            }
+        if self.loading_patients {
+            return; // query already in flight
         }
+
+        self.patients = Vec::new();
+        self.tree_state = TreeViewState::from_patients(&self.patients);
+        self.selection = TreeSelection::default();
+        self.loading_patients = true;
+        self.status = "Querying…".to_owned();
+
+        let tx = self.task_tx.clone();
+        let backend = Arc::clone(backend);
+        // The spinner in the tree area calls request_repaint() every frame, so
+        // the channel will be drained promptly once the query result arrives.
+        std::thread::spawn(move || {
+            let result = backend.query_studies(&StudyQuery::default());
+            let _ = tx.send(TaskResult::PatientsLoaded { result });
+        });
     }
 }
 
@@ -257,6 +268,24 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         while let Ok(result) = self.task_rx.try_recv() {
             match result {
+                TaskResult::PatientsLoaded { result } => {
+                    self.loading_patients = false;
+                    match result {
+                        Ok(patients) => {
+                            self.patients = patients;
+                            self.tree_state = TreeViewState::from_patients(&self.patients);
+                            self.selection = TreeSelection::default();
+                            self.status = format!(
+                                "Connected: {}  ({} patients)",
+                                self.address_bar.current,
+                                self.patients.len()
+                            );
+                        }
+                        Err(e) => {
+                            self.status = format!("Error: {e}");
+                        }
+                    }
+                }
                 TaskResult::SeriesLoaded { pi, si, result } => {
                     match result {
                         Ok(series) => {
@@ -457,6 +486,10 @@ impl eframe::App for DicomBrowserApp {
                 });
                 ui.separator();
 
+                if self.loading_patients {
+                    show_loading_spinner(ui, "Querying patients…");
+                    ui.ctx().request_repaint();
+                }
                 let actions = tree_view::show_tree(
                     ui,
                     &self.patients,
