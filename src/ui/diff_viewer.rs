@@ -7,6 +7,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::dicom_file::{AttrNode, DicomFileState, NodeValue};
 
+const VALUE_PREVIEW_MAX_CHARS: usize = 50;
+
 #[derive(Clone)]
 struct AttrValue {
     name: String,
@@ -168,6 +170,7 @@ impl DicomDiffViewer {
                                 row.left.as_ref().map(|v| v.name.as_str()),
                                 per_side_status(row.name_status, row.left.is_some()),
                                 false,
+                                None,
                             );
                         });
                         table_row.col(|ui| {
@@ -176,6 +179,7 @@ impl DicomDiffViewer {
                                 row.left.as_ref().map(|v| v.vr.as_str()),
                                 per_side_status(row.vr_status, row.left.is_some()),
                                 true,
+                                None,
                             );
                         });
                         table_row.col(|ui| {
@@ -184,6 +188,7 @@ impl DicomDiffViewer {
                                 row.left.as_ref().map(|v| v.vm.as_str()),
                                 per_side_status(row.vm_status, row.left.is_some()),
                                 true,
+                                None,
                             );
                         });
                         table_row.col(|ui| {
@@ -192,6 +197,7 @@ impl DicomDiffViewer {
                                 row.left.as_ref().map(|v| v.value.as_str()),
                                 per_side_status(row.value_status, row.left.is_some()),
                                 true,
+                                Some(VALUE_PREVIEW_MAX_CHARS),
                             );
                         });
                         table_row.col(|ui| {
@@ -200,6 +206,7 @@ impl DicomDiffViewer {
                                 row.right.as_ref().map(|v| v.name.as_str()),
                                 per_side_status(row.name_status, row.right.is_some()),
                                 false,
+                                None,
                             );
                         });
                         table_row.col(|ui| {
@@ -208,6 +215,7 @@ impl DicomDiffViewer {
                                 row.right.as_ref().map(|v| v.vr.as_str()),
                                 per_side_status(row.vr_status, row.right.is_some()),
                                 true,
+                                None,
                             );
                         });
                         table_row.col(|ui| {
@@ -216,6 +224,7 @@ impl DicomDiffViewer {
                                 row.right.as_ref().map(|v| v.vm.as_str()),
                                 per_side_status(row.vm_status, row.right.is_some()),
                                 true,
+                                None,
                             );
                         });
                         table_row.col(|ui| {
@@ -224,6 +233,7 @@ impl DicomDiffViewer {
                                 row.right.as_ref().map(|v| v.value.as_str()),
                                 per_side_status(row.value_status, row.right.is_some()),
                                 true,
+                                Some(VALUE_PREVIEW_MAX_CHARS),
                             );
                         });
                     });
@@ -274,8 +284,19 @@ fn is_expected_difference(tag: Tag) -> bool {
     )
 }
 
-fn cell_label(ui: &mut egui::Ui, value: Option<&str>, status: FieldStatus, monospace: bool) {
-    let text = value.unwrap_or("-");
+fn cell_label(
+    ui: &mut egui::Ui,
+    value: Option<&str>,
+    status: FieldStatus,
+    monospace: bool,
+    max_chars: Option<usize>,
+) {
+    let full_text = value.unwrap_or("-");
+    let (text, truncated) = if let Some(limit) = max_chars {
+        truncate_preview(full_text, limit)
+    } else {
+        (full_text.to_owned(), false)
+    };
     let dark_mode = ui.visuals().dark_mode;
     let (text_color, bg_color) = match status {
         FieldStatus::Same => (ui.visuals().text_color(), Color32::TRANSPARENT),
@@ -302,11 +323,24 @@ fn cell_label(ui: &mut egui::Ui, value: Option<&str>, status: FieldStatus, monos
         }
     };
 
-    let mut rich = RichText::new(text).small().color(text_color).background_color(bg_color);
+    let mut rich = RichText::new(&text).small().color(text_color).background_color(bg_color);
     if monospace {
         rich = rich.monospace();
     }
-    ui.label(rich);
+    let resp = ui.label(rich);
+    if truncated {
+        resp.on_hover_text(full_text);
+    }
+}
+
+fn truncate_preview(value: &str, max_chars: usize) -> (String, bool) {
+    let mut iter = value.chars();
+    let preview: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        (format!("{preview}..."), true)
+    } else {
+        (preview, false)
+    }
 }
 
 fn per_side_status(shared: FieldStatus, present: bool) -> FieldStatus {
