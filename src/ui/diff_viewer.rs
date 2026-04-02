@@ -122,10 +122,10 @@ impl DicomDiffViewer {
             .column(Column::initial(110.0).at_least(95.0))
             .column(Column::initial(150.0).at_least(120.0))
             .column(Column::initial(52.0).at_least(40.0))
+            .column(Column::initial(4.0).at_least(4.0).at_most(4.0))
             .column(Column::initial(42.0).at_least(36.0))
             .column(Column::remainder().at_least(160.0))
-            .column(Column::initial(150.0).at_least(120.0))
-            .column(Column::initial(52.0).at_least(40.0))
+            .column(Column::initial(4.0).at_least(4.0).at_most(4.0))
             .column(Column::initial(42.0).at_least(36.0))
             .column(Column::remainder().at_least(160.0))
             .header(22.0, |mut header| {
@@ -133,10 +133,13 @@ impl DicomDiffViewer {
                     ui.strong("Tag");
                 });
                 header.col(|ui| {
-                    ui.strong("Name A");
+                    ui.strong("Name");
                 });
                 header.col(|ui| {
-                    ui.strong("VR A");
+                    ui.strong("VR");
+                });
+                header.col(|ui| {
+                    separator_cell(ui);
                 });
                 header.col(|ui| {
                     ui.strong("VM A");
@@ -145,10 +148,7 @@ impl DicomDiffViewer {
                     ui.strong("Value A");
                 });
                 header.col(|ui| {
-                    ui.strong("Name B");
-                });
-                header.col(|ui| {
-                    ui.strong("VR B");
+                    separator_cell(ui);
                 });
                 header.col(|ui| {
                     ui.strong("VM B");
@@ -160,6 +160,7 @@ impl DicomDiffViewer {
             .body(|mut body| {
                 for row in &self.rows {
                     body.row(20.0, |mut table_row| {
+                        let shared = row.left.as_ref().or(row.right.as_ref());
                         table_row.col(|ui| {
                             let text = format!("({:04X},{:04X})", row.tag.group(), row.tag.element());
                             ui.label(RichText::new(text).monospace().small());
@@ -167,8 +168,8 @@ impl DicomDiffViewer {
                         table_row.col(|ui| {
                             cell_label(
                                 ui,
-                                row.left.as_ref().map(|v| v.name.as_str()),
-                                per_side_status(row.name_status, row.left.is_some()),
+                                shared.map(|v| v.name.as_str()),
+                                shared_status(row.name_status),
                                 false,
                                 None,
                             );
@@ -176,11 +177,14 @@ impl DicomDiffViewer {
                         table_row.col(|ui| {
                             cell_label(
                                 ui,
-                                row.left.as_ref().map(|v| v.vr.as_str()),
-                                per_side_status(row.vr_status, row.left.is_some()),
+                                shared.map(|v| v.vr.as_str()),
+                                shared_status(row.vr_status),
                                 true,
                                 None,
                             );
+                        });
+                        table_row.col(|ui| {
+                            separator_cell(ui);
                         });
                         table_row.col(|ui| {
                             cell_label(
@@ -201,22 +205,7 @@ impl DicomDiffViewer {
                             );
                         });
                         table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                row.right.as_ref().map(|v| v.name.as_str()),
-                                per_side_status(row.name_status, row.right.is_some()),
-                                false,
-                                None,
-                            );
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                row.right.as_ref().map(|v| v.vr.as_str()),
-                                per_side_status(row.vr_status, row.right.is_some()),
-                                true,
-                                None,
-                            );
+                            separator_cell(ui);
                         });
                         table_row.col(|ui| {
                             cell_label(
@@ -351,4 +340,22 @@ fn per_side_status(shared: FieldStatus, present: bool) -> FieldStatus {
     } else {
         shared
     }
+}
+
+fn shared_status(status: FieldStatus) -> FieldStatus {
+    if status == FieldStatus::Missing {
+        FieldStatus::Same
+    } else {
+        status
+    }
+}
+
+fn separator_cell(ui: &mut egui::Ui) {
+    let color = if ui.visuals().dark_mode {
+        Color32::from_gray(78)
+    } else {
+        Color32::from_gray(185)
+    };
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, color);
 }
