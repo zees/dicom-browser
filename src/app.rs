@@ -1058,50 +1058,45 @@ fn decode_series_frames(
     }
     drop(job_tx);
 
-    // Consumer: decode in-order as soon as paths are available.
+    // Consumer: decode as soon as each retrieval completes.
+    // We intentionally allow temporary out-of-order display during loading
+    // to avoid head-of-line blocking stalls.
     let mut retrieved_count = 0usize;
-    let mut pending_paths: std::collections::BTreeMap<usize, std::path::PathBuf> =
-        std::collections::BTreeMap::new();
-    let mut next_decode_idx = 0usize;
+    let mut decoded_instances = 0usize;
     let mut wl_sent = false;
     let mut window_center: Option<f64> = None;
     let mut window_width: Option<f64> = None;
 
-    while next_decode_idx < total_instances {
-        if !pending_paths.contains_key(&next_decode_idx) {
-            let (idx, retrieved) = match path_rx.recv() {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            match retrieved {
-                Ok(path) => {
-                    retrieved_count += 1;
-                    if !is_multiframe {
-                        let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
-                            tab_idx,
-                            retrieved: retrieved_count,
-                            total: total_instances,
-                        });
-                        ctx.request_repaint();
-                    }
-                    pending_paths.insert(idx, path);
-                }
-                Err(err) => {
-                    let _ = tx.send(TaskResult::SeriesViewerError {
+    while decoded_instances < total_instances {
+        let (_idx, retrieved) = match path_rx.recv() {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+
+        let path = match retrieved {
+            Ok(path) => {
+                retrieved_count += 1;
+                if !is_multiframe {
+                    let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                         tab_idx,
-                        error: err,
+                        retrieved: retrieved_count,
+                        total: total_instances,
                     });
                     ctx.request_repaint();
-                    return;
                 }
+                path
             }
-            continue;
-        }
-
-        let Some(path) = pending_paths.remove(&next_decode_idx) else {
-            continue;
+            Err(err) => {
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: err,
+                });
+                ctx.request_repaint();
+                return;
+            }
         };
-        next_decode_idx += 1;
+
+        decoded_instances += 1;
 
         let obj = match dicom_open_file(&path) {
             Ok(o) => o,
