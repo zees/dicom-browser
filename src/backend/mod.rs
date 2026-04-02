@@ -152,6 +152,22 @@ pub trait DicomBackend: Send + Sync {
     /// Returns series with `load_state = NotLoaded`; instances are empty.
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError>;
 
+    /// Stream Study Root C-FIND SERIES level results incrementally.
+    ///
+    /// Default implementation falls back to `query_series` and emits all
+    /// results in one batch for backends without native streaming support.
+    fn query_series_stream(
+        &self,
+        study_instance_uid: &str,
+        on_series: &mut dyn FnMut(Series),
+    ) -> Result<(), BackendError> {
+        let all = self.query_series(study_instance_uid)?;
+        for series in all {
+            on_series(series);
+        }
+        Ok(())
+    }
+
     /// Study Root C-FIND at IMAGE level for a given Study + Series Instance UID.
     fn query_instances(
         &self,

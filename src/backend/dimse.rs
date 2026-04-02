@@ -171,6 +171,16 @@ impl DicomBackend for DimseBackend {
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
+        let mut series: Vec<Series> = Vec::new();
+        self.query_series_stream(study_instance_uid, &mut |s| series.push(s))?;
+        Ok(series)
+    }
+
+    fn query_series_stream(
+        &self,
+        study_instance_uid: &str,
+        on_series: &mut dyn FnMut(Series),
+    ) -> Result<(), BackendError> {
         let id_obj = InMemDicomObject::from_element_iter([
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES"),
             DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
@@ -181,10 +191,8 @@ impl DicomBackend for DimseBackend {
             DataElement::new(tags::NUMBER_OF_SERIES_RELATED_INSTANCES, VR::IS, ""),
         ]);
 
-        let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
-        let series = datasets
-            .into_iter()
-            .map(|ds| Series {
+        self.do_cfind_stream(STUDY_ROOT_FIND, id_obj, &mut |ds| {
+            on_series(Series {
                 series_instance_uid: get_str(&ds, tags::SERIES_INSTANCE_UID),
                 series_number: get_str(&ds, tags::SERIES_NUMBER),
                 modality: get_str(&ds, tags::MODALITY),
@@ -192,9 +200,8 @@ impl DicomBackend for DimseBackend {
                 instances: Vec::new(),
                 attributes: collect_attributes(&ds),
                 load_state: LoadState::NotLoaded,
-            })
-            .collect();
-        Ok(series)
+            });
+        })
     }
 
     fn query_instances(
@@ -249,15 +256,28 @@ impl DimseBackend {
         sop_class_uid: &str,
         identifier: InMemDicomObject,
     ) -> Result<Vec<InMemDicomObject>, BackendError> {
-        let timeout = Duration::from_secs(self.config.response_timeout_secs);
+        let mut results = Vec::new();
+        self.do_cfind_stream(sop_class_uid, identifier, &mut |obj| results.push(obj))?;
+        Ok(results)
+    }
 
+    /// Establish an association and run a C-FIND query, streaming each Pending
+    /// identifier dataset immediately to `on_dataset`.
+    fn do_cfind_stream(
+        &self,
+        sop_class_uid: &str,
+        identifier: InMemDicomObject,
+        on_dataset: &mut dyn FnMut(InMemDicomObject),
+    ) -> Result<(), BackendError> {
+        let timeout = Duration::from_secs(self.config.response_timeout_secs);
+        let connect_address = normalize_dimse_connect_address(&self.address);
         let mut assoc = ClientAssociationOptions::new()
             .calling_ae_title(self.config.calling_ae_title.as_str())
             .with_abstract_syntax(sop_class_uid)
             .max_pdu_length(self.config.max_pdu_length)
             .read_timeout(timeout)
             .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
-            .establish_with(&self.address)
+            .establish_with(&connect_address)
             .map_err(|e| BackendError(format!("C-FIND association failed: {e}")))?;
 
         let pc = assoc
@@ -268,7 +288,6 @@ impl DimseBackend {
 
         // Encode the query identifier in the negotiated transfer syntax.
         let id_bytes = encode_dataset(&identifier, &pc.transfer_syntax)?;
-
         // Send C-FIND-RQ command + identifier in a single P-DATA-TF PDU
         // so they go out in one TCP write and avoid a Nagle algorithm delay.
         assoc
@@ -290,8 +309,6 @@ impl DimseBackend {
             })
             .map_err(|e| BackendError(format!("Send C-FIND-RQ: {e}")))?;
 
-        // Collect all Pending identifier datasets.
-        let mut results = Vec::new();
         'recv: loop {
             match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
                 Pdu::PData { data } => {
@@ -299,7 +316,7 @@ impl DimseBackend {
                     if let Some((_, cmd_bytes)) = cmd_pdv {
                         let (status, has_dataset) = parse_status(&cmd_bytes)?;
                         match status {
-                            0x0000 => break 'recv, // Final success response.
+                            0x0000 => break 'recv,
                             0xFF00 | 0xFF01 => {
                                 // Pending — the identifier follows.
                                 let id_data = match data_pdv {
@@ -308,7 +325,7 @@ impl DimseBackend {
                                     None => continue 'recv,
                                 };
                                 match decode_dataset(&id_data, &pc.transfer_syntax) {
-                                    Ok(obj) => results.push(obj),
+                                    Ok(obj) => on_dataset(obj),
                                     Err(e) => {
                                         eprintln!("Warning: C-FIND result parse error: {e}");
                                     }
@@ -328,7 +345,7 @@ impl DimseBackend {
         }
 
         let _ = assoc.release();
-        Ok(results)
+        Ok(())
     }
 
     /// Perform a C-GET to retrieve one SOP instance. Returns a temp DICOM file path.
@@ -340,6 +357,7 @@ impl DimseBackend {
         sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
         let timeout = Duration::from_secs(self.config.response_timeout_secs);
+        let connect_address = normalize_dimse_connect_address(&self.address);
 
         // Propose Study Root C-GET + common storage SOP classes for sub-ops.
         let mut opts = ClientAssociationOptions::new()
@@ -357,7 +375,7 @@ impl DimseBackend {
         }
 
         let mut assoc = opts
-            .establish_with(&self.address)
+            .establish_with(&connect_address)
             .map_err(|e| BackendError(format!("C-GET association failed: {e}")))?;
 
         // Find the presentation context for the C-GET service.
@@ -493,6 +511,26 @@ impl DimseBackend {
         // OS-level TCP delay on Windows. Sending A-ABORT avoids that entirely.
         let _ = assoc.abort();
         temp_path.ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
+    }
+}
+
+fn normalize_dimse_connect_address(addr: &str) -> String {
+    let Some((aet, host_port)) = addr.split_once('@') else {
+        return addr.to_owned();
+    };
+
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+
+    if host.eq_ignore_ascii_case("localhost") {
+        match port {
+            Some(p) if !p.is_empty() => format!("{aet}@127.0.0.1:{p}"),
+            _ => format!("{aet}@127.0.0.1"),
+        }
+    } else {
+        addr.to_owned()
     }
 }
 

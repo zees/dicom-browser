@@ -33,6 +33,8 @@ pub struct SeriesViewer {
     frames: Vec<RawFrame>,
     /// Cached GPU textures, parallel to `frames`.  None = needs (re)creation.
     textures: Vec<Option<TextureHandle>>,
+    /// Stable frame order key: (instance_order, frame_in_instance).
+    frame_order: Vec<(usize, usize)>,
     /// Index of the currently displayed frame.
     pub current_frame: usize,
     pub window_center: f64,
@@ -45,6 +47,7 @@ impl SeriesViewer {
         Self {
             frames: Vec::new(),
             textures: Vec::new(),
+            frame_order: Vec::new(),
             current_frame: 0,
             window_center,
             window_width,
@@ -52,9 +55,55 @@ impl SeriesViewer {
         }
     }
 
-    pub fn add_frame(&mut self, frame: RawFrame) {
+    pub fn add_frame_with_order(
+        &mut self,
+        frame: RawFrame,
+        instance_order: usize,
+        frame_in_instance: usize,
+    ) {
         self.frames.push(frame);
         self.textures.push(None);
+        self.frame_order.push((instance_order, frame_in_instance));
+    }
+
+    pub fn sort_frames_by_order(&mut self) {
+        if self.frames.len() < 2 || self.frame_order.len() != self.frames.len() {
+            return;
+        }
+
+        let current_key = self
+            .frame_order
+            .get(self.current_frame)
+            .copied()
+            .unwrap_or((0, 0));
+
+        let mut combined: Vec<(RawFrame, Option<TextureHandle>, (usize, usize))> = self
+            .frames
+            .drain(..)
+            .zip(self.textures.drain(..))
+            .zip(self.frame_order.drain(..))
+            .map(|((f, t), o)| (f, t, o))
+            .collect();
+
+        combined.sort_by_key(|(_, _, order)| *order);
+
+        let mut frames = Vec::with_capacity(combined.len());
+        let mut textures = Vec::with_capacity(combined.len());
+        let mut order = Vec::with_capacity(combined.len());
+        for (f, t, o) in combined {
+            frames.push(f);
+            textures.push(t);
+            order.push(o);
+        }
+        self.frames = frames;
+        self.textures = textures;
+        self.frame_order = order;
+
+        self.current_frame = self
+            .frame_order
+            .iter()
+            .position(|k| *k == current_key)
+            .unwrap_or_else(|| self.current_frame.min(self.frames.len().saturating_sub(1)));
     }
 
     pub fn frame_count(&self) -> usize {
@@ -181,6 +230,7 @@ fn frame_dims(frame: &RawFrame) -> (u32, u32) {
         RawFrame::Rgb { rows, cols, .. } => (*rows, *cols),
     }
 }
+
 
 fn frame_to_color_image(frame: &RawFrame, wc: f64, ww: f64) -> ColorImage {
     match frame {

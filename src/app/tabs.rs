@@ -1,0 +1,223 @@
+use egui::{Color32, RichText};
+
+use super::types::{TabContent, ViewerTab};
+
+pub(super) fn show_instance_tabs(
+    tabs: &mut Vec<ViewerTab>,
+    active_tab: &mut usize,
+    ui: &mut egui::Ui,
+) {
+    if tabs.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new("Double-click an instance in the tree to view it here.")
+                    .italics()
+                    .color(Color32::GRAY),
+            );
+        });
+        return;
+    }
+
+    let mut close_idx: Option<usize> = None;
+    let mut clicked_tab: Option<usize> = None;
+
+    egui::Panel::left("instance_tab_bar")
+        .resizable(false)
+        .exact_size(100.0)
+        .show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("instance_tab_scroll")
+                .show(ui, |ui| {
+                    for (i, tab) in tabs.iter().enumerate() {
+                        let is_active = *active_tab == i;
+                        let loading = tab_is_loading(tab);
+                        ui.horizontal(|ui| {
+                            let close_resp = ui
+                                .add(egui::Button::new("✕").small())
+                                .on_hover_text("Close tab");
+                            if close_resp.clicked() {
+                                close_idx = Some(i);
+                            }
+                            if loading {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.label(&tab.label);
+                            } else {
+                                let hover = tab_hover_text(tab);
+                                let label_resp = ui
+                                    .selectable_label(is_active, &tab.label)
+                                    .on_hover_text(hover);
+                                if label_resp.clicked() {
+                                    clicked_tab = Some(i);
+                                }
+                            }
+                        });
+                    }
+                });
+        });
+
+    egui::CentralPanel::default().show_inside(ui, |ui| {
+        if let Some(idx) = close_idx {
+            tabs.remove(idx);
+            if !tabs.is_empty() && *active_tab >= tabs.len() {
+                *active_tab = tabs.len() - 1;
+            }
+        }
+        if let Some(i) = clicked_tab {
+            *active_tab = i;
+        }
+        if let Some(tab) = tabs.get_mut(*active_tab) {
+            match &mut tab.content {
+                TabContent::Attribute { loading: true, .. } => {
+                    show_loading_spinner(ui, "Fetching instance...");
+                }
+                TabContent::Attribute { viewer, .. } => {
+                    viewer.show_inline(ui);
+                }
+                TabContent::Series {
+                    loading,
+                    viewer,
+                    total_frames,
+                    retrieved_instances,
+                    total_instances,
+                    ..
+                } => {
+                    let loaded = viewer.frame_count();
+                    let frame_total = *total_frames;
+                    let retrieve_total = *total_instances;
+                    let retrieved = *retrieved_instances;
+                    let has_retrieve_progress = *loading && retrieve_total > 0;
+                    let has_decode_progress = *loading && frame_total > 0;
+
+                    if *loading && loaded == 0 {
+                        ui.centered_and_justified(|ui| {
+                            ui.vertical_centered(|ui| {
+                                if has_retrieve_progress {
+                                    let progress = retrieved as f32 / retrieve_total as f32;
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .text(format!(
+                                                "Retrieving: {retrieved} / {retrieve_total} instances"
+                                            ))
+                                            .animate(true),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                if has_decode_progress {
+                                    let progress = loaded as f32 / frame_total as f32;
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .text(format!(
+                                                "Decoding: {loaded} / {frame_total} frames"
+                                            ))
+                                            .animate(true),
+                                    );
+                                }
+                                if !has_retrieve_progress && !has_decode_progress {
+                                    ui.add(egui::Spinner::new().size(32.0));
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("Retrieving and decoding series...")
+                                        .italics()
+                                        .color(egui::Color32::GRAY),
+                                );
+                            });
+                        });
+                        ui.ctx().request_repaint();
+                    } else {
+                        if *loading {
+                            if has_retrieve_progress {
+                                let progress = retrieved as f32 / retrieve_total as f32;
+                                ui.add(
+                                    egui::ProgressBar::new(progress)
+                                        .text(format!(
+                                            "Retrieving: {retrieved} / {retrieve_total} instances"
+                                        ))
+                                        .animate(true),
+                                );
+                            }
+                            if has_decode_progress {
+                                let progress = loaded as f32 / frame_total as f32;
+                                ui.add(
+                                    egui::ProgressBar::new(progress)
+                                        .text(format!("Decoding: {loaded} / {frame_total} frames"))
+                                        .animate(true),
+                                );
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        viewer.show(ui);
+                    }
+                }
+                TabContent::Diff {
+                    loading,
+                    viewer,
+                    error,
+                    ..
+                } => {
+                    if *loading {
+                        show_loading_spinner(ui, "Fetching files for DICOM diff...");
+                        ui.ctx().request_repaint();
+                    } else if let Some(err) = error {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(err.as_str())
+                                    .color(Color32::from_rgb(200, 80, 80))
+                                    .italics(),
+                            );
+                        });
+                    } else if let Some(viewer) = viewer {
+                        viewer.show(ui);
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("No diff data available")
+                                    .italics()
+                                    .color(Color32::GRAY),
+                            );
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn tab_is_loading(tab: &ViewerTab) -> bool {
+    match &tab.content {
+        TabContent::Attribute { loading, .. } => *loading,
+        TabContent::Series { loading, .. } => *loading,
+        TabContent::Diff { loading, .. } => *loading,
+    }
+}
+
+fn tab_hover_text(tab: &ViewerTab) -> String {
+    match &tab.content {
+        TabContent::Attribute { path, .. } => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        TabContent::Series { series_uid, .. } => series_uid.clone(),
+        TabContent::Diff {
+            left_sop_uid,
+            right_sop_uid,
+            ..
+        } => format!("{} vs {}", left_sop_uid, right_sop_uid),
+    }
+}
+
+pub(super) fn show_loading_spinner(ui: &mut egui::Ui, msg: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Spinner::new().size(32.0));
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .italics()
+                    .color(egui::Color32::GRAY),
+            );
+        });
+    });
+}

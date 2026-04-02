@@ -1,0 +1,130 @@
+use crate::backend::{BackendError, Instance, Patient, Series};
+use crate::ui::{
+    attribute_editor::AttributeEditorDialog,
+    diff_viewer::DicomDiffViewer,
+    series_viewer::{RawFrame, SeriesViewer},
+};
+
+pub(super) enum TaskResult {
+    /// Initial patient/study list loaded from the backend.
+    PatientsLoaded {
+        result: Result<Vec<Patient>, BackendError>,
+    },
+    SeriesStreamItem {
+        pi: usize,
+        si: usize,
+        series: Series,
+    },
+    SeriesStreamDone {
+        pi: usize,
+        si: usize,
+        result: Result<(), BackendError>,
+    },
+    InstancesLoaded {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        result: Result<Vec<Instance>, BackendError>,
+    },
+    InstanceFileReady {
+        tab_idx: usize,
+        series_desc: String,
+        inst_num: String,
+        result: Result<std::path::PathBuf, BackendError>,
+    },
+    /// Initial window/level determined for a series viewer tab.
+    SeriesViewerWl {
+        tab_idx: usize,
+        wc: f64,
+        ww: f64,
+    },
+    /// One decoded frame ready to append to the series viewer.
+    SeriesViewerFrame {
+        tab_idx: usize,
+        instance_order: usize,
+        frame_in_instance: usize,
+        frame: RawFrame,
+    },
+    /// Pixel data absent or decode failed.
+    SeriesViewerError {
+        tab_idx: usize,
+        error: String,
+    },
+    /// Total number of frames expected for a series viewer tab.
+    SeriesViewerTotal {
+        tab_idx: usize,
+        total: usize,
+    },
+    /// Progress of DICOM instance retrieval for a series viewer tab.
+    SeriesViewerRetrieveProgress {
+        tab_idx: usize,
+        retrieved: usize,
+        total: usize,
+    },
+    /// All frames have been sent; series viewer is complete.
+    SeriesViewerDone {
+        tab_idx: usize,
+    },
+    /// Two DICOM files are ready to load into the diff viewer.
+    DiffViewerReady {
+        tab_idx: usize,
+        left_path: std::path::PathBuf,
+        right_path: std::path::PathBuf,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Clone)]
+pub(super) enum PendingNavigation {
+    Remote {
+        study_uid: Option<String>,
+        series_uid: Option<String>,
+        sop_uid: Option<String>,
+    },
+}
+
+pub(super) enum TabContent {
+    Attribute {
+        /// SOP Instance UID - used for deduplication.
+        sop_uid: String,
+        /// The downloaded file path (empty while loading).
+        path: std::path::PathBuf,
+        viewer: AttributeEditorDialog,
+        loading: bool,
+    },
+    Series {
+        /// Series Instance UID - used for deduplication.
+        series_uid: String,
+        viewer: SeriesViewer,
+        /// Still fetching/decoding frames.
+        loading: bool,
+        /// Total expected frame count (0 = unknown).
+        total_frames: usize,
+        /// Number of DICOM instances retrieved so far.
+        retrieved_instances: usize,
+        /// Total number of DICOM instances to retrieve.
+        total_instances: usize,
+    },
+    Diff {
+        left_sop_uid: String,
+        right_sop_uid: String,
+        viewer: Option<DicomDiffViewer>,
+        loading: bool,
+        error: Option<String>,
+    },
+}
+
+pub(super) struct ViewerTab {
+    /// Short display label shown on the tab strip.
+    pub label: String,
+    pub content: TabContent,
+}
+
+#[derive(Clone)]
+pub(super) struct DiffSelection {
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+    pub label: String,
+}

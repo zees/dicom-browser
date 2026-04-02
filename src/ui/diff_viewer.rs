@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use dicom_core::Tag;
@@ -33,6 +32,8 @@ struct DiffRow {
     vr_status: FieldStatus,
     vm_status: FieldStatus,
     value_status: FieldStatus,
+    children: Vec<DiffRow>,
+    expanded: bool,
 }
 
 pub struct DicomDiffViewer {
@@ -41,61 +42,18 @@ pub struct DicomDiffViewer {
     rows: Vec<DiffRow>,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum NodeMatchKey {
+    Tag(Tag),
+    SequenceItem(usize),
+}
+
 impl DicomDiffViewer {
     pub fn from_files(left: impl AsRef<Path>, right: impl AsRef<Path>) -> Result<Self, String> {
         let left_state = DicomFileState::load(left.as_ref())?;
         let right_state = DicomFileState::load(right.as_ref())?;
 
-        let left_map = flatten_root_attributes(&left_state.tree);
-        let right_map = flatten_root_attributes(&right_state.tree);
-
-        let mut tags: Vec<Tag> = left_map
-            .keys()
-            .chain(right_map.keys())
-            .copied()
-            .collect();
-        tags.sort();
-        tags.dedup();
-
-        let mut rows = Vec::with_capacity(tags.len());
-        for tag in tags {
-            let left = left_map.get(&tag).cloned();
-            let right = right_map.get(&tag).cloned();
-            let expected = is_expected_difference(tag);
-
-            let (name_status, vr_status, vm_status, value_status) =
-                match (left.as_ref(), right.as_ref()) {
-                    (Some(l), Some(r)) => {
-                        let diff_kind = if expected {
-                            FieldStatus::ExpectedDifferent
-                        } else {
-                            FieldStatus::Different
-                        };
-                        (
-                            if l.name == r.name { FieldStatus::Same } else { diff_kind },
-                            if l.vr == r.vr { FieldStatus::Same } else { diff_kind },
-                            if l.vm == r.vm { FieldStatus::Same } else { diff_kind },
-                            if l.value == r.value { FieldStatus::Same } else { diff_kind },
-                        )
-                    }
-                    _ => (
-                        FieldStatus::Missing,
-                        FieldStatus::Missing,
-                        FieldStatus::Missing,
-                        FieldStatus::Missing,
-                    ),
-                };
-
-            rows.push(DiffRow {
-                tag,
-                left,
-                right,
-                name_status,
-                vr_status,
-                vm_status,
-                value_status,
-            });
-        }
+        let rows = merge_nodes(&left_state.tree, &right_state.tree);
 
         Ok(Self {
             left_path: left_state.path.to_string_lossy().into_owned(),
@@ -158,112 +116,217 @@ impl DicomDiffViewer {
                 });
             })
             .body(|mut body| {
-                for row in &self.rows {
-                    body.row(20.0, |mut table_row| {
-                        let shared = row.left.as_ref().or(row.right.as_ref());
-                        table_row.col(|ui| {
-                            let text = format!("({:04X},{:04X})", row.tag.group(), row.tag.element());
-                            ui.label(RichText::new(text).monospace().small());
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                shared.map(|v| v.name.as_str()),
-                                shared_status(row.name_status),
-                                false,
-                                None,
-                            );
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                shared.map(|v| v.vr.as_str()),
-                                shared_status(row.vr_status),
-                                true,
-                                None,
-                            );
-                        });
-                        table_row.col(|ui| {
-                            separator_cell(ui);
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                row.left.as_ref().map(|v| v.vm.as_str()),
-                                per_side_status(row.vm_status, row.left.is_some()),
-                                true,
-                                None,
-                            );
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                row.left.as_ref().map(|v| v.value.as_str()),
-                                per_side_status(row.value_status, row.left.is_some()),
-                                true,
-                                Some(VALUE_PREVIEW_MAX_CHARS),
-                            );
-                        });
-                        table_row.col(|ui| {
-                            separator_cell(ui);
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                row.right.as_ref().map(|v| v.vm.as_str()),
-                                per_side_status(row.vm_status, row.right.is_some()),
-                                true,
-                                None,
-                            );
-                        });
-                        table_row.col(|ui| {
-                            cell_label(
-                                ui,
-                                row.right.as_ref().map(|v| v.value.as_str()),
-                                per_side_status(row.value_status, row.right.is_some()),
-                                true,
-                                Some(VALUE_PREVIEW_MAX_CHARS),
-                            );
-                        });
-                    });
+                for row in &mut self.rows {
+                    show_row(&mut body, row, 0);
                 }
             });
     }
 }
 
-fn flatten_root_attributes(tree: &[AttrNode]) -> BTreeMap<Tag, AttrValue> {
-    tree.iter()
-        .map(|node| {
-            let (vr, vm, value) = match &node.value {
-                NodeValue::Primitive {
-                    vr,
-                    multiplicity,
-                    display,
-                } => (vr.clone(), multiplicity.to_string(), display.clone()),
-                NodeValue::Sequence { item_count } => (
-                    "SQ".to_owned(),
-                    "1".to_owned(),
-                    format!("<Sequence: {item_count} item(s)>")
-                ),
-                NodeValue::SequenceItem { .. } => (
-                    "SQ".to_owned(),
-                    "1".to_owned(),
-                    "<Sequence item>".to_owned(),
-                ),
-                NodeValue::Other { vr } => (vr.clone(), "-".to_owned(), "<Binary value>".to_owned()),
-            };
+fn merge_nodes(left: &[AttrNode], right: &[AttrNode]) -> Vec<DiffRow> {
+    let mut pairs: Vec<(Option<&AttrNode>, Option<&AttrNode>, NodeMatchKey)> = Vec::new();
+    let mut right_used = vec![false; right.len()];
 
-            (
-                node.tag,
-                AttrValue {
-                    name: node.keyword.clone(),
-                    vr,
-                    vm,
-                    value,
-                },
-            )
+    for left_node in left {
+        let key = node_key(left_node);
+        let mut match_idx: Option<usize> = None;
+        for (idx, right_node) in right.iter().enumerate() {
+            if !right_used[idx] && node_key(right_node) == key {
+                match_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = match_idx {
+            right_used[idx] = true;
+            pairs.push((Some(left_node), Some(&right[idx]), key));
+        } else {
+            pairs.push((Some(left_node), None, key));
+        }
+    }
+
+    for (idx, right_node) in right.iter().enumerate() {
+        if !right_used[idx] {
+            pairs.push((None, Some(right_node), node_key(right_node)));
+        }
+    }
+
+    pairs.sort_by_key(|(_, _, key)| *key);
+
+    pairs
+        .into_iter()
+        .map(|(left_node, right_node, _)| {
+            let tag = left_node
+                .map(|n| n.tag)
+                .or_else(|| right_node.map(|n| n.tag))
+                .unwrap_or(Tag(0, 0));
+            let left_attr = left_node.map(attr_value_from_node);
+            let right_attr = right_node.map(attr_value_from_node);
+            let expected = is_expected_difference(tag);
+
+            let (name_status, vr_status, vm_status, value_status) =
+                match (left_attr.as_ref(), right_attr.as_ref()) {
+                    (Some(l), Some(r)) => {
+                        let diff_kind = if expected {
+                            FieldStatus::ExpectedDifferent
+                        } else {
+                            FieldStatus::Different
+                        };
+                        (
+                            if l.name == r.name { FieldStatus::Same } else { diff_kind },
+                            if l.vr == r.vr { FieldStatus::Same } else { diff_kind },
+                            if l.vm == r.vm { FieldStatus::Same } else { diff_kind },
+                            if l.value == r.value { FieldStatus::Same } else { diff_kind },
+                        )
+                    }
+                    _ => (
+                        FieldStatus::Missing,
+                        FieldStatus::Missing,
+                        FieldStatus::Missing,
+                        FieldStatus::Missing,
+                    ),
+                };
+
+            let left_children: &[AttrNode] = left_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
+            let right_children: &[AttrNode] = right_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
+            let children = merge_nodes(left_children, right_children);
+
+            DiffRow {
+                tag,
+                left: left_attr,
+                right: right_attr,
+                name_status,
+                vr_status,
+                vm_status,
+                value_status,
+                expanded: false,
+                children,
+            }
         })
         .collect()
+}
+
+fn node_key(node: &AttrNode) -> NodeMatchKey {
+    match &node.value {
+        NodeValue::SequenceItem { index } => NodeMatchKey::SequenceItem(*index),
+        _ => NodeMatchKey::Tag(node.tag),
+    }
+}
+
+fn attr_value_from_node(node: &AttrNode) -> AttrValue {
+    let (vr, vm, value) = match &node.value {
+        NodeValue::Primitive {
+            vr,
+            multiplicity,
+            display,
+        } => (vr.clone(), multiplicity.to_string(), display.clone()),
+        NodeValue::Sequence { item_count } => (
+            "SQ".to_owned(),
+            "1".to_owned(),
+            format!("<Sequence: {item_count} item(s)>")
+        ),
+        NodeValue::SequenceItem { index } => (
+            "SQ".to_owned(),
+            "1".to_owned(),
+            format!("<Sequence item {}>", index + 1),
+        ),
+        NodeValue::Other { vr } => (vr.clone(), "-".to_owned(), "<Binary value>".to_owned()),
+    };
+
+    AttrValue {
+        name: node.keyword.clone(),
+        vr,
+        vm,
+        value,
+    }
+}
+
+fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usize) {
+    body.row(20.0, |mut table_row| {
+        let shared = row.left.as_ref().or(row.right.as_ref());
+        let has_children = !row.children.is_empty();
+
+        table_row.col(|ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 12.0);
+                if has_children {
+                    let symbol = if row.expanded { "▾" } else { "▸" };
+                    if ui.small_button(symbol).clicked() {
+                        row.expanded = !row.expanded;
+                    }
+                } else {
+                    ui.add_space(16.0);
+                }
+                let text = format!("({:04X},{:04X})", row.tag.group(), row.tag.element());
+                ui.label(RichText::new(text).monospace().small());
+            });
+        });
+        table_row.col(|ui| {
+            cell_label(
+                ui,
+                shared.map(|v| v.name.as_str()),
+                shared_status(row.name_status),
+                false,
+                None,
+            );
+        });
+        table_row.col(|ui| {
+            cell_label(
+                ui,
+                shared.map(|v| v.vr.as_str()),
+                shared_status(row.vr_status),
+                true,
+                None,
+            );
+        });
+        table_row.col(|ui| {
+            separator_cell(ui);
+        });
+        table_row.col(|ui| {
+            cell_label(
+                ui,
+                row.left.as_ref().map(|v| v.vm.as_str()),
+                per_side_status(row.vm_status, row.left.is_some()),
+                true,
+                None,
+            );
+        });
+        table_row.col(|ui| {
+            cell_label(
+                ui,
+                row.left.as_ref().map(|v| v.value.as_str()),
+                per_side_status(row.value_status, row.left.is_some()),
+                true,
+                Some(VALUE_PREVIEW_MAX_CHARS),
+            );
+        });
+        table_row.col(|ui| {
+            separator_cell(ui);
+        });
+        table_row.col(|ui| {
+            cell_label(
+                ui,
+                row.right.as_ref().map(|v| v.vm.as_str()),
+                per_side_status(row.vm_status, row.right.is_some()),
+                true,
+                None,
+            );
+        });
+        table_row.col(|ui| {
+            cell_label(
+                ui,
+                row.right.as_ref().map(|v| v.value.as_str()),
+                per_side_status(row.value_status, row.right.is_some()),
+                true,
+                Some(VALUE_PREVIEW_MAX_CHARS),
+            );
+        });
+    });
+
+    if row.expanded {
+        for child in &mut row.children {
+            show_row(body, child, depth + 1);
+        }
+    }
 }
 
 fn is_expected_difference(tag: Tag) -> bool {
