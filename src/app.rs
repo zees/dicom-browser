@@ -15,6 +15,7 @@ use crate::config::{self, Config, DimseConfig};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
+    diff_viewer::DicomDiffViewer,
     series_viewer::{compute_auto_window, RawFrame, SeriesViewer},
     sidebar,
     tree_view::{self, TreeAction, TreeSelection, TreeViewState},
@@ -77,6 +78,13 @@ enum TaskResult {
     SeriesViewerDone {
         tab_idx: usize,
     },
+    /// Two DICOM files are ready to load into the diff viewer.
+    DiffViewerReady {
+        tab_idx: usize,
+        left_path: std::path::PathBuf,
+        right_path: std::path::PathBuf,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Clone)]
@@ -114,12 +122,28 @@ enum TabContent {
         /// Total number of DICOM instances to retrieve.
         total_instances: usize,
     },
+    Diff {
+        left_sop_uid: String,
+        right_sop_uid: String,
+        viewer: Option<DicomDiffViewer>,
+        loading: bool,
+        error: Option<String>,
+    },
 }
 
 struct ViewerTab {
     /// Short display label shown on the tab strip.
     label: String,
     content: TabContent,
+}
+
+#[derive(Clone)]
+struct DiffSelection {
+    study_uid: String,
+    series_uid: String,
+    sop_uid: String,
+    sop_class_uid: String,
+    label: String,
 }
 
 pub struct DicomBrowserApp {
@@ -165,6 +189,9 @@ pub struct DicomBrowserApp {
 
     // Deferred navigation extracted from an address with /study.../series.../instance...
     pending_navigation: Option<PendingNavigation>,
+
+    // Base instance chosen as File A for DICOM diffing.
+    diff_base: Option<DiffSelection>,
 }
 
 impl DicomBrowserApp {
@@ -240,6 +267,7 @@ impl DicomBrowserApp {
                 "Ready - enter an address and connect".to_owned()
             },
             pending_navigation: None,
+            diff_base: None,
         };
 
         if show_browser && !app.address_bar.current.is_empty() {
@@ -413,6 +441,210 @@ impl DicomBrowserApp {
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_instance_viewer = true;
         self.show_query_attrs = false;
+    }
+
+    fn make_diff_selection(&self, pi: usize, si: usize, ri: usize, ii: usize) -> DiffSelection {
+        let study = &self.patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        DiffSelection {
+            study_uid: study.study_instance_uid.clone(),
+            series_uid: series.series_instance_uid.clone(),
+            sop_uid: instance.sop_instance_uid.clone(),
+            sop_class_uid: instance.sop_class_uid.clone(),
+            label: format!("{} #{}", series.modality, instance.instance_number),
+        }
+    }
+
+    fn find_diff_selection_by_sop_uid(&self, sop_uid: &str) -> Option<DiffSelection> {
+        self.patients.iter().find_map(|patient| {
+            patient.studies.iter().find_map(|study| {
+                study.series.iter().find_map(|series| {
+                    series.instances.iter().find_map(|instance| {
+                        (instance.sop_instance_uid == sop_uid).then(|| DiffSelection {
+                            study_uid: study.study_instance_uid.clone(),
+                            series_uid: series.series_instance_uid.clone(),
+                            sop_uid: instance.sop_instance_uid.clone(),
+                            sop_class_uid: instance.sop_class_uid.clone(),
+                            label: format!("{} #{}", series.modality, instance.instance_number),
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    fn open_diff_tab_with_left_path(
+        &mut self,
+        left_uid: String,
+        left_path: std::path::PathBuf,
+        right: DiffSelection,
+        ctx: &egui::Context,
+    ) {
+        let Some(backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+
+        if left_uid == right.sop_uid {
+            self.status = "Diff requires two different instances".to_owned();
+            return;
+        }
+
+        if let Some(idx) = self.instance_tabs.iter().position(|tab| {
+            matches!(
+                &tab.content,
+                TabContent::Diff {
+                    left_sop_uid,
+                    right_sop_uid,
+                    ..
+                } if *left_sop_uid == left_uid && *right_sop_uid == right.sop_uid
+            )
+        }) {
+            self.active_tab = idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+            return;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "DIFF".to_owned(),
+            content: TabContent::Diff {
+                left_sop_uid: left_uid.clone(),
+                right_sop_uid: right.sop_uid.clone(),
+                viewer: None,
+                loading: true,
+                error: None,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_instance_viewer = true;
+        self.show_query_attrs = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(backend);
+        std::thread::spawn(move || {
+            let right_path = backend.get_instance(
+                &right.study_uid,
+                &right.series_uid,
+                &right.sop_uid,
+                &right.sop_class_uid,
+            );
+            match right_path {
+                Ok(right_path) => {
+                    let _ = tx.send(TaskResult::DiffViewerReady {
+                        tab_idx,
+                        left_path,
+                        right_path,
+                        result: Ok(()),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskResult::DiffViewerReady {
+                        tab_idx,
+                        left_path: std::path::PathBuf::new(),
+                        right_path: std::path::PathBuf::new(),
+                        result: Err(format!("Could not retrieve selected instance: {e}")),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+
+        self.status = format!("Preparing diff against open file: {}", right.label);
+    }
+
+    fn open_diff_tab(&mut self, left: DiffSelection, right: DiffSelection, ctx: &egui::Context) {
+        let Some(backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+
+        if left.sop_uid == right.sop_uid {
+            self.status = "Diff requires two different instances".to_owned();
+            return;
+        }
+
+        if let Some(idx) = self.instance_tabs.iter().position(|tab| {
+            matches!(
+                &tab.content,
+                TabContent::Diff {
+                    left_sop_uid,
+                    right_sop_uid,
+                    ..
+                } if *left_sop_uid == left.sop_uid && *right_sop_uid == right.sop_uid
+            )
+        }) {
+            self.active_tab = idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+            return;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "DIFF".to_owned(),
+            content: TabContent::Diff {
+                left_sop_uid: left.sop_uid.clone(),
+                right_sop_uid: right.sop_uid.clone(),
+                viewer: None,
+                loading: true,
+                error: None,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_instance_viewer = true;
+        self.show_query_attrs = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(backend);
+        std::thread::spawn(move || {
+            let left_path = backend.get_instance(
+                &left.study_uid,
+                &left.series_uid,
+                &left.sop_uid,
+                &left.sop_class_uid,
+            );
+            let right_path = backend.get_instance(
+                &right.study_uid,
+                &right.series_uid,
+                &right.sop_uid,
+                &right.sop_class_uid,
+            );
+
+            match (left_path, right_path) {
+                (Ok(left_path), Ok(right_path)) => {
+                    let _ = tx.send(TaskResult::DiffViewerReady {
+                        tab_idx,
+                        left_path,
+                        right_path,
+                        result: Ok(()),
+                    });
+                }
+                (Err(e), _) => {
+                    let _ = tx.send(TaskResult::DiffViewerReady {
+                        tab_idx,
+                        left_path: std::path::PathBuf::new(),
+                        right_path: std::path::PathBuf::new(),
+                        result: Err(format!("Could not retrieve file A: {e}")),
+                    });
+                }
+                (_, Err(e)) => {
+                    let _ = tx.send(TaskResult::DiffViewerReady {
+                        tab_idx,
+                        left_path: std::path::PathBuf::new(),
+                        right_path: std::path::PathBuf::new(),
+                        result: Err(format!("Could not retrieve file B: {e}")),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+
+        self.status = format!("Preparing diff: {} vs {}", left.label, right.label);
     }
 
     fn try_progress_pending_navigation(&mut self, ctx: &egui::Context) {
@@ -718,6 +950,48 @@ impl eframe::App for DicomBrowserApp {
                     // for this tab so we don't clear loading prematurely.
                     self.pending_done.insert(tab_idx);
                 }
+                TaskResult::DiffViewerReady {
+                    tab_idx,
+                    left_path,
+                    right_path,
+                    result,
+                } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Diff {
+                            viewer,
+                            loading,
+                            error,
+                            ..
+                        } = &mut tab.content
+                        {
+                            match result {
+                                Ok(()) => match DicomDiffViewer::from_files(&left_path, &right_path) {
+                                    Ok(diff) => {
+                                        *viewer = Some(diff);
+                                        *loading = false;
+                                        *error = None;
+                                        tab.label = "DIFF".to_owned();
+                                        self.status = "DICOM diff loaded".to_owned();
+                                    }
+                                    Err(e) => {
+                                        *viewer = None;
+                                        *loading = false;
+                                        *error = Some(e.clone());
+                                        tab.label = "!".to_owned();
+                                        self.status = format!("Could not build diff: {e}");
+                                    }
+                                },
+                                Err(e) => {
+                                    *viewer = None;
+                                    *loading = false;
+                                    *error = Some(e.clone());
+                                    tab.label = "!".to_owned();
+                                    self.status = format!("Diff load failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -868,11 +1142,42 @@ impl eframe::App for DicomBrowserApp {
                     show_loading_spinner(ui, "Querying patients…");
                     ui.ctx().request_repaint();
                 }
+                let open_attribute_files: Vec<(String, String)> = self
+                    .instance_tabs
+                    .iter()
+                    .filter_map(|tab| {
+                        if let TabContent::Attribute {
+                            sop_uid,
+                            path,
+                            loading,
+                            ..
+                        } = &tab.content
+                        {
+                            if *loading || path.as_os_str().is_empty() {
+                                return None;
+                            }
+                            let file_name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            let label = if file_name.is_empty() {
+                                tab.label.clone()
+                            } else {
+                                format!("{}: {}", tab.label, file_name)
+                            };
+                            Some((sop_uid.clone(), label))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 let actions = tree_view::show_tree(
                     ui,
                     &self.patients,
                     &mut self.tree_state,
                     &mut self.selection,
+                    &open_attribute_files,
                 );
                 for action in actions {
                     match action {
@@ -931,6 +1236,48 @@ impl eframe::App for DicomBrowserApp {
                                     });
                                     ctx.request_repaint();
                                 });
+                            }
+                        }
+                        TreeAction::SelectDiffBase(pi, si, ri, ii) => {
+                            let base = self.make_diff_selection(pi, si, ri, ii);
+                            self.status = format!("Diff file A selected: {}", base.label);
+                            self.diff_base = Some(base);
+                        }
+                        TreeAction::CompareWithDiffBase(pi, si, ri, ii) => {
+                            let Some(base) = self.diff_base.clone() else {
+                                self.status = "No diff file A selected yet. Right-click an instance and choose 'Set as Diff File A'.".to_owned();
+                                continue;
+                            };
+                            let right = self.make_diff_selection(pi, si, ri, ii);
+                            self.open_diff_tab(base, right, ui.ctx());
+                        }
+                        TreeAction::CompareWithOpenFile(pi, si, ri, ii, open_sop_uid) => {
+                            let right = self.make_diff_selection(pi, si, ri, ii);
+
+                            if let Some(left) = self.find_diff_selection_by_sop_uid(&open_sop_uid) {
+                                self.open_diff_tab(left, right, ui.ctx());
+                                continue;
+                            }
+
+                            let left_path = self.instance_tabs.iter().find_map(|tab| {
+                                if let TabContent::Attribute {
+                                    sop_uid,
+                                    path,
+                                    loading,
+                                    ..
+                                } = &tab.content
+                                {
+                                    if !*loading && *sop_uid == open_sop_uid && !path.as_os_str().is_empty() {
+                                        return Some(path.clone());
+                                    }
+                                }
+                                None
+                            });
+
+                            if let Some(path) = left_path {
+                                self.open_diff_tab_with_left_path(open_sop_uid, path, right, ui.ctx());
+                            } else {
+                                self.status = "Selected open file is no longer available for diff".to_owned();
                             }
                         }
                         TreeAction::ViewSeries(pi, si, ri) => {
@@ -1073,6 +1420,70 @@ impl eframe::App for DicomBrowserApp {
 }
 
 impl DicomBrowserApp {
+    fn sop_uid_or_path(path: &std::path::Path) -> String {
+        dicom_open_file(path)
+            .ok()
+            .and_then(|obj| {
+                obj.element_by_name("SOPInstanceUID")
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.into_owned())
+            })
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    }
+
+    fn open_local_diff_files(
+        &mut self,
+        left_path: std::path::PathBuf,
+        right_path: std::path::PathBuf,
+    ) {
+        let left_sop_uid = Self::sop_uid_or_path(&left_path);
+        let right_sop_uid = Self::sop_uid_or_path(&right_path);
+
+        if let Some(idx) = self.instance_tabs.iter().position(|t| {
+            matches!(
+                &t.content,
+                TabContent::Diff {
+                    left_sop_uid: l,
+                    right_sop_uid: r,
+                    ..
+                } if (*l == left_sop_uid && *r == right_sop_uid)
+                    || (*l == right_sop_uid && *r == left_sop_uid)
+            )
+        }) {
+            self.active_tab = idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+            return;
+        }
+
+        match DicomDiffViewer::from_files(&left_path, &right_path) {
+            Ok(viewer) => {
+                self.instance_tabs.push(ViewerTab {
+                    label: "DIFF".to_owned(),
+                    content: TabContent::Diff {
+                        left_sop_uid,
+                        right_sop_uid,
+                        viewer: Some(viewer),
+                        loading: false,
+                        error: None,
+                    },
+                });
+                self.active_tab = self.instance_tabs.len() - 1;
+                self.show_instance_viewer = true;
+                self.show_query_attrs = false;
+                self.status = format!(
+                    "Opened diff: {} vs {}",
+                    left_path.display(),
+                    right_path.display()
+                );
+            }
+            Err(e) => {
+                self.status = format!("Could not open dropped files for diff: {e}");
+            }
+        }
+    }
+
     fn handle_os_drop(&mut self, ctx: &egui::Context) {
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if dropped_files.is_empty() {
@@ -1089,8 +1500,25 @@ impl DicomBrowserApp {
             return;
         }
 
+        if dropped_paths.len() == 2 {
+            let left = dropped_paths[0].clone();
+            let right = dropped_paths[1].clone();
+
+            if !left.exists() || !right.exists() {
+                self.status = "Drop ignored: one or more paths do not exist".to_owned();
+                return;
+            }
+            if !left.is_file() || !right.is_file() {
+                self.status = "Drop ignored: diff requires two files".to_owned();
+                return;
+            }
+
+            self.open_local_diff_files(left, right);
+            return;
+        }
+
         if dropped_paths.len() != 1 {
-            self.status = "Drop ignored: please drop exactly one file or folder".to_owned();
+            self.status = "Drop ignored: please drop one file/folder or exactly two files".to_owned();
             return;
         }
 
@@ -1265,6 +1693,35 @@ fn show_instance_tabs(
                             viewer.show(ui);
                         }
                     }
+                    TabContent::Diff {
+                        loading,
+                        viewer,
+                        error,
+                        ..
+                    } => {
+                        if *loading {
+                            show_loading_spinner(ui, "Fetching files for DICOM diff…");
+                            ui.ctx().request_repaint();
+                        } else if let Some(err) = error {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(err.as_str())
+                                        .color(Color32::from_rgb(200, 80, 80))
+                                        .italics(),
+                                );
+                            });
+                        } else if let Some(viewer) = viewer {
+                            viewer.show(ui);
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("No diff data available")
+                                        .italics()
+                                        .color(Color32::GRAY),
+                                );
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -1274,6 +1731,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
     match &tab.content {
         TabContent::Attribute { loading, .. } => *loading,
         TabContent::Series { loading, .. } => *loading,
+        TabContent::Diff { loading, .. } => *loading,
     }
 }
 
@@ -1285,6 +1743,11 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
             .to_string_lossy()
             .into_owned(),
         TabContent::Series { series_uid, .. } => series_uid.clone(),
+        TabContent::Diff {
+            left_sop_uid,
+            right_sop_uid,
+            ..
+        } => format!("{} vs {}", left_sop_uid, right_sop_uid),
     }
 }
 

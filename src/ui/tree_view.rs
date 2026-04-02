@@ -45,6 +45,12 @@ pub enum SelectionLevel {
 pub enum TreeAction {
     /// User double-clicked an instance – open attribute viewer.
     InstanceActivated(usize, usize, usize, usize),
+    /// User selected this instance as file A for a later diff.
+    SelectDiffBase(usize, usize, usize, usize),
+    /// User requested diff against the currently selected base instance.
+    CompareWithDiffBase(usize, usize, usize, usize),
+    /// User requested diff against one of the currently open attribute tabs.
+    CompareWithOpenFile(usize, usize, usize, usize, String),
     /// Study node opened for the first time – caller should fetch series.
     LoadSeries(usize, usize),
     /// Series node opened for the first time – caller should fetch instances.
@@ -94,6 +100,7 @@ pub fn show_tree(
     patients: &[Patient],
     state: &mut TreeViewState,
     selection: &mut TreeSelection,
+    open_attribute_files: &[(String, String)],
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
 
@@ -256,6 +263,33 @@ pub fn show_tree(
 
                                     ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
                                         let resp = ui.selectable_label(inst_selected, &inst_label);
+                                        resp.context_menu(|ui| {
+                                            if ui.button("Set as Diff File A").clicked() {
+                                                actions.push(TreeAction::SelectDiffBase(pi, si, ri, ii));
+                                                ui.close();
+                                            }
+                                            if ui.button("Compare with Diff File A").clicked() {
+                                                actions.push(TreeAction::CompareWithDiffBase(pi, si, ri, ii));
+                                                ui.close();
+                                            }
+                                            if !open_attribute_files.is_empty() {
+                                                ui.separator();
+                                                ui.menu_button("Diff against open file", |ui| {
+                                                    for (open_uid, open_label) in open_attribute_files {
+                                                        if ui.button(open_label).clicked() {
+                                                            actions.push(TreeAction::CompareWithOpenFile(
+                                                                pi,
+                                                                si,
+                                                                ri,
+                                                                ii,
+                                                                open_uid.clone(),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
                                         if resp.clicked() {
                                             *selection = TreeSelection {
                                                 patient_idx: Some(pi),
