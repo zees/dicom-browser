@@ -5,8 +5,8 @@ use eframe::CreationContext;
 use egui::{Color32, RichText};
 
 use crate::backend::{
-    classify_address, AddressKind, BackendError, DicomBackend, Instance, LoadState, Patient,
-    Series, StudyQuery,
+    looks_like_address_input, resolve_address, AddressKind, BackendError,
+    DicomBackend, Instance, LoadState, NavigationTarget, Patient, Series, StudyQuery,
 };
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
@@ -76,6 +76,15 @@ enum TaskResult {
     /// All frames have been sent; series viewer is complete.
     SeriesViewerDone {
         tab_idx: usize,
+    },
+}
+
+#[derive(Clone)]
+enum PendingNavigation {
+    Remote {
+        study_uid: Option<String>,
+        series_uid: Option<String>,
+        sop_uid: Option<String>,
     },
 }
 
@@ -153,11 +162,14 @@ pub struct DicomBrowserApp {
 
     // Status bar message
     status: String,
+
+    // Deferred navigation extracted from an address with /study.../series.../instance...
+    pending_navigation: Option<PendingNavigation>,
 }
 
 impl DicomBrowserApp {
     pub fn new(cc: &CreationContext) -> Self {
-        Self::new_with_options(cc, true, true, None)
+        Self::new_with_options(cc, true, true, None, None)
     }
 
     /// Create the app with explicit panel visibility and an optional file to preload
@@ -167,10 +179,23 @@ impl DicomBrowserApp {
         show_browser: bool,
         show_query_attrs: bool,
         preload_file: Option<&str>,
+        startup_input: Option<&str>,
     ) -> Self {
         let cfg = Config::load_or_default();
         let dimse_config = cfg.dimse;
-        let address_bar = AddressBar::from_history(cfg.address_history, cfg.last_address);
+        let mut address_bar = AddressBar::from_history(cfg.address_history, cfg.last_address);
+
+        if let Some(input) = startup_input {
+            let input = input.trim();
+            if !input.is_empty() {
+                address_bar.current = input.to_owned();
+                address_bar.editing = input.to_owned();
+                if !address_bar.history.contains(&address_bar.current) {
+                    address_bar.history.insert(0, address_bar.current.clone());
+                    address_bar.history.truncate(20);
+                }
+            }
+        }
         let patients = Vec::new();
         let tree_state = TreeViewState::from_patients(&patients);
 
@@ -214,6 +239,7 @@ impl DicomBrowserApp {
             } else {
                 "Ready - enter an address and connect".to_owned()
             },
+            pending_navigation: None,
         };
 
         if show_browser && !app.address_bar.current.is_empty() {
@@ -226,22 +252,79 @@ impl DicomBrowserApp {
     /// Switch to the appropriate backend for the current address bar value,
     /// then refresh data from it.
     fn connect_to_address(&mut self) {
-        let addr = self.address_bar.current.trim().to_owned();
+        let mut addr = self.address_bar.current.trim().to_owned();
+        if let Some(search) = self.address_bar.search_value() {
+            if looks_like_address_input(&search) {
+                addr = search;
+                self.address_bar.current = addr.clone();
+                self.address_bar.editing = addr.clone();
+                self.address_bar.search.clear();
+            }
+        }
+
         if addr.is_empty() {
             self.status = "Address is empty".to_owned();
             return;
         }
 
+        let resolved = resolve_address(&addr);
+        self.pending_navigation = None;
+
         self.persist_address_history();
 
-        self.backend = match classify_address(&addr) {
-            AddressKind::Dimse => Some(Arc::new(DimseBackend::new(addr, self.dimse_config.clone()))),
-            AddressKind::DICOMweb => Some(Arc::new(DicomwebBackend::new(addr))),
+        self.backend = match resolved.kind {
+            AddressKind::Dimse => Some(Arc::new(DimseBackend::new(
+                resolved.backend_address.clone(),
+                self.dimse_config.clone(),
+            ))),
+            AddressKind::DICOMweb => Some(Arc::new(DicomwebBackend::new(
+                resolved.backend_address.clone(),
+            ))),
             AddressKind::FileSystem => {
                 let db_path = config::config_dir().join("filesystem_cache.db");
-                Some(Arc::new(FilesystemBackend::new(&addr, db_path)))
+                Some(Arc::new(FilesystemBackend::new(
+                    resolved.backend_address.clone(),
+                    db_path,
+                )))
             }
         };
+
+        match resolved.target {
+            NavigationTarget::BrowseRoot | NavigationTarget::LocalBrowse { .. } => {}
+            NavigationTarget::BrowseStudy {
+                study_instance_uid,
+            } => {
+                self.pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(study_instance_uid),
+                    series_uid: None,
+                    sop_uid: None,
+                });
+            }
+            NavigationTarget::BrowseSeries {
+                study_instance_uid,
+                series_instance_uid,
+            } => {
+                self.pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(study_instance_uid),
+                    series_uid: Some(series_instance_uid),
+                    sop_uid: None,
+                });
+            }
+            NavigationTarget::ViewInstance {
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+            } => {
+                self.pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(study_instance_uid),
+                    series_uid: Some(series_instance_uid),
+                    sop_uid: Some(sop_instance_uid),
+                });
+            }
+            NavigationTarget::LocalInstance { path } => {
+                self.open_local_instance_file(path);
+            }
+        }
 
         if self.backend.is_some() {
             self.refresh_from_backend();
@@ -295,10 +378,212 @@ impl DicomBrowserApp {
             let _ = tx.send(TaskResult::PatientsLoaded { result });
         });
     }
+
+    fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
+        let sop_uid = dicom_open_file(&path)
+            .ok()
+            .and_then(|obj| {
+                obj.element_by_name("SOPInstanceUID")
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.into_owned())
+            })
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+        if let Some(idx) = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+        }) {
+            self.active_tab = idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+            return;
+        }
+
+        let mut viewer = AttributeEditorDialog::default();
+        viewer.view_file(&path);
+        self.instance_tabs.push(ViewerTab {
+            label: "FS".to_owned(),
+            content: TabContent::Attribute {
+                sop_uid,
+                path,
+                viewer,
+                loading: false,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_instance_viewer = true;
+        self.show_query_attrs = false;
+    }
+
+    fn try_progress_pending_navigation(&mut self, ctx: &egui::Context) {
+        let Some(PendingNavigation::Remote {
+            study_uid,
+            series_uid,
+            sop_uid,
+        }) = self.pending_navigation.clone()
+        else {
+            return;
+        };
+
+        let Some(target_study_uid) = study_uid else {
+            self.pending_navigation = None;
+            return;
+        };
+
+        let Some((pi, si)) = self
+            .patients
+            .iter()
+            .enumerate()
+            .find_map(|(pi, patient)| {
+                patient.studies.iter().enumerate().find_map(|(si, study)| {
+                    (study.study_instance_uid == target_study_uid).then_some((pi, si))
+                })
+            })
+        else {
+            self.status = format!("Study not found: {target_study_uid}");
+            self.pending_navigation = None;
+            return;
+        };
+
+        self.selection = TreeSelection {
+            patient_idx: Some(pi),
+            study_idx: Some(si),
+            series_idx: None,
+            instance_idx: None,
+        };
+        self.tree_state.patients_open[pi] = true;
+        self.tree_state.studies_open[pi][si] = true;
+
+        if self.patients[pi].studies[si].load_state == LoadState::NotLoaded {
+            let uid = self.patients[pi].studies[si].study_instance_uid.clone();
+            self.patients[pi].studies[si].load_state = LoadState::Loading;
+            let tx = self.task_tx.clone();
+            let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = backend.query_series(&uid);
+                let _ = tx.send(TaskResult::SeriesLoaded { pi, si, result });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        if self.patients[pi].studies[si].load_state == LoadState::Loading {
+            return;
+        }
+
+        let Some(target_series_uid) = series_uid else {
+            self.pending_navigation = None;
+            self.status = format!("Loaded study: {target_study_uid}");
+            return;
+        };
+
+        let Some(ri) = self.patients[pi].studies[si]
+            .series
+            .iter()
+            .position(|series| series.series_instance_uid == target_series_uid)
+        else {
+            self.status = format!("Series not found: {target_series_uid}");
+            self.pending_navigation = None;
+            return;
+        };
+
+        self.selection.series_idx = Some(ri);
+        self.tree_state.series_open[pi][si][ri] = true;
+
+        if self.patients[pi].studies[si].series[ri].load_state == LoadState::NotLoaded {
+            let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
+            let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
+            let tx = self.task_tx.clone();
+            let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = backend.query_instances(&study_uid, &series_uid);
+                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, result });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        if self.patients[pi].studies[si].series[ri].load_state == LoadState::Loading {
+            return;
+        }
+
+        let Some(target_sop_uid) = sop_uid else {
+            self.pending_navigation = None;
+            self.status = format!("Loaded series: {target_series_uid}");
+            return;
+        };
+
+        let Some(ii) = self.patients[pi].studies[si].series[ri]
+            .instances
+            .iter()
+            .position(|inst| inst.sop_instance_uid == target_sop_uid)
+        else {
+            self.status = format!("Instance not found: {target_sop_uid}");
+            self.pending_navigation = None;
+            return;
+        };
+
+        self.selection.instance_idx = Some(ii);
+
+        let study = &self.patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        let study_uid = study.study_instance_uid.clone();
+        let series_uid = series.series_instance_uid.clone();
+        let sop_uid = instance.sop_instance_uid.clone();
+        let sop_class_uid = instance.sop_class_uid.clone();
+        let modality = series.modality.clone();
+        let series_desc = series.series_description.clone();
+        let inst_num = instance.instance_number.clone();
+
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+        } else {
+            let tab_idx = self.instance_tabs.len();
+            self.instance_tabs.push(ViewerTab {
+                label: modality,
+                content: TabContent::Attribute {
+                    sop_uid: sop_uid.clone(),
+                    path: std::path::PathBuf::new(),
+                    viewer: AttributeEditorDialog::default(),
+                    loading: true,
+                },
+            });
+            self.active_tab = tab_idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+
+            let tx = self.task_tx.clone();
+            let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = backend.get_instance(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+                let _ = tx.send(TaskResult::InstanceFileReady {
+                    series_desc,
+                    inst_num,
+                    tab_idx,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+        }
+
+        self.pending_navigation = None;
+    }
 }
 
 impl eframe::App for DicomBrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_os_drop(ui.ctx());
+
         // ----------------------------------------------------------------
         // Drain background task results
         // ----------------------------------------------------------------
@@ -316,9 +601,11 @@ impl eframe::App for DicomBrowserApp {
                                 self.address_bar.current,
                                 self.patients.len()
                             );
+                            self.try_progress_pending_navigation(ui.ctx());
                         }
                         Err(e) => {
                             self.status = format!("Error: {e}");
+                            self.pending_navigation = None;
                         }
                     }
                 }
@@ -330,11 +617,13 @@ impl eframe::App for DicomBrowserApp {
                             self.patients[pi].studies[si].series = series;
                             self.patients[pi].studies[si].load_state = LoadState::Loaded;
                             self.status = format!("Loaded {n} series");
+                            self.try_progress_pending_navigation(ui.ctx());
                         }
                         Err(e) => {
                             self.patients[pi].studies[si].load_state =
                                 LoadState::Error(e.to_string());
                             self.status = format!("Error loading series: {e}");
+                            self.pending_navigation = None;
                         }
                     }
                 }
@@ -345,11 +634,13 @@ impl eframe::App for DicomBrowserApp {
                             self.patients[pi].studies[si].series[ri].instances = instances;
                             self.patients[pi].studies[si].series[ri].load_state = LoadState::Loaded;
                             self.status = format!("Loaded {n} instances");
+                            self.try_progress_pending_navigation(ui.ctx());
                         }
                         Err(e) => {
                             self.patients[pi].studies[si].series[ri].load_state =
                                 LoadState::Error(e.to_string());
                             self.status = format!("Error loading instances: {e}");
+                            self.pending_navigation = None;
                         }
                     }
                 }
@@ -778,6 +1069,47 @@ impl eframe::App for DicomBrowserApp {
                 });
             }
         });
+    }
+}
+
+impl DicomBrowserApp {
+    fn handle_os_drop(&mut self, ctx: &egui::Context) {
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped_files.is_empty() {
+            return;
+        }
+
+        let dropped_paths: Vec<std::path::PathBuf> = dropped_files
+            .into_iter()
+            .filter_map(|file| file.path)
+            .collect();
+
+        if dropped_paths.is_empty() {
+            self.status = "Drop ignored: no local filesystem path provided".to_owned();
+            return;
+        }
+
+        if dropped_paths.len() != 1 {
+            self.status = "Drop ignored: please drop exactly one file or folder".to_owned();
+            return;
+        }
+
+        let path = dropped_paths[0].clone();
+        if !path.exists() {
+            self.status = format!("Drop ignored: path does not exist: {}", path.display());
+            return;
+        }
+
+        let path_text = path.to_string_lossy().into_owned();
+        self.address_bar.current = path_text.clone();
+        self.address_bar.editing = path_text.clone();
+        self.address_bar.search.clear();
+        if !self.address_bar.history.contains(&path_text) {
+            self.address_bar.history.insert(0, path_text);
+            self.address_bar.history.truncate(20);
+        }
+
+        self.connect_to_address();
     }
 }
 

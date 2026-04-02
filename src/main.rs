@@ -41,28 +41,7 @@ fn configure_fonts(ctx: &egui::Context) {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-
-    // If a path argument is given, open the instance viewer with browser/query panels hidden.
-    if let Some(path) = args.get(1) {
-        let path = path.clone();
-        let native_options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title("DICOM Attribute Viewer")
-                .with_inner_size([960.0, 700.0])
-                .with_min_inner_size([600.0, 400.0]),
-            ..Default::default()
-        };
-        return eframe::run_native(
-            "DICOM Attribute Viewer",
-            native_options,
-            Box::new(move |cc| {
-                configure_fonts(&cc.egui_ctx);
-                Ok(Box::new(app::DicomBrowserApp::new_with_options(
-                    cc, false, false, Some(&path),
-                )))
-            }),
-        );
-    }
+    let startup_input = args.get(1).cloned();
 
     // Default: full browser
     let native_options = eframe::NativeOptions {
@@ -76,9 +55,19 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "DICOM Query Browser",
         native_options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::DicomBrowserApp::new(cc)))
+            if startup_input.is_some() {
+                Ok(Box::new(app::DicomBrowserApp::new_with_options(
+                    cc,
+                    true,
+                    true,
+                    None,
+                    startup_input.as_deref(),
+                )))
+            } else {
+                Ok(Box::new(app::DicomBrowserApp::new(cc)))
+            }
         }),
     )
 }

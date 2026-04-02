@@ -2,6 +2,8 @@ pub mod dimse;
 pub mod dicomweb;
 pub mod filesystem;
 
+use std::path::PathBuf;
+
 // ---------------------------------------------------------------------------
 // Lazy-load state
 // ---------------------------------------------------------------------------
@@ -180,11 +182,221 @@ pub enum AddressKind {
 }
 
 pub fn classify_address(addr: &str) -> AddressKind {
+    let addr = addr.trim();
     if addr.starts_with("http://") || addr.starts_with("https://") {
         AddressKind::DICOMweb
+    } else if addr.starts_with("dimse://") || addr.starts_with("dimses://") {
+        AddressKind::Dimse
     } else if addr.contains('@') {
         AddressKind::Dimse
     } else {
         AddressKind::FileSystem
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NavigationTarget {
+    BrowseRoot,
+    BrowseStudy {
+        study_instance_uid: String,
+    },
+    BrowseSeries {
+        study_instance_uid: String,
+        series_instance_uid: String,
+    },
+    ViewInstance {
+        study_instance_uid: String,
+        series_instance_uid: String,
+        sop_instance_uid: String,
+    },
+    LocalBrowse {
+        path: PathBuf,
+    },
+    LocalInstance {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedAddress {
+    pub kind: AddressKind,
+    /// Backend connection base address:
+    /// - DIMSE: AET@host:port
+    /// - DICOMweb: base URL without /study... navigation segment
+    /// - FS: root folder path
+    pub backend_address: String,
+    pub target: NavigationTarget,
+}
+
+pub fn looks_like_address_input(input: &str) -> bool {
+    let value = input.trim();
+    if value.is_empty() {
+        return false;
+    }
+
+    if value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with("dimse://")
+        || value.starts_with("dimses://")
+    {
+        return true;
+    }
+
+    if value.contains('@') && value.contains(':') {
+        return true;
+    }
+
+    // Windows drive path (C:\...)
+    if value.len() > 2 {
+        let bytes = value.as_bytes();
+        if bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic() {
+            return true;
+        }
+    }
+
+    value.starts_with("\\\\") || value.starts_with('\\') || value.starts_with('/')
+}
+
+pub fn resolve_address(input: &str) -> ResolvedAddress {
+    let addr = input.trim();
+    match classify_address(addr) {
+        AddressKind::DICOMweb => resolve_dicomweb(addr),
+        AddressKind::Dimse => resolve_dimse(addr),
+        AddressKind::FileSystem => resolve_filesystem(addr),
+    }
+}
+
+fn resolve_dicomweb(addr: &str) -> ResolvedAddress {
+    let (base_url, nav_path) = split_base_and_navigation(addr);
+    ResolvedAddress {
+        kind: AddressKind::DICOMweb,
+        backend_address: base_url,
+        target: parse_remote_navigation(nav_path),
+    }
+}
+
+fn resolve_dimse(addr: &str) -> ResolvedAddress {
+    let stripped = addr
+        .strip_prefix("dimse://")
+        .or_else(|| addr.strip_prefix("dimses://"))
+        .unwrap_or(addr)
+        .trim_end_matches('/');
+
+    let (base, nav_path) = split_base_and_navigation(stripped);
+    ResolvedAddress {
+        kind: AddressKind::Dimse,
+        backend_address: base,
+        target: parse_remote_navigation(nav_path),
+    }
+}
+
+fn resolve_filesystem(addr: &str) -> ResolvedAddress {
+    let path = PathBuf::from(addr);
+    let is_dir = path.is_dir();
+    let is_file = path.is_file();
+    let slash_terminated = addr.ends_with('\\') || addr.ends_with('/');
+
+    if is_dir || (!is_file && slash_terminated) {
+        ResolvedAddress {
+            kind: AddressKind::FileSystem,
+            backend_address: path.to_string_lossy().into_owned(),
+            target: NavigationTarget::LocalBrowse { path },
+        }
+    } else {
+        let root = path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| addr.to_owned());
+        ResolvedAddress {
+            kind: AddressKind::FileSystem,
+            backend_address: root,
+            target: NavigationTarget::LocalInstance { path },
+        }
+    }
+}
+
+fn split_base_and_navigation(input: &str) -> (String, &str) {
+    if let Some(idx) = find_navigation_index(input) {
+        let base = input[..idx].trim_end_matches('/').to_owned();
+        (base, &input[idx..])
+    } else {
+        (input.trim_end_matches('/').to_owned(), "")
+    }
+}
+
+fn find_navigation_index(input: &str) -> Option<usize> {
+    let lower = input.to_ascii_lowercase();
+    let candidates = ["/study/", "/studies/", "/study", "/studies"];
+    candidates.into_iter().filter_map(|needle| lower.find(needle)).min()
+}
+
+fn parse_remote_navigation(path: &str) -> NavigationTarget {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+
+    if segments.is_empty() {
+        return NavigationTarget::BrowseRoot;
+    }
+
+    let Some(study_idx) = segments
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("study") || s.eq_ignore_ascii_case("studies"))
+    else {
+        return NavigationTarget::BrowseRoot;
+    };
+
+    let Some(study_uid) = segments.get(study_idx + 1).copied() else {
+        return NavigationTarget::BrowseRoot;
+    };
+
+    if study_uid.is_empty() {
+        return NavigationTarget::BrowseRoot;
+    }
+
+    let Some(series_marker) = segments.get(study_idx + 2).copied() else {
+        return NavigationTarget::BrowseStudy {
+            study_instance_uid: study_uid.to_owned(),
+        };
+    };
+
+    if !series_marker.eq_ignore_ascii_case("series") {
+        return NavigationTarget::BrowseStudy {
+            study_instance_uid: study_uid.to_owned(),
+        };
+    }
+
+    let Some(series_uid) = segments.get(study_idx + 3).copied() else {
+        return NavigationTarget::BrowseStudy {
+            study_instance_uid: study_uid.to_owned(),
+        };
+    };
+
+    let Some(instance_marker) = segments.get(study_idx + 4).copied() else {
+        return NavigationTarget::BrowseSeries {
+            study_instance_uid: study_uid.to_owned(),
+            series_instance_uid: series_uid.to_owned(),
+        };
+    };
+
+    if !instance_marker.eq_ignore_ascii_case("instance") {
+        return NavigationTarget::BrowseSeries {
+            study_instance_uid: study_uid.to_owned(),
+            series_instance_uid: series_uid.to_owned(),
+        };
+    }
+
+    let Some(sop_uid) = segments.get(study_idx + 5).copied() else {
+        return NavigationTarget::BrowseSeries {
+            study_instance_uid: study_uid.to_owned(),
+            series_instance_uid: series_uid.to_owned(),
+        };
+    };
+
+    NavigationTarget::ViewInstance {
+        study_instance_uid: study_uid.to_owned(),
+        series_instance_uid: series_uid.to_owned(),
+        sop_instance_uid: sop_uid.to_owned(),
     }
 }
