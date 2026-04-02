@@ -8,6 +8,7 @@ mod private_attributes;
 mod ui;
 
 use egui::{FontData, FontDefinitions, FontFamily};
+use std::path::Path;
 
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -40,8 +41,24 @@ fn configure_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let startup_input = args.get(1).cloned();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    let startup_single_file = (args.len() == 1)
+        .then_some(args.first().cloned().unwrap_or_default())
+        .filter(|p| Path::new(p).is_file());
+    let startup_diff_files = if args.len() == 2
+        && Path::new(&args[0]).is_file()
+        && Path::new(&args[1]).is_file()
+    {
+        Some((args[0].clone(), args[1].clone()))
+    } else {
+        None
+    };
+    let startup_input = if startup_single_file.is_none() && startup_diff_files.is_none() {
+        args.first().cloned()
+    } else {
+        None
+    };
 
     // Default: full browser
     let native_options = eframe::NativeOptions {
@@ -57,7 +74,25 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            if startup_input.is_some() {
+            if let Some(path) = startup_single_file.as_deref() {
+                Ok(Box::new(app::DicomBrowserApp::new_with_options(
+                    cc,
+                    false,
+                    false,
+                    Some(path),
+                    None,
+                )))
+            } else if let Some((left, right)) = startup_diff_files.as_ref() {
+                let mut app = app::DicomBrowserApp::new_with_options(
+                    cc,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+                app.open_startup_local_diff_files(left.clone().into(), right.clone().into());
+                Ok(Box::new(app))
+            } else if startup_input.is_some() {
                 Ok(Box::new(app::DicomBrowserApp::new_with_options(
                     cc,
                     true,

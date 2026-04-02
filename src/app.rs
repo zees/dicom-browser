@@ -3,6 +3,7 @@ use std::sync::{Arc, mpsc::{self, Receiver, TryRecvError}};
 use dicom_object::open_file as dicom_open_file;
 use eframe::CreationContext;
 use egui::{Color32, RichText};
+use rfd::FileDialog;
 
 mod series_worker;
 mod tabs;
@@ -75,6 +76,9 @@ pub struct DicomBrowserApp {
 
     // Base instance chosen as File A for DICOM diffing.
     diff_base: Option<DiffSelection>,
+
+    // About window visibility.
+    show_about_dialog: bool,
 }
 
 impl DicomBrowserApp {
@@ -151,6 +155,7 @@ impl DicomBrowserApp {
             },
             pending_navigation: None,
             diff_base: None,
+            show_about_dialog: false,
         };
 
         if show_browser && !app.address_bar.current.is_empty() {
@@ -158,6 +163,19 @@ impl DicomBrowserApp {
         }
 
         app
+    }
+
+    /// Startup mode for two local files from CLI:
+    /// open only the diff viewer initially, while View menu can re-enable panels.
+    pub fn open_startup_local_diff_files(
+        &mut self,
+        left_path: std::path::PathBuf,
+        right_path: std::path::PathBuf,
+    ) {
+        self.show_browser = false;
+        self.show_query_attrs = false;
+        self.show_instance_viewer = true;
+        self.open_local_diff_files(left_path, right_path);
     }
 
     /// Switch to the appropriate backend for the current address bar value,
@@ -944,10 +962,35 @@ impl eframe::App for DicomBrowserApp {
         egui::Panel::top("top_panel")
             .show_inside(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open File...").clicked() {
+                            if let Some(path) = FileDialog::new().pick_file() {
+                                self.process_local_paths(vec![path]);
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Open Folder...").clicked() {
+                            if let Some(path) = FileDialog::new().pick_folder() {
+                                self.process_local_paths(vec![path]);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            ui.close();
+                        }
+                    });
                     ui.menu_button("View", |ui| {
                         ui.checkbox(&mut self.show_browser, "Browser");
                         ui.checkbox(&mut self.show_query_attrs, "DICOM Query Attributes");
                         ui.checkbox(&mut self.show_instance_viewer, "Instance Viewer");
+                    });
+                    ui.menu_button("Help", |ui| {
+                        if ui.button("About").clicked() {
+                            self.show_about_dialog = true;
+                            ui.close();
+                        }
                     });
                 });
                 if self.show_browser {
@@ -962,6 +1005,21 @@ impl eframe::App for DicomBrowserApp {
                     ui.add_space(4.0);
                 }
             });
+
+        if self.show_about_dialog {
+            let mut about_open = self.show_about_dialog;
+            egui::Window::new("About")
+                .open(&mut about_open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.heading("DICOM Query Browser");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(6.0);
+                    ui.label("Open DICOM files, browse studies/series/instances, and compare instances.");
+                });
+            self.show_about_dialog = about_open;
+        }
 
         // ----------------------------------------------------------------
         // Status bar (bottom)
@@ -994,7 +1052,7 @@ impl eframe::App for DicomBrowserApp {
             let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
             egui::Panel::right("instance_viewer_panel")
                 .resizable(true)
-                .default_size(600.0)
+                .default_size(two_third_screen)
                 .min_size(400.0)
                 .max_size(two_third_screen)
                 .show_inside(ui, |ui| {
@@ -1340,6 +1398,52 @@ impl eframe::App for DicomBrowserApp {
 }
 
 impl DicomBrowserApp {
+    fn process_local_paths(&mut self, local_paths: Vec<std::path::PathBuf>) {
+        if local_paths.is_empty() {
+            self.status = "Input ignored: no local filesystem path provided".to_owned();
+            return;
+        }
+
+        if local_paths.len() == 2 {
+            let left = local_paths[0].clone();
+            let right = local_paths[1].clone();
+
+            if !left.exists() || !right.exists() {
+                self.status = "Input ignored: one or more paths do not exist".to_owned();
+                return;
+            }
+            if !left.is_file() || !right.is_file() {
+                self.status = "Input ignored: diff requires two files".to_owned();
+                return;
+            }
+
+            self.open_local_diff_files(left, right);
+            return;
+        }
+
+        if local_paths.len() != 1 {
+            self.status = "Input ignored: provide one file/folder or exactly two files".to_owned();
+            return;
+        }
+
+        let path = local_paths[0].clone();
+        if !path.exists() {
+            self.status = format!("Input ignored: path does not exist: {}", path.display());
+            return;
+        }
+
+        let path_text = path.to_string_lossy().into_owned();
+        self.address_bar.current = path_text.clone();
+        self.address_bar.editing = path_text.clone();
+        self.address_bar.search.clear();
+        if !self.address_bar.history.contains(&path_text) {
+            self.address_bar.history.insert(0, path_text);
+            self.address_bar.history.truncate(20);
+        }
+
+        self.connect_to_address();
+    }
+
     fn sop_uid_or_path(path: &std::path::Path) -> String {
         dicom_open_file(path)
             .ok()
@@ -1414,50 +1518,7 @@ impl DicomBrowserApp {
             .into_iter()
             .filter_map(|file| file.path)
             .collect();
-
-        if dropped_paths.is_empty() {
-            self.status = "Drop ignored: no local filesystem path provided".to_owned();
-            return;
-        }
-
-        if dropped_paths.len() == 2 {
-            let left = dropped_paths[0].clone();
-            let right = dropped_paths[1].clone();
-
-            if !left.exists() || !right.exists() {
-                self.status = "Drop ignored: one or more paths do not exist".to_owned();
-                return;
-            }
-            if !left.is_file() || !right.is_file() {
-                self.status = "Drop ignored: diff requires two files".to_owned();
-                return;
-            }
-
-            self.open_local_diff_files(left, right);
-            return;
-        }
-
-        if dropped_paths.len() != 1 {
-            self.status = "Drop ignored: please drop one file/folder or exactly two files".to_owned();
-            return;
-        }
-
-        let path = dropped_paths[0].clone();
-        if !path.exists() {
-            self.status = format!("Drop ignored: path does not exist: {}", path.display());
-            return;
-        }
-
-        let path_text = path.to_string_lossy().into_owned();
-        self.address_bar.current = path_text.clone();
-        self.address_bar.editing = path_text.clone();
-        self.address_bar.search.clear();
-        if !self.address_bar.history.contains(&path_text) {
-            self.address_bar.history.insert(0, path_text);
-            self.address_bar.history.truncate(20);
-        }
-
-        self.connect_to_address();
+        self.process_local_paths(dropped_paths);
     }
 }
 

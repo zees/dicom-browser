@@ -190,6 +190,18 @@ fn merge_nodes(left: &[AttrNode], right: &[AttrNode]) -> Vec<DiffRow> {
             let right_children: &[AttrNode] = right_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
             let children = merge_nodes(left_children, right_children);
 
+            let mut name_status = name_status;
+            let mut value_status = value_status;
+            if !children.is_empty() {
+                let nested = aggregate_children_status(&children);
+                if name_status == FieldStatus::Same {
+                    name_status = nested;
+                }
+                if value_status == FieldStatus::Same {
+                    value_status = nested;
+                }
+            }
+
             DiffRow {
                 tag,
                 left: left_attr,
@@ -203,6 +215,30 @@ fn merge_nodes(left: &[AttrNode], right: &[AttrNode]) -> Vec<DiffRow> {
             }
         })
         .collect()
+}
+
+fn aggregate_children_status(children: &[DiffRow]) -> FieldStatus {
+    let mut has_expected = false;
+    for child in children {
+        let child_statuses = [
+            child.name_status,
+            child.vr_status,
+            child.vm_status,
+            child.value_status,
+        ];
+        for status in child_statuses {
+            match status {
+                FieldStatus::Different | FieldStatus::Missing => return FieldStatus::Different,
+                FieldStatus::ExpectedDifferent => has_expected = true,
+                FieldStatus::Same => {}
+            }
+        }
+    }
+    if has_expected {
+        FieldStatus::ExpectedDifferent
+    } else {
+        FieldStatus::Same
+    }
 }
 
 fn node_key(node: &AttrNode) -> NodeMatchKey {
