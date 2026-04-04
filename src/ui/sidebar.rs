@@ -8,6 +8,8 @@ const TAG_MAX_CHARS: usize = 28;
 const NAME_MAX_CHARS: usize = 48;
 const VALUE_MAX_CHARS: usize = 80;
 
+const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
+
 fn truncate_with_ellipsis(text: &str, max_chars: usize) -> (String, bool) {
     let mut it = text.chars();
     let preview: String = it.by_ref().take(max_chars).collect();
@@ -18,7 +20,32 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection) {
+/// Context passed from the app to the sidebar for search UI state.
+pub struct SidebarSearch<'a> {
+    /// Whether the search panel should be shown at all.
+    pub active: bool,
+    /// Editable search text buffer.
+    pub text: &'a mut String,
+    /// True while background C-FIND queries are in flight.
+    pub running: bool,
+    /// Number of C-FIND queries still outstanding.
+    pub pending: usize,
+    /// Total C-FIND queries launched for this search.
+    pub total: usize,
+}
+
+/// Render the DICOM query attribute sidebar.
+///
+/// Returns `true` when the user pressed the Search button (caller should
+/// start a new search using the current `search.text`).
+pub fn show_sidebar(
+    ui: &mut Ui,
+    patients: &[Patient],
+    selection: &TreeSelection,
+    search: &mut SidebarSearch,
+) -> bool {
+    let mut search_triggered = false;
+
     let level = selection.level();
 
     if level == SelectionLevel::None {
@@ -29,7 +56,7 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
                     .color(Color32::GRAY),
             );
         });
-        return;
+        return false;
     }
 
     let pi = selection.patient_idx.unwrap();
@@ -69,7 +96,63 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
             );
         });
     });
+
+    // ── Search panel ────────────────────────────────────────────────────────
+    if search.active {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🔍 Search").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✕ Clear").clicked() {
+                    search.text.clear();
+                    // Signal caller to clear marks by returning true with empty text
+                    search_triggered = true;
+                }
+            });
+        });
+
+        ui.horizontal(|ui| {
+            let text_edit = egui::TextEdit::singleline(search.text)
+                .hint_text("Search attributes…")
+                .desired_width(ui.available_width() - 64.0);
+            let resp = ui.add(text_edit);
+            let enter_pressed = resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Search").clicked() || enter_pressed {
+                if !search.text.is_empty() {
+                    search_triggered = true;
+                }
+            }
+        });
+
+        if search.running {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                if search.total > 0 {
+                    let done = search.total.saturating_sub(search.pending);
+                    ui.label(
+                        RichText::new(format!("Querying… {}/{}", done, search.total))
+                            .small()
+                            .color(Color32::from_gray(160)),
+                    );
+                } else {
+                    ui.label(RichText::new("Searching…").small().color(Color32::from_gray(160)));
+                }
+                ui.ctx().request_repaint();
+            });
+        }
+
+        ui.add_space(2.0);
+    }
+
     ui.separator();
+
+    // Pre-compute the needle for highlighting (lowercase).
+    let needle = if search.active && !search.text.is_empty() {
+        search.text.to_lowercase()
+    } else {
+        String::new()
+    };
 
     // One ScrollArea wrapping all sections
     egui::ScrollArea::vertical()
@@ -101,24 +184,49 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
                     })
                     .body(|mut body: egui_extras::TableBody<'_>| {
                         for attr in *attrs {
+                            let is_hit = !needle.is_empty() && (
+                                attr.tag.to_lowercase().contains(&needle)
+                                    || attr.name.to_lowercase().contains(&needle)
+                                    || attr.value.to_lowercase().contains(&needle)
+                            );
+
                             body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
                                 row.col(|ui| {
-                                    let (tag_display, tag_truncated) =
-                                        truncate_with_ellipsis(&attr.tag, TAG_MAX_CHARS);
-                                    let resp = ui.label(
-                                        RichText::new(&tag_display)
-                                            .monospace()
-                                            .small()
-                                            .color(Color32::from_rgb(0x88, 0x78, 0x00)),
-                                    );
-                                    if tag_truncated {
-                                        resp.on_hover_text(&attr.tag);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if is_hit {
+                                            ui.label(
+                                                RichText::new("●")
+                                                    .color(SEARCH_HIT_COLOR)
+                                                    .monospace()
+                                                    .small(),
+                                            );
+                                        }
+                                        let (tag_display, tag_truncated) =
+                                            truncate_with_ellipsis(&attr.tag, TAG_MAX_CHARS);
+                                        let resp = ui.label(
+                                            RichText::new(&tag_display)
+                                                .monospace()
+                                                .small()
+                                                .color(if is_hit {
+                                                    SEARCH_HIT_COLOR
+                                                } else {
+                                                    Color32::from_rgb(0x88, 0x78, 0x00)
+                                                }),
+                                        );
+                                        if tag_truncated {
+                                            resp.on_hover_text(&attr.tag);
+                                        }
+                                    });
                                 });
                                 row.col(|ui| {
                                     let (name_display, name_truncated) =
                                         truncate_with_ellipsis(&attr.name, NAME_MAX_CHARS);
-                                    let resp = ui.label(&name_display);
+                                    let text = if is_hit {
+                                        RichText::new(&name_display).color(SEARCH_HIT_COLOR)
+                                    } else {
+                                        RichText::new(&name_display)
+                                    };
+                                    let resp = ui.label(text);
                                     if name_truncated {
                                         resp.on_hover_text(&attr.name);
                                     }
@@ -126,9 +234,12 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
                                 row.col(|ui| {
                                     let (value_display, value_truncated) =
                                         truncate_with_ellipsis(&attr.value, VALUE_MAX_CHARS);
-                                    let resp = ui.label(
-                                        RichText::new(&value_display).monospace().small(),
-                                    );
+                                    let text = if is_hit {
+                                        RichText::new(&value_display).monospace().small().color(SEARCH_HIT_COLOR)
+                                    } else {
+                                        RichText::new(&value_display).monospace().small()
+                                    };
+                                    let resp = ui.label(text);
                                     if value_truncated {
                                         resp.on_hover_text(&attr.value);
                                     }
@@ -140,4 +251,6 @@ pub fn show_sidebar(ui: &mut Ui, patients: &[Patient], selection: &TreeSelection
                 ui.add_space(8.0);
             }
         });
+
+    search_triggered
 }

@@ -1,4 +1,6 @@
-use egui::Ui;
+use std::collections::HashSet;
+
+use egui::{Color32, RichText, Ui};
 use crate::backend::{LoadState, Patient};
 
 // ---------------------------------------------------------------------------
@@ -39,6 +41,31 @@ pub enum SelectionLevel {
 }
 
 // ---------------------------------------------------------------------------
+// Search marks (highlights tree nodes that contain a search hit)
+// ---------------------------------------------------------------------------
+
+const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
+
+#[derive(Default, Clone)]
+pub struct SearchMarks {
+    pub active: bool,
+    pub patients: HashSet<usize>,
+    pub studies: HashSet<(usize, usize)>,
+    pub series: HashSet<(usize, usize, usize)>,
+    pub instances: HashSet<(usize, usize, usize, usize)>,
+}
+
+impl SearchMarks {
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.patients.clear();
+        self.studies.clear();
+        self.series.clear();
+        self.instances.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tree actions (signalled back to the caller for lazy loading)
 // ---------------------------------------------------------------------------
 
@@ -60,6 +87,14 @@ pub enum TreeAction {
     /// User selected "Trans-Move…" – open the Trans-Move dialog for this scope.
     /// Indices: (patient, study?, series?, instance?)
     OpenTransMove {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
+    /// User selected "Search…" – open search panel in the sidebar.
+    /// ii: Some(ii) for instance-level scope (already loaded, no C-FIND needed).
+    OpenSearch {
         pi: usize,
         si: Option<usize>,
         ri: Option<usize>,
@@ -109,6 +144,7 @@ pub fn show_tree(
     state: &mut TreeViewState,
     selection: &mut TreeSelection,
     open_attribute_files: &[(String, String)],
+    search_marks: &SearchMarks,
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
 
@@ -126,6 +162,9 @@ pub fn show_tree(
                     if ui.add(egui::Button::selectable(false, if pat_open { "▾" } else { "▸" })).clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
+                    if search_marks.active && search_marks.patients.contains(&pi) {
+                        ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                    }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
                     if resp.clicked() {
                         *selection = TreeSelection { patient_idx: Some(pi), ..Default::default() };
@@ -134,6 +173,16 @@ pub fn show_tree(
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
                     resp.context_menu(|ui| {
+                        if ui.button("Search…").clicked() {
+                            actions.push(TreeAction::OpenSearch {
+                                pi,
+                                si: None,
+                                ri: None,
+                                ii: None,
+                            });
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Trans-Move…").clicked() {
                             actions.push(TreeAction::OpenTransMove {
                                 pi,
@@ -166,6 +215,9 @@ pub fn show_tree(
                     ui.indent(format!("pat{pi}"), |ui| {
                         ui.horizontal(|ui| {
                             let expand_clicked = ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).clicked();
+                            if search_marks.active && search_marks.studies.contains(&(pi, si)) {
+                                ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                            }
                             let resp = ui.selectable_label(study_selected, &study_label);
                             // Spinner shown while series are loading
                             if study.load_state == LoadState::Loading {
@@ -180,6 +232,16 @@ pub fn show_tree(
                                 };
                             }
                             resp.context_menu(|ui| {
+                                if ui.button("Search…").clicked() {
+                                    actions.push(TreeAction::OpenSearch {
+                                        pi,
+                                        si: Some(si),
+                                        ri: None,
+                                        ii: None,
+                                    });
+                                    ui.close();
+                                }
+                                ui.separator();
                                 if ui.button("Trans-Move…").clicked() {
                                     actions.push(TreeAction::OpenTransMove {
                                         pi,
@@ -231,6 +293,9 @@ pub fn show_tree(
                             ui.indent(format!("stu{pi}{si}"), |ui| {
                                 ui.horizontal(|ui| {
                                     let expand_clicked = ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).clicked();
+                                    if search_marks.active && search_marks.series.contains(&(pi, si, ri)) {
+                                        ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                                    }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
                                     // Spinner shown while instances are loading
                                     if series.load_state == LoadState::Loading {
@@ -247,6 +312,15 @@ pub fn show_tree(
                                     resp.context_menu(|ui| {
                                         if ui.button("View Series").clicked() {
                                             actions.push(TreeAction::ViewSeries(pi, si, ri));
+                                            ui.close();
+                                        }
+                                        if ui.button("Search…").clicked() {
+                                            actions.push(TreeAction::OpenSearch {
+                                                pi,
+                                                si: Some(si),
+                                                ri: Some(ri),
+                                                ii: None,
+                                            });
                                             ui.close();
                                         }
                                         ui.separator();
@@ -302,8 +376,23 @@ pub fn show_tree(
                                         && selection.instance_idx == Some(ii);
 
                                     ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
-                                        let resp = ui.selectable_label(inst_selected, &inst_label);
+                                        let resp = ui.horizontal(|ui| {
+                                            if search_marks.active && search_marks.instances.contains(&(pi, si, ri, ii)) {
+                                                ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                                            }
+                                            ui.selectable_label(inst_selected, &inst_label)
+                                        }).inner;
                                         resp.context_menu(|ui| {
+                                            if ui.button("Search…").clicked() {
+                                                actions.push(TreeAction::OpenSearch {
+                                                    pi,
+                                                    si: Some(si),
+                                                    ri: Some(ri),
+                                                    ii: Some(ii),
+                                                });
+                                                ui.close();
+                                            }
+                                            ui.separator();
                                             if ui.button("Trans-Move…").clicked() {
                                                 actions.push(TreeAction::OpenTransMove {
                                                     pi,

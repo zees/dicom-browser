@@ -24,6 +24,9 @@ pub(super) enum TaskResult {
         pi: usize,
         si: usize,
         ri: usize,
+        /// Set to the active search generation when triggered by a search query;
+        /// `None` for normal tree-expand loads.
+        search_gen: Option<u64>,
         result: Result<Vec<Instance>, BackendError>,
     },
     InstanceFileReady {

@@ -22,17 +22,44 @@ use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
     series_viewer::{RawFrame, SeriesViewer},
-    sidebar,
+    sidebar::{self, SidebarSearch},
     trans_move_dialog::{
         spawn_trans_move_worker, TransMoveDialog, TransMoveInstance, TransMoveSeries,
         TransMoveSpec, TransMoveStudy,
     },
-    tree_view::{self, TreeAction, TreeSelection, TreeViewState},
+    tree_view::{self, SearchMarks, TreeAction, TreeSelection, TreeViewState},
 };
 
 use self::series_worker::decode_series_frames;
 use self::tabs::{show_instance_tabs, show_loading_spinner};
 use self::types::{DiffSelection, PendingNavigation, TabContent, TaskResult, ViewerTab};
+
+// ---------------------------------------------------------------------------
+// Search state
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SearchUiState {
+    /// Whether the search panel is shown in the sidebar.
+    active: bool,
+    /// Scope (indices into patients/studies/series, set when user opens search).
+    scope_pi: usize,
+    scope_si: Option<usize>,
+    scope_ri: Option<usize>,
+    scope_ii: Option<usize>,
+    /// Text field buffer shared between the sidebar and the running search.
+    text: String,
+    /// True while background C-FIND queries are in flight.
+    running: bool,
+    /// Generation counter – incremented on each new search to ignore stale results.
+    gen: u64,
+    /// Number of pending C-FIND queries.
+    pending: usize,
+    /// Total C-FIND queries launched for the current search (for progress display).
+    total: usize,
+    /// Text queued for the next search (if a search is triggered while one is running).
+    queued: Option<String>,
+}
 
 pub struct DicomBrowserApp {
     // Address bar
@@ -86,6 +113,11 @@ pub struct DicomBrowserApp {
 
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
+
+    // Search state (sidebar search panel + background C-FIND queries).
+    search: SearchUiState,
+    // Tree node highlights for the last completed search.
+    search_marks: SearchMarks,
 }
 
 impl DicomBrowserApp {
@@ -164,6 +196,8 @@ impl DicomBrowserApp {
             diff_base: None,
             show_about_dialog: false,
             trans_move_dialog: TransMoveDialog::default(),
+            search: SearchUiState::default(),
+            search_marks: SearchMarks::default(),
         };
 
         if show_browser && !app.address_bar.current.is_empty() {
@@ -646,7 +680,7 @@ impl DicomBrowserApp {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = backend.query_instances(&study_uid, &series_uid);
-                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, result });
+                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
                 ctx.request_repaint();
             });
             return;
@@ -724,6 +758,161 @@ impl DicomBrowserApp {
 
         self.pending_navigation = None;
     }
+
+    // ── Search helpers ───────────────────────────────────────────────────────
+
+    /// Launch background C-FIND queries for unloaded series in the search scope,
+    /// then finalize immediately if everything is already loaded.
+    fn start_search_queries(&mut self, ctx: &egui::Context) {
+        let Some(_backend) = self.backend.as_ref() else { return };
+
+        self.search.running = true;
+        self.search.gen += 1;
+        self.search.pending = 0;
+        self.search.total = 0;
+        self.search_marks.clear();
+
+        let gen = self.search.gen;
+        let pi = self.search.scope_pi;
+        let scope_si = self.search.scope_si;
+        let scope_ri = self.search.scope_ri;
+        let scope_ii = self.search.scope_ii;
+
+        // Instance-level scope: instance already in tree, no C-FIND needed.
+        if scope_ii.is_some() {
+            self.search.running = false;
+            self.finalize_search();
+            return;
+        }
+
+        // Collect (si, ri) pairs that need an instance-level C-FIND.
+        let mut needs_load: Vec<(usize, usize)> = Vec::new();
+
+        if let (Some(si), Some(ri)) = (scope_si, scope_ri) {
+            // Series-level scope.
+            if self.patients[pi].studies[si].series[ri].load_state != LoadState::Loaded
+                && self.patients[pi].studies[si].series[ri].load_state != LoadState::Loading
+            {
+                needs_load.push((si, ri));
+            }
+        } else {
+            // Study-level or patient-level scope: iterate all visible series.
+            let si_range: Vec<usize> = match scope_si {
+                Some(si) => vec![si],
+                None => (0..self.patients[pi].studies.len()).collect(),
+            };
+            for si in si_range {
+                let study = &self.patients[pi].studies[si];
+                // Skip studies whose series list hasn't been loaded yet.
+                if study.load_state != LoadState::Loaded {
+                    continue;
+                }
+                for ri in 0..study.series.len() {
+                    let state = &self.patients[pi].studies[si].series[ri].load_state;
+                    if *state != LoadState::Loaded && *state != LoadState::Loading {
+                        needs_load.push((si, ri));
+                    }
+                }
+            }
+        }
+
+        self.search.pending = needs_load.len();
+        self.search.total = needs_load.len();
+
+        for (si, ri) in needs_load {
+            self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
+            let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
+            let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            let tx = self.task_tx.clone();
+            let ctx_clone = ctx.clone();
+            let backend = Arc::clone(self.backend.as_ref().unwrap());
+            std::thread::spawn(move || {
+                let result = backend.query_instances(&study_uid, &series_uid);
+                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: Some(gen), result });
+                ctx_clone.request_repaint();
+            });
+        }
+
+        if self.search.pending == 0 {
+            // Everything was already loaded — finalize synchronously.
+            self.search.running = false;
+            self.finalize_search();
+        }
+    }
+
+    /// Scan all loaded attributes in the search scope and populate `search_marks`.
+    fn finalize_search(&mut self) {
+        let needle = self.search.text.to_lowercase();
+        self.search_marks.clear();
+        if needle.is_empty() {
+            return;
+        }
+
+        self.search_marks.active = true;
+        let pi = self.search.scope_pi;
+        let scope_si = self.search.scope_si;
+        let scope_ri = self.search.scope_ri;
+        let scope_ii = self.search.scope_ii;
+
+        let attrs_match = |attrs: &[crate::backend::DicomAttribute]| -> bool {
+            attrs.iter().any(|a| {
+                a.tag.to_lowercase().contains(&needle)
+                    || a.name.to_lowercase().contains(&needle)
+                    || a.value.to_lowercase().contains(&needle)
+            })
+        };
+
+        let si_range: Vec<usize> = match scope_si {
+            Some(si) => vec![si],
+            None => (0..self.patients[pi].studies.len()).collect(),
+        };
+
+        for si in si_range {
+            let study = &self.patients[pi].studies[si];
+            let mut study_hit = attrs_match(&study.attributes);
+
+            let ri_range: Vec<usize> = match (scope_si, scope_ri) {
+                (Some(_), Some(ri)) => vec![ri],
+                _ => (0..study.series.len()).collect(),
+            };
+
+            for ri in ri_range {
+                let series = &self.patients[pi].studies[si].series[ri];
+                let mut series_hit = attrs_match(&series.attributes);
+
+                let ii_range: Vec<usize> = match (scope_si, scope_ri, scope_ii) {
+                    (Some(_), Some(_), Some(ii)) => vec![ii],
+                    _ => (0..series.instances.len()).collect(),
+                };
+
+                for ii in ii_range {
+                    let instance = &series.instances[ii];
+                    if attrs_match(&instance.attributes) {
+                        self.search_marks.instances.insert((pi, si, ri, ii));
+                        series_hit = true;
+                    }
+                }
+
+                if series_hit {
+                    self.search_marks.series.insert((pi, si, ri));
+                    study_hit = true;
+                }
+            }
+
+            if study_hit {
+                self.search_marks.studies.insert((pi, si));
+                self.search_marks.patients.insert(pi);
+            }
+        }
+
+        let total = self.search_marks.instances.len()
+            + self.search_marks.series.len()
+            + self.search_marks.studies.len();
+        self.status = format!(
+            "Search complete: {} node(s) matched \"{}\"",
+            total, self.search.text
+        );
+    }
 }
 
 impl eframe::App for DicomBrowserApp {
@@ -784,20 +973,48 @@ impl eframe::App for DicomBrowserApp {
                         }
                     }
                 }
-                TaskResult::InstancesLoaded { pi, si, ri, result } => {
+                TaskResult::InstancesLoaded { pi, si, ri, search_gen, result } => {
                     match result {
                         Ok(instances) => {
                             let n = instances.len();
                             self.patients[pi].studies[si].series[ri].instances = instances;
                             self.patients[pi].studies[si].series[ri].load_state = LoadState::Loaded;
-                            self.status = format!("Loaded {n} instances");
-                            self.try_progress_pending_navigation(ui.ctx());
+                            if search_gen.is_none() {
+                                self.status = format!("Loaded {n} instances");
+                                self.try_progress_pending_navigation(ui.ctx());
+                            }
+                            if let Some(gen) = search_gen {
+                                if gen == self.search.gen && self.search.running {
+                                    self.search.pending = self.search.pending.saturating_sub(1);
+                                    if self.search.pending == 0 {
+                                        self.finalize_search();
+                                        if let Some(queued_text) = self.search.queued.take() {
+                                            self.search.text = queued_text;
+                                            self.start_search_queries(ui.ctx());
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
-                            self.patients[pi].studies[si].series[ri].load_state =
-                                LoadState::Error(e.to_string());
-                            self.status = format!("Error loading instances: {e}");
-                            self.pending_navigation = None;
+                            if let Some(gen) = search_gen {
+                                // C-FIND error during search — decrement pending and continue
+                                if gen == self.search.gen && self.search.running {
+                                    self.search.pending = self.search.pending.saturating_sub(1);
+                                    if self.search.pending == 0 {
+                                        self.finalize_search();
+                                        if let Some(queued_text) = self.search.queued.take() {
+                                            self.search.text = queued_text;
+                                            self.start_search_queries(ui.ctx());
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.patients[pi].studies[si].series[ri].load_state =
+                                    LoadState::Error(e.to_string());
+                                self.status = format!("Error loading instances: {e}");
+                                self.pending_navigation = None;
+                            }
                         }
                     }
                 }
@@ -1092,7 +1309,30 @@ impl eframe::App for DicomBrowserApp {
                 .min_size(280.0)
                 .max_size(thirdscreen)
                 .show_inside(ui, |ui| {
-                    sidebar::show_sidebar(ui, &self.patients, &self.selection);
+                    let mut search_ctx = SidebarSearch {
+                        active: self.search.active,
+                        text: &mut self.search.text,
+                        running: self.search.running,
+                        pending: self.search.pending,
+                        total: self.search.total,
+                    };
+                    let triggered = sidebar::show_sidebar(
+                        ui,
+                        &self.patients,
+                        &self.selection,
+                        &mut search_ctx,
+                    );
+                    if triggered {
+                        if self.search.running {
+                            // Queue for after current search finishes
+                            self.search.queued = Some(self.search.text.clone());
+                        } else if self.search.text.is_empty() {
+                            // "Clear" pressed
+                            self.search_marks.clear();
+                        } else {
+                            self.start_search_queries(ui.ctx());
+                        }
+                    }
                 });
         }
 
@@ -1167,6 +1407,7 @@ impl eframe::App for DicomBrowserApp {
                     &mut self.tree_state,
                     &mut self.selection,
                     &open_attribute_files,
+                    &self.search_marks,
                 );
                 for action in actions {
                     match action {
@@ -1374,9 +1615,17 @@ impl eframe::App for DicomBrowserApp {
                             let backend = Arc::clone(self.backend.as_ref().unwrap());
                             std::thread::spawn(move || {
                                 let result = backend.query_instances(&study_uid, &series_uid);
-                                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, result });
+                                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
                                 ctx.request_repaint();
                             });
+                        }
+                        TreeAction::OpenSearch { pi, si, ri, ii } => {
+                            self.search.active = true;
+                            self.search.scope_pi = pi;
+                            self.search.scope_si = si;
+                            self.search.scope_ri = ri;
+                            self.search.scope_ii = ii;
+                            self.show_query_attrs = true;
                         }
                         TreeAction::OpenTransMove { pi, si, ri, ii } => {
                             if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
