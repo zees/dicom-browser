@@ -9,6 +9,7 @@ use dicom_core::Tag;
 use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::open_file;
 use rusqlite::{params, Connection};
+use uuid::Uuid;
 use walkdir::WalkDir;
 
 use super::{
@@ -622,5 +623,24 @@ impl DicomBackend for FilesystemBackend {
         }
 
         Ok(path)
+    }
+
+    fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
+        // Derive a stable filename from the SOP Instance UID in the file meta,
+        // falling back to the source filename.
+        let dest_name = dicom_object::open_file(file_path)
+            .ok()
+            .map(|obj| {
+                let uid = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
+                if uid.is_empty() { None } else { Some(format!("{uid}.dcm")) }
+            })
+            .flatten()
+            .or_else(|| file_path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| format!("{}.dcm", Uuid::new_v4()));
+
+        let dest = self.root_path.join(&dest_name);
+        std::fs::copy(file_path, &dest)
+            .map_err(|e| BackendError(format!("FS store: copy to {}: {e}", dest.display())))?;
+        Ok(())
     }
 }

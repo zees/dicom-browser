@@ -57,6 +57,14 @@ pub enum TreeAction {
     LoadInstances(usize, usize, usize),
     /// User selected "View Series" from the series context menu.
     ViewSeries(usize, usize, usize),
+    /// User selected "Trans-Move…" – open the Trans-Move dialog for this scope.
+    /// Indices: (patient, study?, series?, instance?)
+    OpenTransMove {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -125,6 +133,17 @@ pub fn show_tree(
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Trans-Move…").clicked() {
+                            actions.push(TreeAction::OpenTransMove {
+                                pi,
+                                si: None,
+                                ri: None,
+                                ii: None,
+                            });
+                            ui.close();
+                        }
+                    });
                 });
 
                 if !state.patients_open[pi] {
@@ -160,6 +179,17 @@ pub fn show_tree(
                                     instance_idx: None,
                                 };
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button("Trans-Move…").clicked() {
+                                    actions.push(TreeAction::OpenTransMove {
+                                        pi,
+                                        si: Some(si),
+                                        ri: None,
+                                        ii: None,
+                                    });
+                                    ui.close();
+                                }
+                            });
 
                             let mut will_open = state.studies_open[pi][si];
                             if expand_clicked {
@@ -219,6 +249,16 @@ pub fn show_tree(
                                             actions.push(TreeAction::ViewSeries(pi, si, ri));
                                             ui.close();
                                         }
+                                        ui.separator();
+                                        if ui.button("Trans-Move…").clicked() {
+                                            actions.push(TreeAction::OpenTransMove {
+                                                pi,
+                                                si: Some(si),
+                                                ri: Some(ri),
+                                                ii: None,
+                                            });
+                                            ui.close();
+                                        }
                                     });
 
                                     let mut will_open = state.series_open[pi][si][ri];
@@ -264,6 +304,16 @@ pub fn show_tree(
                                     ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
                                         let resp = ui.selectable_label(inst_selected, &inst_label);
                                         resp.context_menu(|ui| {
+                                            if ui.button("Trans-Move…").clicked() {
+                                                actions.push(TreeAction::OpenTransMove {
+                                                    pi,
+                                                    si: Some(si),
+                                                    ri: Some(ri),
+                                                    ii: Some(ii),
+                                                });
+                                                ui.close();
+                                            }
+                                            ui.separator();
                                             if ui.button("Set as Diff File A").clicked() {
                                                 actions.push(TreeAction::SelectDiffBase(pi, si, ri, ii));
                                                 ui.close();

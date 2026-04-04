@@ -51,6 +51,24 @@ pub struct Config {
     pub last_address: String,
 }
 
+/// How series pixel data is retrieved via DIMSE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrieveMode {
+    /// Single SERIES-level C-GET association.  The SCP pushes all instances
+    /// as sequential C-STORE sub-operations inside that one association.
+    /// Minimises association-handshake overhead.
+    SeriesGet,
+    /// One IMAGE-level C-GET association per instance, run in parallel (up to
+    /// `max_associations` at a time).  May be faster when the SCP is the
+    /// bottleneck per-association rather than per-dataset.
+    ParallelInstanceGet,
+}
+
+impl Default for RetrieveMode {
+    fn default() -> Self { RetrieveMode::SeriesGet }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DimseConfig {
     /// AE title this application uses when initiating associations.
@@ -59,8 +77,38 @@ pub struct DimseConfig {
     pub connection_timeout_secs: u64,
     /// DIMSE response timeout in seconds.
     pub response_timeout_secs: u64,
-    /// Maximum PDU length announced to the remote SCP.
+    /// Maximum PDU length announced for C-FIND and C-STORE associations.
+    /// Keep this at 65535 or below for broad compatibility.
     pub max_pdu_length: u32,
+    /// Maximum PDU length announced for C-GET (retrieval) associations.
+    /// Larger values reduce PDU fragmentation on pixel-data transfers.
+    /// Common values: 65536, 1048576 (1 MB), 4194304 (4 MB).
+    /// Defaults to `max_pdu_length` when absent or 0.
+    #[serde(default)]
+    pub transfer_pdu_length: u32,
+    /// Maximum number of simultaneous associations to the SCP.
+    /// All operations (C-FIND, C-GET, C-STORE) share this pool.
+    /// Set to the SCP's configured association limit.
+    #[serde(default = "DimseConfig::default_max_associations")]
+    pub max_associations: usize,
+    /// How series pixel data is retrieved.
+    /// "series_get" (default) or "parallel_instance_get".
+    #[serde(default)]
+    pub retrieve_mode: RetrieveMode,
+}
+
+impl DimseConfig {
+    fn default_max_associations() -> usize { 10 }
+
+    /// Returns the PDU length to use for C-GET (retrieval) associations.
+    /// Falls back to `max_pdu_length` when `transfer_pdu_length` is 0.
+    pub fn effective_transfer_pdu_length(&self) -> u32 {
+        if self.transfer_pdu_length > 0 {
+            self.transfer_pdu_length
+        } else {
+            self.max_pdu_length
+        }
+    }
 }
 
 impl Default for DimseConfig {
@@ -68,8 +116,11 @@ impl Default for DimseConfig {
         Self {
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
-            response_timeout_secs: 30,
+            response_timeout_secs: 0,
             max_pdu_length: 65_536,
+            max_associations: Self::default_max_associations(),
+            retrieve_mode: RetrieveMode::default(),
+            transfer_pdu_length: 0,
         }
     }
 }

@@ -250,6 +250,40 @@ impl DicomBackend for DicomwebBackend {
             .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
         Ok(path)
     }
+
+    fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
+        let file_bytes = std::fs::read(file_path)
+            .map_err(|e| BackendError(format!("STOW-RS: read file: {e}")))?;
+
+        // Build a multipart/related body with one DICOM part.
+        let boundary = format!("dicom_{}", uuid::Uuid::new_v4().simple());
+        let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 128);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/dicom\r\n\r\n");
+        body.extend_from_slice(&file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let content_type = format!(
+            "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
+        );
+        let url = self.endpoint("studies");
+        let resp = self
+            .client
+            .post(&url)
+            .header("Content-Type", content_type)
+            .body(body)
+            .send()
+            .map_err(|e| BackendError(format!("STOW-RS request failed for {url}: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body_text = resp.text().unwrap_or_default();
+            return Err(BackendError(format!(
+                "STOW-RS failed for {url}: HTTP {status} {body_text}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn get_tag_str(dataset: &Value, tag_hex: &str) -> String {

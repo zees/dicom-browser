@@ -23,6 +23,10 @@ use crate::ui::{
     diff_viewer::DicomDiffViewer,
     series_viewer::{RawFrame, SeriesViewer},
     sidebar,
+    trans_move_dialog::{
+        spawn_trans_move_worker, TransMoveDialog, TransMoveInstance, TransMoveSeries,
+        TransMoveSpec, TransMoveStudy,
+    },
     tree_view::{self, TreeAction, TreeSelection, TreeViewState},
 };
 
@@ -79,6 +83,9 @@ pub struct DicomBrowserApp {
 
     // About window visibility.
     show_about_dialog: bool,
+
+    // Trans-Move dialog.
+    trans_move_dialog: TransMoveDialog,
 }
 
 impl DicomBrowserApp {
@@ -156,6 +163,7 @@ impl DicomBrowserApp {
             pending_navigation: None,
             diff_base: None,
             show_about_dialog: false,
+            trans_move_dialog: TransMoveDialog::default(),
         };
 
         if show_browser && !app.address_bar.current.is_empty() {
@@ -1021,6 +1029,18 @@ impl eframe::App for DicomBrowserApp {
             self.show_about_dialog = about_open;
         }
 
+        // Trans-Move dialog — show every frame while open; handle start requests.
+        if self.trans_move_dialog.open {
+            let ctx = ui.ctx().clone();
+            if let Some(req) = self.trans_move_dialog.show(
+                &ctx,
+                ui,
+                &mut self.address_bar.history,
+            ) {
+                self.start_trans_move(req, &ctx);
+            }
+        }
+
         // ----------------------------------------------------------------
         // Status bar (bottom)
         // ----------------------------------------------------------------
@@ -1271,12 +1291,6 @@ impl eframe::App for DicomBrowserApp {
                                 continue;
                             }
 
-                            // Ensure instances are loaded — we need at least one to peek at pixel data
-                            if series.load_state != LoadState::Loaded || series.instances.is_empty() {
-                                self.status = "Expand the series first to load instance list.".to_owned();
-                                continue;
-                            }
-
                             let tab_label = if series_desc.is_empty() {
                                 modality.clone()
                             } else {
@@ -1291,6 +1305,8 @@ impl eframe::App for DicomBrowserApp {
                                     loading: true,
                                     total_frames: 0,
                                     retrieved_instances: 0,
+                                    // Use the known count if instances are already
+                                    // loaded; otherwise 0 (updated as frames arrive).
                                     total_instances: series.instances.len(),
                                 },
                             });
@@ -1298,19 +1314,7 @@ impl eframe::App for DicomBrowserApp {
                             self.show_instance_viewer = true;
                             self.show_query_attrs = false;
 
-                            // Collect all identifiers + order key (InstanceNumber).
                             let study_uid = study.study_instance_uid.clone();
-                            let instances: Vec<(String, String, i32)> = series.instances.iter()
-                                .map(|inst| {
-                                    let num = inst.instance_number.parse::<i32>().unwrap_or(0);
-                                    (
-                                        inst.sop_instance_uid.clone(),
-                                        inst.sop_class_uid.clone(),
-                                        num,
-                                    )
-                                })
-                                .collect();
-
                             let tx = self.task_tx.clone();
                             let ctx = ui.ctx().clone();
                             let backend = Arc::clone(self.backend.as_ref().unwrap());
@@ -1319,7 +1323,6 @@ impl eframe::App for DicomBrowserApp {
                                     backend,
                                     study_uid,
                                     series_uid,
-                                    instances,
                                     tab_idx,
                                     tx,
                                     ctx,
@@ -1374,6 +1377,17 @@ impl eframe::App for DicomBrowserApp {
                                 let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, result });
                                 ctx.request_repaint();
                             });
+                        }
+                        TreeAction::OpenTransMove { pi, si, ri, ii } => {
+                            if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
+                                let first_addr = self.address_bar.history.first().cloned();
+                                self.trans_move_dialog.open_for(
+                                    spec,
+                                    first_addr.as_deref(),
+                                );
+                            } else {
+                                self.status = "No active backend to move from.".to_owned();
+                            }
                         }
                     }
                 }
@@ -1506,6 +1520,205 @@ impl DicomBrowserApp {
                 self.status = format!("Could not open dropped files for diff: {e}");
             }
         }
+    }
+
+    /// Build a `TransMoveSpec` from the tree selection indices.
+    fn build_trans_move_spec(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) -> Option<TransMoveSpec> {
+        let backend = self.backend.as_ref()?;
+        let source_label = format!("{} — {}", backend.name(), self.build_scope_label(pi, si, ri, ii));
+
+        let studies = match (si, ri, ii) {
+            // Single instance
+            (Some(si), Some(ri), Some(ii)) => {
+                let study = &self.patients[pi].studies[si];
+                let series = &study.series[ri];
+                let inst = &series.instances[ii];
+                vec![TransMoveStudy {
+                    study_uid: study.study_instance_uid.clone(),
+                    series: vec![TransMoveSeries {
+                        series_uid: series.series_instance_uid.clone(),
+                        series_label: format!(
+                            "[{}] {} – {}",
+                            series.modality, series.series_number, series.series_description
+                        ),
+                        instances: vec![TransMoveInstance {
+                            sop_uid: inst.sop_instance_uid.clone(),
+                            sop_class_uid: inst.sop_class_uid.clone(),
+                            instance_number: inst.instance_number.clone(),
+                        }],
+                    }],
+                }]
+            }
+            // Single series (instances may or may not be loaded)
+            (Some(si), Some(ri), None) => {
+                let study = &self.patients[pi].studies[si];
+                let series = &study.series[ri];
+                let instances = series
+                    .instances
+                    .iter()
+                    .map(|i| TransMoveInstance {
+                        sop_uid: i.sop_instance_uid.clone(),
+                        sop_class_uid: i.sop_class_uid.clone(),
+                        instance_number: i.instance_number.clone(),
+                    })
+                    .collect();
+                vec![TransMoveStudy {
+                    study_uid: study.study_instance_uid.clone(),
+                    series: vec![TransMoveSeries {
+                        series_uid: series.series_instance_uid.clone(),
+                        series_label: format!(
+                            "[{}] {} – {}",
+                            series.modality, series.series_number, series.series_description
+                        ),
+                        instances,
+                    }],
+                }]
+            }
+            // Single study (series may or may not be loaded)
+            (Some(si), None, _) => {
+                let study = &self.patients[pi].studies[si];
+                let series = study
+                    .series
+                    .iter()
+                    .map(|s| {
+                        let instances = s
+                            .instances
+                            .iter()
+                            .map(|i| TransMoveInstance {
+                                sop_uid: i.sop_instance_uid.clone(),
+                                sop_class_uid: i.sop_class_uid.clone(),
+                                instance_number: i.instance_number.clone(),
+                            })
+                            .collect();
+                        TransMoveSeries {
+                            series_uid: s.series_instance_uid.clone(),
+                            series_label: format!(
+                                "[{}] {} – {}",
+                                s.modality, s.series_number, s.series_description
+                            ),
+                            instances,
+                        }
+                    })
+                    .collect();
+                vec![TransMoveStudy {
+                    study_uid: study.study_instance_uid.clone(),
+                    series,
+                }]
+            }
+            // Patient — all studies
+            (None, _, _) => self.patients[pi]
+                .studies
+                .iter()
+                .map(|study| {
+                    let series = study
+                        .series
+                        .iter()
+                        .map(|s| {
+                            let instances = s
+                                .instances
+                                .iter()
+                                .map(|i| TransMoveInstance {
+                                    sop_uid: i.sop_instance_uid.clone(),
+                                    sop_class_uid: i.sop_class_uid.clone(),
+                                    instance_number: i.instance_number.clone(),
+                                })
+                                .collect();
+                            TransMoveSeries {
+                                series_uid: s.series_instance_uid.clone(),
+                                series_label: format!(
+                                    "[{}] {} – {}",
+                                    s.modality, s.series_number, s.series_description
+                                ),
+                                instances,
+                            }
+                        })
+                        .collect();
+                    TransMoveStudy {
+                        study_uid: study.study_instance_uid.clone(),
+                        series,
+                    }
+                })
+                .collect(),
+        };
+
+        Some(TransMoveSpec { studies, source_label })
+    }
+
+    fn build_scope_label(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) -> String {
+        let patient = &self.patients[pi];
+        match (si, ri, ii) {
+            (Some(si), Some(ri), Some(ii)) => {
+                let inst = &patient.studies[si].series[ri].instances[ii];
+                format!("Instance #{}", inst.instance_number)
+            }
+            (Some(si), Some(ri), None) => {
+                let s = &patient.studies[si].series[ri];
+                format!("[{}] {}", s.modality, s.series_description)
+            }
+            (Some(si), None, _) => {
+                let study = &patient.studies[si];
+                format!("Study {}", study.study_date)
+            }
+            _ => format!("Patient {}", patient.patient_name),
+        }
+    }
+
+    /// Called when the user presses Trans-Move in the dialog.
+    fn start_trans_move(&mut self, req: crate::ui::trans_move_dialog::TransMoveRequest, ctx: &egui::Context) {
+        let Some(source) = self.backend.as_ref() else {
+            self.status = "Trans-Move: no active source backend.".to_owned();
+            return;
+        };
+
+        let resolved = crate::backend::resolve_address(&req.target_address);
+        let target: Arc<dyn DicomBackend> = match resolved.kind {
+            crate::backend::AddressKind::Dimse => Arc::new(
+                crate::backend::dimse::DimseBackend::new(
+                    resolved.backend_address.clone(),
+                    self.dimse_config.clone(),
+                ),
+            ),
+            crate::backend::AddressKind::DICOMweb => Arc::new(
+                crate::backend::dicomweb::DicomwebBackend::new(
+                    resolved.backend_address.clone(),
+                ),
+            ),
+            crate::backend::AddressKind::FileSystem => {
+                let db = crate::config::config_dir().join("filesystem_cache.db");
+                Arc::new(crate::backend::filesystem::FilesystemBackend::new(
+                    resolved.backend_address.clone(),
+                    db,
+                ))
+            }
+        };
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        self.trans_move_dialog.mark_running(rx, Arc::clone(&cancel));
+
+        spawn_trans_move_worker(
+            Arc::clone(source),
+            target,
+            req.spec,
+            cancel,
+            tx,
+            ctx.clone(),
+        );
+
+        self.status = "Trans-Move started.".to_owned();
     }
 
     fn handle_os_drop(&mut self, ctx: &egui::Context) {

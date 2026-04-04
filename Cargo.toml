@@ -9,17 +9,17 @@ egui = "0.34"
 egui_extras = { version = "0.34" }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
-dicom-object = "0.7"
-dicom-dictionary-std = "0.7"
-dicom-core = "0.7"
-dicom-ul = "0.7"
-dicom-encoding = "0.7"
-dicom-transfer-syntax-registry = "0.7"
+dicom-object = "0.9"
+dicom-dictionary-std = "0.9"
+dicom-core = "0.9"
+dicom-ul = "0.9"
+dicom-encoding = "0.9"
+dicom-transfer-syntax-registry = "0.9"
 rfd = "0.15"
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 walkdir = "2"
-dicom-pixeldata = "0.7"
+dicom-pixeldata = "0.9"
 image = "0.25"

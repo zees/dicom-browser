@@ -5,13 +5,8 @@
             "type": "lldb",
             "request": "launch",
             "name": "Debug DICOM Browser",
-            "cargo": {
-                "args": ["build", "--bin=dicom_browser", "--package=dicom_browser"],
-                "filter": {
-                    "name": "dicom_browser",
-                    "kind": "bin"
-                }
-            },
+            "program": "${workspaceFolder}/target/debug/dicom_browser",
+            "preLaunchTask": "cargo build (debug)",
             "args": [],
             "cwd": "${workspaceFolder}",
             "env": {
@@ -23,13 +18,8 @@
             "type": "lldb",
             "request": "launch",
             "name": "Debug DICOM Attribute Editor (file)",
-            "cargo": {
-                "args": ["build", "--bin=dicom_browser", "--package=dicom_browser"],
-                "filter": {
-                    "name": "dicom_browser",
-                    "kind": "bin"
-                }
-            },
+            "program": "${workspaceFolder}/target/debug/dicom_browser",
+            "preLaunchTask": "cargo build (debug)",
             "args": ["${input:dicomFile}"],
             "cwd": "${workspaceFolder}",
             "env": {
