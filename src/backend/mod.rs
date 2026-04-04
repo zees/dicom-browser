@@ -169,10 +169,15 @@ pub trait DicomBackend: Send + Sync {
     }
 
     /// Study Root C-FIND at IMAGE level for a given Study + Series Instance UID.
+    ///
+    /// `modality` is the series modality (e.g. "CT", "RTSTRUCT") and is used to
+    /// select which optional return keys / includefield parameters to request.
+    /// Pass `""` when the modality is unknown.
     fn query_instances(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        modality: &str,
     ) -> Result<Vec<Instance>, BackendError>;
 
     /// Retrieve a single SOP instance via C-GET.
@@ -197,7 +202,8 @@ pub trait DicomBackend: Send + Sync {
         series_instance_uid: &str,
         on_instance: &mut dyn FnMut(std::path::PathBuf),
     ) -> Result<(), BackendError> {
-        let instances = self.query_instances(study_instance_uid, series_instance_uid)?;
+        // Modality unknown at this point — pass "" so each backend uses its fallback.
+        let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
         for inst in &instances {
             let path = self.get_instance(
                 study_instance_uid,
@@ -445,3 +451,31 @@ fn parse_remote_navigation(path: &str) -> NavigationTarget {
         sop_instance_uid: sop_uid.to_owned(),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Modality classification helpers (used by all backends)
+// ---------------------------------------------------------------------------
+
+pub fn is_rtstruct(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTSTRUCT")
+}
+
+pub fn is_rtplan(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTPLAN")
+}
+
+pub fn is_rtdose(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTDOSE")
+}
+
+/// Returns true for modalities that produce spatial image data
+/// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
+pub fn is_image_modality(modality: &str) -> bool {
+    matches!(
+        modality.to_uppercase().as_str(),
+        "CT" | "MR" | "PT" | "NM" | "CR" | "DX" | "XR" | "RG" | "RF"
+            | "MG" | "US" | "OT" | "SC" | "XA" | "XRF" | "ES" | "OP"
+            | "CBCT" | "PX" | "IO"
+    )
+}
+

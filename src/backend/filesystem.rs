@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery,
+    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,29 @@ const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+// RT Structure Set
+const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
+const TAG_STRUCTURE_SET_NAME: Tag = Tag(0x3006, 0x0004);
+const TAG_STRUCTURE_SET_DATE: Tag = Tag(0x3006, 0x0008);
+const TAG_STRUCTURE_SET_TIME: Tag = Tag(0x3006, 0x0009);
+// RT Plan
+const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
+const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
+const TAG_RT_PLAN_DESCRIPTION: Tag = Tag(0x300A, 0x0004);
+const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
+const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
+const TAG_PLAN_INTENT: Tag = Tag(0x300A, 0x000A);
+const TAG_TREATMENT_SITE: Tag = Tag(0x3010, 0x0077);
+// RT Dose
+const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
+const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
+const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
+const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
+const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
+// Images
+const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
+const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
+const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
 
 // ---------------------------------------------------------------------------
 // Internal record (maps 1:1 to a DB row)
@@ -61,6 +84,29 @@ struct InstanceRecord {
     sop_class_uid: String,
     instance_number: String,
     attributes_json: String,
+    // RT Structure Set
+    structure_set_label: String,
+    structure_set_name: String,
+    structure_set_date: String,
+    structure_set_time: String,
+    // RT Plan
+    rt_plan_label: String,
+    rt_plan_name: String,
+    rt_plan_description: String,
+    rt_plan_date: String,
+    rt_plan_time: String,
+    plan_intent: String,
+    treatment_site: String,
+    // RT Dose
+    content_date: String,
+    content_time: String,
+    dose_type: String,
+    dose_comment: String,
+    dose_summation_type: String,
+    // Images
+    image_position_patient: String,
+    rows: String,
+    columns: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -87,34 +133,57 @@ impl FilesystemBackend {
         }
         let conn = Connection::open(&self.db_path)
             .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
+        eprintln!("[FS] open_db: {:?}", self.db_path);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS instances (
-                file_path           TEXT PRIMARY KEY,
-                file_mtime          INTEGER NOT NULL,
-                patient_id          TEXT NOT NULL,
-                patient_name        TEXT NOT NULL,
-                patient_birth_date  TEXT NOT NULL,
-                patient_sex         TEXT NOT NULL,
-                study_instance_uid  TEXT NOT NULL,
-                study_date          TEXT NOT NULL,
-                study_description   TEXT NOT NULL,
-                accession_number    TEXT NOT NULL,
-                series_instance_uid TEXT NOT NULL,
-                series_number       TEXT NOT NULL,
-                modality            TEXT NOT NULL,
-                series_description  TEXT NOT NULL,
-                sop_instance_uid    TEXT NOT NULL,
-                sop_class_uid       TEXT NOT NULL,
-                instance_number     TEXT NOT NULL,
-                attributes_json     TEXT NOT NULL
+                file_path             TEXT PRIMARY KEY,
+                file_mtime            INTEGER NOT NULL,
+                patient_id            TEXT NOT NULL,
+                patient_name          TEXT NOT NULL,
+                patient_birth_date    TEXT NOT NULL,
+                patient_sex           TEXT NOT NULL,
+                study_instance_uid    TEXT NOT NULL,
+                study_date            TEXT NOT NULL,
+                study_description     TEXT NOT NULL,
+                accession_number      TEXT NOT NULL,
+                series_instance_uid   TEXT NOT NULL,
+                series_number         TEXT NOT NULL,
+                modality              TEXT NOT NULL,
+                series_description    TEXT NOT NULL,
+                sop_instance_uid      TEXT NOT NULL,
+                sop_class_uid         TEXT NOT NULL,
+                instance_number       TEXT NOT NULL,
+                attributes_json       TEXT NOT NULL
             );",
         )
         .map_err(|e| BackendError(format!("Cannot init DB schema: {e}")))?;
+        // Migrate: add RT/image columns if they don't exist yet.
+        eprintln!("[FS] open_db: CREATE TABLE OK, running migrations");
+        for col in &[
+            "structure_set_label", "structure_set_name",
+            "structure_set_date",  "structure_set_time",
+            "rt_plan_label",       "rt_plan_name",
+            "rt_plan_description", "rt_plan_date", "rt_plan_time",
+            "plan_intent",         "treatment_site",
+            "content_date",        "content_time",
+            "dose_type",           "dose_comment",  "dose_summation_type",
+            "image_position_patient", "rows",        "columns",
+        ] {
+            match conn.execute(
+                &format!("ALTER TABLE instances ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
+                [],
+            ) {
+                Ok(_) => eprintln!("[FS] migration: added column {col}"),
+                Err(e) => eprintln!("[FS] migration: column {col} skipped ({e})"),
+            }
+        }
+        eprintln!("[FS] open_db: done");
         Ok(conn)
     }
 
     /// Scan the root path, update the cache, and return all cached records.
     fn scan_and_sync(&self, conn: &Connection) -> Result<Vec<InstanceRecord>, BackendError> {
+        eprintln!("[FS] scan_and_sync: root={:?}", self.root_path);
         let mut found_paths: Vec<String> = Vec::new();
         let mut records: Vec<InstanceRecord> = Vec::new();
 
@@ -131,10 +200,18 @@ impl FilesystemBackend {
             found_paths.push(path_str.clone());
 
             match load_cached(conn, &path_str, mtime) {
-                Some(rec) => records.push(rec),
+                Some(rec) => {
+                    eprintln!("[FS] cached: {path_str}");
+                    records.push(rec);
+                }
                 None => {
-                    if let Some(rec) = parse_and_cache(conn, path, &path_str, mtime) {
-                        records.push(rec);
+                    eprintln!("[FS] parsing: {path_str}");
+                    match parse_and_cache(conn, path, &path_str, mtime) {
+                        Some(rec) => {
+                            eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
+                            records.push(rec);
+                        }
+                        None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
                     }
                 }
             }
@@ -161,6 +238,7 @@ impl FilesystemBackend {
                 .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
         }
 
+        eprintln!("[FS] scan_and_sync: {} records total", records.len());
         Ok(records)
     }
 }
@@ -243,6 +321,25 @@ fn parse_and_cache(
         sop_class_uid: get_str(&obj, TAG_SOP_CLASS_UID),
         instance_number: get_str(&obj, TAG_INSTANCE_NUMBER),
         attributes_json: collect_attributes_json(&obj),
+        structure_set_label: get_str(&obj, TAG_STRUCTURE_SET_LABEL),
+        structure_set_name: get_str(&obj, TAG_STRUCTURE_SET_NAME),
+        structure_set_date: get_str(&obj, TAG_STRUCTURE_SET_DATE),
+        structure_set_time: get_str(&obj, TAG_STRUCTURE_SET_TIME),
+        rt_plan_label: get_str(&obj, TAG_RT_PLAN_LABEL),
+        rt_plan_name: get_str(&obj, TAG_RT_PLAN_NAME),
+        rt_plan_description: get_str(&obj, TAG_RT_PLAN_DESCRIPTION),
+        rt_plan_date: get_str(&obj, TAG_RT_PLAN_DATE),
+        rt_plan_time: get_str(&obj, TAG_RT_PLAN_TIME),
+        plan_intent: get_str(&obj, TAG_PLAN_INTENT),
+        treatment_site: get_str(&obj, TAG_TREATMENT_SITE),
+        content_date: get_str(&obj, TAG_CONTENT_DATE),
+        content_time: get_str(&obj, TAG_CONTENT_TIME),
+        dose_type: get_str(&obj, TAG_DOSE_TYPE),
+        dose_comment: get_str(&obj, TAG_DOSE_COMMENT),
+        dose_summation_type: get_str(&obj, TAG_DOSE_SUMMATION_TYPE),
+        image_position_patient: get_str(&obj, TAG_IMAGE_POSITION_PATIENT),
+        rows: get_str(&obj, TAG_ROWS),
+        columns: get_str(&obj, TAG_COLUMNS),
     };
 
     // Skip files that don't have the mandatory UIDs.
@@ -253,8 +350,10 @@ fn parse_and_cache(
         return None;
     }
 
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO instances VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+    let insert_result = conn.execute(
+        "INSERT OR REPLACE INTO instances VALUES \
+         (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,\
+          ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37)",
         params![
             &rec.file_path,
             mtime,
@@ -274,8 +373,30 @@ fn parse_and_cache(
             &rec.sop_class_uid,
             &rec.instance_number,
             &rec.attributes_json,
+            &rec.structure_set_label,
+            &rec.structure_set_name,
+            &rec.structure_set_date,
+            &rec.structure_set_time,
+            &rec.rt_plan_label,
+            &rec.rt_plan_name,
+            &rec.rt_plan_description,
+            &rec.rt_plan_date,
+            &rec.rt_plan_time,
+            &rec.plan_intent,
+            &rec.treatment_site,
+            &rec.content_date,
+            &rec.content_time,
+            &rec.dose_type,
+            &rec.dose_comment,
+            &rec.dose_summation_type,
+            &rec.image_position_patient,
+            &rec.rows,
+            &rec.columns,
         ],
     );
+    if let Err(e) = insert_result {
+        eprintln!("[FS] INSERT failed for {path_str}: {e}");
+    }
 
     Some(rec)
 }
@@ -285,7 +406,12 @@ fn load_cached(conn: &Connection, path_str: &str, mtime: i64) -> Option<Instance
         "SELECT file_path, patient_id, patient_name, patient_birth_date, patient_sex,
                 study_instance_uid, study_date, study_description, accession_number,
                 series_instance_uid, series_number, modality, series_description,
-                sop_instance_uid, sop_class_uid, instance_number, attributes_json
+                sop_instance_uid, sop_class_uid, instance_number, attributes_json,
+                structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+                rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
+                plan_intent, treatment_site,
+                content_date, content_time, dose_type, dose_comment, dose_summation_type,
+                image_position_patient, rows, columns
          FROM instances WHERE file_path = ?1 AND file_mtime = ?2",
         params![path_str, mtime],
         |row| {
@@ -307,6 +433,25 @@ fn load_cached(conn: &Connection, path_str: &str, mtime: i64) -> Option<Instance
                 sop_class_uid: row.get(14)?,
                 instance_number: row.get(15)?,
                 attributes_json: row.get(16)?,
+                structure_set_label: row.get(17)?,
+                structure_set_name: row.get(18)?,
+                structure_set_date: row.get(19)?,
+                structure_set_time: row.get(20)?,
+                rt_plan_label: row.get(21)?,
+                rt_plan_name: row.get(22)?,
+                rt_plan_description: row.get(23)?,
+                rt_plan_date: row.get(24)?,
+                rt_plan_time: row.get(25)?,
+                plan_intent: row.get(26)?,
+                treatment_site: row.get(27)?,
+                content_date: row.get(28)?,
+                content_time: row.get(29)?,
+                dose_type: row.get(30)?,
+                dose_comment: row.get(31)?,
+                dose_summation_type: row.get(32)?,
+                image_position_patient: row.get(33)?,
+                rows: row.get(34)?,
+                columns: row.get(35)?,
             })
         },
     )
@@ -386,6 +531,52 @@ fn record_matches_query(rec: &InstanceRecord, query: &StudyQuery) -> bool {
 // ---------------------------------------------------------------------------
 // Convert JSON attributes back into Vec<DicomAttribute>
 // ---------------------------------------------------------------------------
+
+/// Build the C-FIND equivalent attribute list for an instance from its named DB columns.
+fn instance_attributes_from_record(rec: &InstanceRecord, modality: &str) -> Vec<DicomAttribute> {
+    let mut attrs = vec![
+        DicomAttribute::new("(0008,0018)", "SOPInstanceUID", &rec.sop_instance_uid),
+        DicomAttribute::new("(0008,0016)", "SOPClassUID",    &rec.sop_class_uid),
+        DicomAttribute::new("(0020,0013)", "InstanceNumber", &rec.instance_number),
+    ];
+    if is_rtstruct(modality) {
+        attrs.extend([
+            DicomAttribute::new("(3006,0002)", "StructureSetLabel", &rec.structure_set_label),
+            DicomAttribute::new("(3006,0004)", "StructureSetName",  &rec.structure_set_name),
+            DicomAttribute::new("(3006,0008)", "StructureSetDate",  &rec.structure_set_date),
+            DicomAttribute::new("(3006,0009)", "StructureSetTime",  &rec.structure_set_time),
+        ]);
+    }
+    if is_rtplan(modality) {
+        attrs.extend([
+            DicomAttribute::new("(300A,0002)", "RTPlanLabel",       &rec.rt_plan_label),
+            DicomAttribute::new("(300A,0003)", "RTPlanName",        &rec.rt_plan_name),
+            DicomAttribute::new("(300A,0004)", "RTPlanDescription", &rec.rt_plan_description),
+            DicomAttribute::new("(300A,0006)", "RTPlanDate",        &rec.rt_plan_date),
+            DicomAttribute::new("(300A,0007)", "RTPlanTime",        &rec.rt_plan_time),
+            DicomAttribute::new("(300A,000A)", "PlanIntent",        &rec.plan_intent),
+            DicomAttribute::new("(3010,0077)", "TreatmentSite",     &rec.treatment_site),
+        ]);
+    }
+    if is_rtdose(modality) {
+        attrs.extend([
+            DicomAttribute::new("(0008,0023)", "ContentDate",       &rec.content_date),
+            DicomAttribute::new("(0008,0033)", "ContentTime",       &rec.content_time),
+            DicomAttribute::new("(3004,0004)", "DoseType",          &rec.dose_type),
+            DicomAttribute::new("(3004,0006)", "DoseComment",       &rec.dose_comment),
+            DicomAttribute::new("(3004,000A)", "DoseSummationType", &rec.dose_summation_type),
+        ]);
+    }
+    if is_image_modality(modality) {
+        attrs.extend([
+            DicomAttribute::new("(0020,0032)", "ImagePositionPatient", &rec.image_position_patient),
+            DicomAttribute::new("(0028,0010)", "Rows",    &rec.rows),
+            DicomAttribute::new("(0028,0011)", "Columns", &rec.columns),
+        ]);
+    }
+    attrs.retain(|a| !a.value.is_empty());
+    attrs
+}
 
 fn parse_attributes(json: &str) -> Vec<DicomAttribute> {
     serde_json::from_str::<Vec<serde_json::Value>>(json)
@@ -480,7 +671,7 @@ fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> {
             sop_instance_uid: rec.sop_instance_uid.clone(),
             sop_class_uid: rec.sop_class_uid.clone(),
             instance_number: rec.instance_number.clone(),
-            attributes: parse_attributes(&rec.attributes_json),
+            attributes: instance_attributes_from_record(&rec, &rec.modality),
         });
     }
 
@@ -497,15 +688,19 @@ impl DicomBackend for FilesystemBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        eprintln!("[FS] query_studies: start");
         let conn = self.open_db()?;
         let records = self.scan_and_sync(&conn)?;
+        eprintln!("[FS] query_studies: {} records after scan", records.len());
 
         let filtered: Vec<InstanceRecord> = records
             .into_iter()
             .filter(|r| record_matches_query(r, query))
             .collect();
+        eprintln!("[FS] query_studies: {} records after filter", filtered.len());
 
         let mut patients = group_into_patients(filtered);
+        eprintln!("[FS] query_studies: {} patients grouped", patients.len());
 
         // Strip instances from series/studies — only study-level data is requested here.
         // Series are set to NotLoaded so the lazy-loader fetches them on demand.
@@ -563,31 +758,69 @@ impl DicomBackend for FilesystemBackend {
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
         let conn = self.open_db()?;
 
         let mut stmt = conn.prepare(
-            "SELECT sop_instance_uid, sop_class_uid, instance_number, attributes_json
+            "SELECT sop_instance_uid, sop_class_uid, instance_number,
+                    structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+                    rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
+                    plan_intent, treatment_site,
+                    content_date, content_time, dose_type, dose_comment, dose_summation_type,
+                    image_position_patient, rows, columns
              FROM instances
              WHERE study_instance_uid = ?1 AND series_instance_uid = ?2",
         ).map_err(|e| BackendError(e.to_string()))?;
 
         let instances: Vec<Instance> = stmt
             .query_map(params![study_instance_uid, series_instance_uid], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
+                Ok(InstanceRecord {
+                    file_path: String::new(),
+                    patient_id: String::new(),
+                    patient_name: String::new(),
+                    patient_birth_date: String::new(),
+                    patient_sex: String::new(),
+                    study_instance_uid: String::new(),
+                    study_date: String::new(),
+                    study_description: String::new(),
+                    accession_number: String::new(),
+                    series_instance_uid: String::new(),
+                    series_number: String::new(),
+                    modality: String::new(),
+                    series_description: String::new(),
+                    sop_instance_uid: row.get(0)?,
+                    sop_class_uid: row.get(1)?,
+                    instance_number: row.get(2)?,
+                    attributes_json: String::new(),
+                    structure_set_label: row.get(3)?,
+                    structure_set_name: row.get(4)?,
+                    structure_set_date: row.get(5)?,
+                    structure_set_time: row.get(6)?,
+                    rt_plan_label: row.get(7)?,
+                    rt_plan_name: row.get(8)?,
+                    rt_plan_description: row.get(9)?,
+                    rt_plan_date: row.get(10)?,
+                    rt_plan_time: row.get(11)?,
+                    plan_intent: row.get(12)?,
+                    treatment_site: row.get(13)?,
+                    content_date: row.get(14)?,
+                    content_time: row.get(15)?,
+                    dose_type: row.get(16)?,
+                    dose_comment: row.get(17)?,
+                    dose_summation_type: row.get(18)?,
+                    image_position_patient: row.get(19)?,
+                    rows: row.get(20)?,
+                    columns: row.get(21)?,
+                })
             })
             .map_err(|e| BackendError(e.to_string()))?
             .filter_map(|r| r.ok())
-            .map(|(sop_uid, sop_class, inst_num, attrs_json)| Instance {
-                sop_instance_uid: sop_uid,
-                sop_class_uid: sop_class,
-                instance_number: inst_num,
-                attributes: parse_attributes(&attrs_json),
+            .map(|rec| Instance {
+                sop_instance_uid: rec.sop_instance_uid.clone(),
+                sop_class_uid: rec.sop_class_uid.clone(),
+                instance_number: rec.instance_number.clone(),
+                attributes: instance_attributes_from_record(&rec, modality),
             })
             .collect();
 

@@ -2,8 +2,8 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{Receiver, Sender},
-    Arc,
+    mpsc::{self, Receiver, Sender},
+    Arc, Mutex,
 };
 
 use egui::{Color32, RichText, ScrollArea, Ui};
@@ -451,6 +451,49 @@ pub fn spawn_trans_move_worker(
     });
 }
 
+/// Retrieve one instance from `source` and store it to `target`.
+/// Retries with exponential backoff on association-level rejections.
+fn transfer_instance(
+    source: &dyn DicomBackend,
+    target: &dyn DicomBackend,
+    study_uid: &str,
+    series_uid: &str,
+    inst: &TransMoveInstance,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let delays_ms: &[u64] = &[
+        500, 1_000, 2_000, 4_000, 4_000, 4_000,
+        4_000, 4_000, 4_000, 4_000, 4_000, 4_000,
+        4_000, 4_000, 4_000,
+    ];
+    let mut last_err = String::new();
+    for (attempt, &wait_ms) in std::iter::once(&0u64).chain(delays_ms.iter()).enumerate() {
+        if attempt > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
+        match source.get_instance(study_uid, series_uid, &inst.sop_uid, &inst.sop_class_uid) {
+            Ok(path) => {
+                let store_result = target.store_instance(&path);
+                let temp_dir = std::env::temp_dir();
+                if path.starts_with(&temp_dir) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return store_result.map_err(|e| format!("store: {e}"));
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if !last_err.contains("association") {
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!("retrieve: {last_err}"))
+}
+
 fn run_trans_move(
     source: Arc<dyn DicomBackend>,
     target: Arc<dyn DicomBackend>,
@@ -495,7 +538,7 @@ fn run_trans_move(
 
             // Resolve instance list.
             let instances: Vec<TransMoveInstance> = if series.instances.is_empty() {
-                match source.query_instances(&study.study_uid, &series.series_uid) {
+                match source.query_instances(&study.study_uid, &series.series_uid, "") {
                     Ok(vec) => vec.into_iter().map(instance_to_spec).collect(),
                     Err(e) => {
                         let _ = tx.send(TransMoveUpdate::Log {
@@ -521,95 +564,64 @@ fn run_trans_move(
             });
             ctx.request_repaint();
 
-            for (idx, inst) in instances.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    break 'studies;
-                }
+            // ── Parallel worker pool ─────────────────────────────────────
+            struct InstResult { number: String, error: Option<String> }
 
-                // Retrieve from source. If the server rejects the association
-                // because all slots are in use (e.g. by the series viewer),
-                // keep retrying with increasing delays for up to ~60 seconds.
-                let path = {
-                    let mut last_err = String::new();
-                    let mut result = None;
-                    // Delays: 0.5 s, 1 s, 2 s, 4 s, 4 s, 4 s … (cap at 4 s)
-                    let delays_ms: &[u64] = &[500, 1_000, 2_000, 4_000, 4_000, 4_000,
-                                              4_000, 4_000, 4_000, 4_000, 4_000, 4_000,
-                                              4_000, 4_000, 4_000];
-                    for (attempt, &wait_ms) in std::iter::once(&0u64)
-                        .chain(delays_ms.iter())
-                        .enumerate()
-                    {
-                        if attempt > 0 {
-                            if cancel.load(Ordering::Relaxed) { break; }
-                            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                        }
-                        match source.get_instance(
-                            &study.study_uid,
-                            &series.series_uid,
-                            &inst.sop_uid,
-                            &inst.sop_class_uid,
-                        ) {
-                            Ok(p) => { result = Some(p); break; }
-                            Err(e) => {
-                                last_err = e.to_string();
-                                // Only retry on association-level rejections.
-                                if !last_err.contains("association") {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    match result {
-                        Some(p) => p,
-                        None => {
-                            total_errors += 1;
-                            let _ = tx.send(TransMoveUpdate::InstanceDone {
-                                number: inst.instance_number.clone(),
-                                done_in_series: idx + 1,
-                                total_in_series,
-                                is_error: true,
-                                message: format!("retrieve: {last_err}"),
-                            });
-                            ctx.request_repaint();
-                            continue;
-                        }
-                    }
-                };
+            let workers = 8usize.min(total_in_series.max(1));
+            let (inst_tx, inst_rx) = mpsc::channel::<TransMoveInstance>();
+            let inst_rx = Arc::new(Mutex::new(inst_rx));
+            let (res_tx, res_rx) = mpsc::channel::<InstResult>();
 
-                // Store to target immediately.
-                let store_result = target.store_instance(&path);
+            for _ in 0..workers {
+                let inst_rx = Arc::clone(&inst_rx);
+                let res_tx = res_tx.clone();
+                let source = Arc::clone(&source);
+                let target = Arc::clone(&target);
+                let study_uid = study.study_uid.clone();
+                let series_uid = series.series_uid.clone();
+                let cancel = Arc::clone(&cancel);
+                std::thread::spawn(move || loop {
+                    let inst = { inst_rx.lock().unwrap().recv() };
+                    let inst = match inst {
+                        Ok(i) => i,
+                        Err(_) => return,
+                    };
+                    let error = if cancel.load(Ordering::Relaxed) {
+                        Some("cancelled".to_owned())
+                    } else {
+                        transfer_instance(
+                            &*source, &*target,
+                            &study_uid, &series_uid,
+                            &inst, &cancel,
+                        ).err()
+                    };
+                    let _ = res_tx.send(InstResult { number: inst.instance_number, error });
+                });
+            }
+            drop(res_tx);
 
-                // Clean up temp file (filesystem backend returns original path;
-                // other backends write to temp dir — only delete temp-dir files).
-                let temp_dir = std::env::temp_dir();
-                if path.starts_with(&temp_dir) {
-                    let _ = std::fs::remove_file(&path);
-                }
+            for inst in instances {
+                let _ = inst_tx.send(inst);
+            }
+            drop(inst_tx);
 
-                match store_result {
-                    Ok(()) => {
-                        total_done += 1;
-                        let _ = tx.send(TransMoveUpdate::InstanceDone {
-                            number: inst.instance_number.clone(),
-                            done_in_series: idx + 1,
-                            total_in_series,
-                            is_error: false,
-                            message: String::new(),
-                        });
-                    }
-                    Err(e) => {
-                        total_errors += 1;
-                        let _ = tx.send(TransMoveUpdate::InstanceDone {
-                            number: inst.instance_number.clone(),
-                            done_in_series: idx + 1,
-                            total_in_series,
-                            is_error: true,
-                            message: format!("store: {e}"),
-                        });
-                    }
-                }
+            let mut done_in_series = 0usize;
+            for res in res_rx {
+                done_in_series += 1;
+                let is_error = res.error.is_some();
+                if is_error { total_errors += 1; } else { total_done += 1; }
+                let _ = tx.send(TransMoveUpdate::InstanceDone {
+                    number: res.number,
+                    done_in_series,
+                    total_in_series,
+                    is_error,
+                    message: res.error.unwrap_or_default(),
+                });
                 ctx.request_repaint();
+            }
+
+            if cancel.load(Ordering::Relaxed) {
+                break 'studies;
             }
         }
     }

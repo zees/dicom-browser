@@ -11,7 +11,7 @@ use crate::private_attributes::lookup_private_name;
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery,
+    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 
 pub struct DicomwebBackend {
@@ -200,9 +200,50 @@ impl DicomBackend for DicomwebBackend {
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
         let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
-        let datasets = self.send_json_query(&suffix, &[])?;
+        let mut fields: Vec<(&str, &str)> = Vec::new();
+        if is_rtstruct(modality) {
+            fields.extend([
+                ("includefield", "30060002"), // StructureSetLabel
+                ("includefield", "30060004"), // StructureSetName
+                ("includefield", "30060008"), // StructureSetDate
+                ("includefield", "30060009"), // StructureSetTime
+            ]);
+        }
+        if is_rtplan(modality) {
+            fields.extend([
+                ("includefield", "300A0002"), // RTPlanLabel
+                ("includefield", "300A0003"), // RTPlanName
+                ("includefield", "300A0004"), // RTPlanDescription
+                ("includefield", "300A0006"), // RTPlanDate
+                ("includefield", "300A0007"), // RTPlanTime
+                ("includefield", "300A000A"), // PlanIntent
+                ("includefield", "30100077"), // TreatmentSite
+            ]);
+        }
+        if is_rtdose(modality) {
+            fields.extend([
+                ("includefield", "00080023"), // ContentDate
+                ("includefield", "00080033"), // ContentTime
+                ("includefield", "30040004"), // DoseType
+                ("includefield", "30040006"), // DoseComment
+                ("includefield", "3004000A"), // DoseSummationType
+            ]);
+        }
+        if is_image_modality(modality) {
+            fields.extend([
+                ("includefield", "00200032"), // ImagePositionPatient
+                ("includefield", "00280010"), // Rows
+                ("includefield", "00280011"), // Columns
+            ]);
+        }
+        let params: Vec<(String, String)> = fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let datasets = self.send_json_query(&suffix, &params)?;
         Ok(datasets
             .into_iter()
             .map(|ds| Instance {

@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use dicom_core::{header::Header, DataDictionary, DataElement, Tag, VR};
+use dicom_core::value::PrimitiveValue;
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::TransferSyntaxIndex;
 use dicom_object::InMemDicomObject;
@@ -15,7 +16,7 @@ use dicom_ul::pdu::{PDataValue, PDataValueType, PresentationContextNegotiated, P
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery,
+    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 use crate::config::{DimseConfig, RetrieveMode};
 use crate::private_attributes::lookup_private_name;
@@ -68,7 +69,6 @@ impl Drop for AssocPermit {
         let (lock, cvar) = &*self.sem;
         let mut available = lock.lock().unwrap();
         *available += 1;
-        //eprintln!("[ASSOC] released — {} slots now free", *available);
         cvar.notify_one();
     }
 }
@@ -96,15 +96,10 @@ impl DimseBackend {
     fn acquire_assoc_permit(&self) -> AssocPermit {
         let (lock, cvar) = &*self.assoc_sem;
         let mut available = lock.lock().unwrap();
-        if *available == 0 {
-            eprintln!("[ASSOC] all {} slots in use, blocking", self.config.max_associations);
-        }
         while *available == 0 {
             available = cvar.wait(available).unwrap();
         }
         *available -= 1;
-        let in_use = self.config.max_associations - *available;
-        eprintln!("[ASSOC] acquired — {in_use}/{} in use", self.config.max_associations);
         AssocPermit { sem: Arc::clone(&self.assoc_sem) }
     }
 }
@@ -246,15 +241,52 @@ impl DicomBackend for DimseBackend {
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
-        let id_obj = InMemDicomObject::from_element_iter([
+        let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"),
             DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
             DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_instance_uid),
             DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ""),
             DataElement::new(tags::SOP_CLASS_UID, VR::UI, ""),
             DataElement::new(tags::INSTANCE_NUMBER, VR::IS, ""),
-        ]);
+        ];
+        if is_rtstruct(modality) {
+            elems.extend([
+                DataElement::new(Tag(0x3006, 0x0002), VR::LO, ""), // StructureSetLabel
+                DataElement::new(Tag(0x3006, 0x0004), VR::LO, ""), // StructureSetName
+                DataElement::new(Tag(0x3006, 0x0008), VR::DA, ""), // StructureSetDate
+                DataElement::new(Tag(0x3006, 0x0009), VR::TM, ""), // StructureSetTime
+            ]);
+        }
+        if is_rtplan(modality) {
+            elems.extend([
+                DataElement::new(Tag(0x300A, 0x0002), VR::SH, ""), // RTPlanLabel
+                DataElement::new(Tag(0x300A, 0x0003), VR::LO, ""), // RTPlanName
+                DataElement::new(Tag(0x300A, 0x0004), VR::ST, ""), // RTPlanDescription
+                DataElement::new(Tag(0x300A, 0x0006), VR::DA, ""), // RTPlanDate
+                DataElement::new(Tag(0x300A, 0x0007), VR::TM, ""), // RTPlanTime
+                DataElement::new(Tag(0x300A, 0x000A), VR::CS, ""), // PlanIntent
+                DataElement::new(Tag(0x3010, 0x0077), VR::LO, ""), // TreatmentSite
+            ]);
+        }
+        if is_rtdose(modality) {
+            elems.extend([
+                DataElement::new(tags::CONTENT_DATE, VR::DA, ""),  // (0008,0023)
+                DataElement::new(tags::CONTENT_TIME, VR::TM, ""),  // (0008,0033)
+                DataElement::new(Tag(0x3004, 0x0004), VR::CS, ""), // DoseType
+                DataElement::new(Tag(0x3004, 0x0006), VR::LO, ""), // DoseComment
+                DataElement::new(Tag(0x3004, 0x000A), VR::CS, ""), // DoseSummationType
+            ]);
+        }
+        if is_image_modality(modality) {
+            elems.extend([
+                DataElement::new(tags::IMAGE_POSITION_PATIENT, VR::DS, ""),    // (0020,0032)
+                DataElement::new(tags::ROWS,    VR::US, PrimitiveValue::Empty), // (0028,0010)
+                DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::Empty), // (0028,0011)
+            ]);
+        }
+        let id_obj = InMemDicomObject::from_element_iter(elems);
 
         let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
         let instances = datasets
@@ -777,7 +809,7 @@ impl DimseBackend {
 
         // C-FIND to discover all instance UIDs first.
         let t_find = std::time::Instant::now();
-        let instances = self.query_instances(study_uid, series_uid)?;
+        let instances = self.query_instances(study_uid, series_uid, "")?;
         eprintln!(
             "[TIMING parallel-get] C-FIND: {} instances in {:.0}ms",
             instances.len(),

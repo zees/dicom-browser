@@ -674,12 +674,13 @@ impl DicomBrowserApp {
         if self.patients[pi].studies[si].series[ri].load_state == LoadState::NotLoaded {
             let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
             let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            let modality = self.patients[pi].studies[si].series[ri].modality.clone();
             self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
             let tx = self.task_tx.clone();
             let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let result = backend.query_instances(&study_uid, &series_uid);
+                let result = backend.query_instances(&study_uid, &series_uid, &modality);
                 let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
                 ctx.request_repaint();
             });
@@ -823,11 +824,12 @@ impl DicomBrowserApp {
             self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
             let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
             let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            let modality = self.patients[pi].studies[si].series[ri].modality.clone();
             let tx = self.task_tx.clone();
             let ctx_clone = ctx.clone();
             let backend = Arc::clone(self.backend.as_ref().unwrap());
             std::thread::spawn(move || {
-                let result = backend.query_instances(&study_uid, &series_uid);
+                let result = backend.query_instances(&study_uid, &series_uid, &modality);
                 let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: Some(gen), result });
                 ctx_clone.request_repaint();
             });
@@ -1610,11 +1612,12 @@ impl eframe::App for DicomBrowserApp {
                             let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
                             let series_uid = self.patients[pi].studies[si].series[ri]
                                 .series_instance_uid.clone();
+                            let modality = self.patients[pi].studies[si].series[ri].modality.clone();
                             let tx = self.task_tx.clone();
                             let ctx = ui.ctx().clone();
                             let backend = Arc::clone(self.backend.as_ref().unwrap());
                             std::thread::spawn(move || {
-                                let result = backend.query_instances(&study_uid, &series_uid);
+                                let result = backend.query_instances(&study_uid, &series_uid, &modality);
                                 let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
                                 ctx.request_repaint();
                             });
