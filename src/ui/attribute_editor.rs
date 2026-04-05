@@ -1,7 +1,9 @@
 use egui::{Color32, Context, RichText, Window};
 use egui_extras::{Column, TableBuilder};
 
-use crate::dicom_file::{AttrNode, DicomFileState, NodeValue};
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
+
+use crate::dicom_file::{AttrNode, DicomFileState, NodeValue, build_tree};
 
 // ---------------------------------------------------------------------------
 // VR list for "add attribute" dropdown (primitive VRs only for now)
@@ -229,6 +231,51 @@ impl AttributeEditorDialog {
         self.read_only = true;
         self.editing = None;
         self.adding = false;
+    }
+
+    /// Load an already-parsed DICOM object for editing (no disk read).
+    pub fn open_object(&mut self, path: std::path::PathBuf, obj: DefaultDicomObject) {
+        let state = DicomFileState::from_object(path, obj);
+        self.file = Some(state);
+        self.view_tree = None;
+        self.view_title = None;
+        self.read_only = false;
+        self.open = true;
+        self.selected_tag = None;
+        self.editing = None;
+        self.adding = false;
+        self.status_msg = None;
+        self.search_text = String::new();
+        self.search_matches.clear();
+        self.search_cursor = 0;
+        self.search_scroll_to = None;
+        self.rt_cache = RtCache::default();
+    }
+
+    /// Load an already-parsed DICOM object for read-only viewing (no disk read).
+    pub fn view_object(&mut self, obj: DefaultDicomObject) {
+        self.open_object(std::path::PathBuf::new(), obj);
+        self.read_only = true;
+        self.editing = None;
+        self.adding = false;
+    }
+
+    /// Display an in-memory DICOM dataset for read-only viewing (no file involved).
+    pub fn view_dataset(&mut self, obj: InMemDicomObject) {
+        self.view_tree = Some(build_tree(&obj));
+        self.file = None;
+        self.view_title = None;
+        self.read_only = true;
+        self.open = true;
+        self.selected_tag = None;
+        self.editing = None;
+        self.adding = false;
+        self.status_msg = None;
+        self.search_text = String::new();
+        self.search_matches.clear();
+        self.search_cursor = 0;
+        self.search_scroll_to = None;
+        self.rt_cache = RtCache::default();
     }
 
     /// Whether any content is loaded and available to display.

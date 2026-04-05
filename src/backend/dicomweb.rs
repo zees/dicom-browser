@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use dicom_core::{DataDictionary, Tag};
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+use dicom_encoding::TransferSyntaxIndex;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use crate::private_attributes::lookup_private_name;
@@ -286,10 +289,71 @@ impl DicomBackend for DicomwebBackend {
             .bytes()
             .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?;
 
+        let bytes = bytes.to_vec();
+        eprintln!("[DEBUG wado] response body: {} bytes, starts_with '--': {}", bytes.len(), bytes.starts_with(b"--"));
+
+        // If the body starts with "--" it is a multipart response regardless of what
+        // the Content-Type header says (some servers mis-report it).
+        let dicom_bytes = if bytes.starts_with(b"--") {
+            match extract_first_multipart_body(&bytes) {
+                Some(b) => { eprintln!("[DEBUG wado] multipart extraction OK: {} bytes", b.len()); b }
+                None => { eprintln!("[DEBUG wado] multipart extraction FAILED, using raw bytes"); bytes }
+            }
+        } else {
+            bytes
+        };
+        eprintln!("[DEBUG wado] dicom_bytes first 8: {:02x?}", &dicom_bytes[..dicom_bytes.len().min(8)]);
+
         let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
-        std::fs::write(&path, bytes.as_ref())
+        std::fs::write(&path, &dicom_bytes)
             .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
         Ok(path)
+    }
+
+    fn get_instance_object(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        _sop_class_uid: &str,
+    ) -> Result<InMemDicomObject, BackendError> {
+        let suffix = format!(
+            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
+        );
+        let url = self.endpoint(&suffix);
+
+        let resp = self
+            .client
+            .get(url.clone())
+            .header("Accept", "application/dicom")
+            .send()
+            .map_err(|e| BackendError(format!("WADO-RS request failed for {url}: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(BackendError(format!(
+                "WADO-RS request failed for {url}: HTTP {status} {body}"
+            )));
+        }
+
+        let bytes = resp
+            .bytes()
+            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?
+            .to_vec();
+
+        let dicom_bytes = if bytes.starts_with(b"--") {
+            extract_first_multipart_body(&bytes).unwrap_or(bytes)
+        } else {
+            bytes
+        };
+
+        // WADO-RS datasets without a Part-10 preamble are Explicit VR Little Endian.
+        let ts = TransferSyntaxRegistry
+            .get("1.2.840.10008.1.2.1")
+            .ok_or_else(|| BackendError("Explicit VR LE transfer syntax not found".to_owned()))?;
+        InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(&dicom_bytes), ts)
+            .map_err(|e| BackendError(format!("Failed to decode DICOM dataset: {e}")))
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
@@ -401,4 +465,35 @@ fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
     }
 
     attrs
+}
+
+/// Extract the body of the first part from a multipart/related response.
+/// The boundary is read from the first line of the body (e.g. `--DICOMwebBrokerBoundary`).
+/// Returns `None` if parsing fails (caller should fall back to raw bytes).
+fn extract_first_multipart_body(bytes: &[u8]) -> Option<Vec<u8>> {
+    // First line is the boundary delimiter, e.g. "--DICOMwebBrokerBoundary\r\n"
+    let first_crlf = bytes.windows(2).position(|w| w == b"\r\n")?;
+    let delim_bytes = &bytes[..first_crlf]; // includes the leading "--"
+
+    // Find the first boundary
+    let start = bytes.windows(delim_bytes.len())
+        .position(|w| w == delim_bytes)?;
+
+    // Skip past it and the following \r\n
+    let after_delim = start + delim_bytes.len();
+    let rest = bytes.get(after_delim..)?;
+
+    // Skip the part headers (ends with \r\n\r\n)
+    let header_end = rest.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let body_start = after_delim + header_end + 4;
+
+    // Find the next boundary to determine body end (\r\n + same delimiter)
+    let body = bytes.get(body_start..)?;
+    let next_delim: Vec<u8> = [b"\r\n", delim_bytes].concat();
+    let body_len = body
+        .windows(next_delim.len())
+        .position(|w| w == next_delim.as_slice())
+        .unwrap_or(body.len());
+
+    Some(bytes[body_start..body_start + body_len].to_vec())
 }

@@ -155,8 +155,12 @@ impl DicomBrowserApp {
         let mut instance_tabs: Vec<ViewerTab> = Vec::new();
         if let Some(path) = preload_file {
             let path_buf = std::path::PathBuf::from(path);
+            let obj = dicom_open_file(&path_buf).ok();
             let mut viewer = AttributeEditorDialog::default();
-            viewer.view_file(&path_buf);
+            match obj {
+                Some(o) => viewer.open_object(path_buf.clone(), o),
+                None => viewer.open_file(&path_buf),
+            }
             instance_tabs.push(ViewerTab {
                 label: "—".to_owned(),
                 content: TabContent::Attribute {
@@ -351,10 +355,11 @@ impl DicomBrowserApp {
     }
 
     fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
-        let sop_uid = dicom_open_file(&path)
-            .ok()
-            .and_then(|obj| {
-                obj.element_by_name("SOPInstanceUID")
+        let obj = dicom_open_file(&path).ok();
+        let sop_uid = obj
+            .as_ref()
+            .and_then(|o| {
+                o.element_by_name("SOPInstanceUID")
                     .ok()
                     .and_then(|e| e.to_str().ok())
                     .map(|s| s.into_owned())
@@ -371,7 +376,10 @@ impl DicomBrowserApp {
         }
 
         let mut viewer = AttributeEditorDialog::default();
-        viewer.view_file(&path);
+        match obj {
+            Some(o) => viewer.open_object(path.clone(), o),
+            None => viewer.open_file(&path),
+        }
         self.instance_tabs.push(ViewerTab {
             label: "FS".to_owned(),
             content: TabContent::Attribute {
@@ -746,7 +754,9 @@ impl DicomBrowserApp {
             let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let result = backend.get_instance(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+                let result = backend.get_instance_object(
+                    &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                );
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
@@ -1022,11 +1032,10 @@ impl eframe::App for DicomBrowserApp {
                 }
                 TaskResult::InstanceFileReady { tab_idx, series_desc, inst_num, result } => {
                     match result {
-                        Ok(path) => {
+                        Ok(obj) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                                if let TabContent::Attribute { viewer, path: tab_path, loading, .. } = &mut tab.content {
-                                    viewer.view_file(&path);
-                                    *tab_path = path;
+                                if let TabContent::Attribute { viewer, loading, .. } = &mut tab.content {
+                                    viewer.view_dataset(obj);
                                     *loading = false;
                                 }
                             }
@@ -1457,7 +1466,7 @@ impl eframe::App for DicomBrowserApp {
                                 let ctx = ui.ctx().clone();
                                 let backend = Arc::clone(self.backend.as_ref().unwrap());
                                 std::thread::spawn(move || {
-                                    let result = backend.get_instance(
+                                    let result = backend.get_instance_object(
                                         &study_uid, &series_uid, &sop_uid, &sop_class_uid,
                                     );
                                     let _ = tx.send(TaskResult::InstanceFileReady {

@@ -5,7 +5,8 @@ use dicom_core::dictionary::DataDictionary;
 use dicom_core::header::Header;
 use dicom_core::value::Value as DicomValue;
 use dicom_dictionary_std::StandardDataDictionary;
-use dicom_object::{DefaultDicomObject, InMemDicomObject, open_file};
+use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
+use dicom_object::file::ReadPreamble;
 use dicom_object::mem::InMemElement;
 use crate::private_attributes::lookup_private_keyword;
 
@@ -128,9 +129,16 @@ pub struct DicomFileState {
 impl DicomFileState {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        let obj = open_file(&path).map_err(|e| e.to_string())?;
+        let obj = OpenFileOptions::new()
+            .read_preamble(ReadPreamble::Auto)
+            .open_file(&path)
+            .map_err(|e| e.to_string())?;
+        Ok(Self::from_object(path, obj))
+    }
+
+    pub fn from_object(path: PathBuf, obj: DefaultDicomObject) -> Self {
         let tree = build_tree(&obj);
-        Ok(Self { path, obj, tree, dirty: false })
+        Self { path, obj, tree, dirty: false }
     }
 
     pub fn save(&mut self) -> Result<(), String> {

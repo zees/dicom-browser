@@ -1,3 +1,5 @@
+use dicom_object::InMemDicomObject;
+
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
@@ -33,7 +35,7 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         series_desc: String,
         inst_num: String,
-        result: Result<std::path::PathBuf, BackendError>,
+        result: Result<InMemDicomObject, BackendError>,
     },
     /// Initial window/level determined for a series viewer tab.
     SeriesViewerWl {

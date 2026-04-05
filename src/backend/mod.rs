@@ -3,6 +3,7 @@ pub mod dicomweb;
 pub mod filesystem;
 
 use std::path::PathBuf;
+use dicom_object::{file::ReadPreamble, DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 
 // ---------------------------------------------------------------------------
 // Lazy-load state
@@ -189,6 +190,29 @@ pub trait DicomBackend: Send + Sync {
         sop_instance_uid: &str,
         sop_class_uid: &str,
     ) -> Result<std::path::PathBuf, BackendError>;
+
+    /// Retrieve a single SOP instance as an in-memory dataset.
+    /// The default implementation calls `get_instance` and parses the file.
+    /// Backends that have the data in memory (e.g. DICOMweb) should override this.
+    fn get_instance_object(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<InMemDicomObject, BackendError> {
+        let path = self.get_instance(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        let obj = OpenFileOptions::new()
+            .read_preamble(ReadPreamble::Auto)
+            .open_file(&path)
+            .map_err(|e| BackendError(e.to_string()))?;
+        Ok((*obj).clone())
+    }
 
     /// Retrieve all instances in a series, calling `on_instance` for each
     /// received temp file path as it arrives.
