@@ -3,7 +3,7 @@ pub mod dicomweb;
 pub mod filesystem;
 
 use std::path::PathBuf;
-use dicom_object::{file::ReadPreamble, DefaultDicomObject, InMemDicomObject, OpenFileOptions};
+use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
 
 // ---------------------------------------------------------------------------
 // Lazy-load state
@@ -191,27 +191,26 @@ pub trait DicomBackend: Send + Sync {
         sop_class_uid: &str,
     ) -> Result<std::path::PathBuf, BackendError>;
 
-    /// Retrieve a single SOP instance as an in-memory dataset.
-    /// The default implementation calls `get_instance` and parses the file.
-    /// Backends that have the data in memory (e.g. DICOMweb) should override this.
+    /// Retrieve a single SOP instance as a parsed DICOM object (including meta).
+    /// The default implementation calls `get_instance` and parses the Part-10 file.
+    /// Backends can override this to avoid writing to disk.
     fn get_instance_object(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
         sop_instance_uid: &str,
         sop_class_uid: &str,
-    ) -> Result<InMemDicomObject, BackendError> {
+    ) -> Result<DefaultDicomObject, BackendError> {
         let path = self.get_instance(
             study_instance_uid,
             series_instance_uid,
             sop_instance_uid,
             sop_class_uid,
         )?;
-        let obj = OpenFileOptions::new()
+        OpenFileOptions::new()
             .read_preamble(ReadPreamble::Auto)
             .open_file(&path)
-            .map_err(|e| BackendError(e.to_string()))?;
-        Ok((*obj).clone())
+            .map_err(|e| BackendError(e.to_string()))
     }
 
     /// Retrieve all instances in a series, calling `on_instance` for each
@@ -226,7 +225,6 @@ pub trait DicomBackend: Send + Sync {
         series_instance_uid: &str,
         on_instance: &mut dyn FnMut(std::path::PathBuf),
     ) -> Result<(), BackendError> {
-        // Modality unknown at this point — pass "" so each backend uses its fallback.
         let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
         for inst in &instances {
             let path = self.get_instance(
@@ -236,6 +234,28 @@ pub trait DicomBackend: Send + Sync {
                 &inst.sop_class_uid,
             )?;
             on_instance(path);
+        }
+        Ok(())
+    }
+
+    /// Retrieve all instances in a series as parsed DICOM objects.
+    /// The default implementation calls `get_instance_object` per instance.
+    /// Backends with series-level retrieval (DIMSE) override `get_series_objects` directly.
+    fn get_series_objects(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
+        for inst in &instances {
+            let obj = self.get_instance_object(
+                study_instance_uid,
+                series_instance_uid,
+                &inst.sop_instance_uid,
+                &inst.sop_class_uid,
+            )?;
+            on_instance(obj);
         }
         Ok(())
     }

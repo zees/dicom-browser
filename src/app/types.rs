@@ -1,4 +1,4 @@
-use dicom_object::InMemDicomObject;
+use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::ui::{
@@ -35,7 +35,7 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         series_desc: String,
         inst_num: String,
-        result: Result<InMemDicomObject, BackendError>,
+        result: Result<DefaultDicomObject, BackendError>,
     },
     /// Initial window/level determined for a series viewer tab.
     SeriesViewerWl {

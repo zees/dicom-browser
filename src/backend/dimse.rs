@@ -9,7 +9,7 @@ use dicom_core::{header::Header, DataDictionary, DataElement, Tag, VR};
 use dicom_core::value::PrimitiveValue;
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::TransferSyntaxIndex;
-use dicom_object::InMemDicomObject;
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
 use dicom_ul::pdu::{PDataValue, PDataValueType, PresentationContextNegotiated, Pdu};
@@ -328,6 +328,24 @@ impl DicomBackend for DimseBackend {
             RetrieveMode::ParallelInstanceGet =>
                 self.do_cget_parallel_instances(study_instance_uid, series_instance_uid, on_instance),
         }
+    }
+
+    fn get_series_objects(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        use dicom_object::{file::ReadPreamble, OpenFileOptions};
+        self.get_series(study_instance_uid, series_instance_uid, &mut |path| {
+            match OpenFileOptions::new()
+                .read_preamble(ReadPreamble::Auto)
+                .open_file(&path)
+            {
+                Ok(obj) => on_instance(obj),
+                Err(e) => eprintln!("Warning: could not parse DIMSE temp file: {e}"),
+            }
+        })
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {

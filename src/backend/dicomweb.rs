@@ -2,12 +2,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use dicom_core::{DataDictionary, Tag};
-use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
-use dicom_encoding::TransferSyntaxIndex;
+use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use reqwest::blocking::Client;
 use serde_json::Value;
 use crate::private_attributes::lookup_private_name;
@@ -263,49 +262,14 @@ impl DicomBackend for DicomwebBackend {
         study_instance_uid: &str,
         series_instance_uid: &str,
         sop_instance_uid: &str,
-        _sop_class_uid: &str,
+        sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
-        let suffix = format!(
-            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
-        );
-        let url = self.endpoint(&suffix);
-
-        let resp = self
-            .client
-            .get(url.clone())
-            .header("Accept", "application/dicom")
-            .send()
-            .map_err(|e| BackendError(format!("WADO-RS request failed for {url}: {e}")))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(BackendError(format!(
-                "WADO-RS request failed for {url}: HTTP {status} {body}"
-            )));
-        }
-
-        let bytes = resp
-            .bytes()
-            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?;
-
-        let bytes = bytes.to_vec();
-        eprintln!("[DEBUG wado] response body: {} bytes, starts_with '--': {}", bytes.len(), bytes.starts_with(b"--"));
-
-        // If the body starts with "--" it is a multipart response regardless of what
-        // the Content-Type header says (some servers mis-report it).
-        let dicom_bytes = if bytes.starts_with(b"--") {
-            match extract_first_multipart_body(&bytes) {
-                Some(b) => { eprintln!("[DEBUG wado] multipart extraction OK: {} bytes", b.len()); b }
-                None => { eprintln!("[DEBUG wado] multipart extraction FAILED, using raw bytes"); bytes }
-            }
-        } else {
-            bytes
-        };
-        eprintln!("[DEBUG wado] dicom_bytes first 8: {:02x?}", &dicom_bytes[..dicom_bytes.len().min(8)]);
-
+        // Fallback: write the in-memory object to a temp Part-10 file.
+        let obj = self.get_instance_object(
+            study_instance_uid, series_instance_uid, sop_instance_uid, sop_class_uid,
+        )?;
         let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
-        std::fs::write(&path, &dicom_bytes)
+        obj.write_to_file(&path)
             .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
         Ok(path)
     }
@@ -316,44 +280,56 @@ impl DicomBackend for DicomwebBackend {
         series_instance_uid: &str,
         sop_instance_uid: &str,
         _sop_class_uid: &str,
-    ) -> Result<InMemDicomObject, BackendError> {
-        let suffix = format!(
-            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
-        );
-        let url = self.endpoint(&suffix);
+    ) -> Result<DefaultDicomObject, BackendError> {
+        let bytes = self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
+        OpenFileOptions::new()
+            .read_preamble(ReadPreamble::Auto)
+            .from_reader(std::io::Cursor::new(bytes))
+            .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+    }
 
-        let resp = self
-            .client
-            .get(url.clone())
-            .header("Accept", "application/dicom")
-            .send()
-            .map_err(|e| BackendError(format!("WADO-RS request failed for {url}: {e}")))?;
+    fn get_series_objects(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(BackendError(format!(
-                "WADO-RS request failed for {url}: HTTP {status} {body}"
-            )));
+        // Fetch all instances in parallel, one thread per instance.
+        let base_url = Arc::new(self.base_url.clone());
+        let study_uid = Arc::new(study_instance_uid.to_owned());
+        let series_uid = Arc::new(series_instance_uid.to_owned());
+
+        let handles: Vec<_> = instances
+            .into_iter()
+            .map(|inst| {
+                let base_url = Arc::clone(&base_url);
+                let study_uid = Arc::clone(&study_uid);
+                let series_uid = Arc::clone(&series_uid);
+                let sop_uid = inst.sop_instance_uid.clone();
+                let client = self.client.clone();
+                std::thread::spawn(move || -> Result<DefaultDicomObject, BackendError> {
+                    let backend = DicomwebBackend { base_url: (*base_url).clone(), client };
+                    backend.fetch_instance_bytes(&study_uid, &series_uid, &sop_uid)
+                        .and_then(|bytes| {
+                            OpenFileOptions::new()
+                                .read_preamble(ReadPreamble::Auto)
+                                .from_reader(std::io::Cursor::new(bytes))
+                                .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+                        })
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(obj)) => on_instance(obj),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(BackendError("WADO-RS fetch thread panicked".to_owned())),
+            }
         }
-
-        let bytes = resp
-            .bytes()
-            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?
-            .to_vec();
-
-        let dicom_bytes = if bytes.starts_with(b"--") {
-            extract_first_multipart_body(&bytes).unwrap_or(bytes)
-        } else {
-            bytes
-        };
-
-        // WADO-RS datasets without a Part-10 preamble are Explicit VR Little Endian.
-        let ts = TransferSyntaxRegistry
-            .get("1.2.840.10008.1.2.1")
-            .ok_or_else(|| BackendError("Explicit VR LE transfer syntax not found".to_owned()))?;
-        InMemDicomObject::read_dataset_with_ts(std::io::Cursor::new(&dicom_bytes), ts)
-            .map_err(|e| BackendError(format!("Failed to decode DICOM dataset: {e}")))
+        Ok(())
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
@@ -388,6 +364,47 @@ impl DicomBackend for DicomwebBackend {
             )));
         }
         Ok(())
+    }
+}
+
+impl DicomwebBackend {
+    /// Fetch raw Part-10 bytes for a single instance, stripping multipart wrapper if present.
+    fn fetch_instance_bytes(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+    ) -> Result<Vec<u8>, BackendError> {
+        let suffix = format!(
+            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
+        );
+        let url = self.endpoint(&suffix);
+
+        let resp = self
+            .client
+            .get(url.clone())
+            .header("Accept", "application/dicom")
+            .send()
+            .map_err(|e| BackendError(format!("WADO-RS request failed for {url}: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(BackendError(format!(
+                "WADO-RS request failed for {url}: HTTP {status} {body}"
+            )));
+        }
+
+        let bytes = resp
+            .bytes()
+            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?
+            .to_vec();
+
+        if bytes.starts_with(b"--") {
+            Ok(extract_first_multipart_body(&bytes).unwrap_or(bytes))
+        } else {
+            Ok(bytes)
+        }
     }
 }
 

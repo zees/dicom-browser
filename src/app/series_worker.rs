@@ -1,9 +1,8 @@
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self};
 
 use dicom_core::Tag;
-use dicom_object::open_file as dicom_open_file;
+use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::DicomBackend;
@@ -19,14 +18,13 @@ struct InstanceResult {
     window: Option<(f64, f64)>,
 }
 
-/// Decode all frames from one DICOM temp file.
-fn decode_instance_file(path: &PathBuf) -> Result<InstanceResult, String> {
-    let obj = dicom_open_file(path)
-        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+/// Decode all frames from an in-memory DICOM object.
+fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
 
     if obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
         return Err("This series has no pixel data.".to_owned());
     }
+
 
     let instance_number = obj
         .element_opt(Tag(0x0020, 0x0013))
@@ -142,49 +140,45 @@ pub(super) fn decode_series_frames(
 ) {
     // ── Pipeline: retrieval → decode ────────────────────────────────────────
 
-    // path_tx: retrieval thread sends received temp files here.
-    // path_rx: shared among decode workers.
-    let (path_tx, path_rx) = mpsc::channel::<PathBuf>();
-    let path_rx = Arc::new(Mutex::new(path_rx));
+    // obj_tx: retrieval thread sends in-memory objects here.
+    // obj_rx: shared among decode workers.
+    let (obj_tx, obj_rx) = mpsc::channel::<DefaultDicomObject>();
+    let obj_rx = Arc::new(Mutex::new(obj_rx));
 
     // result_tx: decode workers send decoded instance results here.
     let (result_tx, result_rx) = mpsc::channel::<Result<InstanceResult, String>>();
 
     // ── Spawn decode workers ─────────────────────────────────────────────────
-    // Number of workers is capped so we don't overwhelm memory with large
-    // series (each worker may hold a decoded volume in memory temporarily).
     let workers = 8usize;
     for _ in 0..workers {
-        let path_rx_r = Arc::clone(&path_rx);
+        let obj_rx_r = Arc::clone(&obj_rx);
         let result_tx_r = result_tx.clone();
         std::thread::spawn(move || loop {
-            let path = {
-                let guard = path_rx_r.lock().unwrap();
+            let obj = {
+                let guard = obj_rx_r.lock().unwrap();
                 guard.recv()
             };
-            match path {
-                Ok(p) => {
-                    let _ = result_tx_r.send(decode_instance_file(&p));
+            match obj {
+                Ok(o) => {
+                    let _ = result_tx_r.send(decode_instance(o));
                 }
-                Err(_) => return, // retrieval finished, shut down
+                Err(_) => return,
             }
         });
     }
-    // Drop the extra result_tx so the channel closes when all workers finish.
     drop(result_tx);
 
-    // ── Spawn retrieval thread (single series-level C-GET association) ───────
+    // ── Spawn retrieval thread ───────────────────────────────────────────────
     {
         let backend_r = Arc::clone(&backend);
         std::thread::spawn(move || {
             if let Err(e) =
-                backend_r.get_series(&study_uid, &series_uid, &mut |path| {
-                    let _ = path_tx.send(path);
+                backend_r.get_series_objects(&study_uid, &series_uid, &mut |obj| {
+                    let _ = obj_tx.send(obj);
                 })
             {
                 eprintln!("Series retrieval error: {e}");
             }
-            // Dropping path_tx signals decode workers that no more paths are coming.
         });
     }
 

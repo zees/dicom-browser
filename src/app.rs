@@ -1035,7 +1035,7 @@ impl eframe::App for DicomBrowserApp {
                         Ok(obj) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                                 if let TabContent::Attribute { viewer, loading, .. } = &mut tab.content {
-                                    viewer.view_dataset(obj);
+                                    viewer.view_object(obj);
                                     *loading = false;
                                 }
                             }
