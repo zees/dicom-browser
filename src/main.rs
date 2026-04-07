@@ -60,12 +60,16 @@ fn main() -> eframe::Result<()> {
         None
     };
 
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon/dicom_browser_logo.png"))
+        .expect("Failed to load application icon");
+
     // Default: full browser
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("DICOM Query Browser")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(icon),
         ..Default::default()
     };
 
