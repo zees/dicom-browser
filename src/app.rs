@@ -17,11 +17,12 @@ use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::config::{self, Config, Connection};
+use crate::volume::RawFrame;
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
-    series_viewer::{RawFrame, SeriesViewer},
+    mpr_viewer::MprViewer,
     sidebar::{self, SidebarSearch},
     trans_move_dialog::{
         spawn_trans_move_worker, TransMoveDialog, TransMoveInstance, TransMoveSeries,
@@ -1047,29 +1048,37 @@ impl eframe::App for DicomBrowserApp {
                 }
                 TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Series { viewer, .. } = &mut tab.content {
-                            viewer.window_center = wc;
-                            viewer.window_width = ww;
+                        match &mut tab.content {
+                            TabContent::Series { viewer, .. } => {
+                                viewer.window_center = wc;
+                                viewer.window_width  = ww;
+                            }
+                            TabContent::Mpr { viewer, .. } => {
+                                viewer.window_center = wc;
+                                viewer.window_width  = ww;
+                            }
+                            _ => {}
                         }
                     }
                 }
                 TaskResult::SeriesViewerTotal { tab_idx, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Series { total_frames, .. } = &mut tab.content {
-                            *total_frames = total;
+                        match &mut tab.content {
+                            TabContent::Series { total_frames, .. } => *total_frames = total,
+                            TabContent::Mpr    { total_frames, .. } => *total_frames = total,
+                            _ => {}
                         }
                     }
                 }
                 TaskResult::SeriesViewerRetrieveProgress { tab_idx, retrieved, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Series {
-                            retrieved_instances,
-                            total_instances,
-                            ..
-                        } = &mut tab.content
-                        {
-                            *retrieved_instances = retrieved;
-                            *total_instances = total;
+                        match &mut tab.content {
+                            TabContent::Series { retrieved_instances, total_instances, .. }
+                            | TabContent::Mpr  { retrieved_instances, total_instances, .. } => {
+                                *retrieved_instances = retrieved;
+                                *total_instances     = total;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1086,9 +1095,16 @@ impl eframe::App for DicomBrowserApp {
                 }
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Series { viewer, loading, .. } = &mut tab.content {
-                            viewer.error = Some(error.clone());
-                            *loading = false;
+                        match &mut tab.content {
+                            TabContent::Series { viewer, loading, .. } => {
+                                viewer.error = Some(error.clone());
+                                *loading = false;
+                            }
+                            TabContent::Mpr { viewer, loading, .. } => {
+                                viewer.error = Some(error.clone());
+                                *loading = false;
+                            }
+                            _ => {}
                         }
                         tab.label = "!".to_owned();
                     }
@@ -1098,6 +1114,13 @@ impl eframe::App for DicomBrowserApp {
                     // Mark as done; finalized below once frame_inbox is empty
                     // for this tab so we don't clear loading prematurely.
                     self.pending_done.insert(tab_idx);
+                }
+                TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.spacing_mm = Some(spacing_mm);
+                        }
+                    }
                 }
                 TaskResult::DiffViewerReady {
                     tab_idx,
@@ -1155,8 +1178,14 @@ impl eframe::App for DicomBrowserApp {
         for _ in 0..MAX_FRAMES_PER_REPAINT {
             let Some((tab_idx, instance_order, frame_in_instance, frame)) = self.frame_inbox.pop_front() else { break };
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                if let TabContent::Series { viewer, .. } = &mut tab.content {
-                    viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                match &mut tab.content {
+                    TabContent::Series { viewer, .. } => {
+                        viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                    }
+                    TabContent::Mpr { viewer, .. } => {
+                        viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1170,10 +1199,18 @@ impl eframe::App for DicomBrowserApp {
         for tab_idx in finalized {
             self.pending_done.remove(&tab_idx);
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                if let TabContent::Series { loading, viewer, .. } = &mut tab.content {
-                    viewer.sort_frames_by_order();
-                    *loading = false;
-                    self.status = format!("Series loaded: {} frames", viewer.frame_count());
+                match &mut tab.content {
+                    TabContent::Series { loading, viewer, .. } => {
+                        viewer.sort_frames_by_order();
+                        *loading = false;
+                        self.status = format!("Series loaded: {} frames", viewer.frame_count());
+                    }
+                    TabContent::Mpr { loading, viewer, .. } => {
+                        viewer.sort_and_build();
+                        *loading = false;
+                        self.status = format!("MPR volume ready: {} frames", viewer.frame_count());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1527,7 +1564,10 @@ impl eframe::App for DicomBrowserApp {
 
                             // Deduplicate by series UID
                             let already_open = self.instance_tabs.iter().position(|t| {
-                                matches!(&t.content, TabContent::Series { series_uid: u, .. } if *u == series_uid)
+                                matches!(&t.content,
+                                    TabContent::Series { series_uid: u, .. }
+                                    | TabContent::Mpr   { series_uid: u, .. }
+                                    if *u == series_uid)
                             });
                             if let Some(idx) = already_open {
                                 self.active_tab = idx;
@@ -1544,9 +1584,9 @@ impl eframe::App for DicomBrowserApp {
                             let tab_idx = self.instance_tabs.len();
                             self.instance_tabs.push(ViewerTab {
                                 label: tab_label,
-                                content: TabContent::Series {
+                                content: TabContent::Mpr {
                                     series_uid: series_uid.clone(),
-                                    viewer: SeriesViewer::new(128.0, 256.0),
+                                    viewer: MprViewer::new(128.0, 256.0),
                                     loading: true,
                                     total_frames: 0,
                                     retrieved_instances: 0,

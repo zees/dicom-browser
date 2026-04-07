@@ -27,3 +27,5 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 walkdir = "2"
 dicom-pixeldata = "0.9"
 image = "0.25"
+ndarray = { version = "0.16", features = ["rayon"] }
+rayon = "1"

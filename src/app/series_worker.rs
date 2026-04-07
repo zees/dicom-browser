@@ -6,7 +6,7 @@ use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::DicomBackend;
-use crate::ui::series_viewer::{compute_auto_window, RawFrame};
+use crate::volume::{compute_auto_window, RawFrame};
 
 use super::types::TaskResult;
 
@@ -16,6 +16,8 @@ struct InstanceResult {
     frames: Vec<RawFrame>,
     /// Pre-extracted window center/width from the DICOM header, if present.
     window: Option<(f64, f64)>,
+    /// Physical voxel spacing in mm: (slice_distance, row_spacing, col_spacing).
+    spacing_mm: Option<(f32, f32, f32)>,
 }
 
 /// Decode all frames from an in-memory DICOM object.
@@ -121,7 +123,37 @@ fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
         frames.push(frame);
     }
 
-    Ok(InstanceResult { instance_number, frames, window })
+    // PixelSpacing (0028,0030): [row_spacing_mm, col_spacing_mm]
+    let pixel_spacing = obj
+        .element_opt(Tag(0x0028, 0x0030))
+        .ok()
+        .flatten()
+        .and_then(|e| e.strings().ok());
+    let (row_spacing, col_spacing) = pixel_spacing
+        .and_then(|v| {
+            let r = v.first()?.trim().parse::<f32>().ok()?;
+            let c = v.get(1)?.trim().parse::<f32>().ok()?;
+            Some((r, c))
+        })
+        .unwrap_or((1.0, 1.0));
+
+    // Prefer SpacingBetweenSlices (0018,0088) over SliceThickness (0018,0050).
+    let slice_thickness = obj
+        .element_opt(Tag(0x0018, 0x0050))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let dz = obj
+        .element_opt(Tag(0x0018, 0x0088))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok())
+        .map(|v| v as f32)
+        .unwrap_or(slice_thickness);
+
+    Ok(InstanceResult { instance_number, frames, window, spacing_mm: Some((dz, row_spacing, col_spacing)) })
 }
 
 /// Retrieve and decode all frames of a series using a single C-GET association,
@@ -184,11 +216,12 @@ pub(super) fn decode_series_frames(
 
     // ── Collect decoded results and forward to the UI ────────────────────────
     let mut wl_sent = false;
+    let mut spacing_sent = false;
     let mut retrieved = 0usize;
 
     for result in result_rx {
         match result {
-            Ok(InstanceResult { instance_number, frames, window }) => {
+            Ok(InstanceResult { instance_number, frames, window, spacing_mm }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_idx,
@@ -207,6 +240,12 @@ pub(super) fn decode_series_frames(
                         };
                         let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
                         wl_sent = true;
+                    }
+                    if !spacing_sent {
+                        if let Some(s) = spacing_mm {
+                            let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm: s });
+                        }
+                        spacing_sent = true;
                     }
                     let _ = tx.send(TaskResult::SeriesViewerFrame {
                         tab_idx,

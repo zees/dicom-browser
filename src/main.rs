@@ -6,6 +6,7 @@ pub mod config;
 mod dicom_file;
 mod private_attributes;
 mod ui;
+pub mod volume;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::Path;

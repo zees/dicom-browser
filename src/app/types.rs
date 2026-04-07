@@ -1,10 +1,12 @@
 use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
+use crate::volume::RawFrame;
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
-    series_viewer::{RawFrame, SeriesViewer},
+    mpr_viewer::MprViewer,
+    series_viewer::SeriesViewer,
 };
 
 pub(super) enum TaskResult {
@@ -70,6 +72,12 @@ pub(super) enum TaskResult {
     SeriesViewerDone {
         tab_idx: usize,
     },
+    /// Physical voxel spacing extracted from the first decoded instance.
+    /// Tuple: (slice_distance_mm, row_spacing_mm, col_spacing_mm).
+    SeriesViewerSpacing {
+        tab_idx:    usize,
+        spacing_mm: (f32, f32, f32),
+    },
     /// Two DICOM files are ready to load into the diff viewer.
     DiffViewerReady {
         tab_idx: usize,
@@ -101,6 +109,19 @@ pub(super) enum TabContent {
         /// Series Instance UID - used for deduplication.
         series_uid: String,
         viewer: SeriesViewer,
+        /// Still fetching/decoding frames.
+        loading: bool,
+        /// Total expected frame count (0 = unknown).
+        total_frames: usize,
+        /// Number of DICOM instances retrieved so far.
+        retrieved_instances: usize,
+        /// Total number of DICOM instances to retrieve.
+        total_instances: usize,
+    },
+    Mpr {
+        /// Series Instance UID - used for deduplication.
+        series_uid: String,
+        viewer: MprViewer,
         /// Still fetching/decoding frames.
         loading: bool,
         /// Total expected frame count (0 = unknown).

@@ -1,0 +1,564 @@
+use egui::{
+    Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+
+use crate::volume::{
+    windowing::hu_slice_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame,
+    RtStructure,
+};
+
+// ---------------------------------------------------------------------------
+// Internal types
+// ---------------------------------------------------------------------------
+
+/// Which anatomical plane a viewport renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plane {
+    /// XY plane — scroll changes Z.  Drag changes X + Y.
+    Axial,
+    /// XZ plane — scroll changes Y.  Drag changes X + Z.
+    Coronal,
+    /// YZ plane — scroll changes X.  Drag changes Y + Z.
+    Sagittal,
+}
+
+struct ViewportState {
+    plane: Plane,
+    tex:   Option<TextureHandle>,
+    dirty: bool,
+}
+
+impl ViewportState {
+    fn new(plane: Plane) -> Self {
+        Self { plane, tex: None, dirty: true }
+    }
+
+    fn invalidate(&mut self) {
+        self.tex   = None;
+        self.dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MprViewer
+// ---------------------------------------------------------------------------
+
+/// Multi-planar reconstruction viewer.
+///
+/// Displays three linked viewports — axial (top-left), sagittal (top-right),
+/// and coronal (bottom-left) — driven by a shared [`Cursor3D`].
+///
+/// # Interaction
+/// - **Scroll wheel** (while hovering a viewport): advance or retreat the
+///   out-of-plane slice for that viewport.  The other two viewports pan
+///   automatically so the crosshair stays aligned.
+/// - **Drag**: pan the in-plane image of the hovered viewport.  The other
+///   two viewports update their out-of-plane slice index accordingly.
+///
+/// The crosshair is always drawn at the centre of each viewport; the image
+/// world moves under it.
+///
+/// # Extension points
+/// [`overlays`] and [`structures`] are intentionally public `Vec`s.  When
+/// dose-wash overlays or RT contour structures become available they can be
+/// pushed into these collections without changing the viewer's core
+/// architecture.
+pub struct MprViewer {
+    // ── Raw frames, kept for W/L re-application and streaming build ─────────
+    frames:      Vec<RawFrame>,
+    frame_order: Vec<(usize, usize)>,
+
+    // ── Volume ──────────────────────────────────────────────────────────────
+    pub volume: Option<ImageVolume>,
+
+    // ── Shared display state ─────────────────────────────────────────────────
+    /// 3-D cursor in voxel space — single source of truth for all viewports.
+    pub cursor:        Cursor3D,
+    pub window_center: f64,
+    pub window_width:  f64,
+    pub error:         Option<String>,
+
+    // ── Per-viewport state: [0]=Axial, [1]=Coronal, [2]=Sagittal ────────────
+    viewports: [ViewportState; 3],
+
+    /// Physical voxel spacing in mm `(dz, dy, dx)`, set from DICOM metadata
+    /// before `sort_and_build()` is called so the volume is built with correct
+    /// spacing from the start.
+    pub spacing_mm: Option<(f32, f32, f32)>,
+
+    /// Zoom multiplier applied on top of the fit-to-viewport scale.
+    /// 1.0 = fit exactly, >1 = zoomed in, <1 = zoomed out.
+    /// Controlled by Ctrl + scroll wheel, applied to all viewports.
+    zoom: f32,
+
+    // ── Future extension points ──────────────────────────────────────────────
+    /// Dose-wash / PET / secondary-volume overlays (not yet rendered).
+    pub overlays: Vec<OverlayLayer>,
+    /// RT structure contours (not yet rendered).
+    pub structures: Vec<RtStructure>,
+}
+
+impl MprViewer {
+    pub fn new(window_center: f64, window_width: f64) -> Self {
+        Self {
+            frames:      Vec::new(),
+            frame_order: Vec::new(),
+            volume:      None,
+            cursor:      Cursor3D::new(0.0, 0.0, 0.0),
+            window_center,
+            window_width,
+            error:       None,
+            viewports: [
+                ViewportState::new(Plane::Axial),
+                ViewportState::new(Plane::Coronal),
+                ViewportState::new(Plane::Sagittal),
+            ],
+            spacing_mm: None,
+            zoom:       1.0,
+            overlays:   Vec::new(),
+            structures: Vec::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Frame ingestion (mirrors SeriesViewer API so the worker pipeline is
+    // unchanged)
+    // -----------------------------------------------------------------------
+
+    pub fn add_frame_with_order(
+        &mut self,
+        frame: RawFrame,
+        instance_order: usize,
+        frame_in_instance: usize,
+    ) {
+        self.frames.push(frame);
+        self.frame_order.push((instance_order, frame_in_instance));
+    }
+
+    /// Sort the accumulated frames by their order key, then build the 3-D
+    /// volume and centre the cursor.  Call once after all frames have arrived.
+    pub fn sort_and_build(&mut self) {
+        // Sort frames by (instance_order, frame_in_instance).
+        if self.frames.len() >= 2 && self.frame_order.len() == self.frames.len() {
+            let mut combined: Vec<(RawFrame, (usize, usize))> = self
+                .frames
+                .drain(..)
+                .zip(self.frame_order.drain(..))
+                .collect();
+            combined.sort_by_key(|(_, o)| *o);
+            let (frames, order): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+            self.frames      = frames;
+            self.frame_order = order;
+        }
+
+        // Build volume (Gray-only; RGB series fall through and leave volume=None).
+        self.volume = ImageVolume::build(&self.frames, self.spacing_mm, None);
+
+        if let Some(vol) = &self.volume {
+            self.cursor = Cursor3D::centered(
+                vol.cols()     as u32,
+                vol.rows()     as u32,
+                vol.n_slices(),
+            );
+            for vp in &mut self.viewports {
+                vp.invalidate();
+            }
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    // -----------------------------------------------------------------------
+    // Main show method
+    // -----------------------------------------------------------------------
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        // ── Error ────────────────────────────────────────────────────────────
+        if let Some(err) = self.error.clone() {
+            ui.add_space(8.0);
+            ui.colored_label(Color32::RED, format!("Error: {err}"));
+            return;
+        }
+
+        // ── W/L controls ─────────────────────────────────────────────────────
+        let has_gray = self.frames.iter().any(|f| matches!(f, RawFrame::Gray { .. }));
+        if has_gray {
+            let before = (self.window_center, self.window_width);
+            ui.horizontal(|ui| {
+                ui.label("WC:");
+                ui.add(egui::DragValue::new(&mut self.window_center).speed(1.0));
+                ui.add_space(8.0);
+                ui.label("WW:");
+                ui.add(
+                    egui::DragValue::new(&mut self.window_width)
+                        .speed(1.0)
+                        .range(1.0..=f64::MAX),
+                );
+            });
+            if (self.window_center, self.window_width) != before {
+                for vp in &mut self.viewports {
+                    vp.invalidate();
+                }
+            }
+            ui.separator();
+        }
+
+        // ── Loading placeholders ──────────────────────────────────────────────
+        if self.frames.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("No frames loaded yet…")
+                        .italics()
+                        .color(Color32::GRAY),
+                );
+            });
+            return;
+        }
+        if self.volume.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Building volume…")
+                        .italics()
+                        .color(Color32::GRAY),
+                );
+            });
+            return;
+        }
+
+        // ── Layout ────────────────────────────────────────────────────────────
+        //
+        //   ┌──────────────┬──────────────┐
+        //   │   Axial      │   Sagittal   │
+        //   │   [0]        │   [2]        │
+        //   ├──────────────┼──────────────┤
+        //   │   Coronal    │   Info       │
+        //   │   [1]        │              │
+        //   └──────────────┴──────────────┘
+        //
+        let avail  = ui.available_rect_before_wrap();
+        let half_w = (avail.width()  / 2.0).max(1.0);
+        let half_h = (avail.height() / 2.0).max(1.0);
+
+        // vp_rects[i] corresponds to viewports[i].
+        let vp_rects = [
+            Rect::from_min_size(avail.min,                                    Vec2::new(half_w, half_h)), // Axial
+            Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h),        Vec2::new(half_w, half_h)), // Coronal
+            Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),           Vec2::new(half_w, half_h)), // Sagittal
+        ];
+        let info_rect = Rect::from_min_size(
+            avail.min + Vec2::new(half_w, half_h),
+            Vec2::new(half_w, half_h),
+        );
+
+        // Claim the full available area so egui's layout cursor advances past us.
+        ui.allocate_rect(avail, Sense::hover());
+
+        // ── Rebuild dirty textures ────────────────────────────────────────────
+        {
+            let ctx    = ui.ctx().clone();
+            let cursor = self.cursor;
+            let wc     = self.window_center;
+            let ww     = self.window_width;
+
+            if let Some(vol) = &self.volume {
+                const NAMES: [&str; 3] = ["mpr_axial", "mpr_coronal", "mpr_sagittal"];
+                for (i, vp) in self.viewports.iter_mut().enumerate() {
+                    if !vp.dirty { continue; }
+                    let img = extract_slice_image(vol, cursor, vp.plane, wc, ww);
+                    vp.tex   = Some(ctx.load_texture(NAMES[i], img, TextureOptions::default()));
+                    vp.dirty = false;
+                }
+            }
+        }
+
+        // ── Snapshot of volume dimensions + spacing (avoids re-borrowing) ─────
+        let vol_dims: Option<(usize, usize, usize)> = self
+            .volume
+            .as_ref()
+            .map(|v| (v.n_slices(), v.rows(), v.cols()));
+
+        // Physical mm spacing: (dz, dy, dx).  Falls back to 1 mm isotropic so
+        // the viewer is still usable when metadata is absent.
+        let spacing: (f32, f32, f32) = self
+            .volume
+            .as_ref()
+            .map(|v| v.spacing)
+            .unwrap_or((1.0, 1.0, 1.0));
+
+        // ── Ctrl + scroll → zoom all viewports ───────────────────────────────
+        // Disable egui's built-in Ctrl+scroll zoom so we can handle it here;
+        // otherwise egui consumes the event and smooth_scroll_delta stays zero.
+        ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
+
+        // Read directly from the raw event queue — more reliable than
+        // smooth_scroll_delta which may not receive Ctrl+scroll events.
+        let ctrl_scroll: f32 = ui.input(|i| {
+            if !avail.contains(i.pointer.hover_pos().unwrap_or_default()) {
+                return 0.0;
+            }
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
+                        Some(delta.y)
+                    }
+                    _ => None,
+                })
+                .sum()
+        });
+        if ctrl_scroll != 0.0 {
+            // Each wheel click (delta ≈ ±10–50) changes zoom by a small factor.
+            // Positive delta (scroll up / forward) = zoom in.
+            self.zoom = (self.zoom * (1.0 + ctrl_scroll * 0.1)).clamp(0.05, 20.0);
+        }
+
+        // ── Per-viewport render + input ───────────────────────────────────────
+        let mut dirty_axial    = false;
+        let mut dirty_coronal  = false;
+        let mut dirty_sagittal = false;
+
+        const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
+
+        for vp_idx in 0..3usize {
+            let rect  = vp_rects[vp_idx];
+            let plane = self.viewports[vp_idx].plane;
+            let tex_id = self.viewports[vp_idx].tex.as_ref().map(|t| t.id());
+
+            // ── Render ───────────────────────────────────────────────────────
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(rect, 0.0, Color32::BLACK);
+
+            if let (Some(tid), Some((nz, ny, nx))) = (tex_id, vol_dims) {
+                let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+                if phys_w > 0.0 && phys_h > 0.0 {
+                    let scale          = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
+                    let (pu_mm, pv_mm) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                    let origin         = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+                    let img_rect       = Rect::from_min_size(
+                        origin,
+                        Vec2::new(phys_w * scale, phys_h * scale),
+                    );
+                    painter.image(
+                        tid,
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+
+            // Crosshair — always at viewport centre.
+            let center     = rect.center();
+            let ch_stroke  = Stroke::new(1.0, Color32::from_rgb(255, 220, 0));
+            let gap        = 8.0_f32; // small gap around the crosshair centre
+            painter.line_segment(
+                [Pos2::new(rect.min.x, center.y), Pos2::new(center.x - gap, center.y)],
+                ch_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x + gap, center.y), Pos2::new(rect.max.x, center.y)],
+                ch_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x, rect.min.y), Pos2::new(center.x, center.y - gap)],
+                ch_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x, center.y + gap), Pos2::new(center.x, rect.max.y)],
+                ch_stroke,
+            );
+
+            // Viewport label.
+            painter.text(
+                rect.min + Vec2::new(5.0, 3.0),
+                Align2::LEFT_TOP,
+                LABELS[vp_idx],
+                FontId::proportional(11.0),
+                Color32::from_rgb(255, 220, 0),
+            );
+
+            // Border.
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+
+            // ── Input: scroll (slice navigation — skip when Ctrl is held) ───────
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if ui.rect_contains_pointer(rect) && scroll != 0.0
+                && !ui.input(|i| i.modifiers.ctrl)
+            {
+                let step = if scroll > 0.0 { -1.0_f32 } else { 1.0_f32 };
+                if let Some((nz, ny, nx)) = vol_dims {
+                    match plane {
+                        Plane::Axial => {
+                            self.cursor.z = (self.cursor.z + step)
+                                .clamp(0.0, nz.saturating_sub(1) as f32);
+                            dirty_axial = true;
+                        }
+                        Plane::Coronal => {
+                            self.cursor.y = (self.cursor.y + step)
+                                .clamp(0.0, ny.saturating_sub(1) as f32);
+                            dirty_coronal = true;
+                        }
+                        Plane::Sagittal => {
+                            self.cursor.x = (self.cursor.x + step)
+                                .clamp(0.0, nx.saturating_sub(1) as f32);
+                            dirty_sagittal = true;
+                        }
+                    }
+                }
+            }
+
+            // ── Input: drag ───────────────────────────────────────────────────
+            // We use `interact` (not `allocate_rect`) because we already claimed
+            // the full `avail` rect above.  Each viewport gets a stable id.
+            let response = ui.interact(rect, ui.id().with(vp_idx), Sense::drag());
+            if response.dragged() {
+                let delta = response.drag_delta();
+                if let Some((nz, ny, nx)) = vol_dims {
+                    let (dz, dy, dx) = spacing;
+                    let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+                    let scale = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
+                    if scale > 0.0 {
+                        match plane {
+                            Plane::Axial => {
+                                self.cursor.x = (self.cursor.x - delta.x / (dx * scale))
+                                    .clamp(0.0, nx.saturating_sub(1) as f32);
+                                self.cursor.y = (self.cursor.y - delta.y / (dy * scale))
+                                    .clamp(0.0, ny.saturating_sub(1) as f32);
+                                dirty_sagittal = true;
+                                dirty_coronal  = true;
+                            }
+                            Plane::Coronal => {
+                                self.cursor.x = (self.cursor.x - delta.x / (dx * scale))
+                                    .clamp(0.0, nx.saturating_sub(1) as f32);
+                                self.cursor.z = (self.cursor.z - delta.y / (dz * scale))
+                                    .clamp(0.0, nz.saturating_sub(1) as f32);
+                                dirty_sagittal = true;
+                                dirty_axial    = true;
+                            }
+                            Plane::Sagittal => {
+                                self.cursor.y = (self.cursor.y - delta.x / (dy * scale))
+                                    .clamp(0.0, ny.saturating_sub(1) as f32);
+                                self.cursor.z = (self.cursor.z - delta.y / (dz * scale))
+                                    .clamp(0.0, nz.saturating_sub(1) as f32);
+                                dirty_coronal = true;
+                                dirty_axial   = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Info pane (bottom-right) ──────────────────────────────────────────
+        {
+            let painter = ui.painter().with_clip_rect(info_rect);
+            painter.rect_filled(info_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(info_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+
+            if let Some((nz, ny, nx)) = vol_dims {
+                let text = format!(
+                    "Axial     {: >4} / {}\nCoronal   {: >4} / {}\nSagittal  {: >4} / {}\n\nWC {:.0}   WW {:.0}",
+                    self.cursor.axial_index()    + 1, nz,
+                    self.cursor.coronal_index()  + 1, ny,
+                    self.cursor.sagittal_index() + 1, nx,
+                    self.window_center,
+                    self.window_width,
+                );
+                painter.text(
+                    info_rect.min + Vec2::new(8.0, 8.0),
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::monospace(11.0),
+                    Color32::from_gray(190),
+                );
+            }
+        }
+
+        // ── Propagate dirty flags ─────────────────────────────────────────────
+        if dirty_axial    { self.viewports[0].invalidate(); }
+        if dirty_coronal  { self.viewports[1].invalidate(); }
+        if dirty_sagittal { self.viewports[2].invalidate(); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers (no self borrow, pure functions)
+// ---------------------------------------------------------------------------
+
+/// Extract the appropriate 2-D slice from the volume and apply W/L windowing.
+fn extract_slice_image(
+    vol: &ImageVolume,
+    cursor: Cursor3D,
+    plane: Plane,
+    wc: f64,
+    ww: f64,
+) -> egui::ColorImage {
+    match plane {
+        Plane::Axial => {
+            let slice = vol.axial_slice(cursor.axial_index());
+            let rows  = slice.shape()[0];
+            let cols  = slice.shape()[1];
+            // axial_slice returns a contiguous ArrayView2 — as_slice() is always Some.
+            hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
+        }
+        Plane::Coronal => {
+            let slice = vol.coronal_slice(cursor.coronal_index());
+            let rows  = slice.shape()[0]; // n_slices
+            let cols  = slice.shape()[1]; // n_cols (X)
+            hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
+        }
+        Plane::Sagittal => {
+            let slice = vol.sagittal_slice(cursor.sagittal_index());
+            let rows  = slice.shape()[0]; // n_slices
+            let cols  = slice.shape()[1]; // n_rows (Y)
+            hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
+        }
+    }
+}
+
+/// Physical size of a plane's image in mm: `(width_mm, height_mm)`.
+///
+/// `spacing` is `(dz, dy, dx)` in mm.
+#[inline]
+fn plane_phys_size(
+    plane: Plane,
+    nz: usize, ny: usize, nx: usize,
+    (dz, dy, dx): (f32, f32, f32),
+) -> (f32, f32) {
+    match plane {
+        Plane::Axial    => (nx as f32 * dx, ny as f32 * dy),
+        Plane::Coronal  => (nx as f32 * dx, nz as f32 * dz),
+        Plane::Sagittal => (ny as f32 * dy, nz as f32 * dz),
+    }
+}
+
+/// Scale factor (screen pixels per mm) that fits the physical image into
+/// `rect` while preserving the correct physical aspect ratio.
+#[inline]
+fn fit_scale_phys(phys_w: f32, phys_h: f32, rect: Rect) -> f32 {
+    if phys_w <= 0.0 || phys_h <= 0.0 {
+        return 1.0;
+    }
+    (rect.width() / phys_w).min(rect.height() / phys_h)
+}
+
+/// The in-plane cursor position in mm, used to pan the image so the cursor
+/// maps to the viewport centre.
+///
+/// Returns `(u_mm, v_mm)` where u is horizontal and v is vertical on screen.
+/// `spacing` is `(dz, dy, dx)` in mm.
+#[inline]
+fn in_plane_cursor_mm(
+    cursor: Cursor3D,
+    plane: Plane,
+    (dz, dy, dx): (f32, f32, f32),
+) -> (f32, f32) {
+    match plane {
+        Plane::Axial    => (cursor.x * dx, cursor.y * dy),
+        Plane::Coronal  => (cursor.x * dx, cursor.z * dz),
+        Plane::Sagittal => (cursor.y * dy, cursor.z * dz),
+    }
+}
