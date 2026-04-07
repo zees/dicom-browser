@@ -1159,16 +1159,7 @@ impl DimseBackend {
         let sop_instance_uid = meta.media_storage_sop_instance_uid().trim().to_owned();
         let file_ts_uid = meta.transfer_syntax().trim().to_owned();
 
-        // Re-encode the dataset in the file's transfer syntax into a buffer.
-        // This also handles the (rare) transcoding case if the file TS is known.
-        let ts = dicom_transfer_syntax_registry::TransferSyntaxRegistry
-            .get(&file_ts_uid)
-            .ok_or_else(|| BackendError(format!("C-STORE: unknown transfer syntax {file_ts_uid}")))?;
-        let mut dataset_buf: Vec<u8> = Vec::new();
-        obj.write_dataset_with_ts(&mut dataset_buf, ts)
-            .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
-
-        // Establish association, proposing the file's SOP class + TS.
+        // Establish association, proposing the file's SOP class and transfer syntax.
         let timeout = Duration::from_secs(self.config.response_timeout_secs);
         let connect_address = normalize_dimse_connect_address(&self.address);
         let mut assoc = ClientAssociationOptions::new()
@@ -1176,7 +1167,7 @@ impl DimseBackend {
             .max_pdu_length(self.config.max_pdu_length)
             .read_timeout(timeout)
             .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
-            .with_abstract_syntax(&sop_class_uid)
+            .with_presentation_context(&sop_class_uid, vec![&file_ts_uid])
             .establish_with(&connect_address)
             .map_err(|e| BackendError(format!("C-STORE association failed: {e}")))?;
 
@@ -1185,6 +1176,17 @@ impl DimseBackend {
             .first()
             .cloned()
             .ok_or_else(|| BackendError("C-STORE: no accepted presentation context".to_owned()))?;
+
+        // Re-encode the dataset in the negotiated transfer syntax.
+        // Must use the accepted TS from the presentation context, not the file's TS,
+        // because the SCP may have accepted a different TS than what the file uses.
+        let accepted_ts_uid = pc.transfer_syntax.trim().to_owned();
+        let ts = dicom_transfer_syntax_registry::TransferSyntaxRegistry
+            .get(&accepted_ts_uid)
+            .ok_or_else(|| BackendError(format!("C-STORE: unknown transfer syntax {accepted_ts_uid}")))?;
+        let mut dataset_buf: Vec<u8> = Vec::new();
+        obj.write_dataset_with_ts(&mut dataset_buf, ts)
+            .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
 
         // Send C-STORE-RQ command.
         let msg_id = 1u16;
