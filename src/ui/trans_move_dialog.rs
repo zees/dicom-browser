@@ -9,6 +9,7 @@ use std::sync::{
 use egui::{Color32, RichText, ScrollArea, Ui};
 
 use crate::backend::{classify_address, AddressKind, DicomBackend, Instance, Series};
+use crate::config::ConnectionEntry;
 
 // ---------------------------------------------------------------------------
 // Types for the background worker → dialog channel
@@ -153,7 +154,7 @@ impl TransMoveDialog {
         &mut self,
         ctx: &egui::Context,
         _ui: &mut Ui,
-        history: &mut Vec<String>,
+        history: &mut Vec<ConnectionEntry>,
     ) -> Option<TransMoveRequest> {
         // Drain any pending updates from the worker.
         {
@@ -228,9 +229,9 @@ impl TransMoveDialog {
                         .width(230.0)
                         .show_ui(ui, |ui| {
                             for entry in history.clone() {
-                                let sel = entry == self.target_editing;
-                                if ui.selectable_label(sel, &entry).clicked() {
-                                    self.target_editing = entry;
+                                let sel = entry.address == self.target_editing;
+                                if ui.selectable_label(sel, entry.display_label()).clicked() {
+                                    self.target_editing = entry.address;
                                 }
                             }
                         });
@@ -258,8 +259,8 @@ impl TransMoveDialog {
                     {
                         // Persist the target address to history.
                         let addr = self.target_editing.trim().to_owned();
-                        if !history.contains(&addr) {
-                            history.insert(0, addr.clone());
+                        if !history.iter().any(|e| e.address == addr) {
+                            history.insert(0, ConnectionEntry::new(addr.clone()));
                             history.truncate(20);
                         }
                         request = Some(TransMoveRequest {

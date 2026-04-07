@@ -42,11 +42,62 @@ pub fn resolve_uid_manufacturer(uid: &str) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
+/// Whether to use C-GET or C-MOVE to retrieve data from the remote SCP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrieveMethod {
+    /// C-GET: SCP pushes instances inside the same association (default).
+    #[default]
+    CGet,
+    /// C-MOVE: SCP sends instances to a separate local listener.
+    CMove,
+}
+
+/// A saved connection with optional metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionEntry {
+    /// Connection address: AET@host:port, http://…, or /path.
+    pub address: String,
+    /// Optional user-given display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Retrieval protocol for DIMSE connections.
+    #[serde(default)]
+    pub retrieve_method: RetrieveMethod,
+    /// AET our local C-MOVE listener registers under (C-MOVE only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_aet: Option<String>,
+    /// TCP port our local C-MOVE listener binds to (C-MOVE only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_port: Option<u16>,
+}
+
+impl ConnectionEntry {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            name: None,
+            retrieve_method: RetrieveMethod::default(),
+            move_aet: None,
+            move_port: None,
+        }
+    }
+
+    /// Label shown in dropdowns: "Name (address)" or just "address".
+    pub fn display_label(&self) -> String {
+        match &self.name {
+            Some(n) if !n.is_empty() => format!("{} ({})", n, self.address),
+            _ => self.address.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub dimse: DimseConfig,
+    /// Saved connections (replaces the old plain address_history).
     #[serde(default)]
-    pub address_history: Vec<String>,
+    pub connections: Vec<ConnectionEntry>,
     #[serde(default)]
     pub last_address: String,
 }
@@ -129,7 +180,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             dimse: DimseConfig::default(),
-            address_history: Vec::new(),
+            connections: Vec::new(),
             last_address: String::new(),
         }
     }

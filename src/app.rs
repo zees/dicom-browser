@@ -16,7 +16,7 @@ use crate::backend::{
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::filesystem::FilesystemBackend;
-use crate::config::{self, Config, DimseConfig};
+use crate::config::{self, Config, ConnectionEntry, DimseConfig};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
@@ -136,15 +136,15 @@ impl DicomBrowserApp {
     ) -> Self {
         let cfg = Config::load_or_default();
         let dimse_config = cfg.dimse;
-        let mut address_bar = AddressBar::from_history(cfg.address_history, cfg.last_address);
+        let mut address_bar = AddressBar::from_history(cfg.connections, cfg.last_address);
 
         if let Some(input) = startup_input {
             let input = input.trim();
             if !input.is_empty() {
                 address_bar.current = input.to_owned();
                 address_bar.editing = input.to_owned();
-                if !address_bar.history.contains(&address_bar.current) {
-                    address_bar.history.insert(0, address_bar.current.clone());
+                if !address_bar.history.iter().any(|e| e.address == address_bar.current) {
+                    address_bar.history.insert(0, ConnectionEntry::new(address_bar.current.clone()));
                     address_bar.history.truncate(20);
                 }
             }
@@ -248,10 +248,14 @@ impl DicomBrowserApp {
         self.persist_address_history();
 
         self.backend = match resolved.kind {
-            AddressKind::Dimse => Some(Arc::new(DimseBackend::new(
-                resolved.backend_address.clone(),
-                self.dimse_config.clone(),
-            ))),
+            AddressKind::Dimse => {
+                let entry = self.address_bar.history
+                    .iter()
+                    .find(|e| e.address == resolved.backend_address)
+                    .cloned()
+                    .unwrap_or_else(|| ConnectionEntry::new(resolved.backend_address.clone()));
+                Some(Arc::new(DimseBackend::new_from_entry(&entry, self.dimse_config.clone())))
+            }
             AddressKind::DICOMweb => Some(Arc::new(DicomwebBackend::new(
                 resolved.backend_address.clone(),
             ))),
@@ -309,7 +313,7 @@ impl DicomBrowserApp {
     fn persist_address_history(&self) {
         let mut cfg = Config::load_or_default();
         cfg.dimse = self.dimse_config.clone();
-        cfg.address_history = self.address_bar.history.clone();
+        cfg.connections = self.address_bar.history.clone();
         cfg.last_address = self.address_bar.current.clone();
         let _ = cfg.save();
     }
@@ -1237,6 +1241,9 @@ impl eframe::App for DicomBrowserApp {
                         if self.address_bar.show(ui) {
                             self.connect_to_address();
                         }
+                        if self.address_bar.settings_changed {
+                            self.persist_address_history();
+                        }
                     });
                     ui.add_space(4.0);
                 }
@@ -1641,7 +1648,8 @@ impl eframe::App for DicomBrowserApp {
                         }
                         TreeAction::OpenTransMove { pi, si, ri, ii } => {
                             if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
-                                let first_addr = self.address_bar.history.first().cloned();
+                                let first_addr = self.address_bar.history.first()
+                                    .map(|e| e.address.clone());
                                 self.trans_move_dialog.open_for(
                                     spec,
                                     first_addr.as_deref(),
@@ -1711,8 +1719,8 @@ impl DicomBrowserApp {
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
         self.address_bar.search.clear();
-        if !self.address_bar.history.contains(&path_text) {
-            self.address_bar.history.insert(0, path_text);
+        if !self.address_bar.history.iter().any(|e| e.address == path_text) {
+            self.address_bar.history.insert(0, ConnectionEntry::new(path_text));
             self.address_bar.history.truncate(20);
         }
 

@@ -1,4 +1,4 @@
-//! DIMSE backend — Study Root Query/Retrieve (C-FIND + C-GET) over dicom-ul.
+//! DIMSE backend — Study Root Query/Retrieve (C-FIND + C-GET + C-MOVE) over dicom-ul.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -10,21 +10,25 @@ use dicom_core::value::PrimitiveValue;
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::TransferSyntaxIndex;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
+use dicom_object::file::ReadPreamble;
+use dicom_object::{FileMetaTableBuilder, OpenFileOptions};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
+use dicom_ul::association::server::{AcceptAny, ServerAssociation, ServerAssociationOptions};
 use dicom_ul::pdu::{PDataValue, PDataValueType, PresentationContextNegotiated, Pdu};
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
-use crate::config::{DimseConfig, RetrieveMode};
+use crate::config::{ConnectionEntry, DimseConfig, RetrieveMethod, RetrieveMode};
 use crate::private_attributes::lookup_private_name;
 
 // ── SOP class / transfer syntax UIDs ────────────────────────────────────────
 
 const STUDY_ROOT_FIND: &str = uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND;
 const STUDY_ROOT_GET: &str = uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET;
+const STUDY_ROOT_MOVE: &str = uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE;
 
 /// Transfer syntaxes offered in every negotiation.
 const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
@@ -51,6 +55,7 @@ const STORAGE_CLASSES: &[&str] = &[
 const CF_C_STORE_RQ: u16 = 0x0001;
 const CF_C_FIND_RQ: u16 = 0x0020;
 const CF_C_GET_RQ: u16 = 0x0010;
+const CF_C_MOVE_RQ: u16 = 0x0021;
 const CF_C_STORE_RSP: u16 = 0x8001;
 
 /// CommandDataSetType value indicating no dataset follows.
@@ -77,6 +82,12 @@ impl Drop for AssocPermit {
 pub struct DimseBackend {
     address: String,
     config: DimseConfig,
+    /// Whether to use C-GET or C-MOVE for retrieval.
+    retrieve_method: RetrieveMethod,
+    /// AET our local C-MOVE listener registers under (C-MOVE only).
+    move_aet: String,
+    /// TCP port our local C-MOVE listener binds to (C-MOVE only).
+    move_port: u16,
     /// Counting semaphore — limits concurrent associations to `config.max_associations`.
     assoc_sem: Arc<(Mutex<usize>, Condvar)>,
 }
@@ -84,9 +95,31 @@ pub struct DimseBackend {
 impl DimseBackend {
     pub fn new(address: impl Into<String>, config: DimseConfig) -> Self {
         let slots = config.max_associations.max(1);
+        let calling_ae = config.calling_ae_title.clone();
+        let move_port = aet_implied_port(&calling_ae).unwrap_or(11112);
         Self {
             address: address.into(),
             assoc_sem: Arc::new((Mutex::new(slots), Condvar::new())),
+            retrieve_method: RetrieveMethod::default(),
+            move_aet: calling_ae,
+            move_port,
+            config,
+        }
+    }
+
+    /// Construct from a saved `ConnectionEntry`, picking up C-MOVE parameters.
+    pub fn new_from_entry(entry: &ConnectionEntry, config: DimseConfig) -> Self {
+        let slots = config.max_associations.max(1);
+        let default_aet = config.calling_ae_title.clone();
+        let move_aet = entry.move_aet.clone().unwrap_or(default_aet);
+        let move_port = entry.move_port
+            .unwrap_or_else(|| aet_implied_port(&move_aet).unwrap_or(11112));
+        Self {
+            address: entry.address.clone(),
+            assoc_sem: Arc::new((Mutex::new(slots), Condvar::new())),
+            retrieve_method: entry.retrieve_method.clone(),
+            move_aet,
+            move_port,
             config,
         }
     }
@@ -316,6 +349,32 @@ impl DicomBackend for DimseBackend {
         )
     }
 
+    fn get_instance_object(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        match self.retrieve_method {
+            RetrieveMethod::CGet => {
+                let path = self.do_cget(
+                    study_instance_uid,
+                    series_instance_uid,
+                    sop_instance_uid,
+                    sop_class_uid,
+                )?;
+                OpenFileOptions::new()
+                    .read_preamble(ReadPreamble::Auto)
+                    .open_file(&path)
+                    .map_err(|e| BackendError(e.to_string()))
+            }
+            RetrieveMethod::CMove => {
+                self.do_cmove_instance(study_instance_uid, series_instance_uid, sop_instance_uid)
+            }
+        }
+    }
+
     fn get_series(
         &self,
         study_instance_uid: &str,
@@ -336,16 +395,22 @@ impl DicomBackend for DimseBackend {
         series_instance_uid: &str,
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
-        use dicom_object::{file::ReadPreamble, OpenFileOptions};
-        self.get_series(study_instance_uid, series_instance_uid, &mut |path| {
-            match OpenFileOptions::new()
-                .read_preamble(ReadPreamble::Auto)
-                .open_file(&path)
-            {
-                Ok(obj) => on_instance(obj),
-                Err(e) => eprintln!("Warning: could not parse DIMSE temp file: {e}"),
+        match self.retrieve_method {
+            RetrieveMethod::CGet => {
+                self.get_series(study_instance_uid, series_instance_uid, &mut |path| {
+                    match OpenFileOptions::new()
+                        .read_preamble(ReadPreamble::Auto)
+                        .open_file(&path)
+                    {
+                        Ok(obj) => on_instance(obj),
+                        Err(e) => eprintln!("Warning: could not parse DIMSE temp file: {e}"),
+                    }
+                })
             }
-        })
+            RetrieveMethod::CMove => {
+                self.do_cmove_series(study_instance_uid, series_instance_uid, on_instance)
+            }
+        }
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
@@ -909,6 +974,178 @@ impl DimseBackend {
 }
 
 impl DimseBackend {
+    /// C-MOVE: retrieve a single IMAGE-level instance into memory (no temp file).
+    fn do_cmove_instance(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        let mut result: Option<DefaultDicomObject> = None;
+        self.do_cmove(
+            study_uid,
+            series_uid,
+            Some(sop_uid),
+            &mut |obj| { result.get_or_insert(obj); },
+        )?;
+        result.ok_or_else(|| BackendError("C-MOVE: no instance received".to_owned()))
+    }
+
+    /// C-MOVE: retrieve all instances in a series into memory (no temp files).
+    fn do_cmove_series(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        self.do_cmove(study_uid, series_uid, None, on_instance)
+    }
+
+    /// Core C-MOVE implementation.
+    ///
+    /// Starts a local C-STORE SCP on `self.move_port` (AET = `self.move_aet`),
+    /// sends a C-MOVE-RQ to the remote SCP, and delivers each received
+    /// DICOM object in-memory to `on_instance` — nothing is written to disk.
+    ///
+    /// `sop_uid = Some(...)` → IMAGE-level retrieval; `None` → SERIES-level.
+    fn do_cmove(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: Option<&str>,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        let move_aet = self.move_aet.clone();
+        let move_port = self.move_port;
+        let max_pdu = self.config.effective_transfer_pdu_length();
+
+        // Bind the SCP listener BEFORE sending the C-MOVE-RQ so the remote
+        // node can connect to us immediately after receiving the request.
+        let listener = std::net::TcpListener::bind(format!("0.0.0.0:{move_port}"))
+            .map_err(|e| BackendError(format!("C-MOVE: bind port {move_port}: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| BackendError(format!("C-MOVE: set nonblocking: {e}")))?;
+
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<Result<DefaultDicomObject, String>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        // Spawn the SCP thread that will receive C-STORE sub-operations.
+        let scp_handle = std::thread::spawn(move || {
+            run_cmove_scp(listener, move_aet, max_pdu, result_tx, done_rx);
+        });
+
+        // --- SCU side: send C-MOVE-RQ and process C-MOVE-RSPs ---
+        let _permit = self.acquire_assoc_permit();
+        let timeout = Duration::from_secs(self.config.response_timeout_secs);
+        let connect_address = normalize_dimse_connect_address(&self.address);
+
+        let mut assoc = ClientAssociationOptions::new()
+            .calling_ae_title(self.config.calling_ae_title.as_str())
+            .max_pdu_length(self.config.max_pdu_length)
+            .read_timeout(timeout)
+            .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
+            .with_abstract_syntax(STUDY_ROOT_MOVE)
+            .establish_with(&connect_address)
+            .map_err(|e| BackendError(format!("C-MOVE association failed: {e}")))?;
+
+        let move_pc = assoc
+            .presentation_contexts()
+            .first()
+            .cloned()
+            .ok_or_else(|| BackendError("C-MOVE: no presentation context accepted".to_owned()))?;
+
+        let level = if sop_uid.is_some() { "IMAGE" } else { "SERIES" };
+        let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
+            DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, level),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+        ];
+        if let Some(sop) = sop_uid {
+            elems.push(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop));
+        }
+        let id_obj = InMemDicomObject::from_element_iter(elems);
+        let id_bytes = encode_dataset(&id_obj, &move_pc.transfer_syntax)?;
+
+        let cmove_rq_bytes = build_cmove_rq(STUDY_ROOT_MOVE, &self.move_aet, 1);
+        eprint!("[C-MOVE-RQ] command bytes ({} bytes):", cmove_rq_bytes.len());
+        for b in &cmove_rq_bytes {
+            eprint!(" {:02X}", b);
+        }
+        eprintln!();
+        if let Ok(cmd_obj) = decode_implicit_le(&cmove_rq_bytes) {
+            eprintln!("[C-MOVE-RQ] decoded command dataset:");
+            for elem in cmd_obj.iter() {
+                let tag = elem.tag();
+                let val = elem.value().to_str().map(|s| s.into_owned()).unwrap_or_default();
+                eprintln!("  ({:04X},{:04X}) = {:?}", tag.0, tag.1, val);
+            }
+        }
+
+        assoc
+            .send(&Pdu::PData {
+                data: vec![
+                    PDataValue {
+                        presentation_context_id: move_pc.id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: cmove_rq_bytes,
+                    },
+                    PDataValue {
+                        presentation_context_id: move_pc.id,
+                        value_type: PDataValueType::Data,
+                        is_last: true,
+                        data: id_bytes,
+                    },
+                ],
+            })
+            .map_err(|e| BackendError(format!("C-MOVE: send RQ: {e}")))?;
+
+        // Process C-MOVE-RSP messages until final status.
+        'recv: loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    let (cmd_pdv, _) = split_command_data(data);
+                    if let Some((_, cmd_bytes)) = cmd_pdv {
+                        let (_, status, _) = parse_command_field_status(&cmd_bytes)?;
+                        match status {
+                            0x0000 => break 'recv,  // complete
+                            0xFF00 => {}            // pending, continue
+                            s => {
+                                eprintln!("C-MOVE status: 0x{s:04X}");
+                                if s & 0xF000 != 0 {
+                                    break 'recv; // failure
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => {
+                    let _ = assoc.send(&Pdu::ReleaseRP);
+                    break 'recv;
+                }
+                Ok(Pdu::ReleaseRP) | Ok(Pdu::AbortRQ { .. }) | Err(_) => break 'recv,
+                Ok(_) => {}
+            }
+        }
+        let _ = assoc.release();
+        std::thread::yield_now();
+
+        // Signal the SCP thread to stop, then drain all received objects.
+        drop(done_tx);
+        for received in result_rx {
+            match received {
+                Ok(obj) => on_instance(obj),
+                Err(e) => eprintln!("C-MOVE SCP: instance error: {e}"),
+            }
+        }
+        scp_handle.join().ok();
+        Ok(())
+    }
+}
+
+impl DimseBackend {
     /// C-STORE SCU: send a DICOM Part-10 file to the remote SCP.
     fn do_cstore(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         use dicom_object::open_file as dicom_open_file;
@@ -1024,6 +1261,15 @@ impl DimseBackend {
     }
 }
 
+/// If an AE title follows the `RET<number>` convention (e.g. `RET1234`),
+/// return the embedded number as the implied C-MOVE listener port.
+/// Returns `None` for any other AE title.
+fn aet_implied_port(aet: &str) -> Option<u16> {
+    let digits = aet.trim().strip_prefix("RET")?;
+    if digits.is_empty() { return None; }
+    digits.parse::<u16>().ok()
+}
+
 fn normalize_dimse_connect_address(addr: &str) -> String {
     let Some((aet, host_port)) = addr.split_once('@') else {
         return addr.to_owned();
@@ -1063,6 +1309,20 @@ fn build_cget_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
         (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_GET_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
+        (tags::PRIORITY, VR::US, encode_u16(0x0000)),
+        (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(0x0001)), // has dataset
+    ])
+}
+
+/// Build a C-MOVE-RQ command dataset as raw Implicit VR LE bytes.
+fn build_cmove_rq(sop_class_uid: &str, move_destination: &str, message_id: u16) -> Vec<u8> {
+    // Elements must be in ascending tag order (DICOM PS3.7).
+    // (0000,0002) (0000,0100) (0000,0110) (0000,0600) (0000,0700) (0000,0800)
+    build_command(&[
+        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
+        (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_MOVE_RQ)),
+        (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
+        (tags::MOVE_DESTINATION, VR::AE, encode_ae(move_destination)),
         (tags::PRIORITY, VR::US, encode_u16(0x0000)),
         (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(0x0001)), // has dataset
     ])
@@ -1148,6 +1408,20 @@ fn encode_ui(uid: &str) -> Vec<u8> {
     } else {
         let mut v = bytes.to_vec();
         v.push(0x00);
+        v
+    }
+}
+
+fn encode_ae(ae: &str) -> Vec<u8> {
+    // AE padding is space (0x20); trim to 16 chars per DICOM standard.
+    let trimmed = ae.trim();
+    let truncated = if trimmed.len() > 16 { &trimmed[..16] } else { trimmed };
+    let bytes = truncated.as_bytes();
+    if bytes.len() % 2 == 0 {
+        bytes.to_vec()
+    } else {
+        let mut v = bytes.to_vec();
+        v.push(0x20); // space-pad
         v
     }
 }
@@ -1350,4 +1624,192 @@ fn build_file_meta(ts_uid: &str, sop_class: &str, sop_instance: &str) -> Vec<u8>
     result.extend_from_slice(&fme_len.to_le_bytes());
     result.extend_from_slice(&body);
     result
+}
+
+// ── C-MOVE SCP helpers ───────────────────────────────────────────────────────
+
+/// Decode raw dataset bytes (from a C-STORE-RQ) into a `DefaultDicomObject`
+/// without any disk I/O or fake Part-10 serialisation round-trip.
+/// Decodes directly to `InMemDicomObject` then attaches minimal file meta.
+fn parse_as_dcm_object(
+    dataset_bytes: &[u8],
+    ts_uid: &str,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+) -> Result<DefaultDicomObject, BackendError> {
+    let dataset = decode_dataset(dataset_bytes, ts_uid)?;
+    let meta = FileMetaTableBuilder::new()
+        .media_storage_sop_class_uid(sop_class_uid)
+        .media_storage_sop_instance_uid(sop_instance_uid)
+        .transfer_syntax(ts_uid)
+        .build()
+        .map_err(|e| BackendError(format!("C-MOVE: build file meta: {e}")))?;
+    Ok(dataset.with_exact_meta(meta))
+}
+
+/// Receive data PDVs from a `ServerAssociation` until `is_last = true`.
+fn collect_scp_data_pdus(
+    assoc: &mut ServerAssociation<std::net::TcpStream>,
+) -> Result<Vec<u8>, BackendError> {
+    let mut all: Vec<u8> = Vec::new();
+    loop {
+        match assoc.receive().map_err(|e| BackendError(format!("SCP receive data PDU: {e}")))? {
+            Pdu::PData { data } => {
+                for pdv in data {
+                    if pdv.value_type == PDataValueType::Data {
+                        all.extend_from_slice(&pdv.data);
+                        if pdv.is_last {
+                            return Ok(all);
+                        }
+                    }
+                }
+            }
+            _ => return Err(BackendError("SCP: expected P-DATA for dataset fragment".to_owned())),
+        }
+    }
+}
+
+/// C-MOVE SCP thread: accepts incoming C-STORE sub-operations from the
+/// remote SCU (the SCP executing the C-MOVE) and forwards each parsed
+/// DICOM object through `result_tx`.  Exits when `done_rx` is disconnected.
+fn run_cmove_scp(
+    listener: std::net::TcpListener,
+    move_aet: String,
+    max_pdu: u32,
+    result_tx: std::sync::mpsc::Sender<Result<DefaultDicomObject, String>>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+) {
+    loop {
+        // Poll for incoming connections (listener is non-blocking).
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                eprintln!("[C-MOVE SCP] accepted connection from {addr}");
+                // Switch to blocking for the association handshake and transfers.
+                if let Err(e) = stream.set_nonblocking(false) {
+                    eprintln!("[C-MOVE SCP] set_blocking failed: {e}");
+                    continue;
+                }
+
+                // Build a promiscuous SCP that accepts any storage SOP class.
+                let mut scp_opts: ServerAssociationOptions<AcceptAny> =
+                    ServerAssociationOptions::new()
+                        .ae_title(move_aet.as_str())
+                        .accept_any()
+                        .promiscuous(true)
+                        .max_pdu_length(max_pdu);
+                for &sc in STORAGE_CLASSES {
+                    scp_opts = scp_opts.with_abstract_syntax(sc);
+                }
+
+                let mut scp_assoc = match scp_opts.establish(stream) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("[C-MOVE SCP] establish failed: {e}");
+                        continue;
+                    }
+                };
+
+                // Handle all C-STORE-RQs on this association.
+                'conn: loop {
+                    match scp_assoc.receive() {
+                        Ok(Pdu::PData { data }) => {
+                            let (cmd_pdv, data_pdv) = split_command_data(data);
+                            let Some((cmd_pc_id, cmd_bytes)) = cmd_pdv else {
+                                continue 'conn;
+                            };
+
+                            let cmd_obj = match decode_implicit_le(&cmd_bytes) {
+                                Ok(o) => o,
+                                Err(e) => {
+                                    eprintln!("[C-MOVE SCP] command parse error: {e}");
+                                    continue 'conn;
+                                }
+                            };
+
+                            if get_u16(&cmd_obj, tags::COMMAND_FIELD) != CF_C_STORE_RQ {
+                                continue 'conn;
+                            }
+
+                            let sop_class = get_str(&cmd_obj, tags::AFFECTED_SOP_CLASS_UID);
+                            let sop_instance = get_str(&cmd_obj, tags::AFFECTED_SOP_INSTANCE_UID);
+                            let msg_id = get_u16(&cmd_obj, tags::MESSAGE_ID);
+                            let has_dataset = {
+                                let cdst = cmd_obj
+                                    .element(tags::COMMAND_DATA_SET_TYPE)
+                                    .ok()
+                                    .and_then(|e| e.value().to_int::<u16>().ok())
+                                    .unwrap_or(NO_DATASET);
+                                cdst != NO_DATASET
+                            };
+
+                            let store_data = match data_pdv {
+                                Some((_, d)) => d,
+                                None if has_dataset => {
+                                    match collect_scp_data_pdus(&mut scp_assoc) {
+                                        Ok(d) => d,
+                                        Err(e) => {
+                                            eprintln!("[C-MOVE SCP] data collect error: {e}");
+                                            continue 'conn;
+                                        }
+                                    }
+                                }
+                                None => Vec::new(),
+                            };
+
+                            let store_ts = find_pc_ts(
+                                scp_assoc.presentation_contexts(),
+                                cmd_pc_id,
+                            )
+                            .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
+
+                            let parsed = parse_as_dcm_object(
+                                &store_data,
+                                &store_ts,
+                                &sop_class,
+                                &sop_instance,
+                            )
+                            .map_err(|e| e.0);
+
+                            let _ = result_tx.send(parsed);
+
+                            // Respond success so the remote SCU continues.
+                            let rsp = build_cstore_rsp(&sop_class, &sop_instance, msg_id, 2);
+                            let _ = scp_assoc.send(&Pdu::PData {
+                                data: vec![PDataValue {
+                                    presentation_context_id: cmd_pc_id,
+                                    value_type: PDataValueType::Command,
+                                    is_last: true,
+                                    data: rsp,
+                                }],
+                            });
+                        }
+                        Ok(Pdu::ReleaseRQ) => {
+                            let _ = scp_assoc.send(&Pdu::ReleaseRP);
+                            break 'conn;
+                        }
+                        Ok(Pdu::ReleaseRP) | Ok(Pdu::AbortRQ { .. }) | Err(_) => break 'conn,
+                        Ok(_) => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // No connection yet — check for done signal, then sleep briefly.
+                match done_rx.try_recv() {
+                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                eprintln!("[C-MOVE SCP] accept error: {e}");
+                return;
+            }
+        }
+
+        // After handling a connection, check if we should stop.
+        match done_rx.try_recv() {
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
 }
