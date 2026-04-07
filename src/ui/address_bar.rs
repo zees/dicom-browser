@@ -1,16 +1,15 @@
 use egui::{ComboBox, RichText, Ui};
 
-use crate::backend::{classify_address, AddressKind};
-use crate::config::ConnectionEntry;
+use crate::backend::{classify_address, default_connection_for_address, AddressKind};
+use crate::config::Connection;
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 
 pub struct AddressBar {
     pub current: String,
-    pub history: Vec<ConnectionEntry>,
+    pub history: Vec<Connection>,
     pub editing: String,
     pub search: String,
     /// Set to `true` during `show()` whenever the dialog mutates the list.
-    /// The caller should persist config when this is `true`.
     pub settings_changed: bool,
     settings_dialog: ConnectionSettingsDialog,
 }
@@ -29,16 +28,16 @@ impl Default for AddressBar {
 }
 
 impl AddressBar {
-    pub fn from_history(history: Vec<ConnectionEntry>, current: String) -> Self {
-        let current = if current.is_empty() {
-            history.first().map(|e| e.address.clone()).unwrap_or_default()
+    pub fn from_history(history: Vec<Connection>, last_address: String) -> Self {
+        let current = if last_address.is_empty() {
+            history.first().map(|c| c.address().to_owned()).unwrap_or_default()
         } else {
-            current
+            last_address
         };
 
         let mut history = history;
-        if !current.is_empty() && !history.iter().any(|e| e.address == current) {
-            history.insert(0, ConnectionEntry::new(current.clone()));
+        if !current.is_empty() && !history.iter().any(|c| c.address() == current) {
+            history.insert(0, default_connection_for_address(&current));
         }
         history.truncate(20);
 
@@ -54,11 +53,7 @@ impl AddressBar {
 
     pub fn search_value(&self) -> Option<String> {
         let value = self.search.trim();
-        if value.is_empty() {
-            None
-        } else {
-            Some(value.to_owned())
-        }
+        if value.is_empty() { None } else { Some(value.to_owned()) }
     }
 
     /// Returns `true` when the user confirms a connection.
@@ -92,13 +87,13 @@ impl AddressBar {
                 self.settings_dialog.open = true;
             }
 
-            // History dropdown — shows "Name (address)" or plain address
+            // History dropdown
             let selected_label = {
                 let label = self
                     .history
                     .iter()
-                    .find(|e| e.address == self.editing)
-                    .map(|e| e.display_label())
+                    .find(|c| c.address() == self.editing)
+                    .map(|c| c.display_label())
                     .unwrap_or_else(|| self.editing.clone());
                 if label.len() > 40 {
                     format!("…{}", &label[label.len() - 39..])
@@ -111,18 +106,14 @@ impl AddressBar {
                 .selected_text(&selected_label)
                 .width(250.0)
                 .show_ui(ui, |ui| {
-                    for entry in self.history.clone() {
-                        let sel = entry.address == self.editing;
-                        if ui
-                            .selectable_label(sel, entry.display_label())
-                            .clicked()
-                        {
-                            self.editing = entry.address.clone();
+                    for conn in self.history.clone() {
+                        let sel = conn.address() == self.editing;
+                        if ui.selectable_label(sel, conn.display_label()).clicked() {
+                            self.editing = conn.address().to_owned();
                         }
                     }
                 });
 
-            // Free-text edit field
             let field_width = ((ui.available_width() - 90.0) / 2.0).max(120.0);
 
             let resp = ui.add(
@@ -147,13 +138,12 @@ impl AddressBar {
 
         if confirmed && !self.editing.is_empty() {
             self.current = self.editing.clone();
-            if !self.history.iter().any(|e| e.address == self.current) {
-                self.history.insert(0, ConnectionEntry::new(self.current.clone()));
+            if !self.history.iter().any(|c| c.address() == self.current) {
+                self.history.insert(0, default_connection_for_address(&self.current));
                 self.history.truncate(20);
             }
         }
 
-        // Show the settings dialog (renders as a floating window)
         if self.settings_dialog.show(ui.ctx(), &mut self.history) {
             self.settings_changed = true;
         }

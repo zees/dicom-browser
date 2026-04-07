@@ -9,7 +9,8 @@ use std::sync::{
 use egui::{Color32, RichText, ScrollArea, Ui};
 
 use crate::backend::{classify_address, AddressKind, DicomBackend, Instance, Series};
-use crate::config::ConnectionEntry;
+use crate::backend::default_connection_for_address;
+use crate::config::Connection;
 
 // ---------------------------------------------------------------------------
 // Types for the background worker → dialog channel
@@ -154,7 +155,7 @@ impl TransMoveDialog {
         &mut self,
         ctx: &egui::Context,
         _ui: &mut Ui,
-        history: &mut Vec<ConnectionEntry>,
+        history: &mut Vec<Connection>,
     ) -> Option<TransMoveRequest> {
         // Drain any pending updates from the worker.
         {
@@ -229,9 +230,9 @@ impl TransMoveDialog {
                         .width(230.0)
                         .show_ui(ui, |ui| {
                             for entry in history.clone() {
-                                let sel = entry.address == self.target_editing;
+                                let sel = entry.address() == self.target_editing;
                                 if ui.selectable_label(sel, entry.display_label()).clicked() {
-                                    self.target_editing = entry.address;
+                                    self.target_editing = entry.address().to_owned();
                                 }
                             }
                         });
@@ -259,8 +260,8 @@ impl TransMoveDialog {
                     {
                         // Persist the target address to history.
                         let addr = self.target_editing.trim().to_owned();
-                        if !history.iter().any(|e| e.address == addr) {
-                            history.insert(0, ConnectionEntry::new(addr.clone()));
+                        if !history.iter().any(|c| c.address() == addr) {
+                            history.insert(0, default_connection_for_address(&addr));
                             history.truncate(20);
                         }
                         request = Some(TransMoveRequest {

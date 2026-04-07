@@ -3,7 +3,6 @@ use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Manufacturer / organization root UIDs
-// Ordered longest-prefix-first so the most specific match wins.
 // ---------------------------------------------------------------------------
 
 pub static MANUFACTURER_ROOT_UIDS: &[(&str, &str)] = &[
@@ -33,14 +32,17 @@ pub static MANUFACTURER_ROOT_UIDS: &[(&str, &str)] = &[
     ("Universal Unique Identifier (UUID)", "2.25"),
 ];
 
-/// Try to identify the originating manufacturer / organization for a UID by
-/// matching known root prefixes. Returns the name if found.
+/// Try to identify the originating manufacturer / organization for a UID.
 pub fn resolve_uid_manufacturer(uid: &str) -> Option<&'static str> {
     MANUFACTURER_ROOT_UIDS
         .iter()
         .find(|(_, root)| uid.starts_with(root))
         .map(|(name, _)| *name)
 }
+
+// ---------------------------------------------------------------------------
+// Shared enums
+// ---------------------------------------------------------------------------
 
 /// Whether to use C-GET or C-MOVE to retrieve data from the remote SCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -53,66 +55,13 @@ pub enum RetrieveMethod {
     CMove,
 }
 
-/// A saved connection with optional metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectionEntry {
-    /// Connection address: AET@host:port, http://…, or /path.
-    pub address: String,
-    /// Optional user-given display name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Retrieval protocol for DIMSE connections.
-    #[serde(default)]
-    pub retrieve_method: RetrieveMethod,
-    /// AET our local C-MOVE listener registers under (C-MOVE only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub move_aet: Option<String>,
-    /// TCP port our local C-MOVE listener binds to (C-MOVE only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub move_port: Option<u16>,
-}
-
-impl ConnectionEntry {
-    pub fn new(address: impl Into<String>) -> Self {
-        Self {
-            address: address.into(),
-            name: None,
-            retrieve_method: RetrieveMethod::default(),
-            move_aet: None,
-            move_port: None,
-        }
-    }
-
-    /// Label shown in dropdowns: "Name (address)" or just "address".
-    pub fn display_label(&self) -> String {
-        match &self.name {
-            Some(n) if !n.is_empty() => format!("{} ({})", n, self.address),
-            _ => self.address.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Config {
-    pub dimse: DimseConfig,
-    /// Saved connections (replaces the old plain address_history).
-    #[serde(default)]
-    pub connections: Vec<ConnectionEntry>,
-    #[serde(default)]
-    pub last_address: String,
-}
-
 /// How series pixel data is retrieved via DIMSE.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetrieveMode {
-    /// Single SERIES-level C-GET association.  The SCP pushes all instances
-    /// as sequential C-STORE sub-operations inside that one association.
-    /// Minimises association-handshake overhead.
+    /// Single SERIES-level C-GET association.
     SeriesGet,
-    /// One IMAGE-level C-GET association per instance, run in parallel (up to
-    /// `max_associations` at a time).  May be faster when the SCP is the
-    /// bottleneck per-association rather than per-dataset.
+    /// One IMAGE-level C-GET association per instance, run in parallel.
     ParallelInstanceGet,
 }
 
@@ -120,68 +69,206 @@ impl Default for RetrieveMode {
     fn default() -> Self { RetrieveMode::SeriesGet }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// ---------------------------------------------------------------------------
+// DicomConnection trait
+// ---------------------------------------------------------------------------
+
+pub trait DicomConnection {
+    fn name(&self) -> Option<&str>;
+    fn address(&self) -> &str;
+
+    fn display_label(&self) -> String {
+        match self.name() {
+            Some(n) if !n.is_empty() => format!("{} ({})", n, self.address()),
+            _ => self.address().to_owned(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DICOMWeb connection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DicomWebConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+}
+
+impl DicomWebConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self { name: None, address: address.into() }
+    }
+}
+
+impl DicomConnection for DicomWebConfig {
+    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn address(&self) -> &str { &self.address }
+}
+
+// ---------------------------------------------------------------------------
+// FileSystem connection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileSystemConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+}
+
+impl FileSystemConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self { name: None, address: address.into() }
+    }
+}
+
+impl DicomConnection for FileSystemConfig {
+    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn address(&self) -> &str { &self.address }
+}
+
+// ---------------------------------------------------------------------------
+// DIMSE connection  (method settings + expert/low-level settings merged)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DimseConfig {
-    /// AE title this application uses when initiating associations.
-    pub calling_ae_title: String,
-    /// TCP connect timeout in seconds.
-    pub connection_timeout_secs: u64,
-    /// DIMSE response timeout in seconds.
-    pub response_timeout_secs: u64,
-    /// Maximum PDU length announced for C-FIND and C-STORE associations.
-    /// Keep this at 65535 or below for broad compatibility.
-    pub max_pdu_length: u32,
-    /// Maximum PDU length announced for C-GET (retrieval) associations.
-    /// Larger values reduce PDU fragmentation on pixel-data transfers.
-    /// Common values: 65536, 1048576 (1 MB), 4194304 (4 MB).
-    /// Defaults to `max_pdu_length` when absent or 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+
+    // --- Retrieval method ---
     #[serde(default)]
-    pub transfer_pdu_length: u32,
-    /// Maximum number of simultaneous associations to the SCP.
-    /// All operations (C-FIND, C-GET, C-STORE) share this pool.
-    /// Set to the SCP's configured association limit.
-    #[serde(default = "DimseConfig::default_max_associations")]
-    pub max_associations: usize,
-    /// How series pixel data is retrieved.
-    /// "series_get" (default) or "parallel_instance_get".
+    pub retrieve_method: RetrieveMethod,
     #[serde(default)]
     pub retrieve_mode: RetrieveMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_aet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_port: Option<u16>,
+
+    // --- Expert settings ---
+    pub calling_ae_title: String,
+    pub connection_timeout_secs: u64,
+    pub response_timeout_secs: u64,
+    pub max_pdu_length: u32,
+    /// PDU length for retrieval associations. Falls back to `max_pdu_length` when 0.
+    #[serde(default)]
+    pub transfer_pdu_length: u32,
+    #[serde(default = "DimseConfig::default_max_associations")]
+    pub max_associations: usize,
 }
 
 impl DimseConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self { address: address.into(), ..Self::default() }
+    }
+
     fn default_max_associations() -> usize { 10 }
 
-    /// Returns the PDU length to use for C-GET (retrieval) associations.
-    /// Falls back to `max_pdu_length` when `transfer_pdu_length` is 0.
     pub fn effective_transfer_pdu_length(&self) -> u32 {
-        if self.transfer_pdu_length > 0 {
-            self.transfer_pdu_length
-        } else {
-            self.max_pdu_length
-        }
+        if self.transfer_pdu_length > 0 { self.transfer_pdu_length } else { self.max_pdu_length }
     }
 }
 
 impl Default for DimseConfig {
     fn default() -> Self {
         Self {
+            name: None,
+            address: String::new(),
+            retrieve_method: RetrieveMethod::default(),
+            retrieve_mode: RetrieveMode::default(),
+            move_aet: None,
+            move_port: None,
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,
             max_pdu_length: 65_536,
-            max_associations: Self::default_max_associations(),
-            retrieve_mode: RetrieveMode::default(),
             transfer_pdu_length: 0,
+            max_associations: Self::default_max_associations(),
         }
     }
+}
+
+impl DicomConnection for DimseConfig {
+    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn address(&self) -> &str { &self.address }
+}
+
+// ---------------------------------------------------------------------------
+// Connection enum
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Connection {
+    Dimse(DimseConfig),
+    DicomWeb(DicomWebConfig),
+    FileSystem(FileSystemConfig),
+}
+
+impl Connection {
+    pub fn address(&self) -> &str {
+        match self {
+            Connection::Dimse(c) => c.address(),
+            Connection::DicomWeb(c) => c.address(),
+            Connection::FileSystem(c) => c.address(),
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Connection::Dimse(c) => c.name(),
+            Connection::DicomWeb(c) => c.name(),
+            Connection::FileSystem(c) => c.name(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Connection::Dimse(c) => c.display_label(),
+            Connection::DicomWeb(c) => c.display_label(),
+            Connection::FileSystem(c) => c.display_label(),
+        }
+    }
+
+    pub fn address_mut(&mut self) -> &mut String {
+        match self {
+            Connection::Dimse(c) => &mut c.address,
+            Connection::DicomWeb(c) => &mut c.address,
+            Connection::FileSystem(c) => &mut c.address,
+        }
+    }
+
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Connection::Dimse(c) => &mut c.name,
+            Connection::DicomWeb(c) => &mut c.name,
+            Connection::FileSystem(c) => &mut c.name,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Config
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    /// Index into `connections` of the last-used connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connection_idx: Option<usize>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            dimse: DimseConfig::default(),
             connections: Vec::new(),
-            last_address: String::new(),
+            last_connection_idx: None,
         }
     }
 }
@@ -196,7 +283,6 @@ impl Config {
             }
         } else {
             let cfg = Config::default();
-            // Write defaults so the user has a starting point to edit.
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -215,6 +301,13 @@ impl Config {
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(path, text)
+    }
+
+    /// Return the address string for the last-used connection, if any.
+    pub fn last_address(&self) -> Option<&str> {
+        self.last_connection_idx
+            .and_then(|i| self.connections.get(i))
+            .map(|c| c.address())
     }
 }
 

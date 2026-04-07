@@ -10,13 +10,13 @@ mod tabs;
 mod types;
 
 use crate::backend::{
-    looks_like_address_input, resolve_address, AddressKind, DicomBackend, LoadState,
+    looks_like_address_input, resolve_address, DicomBackend, LoadState,
     NavigationTarget, Patient, StudyQuery,
 };
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::filesystem::FilesystemBackend;
-use crate::config::{self, Config, ConnectionEntry, DimseConfig};
+use crate::config::{self, Config, Connection};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
@@ -64,9 +64,6 @@ struct SearchUiState {
 pub struct DicomBrowserApp {
     // Address bar
     address_bar: AddressBar,
-
-    // Configuration (used when building backends)
-    dimse_config: DimseConfig,
 
     // Active backend + data
     backend: Option<Arc<dyn DicomBackend>>,
@@ -135,16 +132,17 @@ impl DicomBrowserApp {
         startup_input: Option<&str>,
     ) -> Self {
         let cfg = Config::load_or_default();
-        let dimse_config = cfg.dimse;
-        let mut address_bar = AddressBar::from_history(cfg.connections, cfg.last_address);
+        let last_address = cfg.last_address().unwrap_or("").to_owned();
+        let mut address_bar = AddressBar::from_history(cfg.connections, last_address);
 
         if let Some(input) = startup_input {
             let input = input.trim();
             if !input.is_empty() {
                 address_bar.current = input.to_owned();
                 address_bar.editing = input.to_owned();
-                if !address_bar.history.iter().any(|e| e.address == address_bar.current) {
-                    address_bar.history.insert(0, ConnectionEntry::new(address_bar.current.clone()));
+                if !address_bar.history.iter().any(|c| c.address() == input) {
+                    let conn = crate::backend::default_connection_for_address(input);
+                    address_bar.history.insert(0, conn);
                     address_bar.history.truncate(20);
                 }
             }
@@ -176,7 +174,6 @@ impl DicomBrowserApp {
 
         let mut app = Self {
             address_bar,
-            dimse_config,
             backend: None,
             patients,
             tree_state,
@@ -242,29 +239,17 @@ impl DicomBrowserApp {
             return;
         }
 
-        let resolved = resolve_address(&addr);
+        let resolved = resolve_address(&addr, &self.address_bar.history);
         self.pending_navigation = None;
 
         self.persist_address_history();
 
-        self.backend = match resolved.kind {
-            AddressKind::Dimse => {
-                let entry = self.address_bar.history
-                    .iter()
-                    .find(|e| e.address == resolved.backend_address)
-                    .cloned()
-                    .unwrap_or_else(|| ConnectionEntry::new(resolved.backend_address.clone()));
-                Some(Arc::new(DimseBackend::new_from_entry(&entry, self.dimse_config.clone())))
-            }
-            AddressKind::DICOMweb => Some(Arc::new(DicomwebBackend::new(
-                resolved.backend_address.clone(),
-            ))),
-            AddressKind::FileSystem => {
+        self.backend = match resolved.connection {
+            Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
+            Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
+            Connection::FileSystem(cfg) => {
                 let db_path = config::config_dir().join("filesystem_cache.db");
-                Some(Arc::new(FilesystemBackend::new(
-                    resolved.backend_address.clone(),
-                    db_path,
-                )))
+                Some(Arc::new(FilesystemBackend::new(cfg, db_path)))
             }
         };
 
@@ -312,9 +297,10 @@ impl DicomBrowserApp {
 
     fn persist_address_history(&self) {
         let mut cfg = Config::load_or_default();
-        cfg.dimse = self.dimse_config.clone();
         cfg.connections = self.address_bar.history.clone();
-        cfg.last_address = self.address_bar.current.clone();
+        cfg.last_connection_idx = self.address_bar.history
+            .iter()
+            .position(|c| c.address() == self.address_bar.current);
         let _ = cfg.save();
     }
 
@@ -1649,7 +1635,7 @@ impl eframe::App for DicomBrowserApp {
                         TreeAction::OpenTransMove { pi, si, ri, ii } => {
                             if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
                                 let first_addr = self.address_bar.history.first()
-                                    .map(|e| e.address.clone());
+                                    .map(|c| c.address().to_owned());
                                 self.trans_move_dialog.open_for(
                                     spec,
                                     first_addr.as_deref(),
@@ -1719,8 +1705,8 @@ impl DicomBrowserApp {
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
         self.address_bar.search.clear();
-        if !self.address_bar.history.iter().any(|e| e.address == path_text) {
-            self.address_bar.history.insert(0, ConnectionEntry::new(path_text));
+        if !self.address_bar.history.iter().any(|c| c.address() == path_text) {
+            self.address_bar.history.insert(0, crate::backend::default_connection_for_address(&path_text));
             self.address_bar.history.truncate(20);
         }
 
@@ -1951,25 +1937,16 @@ impl DicomBrowserApp {
             return;
         };
 
-        let resolved = crate::backend::resolve_address(&req.target_address);
-        let target: Arc<dyn DicomBackend> = match resolved.kind {
-            crate::backend::AddressKind::Dimse => Arc::new(
-                crate::backend::dimse::DimseBackend::new(
-                    resolved.backend_address.clone(),
-                    self.dimse_config.clone(),
-                ),
-            ),
-            crate::backend::AddressKind::DICOMweb => Arc::new(
-                crate::backend::dicomweb::DicomwebBackend::new(
-                    resolved.backend_address.clone(),
-                ),
-            ),
-            crate::backend::AddressKind::FileSystem => {
+        let resolved = crate::backend::resolve_address(
+            &req.target_address,
+            &self.address_bar.history,
+        );
+        let target: Arc<dyn DicomBackend> = match resolved.connection {
+            Connection::Dimse(cfg) => Arc::new(DimseBackend::new(cfg)),
+            Connection::DicomWeb(cfg) => Arc::new(DicomwebBackend::new(cfg)),
+            Connection::FileSystem(cfg) => {
                 let db = crate::config::config_dir().join("filesystem_cache.db");
-                Arc::new(crate::backend::filesystem::FilesystemBackend::new(
-                    resolved.backend_address.clone(),
-                    db,
-                ))
+                Arc::new(FilesystemBackend::new(cfg, db))
             }
         };
 

@@ -5,6 +5,8 @@ pub mod filesystem;
 use std::path::PathBuf;
 use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
 
+use crate::config::{Connection, DimseConfig, DicomWebConfig, FileSystemConfig};
+
 // ---------------------------------------------------------------------------
 // Lazy-load state
 // ---------------------------------------------------------------------------
@@ -312,14 +314,11 @@ pub enum NavigationTarget {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedAddress {
-    pub kind: AddressKind,
-    /// Backend connection base address:
-    /// - DIMSE: AET@host:port
-    /// - DICOMweb: base URL without /study... navigation segment
-    /// - FS: root folder path
-    pub backend_address: String,
+    /// Fully-populated connection config for the backend.
+    /// For ad-hoc addresses not in the saved list, defaults are filled in.
+    pub connection: Connection,
     pub target: NavigationTarget,
 }
 
@@ -352,61 +351,76 @@ pub fn looks_like_address_input(input: &str) -> bool {
     value.starts_with("\\\\") || value.starts_with('\\') || value.starts_with('/')
 }
 
-pub fn resolve_address(input: &str) -> ResolvedAddress {
+/// Build a default `Connection` for an ad-hoc address string (no saved config).
+pub fn default_connection_for_address(addr: &str) -> Connection {
+    let addr = addr.trim().to_owned();
+    match classify_address(&addr) {
+        AddressKind::Dimse => Connection::Dimse(DimseConfig::new(addr)),
+        AddressKind::DICOMweb => Connection::DicomWeb(DicomWebConfig::new(addr)),
+        AddressKind::FileSystem => Connection::FileSystem(FileSystemConfig::new(addr)),
+    }
+}
+
+/// Resolve an address string into a `ResolvedAddress`.
+///
+/// `saved` is searched first: if an entry whose `address()` matches the base
+/// portion of `input` is found, its full config (including expert settings) is
+/// used.  Otherwise a default config for the detected type is created.
+pub fn resolve_address(input: &str, saved: &[Connection]) -> ResolvedAddress {
     let addr = input.trim();
     match classify_address(addr) {
-        AddressKind::DICOMweb => resolve_dicomweb(addr),
-        AddressKind::Dimse => resolve_dimse(addr),
-        AddressKind::FileSystem => resolve_filesystem(addr),
+        AddressKind::DICOMweb => resolve_dicomweb(addr, saved),
+        AddressKind::Dimse => resolve_dimse(addr, saved),
+        AddressKind::FileSystem => resolve_filesystem(addr, saved),
     }
 }
 
-fn resolve_dicomweb(addr: &str) -> ResolvedAddress {
-    let (base_url, nav_path) = split_base_and_navigation(addr);
-    ResolvedAddress {
-        kind: AddressKind::DICOMweb,
-        backend_address: base_url,
-        target: parse_remote_navigation(nav_path),
-    }
+fn resolve_dicomweb(addr: &str, saved: &[Connection]) -> ResolvedAddress {
+    let (base, nav_path) = split_base_and_navigation(addr);
+    let connection = saved.iter()
+        .find(|c| c.address() == base)
+        .cloned()
+        .unwrap_or_else(|| Connection::DicomWeb(DicomWebConfig::new(base)));
+    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
 }
 
-fn resolve_dimse(addr: &str) -> ResolvedAddress {
+fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
     let stripped = addr
         .strip_prefix("dimse://")
         .or_else(|| addr.strip_prefix("dimses://"))
         .unwrap_or(addr)
         .trim_end_matches('/');
-
     let (base, nav_path) = split_base_and_navigation(stripped);
-    ResolvedAddress {
-        kind: AddressKind::Dimse,
-        backend_address: base,
-        target: parse_remote_navigation(nav_path),
-    }
+    let connection = saved.iter()
+        .find(|c| c.address() == base)
+        .cloned()
+        .unwrap_or_else(|| Connection::Dimse(DimseConfig::new(base)));
+    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
 }
 
-fn resolve_filesystem(addr: &str) -> ResolvedAddress {
+fn resolve_filesystem(addr: &str, saved: &[Connection]) -> ResolvedAddress {
     let path = PathBuf::from(addr);
     let is_dir = path.is_dir();
     let is_file = path.is_file();
     let slash_terminated = addr.ends_with('\\') || addr.ends_with('/');
 
     if is_dir || (!is_file && slash_terminated) {
-        ResolvedAddress {
-            kind: AddressKind::FileSystem,
-            backend_address: path.to_string_lossy().into_owned(),
-            target: NavigationTarget::LocalBrowse { path },
-        }
+        let base = path.to_string_lossy().into_owned();
+        let connection = saved.iter()
+            .find(|c| c.address() == base)
+            .cloned()
+            .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(base)));
+        ResolvedAddress { connection, target: NavigationTarget::LocalBrowse { path } }
     } else {
         let root = path
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| addr.to_owned());
-        ResolvedAddress {
-            kind: AddressKind::FileSystem,
-            backend_address: root,
-            target: NavigationTarget::LocalInstance { path },
-        }
+        let connection = saved.iter()
+            .find(|c| c.address() == root)
+            .cloned()
+            .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(root)));
+        ResolvedAddress { connection, target: NavigationTarget::LocalInstance { path } }
     }
 }
 

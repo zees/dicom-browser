@@ -12,6 +12,7 @@ use rusqlite::{params, Connection};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::config::FileSystemConfig;
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
@@ -113,15 +114,27 @@ struct InstanceRecord {
 // Backend struct
 // ---------------------------------------------------------------------------
 
+/// Check that the path configured in `config` exists and is a directory.
+pub fn echo(config: &FileSystemConfig) -> Result<String, String> {
+    let path = std::path::Path::new(&config.address);
+    if path.is_dir() {
+        Ok("Directory exists".to_owned())
+    } else if path.exists() {
+        Err("Path exists but is not a directory".to_owned())
+    } else {
+        Err("Path does not exist".to_owned())
+    }
+}
+
 pub struct FilesystemBackend {
     root_path: PathBuf,
     db_path: PathBuf,
 }
 
 impl FilesystemBackend {
-    pub fn new(root_path: impl Into<PathBuf>, db_path: impl Into<PathBuf>) -> Self {
+    pub fn new(config: FileSystemConfig, db_path: impl Into<PathBuf>) -> Self {
         Self {
-            root_path: root_path.into(),
+            root_path: PathBuf::from(&config.address),
             db_path: db_path.into(),
         }
     }

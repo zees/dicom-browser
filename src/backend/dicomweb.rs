@@ -15,6 +15,7 @@ use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
+use crate::config::DicomWebConfig;
 
 pub struct DicomwebBackend {
     base_url: String,
@@ -22,14 +23,14 @@ pub struct DicomwebBackend {
 }
 
 impl DicomwebBackend {
-    pub fn new(base_url: impl Into<String>) -> Self {
+    pub fn new(config: DicomWebConfig) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
 
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url: config.address.trim_end_matches('/').to_owned(),
             client,
         }
     }
@@ -66,6 +67,36 @@ impl DicomwebBackend {
         resp.json::<Vec<Value>>().map_err(|e| {
             BackendError(format!("Invalid DICOMweb JSON response for {url}: {e}"))
         })
+    }
+}
+
+/// Test reachability of a DICOMWeb endpoint.
+///
+/// Tries `GET {base}/health` first; if that returns 4xx/5xx or fails,
+/// falls back to a `HEAD` request to the base URL.
+/// Returns `Ok(description)` or `Err(message)`.
+pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
+    let base = config.address.trim_end_matches('/');
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+
+    // Try a known health path first.
+    let health_url = format!("{base}/health");
+    if let Ok(resp) = client.get(&health_url).send() {
+        if resp.status().is_success() {
+            return Ok(format!("GET /health → HTTP {}", resp.status().as_u16()));
+        }
+    }
+
+    // Fall back to HEAD on the base URL.
+    match client.head(base).send() {
+        Ok(resp) if resp.status().as_u16() < 500 => {
+            Ok(format!("HEAD → HTTP {}", resp.status().as_u16()))
+        }
+        Ok(resp) => Err(format!("HEAD → HTTP {}", resp.status().as_u16())),
+        Err(e) => Err(format!("HEAD request failed: {e}")),
     }
 }
 
