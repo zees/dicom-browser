@@ -2,6 +2,10 @@
 name = "dicom_browser"
 version = "0.9.0"
 edition = "2021"
+publish = false
+description = "A browser for DICOM messages and files."
+license = "AGPL"
+repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
 [dependencies]
 eframe = { version = "0.34", features = ["persistence"] }
