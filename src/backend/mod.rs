@@ -1,6 +1,7 @@
 pub mod dimse;
 pub mod dicomweb;
 pub mod filesystem;
+pub mod references;
 
 use std::path::PathBuf;
 use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
@@ -524,6 +525,10 @@ pub fn is_rtplan(modality: &str) -> bool {
 
 pub fn is_rtdose(modality: &str) -> bool {
     modality.eq_ignore_ascii_case("RTDOSE")
+}
+
+pub fn is_rtimage(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTIMAGE")
 }
 
 /// Returns true for modalities that produce spatial image data

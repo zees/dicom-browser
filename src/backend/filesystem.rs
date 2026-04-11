@@ -15,8 +15,9 @@ use walkdir::WalkDir;
 use crate::config::FileSystemConfig;
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
+    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_rtimage, is_image_modality,
 };
+use super::references::{InstanceReference, ReferenceQueryable};
 
 // ---------------------------------------------------------------------------
 // DICOM tag constants
@@ -61,6 +62,28 @@ const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
 const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
 const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
+// Reference sequences (RT chain)
+const TAG_REF_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
+const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002);       // RTDOSE → RTPLAN
+const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
+const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+// RTSTRUCT → image references (nested 4 levels deep)
+const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);  // ReferencedFrameOfReferenceSequence
+const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);       // RTReferencedStudySequence
+const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);      // RTReferencedSeriesSequence
+const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);      // ContourImageSequence
+// Generic image reference sequence
+const TAG_REF_IMAGE_SEQ: Tag = Tag(0x0008, 0x1140);          // ReferencedImageSequence
+// Common Instance Reference Module
+const TAG_STUDIES_OTHER_REF_SEQ: Tag = Tag(0x0008, 0x1200);  // StudiesContainingOtherReferencedInstancesSequence
+const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);         // ReferencedSeriesSequence
+const TAG_REF_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A);       // ReferencedInstanceSequence
+const TAG_STUDY_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000D); // StudyInstanceUID (within sequence items)
+const TAG_SERIES_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000E); // SeriesInstanceUID (within sequence items)
+// RTPLAN → RTIMAGE references (nested inside BeamSequence)
+const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);               // BeamSequence
+const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
+const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042);      // ReferencedReferenceImageSequence
 
 // ---------------------------------------------------------------------------
 // Internal record (maps 1:1 to a DB row)
@@ -167,10 +190,30 @@ impl FilesystemBackend {
                 sop_class_uid         TEXT NOT NULL,
                 instance_number       TEXT NOT NULL,
                 attributes_json       TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS instance_references (
+                from_sop_instance_uid  TEXT NOT NULL,
+                to_sop_instance_uid    TEXT NOT NULL,
+                to_sop_class_uid       TEXT NOT NULL,
+                to_study_instance_uid  TEXT NOT NULL DEFAULT '',
+                to_series_instance_uid TEXT NOT NULL DEFAULT '',
+                sequence_tag           TEXT NOT NULL,
+                sequence_name          TEXT NOT NULL,
+                PRIMARY KEY (from_sop_instance_uid, to_sop_instance_uid, sequence_tag)
             );",
         )
         .map_err(|e| BackendError(format!("Cannot init DB schema: {e}")))?;
         // Migrate: add RT/image columns if they don't exist yet.
+        // Migrate instance_references: add study/series columns if absent.
+        for col in &["to_study_instance_uid", "to_series_instance_uid"] {
+            match conn.execute(
+                &format!("ALTER TABLE instance_references ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
+                [],
+            ) {
+                Ok(_) => eprintln!("[FS] migration: added instance_references.{col}"),
+                Err(e) => eprintln!("[FS] migration: instance_references.{col} skipped ({e})"),
+            }
+        }
         eprintln!("[FS] open_db: CREATE TABLE OK, running migrations");
         for col in &[
             "structure_set_label", "structure_set_name",
@@ -230,23 +273,41 @@ impl FilesystemBackend {
             }
         }
 
-        // Remove DB rows for files that no longer exist on disk.
+        // Remove DB rows for files that no longer exist on disk, and cascade-delete
+        // their outgoing reference rows from instance_references.
         if !found_paths.is_empty() {
             let placeholders = found_paths
                 .iter()
                 .map(|_| "?")
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sql = format!(
-                "DELETE FROM instances WHERE file_path NOT IN ({placeholders})"
-            );
-            let params: Vec<&dyn rusqlite::ToSql> = found_paths
+            let params_refs: Vec<&dyn rusqlite::ToSql> = found_paths
                 .iter()
                 .map(|s| s as &dyn rusqlite::ToSql)
                 .collect();
-            conn.execute(&sql, params.as_slice())
-                .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
+            let params_inst: Vec<&dyn rusqlite::ToSql> = found_paths
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            // Delete stale reference rows whose originating instance is gone.
+            conn.execute(
+                &format!(
+                    "DELETE FROM instance_references \
+                     WHERE from_sop_instance_uid IN \
+                       (SELECT sop_instance_uid FROM instances \
+                        WHERE file_path NOT IN ({placeholders}))"
+                ),
+                params_refs.as_slice(),
+            )
+            .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
+            conn.execute(
+                &format!("DELETE FROM instances WHERE file_path NOT IN ({placeholders})"),
+                params_inst.as_slice(),
+            )
+            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
         } else {
+            conn.execute("DELETE FROM instance_references", [])
+                .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
             conn.execute("DELETE FROM instances", [])
                 .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
         }
@@ -308,6 +369,278 @@ fn collect_attributes_json(obj: &dicom_object::DefaultDicomObject) -> String {
     serde_json::to_string(&attrs).unwrap_or_else(|_| "[]".to_owned())
 }
 
+/// Tuple returned by all reference extractors:
+/// `(to_sop_instance_uid, to_sop_class_uid, to_study_instance_uid, to_series_instance_uid)`.
+/// Study/series fields are empty when the source sequence does not carry that context.
+type RefTuple = (String, String, String, String);
+
+/// Extract all reference tuples from a flat top-level DICOM sequence.
+/// Study and series UIDs are left empty (not available in these sequences).
+fn extract_sequence_refs(
+    obj: &dicom_object::DefaultDicomObject,
+    seq_tag: Tag,
+) -> Vec<RefTuple> {
+    let Ok(elem) = obj.element(seq_tag) else { return Vec::new() };
+    let DicomValue::Sequence(seq) = elem.value() else { return Vec::new() };
+    seq.items()
+        .iter()
+        .filter_map(|item| {
+            let sop_uid = item
+                .element(TAG_REF_SOP_INSTANCE_UID)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let class_uid = item
+                .element(TAG_REF_SOP_CLASS_UID)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if sop_uid.is_empty() { None } else { Some((sop_uid, class_uid, String::new(), String::new())) }
+        })
+        .collect()
+}
+
+/// Extract references from the Common Instance Reference Module.
+///
+/// Tries `StudiesContainingOtherReferencedInstancesSequence (0008,1200)` first
+/// (provides study + series + instance context), then falls back to
+/// `ReferencedSeriesSequence (0008,1115)` (provides series + instance, no study),
+/// then to `ReferencedImageSequence (0008,1140)` (instance only).
+///
+/// Returns deduplicated tuples with as much context as the object provides.
+fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTuple> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result: Vec<RefTuple> = Vec::new();
+
+    // Helper to pull a primitive string from a sequence item by tag.
+    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
+        item.element(tag)
+            .ok()
+            .and_then(|e| match e.value() {
+                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    // 1. StudiesContainingOtherReferencedInstancesSequence (0008,1200)
+    if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ) {
+        if let DicomValue::Sequence(studies_seq) = studies_elem.value() {
+            for study_item in studies_seq.items() {
+                let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID_TAG);
+                if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ) {
+                    if let DicomValue::Sequence(series_seq) = series_elem.value() {
+                        for series_item in series_seq.items() {
+                            let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
+                            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ) {
+                                if let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+                                    for inst_item in inst_seq.items() {
+                                        let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
+                                        if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                                            continue;
+                                        }
+                                        let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
+                                        result.push((sop_uid, class_uid, study_uid.clone(), series_uid.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !result.is_empty() {
+        return result;
+    }
+
+    // 2. ReferencedSeriesSequence (0008,1115) at top level — no study UID available
+    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ) {
+        if let DicomValue::Sequence(series_seq) = series_elem.value() {
+            for series_item in series_seq.items() {
+                let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
+                if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ) {
+                    if let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+                        for inst_item in inst_seq.items() {
+                            let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
+                            if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                                continue;
+                            }
+                            let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
+                            result.push((sop_uid, class_uid, String::new(), series_uid.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !result.is_empty() {
+        return result;
+    }
+
+    // 3. ReferencedImageSequence (0008,1140) — instance only, no study/series
+    extract_sequence_refs(obj, TAG_REF_IMAGE_SEQ)
+}
+
+/// Extract image references from an RTSTRUCT via the 4-level nested path:
+/// ReferencedFrameOfReferenceSequence (3006,0010)
+///   → RTReferencedStudySequence (3006,0012)         — ReferencedSOPInstanceUID = Study UID
+///   → RTReferencedSeriesSequence (3006,0014)         — SeriesInstanceUID (0020,000E)
+///   → ContourImageSequence (3006,0016)
+///   → ReferencedSOPInstanceUID / ReferencedSOPClassUID
+/// Study and series UIDs are extracted from the hierarchy and included in the result.
+/// Deduplicates the result (same image UID can appear in multiple contours).
+fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTuple> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result: Vec<RefTuple> = Vec::new();
+
+    let Ok(fof_elem) = obj.element(TAG_REF_FRAME_OF_REF_SEQ) else { return result };
+    let DicomValue::Sequence(fof_seq) = fof_elem.value() else { return result };
+
+    for fof_item in fof_seq.items() {
+        let Ok(study_elem) = fof_item.element(TAG_RT_REF_STUDY_SEQ) else { continue };
+        let DicomValue::Sequence(study_seq) = study_elem.value() else { continue };
+
+        for study_item in study_seq.items() {
+            // In RTReferencedStudySequence, ReferencedSOPInstanceUID holds the Study Instance UID.
+            let study_uid = study_item
+                .element(TAG_REF_SOP_INSTANCE_UID)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            let Ok(series_elem) = study_item.element(TAG_RT_REF_SERIES_SEQ) else { continue };
+            let DicomValue::Sequence(series_seq) = series_elem.value() else { continue };
+
+            for series_item in series_seq.items() {
+                let series_uid = series_item
+                    .element(TAG_SERIES_INSTANCE_UID_TAG)
+                    .ok()
+                    .and_then(|e| match e.value() {
+                        DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+
+                let Ok(img_elem) = series_item.element(TAG_CONTOUR_IMAGE_SEQ) else { continue };
+                let DicomValue::Sequence(img_seq) = img_elem.value() else { continue };
+
+                for img_item in img_seq.items() {
+                    let sop_uid = img_item
+                        .element(TAG_REF_SOP_INSTANCE_UID)
+                        .ok()
+                        .and_then(|e| match e.value() {
+                            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                        continue;
+                    }
+                    let class_uid = img_item
+                        .element(TAG_REF_SOP_CLASS_UID)
+                        .ok()
+                        .and_then(|e| match e.value() {
+                            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    result.push((sop_uid, class_uid, study_uid.clone(), series_uid.clone()));
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Extract RTIMAGE references from an RTPLAN via BeamSequence (300A,00B0):
+///   BeamSequence → PlannedVerificationImageSequence (300A,00CA)
+///   BeamSequence → ReferencedReferenceImageSequence (300C,0042)
+/// Both are deduplicated across all beams.
+/// Study/series UIDs are not available in these sequences and are left empty.
+fn extract_rtplan_image_refs(
+    obj: &dicom_object::DefaultDicomObject,
+    inner_seq_tag: Tag,
+) -> Vec<RefTuple> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result: Vec<RefTuple> = Vec::new();
+
+    let Ok(beam_elem) = obj.element(TAG_BEAM_SEQ) else { return result };
+    let DicomValue::Sequence(beam_seq) = beam_elem.value() else { return result };
+
+    for beam_item in beam_seq.items() {
+        let Ok(inner_elem) = beam_item.element(inner_seq_tag) else { continue };
+        let DicomValue::Sequence(inner_seq) = inner_elem.value() else { continue };
+
+        for ref_item in inner_seq.items() {
+            let sop_uid = ref_item
+                .element(TAG_REF_SOP_INSTANCE_UID)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                continue;
+            }
+            let class_uid = ref_item
+                .element(TAG_REF_SOP_CLASS_UID)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            result.push((sop_uid, class_uid, String::new(), String::new()));
+        }
+    }
+    result
+}
+
+/// Persist reference rows for one instance, replacing any previously stored rows
+/// for that `from_sop_instance_uid` + `sequence_tag` combination.
+fn store_references(
+    conn: &Connection,
+    from_uid: &str,
+    refs: &[RefTuple],
+    seq_tag: &str,
+    seq_name: &str,
+) {
+    // Remove stale rows for this (from, sequence) pair first.
+    if let Err(e) = conn.execute(
+        "DELETE FROM instance_references \
+         WHERE from_sop_instance_uid = ?1 AND sequence_tag = ?2",
+        params![from_uid, seq_tag],
+    ) {
+        eprintln!("[FS] reference DELETE failed: {e}");
+    }
+    for (to_uid, to_class, to_study, to_series) in refs {
+        if let Err(e) = conn.execute(
+            "INSERT OR REPLACE INTO instance_references \
+             (from_sop_instance_uid, to_sop_instance_uid, to_sop_class_uid, \
+              to_study_instance_uid, to_series_instance_uid, \
+              sequence_tag, sequence_name) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![from_uid, to_uid, to_class, to_study, to_series, seq_tag, seq_name],
+        ) {
+            eprintln!("[FS] reference INSERT failed: {e}");
+        }
+    }
+}
+
 fn parse_and_cache(
     conn: &Connection,
     path: &Path,
@@ -361,6 +694,40 @@ fn parse_and_cache(
         || rec.sop_instance_uid.is_empty()
     {
         return None;
+    }
+
+    // Extract and persist RT chain references.
+    if is_rtstruct(&rec.modality) {
+        let refs = extract_rtstruct_image_refs(&obj);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(3006,0016)", "ContourImageSequence");
+    }
+    if is_rtplan(&rec.modality) {
+        let refs = extract_sequence_refs(&obj, TAG_REF_STRUCTURE_SET_SEQ);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(300C,0060)", "ReferencedStructureSetSequence");
+        let refs = extract_rtplan_image_refs(&obj, TAG_PLANNED_VERIF_IMAGE_SEQ);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(300A,00CA)", "PlannedVerificationImageSequence");
+        let refs = extract_rtplan_image_refs(&obj, TAG_REF_REF_IMAGE_SEQ);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(300C,0042)", "ReferencedReferenceImageSequence");
+    }
+    if is_rtdose(&rec.modality) {
+        let refs = extract_sequence_refs(&obj, TAG_REF_RT_PLAN_SEQ);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(300C,0002)", "ReferencedRTPlanSequence");
+        let refs = extract_sequence_refs(&obj, TAG_REF_STRUCTURE_SET_SEQ);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(300C,0060)", "ReferencedStructureSetSequence");
+        let refs = extract_common_instance_refs(&obj);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(0008,1140)", "ReferencedImageSequence");
+    }
+    if is_rtimage(&rec.modality) {
+        let refs = extract_sequence_refs(&obj, TAG_REF_RT_PLAN_SEQ);
+        store_references(conn, &rec.sop_instance_uid, &refs,
+            "(300C,0002)", "ReferencedRTPlanSequence");
     }
 
     let insert_result = conn.execute(
@@ -889,4 +1256,65 @@ impl DicomBackend for FilesystemBackend {
             .map_err(|e| BackendError(format!("FS store: copy to {}: {e}", dest.display())))?;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// ReferenceQueryable implementation for FilesystemBackend
+// ---------------------------------------------------------------------------
+
+impl ReferenceQueryable for FilesystemBackend {
+    fn references_from(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
+        let conn = self.open_db()?;
+        query_references(
+            &conn,
+            "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
+                    r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
+                    r.sequence_tag, r.sequence_name, \
+                    EXISTS(SELECT 1 FROM instances i \
+                           WHERE i.sop_instance_uid = r.to_sop_instance_uid) \
+             FROM instance_references r \
+             WHERE r.from_sop_instance_uid = ?1",
+            sop_uid,
+        )
+    }
+
+    fn references_to(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
+        let conn = self.open_db()?;
+        query_references(
+            &conn,
+            "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
+                    r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
+                    r.sequence_tag, r.sequence_name, \
+                    EXISTS(SELECT 1 FROM instances i \
+                           WHERE i.sop_instance_uid = r.from_sop_instance_uid) \
+             FROM instance_references r \
+             WHERE r.to_sop_instance_uid = ?1",
+            sop_uid,
+        )
+    }
+}
+
+fn query_references(
+    conn: &Connection,
+    sql: &str,
+    uid: &str,
+) -> Result<Vec<InstanceReference>, BackendError> {
+    let mut stmt = conn.prepare(sql).map_err(|e| BackendError(e.to_string()))?;
+    let refs = stmt
+        .query_map(params![uid], |row| {
+            Ok(InstanceReference {
+                from_sop_instance_uid:  row.get(0)?,
+                to_sop_instance_uid:    row.get(1)?,
+                to_sop_class_uid:       row.get(2)?,
+                to_study_instance_uid:  row.get(3)?,
+                to_series_instance_uid: row.get(4)?,
+                sequence_tag:           row.get(5)?,
+                sequence_name:          row.get(6)?,
+                available:              row.get::<_, bool>(7)?,
+            })
+        })
+        .map_err(|e| BackendError(e.to_string()))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(refs)
 }

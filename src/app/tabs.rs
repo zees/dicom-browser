@@ -165,7 +165,11 @@ pub(super) fn show_instance_tabs(
                     let has_retrieve_progress = *loading && retrieve_total > 0;
                     let has_decode_progress = *loading && frame_total > 0;
 
-                    if *loading && loaded == 0 {
+                    // Show the full-screen retrieve/decode spinner only while
+                    // frames are still streaming in (loaded == 0 and not yet
+                    // building the volume).  Once building starts the viewer
+                    // manages its own partial layout with per-pane spinners.
+                    if *loading && loaded == 0 && !viewer.is_building() {
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
                                 if has_retrieve_progress {
@@ -202,7 +206,7 @@ pub(super) fn show_instance_tabs(
                         });
                         ui.ctx().request_repaint();
                     } else {
-                        if *loading {
+                        if *loading && !viewer.is_building() {
                             if has_retrieve_progress {
                                 let progress = retrieved as f32 / retrieve_total as f32;
                                 ui.add(

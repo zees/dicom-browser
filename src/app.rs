@@ -16,6 +16,7 @@ use crate::backend::{
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::filesystem::FilesystemBackend;
+use crate::backend::references::{InstanceReferences, RefsLoadState, ReferenceQueryable};
 use crate::config::{self, Config, Connection};
 use crate::volume::RawFrame;
 use crate::ui::{
@@ -68,6 +69,10 @@ pub struct DicomBrowserApp {
 
     // Active backend + data
     backend: Option<Arc<dyn DicomBackend>>,
+    /// Only populated when the active backend is a FilesystemBackend.
+    reference_backend: Option<Arc<dyn ReferenceQueryable>>,
+    /// Cached reference data keyed by SOP Instance UID. Only populated for filesystem backend.
+    instance_refs: std::collections::HashMap<String, InstanceReferences>,
     patients: Vec<Patient>,
 
     // Tree state
@@ -176,6 +181,8 @@ impl DicomBrowserApp {
         let mut app = Self {
             address_bar,
             backend: None,
+            reference_backend: None,
+            instance_refs: std::collections::HashMap::new(),
             patients,
             tree_state,
             selection: TreeSelection::default(),
@@ -245,12 +252,16 @@ impl DicomBrowserApp {
 
         self.persist_address_history();
 
+        self.reference_backend = None;
+        self.instance_refs.clear();
         self.backend = match resolved.connection {
             Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
             Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
             Connection::FileSystem(cfg) => {
                 let db_path = config::config_dir().join("filesystem_cache.db");
-                Some(Arc::new(FilesystemBackend::new(cfg, db_path)))
+                let fs = Arc::new(FilesystemBackend::new(cfg, db_path));
+                self.reference_backend = Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>);
+                Some(fs as Arc<dyn DicomBackend>)
             }
         };
 
@@ -1122,6 +1133,15 @@ impl eframe::App for DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::MprVolumeReady { tab_idx, volume } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
+                            viewer.apply_volume(volume);
+                            *loading = false;
+                            self.status = "MPR volume ready".to_owned();
+                        }
+                    }
+                }
                 TaskResult::DiffViewerReady {
                     tab_idx,
                     left_path,
@@ -1161,6 +1181,21 @@ impl eframe::App for DicomBrowserApp {
                                     self.status = format!("Diff load failed: {e}");
                                 }
                             }
+                        }
+                    }
+                }
+                TaskResult::ReferencesLoaded { sop_uid, result } => {
+                    let entry = self.instance_refs
+                        .entry(sop_uid)
+                        .or_insert_with(InstanceReferences::default);
+                    match result {
+                        Ok((from, to)) => {
+                            entry.from = from;
+                            entry.to = to;
+                            entry.load_state = RefsLoadState::Loaded;
+                        }
+                        Err(e) => {
+                            entry.load_state = RefsLoadState::Error(e.0);
                         }
                     }
                 }
@@ -1206,9 +1241,24 @@ impl eframe::App for DicomBrowserApp {
                         self.status = format!("Series loaded: {} frames", viewer.frame_count());
                     }
                     TabContent::Mpr { loading, viewer, .. } => {
-                        viewer.sort_and_build();
-                        *loading = false;
-                        self.status = format!("MPR volume ready: {} frames", viewer.frame_count());
+                        // Hand off the heavy build to a background thread so
+                        // the UI stays responsive (the spinner keeps animating).
+                        let (frames, order, spacing_mm) = viewer.prepare_for_build();
+                        let tx  = self.task_tx.clone();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            // Sort frames by (instance_order, frame_in_instance).
+                            let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
+                            combined.sort_by_key(|(_, o)| *o);
+                            let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
+
+                            if let Some(volume) = crate::volume::ImageVolume::build(&sorted, spacing_mm, None) {
+                                let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                                ctx.request_repaint();
+                            }
+                        });
+                        *loading = true; // stays loading until MprVolumeReady arrives
+                        self.status = "Building MPR volume…".to_owned();
                     }
                     _ => {}
                 }
@@ -1449,6 +1499,8 @@ impl eframe::App for DicomBrowserApp {
                     &mut self.selection,
                     &open_attribute_files,
                     &self.search_marks,
+                    &self.instance_refs,
+                    self.reference_backend.is_some(),
                 );
                 for action in actions {
                     match action {
@@ -1682,6 +1734,61 @@ impl eframe::App for DicomBrowserApp {
                                 );
                             } else {
                                 self.status = "No active backend to move from.".to_owned();
+                            }
+                        }
+                        TreeAction::LoadReferences(pi, si, ri, ii) => {
+                            let Some(ref_backend) = self.reference_backend.as_ref() else {
+                                continue;
+                            };
+                            let sop_uid = self.patients[pi].studies[si].series[ri]
+                                .instances[ii].sop_instance_uid.clone();
+                            // Skip if already loading or loaded.
+                            if let Some(cached) = self.instance_refs.get(&sop_uid) {
+                                if cached.load_state == RefsLoadState::Loading
+                                    || cached.load_state == RefsLoadState::Loaded
+                                {
+                                    continue;
+                                }
+                            }
+                            self.instance_refs
+                                .entry(sop_uid.clone())
+                                .or_insert_with(InstanceReferences::default)
+                                .load_state = RefsLoadState::Loading;
+                            let tx = self.task_tx.clone();
+                            let ctx = ui.ctx().clone();
+                            let backend = Arc::clone(ref_backend);
+                            std::thread::spawn(move || {
+                                let result = backend.references_from(&sop_uid)
+                                    .and_then(|from| {
+                                        backend.references_to(&sop_uid)
+                                            .map(|to| (from, to))
+                                    });
+                                let _ = tx.send(TaskResult::ReferencesLoaded { sop_uid, result });
+                                ctx.request_repaint();
+                            });
+                        }
+                        TreeAction::NavigateToSop(target_uid) => {
+                            // Find the instance across all loaded patients/studies/series.
+                            'outer: for (pi, patient) in self.patients.iter().enumerate() {
+                                for (si, study) in patient.studies.iter().enumerate() {
+                                    for (ri, series) in study.series.iter().enumerate() {
+                                        for (ii, inst) in series.instances.iter().enumerate() {
+                                            if inst.sop_instance_uid == target_uid {
+                                                self.selection = TreeSelection {
+                                                    patient_idx: Some(pi),
+                                                    study_idx: Some(si),
+                                                    series_idx: Some(ri),
+                                                    instance_idx: Some(ii),
+                                                };
+                                                // Ensure all parent nodes are open.
+                                                self.tree_state.patients_open[pi] = true;
+                                                self.tree_state.studies_open[pi][si] = true;
+                                                self.tree_state.series_open[pi][si][ri] = true;
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
