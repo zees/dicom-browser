@@ -4,7 +4,7 @@ use dicom_core::Tag;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
-use crate::dicom_file::{AttrNode, DicomFileState, NodeValue};
+use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState, NodeValue};
 
 const VALUE_PREVIEW_MAX_CHARS: usize = 50;
 
