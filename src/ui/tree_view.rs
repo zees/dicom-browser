@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, HashMap};
 
 use egui::{Color32, RichText, Ui};
 use crate::backend::{LoadState, Patient};
+use crate::backend::references::InstanceReferences;
 
 // ---------------------------------------------------------------------------
 // Selection
@@ -100,6 +101,10 @@ pub enum TreeAction {
         ri: Option<usize>,
         ii: Option<usize>,
     },
+    /// Reference section of an instance was opened – caller should fetch from backend.
+    LoadReferences(usize, usize, usize, usize),
+    /// User double-clicked a reference node – navigate to that SOP instance UID.
+    NavigateToSop(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -110,6 +115,9 @@ pub struct TreeViewState {
     pub patients_open: Vec<bool>,
     pub studies_open: Vec<Vec<bool>>,
     pub series_open: Vec<Vec<Vec<bool>>>,
+    /// Whether the reference children of an instance are expanded.
+    /// Key: (pi, si, ri, ii). Only present (and true) when explicitly opened.
+    pub refs_open: HashMap<(usize, usize, usize, usize), bool>,
 }
 
 impl TreeViewState {
@@ -129,6 +137,7 @@ impl TreeViewState {
                         .collect()
                 })
                 .collect(),
+            refs_open: HashMap::new(),
         }
     }
 }
@@ -145,6 +154,8 @@ pub fn show_tree(
     selection: &mut TreeSelection,
     open_attribute_files: &[(String, String)],
     search_marks: &SearchMarks,
+    instance_refs: &HashMap<String, InstanceReferences>,
+    has_ref_backend: bool,
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
 
@@ -375,8 +386,21 @@ pub fn show_tree(
                                         && selection.series_idx == Some(ri)
                                         && selection.instance_idx == Some(ii);
 
+                                    let sop_uid = instance.sop_instance_uid.clone();
+                                    let refs = instance_refs.get(&sop_uid);
+                                    let key = (pi, si, ri, ii);
+                                    let inst_open = has_ref_backend
+                                        && *state.refs_open.get(&key).unwrap_or(&false);
+
                                     ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
                                         let resp = ui.horizontal(|ui| {
+                                            if has_ref_backend {
+                                                let arrow = if inst_open { "▾" } else { "▸" };
+                                                if ui.add(egui::Button::selectable(false, arrow)).clicked() {
+                                                    let open = state.refs_open.entry(key).or_insert(false);
+                                                    *open = !*open;
+                                                }
+                                            }
                                             if search_marks.active && search_marks.instances.contains(&(pi, si, ri, ii)) {
                                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                                             }
@@ -446,6 +470,16 @@ pub fn show_tree(
                                             };
                                             actions.push(TreeAction::InstanceActivated(pi, si, ri, ii));
                                         }
+
+                                        // ── Reference child nodes ─────────────────────
+                                        if inst_open {
+                                            show_instance_references(
+                                                ui,
+                                                pi, si, ri, ii,
+                                                refs,
+                                                &mut actions,
+                                            );
+                                        }
                                     });
                                 }
                             });
@@ -456,4 +490,107 @@ pub fn show_tree(
         });
 
     actions
+}
+
+// ---------------------------------------------------------------------------
+// Reference child nodes (below each instance)
+// ---------------------------------------------------------------------------
+
+const AVAILABLE_COLOR: Color32 = Color32::from_rgb(100, 200, 100);
+const MISSING_COLOR: Color32 = Color32::GRAY;
+
+fn show_instance_references(
+    ui: &mut Ui,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    ii: usize,
+    refs: Option<&InstanceReferences>,
+    actions: &mut Vec<TreeAction>,
+) {
+    use crate::backend::references::RefsLoadState;
+
+    // Trigger load if not yet started.
+    let needs_load = matches!(
+        refs,
+        None | Some(InstanceReferences { load_state: RefsLoadState::NotLoaded, .. })
+    );
+    if needs_load {
+        actions.push(TreeAction::LoadReferences(pi, si, ri, ii));
+    }
+
+    ui.indent(format!("ref_inst{pi}{si}{ri}{ii}"), |ui| {
+        match refs.map(|r| &r.load_state) {
+            None | Some(RefsLoadState::NotLoaded) | Some(RefsLoadState::Loading) => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    ui.label(RichText::new("Loading references…").small().weak());
+                });
+            }
+            Some(RefsLoadState::Error(e)) => {
+                ui.label(RichText::new(format!("⚠ {e}")).small().color(Color32::RED));
+            }
+            Some(RefsLoadState::Loaded) => {
+                let r = refs.unwrap();
+                if r.from.is_empty() && r.to.is_empty() {
+                    ui.label(RichText::new("no references").small().weak());
+                    return;
+                }
+
+                // ── Referencing ──────────────────────────────────────────
+                if !r.from.is_empty() {
+                    ui.label(RichText::new("↗ Referencing:").small());
+                    for refr in &r.from {
+                        let uid_tail = refr.to_sop_instance_uid
+                            [refr.to_sop_instance_uid.len().saturating_sub(8)..]
+                            .to_owned();
+                        let label = format!("{} → …{}", refr.sequence_name, uid_tail);
+                        let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
+                        let to_uid = refr.to_sop_instance_uid.clone();
+                        let available = refr.available;
+                        let hover = if available {
+                            format!("{}\n{}", refr.to_sop_instance_uid, refr.to_sop_class_uid)
+                        } else {
+                            format!("{}\n{}\n(not available locally)",
+                                refr.to_sop_instance_uid, refr.to_sop_class_uid)
+                        };
+                        ui.indent(format!("refr{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
+                            let resp = ui.label(RichText::new(label).small().color(color))
+                                .on_hover_text(hover);
+                            if resp.double_clicked() && available {
+                                actions.push(TreeAction::NavigateToSop(to_uid));
+                            }
+                        });
+                    }
+                }
+
+                // ── Referenced by ─────────────────────────────────────────
+                if !r.to.is_empty() {
+                    ui.label(RichText::new("↙ Referenced by:").small());
+                    for refr in &r.to {
+                        let uid_tail = refr.from_sop_instance_uid
+                            [refr.from_sop_instance_uid.len().saturating_sub(8)..]
+                            .to_owned();
+                        let label = format!("{} ← …{}", refr.sequence_name, uid_tail);
+                        let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
+                        let from_uid = refr.from_sop_instance_uid.clone();
+                        let available = refr.available;
+                        let hover = if available {
+                            format!("{}\n{}", refr.from_sop_instance_uid, refr.to_sop_class_uid)
+                        } else {
+                            format!("{}\n{}\n(not available locally)",
+                                refr.from_sop_instance_uid, refr.to_sop_class_uid)
+                        };
+                        ui.indent(format!("reft{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
+                            let resp = ui.label(RichText::new(label).small().color(color))
+                                .on_hover_text(hover);
+                            if resp.double_clicked() && available {
+                                actions.push(TreeAction::NavigateToSop(from_uid));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
