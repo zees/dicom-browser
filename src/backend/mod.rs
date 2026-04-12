@@ -531,6 +531,10 @@ pub fn is_rtimage(modality: &str) -> bool {
     modality.eq_ignore_ascii_case("RTIMAGE")
 }
 
+pub fn is_spatial_reg(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("REG")
+}
+
 /// Returns true for modalities that produce spatial image data
 /// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
 pub fn is_image_modality(modality: &str) -> bool {
