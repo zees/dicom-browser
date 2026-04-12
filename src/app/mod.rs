@@ -1,0 +1,459 @@
+use std::sync::{Arc, mpsc::{self, Receiver}};
+
+use dicom_object::open_file as dicom_open_file;
+use eframe::CreationContext;
+use egui::{Color32, RichText};
+use rfd::FileDialog;
+
+mod diff;
+mod local_files;
+mod navigation;
+mod search;
+mod series_worker;
+mod tabs;
+mod task_handler;
+mod trans_move;
+mod tree_actions;
+mod types;
+
+use crate::backend::{DicomBackend, Patient};
+use crate::backend::references::{InstanceReferences, ReferenceQueryable};
+use crate::config::Config;
+use crate::volume::RawFrame;
+use crate::ui::{
+    address_bar::AddressBar,
+    attribute_editor::AttributeEditorDialog,
+    sidebar::{self, SidebarSearch},
+    trans_move_dialog::TransMoveDialog,
+    tree_view::{self, SearchMarks, TreeSelection, TreeViewState},
+};
+
+use self::search::SearchUiState;
+use self::tabs::{show_instance_tabs, show_loading_spinner};
+use self::types::{DiffSelection, PendingNavigation, TabContent, TaskResult, ViewerTab};
+
+pub struct DicomBrowserApp {
+    // Address bar
+    address_bar: AddressBar,
+
+    // Active backend + data
+    backend: Option<Arc<dyn DicomBackend>>,
+    /// Only populated when the active backend is a FilesystemBackend.
+    reference_backend: Option<Arc<dyn ReferenceQueryable>>,
+    /// Cached reference data keyed by SOP Instance UID. Only populated for filesystem backend.
+    instance_refs: std::collections::HashMap<String, InstanceReferences>,
+    patients: Vec<Patient>,
+
+    // Tree state
+    tree_state: TreeViewState,
+    selection: TreeSelection,
+
+    // Panel visibility (toggled via View menu)
+    show_browser: bool,
+    show_query_attrs: bool,
+    show_instance_viewer: bool,
+
+    // Tabbed viewer (attribute views + series image views)
+    instance_tabs: Vec<ViewerTab>,
+    active_tab: usize,
+
+    // Channel for receiving background task results
+    task_rx: Receiver<TaskResult>,
+    task_tx: mpsc::Sender<TaskResult>,
+
+    // Frames buffered from the worker; released in small batches per repaint
+    // so the progress bar advances visibly.
+    frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame)>,
+    // Tab indices for which SeriesViewerDone arrived but frame_inbox still
+    // holds frames; finalized once the inbox drains.
+    pending_done: std::collections::HashSet<usize>,
+
+    // True while the initial patient/study query is in flight
+    loading_patients: bool,
+
+    // Status bar message
+    status: String,
+
+    // Deferred navigation extracted from an address with /study.../series.../instance...
+    pending_navigation: Option<PendingNavigation>,
+
+    // Base instance chosen as File A for DICOM diffing.
+    diff_base: Option<DiffSelection>,
+
+    // About window visibility.
+    show_about_dialog: bool,
+
+    // Trans-Move dialog.
+    trans_move_dialog: TransMoveDialog,
+
+    // Search state (sidebar search panel + background C-FIND queries).
+    search: SearchUiState,
+    // Tree node highlights for the last completed search.
+    search_marks: SearchMarks,
+}
+
+impl DicomBrowserApp {
+    pub fn new(cc: &CreationContext) -> Self {
+        Self::new_with_options(cc, true, true, None, None)
+    }
+
+    /// Create the app with explicit panel visibility and an optional file to preload
+    /// into the instance viewer.
+    pub fn new_with_options(
+        _cc: &CreationContext,
+        show_browser: bool,
+        show_query_attrs: bool,
+        preload_file: Option<&str>,
+        startup_input: Option<&str>,
+    ) -> Self {
+        let cfg = Config::load_or_default();
+        let last_address = cfg.last_address().unwrap_or("").to_owned();
+        let mut address_bar = AddressBar::from_history(cfg.connections, last_address);
+
+        if let Some(input) = startup_input {
+            let input = input.trim();
+            if !input.is_empty() {
+                address_bar.current = input.to_owned();
+                address_bar.editing = input.to_owned();
+                if !address_bar.history.iter().any(|c| c.address() == input) {
+                    let conn = crate::backend::default_connection_for_address(input);
+                    address_bar.history.insert(0, conn);
+                    address_bar.history.truncate(20);
+                }
+            }
+        }
+        let patients = Vec::new();
+        let tree_state = TreeViewState::from_patients(&patients);
+
+        let mut instance_tabs: Vec<ViewerTab> = Vec::new();
+        if let Some(path) = preload_file {
+            let path_buf = std::path::PathBuf::from(path);
+            let obj = dicom_open_file(&path_buf).ok();
+            let mut viewer = AttributeEditorDialog::default();
+            match obj {
+                Some(o) => viewer.open_object(path_buf.clone(), o),
+                None => viewer.open_file(&path_buf),
+            }
+            instance_tabs.push(ViewerTab {
+                label: "—".to_owned(),
+                content: TabContent::Attribute {
+                    sop_uid: String::new(),
+                    path: path_buf,
+                    viewer,
+                    loading: false,
+                },
+            });
+        }
+
+        let (task_tx, task_rx) = mpsc::channel::<TaskResult>();
+
+        let mut app = Self {
+            address_bar,
+            backend: None,
+            reference_backend: None,
+            instance_refs: std::collections::HashMap::new(),
+            patients,
+            tree_state,
+            selection: TreeSelection::default(),
+            show_browser,
+            show_query_attrs,
+            show_instance_viewer: preload_file.is_some(),
+            instance_tabs,
+            active_tab: 0,
+            task_rx,
+            task_tx,
+            frame_inbox: std::collections::VecDeque::new(),
+            pending_done: std::collections::HashSet::new(),
+            loading_patients: false,
+            status: if preload_file.is_some() {
+                "File opened for viewing.".to_owned()
+            } else {
+                "Ready - enter an address and connect".to_owned()
+            },
+            pending_navigation: None,
+            diff_base: None,
+            show_about_dialog: false,
+            trans_move_dialog: TransMoveDialog::default(),
+            search: SearchUiState::default(),
+            search_marks: SearchMarks::default(),
+        };
+
+        if show_browser && !app.address_bar.current.is_empty() {
+            app.connect_to_address();
+        }
+
+        app
+    }
+
+    /// Startup mode for two local files from CLI:
+    /// open only the diff viewer initially, while View menu can re-enable panels.
+    pub fn open_startup_local_diff_files(
+        &mut self,
+        left_path: std::path::PathBuf,
+        right_path: std::path::PathBuf,
+    ) {
+        self.show_browser = false;
+        self.show_query_attrs = false;
+        self.show_instance_viewer = true;
+        self.open_local_diff_files(left_path, right_path);
+    }
+}
+
+impl eframe::App for DicomBrowserApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_os_drop(ui.ctx());
+        self.process_background_results(ui);
+
+        // ----------------------------------------------------------------
+        // Top bar: View menu + optional address bar (shown when browser is on)
+        // ----------------------------------------------------------------
+        egui::Panel::top("top_panel")
+            .show_inside(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open File...").clicked() {
+                            if let Some(path) = FileDialog::new().pick_file() {
+                                self.process_local_paths(vec![path]);
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Open Folder...").clicked() {
+                            if let Some(path) = FileDialog::new().pick_folder() {
+                                self.process_local_paths(vec![path]);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        ui.checkbox(&mut self.show_browser, "Browser");
+                        ui.checkbox(&mut self.show_query_attrs, "DICOM Query Attributes");
+                        ui.checkbox(&mut self.show_instance_viewer, "Instance Viewer");
+                    });
+                    ui.menu_button("Help", |ui| {
+                        if ui.button("About").clicked() {
+                            self.show_about_dialog = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if self.show_browser {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.heading("🏥");
+                        ui.add_space(4.0);
+                        if self.address_bar.show(ui) {
+                            self.connect_to_address();
+                        }
+                        if self.address_bar.settings_changed {
+                            self.persist_address_history();
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+
+        if self.show_about_dialog {
+            let mut about_open = self.show_about_dialog;
+            egui::Window::new("About")
+                .open(&mut about_open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.heading("DICOM Query Browser");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(6.0);
+                    ui.label("Open DICOM files, browse studies/series/instances, and compare instances.");
+                });
+            self.show_about_dialog = about_open;
+        }
+
+        // Trans-Move dialog — show every frame while open; handle start requests.
+        if self.trans_move_dialog.open {
+            let ctx = ui.ctx().clone();
+            if let Some(req) = self.trans_move_dialog.show(
+                &ctx,
+                ui,
+                &mut self.address_bar.history,
+            ) {
+                self.start_trans_move(req, &ctx);
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Status bar (bottom)
+        // ----------------------------------------------------------------
+        egui::Panel::bottom("status_bar")
+            .min_size(24.0)
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&self.status)
+                            .small()
+                            .color(Color32::from_gray(160)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(self.backend.as_ref().map(|b| b.name()).unwrap_or("No backend"))
+                                .small()
+                                .color(Color32::from_gray(120)),
+                        );
+                    });
+                });
+            });
+
+        // ----------------------------------------------------------------
+        // Right panels — added furthest-right first.
+        // Instance viewer is only a side panel when the browser is also
+        // visible; when the browser is off it fills the central panel.
+        // ----------------------------------------------------------------
+        if self.show_instance_viewer && self.show_browser {
+            let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
+            egui::Panel::right("instance_viewer_panel")
+                .resizable(true)
+                .default_size(two_third_screen)
+                .min_size(400.0)
+                .max_size(two_third_screen)
+                .show_inside(ui, |ui| {
+                    show_instance_tabs(
+                        &mut self.instance_tabs,
+                        &mut self.active_tab,
+                        ui,
+                    );
+                });
+        }
+
+        if self.show_query_attrs {
+            let thirdscreen = ui.ctx().content_rect().width() / 3.0;
+            egui::Panel::right("sidebar")
+                .resizable(true)
+                .default_size(420.0)
+                .min_size(280.0)
+                .max_size(thirdscreen)
+                .show_inside(ui, |ui| {
+                    let mut search_ctx = SidebarSearch {
+                        active: self.search.active,
+                        text: &mut self.search.text,
+                        running: self.search.running,
+                        pending: self.search.pending,
+                        total: self.search.total,
+                    };
+                    let triggered = sidebar::show_sidebar(
+                        ui,
+                        &self.patients,
+                        &self.selection,
+                        &mut search_ctx,
+                    );
+                    if triggered {
+                        if self.search.running {
+                            // Queue for after current search finishes
+                            self.search.queued = Some(self.search.text.clone());
+                        } else if self.search.text.is_empty() {
+                            // "Clear" pressed
+                            self.search_marks.clear();
+                        } else {
+                            self.start_search_queries(ui.ctx());
+                        }
+                    }
+                });
+        }
+
+        // ----------------------------------------------------------------
+        // Central panel: tree view when browser is on; full-width instance
+        // viewer when browser is off; otherwise an empty placeholder.
+        // ----------------------------------------------------------------
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            if self.show_browser {
+                ui.horizontal(|ui| {
+                    ui.heading("Patients / Studies");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("⟳ Refresh").clicked() {
+                            self.refresh_from_backend();
+                        }
+                        if ui.small_button("+ Unfold all").clicked() {
+                            for v in &mut self.tree_state.patients_open {
+                                *v = true;
+                            }
+                            for row in &mut self.tree_state.studies_open {
+                                for v in row {
+                                    *v = true;
+                                }
+                            }
+                        }
+                        if ui.small_button("- Collapse all").clicked() {
+                            for v in &mut self.tree_state.patients_open {
+                                *v = false;
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+
+                if self.loading_patients {
+                    show_loading_spinner(ui, "Querying patients…");
+                    ui.ctx().request_repaint();
+                }
+                let open_attribute_files: Vec<(String, String)> = self
+                    .instance_tabs
+                    .iter()
+                    .filter_map(|tab| {
+                        if let TabContent::Attribute {
+                            sop_uid,
+                            path,
+                            loading,
+                            ..
+                        } = &tab.content
+                        {
+                            if *loading || path.as_os_str().is_empty() {
+                                return None;
+                            }
+                            let file_name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            let label = if file_name.is_empty() {
+                                tab.label.clone()
+                            } else {
+                                format!("{}: {}", tab.label, file_name)
+                            };
+                            Some((sop_uid.clone(), label))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let actions = tree_view::show_tree(
+                    ui,
+                    &self.patients,
+                    &mut self.tree_state,
+                    &mut self.selection,
+                    &open_attribute_files,
+                    &self.search_marks,
+                    &self.instance_refs,
+                    self.reference_backend.is_some(),
+                );
+                self.handle_tree_actions(actions, ui);
+            } else if self.show_instance_viewer {
+                // Browser is off — instance viewer fills the full central panel.
+                show_instance_tabs(
+                    &mut self.instance_tabs,
+                    &mut self.active_tab,
+                    ui,
+                );
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("All panels hidden. Use the View menu to show panels.")
+                            .italics()
+                            .color(Color32::GRAY),
+                    );
+                });
+            }
+        });
+    }
+}

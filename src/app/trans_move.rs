@@ -1,0 +1,205 @@
+use std::sync::Arc;
+
+use crate::backend::{resolve_address, DicomBackend};
+use crate::backend::dimse::DimseBackend;
+use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::filesystem::FilesystemBackend;
+use crate::config::Connection;
+use crate::ui::trans_move_dialog::{
+    spawn_trans_move_worker, TransMoveInstance, TransMoveSeries, TransMoveSpec, TransMoveStudy,
+    TransMoveRequest,
+};
+
+use super::DicomBrowserApp;
+
+impl DicomBrowserApp {
+    /// Build a `TransMoveSpec` from the tree selection indices.
+    pub(super) fn build_trans_move_spec(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) -> Option<TransMoveSpec> {
+        let backend = self.backend.as_ref()?;
+        let source_label = format!("{} — {}", backend.name(), self.build_scope_label(pi, si, ri, ii));
+
+        let studies = match (si, ri, ii) {
+            // Single instance
+            (Some(si), Some(ri), Some(ii)) => {
+                let study = &self.patients[pi].studies[si];
+                let series = &study.series[ri];
+                let inst = &series.instances[ii];
+                vec![TransMoveStudy {
+                    study_uid: study.study_instance_uid.clone(),
+                    series: vec![TransMoveSeries {
+                        series_uid: series.series_instance_uid.clone(),
+                        series_label: format!(
+                            "[{}] {} – {}",
+                            series.modality, series.series_number, series.series_description
+                        ),
+                        instances: vec![TransMoveInstance {
+                            sop_uid: inst.sop_instance_uid.clone(),
+                            sop_class_uid: inst.sop_class_uid.clone(),
+                            instance_number: inst.instance_number.clone(),
+                        }],
+                    }],
+                }]
+            }
+            // Single series (instances may or may not be loaded)
+            (Some(si), Some(ri), None) => {
+                let study = &self.patients[pi].studies[si];
+                let series = &study.series[ri];
+                let instances = series
+                    .instances
+                    .iter()
+                    .map(|i| TransMoveInstance {
+                        sop_uid: i.sop_instance_uid.clone(),
+                        sop_class_uid: i.sop_class_uid.clone(),
+                        instance_number: i.instance_number.clone(),
+                    })
+                    .collect();
+                vec![TransMoveStudy {
+                    study_uid: study.study_instance_uid.clone(),
+                    series: vec![TransMoveSeries {
+                        series_uid: series.series_instance_uid.clone(),
+                        series_label: format!(
+                            "[{}] {} – {}",
+                            series.modality, series.series_number, series.series_description
+                        ),
+                        instances,
+                    }],
+                }]
+            }
+            // Single study (series may or may not be loaded)
+            (Some(si), None, _) => {
+                let study = &self.patients[pi].studies[si];
+                let series = study
+                    .series
+                    .iter()
+                    .map(|s| {
+                        let instances = s
+                            .instances
+                            .iter()
+                            .map(|i| TransMoveInstance {
+                                sop_uid: i.sop_instance_uid.clone(),
+                                sop_class_uid: i.sop_class_uid.clone(),
+                                instance_number: i.instance_number.clone(),
+                            })
+                            .collect();
+                        TransMoveSeries {
+                            series_uid: s.series_instance_uid.clone(),
+                            series_label: format!(
+                                "[{}] {} – {}",
+                                s.modality, s.series_number, s.series_description
+                            ),
+                            instances,
+                        }
+                    })
+                    .collect();
+                vec![TransMoveStudy {
+                    study_uid: study.study_instance_uid.clone(),
+                    series,
+                }]
+            }
+            // Patient — all studies
+            (None, _, _) => self.patients[pi]
+                .studies
+                .iter()
+                .map(|study| {
+                    let series = study
+                        .series
+                        .iter()
+                        .map(|s| {
+                            let instances = s
+                                .instances
+                                .iter()
+                                .map(|i| TransMoveInstance {
+                                    sop_uid: i.sop_instance_uid.clone(),
+                                    sop_class_uid: i.sop_class_uid.clone(),
+                                    instance_number: i.instance_number.clone(),
+                                })
+                                .collect();
+                            TransMoveSeries {
+                                series_uid: s.series_instance_uid.clone(),
+                                series_label: format!(
+                                    "[{}] {} – {}",
+                                    s.modality, s.series_number, s.series_description
+                                ),
+                                instances,
+                            }
+                        })
+                        .collect();
+                    TransMoveStudy {
+                        study_uid: study.study_instance_uid.clone(),
+                        series,
+                    }
+                })
+                .collect(),
+        };
+
+        Some(TransMoveSpec { studies, source_label })
+    }
+
+    pub(super) fn build_scope_label(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) -> String {
+        let patient = &self.patients[pi];
+        match (si, ri, ii) {
+            (Some(si), Some(ri), Some(ii)) => {
+                let inst = &patient.studies[si].series[ri].instances[ii];
+                format!("Instance #{}", inst.instance_number)
+            }
+            (Some(si), Some(ri), None) => {
+                let s = &patient.studies[si].series[ri];
+                format!("[{}] {}", s.modality, s.series_description)
+            }
+            (Some(si), None, _) => {
+                let study = &patient.studies[si];
+                format!("Study {}", study.study_date)
+            }
+            _ => format!("Patient {}", patient.patient_name),
+        }
+    }
+
+    /// Called when the user presses Trans-Move in the dialog.
+    pub(super) fn start_trans_move(&mut self, req: TransMoveRequest, ctx: &egui::Context) {
+        let Some(source) = self.backend.as_ref() else {
+            self.status = "Trans-Move: no active source backend.".to_owned();
+            return;
+        };
+
+        let resolved = resolve_address(
+            &req.target_address,
+            &self.address_bar.history,
+        );
+        let target: Arc<dyn DicomBackend> = match resolved.connection {
+            Connection::Dimse(cfg) => Arc::new(DimseBackend::new(cfg)),
+            Connection::DicomWeb(cfg) => Arc::new(DicomwebBackend::new(cfg)),
+            Connection::FileSystem(cfg) => {
+                let db = crate::config::config_dir().join("filesystem_cache.db");
+                Arc::new(FilesystemBackend::new(cfg, db))
+            }
+        };
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        self.trans_move_dialog.mark_running(rx, Arc::clone(&cancel));
+
+        spawn_trans_move_worker(
+            Arc::clone(source),
+            target,
+            req.spec,
+            cancel,
+            tx,
+            ctx.clone(),
+        );
+
+        self.status = "Trans-Move started.".to_owned();
+    }
+}
