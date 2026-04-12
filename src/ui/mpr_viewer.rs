@@ -4,8 +4,8 @@ use egui::{
 };
 
 use crate::volume::{
-    windowing::hu_slice_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame,
-    RtStructure,
+    frame_to_color_image, windowing::hu_slice_to_color_image, Cursor3D, ImageVolume,
+    OverlayLayer, RawFrame, RtStructure,
 };
 
 // ---------------------------------------------------------------------------
@@ -87,6 +87,19 @@ pub struct MprViewer {
     /// spacing from the start.
     pub spacing_mm: Option<(f32, f32, f32)>,
 
+    /// Set to `true` once `prepare_for_build()` drains the frames and a
+    /// background thread has started building the volume.  Cleared by
+    /// `apply_volume()`.  Distinguishes "building" from "no data yet".
+    building: bool,
+
+    /// Whether any Gray frame was ever added — survives the frame drain so
+    /// the W/L controls keep rendering after `prepare_for_build()`.
+    has_gray_frames: bool,
+
+    /// Cached texture of a single raw axial frame, shown while the volume is
+    /// still being built (avoids a blank screen during the build phase).
+    placeholder_tex: Option<TextureHandle>,
+
     /// Zoom multiplier applied on top of the fit-to-viewport scale.
     /// 1.0 = fit exactly, >1 = zoomed in, <1 = zoomed out.
     /// Controlled by Ctrl + scroll wheel, applied to all viewports.
@@ -114,8 +127,11 @@ impl MprViewer {
                 ViewportState::new(Plane::Coronal),
                 ViewportState::new(Plane::Sagittal),
             ],
-            spacing_mm: None,
-            zoom:       1.0,
+            spacing_mm:      None,
+            building:        false,
+            has_gray_frames: false,
+            placeholder_tex: None,
+            zoom:            1.0,
             overlays:   Vec::new(),
             structures: Vec::new(),
         }
@@ -132,43 +148,142 @@ impl MprViewer {
         instance_order: usize,
         frame_in_instance: usize,
     ) {
+        if matches!(frame, RawFrame::Gray { .. }) {
+            self.has_gray_frames = true;
+        }
         self.frames.push(frame);
         self.frame_order.push((instance_order, frame_in_instance));
     }
 
-    /// Sort the accumulated frames by their order key, then build the 3-D
-    /// volume and centre the cursor.  Call once after all frames have arrived.
-    pub fn sort_and_build(&mut self) {
-        // Sort frames by (instance_order, frame_in_instance).
-        if self.frames.len() >= 2 && self.frame_order.len() == self.frames.len() {
-            let mut combined: Vec<(RawFrame, (usize, usize))> = self
-                .frames
-                .drain(..)
-                .zip(self.frame_order.drain(..))
-                .collect();
-            combined.sort_by_key(|(_, o)| *o);
-            let (frames, order): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
-            self.frames      = frames;
-            self.frame_order = order;
-        }
+    /// Drain the accumulated frames and order for off-thread volume construction.
+    ///
+    /// Returns `(frames, order_keys, spacing_mm)`. The caller is responsible for
+    /// sorting, building the `ImageVolume`, and handing it back via
+    /// [`apply_volume`].
+    pub fn prepare_for_build(&mut self) -> (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>) {
+        self.building = true;
+        (
+            std::mem::take(&mut self.frames),
+            std::mem::take(&mut self.frame_order),
+            self.spacing_mm,
+        )
+    }
 
-        // Build volume (Gray-only; RGB series fall through and leave volume=None).
-        self.volume = ImageVolume::build(&self.frames, self.spacing_mm, None);
-
-        if let Some(vol) = &self.volume {
-            self.cursor = Cursor3D::centered(
-                vol.cols()     as u32,
-                vol.rows()     as u32,
-                vol.n_slices(),
-            );
-            for vp in &mut self.viewports {
-                vp.invalidate();
-            }
+    /// Apply a completed volume (built off-thread) and re-centre the cursor.
+    pub fn apply_volume(&mut self, volume: ImageVolume) {
+        self.building = false;
+        self.cursor = Cursor3D::centered(
+            volume.cols()     as u32,
+            volume.rows()     as u32,
+            volume.n_slices(),
+        );
+        self.volume = Some(volume);
+        for vp in &mut self.viewports {
+            vp.invalidate();
         }
     }
 
     pub fn frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Returns `true` while the background volume build is in progress
+    /// (frames have been drained but `volume` is not yet set).
+    pub fn is_building(&self) -> bool {
+        self.building
+    }
+
+    // -----------------------------------------------------------------------
+    // Partial layout shown while the volume is being built
+    // -----------------------------------------------------------------------
+
+    fn show_building(&mut self, ui: &mut egui::Ui) {
+        let avail  = ui.available_rect_before_wrap();
+        let half_w = (avail.width()  / 2.0).max(1.0);
+        let half_h = (avail.height() / 2.0).max(1.0);
+
+        let axial_rect    = Rect::from_min_size(avail.min,                             Vec2::new(half_w, half_h));
+        let coronal_rect  = Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h), Vec2::new(half_w, half_h));
+        let sagittal_rect = Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),    Vec2::new(half_w, half_h));
+        let info_rect     = Rect::from_min_size(avail.min + Vec2::new(half_w, half_h), Vec2::new(half_w, half_h));
+
+        ui.allocate_rect(avail, Sense::hover());
+
+        // ── Axial: show the middle raw frame ──────────────────────────────────
+        {
+            let painter = ui.painter().with_clip_rect(axial_rect);
+            painter.rect_filled(axial_rect, 0.0, Color32::BLACK);
+
+            if self.placeholder_tex.is_none() && !self.frames.is_empty() {
+                let mid = self.frames.len() / 2;
+                let img = frame_to_color_image(&self.frames[mid], self.window_center, self.window_width);
+                self.placeholder_tex = Some(
+                    ui.ctx().load_texture("mpr_placeholder", img, TextureOptions::default()),
+                );
+            }
+
+            if let Some(tex) = &self.placeholder_tex {
+                let tid      = tex.id();
+                let tex_size = tex.size_vec2();
+                let scale    = (axial_rect.width() / tex_size.x)
+                    .min(axial_rect.height() / tex_size.y);
+                let img_rect = Rect::from_center_size(
+                    axial_rect.center(),
+                    tex_size * scale,
+                );
+                painter.image(
+                    tid,
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+
+            painter.text(
+                axial_rect.min + Vec2::new(5.0, 3.0),
+                Align2::LEFT_TOP,
+                "Axial",
+                FontId::proportional(11.0),
+                Color32::from_rgb(255, 220, 0),
+            );
+            painter.rect_stroke(axial_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+        }
+
+        // ── Coronal + Sagittal: spinner while building ────────────────────────
+        for (rect, label) in [(coronal_rect, "Coronal"), (sagittal_rect, "Sagittal")] {
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(rect, 0.0, Color32::BLACK);
+            painter.text(
+                rect.min + Vec2::new(5.0, 3.0),
+                Align2::LEFT_TOP,
+                label,
+                FontId::proportional(11.0),
+                Color32::from_rgb(255, 220, 0),
+            );
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+
+            let spinner_center = rect.center() - Vec2::new(0.0, 16.0);
+            ui.put(
+                Rect::from_center_size(spinner_center, Vec2::splat(32.0)),
+                egui::Spinner::new().size(32.0),
+            );
+            painter.text(
+                rect.center() + Vec2::new(0.0, 8.0),
+                Align2::CENTER_TOP,
+                "Building volume…",
+                FontId::proportional(12.0),
+                Color32::GRAY,
+            );
+        }
+
+        // ── Info pane ─────────────────────────────────────────────────────────
+        {
+            let painter = ui.painter().with_clip_rect(info_rect);
+            painter.rect_filled(info_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(info_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+        }
+
+        ui.ctx().request_repaint();
     }
 
     // -----------------------------------------------------------------------
@@ -184,8 +299,7 @@ impl MprViewer {
         }
 
         // ── W/L controls ─────────────────────────────────────────────────────
-        let has_gray = self.frames.iter().any(|f| matches!(f, RawFrame::Gray { .. }));
-        if has_gray {
+        if self.has_gray_frames {
             let before = (self.window_center, self.window_width);
             ui.horizontal(|ui| {
                 ui.label("WC:");
@@ -207,24 +321,21 @@ impl MprViewer {
         }
 
         // ── Loading placeholders ──────────────────────────────────────────────
-        if self.frames.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("No frames loaded yet…")
-                        .italics()
-                        .color(Color32::GRAY),
-                );
-            });
-            return;
-        }
         if self.volume.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Building volume…")
-                        .italics()
-                        .color(Color32::GRAY),
-                );
-            });
+            if self.building || !self.frames.is_empty() {
+                // Background thread is building (frames drained) OR frames are
+                // still streaming in — show the partial layout with spinners.
+                self.show_building(ui);
+            } else {
+                // Truly empty: no frames received yet.
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("No frames loaded yet…")
+                            .italics()
+                            .color(Color32::GRAY),
+                    );
+                });
+            }
             return;
         }
 

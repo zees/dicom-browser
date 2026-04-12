@@ -1,7 +1,8 @@
 use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
-use crate::volume::RawFrame;
+use crate::backend::references::InstanceReference;
+use crate::volume::{ImageVolume, RawFrame};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
@@ -77,6 +78,16 @@ pub(super) enum TaskResult {
     SeriesViewerSpacing {
         tab_idx:    usize,
         spacing_mm: (f32, f32, f32),
+    },
+    /// Volume build finished on a background thread; ready to apply to the MPR viewer.
+    MprVolumeReady {
+        tab_idx: usize,
+        volume:  ImageVolume,
+    },
+    /// Reference data loaded for a single SOP instance.
+    ReferencesLoaded {
+        sop_uid: String,
+        result: Result<(Vec<InstanceReference>, Vec<InstanceReference>), BackendError>,
     },
     /// Two DICOM files are ready to load into the diff viewer.
     DiffViewerReady {
