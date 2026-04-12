@@ -12,6 +12,19 @@ use crate::volume::{
 // Internal types
 // ---------------------------------------------------------------------------
 
+/// A point marker placed by the user via double-click.
+///
+/// Coordinates are in millimetres in voxel space.  The `hu` field holds the
+/// Hounsfield value sampled at the voxel.  Additional per-point values (e.g.
+/// dose in Gy) can be added here when the corresponding overlays are available.
+#[derive(Clone)]
+pub struct PointMarker {
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub z_mm: f32,
+    pub hu:   f32,
+}
+
 /// Which anatomical plane a viewport renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plane {
@@ -46,8 +59,8 @@ impl ViewportState {
 
 /// Multi-planar reconstruction viewer.
 ///
-/// Displays three linked viewports — axial (top-left), sagittal (top-right),
-/// and coronal (bottom-left) — driven by a shared [`Cursor3D`].
+/// Displays three linked viewports — axial (top-left), coronal (top-right),
+/// and sagittal (bottom-left) — driven by a shared [`Cursor3D`].
 ///
 /// # Interaction
 /// - **Scroll wheel** (while hovering a viewport): advance or retreat the
@@ -110,6 +123,9 @@ pub struct MprViewer {
     pub overlays: Vec<OverlayLayer>,
     /// RT structure contours (not yet rendered).
     pub structures: Vec<RtStructure>,
+
+    /// Point markers placed by double-clicking in any viewport.
+    pub markers: Vec<PointMarker>,
 }
 
 impl MprViewer {
@@ -134,6 +150,7 @@ impl MprViewer {
             zoom:            1.0,
             overlays:   Vec::new(),
             structures: Vec::new(),
+            markers:    Vec::new(),
         }
     }
 
@@ -202,10 +219,10 @@ impl MprViewer {
         let half_w = (avail.width()  / 2.0).max(1.0);
         let half_h = (avail.height() / 2.0).max(1.0);
 
-        let axial_rect    = Rect::from_min_size(avail.min,                             Vec2::new(half_w, half_h));
-        let coronal_rect  = Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h), Vec2::new(half_w, half_h));
-        let sagittal_rect = Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),    Vec2::new(half_w, half_h));
-        let info_rect     = Rect::from_min_size(avail.min + Vec2::new(half_w, half_h), Vec2::new(half_w, half_h));
+        let axial_rect    = Rect::from_min_size(avail.min,                             Vec2::new(half_w, half_h)); // top-left
+        let coronal_rect  = Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),    Vec2::new(half_w, half_h)); // top-right
+        let sagittal_rect = Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h), Vec2::new(half_w, half_h)); // bottom-left
+        let info_rect     = Rect::from_min_size(avail.min + Vec2::new(half_w, half_h), Vec2::new(half_w, half_h)); // bottom-right
 
         ui.allocate_rect(avail, Sense::hover());
 
@@ -298,28 +315,6 @@ impl MprViewer {
             return;
         }
 
-        // ── W/L controls ─────────────────────────────────────────────────────
-        if self.has_gray_frames {
-            let before = (self.window_center, self.window_width);
-            ui.horizontal(|ui| {
-                ui.label("WC:");
-                ui.add(egui::DragValue::new(&mut self.window_center).speed(1.0));
-                ui.add_space(8.0);
-                ui.label("WW:");
-                ui.add(
-                    egui::DragValue::new(&mut self.window_width)
-                        .speed(1.0)
-                        .range(1.0..=f64::MAX),
-                );
-            });
-            if (self.window_center, self.window_width) != before {
-                for vp in &mut self.viewports {
-                    vp.invalidate();
-                }
-            }
-            ui.separator();
-        }
-
         // ── Loading placeholders ──────────────────────────────────────────────
         if self.volume.is_none() {
             if self.building || !self.frames.is_empty() {
@@ -342,11 +337,11 @@ impl MprViewer {
         // ── Layout ────────────────────────────────────────────────────────────
         //
         //   ┌──────────────┬──────────────┐
-        //   │   Axial      │   Sagittal   │
-        //   │   [0]        │   [2]        │
+        //   │   Axial      │   Coronal    │
+        //   │   [0]        │   [1]        │
         //   ├──────────────┼──────────────┤
-        //   │   Coronal    │   Info       │
-        //   │   [1]        │              │
+        //   │   Sagittal   │   Info       │
+        //   │   [2]        │              │
         //   └──────────────┴──────────────┘
         //
         let avail  = ui.available_rect_before_wrap();
@@ -355,9 +350,9 @@ impl MprViewer {
 
         // vp_rects[i] corresponds to viewports[i].
         let vp_rects = [
-            Rect::from_min_size(avail.min,                                    Vec2::new(half_w, half_h)), // Axial
-            Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h),        Vec2::new(half_w, half_h)), // Coronal
-            Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),           Vec2::new(half_w, half_h)), // Sagittal
+            Rect::from_min_size(avail.min,                                    Vec2::new(half_w, half_h)), // [0] Axial    top-left
+            Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),           Vec2::new(half_w, half_h)), // [1] Coronal  top-right
+            Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h),        Vec2::new(half_w, half_h)), // [2] Sagittal bottom-left
         ];
         let info_rect = Rect::from_min_size(
             avail.min + Vec2::new(half_w, half_h),
@@ -521,11 +516,49 @@ impl MprViewer {
                 }
             }
 
+            // ── Marker dots ──────────────────────────────────────────────────
+            if let Some((nz, ny, nx)) = vol_dims {
+                let (dz, dy, dx) = spacing;
+                let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+                if phys_w > 0.0 && phys_h > 0.0 {
+                    let scale  = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
+                    let (pu_mm, pv_mm) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                    let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+                    for marker in &self.markers {
+                        let (mu_mm, mv_mm, on_slice) = match plane {
+                            Plane::Axial => (
+                                marker.x_mm, marker.y_mm,
+                                (marker.z_mm / dz).round() as usize == self.cursor.axial_index(),
+                            ),
+                            Plane::Coronal => (
+                                marker.x_mm, marker.z_mm,
+                                (marker.y_mm / dy).round() as usize == self.cursor.coronal_index(),
+                            ),
+                            Plane::Sagittal => (
+                                marker.y_mm, marker.z_mm,
+                                (marker.x_mm / dx).round() as usize == self.cursor.sagittal_index(),
+                            ),
+                        };
+                        if on_slice {
+                            let sx = origin.x + mu_mm * scale;
+                            let sy = origin.y + mv_mm * scale;
+                            painter.circle_stroke(
+                                Pos2::new(sx, sy),
+                                5.0,
+                                Stroke::new(1.5, Color32::from_rgb(255, 80, 80)),
+                            );
+                        }
+                    }
+                }
+            }
+
             // ── Input: drag ───────────────────────────────────────────────────
             // We use `interact` (not `allocate_rect`) because we already claimed
             // the full `avail` rect above.  Each viewport gets a stable id.
-            let response = ui.interact(rect, ui.id().with(vp_idx), Sense::drag());
-            if response.dragged() {
+            let response = ui.interact(rect, ui.id().with(vp_idx), Sense::click_and_drag());
+
+            // ── Left-drag: pan / navigate ─────────────────────────────────────
+            if response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
                 if let Some((nz, ny, nx)) = vol_dims {
                     let (dz, dy, dx) = spacing;
@@ -561,6 +594,64 @@ impl MprViewer {
                     }
                 }
             }
+
+            // ── Right-drag: windowing ─────────────────────────────────────────
+            // Horizontal → window width (contrast): right = wider, left = narrower.
+            // Vertical   → window center (level):   up = higher, down = lower.
+            if response.dragged_by(egui::PointerButton::Secondary) {
+                let delta = response.drag_delta();
+                self.window_width  = (self.window_width  + delta.x as f64 * 2.0).max(1.0);
+                self.window_center -= delta.y as f64 * 2.0;
+                dirty_axial    = true;
+                dirty_coronal  = true;
+                dirty_sagittal = true;
+            }
+
+            // ── Double-click: place point marker ─────────────────────────────
+            if response.double_clicked() {
+                if let (Some(pos), Some((nz, ny, nx))) =
+                    (response.interact_pointer_pos(), vol_dims)
+                {
+                    let (dz, dy, dx) = spacing;
+                    if dx > 0.0 && dy > 0.0 && dz > 0.0 {
+                        let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+                        let scale = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
+                        if scale > 0.0 {
+                            let (pu_mm, pv_mm) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                            let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+                            let u_mm = (pos.x - origin.x) / scale;
+                            let v_mm = (pos.y - origin.y) / scale;
+                            let (xi, yi, zi) = match plane {
+                                Plane::Axial => (
+                                    (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
+                                    (v_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
+                                    self.cursor.axial_index(),
+                                ),
+                                Plane::Coronal => (
+                                    (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
+                                    self.cursor.coronal_index(),
+                                    (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
+                                ),
+                                Plane::Sagittal => (
+                                    self.cursor.sagittal_index(),
+                                    (u_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
+                                    (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
+                                ),
+                            };
+                            // Sample HU — borrow is released before markers.push
+                            let hu = self.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
+                            if let Some(hu) = hu {
+                                self.markers.push(PointMarker {
+                                    x_mm: xi as f32 * dx,
+                                    y_mm: yi as f32 * dy,
+                                    z_mm: zi as f32 * dz,
+                                    hu,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // ── Info pane (bottom-right) ──────────────────────────────────────────
@@ -569,22 +660,114 @@ impl MprViewer {
             painter.rect_filled(info_rect, 0.0, Color32::BLACK);
             painter.rect_stroke(info_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
 
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_rect.shrink(8.0)));
+
+            // ── X / Y / Z coordinate fields ──────────────────────────────────
             if let Some((nz, ny, nx)) = vol_dims {
-                let text = format!(
-                    "Axial     {: >4} / {}\nCoronal   {: >4} / {}\nSagittal  {: >4} / {}\n\nWC {:.0}   WW {:.0}",
-                    self.cursor.axial_index()    + 1, nz,
-                    self.cursor.coronal_index()  + 1, ny,
-                    self.cursor.sagittal_index() + 1, nx,
-                    self.window_center,
-                    self.window_width,
-                );
-                painter.text(
-                    info_rect.min + Vec2::new(8.0, 8.0),
-                    Align2::LEFT_TOP,
-                    text,
-                    FontId::monospace(11.0),
-                    Color32::from_gray(190),
-                );
+                let (dz, dy, dx) = spacing;
+                let mut x_mm = self.cursor.x * dx;
+                let mut y_mm = self.cursor.y * dy;
+                let mut z_mm = self.cursor.z * dz;
+
+                egui::Grid::new("coord_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 4.0])
+                    .show(&mut child, |ui| {
+                        ui.label(RichText::new("X").color(Color32::from_gray(190)));
+                        if ui.add(egui::DragValue::new(&mut x_mm).suffix(" mm").speed(dx)).changed()
+                            && dx > 0.0
+                        {
+                            self.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Y").color(Color32::from_gray(190)));
+                        if ui.add(egui::DragValue::new(&mut y_mm).suffix(" mm").speed(dy)).changed()
+                            && dy > 0.0
+                        {
+                            self.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Z").color(Color32::from_gray(190)));
+                        if ui.add(egui::DragValue::new(&mut z_mm).suffix(" mm").speed(dz)).changed()
+                            && dz > 0.0
+                        {
+                            self.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                        }
+                        ui.end_row();
+                    });
+            }
+
+            // ── Point marker table ────────────────────────────────────────────
+            if !self.markers.is_empty() {
+                child.separator();
+
+                // Header row
+                egui::Grid::new("marker_header")
+                    .num_columns(5)
+                    .spacing([4.0, 2.0])
+                    .show(&mut child, |ui| {
+                        for h in ["X mm", "Y mm", "Z mm", "HU", ""] {
+                            ui.label(RichText::new(h).color(Color32::from_gray(120)).small());
+                        }
+                        ui.end_row();
+                    });
+
+                // Snapshot marker data so closures don't borrow self
+                let marker_data: Vec<(f32, f32, f32, f32)> = self.markers.iter()
+                    .map(|m| (m.x_mm, m.y_mm, m.z_mm, m.hu))
+                    .collect();
+
+                let avail_h = child.available_rect_before_wrap().height();
+                let mut to_delete: Option<usize> = None;
+                let mut to_jump:   Option<usize> = None;
+                egui::ScrollArea::vertical()
+                    .max_height(avail_h)
+                    .id_salt("markers_scroll")
+                    .show(&mut child, |ui| {
+                        egui::Grid::new("marker_rows")
+                            .num_columns(5)
+                            .spacing([4.0, 2.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (i, (x, y, z, hu)) in marker_data.iter().enumerate() {
+                                    // Data cells carry a click sense so the row
+                                    // can detect double-clicks for jumping.
+                                    let r = [
+                                        ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
+                                        ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
+                                        ui.add(egui::Label::new(RichText::new(format!("{z:.1}")).small()).sense(Sense::click())),
+                                        ui.add(egui::Label::new(RichText::new(format!("{hu:.0}")).small()).sense(Sense::click())),
+                                    ];
+                                    if ui.small_button("×").clicked() {
+                                        to_delete = Some(i);
+                                    }
+                                    if r.iter().any(|r| r.double_clicked()) {
+                                        to_jump = Some(i);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if let Some(i) = to_delete {
+                    self.markers.remove(i);
+                }
+                if let Some(i) = to_jump {
+                    if let Some((nz, ny, nx)) = vol_dims {
+                        let (dz, dy, dx) = spacing;
+                        let (x, y, z, _) = marker_data[i];
+                        if dx > 0.0 && dy > 0.0 && dz > 0.0 {
+                            self.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                            self.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                            self.cursor.z = (z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                        }
+                    }
+                }
             }
         }
 
