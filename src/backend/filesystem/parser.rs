@@ -469,11 +469,27 @@ fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTu
 
 /// Extract references from the General Reference Module, falling back to the
 /// Common Instance Reference Module if the General Reference Module yields nothing.
+/// Extract references from the General Reference Module AND the Common Instance
+/// Reference Module, merging and deduplicating the results.
+///
+/// Both modules are always evaluated independently — they can both be present and
+/// carry different references.  The Common Instance Reference Module results are
+/// collected first because they carry study/series UIDs; General Reference Module
+/// entries for the same SOP UID are then skipped to keep the richer entry.
 fn extract_general_or_common_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTuple> {
     use std::collections::HashSet;
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
+    // 1. Common Instance Reference Module — provides study/series context.
+    for r in extract_common_instance_refs(obj) {
+        if seen.insert(r.0.clone()) {
+            result.push(r);
+        }
+    }
+
+    // 2. General Reference Module — flat, no study/series context.
+    //    Only add UIDs not already covered by the Common module above.
     for seq_tag in &[TAG_REF_IMAGE_SEQ, TAG_REF_INSTANCE_SEQ, TAG_SOURCE_IMAGE_SEQ] {
         let Ok(elem) = obj.element(*seq_tag) else { continue };
         let DicomValue::Sequence(seq) = elem.value() else { continue };
@@ -501,13 +517,7 @@ fn extract_general_or_common_refs(obj: &dicom_object::DefaultDicomObject) -> Vec
         }
     }
 
-    if !result.is_empty() {
-        return result;
-    }
-
-    // Nothing in the General Reference Module — try the Common Instance Reference Module,
-    // which can supply study/series context.
-    extract_common_instance_refs(obj)
+    result
 }
 
 // ---------------------------------------------------------------------------
