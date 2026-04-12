@@ -1,0 +1,308 @@
+use std::sync::Arc;
+
+use crate::backend::LoadState;
+use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::ui::attribute_editor::AttributeEditorDialog;
+use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::tree_view::{TreeAction, TreeSelection};
+
+use super::DicomBrowserApp;
+use super::series_worker::decode_series_frames;
+use super::types::{TabContent, TaskResult, ViewerTab};
+
+impl DicomBrowserApp {
+    /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
+    pub(super) fn handle_tree_actions(&mut self, actions: Vec<TreeAction>, ui: &mut egui::Ui) {
+        for action in actions {
+            match action {
+                TreeAction::InstanceActivated(pi, si, ri, ii) => {
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let patient = &self.patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    let study_uid = study.study_instance_uid.clone();
+                    let series_uid = series.series_instance_uid.clone();
+                    let sop_uid = instance.sop_instance_uid.clone();
+                    let sop_class_uid = instance.sop_class_uid.clone();
+                    let modality = series.modality.clone();
+                    let series_desc = series.series_description.clone();
+                    let inst_num = instance.instance_number.clone();
+
+                    // Deduplicate by SOP UID
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_instance_viewer = true;
+                        self.show_query_attrs = false;
+                    } else {
+                        let tab_idx = self.instance_tabs.len();
+                        self.instance_tabs.push(ViewerTab {
+                            label: modality.clone(),
+                            content: TabContent::Attribute {
+                                sop_uid: sop_uid.clone(),
+                                path: std::path::PathBuf::new(),
+                                viewer: AttributeEditorDialog::default(),
+                                loading: true,
+                            },
+                        });
+                        self.active_tab = tab_idx;
+                        self.show_instance_viewer = true;
+                        self.show_query_attrs = false;
+
+                        let tx = self.task_tx.clone();
+                        let ctx = ui.ctx().clone();
+                        let backend = Arc::clone(self.backend.as_ref().unwrap());
+                        std::thread::spawn(move || {
+                            let result = backend.get_instance_object(
+                                &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                            );
+                            let _ = tx.send(TaskResult::InstanceFileReady {
+                                series_desc,
+                                inst_num,
+                                tab_idx,
+                                result,
+                            });
+                            ctx.request_repaint();
+                        });
+                    }
+                }
+                TreeAction::SelectDiffBase(pi, si, ri, ii) => {
+                    let base = self.make_diff_selection(pi, si, ri, ii);
+                    self.status = format!("Diff file A selected: {}", base.label);
+                    self.diff_base = Some(base);
+                }
+                TreeAction::CompareWithDiffBase(pi, si, ri, ii) => {
+                    let Some(base) = self.diff_base.clone() else {
+                        self.status = "No diff file A selected yet. Right-click an instance and choose 'Set as Diff File A'.".to_owned();
+                        continue;
+                    };
+                    let right = self.make_diff_selection(pi, si, ri, ii);
+                    self.open_diff_tab(base, right, ui.ctx());
+                }
+                TreeAction::CompareWithOpenFile(pi, si, ri, ii, open_sop_uid) => {
+                    let right = self.make_diff_selection(pi, si, ri, ii);
+
+                    if let Some(left) = self.find_diff_selection_by_sop_uid(&open_sop_uid) {
+                        self.open_diff_tab(left, right, ui.ctx());
+                        continue;
+                    }
+
+                    let left_path = self.instance_tabs.iter().find_map(|tab| {
+                        if let TabContent::Attribute {
+                            sop_uid,
+                            path,
+                            loading,
+                            ..
+                        } = &tab.content
+                        {
+                            if !*loading && *sop_uid == open_sop_uid && !path.as_os_str().is_empty() {
+                                return Some(path.clone());
+                            }
+                        }
+                        None
+                    });
+
+                    if let Some(path) = left_path {
+                        self.open_diff_tab_with_left_path(open_sop_uid, path, right, ui.ctx());
+                    } else {
+                        self.status = "Selected open file is no longer available for diff".to_owned();
+                    }
+                }
+                TreeAction::ViewSeries(pi, si, ri) => {
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let study = &self.patients[pi].studies[si];
+                    let series = &study.series[ri];
+                    let series_uid = series.series_instance_uid.clone();
+                    let series_desc = series.series_description.clone();
+                    let modality = series.modality.clone();
+
+                    // Deduplicate by series UID
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content,
+                            TabContent::Series { series_uid: u, .. }
+                            | TabContent::Mpr   { series_uid: u, .. }
+                            if *u == series_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_instance_viewer = true;
+                        self.show_query_attrs = false;
+                        continue;
+                    }
+
+                    let tab_label = if series_desc.is_empty() {
+                        modality.clone()
+                    } else {
+                        series_desc.clone()
+                    };
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: tab_label,
+                        content: TabContent::Mpr {
+                            series_uid: series_uid.clone(),
+                            viewer: MprViewer::new(128.0, 256.0),
+                            loading: true,
+                            total_frames: 0,
+                            retrieved_instances: 0,
+                            // Use the known count if instances are already
+                            // loaded; otherwise 0 (updated as frames arrive).
+                            total_instances: series.instances.len(),
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_instance_viewer = true;
+                    self.show_query_attrs = false;
+
+                    let study_uid = study.study_instance_uid.clone();
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    std::thread::spawn(move || {
+                        decode_series_frames(
+                            backend,
+                            study_uid,
+                            series_uid,
+                            tab_idx,
+                            tx,
+                            ctx,
+                        );
+                    });
+                }
+                TreeAction::LoadSeries(pi, si) => {
+                    if self.patients[pi].studies[si].load_state == LoadState::Loading {
+                        continue; // already in flight
+                    }
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    self.patients[pi].studies[si].load_state = LoadState::Loading;
+                    let uid = self.patients[pi].studies[si].study_instance_uid.clone();
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    std::thread::spawn(move || {
+                        let tx_item = tx.clone();
+                        let ctx_item = ctx.clone();
+                        let result = backend.query_series_stream(&uid, &mut |series| {
+                            let _ = tx_item.send(TaskResult::SeriesStreamItem {
+                                pi,
+                                si,
+                                series,
+                            });
+                            ctx_item.request_repaint();
+                        });
+                        let _ = tx.send(TaskResult::SeriesStreamDone { pi, si, result });
+                        ctx.request_repaint();
+                    });
+                }
+                TreeAction::LoadInstances(pi, si, ri) => {
+                    if self.patients[pi].studies[si].series[ri].load_state == LoadState::Loading {
+                        continue; // already in flight
+                    }
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
+                    let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
+                    let series_uid = self.patients[pi].studies[si].series[ri]
+                        .series_instance_uid.clone();
+                    let modality = self.patients[pi].studies[si].series[ri].modality.clone();
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    std::thread::spawn(move || {
+                        let result = backend.query_instances(&study_uid, &series_uid, &modality);
+                        let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
+                        ctx.request_repaint();
+                    });
+                }
+                TreeAction::OpenSearch { pi, si, ri, ii } => {
+                    self.search.active = true;
+                    self.search.scope_pi = pi;
+                    self.search.scope_si = si;
+                    self.search.scope_ri = ri;
+                    self.search.scope_ii = ii;
+                    self.show_query_attrs = true;
+                }
+                TreeAction::OpenTransMove { pi, si, ri, ii } => {
+                    if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
+                        let first_addr = self.address_bar.history.first()
+                            .map(|c| c.address().to_owned());
+                        self.trans_move_dialog.open_for(
+                            spec,
+                            first_addr.as_deref(),
+                        );
+                    } else {
+                        self.status = "No active backend to move from.".to_owned();
+                    }
+                }
+                TreeAction::LoadReferences(pi, si, ri, ii) => {
+                    let Some(ref_backend) = self.reference_backend.as_ref() else {
+                        continue;
+                    };
+                    let sop_uid = self.patients[pi].studies[si].series[ri]
+                        .instances[ii].sop_instance_uid.clone();
+                    // Skip if already loading or loaded.
+                    if let Some(cached) = self.instance_refs.get(&sop_uid) {
+                        if cached.load_state == RefsLoadState::Loading
+                            || cached.load_state == RefsLoadState::Loaded
+                        {
+                            continue;
+                        }
+                    }
+                    self.instance_refs
+                        .entry(sop_uid.clone())
+                        .or_insert_with(InstanceReferences::default)
+                        .load_state = RefsLoadState::Loading;
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(ref_backend);
+                    std::thread::spawn(move || {
+                        let result = backend.references_from(&sop_uid)
+                            .and_then(|from| {
+                                backend.references_to(&sop_uid)
+                                    .map(|to| (from, to))
+                            });
+                        let _ = tx.send(TaskResult::ReferencesLoaded { sop_uid, result });
+                        ctx.request_repaint();
+                    });
+                }
+                TreeAction::NavigateToSop(target_uid) => {
+                    // Find the instance across all loaded patients/studies/series.
+                    'outer: for (pi, patient) in self.patients.iter().enumerate() {
+                        for (si, study) in patient.studies.iter().enumerate() {
+                            for (ri, series) in study.series.iter().enumerate() {
+                                for (ii, inst) in series.instances.iter().enumerate() {
+                                    if inst.sop_instance_uid == target_uid {
+                                        self.selection = TreeSelection {
+                                            patient_idx: Some(pi),
+                                            study_idx: Some(si),
+                                            series_idx: Some(ri),
+                                            instance_idx: Some(ii),
+                                        };
+                                        // Ensure all parent nodes are open.
+                                        self.tree_state.patients_open[pi] = true;
+                                        self.tree_state.studies_open[pi][si] = true;
+                                        self.tree_state.series_open[pi][si][ri] = true;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

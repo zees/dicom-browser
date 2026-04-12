@@ -1,0 +1,317 @@
+use std::sync::Arc;
+
+use crate::backend::{
+    looks_like_address_input, resolve_address, DicomBackend, LoadState,
+    NavigationTarget, StudyQuery,
+};
+use crate::backend::dimse::DimseBackend;
+use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::filesystem::FilesystemBackend;
+use crate::backend::references::ReferenceQueryable;
+use crate::config::{self, Config, Connection};
+use crate::ui::attribute_editor::AttributeEditorDialog;
+use crate::ui::tree_view::{TreeSelection, TreeViewState};
+
+use super::DicomBrowserApp;
+use super::types::{PendingNavigation, TabContent, TaskResult, ViewerTab};
+
+impl DicomBrowserApp {
+    /// Switch to the appropriate backend for the current address bar value,
+    /// then refresh data from it.
+    pub(super) fn connect_to_address(&mut self) {
+        let mut addr = self.address_bar.current.trim().to_owned();
+        if let Some(search) = self.address_bar.search_value() {
+            if looks_like_address_input(&search) {
+                addr = search;
+                self.address_bar.current = addr.clone();
+                self.address_bar.editing = addr.clone();
+                self.address_bar.search.clear();
+            }
+        }
+
+        if addr.is_empty() {
+            self.status = "Address is empty".to_owned();
+            return;
+        }
+
+        let resolved = resolve_address(&addr, &self.address_bar.history);
+        self.pending_navigation = None;
+
+        self.persist_address_history();
+
+        self.reference_backend = None;
+        self.instance_refs.clear();
+        self.backend = match resolved.connection {
+            Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
+            Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
+            Connection::FileSystem(cfg) => {
+                let db_path = config::config_dir().join("filesystem_cache.db");
+                let fs = Arc::new(FilesystemBackend::new(cfg, db_path));
+                self.reference_backend = Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>);
+                Some(fs as Arc<dyn DicomBackend>)
+            }
+        };
+
+        match resolved.target {
+            NavigationTarget::BrowseRoot | NavigationTarget::LocalBrowse { .. } => {}
+            NavigationTarget::BrowseStudy {
+                study_instance_uid,
+            } => {
+                self.pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(study_instance_uid),
+                    series_uid: None,
+                    sop_uid: None,
+                });
+            }
+            NavigationTarget::BrowseSeries {
+                study_instance_uid,
+                series_instance_uid,
+            } => {
+                self.pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(study_instance_uid),
+                    series_uid: Some(series_instance_uid),
+                    sop_uid: None,
+                });
+            }
+            NavigationTarget::ViewInstance {
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+            } => {
+                self.pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(study_instance_uid),
+                    series_uid: Some(series_instance_uid),
+                    sop_uid: Some(sop_instance_uid),
+                });
+            }
+            NavigationTarget::LocalInstance { path } => {
+                self.open_local_instance_file(path);
+            }
+        }
+
+        if self.backend.is_some() {
+            self.refresh_from_backend();
+        }
+    }
+
+    pub(super) fn persist_address_history(&self) {
+        let mut cfg = Config::load_or_default();
+        cfg.connections = self.address_bar.history.clone();
+        cfg.last_connection_idx = self.address_bar.history
+            .iter()
+            .position(|c| c.address() == self.address_bar.current);
+        let _ = cfg.save();
+    }
+
+    pub(super) fn refresh_from_backend(&mut self) {
+        let Some(backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+
+        if self.loading_patients {
+            return; // query already in flight
+        }
+
+        self.patients = Vec::new();
+        self.tree_state = TreeViewState::from_patients(&self.patients);
+        self.selection = TreeSelection::default();
+        self.loading_patients = true;
+        let search_value = self
+            .address_bar
+            .search_value()
+            .map(|v| if v.starts_with('*') && v.ends_with('*') {
+                v
+            } else {
+                format!("*{}*", v.trim_matches('*'))
+            });
+        self.status = if let Some(v) = &search_value {
+            format!("Querying… (search: {v})")
+        } else {
+            "Querying…".to_owned()
+        };
+
+        let tx = self.task_tx.clone();
+        let backend = Arc::clone(backend);
+        // The spinner in the tree area calls request_repaint() every frame, so
+        // the channel will be drained promptly once the query result arrives.
+        std::thread::spawn(move || {
+            let mut query = StudyQuery::default();
+            query.patient_name = search_value;
+            let result = backend.query_studies(&query);
+            let _ = tx.send(TaskResult::PatientsLoaded { result });
+        });
+    }
+
+    pub(super) fn try_progress_pending_navigation(&mut self, ctx: &egui::Context) {
+        let Some(PendingNavigation::Remote {
+            study_uid,
+            series_uid,
+            sop_uid,
+        }) = self.pending_navigation.clone()
+        else {
+            return;
+        };
+
+        let Some(target_study_uid) = study_uid else {
+            self.pending_navigation = None;
+            return;
+        };
+
+        let Some((pi, si)) = self
+            .patients
+            .iter()
+            .enumerate()
+            .find_map(|(pi, patient)| {
+                patient.studies.iter().enumerate().find_map(|(si, study)| {
+                    (study.study_instance_uid == target_study_uid).then_some((pi, si))
+                })
+            })
+        else {
+            self.status = format!("Study not found: {target_study_uid}");
+            self.pending_navigation = None;
+            return;
+        };
+
+        self.selection = TreeSelection {
+            patient_idx: Some(pi),
+            study_idx: Some(si),
+            series_idx: None,
+            instance_idx: None,
+        };
+        self.tree_state.patients_open[pi] = true;
+        self.tree_state.studies_open[pi][si] = true;
+
+        if self.patients[pi].studies[si].load_state == LoadState::NotLoaded {
+            let uid = self.patients[pi].studies[si].study_instance_uid.clone();
+            self.patients[pi].studies[si].load_state = LoadState::Loading;
+            let tx = self.task_tx.clone();
+            let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let tx_item = tx.clone();
+                let ctx_item = ctx.clone();
+                let result = backend.query_series_stream(&uid, &mut |series| {
+                    let _ = tx_item.send(TaskResult::SeriesStreamItem { pi, si, series });
+                    ctx_item.request_repaint();
+                });
+                let _ = tx.send(TaskResult::SeriesStreamDone { pi, si, result });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        if self.patients[pi].studies[si].load_state == LoadState::Loading {
+            return;
+        }
+
+        let Some(target_series_uid) = series_uid else {
+            self.pending_navigation = None;
+            self.status = format!("Loaded study: {target_study_uid}");
+            return;
+        };
+
+        let Some(ri) = self.patients[pi].studies[si]
+            .series
+            .iter()
+            .position(|series| series.series_instance_uid == target_series_uid)
+        else {
+            self.status = format!("Series not found: {target_series_uid}");
+            self.pending_navigation = None;
+            return;
+        };
+
+        self.selection.series_idx = Some(ri);
+        self.tree_state.series_open[pi][si][ri] = true;
+
+        if self.patients[pi].studies[si].series[ri].load_state == LoadState::NotLoaded {
+            let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
+            let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            let modality = self.patients[pi].studies[si].series[ri].modality.clone();
+            self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
+            let tx = self.task_tx.clone();
+            let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = backend.query_instances(&study_uid, &series_uid, &modality);
+                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        if self.patients[pi].studies[si].series[ri].load_state == LoadState::Loading {
+            return;
+        }
+
+        let Some(target_sop_uid) = sop_uid else {
+            self.pending_navigation = None;
+            self.status = format!("Loaded series: {target_series_uid}");
+            return;
+        };
+
+        let Some(ii) = self.patients[pi].studies[si].series[ri]
+            .instances
+            .iter()
+            .position(|inst| inst.sop_instance_uid == target_sop_uid)
+        else {
+            self.status = format!("Instance not found: {target_sop_uid}");
+            self.pending_navigation = None;
+            return;
+        };
+
+        self.selection.instance_idx = Some(ii);
+
+        let study = &self.patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        let study_uid = study.study_instance_uid.clone();
+        let series_uid = series.series_instance_uid.clone();
+        let sop_uid = instance.sop_instance_uid.clone();
+        let sop_class_uid = instance.sop_class_uid.clone();
+        let modality = series.modality.clone();
+        let series_desc = series.series_description.clone();
+        let inst_num = instance.instance_number.clone();
+
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+        } else {
+            let tab_idx = self.instance_tabs.len();
+            self.instance_tabs.push(ViewerTab {
+                label: modality,
+                content: TabContent::Attribute {
+                    sop_uid: sop_uid.clone(),
+                    path: std::path::PathBuf::new(),
+                    viewer: AttributeEditorDialog::default(),
+                    loading: true,
+                },
+            });
+            self.active_tab = tab_idx;
+            self.show_instance_viewer = true;
+            self.show_query_attrs = false;
+
+            let tx = self.task_tx.clone();
+            let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = backend.get_instance_object(
+                    &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                );
+                let _ = tx.send(TaskResult::InstanceFileReady {
+                    series_desc,
+                    inst_num,
+                    tab_idx,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+        }
+
+        self.pending_navigation = None;
+    }
+}

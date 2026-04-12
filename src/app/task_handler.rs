@@ -1,0 +1,349 @@
+use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::ui::diff_viewer::DicomDiffViewer;
+
+use super::DicomBrowserApp;
+use super::types::{TabContent, TaskResult};
+
+impl DicomBrowserApp {
+    /// Drain the background task channel, release buffered frames, and finalize
+    /// completed series/MPR tabs.  Call once per frame at the start of `ui()`.
+    pub(super) fn process_background_results(&mut self, ui: &mut egui::Ui) {
+        // ── Drain task results ────────────────────────────────────────────────
+        const MAX_TASK_RESULTS_PER_FRAME: usize = 32;
+        let mut processed = 0usize;
+        for _ in 0..MAX_TASK_RESULTS_PER_FRAME {
+            let result = match self.task_rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            processed += 1;
+            match result {
+                TaskResult::PatientsLoaded { result } => {
+                    self.loading_patients = false;
+                    match result {
+                        Ok(patients) => {
+                            self.patients = patients;
+                            self.tree_state = crate::ui::tree_view::TreeViewState::from_patients(&self.patients);
+                            self.selection = crate::ui::tree_view::TreeSelection::default();
+                            self.status = format!(
+                                "Connected: {}  ({} patients)",
+                                self.address_bar.current,
+                                self.patients.len()
+                            );
+                            self.try_progress_pending_navigation(ui.ctx());
+                        }
+                        Err(e) => {
+                            self.status = format!("Error: {e}");
+                            self.pending_navigation = None;
+                        }
+                    }
+                }
+                TaskResult::SeriesStreamItem { pi, si, series } => {
+                    self.patients[pi].studies[si].series.push(series);
+                    self.tree_state.series_open[pi][si].push(false);
+                    let loaded = self.patients[pi].studies[si].series.len();
+                    self.status = format!("Loading series... ({loaded})");
+                }
+                TaskResult::SeriesStreamDone { pi, si, result } => {
+                    match result {
+                        Ok(()) => {
+                            let n = self.patients[pi].studies[si].series.len();
+                            self.patients[pi].studies[si].load_state = crate::backend::LoadState::Loaded;
+                            self.status = format!("Loaded {n} series");
+                            self.try_progress_pending_navigation(ui.ctx());
+                        }
+                        Err(e) => {
+                            self.patients[pi].studies[si].load_state =
+                                crate::backend::LoadState::Error(e.to_string());
+                            self.status = format!("Error loading series: {e}");
+                            self.pending_navigation = None;
+                        }
+                    }
+                }
+                TaskResult::InstancesLoaded { pi, si, ri, search_gen, result } => {
+                    match result {
+                        Ok(instances) => {
+                            let n = instances.len();
+                            self.patients[pi].studies[si].series[ri].instances = instances;
+                            self.patients[pi].studies[si].series[ri].load_state = crate::backend::LoadState::Loaded;
+                            if search_gen.is_none() {
+                                self.status = format!("Loaded {n} instances");
+                                self.try_progress_pending_navigation(ui.ctx());
+                            }
+                            if let Some(gen) = search_gen {
+                                if gen == self.search.gen && self.search.running {
+                                    self.search.pending = self.search.pending.saturating_sub(1);
+                                    if self.search.pending == 0 {
+                                        self.search.running = false;
+                                        self.finalize_search();
+                                        if let Some(queued_text) = self.search.queued.take() {
+                                            self.search.text = queued_text;
+                                            self.start_search_queries(ui.ctx());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(gen) = search_gen {
+                                // C-FIND error during search — decrement pending and continue
+                                if gen == self.search.gen && self.search.running {
+                                    self.search.pending = self.search.pending.saturating_sub(1);
+                                    if self.search.pending == 0 {
+                                        self.search.running = false;
+                                        self.finalize_search();
+                                        if let Some(queued_text) = self.search.queued.take() {
+                                            self.search.text = queued_text;
+                                            self.start_search_queries(ui.ctx());
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.patients[pi].studies[si].series[ri].load_state =
+                                    crate::backend::LoadState::Error(e.to_string());
+                                self.status = format!("Error loading instances: {e}");
+                                self.pending_navigation = None;
+                            }
+                        }
+                    }
+                }
+                TaskResult::InstanceFileReady { tab_idx, series_desc, inst_num, result } => {
+                    match result {
+                        Ok(obj) => {
+                            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                                if let TabContent::Attribute { viewer, loading, .. } = &mut tab.content {
+                                    viewer.view_object(obj);
+                                    *loading = false;
+                                }
+                            }
+                            self.status = format!(
+                                "Opened full instance: {} | Instance #{}",
+                                series_desc, inst_num
+                            );
+                        }
+                        Err(e) => {
+                            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                                if let TabContent::Attribute { loading, .. } = &mut tab.content {
+                                    *loading = false;
+                                }
+                                tab.label = "!".to_owned();
+                            }
+                            self.status = format!("Could not retrieve instance object: {e}");
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        match &mut tab.content {
+                            TabContent::Series { viewer, .. } => {
+                                viewer.window_center = wc;
+                                viewer.window_width  = ww;
+                            }
+                            TabContent::Mpr { viewer, .. } => {
+                                viewer.window_center = wc;
+                                viewer.window_width  = ww;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerTotal { tab_idx, total } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        match &mut tab.content {
+                            TabContent::Series { total_frames, .. } => *total_frames = total,
+                            TabContent::Mpr    { total_frames, .. } => *total_frames = total,
+                            _ => {}
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerRetrieveProgress { tab_idx, retrieved, total } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        match &mut tab.content {
+                            TabContent::Series { retrieved_instances, total_instances, .. }
+                            | TabContent::Mpr  { retrieved_instances, total_instances, .. } => {
+                                *retrieved_instances = retrieved;
+                                *total_instances     = total;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerFrame {
+                    tab_idx,
+                    instance_order,
+                    frame_in_instance,
+                    frame,
+                } => {
+                    // Buffer — released in batches below so the progress bar
+                    // advances across multiple repaints.
+                    self.frame_inbox
+                        .push_back((tab_idx, instance_order, frame_in_instance, frame));
+                }
+                TaskResult::SeriesViewerError { tab_idx, error } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        match &mut tab.content {
+                            TabContent::Series { viewer, loading, .. } => {
+                                viewer.error = Some(error.clone());
+                                *loading = false;
+                            }
+                            TabContent::Mpr { viewer, loading, .. } => {
+                                viewer.error = Some(error.clone());
+                                *loading = false;
+                            }
+                            _ => {}
+                        }
+                        tab.label = "!".to_owned();
+                    }
+                    self.status = format!("Series viewer error: {error}");
+                }
+                TaskResult::SeriesViewerDone { tab_idx } => {
+                    // Mark as done; finalized below once frame_inbox is empty
+                    // for this tab so we don't clear loading prematurely.
+                    self.pending_done.insert(tab_idx);
+                }
+                TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.spacing_mm = Some(spacing_mm);
+                        }
+                    }
+                }
+                TaskResult::MprVolumeReady { tab_idx, volume } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
+                            viewer.apply_volume(volume);
+                            *loading = false;
+                            self.status = "MPR volume ready".to_owned();
+                        }
+                    }
+                }
+                TaskResult::ReferencesLoaded { sop_uid, result } => {
+                    let entry = self.instance_refs
+                        .entry(sop_uid)
+                        .or_insert_with(InstanceReferences::default);
+                    match result {
+                        Ok((from, to)) => {
+                            entry.from = from;
+                            entry.to = to;
+                            entry.load_state = RefsLoadState::Loaded;
+                        }
+                        Err(e) => {
+                            entry.load_state = RefsLoadState::Error(e.0);
+                        }
+                    }
+                }
+                TaskResult::DiffViewerReady {
+                    tab_idx,
+                    left_path,
+                    right_path,
+                    result,
+                } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Diff {
+                            viewer,
+                            loading,
+                            error,
+                            ..
+                        } = &mut tab.content
+                        {
+                            match result {
+                                Ok(()) => match DicomDiffViewer::from_files(&left_path, &right_path) {
+                                    Ok(diff) => {
+                                        *viewer = Some(diff);
+                                        *loading = false;
+                                        *error = None;
+                                        tab.label = "DIFF".to_owned();
+                                        self.status = "DICOM diff loaded".to_owned();
+                                    }
+                                    Err(e) => {
+                                        *viewer = None;
+                                        *loading = false;
+                                        *error = Some(e.clone());
+                                        tab.label = "!".to_owned();
+                                        self.status = format!("Could not build diff: {e}");
+                                    }
+                                },
+                                Err(e) => {
+                                    *viewer = None;
+                                    *loading = false;
+                                    *error = Some(e.clone());
+                                    tab.label = "!".to_owned();
+                                    self.status = format!("Diff load failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Avoid rendering all streamed updates in one frame when producers are
+        // faster than UI paint; keep draining in chunks across repaints.
+        if processed == MAX_TASK_RESULTS_PER_FRAME {
+            ui.ctx().request_repaint();
+        }
+
+        // ── Release a small batch of frames per repaint ───────────────────────
+        // Keeps the progress bar visibly advancing. Remaining frames trigger
+        // another repaint.
+        const MAX_FRAMES_PER_REPAINT: usize = 4;
+        for _ in 0..MAX_FRAMES_PER_REPAINT {
+            let Some((tab_idx, instance_order, frame_in_instance, frame)) = self.frame_inbox.pop_front() else { break };
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                match &mut tab.content {
+                    TabContent::Series { viewer, .. } => {
+                        viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                    }
+                    TabContent::Mpr { viewer, .. } => {
+                        viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // ── Finalize tabs whose Done arrived and whose inbox is now empty ─────
+        let finalized: Vec<usize> = self.pending_done
+            .iter()
+            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _)| *i != idx))
+            .copied()
+            .collect();
+        for tab_idx in finalized {
+            self.pending_done.remove(&tab_idx);
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                match &mut tab.content {
+                    TabContent::Series { loading, viewer, .. } => {
+                        viewer.sort_frames_by_order();
+                        *loading = false;
+                        self.status = format!("Series loaded: {} frames", viewer.frame_count());
+                    }
+                    TabContent::Mpr { loading, viewer, .. } => {
+                        // Hand off the heavy build to a background thread so
+                        // the UI stays responsive (the spinner keeps animating).
+                        let (frames, order, spacing_mm) = viewer.prepare_for_build();
+                        let tx  = self.task_tx.clone();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            // Sort frames by (instance_order, frame_in_instance).
+                            let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
+                            combined.sort_by_key(|(_, o)| *o);
+                            let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
+
+                            if let Some(volume) = crate::volume::ImageVolume::build(&sorted, spacing_mm, None) {
+                                let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                                ctx.request_repaint();
+                            }
+                        });
+                        *loading = true; // stays loading until MprVolumeReady arrives
+                        self.status = "Building MPR volume…".to_owned();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !self.frame_inbox.is_empty() || !self.pending_done.is_empty() {
+            ui.ctx().request_repaint();
+        }
+    }
+}
