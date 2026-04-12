@@ -233,6 +233,48 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::RegViewerReady {
+                    tab_idx,
+                    fixed,
+                    moving,
+                    reg_matrix,
+                    reg_matrix_inv,
+                    window_center,
+                    window_width,
+                } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Registration { viewer, .. } = &mut tab.content {
+                            viewer.apply_volumes(
+                                fixed,
+                                moving,
+                                reg_matrix,
+                                reg_matrix_inv,
+                                window_center,
+                                window_width,
+                            );
+                            tab.label = "REG".to_owned();
+                            self.status = "Registration viewer ready".to_owned();
+                        }
+                    }
+                }
+                TaskResult::RegViewerError { tab_idx, error } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Registration { viewer, .. } = &mut tab.content {
+                            viewer.loading = false;
+                            viewer.error   = Some(error.clone());
+                        }
+                        tab.label = "!".to_owned();
+                    }
+                    self.status = format!("Registration viewer error: {error}");
+                }
+                TaskResult::RegViewerStatus { tab_idx, message } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Registration { viewer, .. } = &mut tab.content {
+                            viewer.status_message = message.clone();
+                        }
+                    }
+                    self.status = message;
+                }
                 TaskResult::DiffViewerReady {
                     tab_idx,
                     left_path,

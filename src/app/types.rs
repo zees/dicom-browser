@@ -7,6 +7,7 @@ use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
     mpr_viewer::MprViewer,
+    reg_viewer::{RegVolume, RegistrationViewer},
     series_viewer::SeriesViewer,
 };
 
@@ -96,6 +97,28 @@ pub(super) enum TaskResult {
         right_path: std::path::PathBuf,
         result: Result<(), String>,
     },
+    /// Both volumes plus the registration data are ready for the viewer.
+    RegViewerReady {
+        tab_idx: usize,
+        fixed:          RegVolume,
+        moving:         RegVolume,
+        /// Moving-space → fixed-space 4×4 homogeneous matrix.
+        reg_matrix:     [[f32; 4]; 4],
+        /// Pre-computed inverse: fixed-space → moving-space.
+        reg_matrix_inv: [[f32; 4]; 4],
+        window_center:  f64,
+        window_width:   f64,
+    },
+    /// Loading failed.
+    RegViewerError {
+        tab_idx: usize,
+        error: String,
+    },
+    /// Intermediate status message while loading.
+    RegViewerStatus {
+        tab_idx: usize,
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -148,6 +171,11 @@ pub(super) enum TabContent {
         viewer: Option<DicomDiffViewer>,
         loading: bool,
         error: Option<String>,
+    },
+    Registration {
+        /// SOP Instance UID of the REG instance – used for deduplication.
+        sop_uid: String,
+        viewer: RegistrationViewer,
     },
 }
 
