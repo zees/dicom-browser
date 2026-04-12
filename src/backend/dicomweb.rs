@@ -9,7 +9,7 @@ use dicom_core::{DataDictionary, Tag};
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use reqwest::blocking::Client;
 use serde_json::Value;
-use crate::private_attributes::lookup_private_name;
+use crate::dicomhelper::private_attributes::lookup_private_name;
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,

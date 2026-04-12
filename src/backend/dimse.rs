@@ -22,7 +22,7 @@ use super::{
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
-use crate::private_attributes::lookup_private_name;
+use crate::dicomhelper::private_attributes::lookup_private_name;
 
 // ── SOP class / transfer syntax UIDs ────────────────────────────────────────
 

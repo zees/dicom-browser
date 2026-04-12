@@ -3,8 +3,7 @@
 mod app;
 mod backend;
 pub mod config;
-mod dicom_file;
-mod private_attributes;
+pub mod dicomhelper;
 mod ui;
 pub mod volume;
 

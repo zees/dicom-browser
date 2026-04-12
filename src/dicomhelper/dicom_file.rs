@@ -8,7 +8,7 @@ use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 use dicom_object::file::ReadPreamble;
 use dicom_object::mem::InMemElement;
-use crate::private_attributes::lookup_private_keyword;
+use crate::dicomhelper::private_attributes::lookup_private_keyword;
 
 // ---------------------------------------------------------------------------
 // Tree node model

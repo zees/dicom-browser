@@ -3,7 +3,7 @@ use egui_extras::{Column, TableBuilder};
 
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
-use crate::dicom_file::{AttrNode, DicomFileState, NodeValue, build_tree};
+use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState, NodeValue, build_tree};
 
 // ---------------------------------------------------------------------------
 // VR list for "add attribute" dropdown (primitive VRs only for now)
