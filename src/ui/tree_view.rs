@@ -107,6 +107,9 @@ pub enum TreeAction {
     NavigateToSop(String),
     /// User selected "View Registration" on a Spatial Registration instance.
     ViewRegistration(usize, usize, usize, usize),
+    /// User selected "View DICOM attributes" on an instance – always opens the
+    /// raw attribute tree, regardless of modality (e.g. for SR instances).
+    ViewInstanceAttributes(usize, usize, usize, usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +417,15 @@ pub fn show_tree(
                                             if sop_class == "1.2.840.10008.5.1.4.1.1.66.1" {
                                                 if ui.button("View Registration").clicked() {
                                                     actions.push(TreeAction::ViewRegistration(pi, si, ri, ii));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            // "View DICOM attributes" for SR instances so the raw
+                                            // attribute tree is still accessible.
+                                            if crate::backend::is_structured_report(&series.modality) {
+                                                if ui.button("View DICOM attributes").clicked() {
+                                                    actions.push(TreeAction::ViewInstanceAttributes(pi, si, ri, ii));
                                                     ui.close();
                                                 }
                                                 ui.separator();

@@ -360,6 +360,65 @@ impl DicomBrowserApp {
                         );
                     });
                 }
+                TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let patient    = &self.patients[pi];
+                    let study      = &patient.studies[si];
+                    let series     = &study.series[ri];
+                    let instance   = &series.instances[ii];
+
+                    let sop_uid       = instance.sop_instance_uid.clone();
+                    let sop_class_uid = instance.sop_class_uid.clone();
+                    let study_uid     = study.study_instance_uid.clone();
+                    let series_uid    = series.series_instance_uid.clone();
+                    let series_desc   = series.series_description.clone();
+                    let inst_num      = instance.instance_number.clone();
+                    let modality      = series.modality.clone();
+
+                    // Deduplicate: if an Attribute tab for this SOP is already open, focus it.
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_instance_viewer = true;
+                        self.show_query_attrs = false;
+                        continue;
+                    }
+
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: format!("{} attrs", modality),
+                        content: TabContent::Attribute {
+                            sop_uid: sop_uid.clone(),
+                            path: std::path::PathBuf::new(),
+                            viewer: AttributeEditorDialog::default(),
+                            loading: true,
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_instance_viewer = true;
+                    self.show_query_attrs = false;
+
+                    let tx      = self.task_tx.clone();
+                    let ctx     = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    std::thread::spawn(move || {
+                        let result = backend.get_instance_object(
+                            &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                        );
+                        let _ = tx.send(TaskResult::InstanceFileReady {
+                            series_desc,
+                            inst_num,
+                            tab_idx,
+                            result,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
                 TreeAction::NavigateToSop(target_uid) => {
                     // Find the instance across all loaded patients/studies/series.
                     'outer: for (pi, patient) in self.patients.iter().enumerate() {
