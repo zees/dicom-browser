@@ -6,5 +6,6 @@ pub mod mpr_viewer;
 pub mod reg_viewer;
 pub mod series_viewer;
 pub mod sidebar;
+pub mod sr_viewer;
 pub mod trans_move_dialog;
 pub mod tree_view;
