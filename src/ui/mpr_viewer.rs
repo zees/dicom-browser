@@ -3,6 +3,8 @@ use egui::{
     TextureOptions, Vec2,
 };
 
+use std::sync::{mpsc, Arc};
+
 use crate::volume::{
     frame_to_color_image, windowing::hu_slice_to_color_image, Cursor3D, ImageVolume,
     OverlayLayer, RawFrame, RtStructure,
@@ -37,19 +39,37 @@ enum Plane {
 }
 
 struct ViewportState {
-    plane: Plane,
-    tex:   Option<TextureHandle>,
-    dirty: bool,
+    plane:   Plane,
+    tex:     Option<TextureHandle>,
+    /// Set when a new slice image is needed.  Cleared once a background task
+    /// is scheduled so we don't spawn duplicate tasks.
+    dirty:   bool,
+    /// Receives the `ColorImage` produced by the background extraction task.
+    /// The stale `tex` is kept visible until the new image arrives.
+    pending: Option<mpsc::Receiver<egui::ColorImage>>,
 }
 
 impl ViewportState {
     fn new(plane: Plane) -> Self {
-        Self { plane, tex: None, dirty: true }
+        Self { plane, tex: None, dirty: true, pending: None }
     }
 
     fn invalidate(&mut self) {
-        self.tex   = None;
+        // Keep the existing texture visible while the new one is computing.
+        // Do NOT cancel the in-flight task: if we drop the receiver every frame
+        // (e.g. while the user drags continuously), the task never completes and
+        // no texture ever updates.  Instead we let the task finish, upload its
+        // result (possibly slightly stale), and then immediately re-schedule if
+        // the dirty flag is still set.
         self.dirty = true;
+    }
+
+    /// Cancel any in-flight background task and clear the texture.
+    /// Called only when the underlying volume is replaced.
+    fn reset(&mut self) {
+        self.tex     = None;
+        self.dirty   = true;
+        self.pending = None;
     }
 }
 
@@ -83,7 +103,7 @@ pub struct MprViewer {
     frame_order: Vec<(usize, usize)>,
 
     // ── Volume ──────────────────────────────────────────────────────────────
-    pub volume: Option<ImageVolume>,
+    pub volume: Option<Arc<ImageVolume>>,
 
     // ── Shared display state ─────────────────────────────────────────────────
     /// 3-D cursor in voxel space — single source of truth for all viewports.
@@ -103,6 +123,16 @@ pub struct MprViewer {
     /// ImageOrientationPatient direction cosines — used to derive the slice
     /// normal for spatial sorting.
     pub iop: Option<[f32; 6]>,
+
+    /// Progress of the background volume build: `(slices_done, total_slices)`.
+    pub build_progress: Option<(usize, usize)>,
+
+    // ── Patient demographics (displayed in the info pane) ────────────────────
+    pub patient_name: String,
+    pub patient_id:   String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date:   String,
+    pub sex:          String,
 
     /// Set to `true` once `prepare_for_build()` drains the frames and a
     /// background thread has started building the volume.  Cleared by
@@ -149,13 +179,18 @@ impl MprViewer {
             ],
             spacing_mm:      None,
             iop:             None,
+            build_progress:  None,
             building:        false,
             has_gray_frames: false,
             placeholder_tex: None,
             zoom:            1.0,
-            overlays:   Vec::new(),
-            structures: Vec::new(),
-            markers:    Vec::new(),
+            overlays:    Vec::new(),
+            structures:  Vec::new(),
+            markers:     Vec::new(),
+            patient_name: String::new(),
+            patient_id:   String::new(),
+            birth_date:   String::new(),
+            sex:          String::new(),
         }
     }
 
@@ -194,15 +229,16 @@ impl MprViewer {
 
     /// Apply a completed volume (built off-thread) and re-centre the cursor.
     pub fn apply_volume(&mut self, volume: ImageVolume) {
-        self.building = false;
+        self.building       = false;
+        self.build_progress = None;
         self.cursor = Cursor3D::centered(
             volume.cols()     as u32,
             volume.rows()     as u32,
             volume.n_slices(),
         );
-        self.volume = Some(volume);
+        self.volume = Some(Arc::new(volume));
         for vp in &mut self.viewports {
-            vp.invalidate();
+            vp.reset();
         }
     }
 
@@ -272,7 +308,7 @@ impl MprViewer {
             painter.rect_stroke(axial_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
         }
 
-        // ── Coronal + Sagittal: spinner while building ────────────────────────
+        // ── Coronal + Sagittal: progress while building ───────────────────────
         for (rect, label) in [(coronal_rect, "Coronal"), (sagittal_rect, "Sagittal")] {
             let painter = ui.painter().with_clip_rect(rect);
             painter.rect_filled(rect, 0.0, Color32::BLACK);
@@ -285,18 +321,32 @@ impl MprViewer {
             );
             painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
 
-            let spinner_center = rect.center() - Vec2::new(0.0, 16.0);
-            ui.put(
-                Rect::from_center_size(spinner_center, Vec2::splat(32.0)),
-                egui::Spinner::new().size(32.0),
-            );
-            painter.text(
-                rect.center() + Vec2::new(0.0, 8.0),
-                Align2::CENTER_TOP,
-                "Building volume…",
-                FontId::proportional(12.0),
-                Color32::GRAY,
-            );
+            let bar_w  = (rect.width() * 0.6).max(120.0);
+            let bar_h  = 20.0_f32;
+            let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(bar_w, bar_h));
+
+            match self.build_progress {
+                Some((done, total)) if total > 0 => {
+                    let fraction = done as f32 / total as f32;
+                    let label_text = format!("Building volume… {done} / {total}");
+                    ui.put(bar_rect, egui::ProgressBar::new(fraction).text(label_text));
+                }
+                _ => {
+                    // Total not yet known — show indeterminate spinner.
+                    let spinner_center = rect.center() - Vec2::new(0.0, 16.0);
+                    ui.put(
+                        Rect::from_center_size(spinner_center, Vec2::splat(32.0)),
+                        egui::Spinner::new().size(32.0),
+                    );
+                    painter.text(
+                        rect.center() + Vec2::new(0.0, 8.0),
+                        Align2::CENTER_TOP,
+                        "Building volume…",
+                        FontId::proportional(12.0),
+                        Color32::GRAY,
+                    );
+                }
+            }
         }
 
         // ── Info pane ─────────────────────────────────────────────────────────
@@ -368,21 +418,59 @@ impl MprViewer {
         // Claim the full available area so egui's layout cursor advances past us.
         ui.allocate_rect(avail, Sense::hover());
 
-        // ── Rebuild dirty textures ────────────────────────────────────────────
+        // ── Async texture refresh ─────────────────────────────────────────────
+        //
+        // Slice extraction (especially coronal/sagittal) is memory-bound and
+        // can take tens of milliseconds on a large volume.  To avoid blocking
+        // the UI thread we run each extraction on rayon's thread pool and keep
+        // displaying the previous (stale) texture until the new one arrives.
         {
+            const NAMES: [&str; 3] = ["mpr_axial", "mpr_coronal", "mpr_sagittal"];
             let ctx    = ui.ctx().clone();
             let cursor = self.cursor;
             let wc     = self.window_center;
             let ww     = self.window_width;
 
-            if let Some(vol) = &self.volume {
-                const NAMES: [&str; 3] = ["mpr_axial", "mpr_coronal", "mpr_sagittal"];
-                for (i, vp) in self.viewports.iter_mut().enumerate() {
-                    if !vp.dirty { continue; }
-                    let img = extract_slice_image(vol, cursor, vp.plane, wc, ww);
-                    vp.tex   = Some(ctx.load_texture(NAMES[i], img, TextureOptions::default()));
-                    vp.dirty = false;
+            // Clone the Arc once — cheap, zero-copy.
+            let vol_arc = self.volume.as_ref().map(Arc::clone);
+
+            let mut any_pending = false;
+            for (i, vp) in self.viewports.iter_mut().enumerate() {
+                // 1. Poll: has a background task finished?
+                if let Some(rx) = &vp.pending {
+                    if let Ok(img) = rx.try_recv() {
+                        vp.tex     = Some(ctx.load_texture(NAMES[i], img, TextureOptions::default()));
+                        vp.pending = None;
+                    }
                 }
+
+                // 2. Schedule: if dirty and no task is running, launch one.
+                if vp.dirty && vp.pending.is_none() {
+                    if let Some(vol) = vol_arc.as_ref().map(Arc::clone) {
+                        let (tx, rx)  = mpsc::channel();
+                        vp.pending    = Some(rx);
+                        vp.dirty      = false;
+                        let plane     = vp.plane;
+                        let ctx2      = ctx.clone();
+                        rayon::spawn(move || {
+                            let img = extract_slice_image(&vol, cursor, plane, wc, ww);
+                            // If the receiver was dropped (viewport invalidated again
+                            // before we finished), the send is silently ignored.
+                            let _ = tx.send(img);
+                            ctx2.request_repaint();
+                        });
+                    }
+                }
+
+                if vp.pending.is_some() {
+                    any_pending = true;
+                }
+            }
+
+            // Keep repainting while background tasks are in flight so textures
+            // are swapped in as soon as they arrive.
+            if any_pending {
+                ctx.request_repaint();
             }
         }
 
@@ -684,43 +772,74 @@ impl MprViewer {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_rect.shrink(8.0)));
 
             // ── X / Y / Z coordinate fields ──────────────────────────────────
+            // ── Patient demographics ──────────────────────────────────────────
+            if !self.patient_name.is_empty()
+                || !self.patient_id.is_empty()
+                || !self.birth_date.is_empty()
+                || !self.sex.is_empty()
+            {
+                let dim = Color32::from_gray(140);
+                egui::Grid::new("patient_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 3.0])
+                    .show(&mut child, |ui| {
+                        if !self.patient_name.is_empty() {
+                            ui.label(RichText::new("Name").color(dim).small());
+                            ui.label(RichText::new(format_patient_name(&self.patient_name)).small());
+                            ui.end_row();
+                        }
+                        if !self.patient_id.is_empty() {
+                            ui.label(RichText::new("ID").color(dim).small());
+                            ui.label(RichText::new(&self.patient_id).small());
+                            ui.end_row();
+                        }
+                        if !self.birth_date.is_empty() {
+                            ui.label(RichText::new("DOB").color(dim).small());
+                            ui.label(RichText::new(format_dicom_date(&self.birth_date)).small());
+                            ui.end_row();
+                        }
+                        if !self.sex.is_empty() {
+                            ui.label(RichText::new("Sex").color(dim).small());
+                            ui.label(RichText::new(&self.sex).small());
+                            ui.end_row();
+                        }
+                    });
+                child.separator();
+            }
+
+            // ── X / Y / Z coordinates (horizontal) ───────────────────────────
             if let Some((nz, ny, nx)) = vol_dims {
                 let (dz, dy, dx) = spacing;
                 let mut x_mm = self.cursor.x * dx;
                 let mut y_mm = self.cursor.y * dy;
                 let mut z_mm = self.cursor.z * dz;
+                let label_color = Color32::from_gray(190);
 
-                egui::Grid::new("coord_grid")
-                    .num_columns(2)
-                    .spacing([6.0, 4.0])
-                    .show(&mut child, |ui| {
-                        ui.label(RichText::new("X").color(Color32::from_gray(190)));
-                        if ui.add(egui::DragValue::new(&mut x_mm).suffix(" mm").speed(dx)).changed()
-                            && dx > 0.0
-                        {
-                            self.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(RichText::new("Y").color(Color32::from_gray(190)));
-                        if ui.add(egui::DragValue::new(&mut y_mm).suffix(" mm").speed(dy)).changed()
-                            && dy > 0.0
-                        {
-                            self.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(RichText::new("Z").color(Color32::from_gray(190)));
-                        if ui.add(egui::DragValue::new(&mut z_mm).suffix(" mm").speed(dz)).changed()
-                            && dz > 0.0
-                        {
-                            self.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                        }
-                        ui.end_row();
-                    });
+                child.horizontal(|ui| {
+                    ui.label(RichText::new("X").color(label_color));
+                    if ui.add(egui::DragValue::new(&mut x_mm).suffix(" mm").speed(dx)).changed()
+                        && dx > 0.0
+                    {
+                        self.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                        dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Y").color(label_color));
+                    if ui.add(egui::DragValue::new(&mut y_mm).suffix(" mm").speed(dy)).changed()
+                        && dy > 0.0
+                    {
+                        self.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                        dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Z").color(label_color));
+                    if ui.add(egui::DragValue::new(&mut z_mm).suffix(" mm").speed(dz)).changed()
+                        && dz > 0.0
+                    {
+                        self.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                        dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                    }
+                });
             }
 
             // ── Point marker table ────────────────────────────────────────────
@@ -802,6 +921,25 @@ impl MprViewer {
 // ---------------------------------------------------------------------------
 // Free helpers (no self borrow, pure functions)
 // ---------------------------------------------------------------------------
+
+/// Format a DICOM DS patient name (e.g. `"SMITH^JOHN^A"`) for display.
+/// Replaces `^` separators with spaces and trims trailing whitespace.
+fn format_patient_name(raw: &str) -> String {
+    let formatted = raw.replace('^', " ");
+    // Collapse multiple spaces and trim
+    formatted.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Format a raw DICOM date string `YYYYMMDD` as `DD.MM.YYYY`.
+/// Returns the original string unchanged if it doesn't match the expected length.
+fn format_dicom_date(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
+        format!("{}.{}.{}", &s[6..8], &s[4..6], &s[0..4])
+    } else {
+        s.to_owned()
+    }
+}
 
 /// Extract the appropriate 2-D slice from the volume and apply W/L windowing.
 fn extract_slice_image(

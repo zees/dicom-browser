@@ -92,6 +92,12 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         iop:     [f32; 6],
     },
+    /// Slice-by-slice progress while the MPR volume is being assembled.
+    MprBuildProgress {
+        tab_idx: usize,
+        done:    usize,
+        total:   usize,
+    },
     /// Volume build finished on a background thread; ready to apply to the MPR viewer.
     MprVolumeReady {
         tab_idx: usize,

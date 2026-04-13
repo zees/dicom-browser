@@ -225,6 +225,13 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::MprBuildProgress { tab_idx, done, total } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.build_progress = Some((done, total));
+                        }
+                    }
+                }
                 TaskResult::MprVolumeReady { tab_idx, volume } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
@@ -420,8 +427,26 @@ impl DicomBrowserApp {
                                 }
                             });
                             let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
-
-                            if let Some(volume) = crate::volume::ImageVolume::build(&sorted, spacing_mm, None) {
+                            let total = sorted.len();
+                            // Report progress at most ~50 times to avoid flooding the channel.
+                            // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
+                            let step       = (total / 50).max(1);
+                            let tx_prog    = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
+                            let ctx_prog   = ctx.clone();
+                            let volume = crate::volume::ImageVolume::build(
+                                &sorted,
+                                spacing_mm,
+                                None,
+                                move |done| {
+                                    if done % step == 0 || done == total {
+                                        if let Ok(guard) = tx_prog.lock() {
+                                            let _ = guard.send(TaskResult::MprBuildProgress { tab_idx, done, total });
+                                        }
+                                        ctx_prog.request_repaint();
+                                    }
+                                },
+                            );
+                            if let Some(volume) = volume {
                                 let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
                                 ctx.request_repaint();
                             }

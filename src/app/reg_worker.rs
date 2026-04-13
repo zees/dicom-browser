@@ -383,7 +383,7 @@ pub(super) fn build_reg_volume(
         }
     }
 
-    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None)?;
+    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None, |_| {})?;
 
     Some(crate::ui::reg_viewer::RegVolume {
         volume,
