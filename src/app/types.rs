@@ -86,6 +86,18 @@ pub(super) enum TaskResult {
         tab_idx:    usize,
         spacing_mm: (f32, f32, f32),
     },
+    /// ImageOrientationPatient extracted from the first decoded instance.
+    /// Six direction cosines: [row_x, row_y, row_z, col_x, col_y, col_z].
+    SeriesViewerIop {
+        tab_idx: usize,
+        iop:     [f32; 6],
+    },
+    /// Slice-by-slice progress while the MPR volume is being assembled.
+    MprBuildProgress {
+        tab_idx: usize,
+        done:    usize,
+        total:   usize,
+    },
     /// Volume build finished on a background thread; ready to apply to the MPR viewer.
     MprVolumeReady {
         tab_idx: usize,

@@ -18,6 +18,7 @@ pub fn frame_to_color_image(frame: &RawFrame, wc: f64, ww: f64) -> ColorImage {
             rescale_slope,
             rescale_intercept,
             invert,
+            ..
         } => apply_windowing_gray(
             bytes,
             *rows,

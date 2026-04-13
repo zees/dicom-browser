@@ -1,4 +1,7 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ndarray::{Array2, Array3, ArrayView2, s};
+use rayon::prelude::*;
 
 use super::raw_frame::RawFrame;
 
@@ -32,45 +35,53 @@ impl ImageVolume {
         frames: &[RawFrame],
         spacing_mm: Option<(f32, f32, f32)>,
         origin: Option<[f32; 3]>,
+        on_progress: impl Fn(usize) + Send + Sync,
     ) -> Option<Self> {
         if frames.is_empty() {
             return None;
         }
 
-        // All frames must be Gray and have the same dimensions.
         let (rows, cols) = frames[0].dims();
-        let nz = frames.len();
+        let nz           = frames.len();
+        let slice_len    = rows as usize * cols as usize;
 
-        let mut data = Array3::<f32>::zeros([nz, rows as usize, cols as usize]);
-
-        for (z, frame) in frames.iter().enumerate() {
+        // Pre-validate: all frames must be Gray with consistent dimensions.
+        for frame in frames {
             match frame {
-                RawFrame::Gray {
-                    bytes,
-                    rows: fr,
-                    cols: fc,
-                    bits_allocated,
-                    pixel_repr,
-                    rescale_slope: slope,
-                    rescale_intercept: intercept,
-                    ..
-                } => {
-                    if *fr != rows || *fc != cols {
-                        // Inconsistent geometry — skip or abort.
-                        return None;
-                    }
-                    decode_into_slice(
-                        bytes,
-                        *bits_allocated,
-                        *pixel_repr,
-                        *slope,
-                        *intercept,
-                        data.slice_mut(s![z, .., ..]),
-                    );
+                RawFrame::Gray { rows: fr, cols: fc, .. } => {
+                    if *fr != rows || *fc != cols { return None; }
                 }
                 RawFrame::Rgb { .. } => return None,
             }
         }
+
+        let mut data = Array3::<f32>::zeros([nz, rows as usize, cols as usize]);
+        let counter  = AtomicUsize::new(0);
+
+        // `zeros` allocates a single contiguous C-order block — par_chunks_mut
+        // divides it into non-overlapping per-slice mutable views.
+        let flat = data.as_slice_mut().expect("freshly allocated Array3 is contiguous");
+
+        flat.par_chunks_mut(slice_len)
+            .zip(frames.par_iter())
+            .for_each(|(dst_flat, frame)| {
+                if let RawFrame::Gray {
+                    bytes,
+                    bits_allocated,
+                    pixel_repr,
+                    rescale_slope:     slope,
+                    rescale_intercept: intercept,
+                    ..
+                } = frame {
+                    let dst = ndarray::ArrayViewMut2::from_shape(
+                        (rows as usize, cols as usize),
+                        dst_flat,
+                    ).expect("slice length matches frame dims");
+                    decode_into_slice(bytes, *bits_allocated, *pixel_repr, *slope, *intercept, dst);
+                }
+                let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                on_progress(done);
+            });
 
         Some(Self {
             data,

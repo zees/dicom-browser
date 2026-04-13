@@ -147,11 +147,18 @@ impl DicomBrowserApp {
                         series_desc.clone()
                     };
                     let tab_idx = self.instance_tabs.len();
+                    let patient = &self.patients[pi];
+                    let mut mpr_viewer = MprViewer::new(128.0, 256.0);
+                    mpr_viewer.patient_name = patient.patient_name.clone();
+                    mpr_viewer.patient_id   = patient.patient_id.clone();
+                    mpr_viewer.birth_date   = patient.birth_date.clone();
+                    mpr_viewer.sex          = patient.sex.clone();
+
                     self.instance_tabs.push(ViewerTab {
                         label: tab_label,
                         content: TabContent::Mpr {
                             series_uid: series_uid.clone(),
-                            viewer: MprViewer::new(128.0, 256.0),
+                            viewer: mpr_viewer,
                             loading: true,
                             total_frames: 0,
                             retrieved_instances: 0,

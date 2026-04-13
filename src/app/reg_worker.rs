@@ -329,6 +329,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
                 rescale_slope: slope,
                 rescale_intercept: intercept,
                 invert,
+                image_position: None,
             }
         };
         frames.push(frame);
@@ -382,7 +383,7 @@ pub(super) fn build_reg_volume(
         }
     }
 
-    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None)?;
+    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None, |_| {})?;
 
     Some(crate::ui::reg_viewer::RegVolume {
         volume,
