@@ -12,7 +12,10 @@ use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, StudyQuery,
 };
 use super::references::{InstanceReference, ReferenceQueryable};
-use db::{insert_instance, load_cached, open_db, query_references, store_references};
+use db::{
+    count_instances_for_root, insert_instance, load_all_for_root, load_cached, open_db,
+    query_references, store_references,
+};
 use parser::{
     file_mtime, group_into_patients, instance_attributes_from_record, parse_dicom_file,
     record_matches_query, InstanceRecord,
@@ -39,6 +42,13 @@ pub struct FilesystemBackend {
     db_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FsScanProgress {
+    processed: usize,
+    total: usize,
+    parsed: usize,
+}
+
 impl FilesystemBackend {
     pub fn new(config: FileSystemConfig, db_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -51,17 +61,37 @@ impl FilesystemBackend {
     fn scan_and_sync(
         &self,
         conn: &rusqlite::Connection,
+        on_progress: &mut dyn FnMut(FsScanProgress),
     ) -> Result<Vec<InstanceRecord>, BackendError> {
         eprintln!("[FS] scan_and_sync: root={:?}", self.root_path);
-        let mut found_paths: Vec<String> = Vec::new();
-        let mut records: Vec<InstanceRecord> = Vec::new();
-
-        for entry in WalkDir::new(&self.root_path)
+        let root_path_str = self.root_path.to_string_lossy().into_owned();
+        let file_entries: Vec<_> = WalkDir::new(&self.root_path)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
-        {
+            .collect();
+        let total_files = file_entries.len();
+
+        // Fast path: if the file count matches cached rows for this root, trust cache and skip re-parse.
+        // This intentionally prefers speed over strict change detection.
+        if total_files > 0 {
+            let cached_count = count_instances_for_root(conn, &root_path_str)?;
+            if cached_count == total_files {
+                let cached_records = load_all_for_root(conn, &root_path_str)?;
+                if cached_records.len() == total_files {
+                    on_progress(FsScanProgress { processed: total_files, total: total_files, parsed: 0 });
+                    eprintln!("[FS] scan_and_sync: fast path hit (count={total_files})");
+                    return Ok(cached_records);
+                }
+            }
+        }
+
+        let mut found_paths: Vec<String> = Vec::with_capacity(total_files);
+        let mut records: Vec<InstanceRecord> = Vec::new();
+        let mut parsed = 0usize;
+
+        for (idx, entry) in file_entries.into_iter().enumerate() {
             let path = entry.path();
             let path_str = path.to_string_lossy().into_owned();
             let mtime = file_mtime(path).unwrap_or(0);
@@ -79,11 +109,18 @@ impl FilesystemBackend {
                         Some(rec) => {
                             eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
                             records.push(rec);
+                            parsed += 1;
                         }
                         None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
                     }
                 }
             }
+
+            on_progress(FsScanProgress {
+                processed: idx + 1,
+                total: total_files,
+                parsed,
+            });
         }
 
         // Remove DB rows for files that no longer exist on disk, and cascade-delete
@@ -156,7 +193,7 @@ impl DicomBackend for FilesystemBackend {
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
         eprintln!("[FS] query_studies: start");
         let conn = open_db(&self.db_path)?;
-        let records = self.scan_and_sync(&conn)?;
+        let records = self.scan_and_sync(&conn, &mut |_| {})?;
         eprintln!("[FS] query_studies: {} records after scan", records.len());
 
         let filtered: Vec<InstanceRecord> = records
@@ -169,6 +206,37 @@ impl DicomBackend for FilesystemBackend {
         eprintln!("[FS] query_studies: {} patients grouped", patients.len());
 
         // Strip instances — only study-level data is requested here.
+        for patient in &mut patients {
+            for study in &mut patient.studies {
+                study.series.clear();
+                study.load_state = LoadState::NotLoaded;
+            }
+        }
+
+        Ok(patients)
+    }
+
+    fn query_studies_with_progress(
+        &self,
+        query: &StudyQuery,
+        on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
+        eprintln!("[FS] query_studies_with_progress: start");
+        let conn = open_db(&self.db_path)?;
+        let records = self.scan_and_sync(&conn, &mut |p| {
+            on_progress(p.processed, p.total, p.parsed);
+        })?;
+        eprintln!("[FS] query_studies_with_progress: {} records after scan", records.len());
+
+        let filtered: Vec<InstanceRecord> = records
+            .into_iter()
+            .filter(|r| record_matches_query(r, query))
+            .collect();
+        eprintln!("[FS] query_studies_with_progress: {} records after filter", filtered.len());
+
+        let mut patients = group_into_patients(filtered);
+        eprintln!("[FS] query_studies_with_progress: {} patients grouped", patients.len());
+
         for patient in &mut patients {
             for study in &mut patient.studies {
                 study.series.clear();

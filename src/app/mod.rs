@@ -71,6 +71,8 @@ pub struct DicomBrowserApp {
 
     // True while the initial patient/study query is in flight
     loading_patients: bool,
+    // Filesystem scan progress: (processed files, total files, parsed files)
+    patients_load_progress: Option<(usize, usize, usize)>,
 
     // Status bar message
     status: String,
@@ -166,6 +168,7 @@ impl DicomBrowserApp {
             frame_inbox: std::collections::VecDeque::new(),
             pending_done: std::collections::HashSet::new(),
             loading_patients: false,
+            patients_load_progress: None,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {
@@ -395,7 +398,22 @@ impl eframe::App for DicomBrowserApp {
                 ui.separator();
 
                 if self.loading_patients {
-                    show_loading_spinner(ui, "Querying patients…");
+                    if let Some((processed, total, parsed)) = self.patients_load_progress {
+                        if total > 0 {
+                            let progress = processed as f32 / total as f32;
+                            ui.add(
+                                egui::ProgressBar::new(progress)
+                                    .text(format!(
+                                        "Scanning files: {processed} / {total} (parsed: {parsed})"
+                                    ))
+                                    .animate(true),
+                            );
+                        } else {
+                            show_loading_spinner(ui, "Querying patients…");
+                        }
+                    } else {
+                        show_loading_spinner(ui, "Querying patients…");
+                    }
                     ui.ctx().request_repaint();
                 }
                 let open_attribute_files: Vec<(String, String)> = self

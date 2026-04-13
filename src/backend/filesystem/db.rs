@@ -90,6 +90,97 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
 // Read
 // ---------------------------------------------------------------------------
 
+fn instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
+    Ok(InstanceRecord {
+        file_path: row.get(0)?,
+        patient_id: row.get(1)?,
+        patient_name: row.get(2)?,
+        patient_birth_date: row.get(3)?,
+        patient_sex: row.get(4)?,
+        study_instance_uid: row.get(5)?,
+        study_date: row.get(6)?,
+        study_description: row.get(7)?,
+        accession_number: row.get(8)?,
+        series_instance_uid: row.get(9)?,
+        series_number: row.get(10)?,
+        modality: row.get(11)?,
+        series_description: row.get(12)?,
+        sop_instance_uid: row.get(13)?,
+        sop_class_uid: row.get(14)?,
+        instance_number: row.get(15)?,
+        attributes_json: row.get(16)?,
+        structure_set_label: row.get(17)?,
+        structure_set_name: row.get(18)?,
+        structure_set_date: row.get(19)?,
+        structure_set_time: row.get(20)?,
+        rt_plan_label: row.get(21)?,
+        rt_plan_name: row.get(22)?,
+        rt_plan_description: row.get(23)?,
+        rt_plan_date: row.get(24)?,
+        rt_plan_time: row.get(25)?,
+        plan_intent: row.get(26)?,
+        treatment_site: row.get(27)?,
+        content_date: row.get(28)?,
+        content_time: row.get(29)?,
+        dose_type: row.get(30)?,
+        dose_comment: row.get(31)?,
+        dose_summation_type: row.get(32)?,
+        image_position_patient: row.get(33)?,
+        rows: row.get(34)?,
+        columns: row.get(35)?,
+    })
+}
+
+fn root_scope_sql() -> &'static str {
+    "(file_path = ?1 OR file_path LIKE ?2)"
+}
+
+pub(super) fn count_instances_for_root(
+    conn: &Connection,
+    root_path_str: &str,
+) -> Result<usize, BackendError> {
+    let root_with_sep = format!("{}{}", root_path_str.trim_end_matches(['\\', '/']), std::path::MAIN_SEPARATOR);
+    let root_prefix = format!("{}%", root_with_sep);
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM instances WHERE {}", root_scope_sql()),
+        params![root_path_str, root_prefix],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n.max(0) as usize)
+    .map_err(|e| BackendError(format!("DB count failed: {e}")))
+}
+
+pub(super) fn load_all_for_root(
+    conn: &Connection,
+    root_path_str: &str,
+) -> Result<Vec<InstanceRecord>, BackendError> {
+    let root_with_sep = format!("{}{}", root_path_str.trim_end_matches(['\\', '/']), std::path::MAIN_SEPARATOR);
+    let root_prefix = format!("{}%", root_with_sep);
+    let mut stmt = conn
+        .prepare(
+            &format!(
+                "SELECT file_path, patient_id, patient_name, patient_birth_date, patient_sex,
+                        study_instance_uid, study_date, study_description, accession_number,
+                        series_instance_uid, series_number, modality, series_description,
+                        sop_instance_uid, sop_class_uid, instance_number, attributes_json,
+                        structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+                        rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
+                        plan_intent, treatment_site,
+                        content_date, content_time, dose_type, dose_comment, dose_summation_type,
+                        image_position_patient, rows, columns
+                 FROM instances
+                 WHERE {}
+                 ORDER BY file_path",
+                root_scope_sql()
+            ),
+        )
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map(params![root_path_str, root_prefix], instance_from_row)
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 pub(super) fn load_cached(conn: &Connection, path_str: &str, mtime: i64) -> Option<InstanceRecord> {
     conn.query_row(
         "SELECT file_path, patient_id, patient_name, patient_birth_date, patient_sex,
@@ -103,46 +194,7 @@ pub(super) fn load_cached(conn: &Connection, path_str: &str, mtime: i64) -> Opti
                 image_position_patient, rows, columns
          FROM instances WHERE file_path = ?1 AND file_mtime = ?2",
         params![path_str, mtime],
-        |row| {
-            Ok(InstanceRecord {
-                file_path: row.get(0)?,
-                patient_id: row.get(1)?,
-                patient_name: row.get(2)?,
-                patient_birth_date: row.get(3)?,
-                patient_sex: row.get(4)?,
-                study_instance_uid: row.get(5)?,
-                study_date: row.get(6)?,
-                study_description: row.get(7)?,
-                accession_number: row.get(8)?,
-                series_instance_uid: row.get(9)?,
-                series_number: row.get(10)?,
-                modality: row.get(11)?,
-                series_description: row.get(12)?,
-                sop_instance_uid: row.get(13)?,
-                sop_class_uid: row.get(14)?,
-                instance_number: row.get(15)?,
-                attributes_json: row.get(16)?,
-                structure_set_label: row.get(17)?,
-                structure_set_name: row.get(18)?,
-                structure_set_date: row.get(19)?,
-                structure_set_time: row.get(20)?,
-                rt_plan_label: row.get(21)?,
-                rt_plan_name: row.get(22)?,
-                rt_plan_description: row.get(23)?,
-                rt_plan_date: row.get(24)?,
-                rt_plan_time: row.get(25)?,
-                plan_intent: row.get(26)?,
-                treatment_site: row.get(27)?,
-                content_date: row.get(28)?,
-                content_time: row.get(29)?,
-                dose_type: row.get(30)?,
-                dose_comment: row.get(31)?,
-                dose_summation_type: row.get(32)?,
-                image_position_patient: row.get(33)?,
-                rows: row.get(34)?,
-                columns: row.get(35)?,
-            })
-        },
+        instance_from_row,
     )
     .ok()
 }
