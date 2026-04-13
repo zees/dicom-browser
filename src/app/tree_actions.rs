@@ -4,9 +4,11 @@ use crate::backend::LoadState;
 use crate::backend::references::{InstanceReferences, RefsLoadState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::reg_viewer::RegistrationViewer;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
+use super::reg_worker::load_registration;
 use super::series_worker::decode_series_frames;
 use super::types::{TabContent, TaskResult, ViewerTab};
 
@@ -276,6 +278,62 @@ impl DicomBrowserApp {
                             });
                         let _ = tx.send(TaskResult::ReferencesLoaded { sop_uid, result });
                         ctx.request_repaint();
+                    });
+                }
+                TreeAction::ViewRegistration(pi, si, ri, ii) => {
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let patient = &self.patients[pi];
+                    let study   = &patient.studies[si];
+                    let series  = &study.series[ri];
+                    let inst    = &series.instances[ii];
+
+                    let sop_uid       = inst.sop_instance_uid.clone();
+                    let sop_class_uid = inst.sop_class_uid.clone();
+                    let study_uid     = study.study_instance_uid.clone();
+                    let series_uid    = series.series_instance_uid.clone();
+
+                    // Deduplicate by SOP UID.
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Registration { sop_uid: u, .. } if *u == sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_instance_viewer = true;
+                        self.show_query_attrs = false;
+                        continue;
+                    }
+
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: "REG".to_owned(),
+                        content: TabContent::Registration {
+                            sop_uid: sop_uid.clone(),
+                            viewer: RegistrationViewer::new(),
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_instance_viewer = true;
+                    self.show_query_attrs = false;
+
+                    let tx      = self.task_tx.clone();
+                    let ctx     = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let patients = self.patients.clone();
+                    std::thread::spawn(move || {
+                        load_registration(
+                            backend,
+                            study_uid,
+                            series_uid,
+                            sop_uid,
+                            sop_class_uid,
+                            patients,
+                            tab_idx,
+                            tx,
+                            ctx,
+                        );
                     });
                 }
                 TreeAction::NavigateToSop(target_uid) => {

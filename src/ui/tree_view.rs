@@ -105,6 +105,8 @@ pub enum TreeAction {
     LoadReferences(usize, usize, usize, usize),
     /// User double-clicked a reference node – navigate to that SOP instance UID.
     NavigateToSop(String),
+    /// User selected "View Registration" on a Spatial Registration instance.
+    ViewRegistration(usize, usize, usize, usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +409,15 @@ pub fn show_tree(
                                             ui.selectable_label(inst_selected, &inst_label)
                                         }).inner;
                                         resp.context_menu(|ui| {
+                                            // "View Registration" only for Spatial Registration Storage.
+                                            let sop_class = &instance.sop_class_uid;
+                                            if sop_class == "1.2.840.10008.5.1.4.1.1.66.1" {
+                                                if ui.button("View Registration").clicked() {
+                                                    actions.push(TreeAction::ViewRegistration(pi, si, ri, ii));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
                                             if ui.button("Search…").clicked() {
                                                 actions.push(TreeAction::OpenSearch {
                                                     pi,

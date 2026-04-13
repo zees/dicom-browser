@@ -2,6 +2,7 @@
 ///
 /// This is the handoff type between the decode pipeline (series_worker) and
 /// both the legacy single-plane viewer and the MPR volume builder.
+#[derive(Clone)]
 pub enum RawFrame {
     Gray {
         bytes: Vec<u8>,
