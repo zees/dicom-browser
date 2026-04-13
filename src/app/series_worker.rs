@@ -18,6 +18,8 @@ struct InstanceResult {
     window: Option<(f64, f64)>,
     /// Physical voxel spacing in mm: (slice_distance, row_spacing, col_spacing).
     spacing_mm: Option<(f32, f32, f32)>,
+    /// ImageOrientationPatient (0020,0037): six direction cosines.
+    iop: Option<[f32; 6]>,
 }
 
 /// Decode all frames from an in-memory DICOM object.
@@ -118,10 +120,50 @@ fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
                 rescale_slope: slope,
                 rescale_intercept: intercept,
                 invert,
+                image_position: None, // filled in below after the loop
             }
         };
         frames.push(frame);
     }
+
+    // ImagePositionPatient (0020,0032): position of the first voxel in mm.
+    let ipp: Option<[f32; 3]> = obj
+        .element_opt(Tag(0x0020, 0x0032))
+        .ok()
+        .flatten()
+        .and_then(|e| e.strings().ok())
+        .and_then(|v| {
+            let x = v.first()?.trim().parse::<f32>().ok()?;
+            let y = v.get(1)?.trim().parse::<f32>().ok()?;
+            let z = v.get(2)?.trim().parse::<f32>().ok()?;
+            Some([x, y, z])
+        });
+
+    // Stamp every Gray frame with the IPP of this instance.
+    if let Some(pos) = ipp {
+        for frame in &mut frames {
+            if let RawFrame::Gray { image_position, .. } = frame {
+                *image_position = Some(pos);
+            }
+        }
+    }
+
+    // ImageOrientationPatient (0020,0037): row + column direction cosines.
+    let iop: Option<[f32; 6]> = obj
+        .element_opt(Tag(0x0020, 0x0037))
+        .ok()
+        .flatten()
+        .and_then(|e| e.strings().ok())
+        .and_then(|v| {
+            Some([
+                v.first()? .trim().parse::<f32>().ok()?,
+                v.get(1)?  .trim().parse::<f32>().ok()?,
+                v.get(2)?  .trim().parse::<f32>().ok()?,
+                v.get(3)?  .trim().parse::<f32>().ok()?,
+                v.get(4)?  .trim().parse::<f32>().ok()?,
+                v.get(5)?  .trim().parse::<f32>().ok()?,
+            ])
+        });
 
     // PixelSpacing (0028,0030): [row_spacing_mm, col_spacing_mm]
     let pixel_spacing = obj
@@ -153,7 +195,7 @@ fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
         .map(|v| v as f32)
         .unwrap_or(slice_thickness);
 
-    Ok(InstanceResult { instance_number, frames, window, spacing_mm: Some((dz, row_spacing, col_spacing)) })
+    Ok(InstanceResult { instance_number, frames, window, spacing_mm: Some((dz, row_spacing, col_spacing)), iop })
 }
 
 /// Retrieve and decode all frames of a series using a single C-GET association,
@@ -217,11 +259,12 @@ pub(super) fn decode_series_frames(
     // ── Collect decoded results and forward to the UI ────────────────────────
     let mut wl_sent = false;
     let mut spacing_sent = false;
+    let mut iop_sent = false;
     let mut retrieved = 0usize;
 
     for result in result_rx {
         match result {
-            Ok(InstanceResult { instance_number, frames, window, spacing_mm }) => {
+            Ok(InstanceResult { instance_number, frames, window, spacing_mm, iop }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_idx,
@@ -246,6 +289,12 @@ pub(super) fn decode_series_frames(
                             let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm: s });
                         }
                         spacing_sent = true;
+                    }
+                    if !iop_sent {
+                        if let Some(o) = iop {
+                            let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop: o });
+                        }
+                        iop_sent = true;
                     }
                     let _ = tx.send(TaskResult::SeriesViewerFrame {
                         tab_idx,

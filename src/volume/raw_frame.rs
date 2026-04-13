@@ -15,6 +15,8 @@ pub enum RawFrame {
         rescale_intercept: f64,
         /// true for MONOCHROME1 (inverted display)
         invert: bool,
+        /// ImagePositionPatient (0020,0032) in mm `[x, y, z]`, if present.
+        image_position: Option<[f32; 3]>,
     },
     /// Pre-rendered RGBA — used for colour photometric interpretations.
     Rgb {

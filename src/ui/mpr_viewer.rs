@@ -100,6 +100,10 @@ pub struct MprViewer {
     /// spacing from the start.
     pub spacing_mm: Option<(f32, f32, f32)>,
 
+    /// ImageOrientationPatient direction cosines — used to derive the slice
+    /// normal for spatial sorting.
+    pub iop: Option<[f32; 6]>,
+
     /// Set to `true` once `prepare_for_build()` drains the frames and a
     /// background thread has started building the volume.  Cleared by
     /// `apply_volume()`.  Distinguishes "building" from "no data yet".
@@ -144,6 +148,7 @@ impl MprViewer {
                 ViewportState::new(Plane::Sagittal),
             ],
             spacing_mm:      None,
+            iop:             None,
             building:        false,
             has_gray_frames: false,
             placeholder_tex: None,
@@ -174,15 +179,16 @@ impl MprViewer {
 
     /// Drain the accumulated frames and order for off-thread volume construction.
     ///
-    /// Returns `(frames, order_keys, spacing_mm)`. The caller is responsible for
+    /// Returns `(frames, order_keys, spacing_mm, iop)`. The caller is responsible for
     /// sorting, building the `ImageVolume`, and handing it back via
     /// [`apply_volume`].
-    pub fn prepare_for_build(&mut self) -> (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>) {
+    pub fn prepare_for_build(&mut self) -> (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>, Option<[f32; 6]>) {
         self.building = true;
         (
             std::mem::take(&mut self.frames),
             std::mem::take(&mut self.frame_order),
             self.spacing_mm,
+            self.iop,
         )
     }
 
@@ -440,19 +446,24 @@ impl MprViewer {
             if let (Some(tid), Some((nz, ny, nx))) = (tex_id, vol_dims) {
                 let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
                 if phys_w > 0.0 && phys_h > 0.0 {
-                    let scale          = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
-                    let (pu_mm, pv_mm) = in_plane_cursor_mm(self.cursor, plane, spacing);
-                    let origin         = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
-                    let img_rect       = Rect::from_min_size(
+                    let scale              = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
+                    let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                    // Coronal and sagittal are flipped vertically so that superior
+                    // is at the top.  pv_mm is adjusted so the cursor voxel stays
+                    // centred in the viewport after the flip.
+                    let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
+                    let pv_mm  = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
+                    let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+                    let img_rect = Rect::from_min_size(
                         origin,
                         Vec2::new(phys_w * scale, phys_h * scale),
                     );
-                    painter.image(
-                        tid,
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    let uv_rect = if v_flip {
+                        Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.0))
+                    } else {
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                    };
+                    painter.image(tid, img_rect, uv_rect, Color32::WHITE);
                 }
             }
 
@@ -522,10 +533,12 @@ impl MprViewer {
                 let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
                 if phys_w > 0.0 && phys_h > 0.0 {
                     let scale  = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
-                    let (pu_mm, pv_mm) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                    let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
+                    let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                    let pv_mm = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
                     let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
                     for marker in &self.markers {
-                        let (mu_mm, mv_mm, on_slice) = match plane {
+                        let (mu_mm, mv_mm_raw, on_slice) = match plane {
                             Plane::Axial => (
                                 marker.x_mm, marker.y_mm,
                                 (marker.z_mm / dz).round() as usize == self.cursor.axial_index(),
@@ -539,6 +552,7 @@ impl MprViewer {
                                 (marker.x_mm / dx).round() as usize == self.cursor.sagittal_index(),
                             ),
                         };
+                        let mv_mm = if v_flip { phys_h - mv_mm_raw } else { mv_mm_raw };
                         if on_slice {
                             let sx = origin.x + mu_mm * scale;
                             let sy = origin.y + mv_mm * scale;
@@ -577,7 +591,8 @@ impl MprViewer {
                             Plane::Coronal => {
                                 self.cursor.x = (self.cursor.x - delta.x / (dx * scale))
                                     .clamp(0.0, nx.saturating_sub(1) as f32);
-                                self.cursor.z = (self.cursor.z - delta.y / (dz * scale))
+                                // + because viewport is flipped vertically
+                                self.cursor.z = (self.cursor.z + delta.y / (dz * scale))
                                     .clamp(0.0, nz.saturating_sub(1) as f32);
                                 dirty_sagittal = true;
                                 dirty_axial    = true;
@@ -585,7 +600,8 @@ impl MprViewer {
                             Plane::Sagittal => {
                                 self.cursor.y = (self.cursor.y - delta.x / (dy * scale))
                                     .clamp(0.0, ny.saturating_sub(1) as f32);
-                                self.cursor.z = (self.cursor.z - delta.y / (dz * scale))
+                                // + because viewport is flipped vertically
+                                self.cursor.z = (self.cursor.z + delta.y / (dz * scale))
                                     .clamp(0.0, nz.saturating_sub(1) as f32);
                                 dirty_coronal = true;
                                 dirty_axial   = true;
@@ -617,10 +633,15 @@ impl MprViewer {
                         let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
                         let scale = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
                         if scale > 0.0 {
-                            let (pu_mm, pv_mm) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                            let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
+                            let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(self.cursor, plane, spacing);
+                            let pv_mm  = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
                             let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
                             let u_mm = (pos.x - origin.x) / scale;
-                            let v_mm = (pos.y - origin.y) / scale;
+                            // For flipped planes the image v runs bottom→top, so
+                            // invert v_mm before converting to a Z voxel index.
+                            let v_mm_raw = (pos.y - origin.y) / scale;
+                            let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
                             let (xi, yi, zi) = match plane {
                                 Plane::Axial => (
                                     (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,

@@ -329,6 +329,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
                 rescale_slope: slope,
                 rescale_intercept: intercept,
                 invert,
+                image_position: None,
             }
         };
         frames.push(frame);
