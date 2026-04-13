@@ -117,6 +117,7 @@ impl DicomBrowserApp {
         self.tree_state = TreeViewState::from_patients(&self.patients);
         self.selection = TreeSelection::default();
         self.loading_patients = true;
+        self.patients_load_progress = None;
         let search_value = self
             .address_bar
             .search_value()
@@ -138,7 +139,14 @@ impl DicomBrowserApp {
         std::thread::spawn(move || {
             let mut query = StudyQuery::default();
             query.patient_name = search_value;
-            let result = backend.query_studies(&query);
+            let tx_progress = tx.clone();
+            let result = backend.query_studies_with_progress(&query, &mut |processed, total, parsed| {
+                let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
+                    processed,
+                    total,
+                    parsed,
+                });
+            });
             let _ = tx.send(TaskResult::PatientsLoaded { result });
         });
     }

@@ -152,6 +152,18 @@ pub trait DicomBackend: Send + Sync {
     /// Studies are returned with `load_state = NotLoaded`; series are empty.
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError>;
 
+    /// Optional progress-aware variant of `query_studies`.
+    ///
+    /// Callback arguments are `(processed_files, total_files, parsed_files)`.
+    /// Backends without natural progress reporting can rely on this default.
+    fn query_studies_with_progress(
+        &self,
+        query: &StudyQuery,
+        _on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
+        self.query_studies(query)
+    }
+
     /// Study Root C-FIND at SERIES level for a given Study Instance UID.
     /// Returns series with `load_state = NotLoaded`; instances are empty.
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError>;

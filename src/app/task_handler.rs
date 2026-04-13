@@ -19,8 +19,17 @@ impl DicomBrowserApp {
             };
             processed += 1;
             match result {
+                TaskResult::PatientsLoadProgress { processed, total, parsed } => {
+                    self.patients_load_progress = Some((processed, total, parsed));
+                    if total > 0 {
+                        self.status = format!(
+                            "Scanning filesystem... {processed}/{total} files (parsed {parsed})"
+                        );
+                    }
+                }
                 TaskResult::PatientsLoaded { result } => {
                     self.loading_patients = false;
+                    self.patients_load_progress = None;
                     match result {
                         Ok(patients) => {
                             self.patients = patients;

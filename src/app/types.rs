@@ -12,6 +12,12 @@ use crate::ui::{
 };
 
 pub(super) enum TaskResult {
+    /// Filesystem scan progress while loading studies.
+    PatientsLoadProgress {
+        processed: usize,
+        total: usize,
+        parsed: usize,
+    },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         result: Result<Vec<Patient>, BackendError>,

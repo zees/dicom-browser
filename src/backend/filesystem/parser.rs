@@ -3,11 +3,10 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use dicom_core::dictionary::DataDictionary;
-use dicom_core::header::Header;
 use dicom_core::value::Value as DicomValue;
 use dicom_core::Tag;
 use dicom_dictionary_std::StandardDataDictionary;
-use dicom_object::open_file;
+use dicom_object::OpenFileOptions;
 
 use crate::backend::{
     DicomAttribute, Instance, LoadState, Patient, Series, Study, StudyQuery,
@@ -83,6 +82,56 @@ const TAG_SERIES_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000E); // SeriesInstanceU
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);               // BeamSequence
 const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
 const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042);      // ReferencedReferenceImageSequence
+
+/// Top-level tags persisted in `attributes_json`.
+///
+/// Keep this list aligned with tags read by `parse_dicom_file` and reference extractors
+/// so indexing does not retain unrelated attributes.
+const INDEXED_ATTRIBUTE_TAGS: &[Tag] = &[
+    TAG_PATIENT_NAME,
+    TAG_PATIENT_ID,
+    TAG_PATIENT_BIRTH_DATE,
+    TAG_PATIENT_SEX,
+    TAG_STUDY_INSTANCE_UID,
+    TAG_STUDY_DATE,
+    TAG_STUDY_DESCRIPTION,
+    TAG_ACCESSION_NUMBER,
+    TAG_SERIES_INSTANCE_UID,
+    TAG_SERIES_NUMBER,
+    TAG_MODALITY,
+    TAG_SERIES_DESCRIPTION,
+    TAG_SOP_INSTANCE_UID,
+    TAG_SOP_CLASS_UID,
+    TAG_INSTANCE_NUMBER,
+    TAG_STRUCTURE_SET_LABEL,
+    TAG_STRUCTURE_SET_NAME,
+    TAG_STRUCTURE_SET_DATE,
+    TAG_STRUCTURE_SET_TIME,
+    TAG_RT_PLAN_LABEL,
+    TAG_RT_PLAN_NAME,
+    TAG_RT_PLAN_DESCRIPTION,
+    TAG_RT_PLAN_DATE,
+    TAG_RT_PLAN_TIME,
+    TAG_PLAN_INTENT,
+    TAG_TREATMENT_SITE,
+    TAG_CONTENT_DATE,
+    TAG_CONTENT_TIME,
+    TAG_DOSE_TYPE,
+    TAG_DOSE_COMMENT,
+    TAG_DOSE_SUMMATION_TYPE,
+    TAG_IMAGE_POSITION_PATIENT,
+    TAG_ROWS,
+    TAG_COLUMNS,
+    TAG_REF_STRUCTURE_SET_SEQ,
+    TAG_REF_RT_PLAN_SEQ,
+    TAG_REF_FRAME_OF_REF_SEQ,
+    TAG_REF_IMAGE_SEQ,
+    TAG_SOURCE_IMAGE_SEQ,
+    TAG_REGISTRATION_SEQ,
+    TAG_STUDIES_OTHER_REF_SEQ,
+    TAG_REF_SERIES_SEQ,
+    TAG_BEAM_SEQ,
+];
 
 // ---------------------------------------------------------------------------
 // Internal record (maps 1:1 to a DB row)
@@ -174,14 +223,11 @@ fn get_str(obj: &dicom_object::DefaultDicomObject, tag: Tag) -> String {
 
 fn collect_attributes_json(obj: &dicom_object::DefaultDicomObject) -> String {
     let mut attrs: Vec<serde_json::Value> = Vec::new();
-    for elem in obj.iter() {
-        let tag = elem.tag();
-        if tag == TAG_PIXEL_DATA {
-            continue;
-        }
+    for tag in INDEXED_ATTRIBUTE_TAGS {
+        let Ok(elem) = obj.element(*tag) else { continue };
         let tag_str = format!("({:04X},{:04X})", tag.0, tag.1);
         let name = StandardDataDictionary
-            .by_tag(tag)
+            .by_tag(*tag)
             .map(|e| e.alias.to_owned())
             .unwrap_or_default();
         let value = match elem.value() {
@@ -527,7 +573,12 @@ fn extract_general_or_common_refs(obj: &dicom_object::DefaultDicomObject) -> Vec
 /// Parse a DICOM file and extract all indexable data.
 /// Returns `None` if the file is not valid DICOM or is missing mandatory UIDs.
 pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInstance> {
-    let obj = open_file(path).ok()?;
+    // Parse only until pixel data to avoid loading large image payloads.
+    // `read_until` excludes the exact stop tag from the output object.
+    let obj = OpenFileOptions::new()
+        .read_until(TAG_PIXEL_DATA)
+        .open_file(path)
+        .ok()?;
 
     let record = InstanceRecord {
         file_path: path_str.to_owned(),
