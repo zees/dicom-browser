@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use crate::backend::LoadState;
+use crate::backend::{self, LoadState};
 use crate::backend::references::{InstanceReferences, RefsLoadState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::ui::reg_viewer::RegistrationViewer;
+use crate::ui::sr_viewer::SrViewer;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
@@ -34,9 +35,12 @@ impl DicomBrowserApp {
                     let series_desc = series.series_description.clone();
                     let inst_num = instance.instance_number.clone();
 
-                    // Deduplicate by SOP UID
+                    // Deduplicate by SOP UID (check both Attribute and StructuredReport tabs).
                     let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+                        matches!(&t.content,
+                            TabContent::Attribute       { sop_uid: u, .. }
+                            | TabContent::StructuredReport { sop_uid: u, .. }
+                            if *u == sop_uid)
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
@@ -44,15 +48,28 @@ impl DicomBrowserApp {
                         self.show_query_attrs = false;
                     } else {
                         let tab_idx = self.instance_tabs.len();
-                        self.instance_tabs.push(ViewerTab {
-                            label: modality.clone(),
-                            content: TabContent::Attribute {
-                                sop_uid: sop_uid.clone(),
-                                path: std::path::PathBuf::new(),
-                                viewer: AttributeEditorDialog::default(),
-                                loading: true,
-                            },
-                        });
+
+                        if backend::is_structured_report(&modality) {
+                            self.instance_tabs.push(ViewerTab {
+                                label: modality.clone(),
+                                content: TabContent::StructuredReport {
+                                    sop_uid: sop_uid.clone(),
+                                    viewer: SrViewer::default(),
+                                    loading: true,
+                                },
+                            });
+                        } else {
+                            self.instance_tabs.push(ViewerTab {
+                                label: modality.clone(),
+                                content: TabContent::Attribute {
+                                    sop_uid: sop_uid.clone(),
+                                    path: std::path::PathBuf::new(),
+                                    viewer: AttributeEditorDialog::default(),
+                                    loading: true,
+                                },
+                            });
+                        }
+
                         self.active_tab = tab_idx;
                         self.show_instance_viewer = true;
                         self.show_query_attrs = false;

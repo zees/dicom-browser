@@ -9,6 +9,7 @@ use crate::ui::{
     mpr_viewer::MprViewer,
     reg_viewer::{RegVolume, RegistrationViewer},
     series_viewer::SeriesViewer,
+    sr_viewer::SrViewer,
 };
 
 pub(super) enum TaskResult {
@@ -194,6 +195,12 @@ pub(super) enum TabContent {
         /// SOP Instance UID of the REG instance – used for deduplication.
         sop_uid: String,
         viewer: RegistrationViewer,
+    },
+    StructuredReport {
+        /// SOP Instance UID – used for deduplication.
+        sop_uid: String,
+        viewer: SrViewer,
+        loading: bool,
     },
 }
 

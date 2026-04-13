@@ -547,6 +547,10 @@ pub fn is_spatial_reg(modality: &str) -> bool {
     modality.eq_ignore_ascii_case("REG")
 }
 
+pub fn is_structured_report(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("SR")
+}
+
 /// Returns true for modalities that produce spatial image data
 /// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
 pub fn is_image_modality(modality: &str) -> bool {

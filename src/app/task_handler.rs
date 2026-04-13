@@ -121,9 +121,16 @@ impl DicomBrowserApp {
                     match result {
                         Ok(obj) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                                if let TabContent::Attribute { viewer, loading, .. } = &mut tab.content {
-                                    viewer.view_object(obj);
-                                    *loading = false;
+                                match &mut tab.content {
+                                    TabContent::Attribute { viewer, loading, .. } => {
+                                        viewer.view_object(obj);
+                                        *loading = false;
+                                    }
+                                    TabContent::StructuredReport { viewer, loading, .. } => {
+                                        viewer.parse_object(&obj);
+                                        *loading = false;
+                                    }
+                                    _ => {}
                                 }
                             }
                             self.status = format!(
@@ -133,8 +140,12 @@ impl DicomBrowserApp {
                         }
                         Err(e) => {
                             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                                if let TabContent::Attribute { loading, .. } = &mut tab.content {
-                                    *loading = false;
+                                match &mut tab.content {
+                                    TabContent::Attribute { loading, .. }
+                                    | TabContent::StructuredReport { loading, .. } => {
+                                        *loading = false;
+                                    }
+                                    _ => {}
                                 }
                                 tab.label = "!".to_owned();
                             }
