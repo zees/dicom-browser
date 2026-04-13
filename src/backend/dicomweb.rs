@@ -49,10 +49,17 @@ impl DicomwebBackend {
         params: &[(String, String)],
     ) -> Result<Vec<Value>, BackendError> {
         let url = self.endpoint(suffix);
+        let mut request_url = reqwest::Url::parse(&url)
+            .map_err(|e| BackendError(format!("Invalid DICOMweb URL {url}: {e}")))?;
+        {
+            let mut query = request_url.query_pairs_mut();
+            for (key, value) in params {
+                query.append_pair(key, value);
+            }
+        }
         let resp = self
             .client
-            .get(url.clone())
-            .query(params)
+            .get(request_url)
             .send()
             .map_err(|e| BackendError(format!("DICOMweb request failed for {url}: {e}")))?;
 
