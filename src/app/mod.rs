@@ -375,10 +375,10 @@ impl eframe::App for DicomBrowserApp {
                 ui.horizontal(|ui| {
                     ui.heading("Patients / Studies");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("⟳ Refresh").clicked() {
+                        if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
                             self.refresh_from_backend();
                         }
-                        if ui.small_button("+ Unfold all").clicked() {
+                        if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
                             for v in &mut self.tree_state.patients_open {
                                 *v = true;
                             }
@@ -388,7 +388,7 @@ impl eframe::App for DicomBrowserApp {
                                 }
                             }
                         }
-                        if ui.small_button("- Collapse all").clicked() {
+                        if ui.small_button(" - ").on_hover_text("Collapse all").clicked() {
                             for v in &mut self.tree_state.patients_open {
                                 *v = false;
                             }

@@ -419,27 +419,56 @@ impl DicomBrowserApp {
                         ctx.request_repaint();
                     });
                 }
-                TreeAction::NavigateToSop(target_uid) => {
-                    // Find the instance across all loaded patients/studies/series.
+                TreeAction::NavigateToSop { sop_uid, study_uid, series_uid } => {
+                    use crate::app::types::PendingNavigation;
+                    // Fast path: instance is already in the in-memory tree.
+                    let mut found = false;
                     'outer: for (pi, patient) in self.patients.iter().enumerate() {
                         for (si, study) in patient.studies.iter().enumerate() {
                             for (ri, series) in study.series.iter().enumerate() {
                                 for (ii, inst) in series.instances.iter().enumerate() {
-                                    if inst.sop_instance_uid == target_uid {
+                                    if inst.sop_instance_uid == sop_uid {
                                         self.selection = TreeSelection {
                                             patient_idx: Some(pi),
                                             study_idx: Some(si),
                                             series_idx: Some(ri),
                                             instance_idx: Some(ii),
                                         };
-                                        // Ensure all parent nodes are open.
                                         self.tree_state.patients_open[pi] = true;
                                         self.tree_state.studies_open[pi][si] = true;
                                         self.tree_state.series_open[pi][si][ri] = true;
+                                        found = true;
                                         break 'outer;
                                     }
                                 }
                             }
+                        }
+                    }
+                    // Slow path: series not yet loaded – resolve study/series UIDs and hand
+                    // off to pending navigation, which lazily opens study → series → instances.
+                    if !found {
+                        // study/series UIDs may be empty when not encoded in the reference
+                        // sequence; look them up from the local DB in that case.
+                        let (resolved_study, resolved_series) = if !study_uid.is_empty() {
+                            (study_uid, (!series_uid.is_empty()).then_some(series_uid))
+                        } else if let Some(rb) = self.reference_backend.as_ref() {
+                            match rb.study_series_for_sop(&sop_uid) {
+                                Ok(Some((s, r))) => (s, Some(r)),
+                                _ => (String::new(), None),
+                            }
+                        } else {
+                            (String::new(), None)
+                        };
+
+                        if !resolved_study.is_empty() {
+                            self.pending_navigation = Some(PendingNavigation::Remote {
+                                study_uid: Some(resolved_study),
+                                series_uid: resolved_series,
+                                sop_uid: Some(sop_uid),
+                            });
+                            // Kick off the first step immediately rather than waiting for
+                            // the next background-task completion.
+                            self.try_progress_pending_navigation(ui.ctx());
                         }
                     }
                 }

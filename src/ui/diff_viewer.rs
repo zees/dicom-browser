@@ -258,7 +258,7 @@ fn attr_value_from_node(node: &AttrNode) -> AttrValue {
         NodeValue::Sequence { item_count } => (
             "SQ".to_owned(),
             "1".to_owned(),
-            format!("<Sequence: {item_count} item(s)>")
+            format!("<Sequence: {item_count}>")
         ),
         NodeValue::SequenceItem { index } => (
             "SQ".to_owned(),

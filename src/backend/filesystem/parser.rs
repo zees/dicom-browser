@@ -232,7 +232,7 @@ fn collect_attributes_json(obj: &dicom_object::DefaultDicomObject) -> String {
             .unwrap_or_default();
         let value = match elem.value() {
             DicomValue::Primitive(pv) => pv.to_str().trim().to_owned(),
-            DicomValue::Sequence(seq) => format!("[{} item(s)]", seq.items().len()),
+            DicomValue::Sequence(seq) => format!("[{}]", seq.items().len()),
             DicomValue::PixelSequence(_) => "[Pixel Data]".to_owned(),
         };
         attrs.push(serde_json::json!({

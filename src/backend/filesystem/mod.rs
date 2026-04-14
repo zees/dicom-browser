@@ -3,7 +3,7 @@ mod parser;
 
 use std::path::PathBuf;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -426,16 +426,32 @@ impl ReferenceQueryable for FilesystemBackend {
 
     fn references_to(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
         let conn = open_db(&self.db_path)?;
+        // JOIN instances on the *from* side so that to_study_instance_uid /
+        // to_series_instance_uid carry the study/series of the referencing instance.
+        // This lets NavigateToSop trigger lazy loading for that instance too.
         query_references(
             &conn,
             "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
-                    r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
+                    r.to_sop_class_uid, \
+                    COALESCE(i.study_instance_uid, ''), \
+                    COALESCE(i.series_instance_uid, ''), \
                     r.sequence_tag, r.sequence_name, \
-                    EXISTS(SELECT 1 FROM instances i \
-                           WHERE i.sop_instance_uid = r.from_sop_instance_uid) \
+                    (i.sop_instance_uid IS NOT NULL) \
              FROM instance_references r \
+             LEFT JOIN instances i ON i.sop_instance_uid = r.from_sop_instance_uid \
              WHERE r.to_sop_instance_uid = ?1",
             sop_uid,
         )
+    }
+
+    fn study_series_for_sop(&self, sop_uid: &str) -> Result<Option<(String, String)>, BackendError> {
+        let conn = open_db(&self.db_path)?;
+        let result = conn.query_row(
+            "SELECT study_instance_uid, series_instance_uid \
+             FROM instances WHERE sop_instance_uid = ?1",
+            params![sop_uid],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).optional().map_err(|e| BackendError(e.to_string()))?;
+        Ok(result)
     }
 }

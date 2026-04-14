@@ -64,4 +64,11 @@ pub trait ReferenceQueryable: Send + Sync {
         &self,
         sop_uid: &str,
     ) -> Result<Vec<InstanceReference>, crate::backend::BackendError>;
+
+    /// Look up the (study_instance_uid, series_instance_uid) for a SOP instance
+    /// that is known to be present in the local index.
+    fn study_series_for_sop(
+        &self,
+        sop_uid: &str,
+    ) -> Result<Option<(String, String)>, crate::backend::BackendError>;
 }
