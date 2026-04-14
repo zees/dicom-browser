@@ -691,32 +691,41 @@ impl AttributeEditorDialog {
                                                         tag.element()
                                                     );
                                                     let tag_label = RichText::new(&tag_str)
-                                                        .monospace()
                                                         .small()
-                                                        .color(Color32::from_rgb(0x88, 0x78, 0x00));
+                                                        .monospace();
+                                                    {
+                                                        ui.label(tag_label);
+                                                    }
+                                                    /*
                                                     if ui
-                                                        .add(egui::Button::selectable(is_selected, tag_label))
+                                                        .selectable_label(is_selected, tag_label)
                                                         .clicked()
                                                     {
                                                         if !matches!(node.value, NodeValue::SequenceItem { .. }) {
                                                             select_and_edit = Some(row_idx);
                                                         }
-                                                    }
+                                                    }*/
+
                                                 });
                                             });
 
                                             // Keyword column
-                                            row.col(|ui| { ui.label(&node.keyword); });
+                                            row.col(|ui| { ui.label(
+                                                RichText::new(&node.keyword)
+                                                .small()
+                                                .monospace()
+                                            ); 
+                                            });
 
                                             // VM column
                                             let vm_str = match &node.value {
                                                 NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
-                                                NodeValue::Sequence { item_count } => format!("{} item(s)", item_count),
+                                                NodeValue::Sequence { item_count } => format!("{}", item_count),
                                                 NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                                                 NodeValue::Other { .. } => "—".to_owned(),
                                             };
                                             row.col(|ui| {
-                                                ui.label(RichText::new(&vm_str).small());
+                                                ui.label(RichText::new(&vm_str).small().monospace());
                                             });
 
                                             // VR column
@@ -726,7 +735,7 @@ impl AttributeEditorDialog {
                                                 NodeValue::Other { vr } => vr.clone(),
                                             };
                                             row.col(|ui| {
-                                                ui.label(RichText::new(&vr_str).small());
+                                                ui.label(RichText::new(&vr_str).small().monospace());
                                             });
 
                                             // Value column
@@ -748,7 +757,7 @@ impl AttributeEditorDialog {
                                                 NodeValue::Other { .. } => "<binary>".to_owned(),
                                             };
                                             row.col(|ui| {
-                                                ui.label(RichText::new(&val_str).small());
+                                                ui.label(RichText::new(&val_str).small().monospace());
                                             });
                                         });
                                     }
