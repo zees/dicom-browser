@@ -62,9 +62,9 @@ impl AddressBar {
         let mut confirmed = false;
 
         ui.horizontal(|ui| {
-            ui.label("Server / Path:");
 
             // Kind badge
+            /*
             let (badge_label, badge_color) = match classify_address(&self.editing) {
                 AddressKind::Dimse => ("DIMSE", egui::Color32::from_rgb(0x18, 0x5f, 0xa5)),
                 AddressKind::DICOMweb => ("DICOMweb", egui::Color32::from_rgb(0x0f, 0x6e, 0x56)),
@@ -77,15 +77,9 @@ impl AddressBar {
                     .color(egui::Color32::WHITE)
                     .background_color(badge_color),
             );
+            */
 
-            // Cogwheel button — opens the connection settings dialog
-            if ui
-                .button(RichText::new("⚙").small())
-                .on_hover_text("Connection settings")
-                .clicked()
-            {
-                self.settings_dialog.open = true;
-            }
+            ui.label("Server / Path:");
 
             // History dropdown
             let selected_label = {
@@ -114,6 +108,15 @@ impl AddressBar {
                     }
                 });
 
+            // Cogwheel button — opens the connection settings dialog
+            if ui
+                .button(RichText::new("⚙").small())
+                .on_hover_text("Connection settings")
+                .clicked()
+            {
+                self.settings_dialog.open = true;
+            }
+
             let field_width = ((ui.available_width() - 90.0) / 2.0).max(120.0);
 
             let resp = ui.add(
@@ -128,7 +131,7 @@ impl AddressBar {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .desired_width(field_width)
-                    .hint_text("Patient Name / ID"),
+                    .hint_text("Search for Patient Name or ID..."),
             );
 
             if ui.button("🔍 Connect").clicked() {
