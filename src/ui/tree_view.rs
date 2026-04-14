@@ -1,6 +1,6 @@
 use std::collections::{HashSet, HashMap};
 
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, RichText, Sense, Ui};
 use crate::backend::{LoadState, Patient};
 use crate::backend::references::InstanceReferences;
 
@@ -104,7 +104,12 @@ pub enum TreeAction {
     /// Reference section of an instance was opened – caller should fetch from backend.
     LoadReferences(usize, usize, usize, usize),
     /// User double-clicked a reference node – navigate to that SOP instance UID.
-    NavigateToSop(String),
+    /// study_uid / series_uid may be empty when the context is unknown (e.g. incoming refs).
+    NavigateToSop {
+        sop_uid: String,
+        study_uid: String,
+        series_uid: String,
+    },
     /// User selected "View Registration" on a Spatial Registration instance.
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View DICOM attributes" on an instance – always opens the
@@ -567,7 +572,7 @@ fn show_instance_references(
                         let uid_tail = refr.to_sop_instance_uid
                             [refr.to_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
-                        let label = format!("{} ⟶ …{}", refr.sequence_name, uid_tail);
+                        let label = format!("{} -> …{}", refr.sequence_name, uid_tail);
                         let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
                         let to_uid = refr.to_sop_instance_uid.clone();
                         let available = refr.available;
@@ -577,11 +582,17 @@ fn show_instance_references(
                             format!("{}\n{}\n(not available locally)",
                                 refr.to_sop_instance_uid, refr.to_sop_class_uid)
                         };
+                        let study_uid = refr.to_study_instance_uid.clone();
+                        let series_uid = refr.to_series_instance_uid.clone();
                         ui.indent(format!("refr{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.label(RichText::new(label).small().color(color))
+                            let resp = ui.add(egui::Label::new(RichText::new(label).small().color(color)).sense(Sense::click()))
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
-                                actions.push(TreeAction::NavigateToSop(to_uid));
+                                actions.push(TreeAction::NavigateToSop {
+                                    sop_uid: to_uid,
+                                    study_uid,
+                                    series_uid,
+                                });
                             }
                         });
                     }
@@ -597,6 +608,10 @@ fn show_instance_references(
                         let label = format!("{} ← …{}", refr.sequence_name, uid_tail);
                         let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
                         let from_uid = refr.from_sop_instance_uid.clone();
+                        // to_study/series_instance_uid are repurposed by references_to()
+                        // to carry the study/series of the *from* instance via a JOIN.
+                        let study_uid = refr.to_study_instance_uid.clone();
+                        let series_uid = refr.to_series_instance_uid.clone();
                         let available = refr.available;
                         let hover = if available {
                             format!("{}\n{}", refr.from_sop_instance_uid, refr.to_sop_class_uid)
@@ -605,10 +620,14 @@ fn show_instance_references(
                                 refr.from_sop_instance_uid, refr.to_sop_class_uid)
                         };
                         ui.indent(format!("reft{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.label(RichText::new(label).small().color(color))
+                            let resp = ui.add(egui::Label::new(RichText::new(label).small().color(color)).sense(Sense::click()))
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
-                                actions.push(TreeAction::NavigateToSop(from_uid));
+                                actions.push(TreeAction::NavigateToSop {
+                                    sop_uid: from_uid,
+                                    study_uid,
+                                    series_uid,
+                                });
                             }
                         });
                     }
