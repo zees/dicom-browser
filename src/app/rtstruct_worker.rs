@@ -6,7 +6,7 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
 use crate::backend::DicomBackend;
-use crate::volume::RtStructure;
+use crate::volume::{RtStructure, SourcePixelPlanesCharacteristics};
 
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
@@ -15,6 +15,7 @@ const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
 const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
 const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
 const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);
+const TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ: Tag = Tag(0x3006, 0x004A);
 const TAG_STRUCTURE_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
 const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
 const TAG_ROI_NAME: Tag = Tag(0x3006, 0x0026);
@@ -28,6 +29,11 @@ const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
 const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
+const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
+const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
+const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
+const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
 #[derive(Clone)]
 struct ReferencedImage {
@@ -51,6 +57,7 @@ struct ParsedStructure {
 
 struct ParsedRtStruct {
     referenced_images: Vec<ReferencedImage>,
+    source_planes: Option<SourcePixelPlanesCharacteristics>,
     structures: Vec<ParsedStructure>,
 }
 
@@ -214,7 +221,12 @@ pub(super) fn load_rtstruct_into_mpr(
 
     let origin_mm = choose_origin_mm(&parsed.referenced_images, &ref_image_positions, iop_for_origin)
         .unwrap_or([0.0, 0.0, 0.0]);
-    let structures = materialize_structures(parsed.structures, &ref_image_positions, origin_mm);
+    let structures = materialize_structures(
+        parsed.structures,
+        parsed.source_planes,
+        &ref_image_positions,
+        origin_mm,
+    );
 
     let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures });
     let _ = tx.send(TaskResult::SeriesViewerTotal {
@@ -227,14 +239,123 @@ pub(super) fn load_rtstruct_into_mpr(
 
 fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     let referenced_images = parse_referenced_images(obj);
+    let source_planes = parse_source_pixel_planes(obj);
     let roi_name_map = parse_roi_name_map(obj);
     let roi_type_map = parse_roi_type_map(obj);
-    let structures = parse_structures(obj, &roi_name_map, &roi_type_map);
+    let structures = parse_structures(
+        obj,
+        &roi_name_map,
+        &roi_type_map,
+        source_planes.is_some() || has_roi_level_source_pixel_planes(obj),
+    );
 
     ParsedRtStruct {
         referenced_images,
+        source_planes,
         structures,
     }
+}
+
+fn parse_source_pixel_planes(obj: &DefaultDicomObject) -> Option<SourcePixelPlanesCharacteristics> {
+    if let Some(sp) = parse_source_pixel_planes_from_item(obj) {
+        return Some(sp);
+    }
+
+    let roi_contour_elem = obj.element(TAG_ROI_CONTOUR_SEQ).ok()?;
+    let DicomValue::Sequence(roi_contour_seq) = roi_contour_elem.value() else {
+        return None;
+    };
+
+    for roi_item in roi_contour_seq.items() {
+        if let Some(sp) = parse_source_pixel_planes_from_item(roi_item) {
+            return Some(sp);
+        }
+    }
+
+    None
+}
+
+fn parse_source_pixel_planes_from_item(
+    item_with_seq: &InMemDicomObject,
+) -> Option<SourcePixelPlanesCharacteristics> {
+    let elem = item_with_seq
+        .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
+        .ok()?;
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return None;
+    };
+    let item = seq.items().first()?;
+
+    let image_orientation = item
+        .element(TAG_IMAGE_ORIENTATION_PATIENT)
+        .ok()
+        .and_then(|e| e.strings().ok())
+        .and_then(|v| {
+            Some([
+                v.first()?.trim().parse::<f32>().ok()?,
+                v.get(1)?.trim().parse::<f32>().ok()?,
+                v.get(2)?.trim().parse::<f32>().ok()?,
+                v.get(3)?.trim().parse::<f32>().ok()?,
+                v.get(4)?.trim().parse::<f32>().ok()?,
+                v.get(5)?.trim().parse::<f32>().ok()?,
+            ])
+        });
+
+    let image_position = item
+        .element(TAG_IMAGE_POSITION_PATIENT)
+        .ok()
+        .and_then(|e| e.strings().ok())
+        .and_then(|v| {
+            Some([
+                v.first()?.trim().parse::<f32>().ok()?,
+                v.get(1)?.trim().parse::<f32>().ok()?,
+                v.get(2)?.trim().parse::<f32>().ok()?,
+            ])
+        });
+
+    let pixel_spacing = item
+        .element(TAG_PIXEL_SPACING)
+        .ok()
+        .and_then(|e| e.strings().ok())
+        .and_then(|v| {
+            Some((
+                v.first()?.trim().parse::<f32>().ok()?,
+                v.get(1)?.trim().parse::<f32>().ok()?,
+            ))
+        });
+
+    let slice_spacing = item
+        .element(TAG_SPACING_BETWEEN_SLICES)
+        .ok()
+        .and_then(|e| e.to_float32().ok())
+        .or_else(|| {
+            item.element(TAG_SLICE_THICKNESS)
+                .ok()
+                .and_then(|e| e.to_float32().ok())
+        });
+
+    Some(SourcePixelPlanesCharacteristics {
+        image_orientation,
+        image_position,
+        pixel_spacing,
+        slice_spacing,
+    })
+}
+
+fn has_roi_level_source_pixel_planes(obj: &DefaultDicomObject) -> bool {
+    let Ok(roi_contour_elem) = obj.element(TAG_ROI_CONTOUR_SEQ) else {
+        return false;
+    };
+    let DicomValue::Sequence(roi_contour_seq) = roi_contour_elem.value() else {
+        return false;
+    };
+
+    roi_contour_seq.items().iter().any(|roi_item| {
+        roi_item
+            .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
+            .ok()
+            .is_some()
+    })
 }
 
 fn parse_referenced_images(obj: &DefaultDicomObject) -> Vec<ReferencedImage> {
@@ -342,6 +463,7 @@ fn parse_structures(
     obj: &DefaultDicomObject,
     roi_name_map: &HashMap<i32, String>,
     roi_type_map: &HashMap<i32, String>,
+    allow_unreferenced_contours: bool,
 ) -> Vec<ParsedStructure> {
     let mut out = Vec::new();
 
@@ -372,24 +494,45 @@ fn parse_structures(
             .cloned()
             .unwrap_or_default();
 
+        let roi_label = if interpreted_type.is_empty() {
+            format!("{} (ROI #{roi_number})", name)
+        } else {
+            format!("{} [{}] (ROI #{roi_number})", name, interpreted_type)
+        };
+
         let color = parse_roi_color(roi_item).unwrap_or(Color32::from_rgb(255, 220, 0));
 
         let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
+            eprintln!(
+                "RTSTRUCT: skipping {roi_label}: missing ContourSequence (3006,0040)"
+            );
             continue;
         };
         let DicomValue::Sequence(contour_seq) = contour_elem.value() else {
+            eprintln!(
+                "RTSTRUCT: skipping {roi_label}: ContourSequence is not a sequence"
+            );
             continue;
         };
 
         let mut contours = Vec::new();
+        let mut skipped_missing_ref = 0usize;
+        let mut skipped_too_short = 0usize;
+        let allow_missing_ref_for_roi = allow_unreferenced_contours
+            || roi_item
+                .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
+                .ok()
+                .is_some();
         for contour_item in contour_seq.items() {
             let ref_sop_instance_uid = parse_contour_ref_sop(contour_item);
-            if ref_sop_instance_uid.is_empty() {
+            if ref_sop_instance_uid.is_empty() && !allow_missing_ref_for_roi {
+                skipped_missing_ref += 1;
                 continue;
             }
 
             let points_patient_mm = parse_contour_points(contour_item);
             if points_patient_mm.len() < 2 {
+                skipped_too_short += 1;
                 continue;
             }
 
@@ -406,6 +549,11 @@ fn parse_structures(
                 color,
                 contours,
             });
+        } else {
+            let total = contour_seq.items().len();
+            eprintln!(
+                "RTSTRUCT: dropping {roi_label}: no usable contours (total={total}, missing_ref={skipped_missing_ref}, too_short={skipped_too_short})"
+            );
         }
     }
 
@@ -525,17 +673,31 @@ fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
 
 fn materialize_structures(
     parsed: Vec<ParsedStructure>,
+    source_planes: Option<SourcePixelPlanesCharacteristics>,
     image_positions: &HashMap<String, [f32; 3]>,
     origin_mm: [f32; 3],
 ) -> Vec<RtStructure> {
     let mut out = Vec::new();
+    let has_source_planes = source_planes.is_some();
 
     for structure in parsed {
+        let roi_label = if structure.interpreted_type.is_empty() {
+            structure.name.clone()
+        } else {
+            format!("{} [{}]", structure.name, structure.interpreted_type)
+        };
         let mut contours_local = Vec::new();
+        let mut skipped_unresolved_ref = 0usize;
         for contour in structure.contours {
             // For BRTO-II we require a per-contour image reference and only keep
-            // contours whose referenced image was actually loaded.
-            if !image_positions.contains_key(&contour.ref_sop_instance_uid) {
+            // contours whose referenced image was actually loaded. HDSS allows
+            // missing/unresolved per-contour references when Source Pixel Planes
+            // are present (geometry comes from source planes, not image refs).
+            if !has_source_planes
+                && !contour.ref_sop_instance_uid.is_empty()
+                && !image_positions.contains_key(&contour.ref_sop_instance_uid)
+            {
+                skipped_unresolved_ref += 1;
                 continue;
             }
 
@@ -560,8 +722,13 @@ fn materialize_structures(
                 interpreted_type: structure.interpreted_type,
                 color: structure.color,
                 visible: true,
+                source_planes: source_planes.clone(),
                 contours: contours_local,
             });
+        } else {
+            eprintln!(
+                "RTSTRUCT: dropping {roi_label}: all contours were filtered out (unresolved_ref={skipped_unresolved_ref}, has_source_planes={has_source_planes})"
+            );
         }
     }
 

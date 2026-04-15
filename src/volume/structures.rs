@@ -4,6 +4,16 @@ use egui::Color32;
 // RT structures (contours)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+pub struct SourcePixelPlanesCharacteristics {
+    pub image_orientation: Option<[f32; 6]>,
+    pub image_position: Option<[f32; 3]>,
+    /// Pixel spacing in mm: (row_spacing, col_spacing)
+    pub pixel_spacing: Option<(f32, f32)>,
+    /// Slice spacing in mm.
+    pub slice_spacing: Option<f32>,
+}
+
 /// A single RT structure (region of interest) from a DICOM RT-Struct file.
 ///
 /// Contours are stored in DICOM patient-space millimetres so they remain
@@ -16,6 +26,8 @@ pub struct RtStructure {
     pub interpreted_type: String,
     pub color:   Color32,
     pub visible: bool,
+    /// Optional Source Pixel Planes Characteristics (HDSS profile).
+    pub source_planes: Option<SourcePixelPlanesCharacteristics>,
     /// One entry per DICOM ContourSequence item (typically one per slice).
     /// Each entry is a closed 3-D polyline: `[[x_mm, y_mm, z_mm], ...]`.
     pub contours: Vec<Vec<[f32; 3]>>,

@@ -17,7 +17,6 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     }
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
-    eprintln!("[FS] open_db: {:?}", db_path);
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS instances (
             file_path             TEXT PRIMARY KEY,
@@ -58,12 +57,10 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             &format!("ALTER TABLE instance_references ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
             [],
         ) {
-            Ok(_) => eprintln!("[FS] migration: added instance_references.{col}"),
-            Err(e) => eprintln!("[FS] migration: instance_references.{col} skipped ({e})"),
+            Ok(_) | Err(_) => {}
         }
     }
 
-    eprintln!("[FS] open_db: CREATE TABLE OK, running migrations");
     for col in &[
         "structure_set_label", "structure_set_name",
         "structure_set_date",  "structure_set_time",
@@ -78,11 +75,9 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             &format!("ALTER TABLE instances ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
             [],
         ) {
-            Ok(_) => eprintln!("[FS] migration: added column {col}"),
-            Err(e) => eprintln!("[FS] migration: column {col} skipped ({e})"),
+            Ok(_) | Err(_) => {}
         }
     }
-    eprintln!("[FS] open_db: done");
     Ok(conn)
 }
 

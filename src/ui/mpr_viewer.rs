@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::volume::{
     frame_to_color_image, windowing::hu_slice_to_color_image, Cursor3D, ImageVolume,
-    OverlayLayer, RawFrame, RtStructure,
+    OverlayLayer, RawFrame, RtStructure, SourcePixelPlanesCharacteristics,
 };
 
 // ---------------------------------------------------------------------------
@@ -61,7 +61,13 @@ struct StructureMaskCache {
 struct StructureSliceCache {
     coronal_segments: Vec<Vec<([f32; 2], [f32; 2])>>,  // [y][segments in (x_mm, z_mm)]
     sagittal_segments: Vec<Vec<([f32; 2], [f32; 2])>>, // [x][segments in (y_mm, z_mm)]
-    voxel_count: Option<usize>,
+    voxel_mm3: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct StructureRasterSpec {
+    nz: usize,
+    dz: f32,
 }
 
 const DEFER_LARGE_ROI_VOXEL_THRESHOLD: usize = 2_000_000;
@@ -645,6 +651,7 @@ impl MprViewer {
                     plane,
                     self.cursor,
                     spacing,
+                    self.iop,
                     origin,
                     scale,
                     v_flip,
@@ -1184,6 +1191,7 @@ fn draw_structure_overlays(
     plane: Plane,
     cursor: Cursor3D,
     (dz, dy, dx): (f32, f32, f32),
+    target_iop: Option<[f32; 6]>,
     origin: Pos2,
     scale: f32,
     v_flip: bool,
@@ -1204,26 +1212,37 @@ fn draw_structure_overlays(
             continue;
         }
 
+        let use_cached_reslice = should_use_cached_reslice(
+            structure.source_planes.as_ref(),
+            target_iop,
+            dz,
+        );
+
         if matches!(plane, Plane::Coronal | Plane::Sagittal) {
-            if let Some(cache) = structure_masks {
-                if let Some(slice_cache) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
-                    draw_cached_resliced_boundary(
-                        painter,
-                        slice_cache,
-                        plane,
-                        cursor,
-                        origin,
-                        scale,
-                        v_flip,
-                        phys_h,
-                        structure.color,
-                    );
-                    continue;
+            if use_cached_reslice {
+                if let Some(cache) = structure_masks {
+                    if let Some(slice_cache) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
+                        draw_cached_resliced_boundary(
+                            painter,
+                            slice_cache,
+                            plane,
+                            cursor,
+                            origin,
+                            scale,
+                            v_flip,
+                            phys_h,
+                            structure.color,
+                        );
+                        continue;
+                    }
                 }
+                // Coronal/sagittal overlays are rendered only from the
+                // reconstructed cache in compatible geometry mode.
+                continue;
             }
-            // Coronal/sagittal overlays are intentionally rendered only from
-            // the reconstructed/re-sliced cache to avoid per-frame CPU spikes.
-            continue;
+
+            // HDSS / oblique source planes: render by direct geometric
+            // contour-plane intersections (no target-grid cache needed).
         }
 
         let polylines_mm = match plane {
@@ -1259,6 +1278,66 @@ fn draw_structure_overlays(
     }
 }
 
+fn should_use_cached_reslice(
+    source_planes: Option<&SourcePixelPlanesCharacteristics>,
+    target_iop: Option<[f32; 6]>,
+    _target_dz: f32,
+) -> bool {
+    let Some(src) = source_planes else {
+        // Legacy BRTO path: contours are assumed aligned with target volume.
+        return true;
+    };
+
+    // If orientation metadata is incomplete, prefer the cached volumetric path
+    // to preserve BRTO-like coronal/sagittal reslicing behavior.
+    let Some(src_iop) = src.image_orientation else {
+        return true;
+    };
+    let Some(dst_iop) = target_iop else {
+        return true;
+    };
+
+    let src_n = slice_normal_from_iop(src_iop);
+    let dst_n = slice_normal_from_iop(dst_iop);
+    let dot = (src_n[0] * dst_n[0] + src_n[1] * dst_n[1] + src_n[2] * dst_n[2]).abs();
+    if dot < 0.995 {
+        return false;
+    }
+
+    true
+}
+
+fn structure_raster_spec(
+    structure: Option<&RtStructure>,
+    target_spacing: (f32, f32, f32),
+    z_extent_mm: f32,
+) -> StructureRasterSpec {
+    let target_dz = target_spacing.0;
+    if target_dz <= 0.0 {
+        return StructureRasterSpec { nz: 0, dz: 0.0 };
+    }
+
+    let source_dz = structure
+        .and_then(|s| s.source_planes.as_ref())
+        .and_then(|sp| sp.slice_spacing)
+        .filter(|v| *v > 0.0);
+
+    let dz = source_dz.unwrap_or(target_dz);
+    let nz = (z_extent_mm / dz).ceil().max(1.0) as usize;
+    StructureRasterSpec { nz, dz }
+}
+
+#[inline]
+fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
+    let r = [iop[0], iop[1], iop[2]];
+    let c = [iop[3], iop[4], iop[5]];
+    [
+        r[1] * c[2] - r[2] * c[1],
+        r[2] * c[0] - r[0] * c[2],
+        r[0] * c[1] - r[1] * c[0],
+    ]
+}
+
 #[inline]
 fn map_plane_mm_to_screen(
     u_mm: f32,
@@ -1291,10 +1370,7 @@ impl MprViewer {
                             self.structure_volume_mm3.resize(index + 1, None);
                         }
                         if let Some(global_cache) = self.structure_masks.as_mut() {
-                            let voxel_mm3 = global_cache.spacing.0 * global_cache.spacing.1 * global_cache.spacing.2;
-                            if let Some(n) = cache.voxel_count {
-                                self.structure_volume_mm3[index] = Some(n as f32 * voxel_mm3);
-                            }
+                            self.structure_volume_mm3[index] = cache.voxel_mm3;
                             if index < global_cache.per_structure.len() {
                                 global_cache.per_structure[index] = Some(cache);
                             }
@@ -1388,6 +1464,15 @@ impl MprViewer {
 
         let mut auto_changed = false;
         for i in 0..self.structures.len() {
+            let cacheable = should_use_cached_reslice(
+                self.structures[i].source_planes.as_ref(),
+                self.iop,
+                spacing.0,
+            );
+            if !cacheable {
+                self.structure_deferred_large[i] = false;
+                continue;
+            }
             let est = estimate_structure_voxel_volume(&self.structures[i], spacing);
             let is_large = est > DEFER_LARGE_ROI_VOXEL_THRESHOLD;
             if self.structure_deferred_large[i] != is_large {
@@ -1414,6 +1499,15 @@ impl MprViewer {
         // Initial async warmup: do this only once, before any ROI cache exists.
         if !has_any_cached {
             for i in 0..self.structures.len() {
+                let cacheable = should_use_cached_reslice(
+                    self.structures[i].source_planes.as_ref(),
+                    self.iop,
+                    spacing.0,
+                );
+                if !cacheable {
+                    self.structure_auto_activate_pending[i] = false;
+                    continue;
+                }
                 if self.structure_deferred_large[i] && !self.structure_visibility_touched[i] {
                     self.structure_auto_activate_pending[i] = false;
                     continue;
@@ -1428,16 +1522,29 @@ impl MprViewer {
         }
 
         let generation = self.structure_build_generation;
+        let z_extent_mm = dims.0 as f32 * spacing.0;
         let missing_flags: Vec<bool> = self
             .structure_masks
             .as_ref()
             .map(|c| c.per_structure.iter().map(|e| e.is_none()).collect())
             .unwrap_or_else(|| vec![true; self.structures.len()]);
+        let raster_specs: Vec<StructureRasterSpec> = (0..self.structures.len())
+            .map(|i| structure_raster_spec(
+                self.structures.get(i),
+                spacing,
+                z_extent_mm,
+            ))
+            .collect();
         let build_flags: Vec<bool> = (0..self.structures.len())
             .map(|i| {
                 let requested = self.structure_auto_activate_pending.get(i).copied().unwrap_or(false)
                     || self.structures.get(i).map(|s| s.visible).unwrap_or(false);
-                requested && missing_flags.get(i).copied().unwrap_or(true)
+                let cacheable = should_use_cached_reslice(
+                    self.structures.get(i).and_then(|s| s.source_planes.as_ref()),
+                    self.iop,
+                    spacing.0,
+                );
+                cacheable && requested && missing_flags.get(i).copied().unwrap_or(true)
             })
             .collect();
         let total = build_flags.iter().filter(|&&b| b).count();
@@ -1457,6 +1564,7 @@ impl MprViewer {
             build_structure_slice_cache_with_progress(
                 &structures,
                 &build_flags,
+                &raster_specs,
                 dims,
                 spacing,
                 generation,
@@ -1470,13 +1578,14 @@ impl MprViewer {
 fn build_structure_slice_cache_with_progress(
     structures: &[RtStructure],
     build_flags: &[bool],
+    raster_specs: &[StructureRasterSpec],
     dims: (usize, usize, usize),
     spacing: (f32, f32, f32),
     generation: u64,
     tx: &mpsc::Sender<StructureBuildMsg>,
 ) {
-    let (nz, ny, nx) = dims;
-    let (dz, dy, dx) = spacing;
+    let (_nz, ny, nx) = dims;
+    let (_dz, dy, dx) = spacing;
     let total = structures.len();
     let done = Arc::new(AtomicUsize::new(0));
     let tx_progress = tx.clone();
@@ -1491,9 +1600,19 @@ fn build_structure_slice_cache_with_progress(
                     return;
                 }
 
+                let spec = raster_specs
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(StructureRasterSpec { nz: dims.0, dz: spacing.0 });
+                let nz = spec.nz;
+                let dz = spec.dz;
+                if nz == 0 || dz <= 0.0 || dx <= 0.0 || dy <= 0.0 {
+                    return;
+                }
+
                 let mut mask = vec![0u8; nz * ny * nx];
                 for contour in &structure.contours {
-                    if contour.len() < 3 || dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+                    if contour.len() < 3 {
                         continue;
                     }
                     let avg_z_mm = contour.iter().map(|p| p[2]).sum::<f32>() / contour.len() as f32;
@@ -1509,9 +1628,9 @@ fn build_structure_slice_cache_with_progress(
                 }
 
                 let slice_cache = StructureSliceCache {
-                    coronal_segments: build_coronal_segments(&mask, dims, spacing),
-                    sagittal_segments: build_sagittal_segments(&mask, dims, spacing),
-                    voxel_count: Some(mask.iter().filter(|&&v| v != 0).count()),
+                    coronal_segments: build_coronal_segments(&mask, (nz, ny, nx), (dz, dy, dx)),
+                    sagittal_segments: build_sagittal_segments(&mask, (nz, ny, nx), (dz, dy, dx)),
+                    voxel_mm3: Some(mask.iter().filter(|&&v| v != 0).count() as f32 * dz * dy * dx),
                 };
 
                 let _ = tx_local.send(StructureBuildMsg::RoiReady {
