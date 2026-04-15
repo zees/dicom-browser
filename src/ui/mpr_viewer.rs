@@ -4,6 +4,8 @@ use egui::{
 };
 
 use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use rayon::prelude::*;
 
 use crate::volume::{
     frame_to_color_image, windowing::hu_slice_to_color_image, Cursor3D, ImageVolume,
@@ -47,6 +49,37 @@ struct ViewportState {
     /// Receives the `ColorImage` produced by the background extraction task.
     /// The stale `tex` is kept visible until the new image arrives.
     pending: Option<mpsc::Receiver<egui::ColorImage>>,
+}
+
+struct StructureMaskCache {
+    dims: (usize, usize, usize), // (nz, ny, nx)
+    spacing: (f32, f32, f32),    // (dz, dy, dx)
+    per_structure: Vec<Option<StructureSliceCache>>,
+}
+
+#[derive(Clone)]
+struct StructureSliceCache {
+    coronal_segments: Vec<Vec<([f32; 2], [f32; 2])>>,  // [y][segments in (x_mm, z_mm)]
+    sagittal_segments: Vec<Vec<([f32; 2], [f32; 2])>>, // [x][segments in (y_mm, z_mm)]
+    voxel_count: Option<usize>,
+}
+
+const DEFER_LARGE_ROI_VOXEL_THRESHOLD: usize = 2_000_000;
+
+enum StructureBuildMsg {
+    Progress {
+        generation: u64,
+        done: usize,
+        total: usize,
+    },
+    RoiReady {
+        generation: u64,
+        index: usize,
+        cache: StructureSliceCache,
+    },
+    Done {
+        generation: u64,
+    },
 }
 
 impl ViewportState {
@@ -157,6 +190,15 @@ pub struct MprViewer {
     pub overlays: Vec<OverlayLayer>,
     /// RT structure contours (not yet rendered).
     pub structures: Vec<RtStructure>,
+    structure_masks: Option<StructureMaskCache>,
+    structure_masks_dirty: bool,
+    structure_masks_pending: Option<mpsc::Receiver<StructureBuildMsg>>,
+    structure_build_progress: Option<(usize, usize)>,
+    structure_build_generation: u64,
+    structure_visibility_touched: Vec<bool>,
+    structure_deferred_large: Vec<bool>,
+    structure_volume_mm3: Vec<Option<f32>>,
+    structure_auto_activate_pending: Vec<bool>,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -186,6 +228,15 @@ impl MprViewer {
             zoom:            1.0,
             overlays:    Vec::new(),
             structures:  Vec::new(),
+            structure_masks: None,
+            structure_masks_dirty: true,
+            structure_masks_pending: None,
+            structure_build_progress: None,
+            structure_build_generation: 0,
+            structure_visibility_touched: Vec::new(),
+            structure_deferred_large: Vec::new(),
+            structure_volume_mm3: Vec::new(),
+            structure_auto_activate_pending: Vec::new(),
             markers:     Vec::new(),
             patient_name: String::new(),
             patient_id:   String::new(),
@@ -237,9 +288,31 @@ impl MprViewer {
             volume.n_slices(),
         );
         self.volume = Some(Arc::new(volume));
+        self.invalidate_structure_cache();
         for vp in &mut self.viewports {
             vp.reset();
         }
+    }
+
+    pub fn set_structures(&mut self, structures: Vec<RtStructure>) {
+        self.structures = structures;
+        self.structure_visibility_touched = vec![false; self.structures.len()];
+        self.structure_deferred_large = vec![false; self.structures.len()];
+        self.structure_volume_mm3 = vec![None; self.structures.len()];
+        self.structure_auto_activate_pending = vec![false; self.structures.len()];
+        self.invalidate_structure_cache();
+    }
+
+    fn invalidate_structure_cache(&mut self) {
+        self.structure_masks = None;
+        self.request_structure_cache_rebuild();
+    }
+
+    fn request_structure_cache_rebuild(&mut self) {
+        self.structure_masks_dirty = true;
+        self.structure_masks_pending = None;
+        self.structure_build_progress = None;
+        self.structure_build_generation = self.structure_build_generation.wrapping_add(1);
     }
 
     pub fn frame_count(&self) -> usize {
@@ -390,6 +463,8 @@ impl MprViewer {
             return;
         }
 
+        self.poll_structure_cache_build(ui.ctx());
+
         // ── Layout ────────────────────────────────────────────────────────────
         //
         //   ┌──────────────┬──────────────┐
@@ -488,6 +563,10 @@ impl MprViewer {
             .map(|v| v.spacing)
             .unwrap_or((1.0, 1.0, 1.0));
 
+        if let Some((nz, ny, nx)) = vol_dims {
+            self.ensure_structure_masks((nz, ny, nx), spacing, ui.ctx());
+        }
+
         // ── Ctrl + scroll → zoom all viewports ───────────────────────────────
         // Disable egui's built-in Ctrl+scroll zoom so we can handle it here;
         // otherwise egui consumes the event and smooth_scroll_delta stays zero.
@@ -526,6 +605,7 @@ impl MprViewer {
             let rect  = vp_rects[vp_idx];
             let plane = self.viewports[vp_idx].plane;
             let tex_id = self.viewports[vp_idx].tex.as_ref().map(|t| t.id());
+            let mut plane_transform: Option<(f32, f32, f32, bool, Pos2)> = None;
 
             // ── Render ───────────────────────────────────────────────────────
             let painter = ui.painter().with_clip_rect(rect);
@@ -542,6 +622,7 @@ impl MprViewer {
                     let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
                     let pv_mm  = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
                     let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+                    plane_transform = Some((phys_w, phys_h, scale, v_flip, origin));
                     let img_rect = Rect::from_min_size(
                         origin,
                         Vec2::new(phys_w * scale, phys_h * scale),
@@ -553,6 +634,22 @@ impl MprViewer {
                     };
                     painter.image(tid, img_rect, uv_rect, Color32::WHITE);
                 }
+            }
+
+            // RT structures (contours) projected onto the current plane.
+            if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
+                draw_structure_overlays(
+                    &painter,
+                    &self.structures,
+                    self.structure_masks.as_ref(),
+                    plane,
+                    self.cursor,
+                    spacing,
+                    origin,
+                    scale,
+                    v_flip,
+                    phys_h,
+                );
             }
 
             // Crosshair — always at viewport centre.
@@ -616,40 +713,32 @@ impl MprViewer {
             }
 
             // ── Marker dots ──────────────────────────────────────────────────
-            if let Some((nz, ny, nx)) = vol_dims {
+            if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
                 let (dz, dy, dx) = spacing;
-                let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
-                if phys_w > 0.0 && phys_h > 0.0 {
-                    let scale  = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
-                    let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
-                    let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(self.cursor, plane, spacing);
-                    let pv_mm = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
-                    let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
-                    for marker in &self.markers {
-                        let (mu_mm, mv_mm_raw, on_slice) = match plane {
-                            Plane::Axial => (
-                                marker.x_mm, marker.y_mm,
-                                (marker.z_mm / dz).round() as usize == self.cursor.axial_index(),
-                            ),
-                            Plane::Coronal => (
-                                marker.x_mm, marker.z_mm,
-                                (marker.y_mm / dy).round() as usize == self.cursor.coronal_index(),
-                            ),
-                            Plane::Sagittal => (
-                                marker.y_mm, marker.z_mm,
-                                (marker.x_mm / dx).round() as usize == self.cursor.sagittal_index(),
-                            ),
-                        };
-                        let mv_mm = if v_flip { phys_h - mv_mm_raw } else { mv_mm_raw };
-                        if on_slice {
-                            let sx = origin.x + mu_mm * scale;
-                            let sy = origin.y + mv_mm * scale;
-                            painter.circle_stroke(
-                                Pos2::new(sx, sy),
-                                5.0,
-                                Stroke::new(1.5, Color32::from_rgb(255, 80, 80)),
-                            );
-                        }
+                for marker in &self.markers {
+                    let (mu_mm, mv_mm_raw, on_slice) = match plane {
+                        Plane::Axial => (
+                            marker.x_mm, marker.y_mm,
+                            (marker.z_mm / dz).round() as usize == self.cursor.axial_index(),
+                        ),
+                        Plane::Coronal => (
+                            marker.x_mm, marker.z_mm,
+                            (marker.y_mm / dy).round() as usize == self.cursor.coronal_index(),
+                        ),
+                        Plane::Sagittal => (
+                            marker.y_mm, marker.z_mm,
+                            (marker.x_mm / dx).round() as usize == self.cursor.sagittal_index(),
+                        ),
+                    };
+                    let mv_mm = if v_flip { phys_h - mv_mm_raw } else { mv_mm_raw };
+                    if on_slice {
+                        let sx = origin.x + mu_mm * scale;
+                        let sy = origin.y + mv_mm * scale;
+                        painter.circle_stroke(
+                            Pos2::new(sx, sy),
+                            5.0,
+                            Stroke::new(1.5, Color32::from_rgb(255, 80, 80)),
+                        );
                     }
                 }
             }
@@ -718,13 +807,7 @@ impl MprViewer {
                 {
                     let (dz, dy, dx) = spacing;
                     if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                        let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
-                        let scale = fit_scale_phys(phys_w, phys_h, rect) * self.zoom;
-                        if scale > 0.0 {
-                            let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
-                            let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(self.cursor, plane, spacing);
-                            let pv_mm  = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
-                            let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+                        if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
                             let u_mm = (pos.x - origin.x) / scale;
                             // For flipped planes the image v runs bottom→top, so
                             // invert v_mm before converting to a Z voxel index.
@@ -804,6 +887,84 @@ impl MprViewer {
                             ui.end_row();
                         }
                     });
+                child.separator();
+            }
+
+            if !self.structures.is_empty() {
+                child.label(RichText::new("ROIs").small().color(Color32::from_gray(180)));
+                let avail_h = child.available_rect_before_wrap().height().min(140.0);
+                let mut any_changed = false;
+                egui::ScrollArea::vertical()
+                    .max_height(avail_h)
+                    .id_salt("roi_list_scroll")
+                    .show(&mut child, |ui| {
+                        egui::Grid::new("roi_rows")
+                            .num_columns(5)
+                            .spacing([6.0, 2.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(" ").small().color(Color32::from_gray(110)));
+                                ui.label(RichText::new(" ").small().color(Color32::from_gray(110)));
+                                ui.label(RichText::new("Name").small().color(Color32::from_gray(110)));
+                                ui.label(RichText::new("Type").small().color(Color32::from_gray(110)));
+                                ui.label(RichText::new("Volume (cm^3)").small().color(Color32::from_gray(110)));
+                                ui.end_row();
+
+                                for (i, roi) in self.structures.iter_mut().enumerate() {
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                                    ui.painter().rect_filled(rect, 1.0, roi.color);
+
+                                    let mut vis = roi.visible;
+                                    if ui.checkbox(&mut vis, "").changed() {
+                                        roi.visible = vis;
+                                        if let Some(touched) = self.structure_visibility_touched.get_mut(i) {
+                                            *touched = true;
+                                        }
+                                        any_changed = true;
+                                    }
+
+                                    ui.label(RichText::new(&roi.name).small());
+
+                                    let mut type_text = if roi.interpreted_type.is_empty() {
+                                        "(n/a)".to_owned()
+                                    } else {
+                                        roi.interpreted_type.clone()
+                                    };
+                                    if self.structure_deferred_large.get(i).copied().unwrap_or(false) && !roi.visible {
+                                        type_text.push_str(" [deferred]");
+                                    }
+                                    ui.label(RichText::new(type_text).small().color(Color32::from_gray(140)));
+
+                                    let vol_text = match self.structure_volume_mm3.get(i).and_then(|v| *v) {
+                                        Some(v) => format!("{:.2}", v / 1000.0),
+                                        None if self.structure_deferred_large.get(i).copied().unwrap_or(false) && !roi.visible => "deferred".to_owned(),
+                                        None => "-".to_owned(),
+                                    };
+                                    ui.label(RichText::new(vol_text).small().color(Color32::from_gray(140)));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if any_changed {
+                    self.request_structure_cache_rebuild();
+                }
+                child.separator();
+            }
+
+            if let Some((done, total)) = self.structure_build_progress {
+                if total > 0 {
+                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                    child.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!("Preparing contour cache… ROI {done} / {total}"))
+                            .animate(done < total),
+                    );
+                } else {
+                    child.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(RichText::new("Preparing contour cache…").small().weak());
+                    });
+                }
                 child.separator();
             }
 
@@ -1014,4 +1175,559 @@ fn in_plane_cursor_mm(
         Plane::Coronal  => (cursor.x * dx, cursor.z * dz),
         Plane::Sagittal => (cursor.y * dy, cursor.z * dz),
     }
+}
+
+fn draw_structure_overlays(
+    painter: &egui::Painter,
+    structures: &[RtStructure],
+    structure_masks: Option<&StructureMaskCache>,
+    plane: Plane,
+    cursor: Cursor3D,
+    (dz, dy, dx): (f32, f32, f32),
+    origin: Pos2,
+    scale: f32,
+    v_flip: bool,
+    phys_h: f32,
+) {
+    if structures.is_empty() {
+        return;
+    }
+
+    let (slice_mm, tolerance_mm) = match plane {
+        Plane::Axial => (cursor.z * dz, dz.max(0.5)),
+        Plane::Coronal => (cursor.y * dy, dy.max(0.5)),
+        Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
+    };
+
+    for (si, structure) in structures.iter().enumerate() {
+        if !structure.visible {
+            continue;
+        }
+
+        if matches!(plane, Plane::Coronal | Plane::Sagittal) {
+            if let Some(cache) = structure_masks {
+                if let Some(slice_cache) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
+                    draw_cached_resliced_boundary(
+                        painter,
+                        slice_cache,
+                        plane,
+                        cursor,
+                        origin,
+                        scale,
+                        v_flip,
+                        phys_h,
+                        structure.color,
+                    );
+                    continue;
+                }
+            }
+            // Coronal/sagittal overlays are intentionally rendered only from
+            // the reconstructed/re-sliced cache to avoid per-frame CPU spikes.
+            continue;
+        }
+
+        let polylines_mm = match plane {
+            Plane::Axial => structure.intersect_axial(slice_mm, tolerance_mm),
+            Plane::Coronal => structure.intersect_coronal(slice_mm, tolerance_mm),
+            Plane::Sagittal => structure.intersect_sagittal(slice_mm, tolerance_mm),
+        };
+
+        for poly in polylines_mm {
+            if poly.len() >= 2 {
+                let mut screen_pts = Vec::with_capacity(poly.len() + 1);
+                for [u_mm, v_mm_raw] in &poly {
+                    screen_pts.push(map_plane_mm_to_screen(
+                        *u_mm,
+                        *v_mm_raw,
+                        origin,
+                        scale,
+                        v_flip,
+                        phys_h,
+                    ));
+                }
+                if screen_pts.first() != screen_pts.last() {
+                    if let Some(first) = screen_pts.first().copied() {
+                        screen_pts.push(first);
+                    }
+                }
+                painter.add(egui::Shape::line(
+                    screen_pts,
+                    Stroke::new(1.5, structure.color),
+                ));
+            }
+        }
+    }
+}
+
+#[inline]
+fn map_plane_mm_to_screen(
+    u_mm: f32,
+    v_mm_raw: f32,
+    origin: Pos2,
+    scale: f32,
+    v_flip: bool,
+    phys_h: f32,
+) -> Pos2 {
+    let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
+    Pos2::new(origin.x + u_mm * scale, origin.y + v_mm * scale)
+}
+
+impl MprViewer {
+    fn poll_structure_cache_build(&mut self, ctx: &egui::Context) {
+        let mut completed = false;
+
+        if let Some(rx) = &self.structure_masks_pending {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    StructureBuildMsg::Progress { generation, done, total }
+                        if generation == self.structure_build_generation =>
+                    {
+                        self.structure_build_progress = Some((done, total));
+                    }
+                    StructureBuildMsg::RoiReady { generation, index, cache }
+                        if generation == self.structure_build_generation =>
+                    {
+                        if self.structure_volume_mm3.len() <= index {
+                            self.structure_volume_mm3.resize(index + 1, None);
+                        }
+                        if let Some(global_cache) = self.structure_masks.as_mut() {
+                            let voxel_mm3 = global_cache.spacing.0 * global_cache.spacing.1 * global_cache.spacing.2;
+                            if let Some(n) = cache.voxel_count {
+                                self.structure_volume_mm3[index] = Some(n as f32 * voxel_mm3);
+                            }
+                            if index < global_cache.per_structure.len() {
+                                global_cache.per_structure[index] = Some(cache);
+                            }
+                        }
+                        if self.structure_auto_activate_pending.get(index).copied().unwrap_or(false)
+                            && !self.structure_visibility_touched.get(index).copied().unwrap_or(false)
+                        {
+                            if let Some(roi) = self.structures.get_mut(index) {
+                                roi.visible = true;
+                            }
+                            if let Some(flag) = self.structure_auto_activate_pending.get_mut(index) {
+                                *flag = false;
+                            }
+                        }
+                    }
+                    StructureBuildMsg::Done { generation }
+                        if generation == self.structure_build_generation =>
+                    {
+                        completed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if completed {
+            self.structure_masks_pending = None;
+            self.structure_build_progress = None;
+            self.structure_masks_dirty = false;
+        }
+    }
+
+    fn ensure_structure_masks(
+        &mut self,
+        dims: (usize, usize, usize),
+        spacing: (f32, f32, f32),
+        ctx: &egui::Context,
+    ) {
+        if !self.structure_masks_dirty {
+            if let Some(cache) = self.structure_masks.as_ref() {
+                if cache.dims == dims && cache.spacing == spacing {
+                    return;
+                }
+            }
+        }
+
+        if self.structure_masks_pending.is_some() {
+            return;
+        }
+
+        if self.structures.is_empty() {
+            self.structure_masks = Some(StructureMaskCache {
+                dims,
+                spacing,
+                per_structure: Vec::new(),
+            });
+            self.structure_masks_dirty = false;
+            self.structure_build_progress = None;
+            return;
+        }
+
+        if self.structure_visibility_touched.len() != self.structures.len() {
+            self.structure_visibility_touched = vec![false; self.structures.len()];
+        }
+        if self.structure_deferred_large.len() != self.structures.len() {
+            self.structure_deferred_large = vec![false; self.structures.len()];
+        }
+        if self.structure_auto_activate_pending.len() != self.structures.len() {
+            self.structure_auto_activate_pending = vec![false; self.structures.len()];
+        }
+        if self.structure_volume_mm3.len() != self.structures.len() {
+            self.structure_volume_mm3 = vec![None; self.structures.len()];
+        }
+
+        if let Some(cache) = self.structure_masks.as_ref() {
+            if cache.dims != dims || cache.spacing != spacing {
+                self.structure_masks = None;
+                self.structure_volume_mm3 = vec![None; self.structures.len()];
+            }
+        }
+
+        if self.structure_masks.is_none() {
+            self.structure_masks = Some(StructureMaskCache {
+                dims,
+                spacing,
+                per_structure: vec![None; self.structures.len()],
+            });
+        }
+
+        let mut auto_changed = false;
+        for i in 0..self.structures.len() {
+            let est = estimate_structure_voxel_volume(&self.structures[i], spacing);
+            let is_large = est > DEFER_LARGE_ROI_VOXEL_THRESHOLD;
+            if self.structure_deferred_large[i] != is_large {
+                self.structure_deferred_large[i] = is_large;
+            }
+            if is_large
+                && !self.structure_visibility_touched[i]
+                && self.structures[i].visible
+            {
+                self.structures[i].visible = false;
+                auto_changed = true;
+            }
+        }
+        if auto_changed {
+            self.structure_masks_dirty = true;
+        }
+
+        let has_any_cached = self
+            .structure_masks
+            .as_ref()
+            .map(|c| c.per_structure.iter().any(|e| e.is_some()))
+            .unwrap_or(false);
+
+        // Initial async warmup: do this only once, before any ROI cache exists.
+        if !has_any_cached {
+            for i in 0..self.structures.len() {
+                if self.structure_deferred_large[i] && !self.structure_visibility_touched[i] {
+                    self.structure_auto_activate_pending[i] = false;
+                    continue;
+                }
+                if !self.structure_visibility_touched[i] {
+                    self.structure_auto_activate_pending[i] = true;
+                    if self.structures[i].visible {
+                        self.structures[i].visible = false;
+                    }
+                }
+            }
+        }
+
+        let generation = self.structure_build_generation;
+        let missing_flags: Vec<bool> = self
+            .structure_masks
+            .as_ref()
+            .map(|c| c.per_structure.iter().map(|e| e.is_none()).collect())
+            .unwrap_or_else(|| vec![true; self.structures.len()]);
+        let build_flags: Vec<bool> = (0..self.structures.len())
+            .map(|i| {
+                let requested = self.structure_auto_activate_pending.get(i).copied().unwrap_or(false)
+                    || self.structures.get(i).map(|s| s.visible).unwrap_or(false);
+                requested && missing_flags.get(i).copied().unwrap_or(true)
+            })
+            .collect();
+        let total = build_flags.iter().filter(|&&b| b).count();
+        if total == 0 {
+            self.structure_masks_dirty = false;
+            self.structure_build_progress = None;
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<StructureBuildMsg>();
+        let structures = self.structures.clone();
+        self.structure_masks_pending = Some(rx);
+        self.structure_build_progress = Some((0, total));
+        self.structure_masks_dirty = false;
+        ctx.request_repaint();
+
+        std::thread::spawn(move || {
+            build_structure_slice_cache_with_progress(
+                &structures,
+                &build_flags,
+                dims,
+                spacing,
+                generation,
+                &tx,
+            );
+            let _ = tx.send(StructureBuildMsg::Done { generation });
+        });
+    }
+}
+
+fn build_structure_slice_cache_with_progress(
+    structures: &[RtStructure],
+    build_flags: &[bool],
+    dims: (usize, usize, usize),
+    spacing: (f32, f32, f32),
+    generation: u64,
+    tx: &mpsc::Sender<StructureBuildMsg>,
+) {
+    let (nz, ny, nx) = dims;
+    let (dz, dy, dx) = spacing;
+    let total = structures.len();
+    let done = Arc::new(AtomicUsize::new(0));
+    let tx_progress = tx.clone();
+
+    let _: Vec<()> = structures
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || tx_progress.clone(),
+            |tx_local, (idx, structure)| {
+                if !build_flags.get(idx).copied().unwrap_or(false) {
+                    return;
+                }
+
+                let mut mask = vec![0u8; nz * ny * nx];
+                for contour in &structure.contours {
+                    if contour.len() < 3 || dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+                        continue;
+                    }
+                    let avg_z_mm = contour.iter().map(|p| p[2]).sum::<f32>() / contour.len() as f32;
+                    let zi = (avg_z_mm / dz).round() as isize;
+                    if zi < 0 || zi >= nz as isize {
+                        continue;
+                    }
+                    let poly_xy: Vec<(f32, f32)> = contour
+                        .iter()
+                        .map(|p| (p[0] / dx, p[1] / dy))
+                        .collect();
+                    rasterize_polygon_slice(&mut mask, nx, ny, zi as usize, &poly_xy);
+                }
+
+                let slice_cache = StructureSliceCache {
+                    coronal_segments: build_coronal_segments(&mask, dims, spacing),
+                    sagittal_segments: build_sagittal_segments(&mask, dims, spacing),
+                    voxel_count: Some(mask.iter().filter(|&&v| v != 0).count()),
+                };
+
+                let _ = tx_local.send(StructureBuildMsg::RoiReady {
+                    generation,
+                    index: idx,
+                    cache: slice_cache,
+                });
+
+                let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx_local.send(StructureBuildMsg::Progress {
+                    generation,
+                    done: completed,
+                    total,
+                });
+            },
+        )
+        .collect();
+}
+
+fn estimate_structure_voxel_volume(structure: &RtStructure, (dz, dy, dx): (f32, f32, f32)) -> usize {
+    if structure.contours.is_empty() || dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return 0;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+
+    for contour in &structure.contours {
+        for p in contour {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+            min_z = min_z.min(p[2]);
+            max_z = max_z.max(p[2]);
+        }
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite() {
+        return 0;
+    }
+
+    let sx = ((max_x - min_x) / dx).abs().ceil().max(1.0) as usize;
+    let sy = ((max_y - min_y) / dy).abs().ceil().max(1.0) as usize;
+    let sz = ((max_z - min_z) / dz).abs().ceil().max(1.0) as usize;
+    sx.saturating_mul(sy).saturating_mul(sz)
+}
+
+fn rasterize_polygon_slice(mask: &mut [u8], nx: usize, ny: usize, z: usize, poly: &[(f32, f32)]) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in poly {
+        min_x = min_x.min(*x);
+        max_x = max_x.max(*x);
+        min_y = min_y.min(*y);
+        max_y = max_y.max(*y);
+    }
+
+    let x0 = min_x.floor().max(0.0) as usize;
+    let x1 = max_x.ceil().max(0.0).min((nx.saturating_sub(1)) as f32) as usize;
+    let y0 = min_y.floor().max(0.0) as usize;
+    let y1 = max_y.ceil().max(0.0).min((ny.saturating_sub(1)) as f32) as usize;
+
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if point_in_polygon(x as f32 + 0.5, y as f32 + 0.5, poly) {
+                let idx = voxel_idx(z, y, x, ny, nx);
+                if let Some(v) = mask.get_mut(idx) {
+                    *v = 1;
+                }
+            }
+        }
+    }
+}
+
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let crosses = (yi > py) != (yj > py);
+        if crosses {
+            let denom = (yj - yi).abs().max(1e-6);
+            let x_int = (xj - xi) * (py - yi) / denom + xi;
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn draw_cached_resliced_boundary(
+    painter: &egui::Painter,
+    cache: &StructureSliceCache,
+    plane: Plane,
+    cursor: Cursor3D,
+    origin: Pos2,
+    scale: f32,
+    v_flip: bool,
+    phys_h: f32,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.25, color);
+
+    let segments = match plane {
+        Plane::Coronal => cache
+            .coronal_segments
+            .get(cursor.coronal_index())
+            .map(|s| s.as_slice())
+            .unwrap_or(&[]),
+        Plane::Sagittal => cache
+            .sagittal_segments
+            .get(cursor.sagittal_index())
+            .map(|s| s.as_slice())
+            .unwrap_or(&[]),
+        Plane::Axial => &[],
+    };
+
+    for (a, b) in segments {
+        painter.line_segment(
+            [
+                map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h),
+                map_plane_mm_to_screen(b[0], b[1], origin, scale, v_flip, phys_h),
+            ],
+            stroke,
+        );
+    }
+}
+
+fn build_coronal_segments(
+    mask: &[u8],
+    (nz, ny, nx): (usize, usize, usize),
+    (dz, _dy, dx): (f32, f32, f32),
+) -> Vec<Vec<([f32; 2], [f32; 2])>> {
+    let mut out = vec![Vec::new(); ny];
+    for (yi, segs) in out.iter_mut().enumerate() {
+        for z in 0..nz {
+            for x in 0..nx {
+                if !mask_is_set(mask, z, yi, x, ny, nx) {
+                    continue;
+                }
+                let u0 = x as f32 * dx;
+                let u1 = (x + 1) as f32 * dx;
+                let v0 = z as f32 * dz;
+                let v1 = (z + 1) as f32 * dz;
+
+                if z == 0 || !mask_is_set(mask, z - 1, yi, x, ny, nx) {
+                    segs.push(([u0, v0], [u1, v0]));
+                }
+                if z + 1 >= nz || !mask_is_set(mask, z + 1, yi, x, ny, nx) {
+                    segs.push(([u0, v1], [u1, v1]));
+                }
+                if x == 0 || !mask_is_set(mask, z, yi, x - 1, ny, nx) {
+                    segs.push(([u0, v0], [u0, v1]));
+                }
+                if x + 1 >= nx || !mask_is_set(mask, z, yi, x + 1, ny, nx) {
+                    segs.push(([u1, v0], [u1, v1]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_sagittal_segments(
+    mask: &[u8],
+    (nz, ny, nx): (usize, usize, usize),
+    (dz, dy, _dx): (f32, f32, f32),
+) -> Vec<Vec<([f32; 2], [f32; 2])>> {
+    let mut out = vec![Vec::new(); nx];
+    for (xi, segs) in out.iter_mut().enumerate() {
+        for z in 0..nz {
+            for y in 0..ny {
+                if !mask_is_set(mask, z, y, xi, ny, nx) {
+                    continue;
+                }
+                let u0 = y as f32 * dy;
+                let u1 = (y + 1) as f32 * dy;
+                let v0 = z as f32 * dz;
+                let v1 = (z + 1) as f32 * dz;
+
+                if z == 0 || !mask_is_set(mask, z - 1, y, xi, ny, nx) {
+                    segs.push(([u0, v0], [u1, v0]));
+                }
+                if z + 1 >= nz || !mask_is_set(mask, z + 1, y, xi, ny, nx) {
+                    segs.push(([u0, v1], [u1, v1]));
+                }
+                if y == 0 || !mask_is_set(mask, z, y - 1, xi, ny, nx) {
+                    segs.push(([u0, v0], [u0, v1]));
+                }
+                if y + 1 >= ny || !mask_is_set(mask, z, y + 1, xi, ny, nx) {
+                    segs.push(([u1, v0], [u1, v1]));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn voxel_idx(z: usize, y: usize, x: usize, ny: usize, nx: usize) -> usize {
+    z * ny * nx + y * nx + x
+}
+
+#[inline]
+fn mask_is_set(mask: &[u8], z: usize, y: usize, x: usize, ny: usize, nx: usize) -> bool {
+    mask.get(voxel_idx(z, y, x, ny, nx)).copied().unwrap_or(0) != 0
 }

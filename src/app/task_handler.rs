@@ -252,6 +252,13 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::RtStructContoursReady { tab_idx, structures } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.set_structures(structures);
+                        }
+                    }
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)

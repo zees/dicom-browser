@@ -10,8 +10,10 @@ use egui::Color32;
 /// independent of the image voxel grid.  At render time the MPR viewer
 /// intersects each contour with the current plane and draws the resulting
 /// 2-D polyline using egui's painter API.
+#[derive(Clone)]
 pub struct RtStructure {
     pub name:    String,
+    pub interpreted_type: String,
     pub color:   Color32,
     pub visible: bool,
     /// One entry per DICOM ContourSequence item (typically one per slice).

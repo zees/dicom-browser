@@ -11,19 +11,19 @@ use crate::volume::{compute_auto_window, RawFrame};
 use super::types::TaskResult;
 
 
-struct InstanceResult {
-    instance_number: i32,
-    frames: Vec<RawFrame>,
+pub(super) struct InstanceResult {
+    pub instance_number: i32,
+    pub frames: Vec<RawFrame>,
     /// Pre-extracted window center/width from the DICOM header, if present.
-    window: Option<(f64, f64)>,
+    pub window: Option<(f64, f64)>,
     /// Physical voxel spacing in mm: (slice_distance, row_spacing, col_spacing).
-    spacing_mm: Option<(f32, f32, f32)>,
+    pub spacing_mm: Option<(f32, f32, f32)>,
     /// ImageOrientationPatient (0020,0037): six direction cosines.
-    iop: Option<[f32; 6]>,
+    pub iop: Option<[f32; 6]>,
 }
 
 /// Decode all frames from an in-memory DICOM object.
-fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
+pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
 
     if obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
         return Err("This series has no pixel data.".to_owned());

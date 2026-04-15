@@ -2,7 +2,7 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::volume::{ImageVolume, RawFrame};
+use crate::volume::{ImageVolume, RawFrame, RtStructure};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
@@ -103,6 +103,11 @@ pub(super) enum TaskResult {
     MprVolumeReady {
         tab_idx: usize,
         volume:  ImageVolume,
+    },
+    /// Parsed RTSTRUCT contours, converted into MPR-local millimetres.
+    RtStructContoursReady {
+        tab_idx: usize,
+        structures: Vec<RtStructure>,
     },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {

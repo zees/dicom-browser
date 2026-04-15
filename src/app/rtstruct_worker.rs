@@ -1,0 +1,569 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, mpsc};
+
+use dicom_core::{Tag, value::Value as DicomValue};
+use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
+use egui::Color32;
+
+use crate::backend::DicomBackend;
+use crate::volume::RtStructure;
+
+use super::series_worker::decode_instance;
+use super::types::TaskResult;
+
+const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
+const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
+const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
+const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);
+const TAG_STRUCTURE_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
+const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
+const TAG_ROI_NAME: Tag = Tag(0x3006, 0x0026);
+const TAG_ROI_DISPLAY_COLOR: Tag = Tag(0x3006, 0x002A);
+const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
+const TAG_RT_ROI_OBSERVATIONS_SEQ: Tag = Tag(0x3006, 0x0080);
+const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
+const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
+const TAG_REF_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
+const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
+const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
+const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+
+#[derive(Clone)]
+struct ReferencedImage {
+    sop_instance_uid: String,
+    sop_class_uid: String,
+    study_instance_uid: String,
+    series_instance_uid: String,
+}
+
+struct ParsedContour {
+    ref_sop_instance_uid: String,
+    points_patient_mm: Vec<[f32; 3]>,
+}
+
+struct ParsedStructure {
+    name: String,
+    interpreted_type: String,
+    color: Color32,
+    contours: Vec<ParsedContour>,
+}
+
+struct ParsedRtStruct {
+    referenced_images: Vec<ReferencedImage>,
+    structures: Vec<ParsedStructure>,
+}
+
+pub(super) fn load_rtstruct_into_mpr(
+    backend: Arc<dyn DicomBackend>,
+    rtstruct_study_uid: String,
+    rtstruct_series_uid: String,
+    rtstruct_sop_uid: String,
+    rtstruct_sop_class_uid: String,
+    tab_idx: usize,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let rt_obj = match backend.get_instance_object(
+        &rtstruct_study_uid,
+        &rtstruct_series_uid,
+        &rtstruct_sop_uid,
+        &rtstruct_sop_class_uid,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = tx.send(TaskResult::SeriesViewerError {
+                tab_idx,
+                error: format!("Could not retrieve RT Structure Set: {e}"),
+            });
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    let parsed = parse_rtstruct(&rt_obj);
+    if parsed.referenced_images.is_empty() {
+        let _ = tx.send(TaskResult::SeriesViewerError {
+            tab_idx,
+            error: "RT Structure Set has no referenced images.".to_owned(),
+        });
+        ctx.request_repaint();
+        return;
+    }
+
+    let total_instances = parsed.referenced_images.len();
+    let mut total_frames = 0usize;
+    let mut retrieved = 0usize;
+    let mut wl_sent = false;
+    let mut spacing_sent = false;
+    let mut iop_sent = false;
+    let mut iop_for_origin: Option<[f32; 6]> = None;
+    let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
+
+    for (fallback_order, img_ref) in parsed.referenced_images.iter().enumerate() {
+        let study_uid = if img_ref.study_instance_uid.is_empty() {
+            rtstruct_study_uid.as_str()
+        } else {
+            img_ref.study_instance_uid.as_str()
+        };
+
+        if img_ref.series_instance_uid.is_empty() {
+            let _ = tx.send(TaskResult::SeriesViewerError {
+                tab_idx,
+                error: format!(
+                    "Missing referenced SeriesInstanceUID for SOP {}",
+                    img_ref.sop_instance_uid
+                ),
+            });
+            ctx.request_repaint();
+            return;
+        }
+
+        let img_obj = match backend.get_instance_object(
+            study_uid,
+            &img_ref.series_instance_uid,
+            &img_ref.sop_instance_uid,
+            &img_ref.sop_class_uid,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: format!(
+                        "Could not retrieve referenced image {}: {e}",
+                        img_ref.sop_instance_uid
+                    ),
+                });
+                ctx.request_repaint();
+                return;
+            }
+        };
+
+        let decoded = match decode_instance(img_obj) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: format!(
+                        "Could not decode referenced image {}: {e}",
+                        img_ref.sop_instance_uid
+                    ),
+                });
+                ctx.request_repaint();
+                return;
+            }
+        };
+
+        if !wl_sent {
+            if let Some((wc, ww)) = decoded.window {
+                let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
+                wl_sent = true;
+            }
+        }
+        if !spacing_sent {
+            if let Some(spacing_mm) = decoded.spacing_mm {
+                let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm });
+                spacing_sent = true;
+            }
+        }
+        if !iop_sent {
+            if let Some(iop) = decoded.iop {
+                let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
+                iop_for_origin = Some(iop);
+                iop_sent = true;
+            }
+        }
+
+        if let Some(pos) = first_gray_image_position(&decoded.frames) {
+            ref_image_positions.insert(img_ref.sop_instance_uid.clone(), pos);
+        }
+
+        let instance_order = if decoded.instance_number > 0 {
+            decoded.instance_number as usize
+        } else {
+            fallback_order
+        };
+
+        for (frame_in_instance, frame) in decoded.frames.into_iter().enumerate() {
+            total_frames += 1;
+            let _ = tx.send(TaskResult::SeriesViewerFrame {
+                tab_idx,
+                instance_order,
+                frame_in_instance,
+                frame,
+            });
+        }
+
+        retrieved += 1;
+        let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
+            tab_idx,
+            retrieved,
+            total: total_instances,
+        });
+        ctx.request_repaint();
+    }
+
+    if total_frames == 0 {
+        let _ = tx.send(TaskResult::SeriesViewerError {
+            tab_idx,
+            error: "Referenced image set contains no decodable frames.".to_owned(),
+        });
+        ctx.request_repaint();
+        return;
+    }
+
+    let origin_mm = choose_origin_mm(&parsed.referenced_images, &ref_image_positions, iop_for_origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let structures = materialize_structures(parsed.structures, &ref_image_positions, origin_mm);
+
+    let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures });
+    let _ = tx.send(TaskResult::SeriesViewerTotal {
+        tab_idx,
+        total: total_frames,
+    });
+    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    ctx.request_repaint();
+}
+
+fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
+    let referenced_images = parse_referenced_images(obj);
+    let roi_name_map = parse_roi_name_map(obj);
+    let roi_type_map = parse_roi_type_map(obj);
+    let structures = parse_structures(obj, &roi_name_map, &roi_type_map);
+
+    ParsedRtStruct {
+        referenced_images,
+        structures,
+    }
+}
+
+fn parse_referenced_images(obj: &DefaultDicomObject) -> Vec<ReferencedImage> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let Ok(fof_elem) = obj.element(TAG_REF_FRAME_OF_REF_SEQ) else {
+        return out;
+    };
+    let DicomValue::Sequence(fof_seq) = fof_elem.value() else {
+        return out;
+    };
+
+    for fof_item in fof_seq.items() {
+        let Ok(study_elem) = fof_item.element(TAG_RT_REF_STUDY_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(study_seq) = study_elem.value() else {
+            continue;
+        };
+
+        for study_item in study_seq.items() {
+            let study_instance_uid = prim_str(study_item, TAG_REF_SOP_INSTANCE_UID);
+
+            let Ok(series_elem) = study_item.element(TAG_RT_REF_SERIES_SEQ) else {
+                continue;
+            };
+            let DicomValue::Sequence(series_seq) = series_elem.value() else {
+                continue;
+            };
+
+            for series_item in series_seq.items() {
+                let series_instance_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID);
+
+                let Ok(contour_img_elem) = series_item.element(TAG_CONTOUR_IMAGE_SEQ) else {
+                    continue;
+                };
+                let DicomValue::Sequence(contour_img_seq) = contour_img_elem.value() else {
+                    continue;
+                };
+
+                for img_item in contour_img_seq.items() {
+                    let sop_instance_uid = prim_str(img_item, TAG_REF_SOP_INSTANCE_UID);
+                    if sop_instance_uid.is_empty() || !seen.insert(sop_instance_uid.clone()) {
+                        continue;
+                    }
+                    let sop_class_uid = prim_str(img_item, TAG_REF_SOP_CLASS_UID);
+                    out.push(ReferencedImage {
+                        sop_instance_uid,
+                        sop_class_uid,
+                        study_instance_uid: study_instance_uid.clone(),
+                        series_instance_uid: series_instance_uid.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_roi_name_map(obj: &DefaultDicomObject) -> HashMap<i32, String> {
+    let mut map = HashMap::new();
+
+    let Ok(roi_elem) = obj.element(TAG_STRUCTURE_SET_ROI_SEQ) else {
+        return map;
+    };
+    let DicomValue::Sequence(roi_seq) = roi_elem.value() else {
+        return map;
+    };
+
+    for roi_item in roi_seq.items() {
+        let roi_number = prim_str(roi_item, TAG_ROI_NUMBER).parse::<i32>().ok();
+        let roi_name = prim_str(roi_item, TAG_ROI_NAME);
+        if let Some(n) = roi_number {
+            map.insert(n, roi_name);
+        }
+    }
+
+    map
+}
+
+fn parse_roi_type_map(obj: &DefaultDicomObject) -> HashMap<i32, String> {
+    let mut map = HashMap::new();
+
+    let Ok(obs_elem) = obj.element(TAG_RT_ROI_OBSERVATIONS_SEQ) else {
+        return map;
+    };
+    let DicomValue::Sequence(obs_seq) = obs_elem.value() else {
+        return map;
+    };
+
+    for obs_item in obs_seq.items() {
+        let roi_number = prim_str(obs_item, TAG_REF_ROI_NUMBER).parse::<i32>().ok();
+        let roi_type = prim_str(obs_item, TAG_RT_ROI_INTERPRETED_TYPE);
+        if let Some(n) = roi_number {
+            map.insert(n, roi_type);
+        }
+    }
+
+    map
+}
+
+fn parse_structures(
+    obj: &DefaultDicomObject,
+    roi_name_map: &HashMap<i32, String>,
+    roi_type_map: &HashMap<i32, String>,
+) -> Vec<ParsedStructure> {
+    let mut out = Vec::new();
+
+    let Ok(roi_contour_elem) = obj.element(TAG_ROI_CONTOUR_SEQ) else {
+        return out;
+    };
+    let DicomValue::Sequence(roi_contour_seq) = roi_contour_elem.value() else {
+        return out;
+    };
+
+    for roi_item in roi_contour_seq.items() {
+        let roi_number = prim_str(roi_item, TAG_REF_ROI_NUMBER)
+            .parse::<i32>()
+            .unwrap_or(-1);
+        let name = roi_name_map
+            .get(&roi_number)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if roi_number >= 0 {
+                    format!("ROI {roi_number}")
+                } else {
+                    "ROI".to_owned()
+                }
+            });
+        let interpreted_type = roi_type_map
+            .get(&roi_number)
+            .cloned()
+            .unwrap_or_default();
+
+        let color = parse_roi_color(roi_item).unwrap_or(Color32::from_rgb(255, 220, 0));
+
+        let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(contour_seq) = contour_elem.value() else {
+            continue;
+        };
+
+        let mut contours = Vec::new();
+        for contour_item in contour_seq.items() {
+            let ref_sop_instance_uid = parse_contour_ref_sop(contour_item);
+            if ref_sop_instance_uid.is_empty() {
+                continue;
+            }
+
+            let points_patient_mm = parse_contour_points(contour_item);
+            if points_patient_mm.len() < 2 {
+                continue;
+            }
+
+            contours.push(ParsedContour {
+                ref_sop_instance_uid,
+                points_patient_mm,
+            });
+        }
+
+        if !contours.is_empty() {
+            out.push(ParsedStructure {
+                name,
+                interpreted_type,
+                color,
+                contours,
+            });
+        }
+    }
+
+    out
+}
+
+fn parse_contour_ref_sop(contour_item: &InMemDicomObject) -> String {
+    let Ok(img_elem) = contour_item.element(TAG_CONTOUR_IMAGE_SEQ) else {
+        return String::new();
+    };
+    let DicomValue::Sequence(img_seq) = img_elem.value() else {
+        return String::new();
+    };
+    let Some(first_item) = img_seq.items().first() else {
+        return String::new();
+    };
+    prim_str(first_item, TAG_REF_SOP_INSTANCE_UID)
+}
+
+fn parse_contour_points(contour_item: &InMemDicomObject) -> Vec<[f32; 3]> {
+    let mut out = Vec::new();
+    let Ok(elem) = contour_item.element(TAG_CONTOUR_DATA) else {
+        return out;
+    };
+
+    let values: Vec<f32> = elem
+        .strings()
+        .ok()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|s| s.trim().parse::<f32>().ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    for chunk in values.chunks_exact(3) {
+        out.push([chunk[0], chunk[1], chunk[2]]);
+    }
+
+    out
+}
+
+fn parse_roi_color(roi_item: &InMemDicomObject) -> Option<Color32> {
+    let elem = roi_item.element(TAG_ROI_DISPLAY_COLOR).ok()?;
+    let vals: Vec<u8> = elem
+        .strings()
+        .ok()?
+        .iter()
+        .filter_map(|s| s.trim().parse::<i32>().ok())
+        .map(|v| v.clamp(0, 255) as u8)
+        .collect();
+
+    if vals.len() >= 3 {
+        Some(Color32::from_rgb(vals[0], vals[1], vals[2]))
+    } else {
+        None
+    }
+}
+
+fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
+    item.element(tag)
+        .ok()
+        .and_then(|e| match e.value() {
+            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn first_gray_image_position(frames: &[crate::volume::RawFrame]) -> Option<[f32; 3]> {
+    for frame in frames {
+        if let crate::volume::RawFrame::Gray {
+            image_position: Some(pos),
+            ..
+        } = frame
+        {
+            return Some(*pos);
+        }
+    }
+    None
+}
+
+fn choose_origin_mm(
+    refs: &[ReferencedImage],
+    image_positions: &HashMap<String, [f32; 3]>,
+    iop: Option<[f32; 6]>,
+) -> Option<[f32; 3]> {
+    let first_in_order = refs
+        .iter()
+        .find_map(|r| image_positions.get(&r.sop_instance_uid).copied());
+
+    let Some(normal) = iop.map(slice_normal_from_iop) else {
+        return first_in_order;
+    };
+
+    image_positions
+        .values()
+        .copied()
+        .min_by(|a, b| {
+            let ta = a[0] * normal[0] + a[1] * normal[1] + a[2] * normal[2];
+            let tb = b[0] * normal[0] + b[1] * normal[1] + b[2] * normal[2];
+            ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .or(first_in_order)
+}
+
+fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
+    let r = [iop[0], iop[1], iop[2]];
+    let c = [iop[3], iop[4], iop[5]];
+    [
+        r[1] * c[2] - r[2] * c[1],
+        r[2] * c[0] - r[0] * c[2],
+        r[0] * c[1] - r[1] * c[0],
+    ]
+}
+
+fn materialize_structures(
+    parsed: Vec<ParsedStructure>,
+    image_positions: &HashMap<String, [f32; 3]>,
+    origin_mm: [f32; 3],
+) -> Vec<RtStructure> {
+    let mut out = Vec::new();
+
+    for structure in parsed {
+        let mut contours_local = Vec::new();
+        for contour in structure.contours {
+            // For BRTO-II we require a per-contour image reference and only keep
+            // contours whose referenced image was actually loaded.
+            if !image_positions.contains_key(&contour.ref_sop_instance_uid) {
+                continue;
+            }
+
+            let pts: Vec<[f32; 3]> = contour
+                .points_patient_mm
+                .into_iter()
+                .map(|p| [
+                    p[0] - origin_mm[0],
+                    p[1] - origin_mm[1],
+                    p[2] - origin_mm[2],
+                ])
+                .collect();
+
+            if !pts.is_empty() {
+                contours_local.push(pts);
+            }
+        }
+
+        if !contours_local.is_empty() {
+            out.push(RtStructure {
+                name: structure.name,
+                interpreted_type: structure.interpreted_type,
+                color: structure.color,
+                visible: true,
+                contours: contours_local,
+            });
+        }
+    }
+
+    out
+}
