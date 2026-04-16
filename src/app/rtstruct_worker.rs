@@ -52,12 +52,12 @@ struct ParsedStructure {
     name: String,
     interpreted_type: String,
     color: Color32,
+    source_planes: Option<SourcePixelPlanesCharacteristics>,
     contours: Vec<ParsedContour>,
 }
 
 struct ParsedRtStruct {
     referenced_images: Vec<ReferencedImage>,
-    source_planes: Option<SourcePixelPlanesCharacteristics>,
     structures: Vec<ParsedStructure>,
 }
 
@@ -223,7 +223,6 @@ pub(super) fn load_rtstruct_into_mpr(
         .unwrap_or([0.0, 0.0, 0.0]);
     let structures = materialize_structures(
         parsed.structures,
-        parsed.source_planes,
         &ref_image_positions,
         origin_mm,
     );
@@ -242,37 +241,26 @@ fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     let source_planes = parse_source_pixel_planes(obj);
     let roi_name_map = parse_roi_name_map(obj);
     let roi_type_map = parse_roi_type_map(obj);
+    let allow_unreferenced_contours = source_planes.is_some() || has_roi_level_source_pixel_planes(obj);
     let structures = parse_structures(
         obj,
         &roi_name_map,
         &roi_type_map,
-        source_planes.is_some() || has_roi_level_source_pixel_planes(obj),
+        source_planes,
+        allow_unreferenced_contours,
     );
 
     ParsedRtStruct {
         referenced_images,
-        source_planes,
         structures,
     }
 }
 
 fn parse_source_pixel_planes(obj: &DefaultDicomObject) -> Option<SourcePixelPlanesCharacteristics> {
-    if let Some(sp) = parse_source_pixel_planes_from_item(obj) {
-        return Some(sp);
-    }
-
-    let roi_contour_elem = obj.element(TAG_ROI_CONTOUR_SEQ).ok()?;
-    let DicomValue::Sequence(roi_contour_seq) = roi_contour_elem.value() else {
-        return None;
-    };
-
-    for roi_item in roi_contour_seq.items() {
-        if let Some(sp) = parse_source_pixel_planes_from_item(roi_item) {
-            return Some(sp);
-        }
-    }
-
-    None
+    // Global fallback: only read top-level SPPC from the RTSTRUCT root item.
+    // ROI-level SPPC is parsed per structure and should not be collapsed into
+    // a single global value.
+    parse_source_pixel_planes_from_item(obj)
 }
 
 fn parse_source_pixel_planes_from_item(
@@ -463,6 +451,7 @@ fn parse_structures(
     obj: &DefaultDicomObject,
     roi_name_map: &HashMap<i32, String>,
     roi_type_map: &HashMap<i32, String>,
+    fallback_source_planes: Option<SourcePixelPlanesCharacteristics>,
     allow_unreferenced_contours: bool,
 ) -> Vec<ParsedStructure> {
     let mut out = Vec::new();
@@ -501,6 +490,8 @@ fn parse_structures(
         };
 
         let color = parse_roi_color(roi_item).unwrap_or(Color32::from_rgb(255, 220, 0));
+        let roi_source_planes = parse_source_pixel_planes_from_item(roi_item)
+            .or_else(|| fallback_source_planes.clone());
 
         let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
             eprintln!(
@@ -547,6 +538,7 @@ fn parse_structures(
                 name,
                 interpreted_type,
                 color,
+                source_planes: roi_source_planes,
                 contours,
             });
         } else {
@@ -673,14 +665,19 @@ fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
 
 fn materialize_structures(
     parsed: Vec<ParsedStructure>,
-    source_planes: Option<SourcePixelPlanesCharacteristics>,
     image_positions: &HashMap<String, [f32; 3]>,
     origin_mm: [f32; 3],
 ) -> Vec<RtStructure> {
     let mut out = Vec::new();
-    let has_source_planes = source_planes.is_some();
 
     for structure in parsed {
+        let mut source_planes_local = structure.source_planes.clone();
+        if let Some(pos) = source_planes_local.as_mut().and_then(|sp| sp.image_position.as_mut()) {
+            pos[0] -= origin_mm[0];
+            pos[1] -= origin_mm[1];
+            pos[2] -= origin_mm[2];
+        }
+        let has_source_planes = source_planes_local.is_some();
         let roi_label = if structure.interpreted_type.is_empty() {
             structure.name.clone()
         } else {
@@ -722,7 +719,7 @@ fn materialize_structures(
                 interpreted_type: structure.interpreted_type,
                 color: structure.color,
                 visible: true,
-                source_planes: source_planes.clone(),
+                source_planes: source_planes_local,
                 contours: contours_local,
             });
         } else {

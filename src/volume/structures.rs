@@ -40,17 +40,7 @@ impl RtStructure {
     /// Returns a list of 2-D closed polylines in `(x_mm, y_mm)` image
     /// coordinates, ready to draw on the axial viewport.
     pub fn intersect_axial(&self, z_mm: f32, tolerance_mm: f32) -> Vec<Vec<[f32; 2]>> {
-        self.contours
-            .iter()
-            .filter_map(|contour| {
-                // Accept contours whose average Z is within tolerance.
-                if contour.is_empty() { return None; }
-                let avg_z = contour.iter().map(|p| p[2]).sum::<f32>() / contour.len() as f32;
-                if (avg_z - z_mm).abs() > tolerance_mm { return None; }
-                let pts: Vec<[f32; 2]> = contour.iter().map(|p| [p[0], p[1]]).collect();
-                Some(pts)
-            })
-            .collect()
+        plane_intersection(self.contours.iter(), 2, 0, 1, z_mm, tolerance_mm)
     }
 
     /// Find the intersection of this structure's contours with a coronal
