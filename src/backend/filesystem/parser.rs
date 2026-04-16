@@ -573,10 +573,28 @@ fn extract_general_or_common_refs(obj: &dicom_object::DefaultDicomObject) -> Vec
 /// Parse a DICOM file and extract all indexable data.
 /// Returns `None` if the file is not valid DICOM or is missing mandatory UIDs.
 pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInstance> {
-    // Parse only until pixel data to avoid loading large image payloads.
-    // `read_until` excludes the exact stop tag from the output object.
+    // `read_until` excludes the stop tag itself.
+    //
+    // Default: stop just past ReferencedFrameOfReferenceSequence (3006,0010), the last
+    // header-level sequence we need from RTSTRUCT files. This skips the heavy contour/ROI
+    // sequences that start at (3006,0020) and make large RTSTRUCT files expensive to read.
+    //
+    // RT Plan only: read through TreatmentSite (3010,0077), the farthest field we index.
+    // RT Plan files do not carry large contour payloads so the extra read depth is acceptable.
+    const TAG_STOP_DEFAULT: Tag = Tag(0x3006, 0x0011); // just past (3006,0010)
+    const TAG_STOP_RTPLAN:  Tag = Tag(0x3010, 0x0078); // just past TreatmentSite (3010,0077)
+
+    // Quick first-pass read: Modality is at (0008,0060); stop just past it.
+    let stop_tag = {
+        let peek = OpenFileOptions::new()
+            .read_until(Tag(0x0008, 0x0061))
+            .open_file(path)
+            .ok()?;
+        if is_rtplan(&get_str(&peek, TAG_MODALITY)) { TAG_STOP_RTPLAN } else { TAG_STOP_DEFAULT }
+    };
+
     let obj = OpenFileOptions::new()
-        .read_until(TAG_PIXEL_DATA)
+        .read_until(stop_tag)
         .open_file(path)
         .ok()?;
 

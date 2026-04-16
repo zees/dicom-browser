@@ -18,6 +18,8 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
     eprintln!("[FS] open_db: {:?}", db_path);
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS instances (
             file_path             TEXT PRIMARY KEY,
@@ -83,6 +85,10 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
         }
     }
     eprintln!("[FS] open_db: done");
+    // Update query-planner statistics so index scans are chosen correctly.
+    if let Err(e) = conn.execute_batch("ANALYZE") {
+        eprintln!("[FS] ANALYZE failed (non-fatal): {e}");
+    }
     Ok(conn)
 }
 
