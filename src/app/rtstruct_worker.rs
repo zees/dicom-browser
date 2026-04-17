@@ -6,7 +6,9 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
 use crate::backend::DicomBackend;
-use crate::volume::{RtStructure, SourcePixelPlanesCharacteristics};
+use crate::volume::{
+    ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
+};
 
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
@@ -45,6 +47,7 @@ struct ReferencedImage {
 
 struct ParsedContour {
     ref_sop_instance_uid: String,
+    sampling_geometry: Option<SamplingGeometry>,
     points_patient_mm: Vec<[f32; 3]>,
 }
 
@@ -52,7 +55,7 @@ struct ParsedStructure {
     name: String,
     interpreted_type: String,
     color: Color32,
-    source_planes: Option<SourcePixelPlanesCharacteristics>,
+    sampling_geometry: Option<SamplingGeometry>,
     contours: Vec<ParsedContour>,
 }
 
@@ -106,6 +109,7 @@ pub(super) fn load_rtstruct_into_mpr(
     let mut iop_sent = false;
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
+    let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
 
     for (fallback_order, img_ref) in parsed.referenced_images.iter().enumerate() {
         let study_uid = if img_ref.study_instance_uid.is_empty() {
@@ -185,6 +189,17 @@ pub(super) fn load_rtstruct_into_mpr(
             ref_image_positions.insert(img_ref.sop_instance_uid.clone(), pos);
         }
 
+        ref_image_geometry.insert(
+            img_ref.sop_instance_uid.clone(),
+            SamplingGeometry {
+                source: SamplingGeometrySource::ReferencedImage,
+                image_orientation: decoded.iop,
+                image_position: first_gray_image_position(&decoded.frames),
+                pixel_spacing: decoded.spacing_mm.map(|(_, row, col)| (row, col)),
+                slice_spacing: decoded.spacing_mm.map(|(slice, _, _)| slice),
+            },
+        );
+
         let instance_order = if decoded.instance_number > 0 {
             decoded.instance_number as usize
         } else {
@@ -223,7 +238,7 @@ pub(super) fn load_rtstruct_into_mpr(
         .unwrap_or([0.0, 0.0, 0.0]);
     let structures = materialize_structures(
         parsed.structures,
-        &ref_image_positions,
+        &ref_image_geometry,
         origin_mm,
     );
 
@@ -238,15 +253,15 @@ pub(super) fn load_rtstruct_into_mpr(
 
 fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     let referenced_images = parse_referenced_images(obj);
-    let source_planes = parse_source_pixel_planes(obj);
+    let sampling_geometry = parse_sampling_geometry(obj);
     let roi_name_map = parse_roi_name_map(obj);
     let roi_type_map = parse_roi_type_map(obj);
-    let allow_unreferenced_contours = source_planes.is_some() || has_roi_level_source_pixel_planes(obj);
+    let allow_unreferenced_contours = sampling_geometry.is_some() || has_roi_level_source_pixel_planes(obj);
     let structures = parse_structures(
         obj,
         &roi_name_map,
         &roi_type_map,
-        source_planes,
+        sampling_geometry,
         allow_unreferenced_contours,
     );
 
@@ -256,16 +271,16 @@ fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     }
 }
 
-fn parse_source_pixel_planes(obj: &DefaultDicomObject) -> Option<SourcePixelPlanesCharacteristics> {
+fn parse_sampling_geometry(obj: &DefaultDicomObject) -> Option<SamplingGeometry> {
     // Global fallback: only read top-level SPPC from the RTSTRUCT root item.
     // ROI-level SPPC is parsed per structure and should not be collapsed into
     // a single global value.
-    parse_source_pixel_planes_from_item(obj)
+    parse_sampling_geometry_from_item(obj)
 }
 
-fn parse_source_pixel_planes_from_item(
+fn parse_sampling_geometry_from_item(
     item_with_seq: &InMemDicomObject,
-) -> Option<SourcePixelPlanesCharacteristics> {
+) -> Option<SamplingGeometry> {
     let elem = item_with_seq
         .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
         .ok()?;
@@ -322,7 +337,8 @@ fn parse_source_pixel_planes_from_item(
                 .and_then(|e| e.to_float32().ok())
         });
 
-    Some(SourcePixelPlanesCharacteristics {
+    Some(SamplingGeometry {
+        source: SamplingGeometrySource::SourcePixelPlanes,
         image_orientation,
         image_position,
         pixel_spacing,
@@ -451,7 +467,7 @@ fn parse_structures(
     obj: &DefaultDicomObject,
     roi_name_map: &HashMap<i32, String>,
     roi_type_map: &HashMap<i32, String>,
-    fallback_source_planes: Option<SourcePixelPlanesCharacteristics>,
+    fallback_sampling_geometry: Option<SamplingGeometry>,
     allow_unreferenced_contours: bool,
 ) -> Vec<ParsedStructure> {
     let mut out = Vec::new();
@@ -490,8 +506,8 @@ fn parse_structures(
         };
 
         let color = parse_roi_color(roi_item).unwrap_or(Color32::from_rgb(255, 220, 0));
-        let roi_source_planes = parse_source_pixel_planes_from_item(roi_item)
-            .or_else(|| fallback_source_planes.clone());
+        let roi_sampling_geometry = parse_sampling_geometry_from_item(roi_item)
+            .or_else(|| fallback_sampling_geometry.clone());
 
         let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
             eprintln!(
@@ -515,8 +531,12 @@ fn parse_structures(
                 .ok()
                 .is_some();
         for contour_item in contour_seq.items() {
+            let contour_sampling_geometry = parse_sampling_geometry_from_item(contour_item);
             let ref_sop_instance_uid = parse_contour_ref_sop(contour_item);
-            if ref_sop_instance_uid.is_empty() && !allow_missing_ref_for_roi {
+            if ref_sop_instance_uid.is_empty()
+                && !allow_missing_ref_for_roi
+                && contour_sampling_geometry.is_none()
+            {
                 skipped_missing_ref += 1;
                 continue;
             }
@@ -529,6 +549,7 @@ fn parse_structures(
 
             contours.push(ParsedContour {
                 ref_sop_instance_uid,
+                sampling_geometry: contour_sampling_geometry,
                 points_patient_mm,
             });
         }
@@ -538,7 +559,7 @@ fn parse_structures(
                 name,
                 interpreted_type,
                 color,
-                source_planes: roi_source_planes,
+                sampling_geometry: roi_sampling_geometry,
                 contours,
             });
         } else {
@@ -665,38 +686,51 @@ fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
 
 fn materialize_structures(
     parsed: Vec<ParsedStructure>,
-    image_positions: &HashMap<String, [f32; 3]>,
+    image_geometry_by_sop: &HashMap<String, SamplingGeometry>,
     origin_mm: [f32; 3],
 ) -> Vec<RtStructure> {
     let mut out = Vec::new();
 
     for structure in parsed {
-        let mut source_planes_local = structure.source_planes.clone();
-        if let Some(pos) = source_planes_local.as_mut().and_then(|sp| sp.image_position.as_mut()) {
-            pos[0] -= origin_mm[0];
-            pos[1] -= origin_mm[1];
-            pos[2] -= origin_mm[2];
+        let mut sampling_geometry = structure
+            .sampling_geometry
+            .clone()
+            .map(|geometry| shift_sampling_geometry(geometry, origin_mm));
+        if sampling_geometry.is_none() {
+            sampling_geometry = structure
+                .contours
+                .iter()
+                .filter_map(|contour| image_geometry_by_sop.get(&contour.ref_sop_instance_uid).cloned())
+                .next()
+                .map(|geometry| shift_sampling_geometry(geometry, origin_mm));
         }
-        let has_source_planes = source_planes_local.is_some();
-        let roi_label = if structure.interpreted_type.is_empty() {
+        let has_sampling_geometry = sampling_geometry.is_some();
+        let structure_label = if structure.interpreted_type.is_empty() {
             structure.name.clone()
         } else {
             format!("{} [{}]", structure.name, structure.interpreted_type)
         };
         let mut contours_local = Vec::new();
+        let mut contour_sampling = Vec::new();
         let mut skipped_unresolved_ref = 0usize;
         for contour in structure.contours {
             // For BRTO-II we require a per-contour image reference and only keep
             // contours whose referenced image was actually loaded. HDSS allows
             // missing/unresolved per-contour references when Source Pixel Planes
             // are present (geometry comes from source planes, not image refs).
-            if !has_source_planes
+            if !has_sampling_geometry
+                && contour.sampling_geometry.is_none()
                 && !contour.ref_sop_instance_uid.is_empty()
-                && !image_positions.contains_key(&contour.ref_sop_instance_uid)
+                && !image_geometry_by_sop.contains_key(&contour.ref_sop_instance_uid)
             {
                 skipped_unresolved_ref += 1;
                 continue;
             }
+
+            let contour_geometry = contour
+                .sampling_geometry
+                .clone()
+                .map(|geometry| shift_sampling_geometry(geometry, origin_mm));
 
             let pts: Vec<[f32; 3]> = contour
                 .points_patient_mm
@@ -709,7 +743,20 @@ fn materialize_structures(
                 .collect();
 
             if !pts.is_empty() {
+                let plane_offset_mm = contour_geometry
+                    .as_ref()
+                    .or(sampling_geometry.as_ref())
+                    .and_then(|geometry| compute_plane_offset_mm(&pts, geometry));
                 contours_local.push(pts);
+                contour_sampling.push(ContourSamplingMetadata {
+                    referenced_sop_instance_uid: if contour.ref_sop_instance_uid.is_empty() {
+                        None
+                    } else {
+                        Some(contour.ref_sop_instance_uid)
+                    },
+                    sampling_geometry: contour_geometry,
+                    plane_offset_mm,
+                });
             }
         }
 
@@ -719,15 +766,51 @@ fn materialize_structures(
                 interpreted_type: structure.interpreted_type,
                 color: structure.color,
                 visible: true,
-                source_planes: source_planes_local,
+                sampling_geometry,
                 contours: contours_local,
+                contour_sampling,
             });
         } else {
             eprintln!(
-                "RTSTRUCT: dropping {roi_label}: all contours were filtered out (unresolved_ref={skipped_unresolved_ref}, has_source_planes={has_source_planes})"
+                "RTSTRUCT: dropping {structure_label}: all contours were filtered out (unresolved_ref={skipped_unresolved_ref}, has_sampling_geometry={has_sampling_geometry})"
             );
         }
     }
 
     out
+}
+
+fn shift_sampling_geometry(mut geometry: SamplingGeometry, origin_mm: [f32; 3]) -> SamplingGeometry {
+    if let Some(pos) = geometry.image_position.as_mut() {
+        pos[0] -= origin_mm[0];
+        pos[1] -= origin_mm[1];
+        pos[2] -= origin_mm[2];
+    }
+    geometry
+}
+
+fn compute_plane_offset_mm(points: &[[f32; 3]], geometry: &SamplingGeometry) -> Option<f32> {
+    let ipp = geometry.image_position?;
+    let iop = geometry.image_orientation?;
+    if points.is_empty() {
+        return None;
+    }
+
+    let normal = slice_normal_from_iop(iop);
+    let normal_len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if normal_len <= f32::EPSILON {
+        return None;
+    }
+    let unit_normal = [
+        normal[0] / normal_len,
+        normal[1] / normal_len,
+        normal[2] / normal_len,
+    ];
+
+    let sum = points.iter().fold(0.0f32, |acc, point| {
+        acc + ((point[0] - ipp[0]) * unit_normal[0]
+            + (point[1] - ipp[1]) * unit_normal[1]
+            + (point[2] - ipp[2]) * unit_normal[2])
+    });
+    Some(sum / points.len() as f32)
 }

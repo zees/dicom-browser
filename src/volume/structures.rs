@@ -5,13 +5,27 @@ use egui::Color32;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-pub struct SourcePixelPlanesCharacteristics {
+pub enum SamplingGeometrySource {
+    ReferencedImage,
+    SourcePixelPlanes,
+}
+
+#[derive(Clone)]
+pub struct SamplingGeometry {
+    pub source: SamplingGeometrySource,
     pub image_orientation: Option<[f32; 6]>,
     pub image_position: Option<[f32; 3]>,
     /// Pixel spacing in mm: (row_spacing, col_spacing)
     pub pixel_spacing: Option<(f32, f32)>,
     /// Slice spacing in mm.
     pub slice_spacing: Option<f32>,
+}
+
+#[derive(Clone, Default)]
+pub struct ContourSamplingMetadata {
+    pub referenced_sop_instance_uid: Option<String>,
+    pub sampling_geometry: Option<SamplingGeometry>,
+    pub plane_offset_mm: Option<f32>,
 }
 
 /// A single RT structure (region of interest) from a DICOM RT-Struct file.
@@ -26,14 +40,24 @@ pub struct RtStructure {
     pub interpreted_type: String,
     pub color:   Color32,
     pub visible: bool,
-    /// Optional Source Pixel Planes Characteristics (HDSS profile).
-    pub source_planes: Option<SourcePixelPlanesCharacteristics>,
+    /// Canonical base sampling geometry for this ROI, derived either from
+    /// referenced images or from embedded Source Pixel Planes metadata.
+    pub sampling_geometry: Option<SamplingGeometry>,
     /// One entry per DICOM ContourSequence item (typically one per slice).
     /// Each entry is a closed 3-D polyline: `[[x_mm, y_mm, z_mm], ...]`.
     pub contours: Vec<Vec<[f32; 3]>>,
+    /// Per-contour sampling provenance and optional sampling-geometry override.
+    pub contour_sampling: Vec<ContourSamplingMetadata>,
 }
 
 impl RtStructure {
+    pub fn effective_sampling_geometry(&self, contour_index: usize) -> Option<&SamplingGeometry> {
+        self.contour_sampling
+            .get(contour_index)
+            .and_then(|meta| meta.sampling_geometry.as_ref())
+            .or(self.sampling_geometry.as_ref())
+    }
+
     /// Find the intersection of this structure's contours with an axial plane
     /// at `z_mm` (within `tolerance_mm`).
     ///

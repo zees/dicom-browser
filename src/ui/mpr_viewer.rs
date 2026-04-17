@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::volume::{
     frame_to_color_image, windowing::hu_slice_to_color_image, Cursor3D, ImageVolume,
-    OverlayLayer, RawFrame, RtStructure, SourcePixelPlanesCharacteristics,
+    OverlayLayer, RawFrame, RtStructure, SamplingGeometry,
 };
 
 // ---------------------------------------------------------------------------
@@ -54,18 +54,67 @@ struct ViewportState {
 struct StructureMaskCache {
     dims: (usize, usize, usize), // (nz, ny, nx)
     spacing: (f32, f32, f32),    // (dz, dy, dx)
-    per_structure: Vec<Option<StructureSliceCache>>,
+    per_structure: Vec<Option<StructureOccupancy>>,
 }
 
 #[derive(Clone)]
-struct StructureSliceCache {
-    /// Per axial slice index: boundary segments in (x_mm, y_mm).
-    axial_segments:   Vec<Vec<([f32; 2], [f32; 2])>>,
-    /// Per coronal slice index: boundary segments in (x_mm, z_mm).
-    coronal_segments: Vec<Vec<([f32; 2], [f32; 2])>>,
-    /// Per sagittal slice index: boundary segments in (y_mm, z_mm).
-    sagittal_segments: Vec<Vec<([f32; 2], [f32; 2])>>,
-    voxel_mm3: Option<f32>,
+struct ResolvedContourSampling {
+    contour_index: usize,
+    points_mm: Vec<[f32; 3]>,
+    geometry: SamplingGeometry,
+    plane_offset_mm: f32,
+}
+
+#[derive(Clone, Copy)]
+struct StructureNativeLattice {
+    image_orientation: [f32; 6],
+    image_position: [f32; 3],
+    pixel_spacing: (f32, f32),
+    slice_spacing: f32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct TargetCacheLattice {
+    dims: (usize, usize, usize),
+    spacing: (f32, f32, f32),
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct NativeOccupancyShape {
+    slice_start: i32,
+    row_start: i32,
+    col_start: i32,
+    slices: usize,
+    rows: usize,
+    cols: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum OccupancyLattice {
+    Native(StructureNativeLattice, NativeOccupancyShape),
+    Target(TargetCacheLattice),
+}
+
+#[derive(Clone)]
+struct StructureOccupancy {
+    lattice: OccupancyLattice,
+    filled_cells: Vec<u8>,
+    voxel_mm3: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ContourPlaneFrame {
+    iop: [f32; 6],
+    ipp: [f32; 3],
+    row_dir: [f32; 3],
+    col_dir: [f32; 3],
+    normal: [f32; 3],
+    ps_row: f32,
+    ps_col: f32,
+    contour_offset_mm: f32,
 }
 
 const DEFER_LARGE_ROI_VOXEL_THRESHOLD: usize = 2_000_000;
@@ -79,7 +128,7 @@ enum StructureBuildMsg {
     RoiReady {
         generation: u64,
         index: usize,
-        cache: StructureSliceCache,
+        occupancy: StructureOccupancy,
     },
     Done {
         generation: u64,
@@ -306,8 +355,8 @@ impl MprViewer {
                 "RTSTRUCT DBG: ROI[{i}] '{}' contours={} z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
                 s.name,
                 s.contours.len(),
-                s.source_planes.as_ref().and_then(|sp| sp.image_orientation),
-                s.source_planes.as_ref().and_then(|sp| sp.slice_spacing),
+                s.sampling_geometry.as_ref().and_then(|sp| sp.image_orientation),
+                s.sampling_geometry.as_ref().and_then(|sp| sp.slice_spacing),
             );
         }
         self.structure_visibility_touched = vec![false; self.structures.len()];
@@ -658,6 +707,7 @@ impl MprViewer {
                     self.structure_masks.as_ref(),
                     plane,
                     self.cursor,
+                    vol_dims.unwrap_or((0, 0, 0)),
                     spacing,
                     self.iop,
                     origin,
@@ -1198,6 +1248,7 @@ fn draw_structure_overlays(
     structure_masks: Option<&StructureMaskCache>,
     plane: Plane,
     cursor: Cursor3D,
+    target_dims: (usize, usize, usize),
     (dz, dy, dx): (f32, f32, f32),
     _target_iop: Option<[f32; 6]>,
     origin: Pos2,
@@ -1215,19 +1266,22 @@ fn draw_structure_overlays(
         }
 
         if let Some(cache) = structure_masks {
-            if let Some(slice_cache) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
-                draw_cached_boundary(
+            if let Some(occupancy) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
+                if draw_cached_occupancy_boundary(
                     painter,
-                    slice_cache,
+                    occupancy,
                     plane,
                     cursor,
+                    target_dims,
+                    (dz, dy, dx),
                     origin,
                     scale,
                     v_flip,
                     phys_h,
                     structure.color,
-                );
-                continue;
+                ) {
+                    continue;
+                }
             }
         }
 
@@ -1331,14 +1385,14 @@ impl MprViewer {
                     {
                         self.structure_build_progress = Some((done, total));
                     }
-                    StructureBuildMsg::RoiReady { generation, index, cache }
+                    StructureBuildMsg::RoiReady { generation, index, occupancy: cache }
                         if generation == self.structure_build_generation =>
                     {
                         if self.structure_volume_mm3.len() <= index {
                             self.structure_volume_mm3.resize(index + 1, None);
                         }
                         if let Some(global_cache) = self.structure_masks.as_mut() {
-                            self.structure_volume_mm3[index] = cache.voxel_mm3;
+                            self.structure_volume_mm3[index] = Some(cache.voxel_mm3);
                             if index < global_cache.per_structure.len() {
                                 global_cache.per_structure[index] = Some(cache);
                             }
@@ -1538,153 +1592,61 @@ fn build_structure_slice_cache_with_progress(
                     return;
                 }
 
-                // ── Determine native grid for this ROI ───────────────────
-                // For HDSS (SPPC present and complete), use the source-plane
-                // spacing for the slice direction; keep dx/dy from CT.
-                // For BRTO (no SPPC), use CT spacing throughout.
+                let resolved_contours = resolve_contour_sampling(structure);
+                let target_lattice = TargetCacheLattice {
+                    dims: (nz, ny, nx),
+                    spacing: (dz, dy, dx),
+                };
+
+                if let Some(target_occupancy) = build_target_occupancy_from_sampling_geometry(
+                    structure,
+                    &resolved_contours,
+                    target_lattice,
+                ) {
+                    let _ = tx_local.send(StructureBuildMsg::RoiReady {
+                        generation,
+                        index: idx,
+                        occupancy: target_occupancy,
+                    });
+
+                    let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx_local.send(StructureBuildMsg::Progress {
+                        generation,
+                        done: completed,
+                        total,
+                    });
+                    return;
+                }
+
+                // ── Fallback raster path ─────────────────────────────────
+                // This path is used for BRTO contours and for structures
+                // whose SPPC metadata is incomplete. The occupancy mask is
+                // indexed in CT grid coordinates.
                 //
                 // The mask is always indexed in CT grid (nz × ny × nx) with
                 // CT spacing.  Each contour's filled pixels are converted back
                 // to patient-XYZ and mapped to the CT grid cell.
-                let raster_dz = structure
-                    .source_planes
-                    .as_ref()
-                    .and_then(|sp| sp.slice_spacing)
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or(dz);
-
-                let raster_dx = structure
-                    .source_planes
-                    .as_ref()
-                    .and_then(|sp| sp.pixel_spacing)
-                    .map(|(_, cd)| cd)
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or(dx);
-
-                let raster_dy = structure
-                    .source_planes
-                    .as_ref()
-                    .and_then(|sp| sp.pixel_spacing)
-                    .map(|(rd, _)| rd)
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or(dy);
-
-                // ── Build mask in CT-grid coords ─────────────────────────
-                let mut mask = vec![0u8; nz * ny * nx];
-                let mut voxel_count = 0usize;
-
-                for contour in &structure.contours {
-                    if contour.len() < 3 {
-                        continue;
+                let target_occupancy = match rasterize_resolved_contours_to_target_occupancy(
+                    &structure.name,
+                    &resolved_contours,
+                    target_lattice,
+                ) {
+                    Some(occupancy) => occupancy,
+                    None => {
+                        let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx_local.send(StructureBuildMsg::Progress {
+                            generation,
+                            done: completed,
+                            total,
+                        });
+                        return;
                     }
-                    rasterize_contour_into_ct_mask(
-                        &mut mask,
-                        &mut voxel_count,
-                        (nz, ny, nx),
-                        (dz, dy, dx),
-                        contour,
-                        structure.source_planes.as_ref(),
-                        (raster_dz, raster_dy, raster_dx),
-                    );
-                }
-
-                // ── Extract boundary segments in patient-XYZ ────────────
-                let mut axial_segs:   Vec<Vec<([f32; 2], [f32; 2])>> = vec![Vec::new(); nz];
-                let mut coronal_segs: Vec<Vec<([f32; 2], [f32; 2])>> = vec![Vec::new(); ny];
-                let mut sagittal_segs: Vec<Vec<([f32; 2], [f32; 2])>> = vec![Vec::new(); nx];
-
-                for z in 0..nz {
-                    for y in 0..ny {
-                        for x in 0..nx {
-                            if mask[z * ny * nx + y * nx + x] == 0 {
-                                continue;
-                            }
-                            // Patient-space mm coordinates for voxel centre
-                            let xm = x as f32 * dx + dx * 0.5;
-                            let ym = y as f32 * dy + dy * 0.5;
-                            let zm = z as f32 * dz + dz * 0.5;
-
-                            let set = |iz: isize, iy: isize, ix: isize| -> bool {
-                                if ix < 0 || iy < 0 || iz < 0 { return false; }
-                                let (zu, yu, xu) = (iz as usize, iy as usize, ix as usize);
-                                if zu >= nz || yu >= ny || xu >= nx { return false; }
-                                mask[zu * ny * nx + yu * nx + xu] != 0
-                            };
-
-                            let zi = z as isize;
-                            let yi = y as isize;
-                            let xi = x as isize;
-
-                            // ── Axial (XY plane, indexed by z) ──────────
-                            {
-                                let top    = !set(zi - 1, yi, xi);
-                                let bot    = !set(zi + 1, yi, xi);
-                                let left_  = !set(zi, yi, xi - 1);
-                                let right_ = !set(zi, yi, xi + 1);
-                                let front  = !set(zi, yi - 1, xi);
-                                let back   = !set(zi, yi + 1, xi);
-                                let segs = &mut axial_segs[z];
-                                let x0 = xm - dx * 0.5; let x1 = xm + dx * 0.5;
-                                let y0 = ym - dy * 0.5; let y1 = ym + dy * 0.5;
-                                if front  { segs.push(([x0, y0], [x1, y0])); }
-                                if back   { segs.push(([x0, y1], [x1, y1])); }
-                                if left_  { segs.push(([x0, y0], [x0, y1])); }
-                                if right_ { segs.push(([x1, y0], [x1, y1])); }
-                                let _ = top; let _ = bot;
-                            }
-
-                            // ── Coronal (XZ plane, indexed by y) ────────
-                            {
-                                let left_  = !set(zi, yi, xi - 1);
-                                let right_ = !set(zi, yi, xi + 1);
-                                let top    = !set(zi - 1, yi, xi);
-                                let bot    = !set(zi + 1, yi, xi);
-                                let front  = !set(zi, yi - 1, xi);
-                                let back   = !set(zi, yi + 1, xi);
-                                let segs = &mut coronal_segs[y];
-                                let x0 = xm - dx * 0.5; let x1 = xm + dx * 0.5;
-                                let z0 = zm - dz * 0.5; let z1 = zm + dz * 0.5;
-                                if top    { segs.push(([x0, z0], [x1, z0])); }
-                                if bot    { segs.push(([x0, z1], [x1, z1])); }
-                                if left_  { segs.push(([x0, z0], [x0, z1])); }
-                                if right_ { segs.push(([x1, z0], [x1, z1])); }
-                                let _ = front; let _ = back;
-                            }
-
-                            // ── Sagittal (YZ plane, indexed by x) ───────
-                            {
-                                let left_  = !set(zi, yi - 1, xi);
-                                let right_ = !set(zi, yi + 1, xi);
-                                let top    = !set(zi - 1, yi, xi);
-                                let bot    = !set(zi + 1, yi, xi);
-                                let front  = !set(zi, yi, xi - 1);
-                                let back   = !set(zi, yi, xi + 1);
-                                let segs = &mut sagittal_segs[x];
-                                let y0 = ym - dy * 0.5; let y1 = ym + dy * 0.5;
-                                let z0 = zm - dz * 0.5; let z1 = zm + dz * 0.5;
-                                if top    { segs.push(([y0, z0], [y1, z0])); }
-                                if bot    { segs.push(([y0, z1], [y1, z1])); }
-                                if left_  { segs.push(([y0, z0], [y0, z1])); }
-                                if right_ { segs.push(([y1, z0], [y1, z1])); }
-                                let _ = front; let _ = back;
-                            }
-                        }
-                    }
-                }
-
-                let voxel_mm3 = voxel_count as f32 * dx * dy * dz;
-
-                let slice_cache = StructureSliceCache {
-                    axial_segments: axial_segs,
-                    coronal_segments: coronal_segs,
-                    sagittal_segments: sagittal_segs,
-                    voxel_mm3: Some(voxel_mm3),
                 };
 
                 let _ = tx_local.send(StructureBuildMsg::RoiReady {
                     generation,
                     index: idx,
-                    cache: slice_cache,
+                    occupancy: target_occupancy,
                 });
 
                 let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1698,68 +1660,503 @@ fn build_structure_slice_cache_with_progress(
         .collect();
 }
 
-/// Rasterize one CLOSED_PLANAR contour into the CT-grid mask.
-///
-/// Strategy (unified for BRTO and HDSS):
-/// 1. Determine the plane's IOP and IPP:
-///    - HDSS: from SPPC.
-///    - BRTO: IOP is axial (Z-slices), IPP is the contour average projected to Z.
-/// 2. Project contour points into the 2-D plane frame (u/v pixel coords).
-/// 3. Rasterize the 2-D polygon.
-/// 4. For each filled pixel, compute patient-XYZ mm and map to CT grid.
-fn rasterize_contour_into_ct_mask(
-    mask: &mut [u8],
-    voxel_count: &mut usize,
-    (nz, ny, nx): (usize, usize, usize),
-    (dz, dy, dx): (f32, f32, f32),
-    contour: &[[f32; 3]],
-    source_planes: Option<&SourcePixelPlanesCharacteristics>,
-    (raster_dz, raster_dy, raster_dx): (f32, f32, f32),
-) {
-    // ── Obtain plane orientation ─────────────────────────────────────────
-    let (iop, ipp, ps_row, ps_col, _slice_dz) = if let Some(sp) = source_planes {
-        let iop = match sp.image_orientation { Some(v) => v, None => return };
-        let ipp = match sp.image_position   { Some(v) => v, None => return };
-        let (row_sp, col_sp) = match sp.pixel_spacing { Some(v) => v, None => return };
-        let slice_dz = sp.slice_spacing.unwrap_or(raster_dz);
-        (iop, ipp, row_sp, col_sp, slice_dz)
-    } else {
-        // BRTO: axial orientation (X→row, Y→col), IPP from mean Z of contour.
-        let iop: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        let avg_z = contour.iter().map(|p| p[2]).sum::<f32>() / contour.len() as f32;
-        let ipp = [0.0f32, 0.0, avg_z];
-        (iop, ipp, raster_dy, raster_dx, raster_dz)
-    };
+fn build_target_occupancy_from_sampling_geometry(
+    _structure: &RtStructure,
+    resolved_contours: &[ResolvedContourSampling],
+    _target_lattice: TargetCacheLattice,
+) -> Option<StructureOccupancy> {
+    let native_lattice = derive_structure_native_lattice(resolved_contours)?;
+    rasterize_structure_to_native_occupancy(
+        resolved_contours,
+        native_lattice,
+    )
+}
+
+fn rasterize_structure_to_native_occupancy(
+    resolved_contours: &[ResolvedContourSampling],
+    native_lattice: StructureNativeLattice,
+) -> Option<StructureOccupancy> {
+    let iop = native_lattice.image_orientation;
+    let ipp = native_lattice.image_position;
+    let (ps_row, ps_col) = native_lattice.pixel_spacing;
+    let slice_spacing = native_lattice.slice_spacing;
+    if ps_row <= 0.0 || ps_col <= 0.0 {
+        return None;
+    }
 
     let row_dir = normalize3([iop[0], iop[1], iop[2]]);
     let col_dir = normalize3([iop[3], iop[4], iop[5]]);
-    let normal  = normalize3(cross3(row_dir, col_dir));
+    let slice_fill_ranges = contour_slice_fill_ranges(resolved_contours, slice_spacing);
 
-    // ── Project contour to 2-D (col=u, row=v) pixel coords ──────────────
-    let mut poly_uv: Vec<(f32, f32)> = Vec::with_capacity(contour.len());
-    for p in contour {
-        let d = [p[0] - ipp[0], p[1] - ipp[1], p[2] - ipp[2]];
-        let u = dot3(d, col_dir) / ps_col;
-        let v = dot3(d, row_dir) / ps_row;
-        poly_uv.push((u, v));
+    let mut min_slice = i32::MAX;
+    let mut max_slice = i32::MIN;
+    let mut min_row = i32::MAX;
+    let mut max_row = i32::MIN;
+    let mut min_col = i32::MAX;
+    let mut max_col = i32::MIN;
+
+    for (contour_idx, resolved) in resolved_contours.iter().enumerate() {
+        if resolved.points_mm.len() < 3 {
+            continue;
+        }
+
+        let poly_uv = project_points_to_plane_uv(&resolved.points_mm, ipp, row_dir, col_dir, ps_row, ps_col);
+
+        if poly_uv.len() < 3 {
+            continue;
+        }
+
+        let (slice_start, slice_end) = slice_fill_ranges[contour_idx];
+        min_slice = min_slice.min(slice_start);
+        max_slice = max_slice.max(slice_end);
+
+        let (mut min_u, mut max_u, mut min_v, mut max_v) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for (u, v) in &poly_uv {
+            min_u = min_u.min(*u);
+            max_u = max_u.max(*u);
+            min_v = min_v.min(*v);
+            max_v = max_v.max(*v);
+        }
+
+        let u0 = min_u.floor() as i32;
+        let u1 = max_u.ceil() as i32;
+        let v0 = min_v.floor() as i32;
+        let v1 = max_v.ceil() as i32;
+        min_col = min_col.min(u0);
+        max_col = max_col.max(u1);
+        min_row = min_row.min(v0);
+        max_row = max_row.max(v1);
     }
 
+    if min_slice > max_slice || min_row > max_row || min_col > max_col {
+        return None;
+    }
+
+    let shape = NativeOccupancyShape {
+        slice_start: min_slice,
+        row_start: min_row,
+        col_start: min_col,
+        slices: (max_slice - min_slice + 1) as usize,
+        rows: (max_row - min_row + 1) as usize,
+        cols: (max_col - min_col + 1) as usize,
+    };
+    let mut filled_cells = vec![0u8; shape.slices * shape.rows * shape.cols];
+    let mut filled_count = 0usize;
+
+    for (contour_idx, resolved) in resolved_contours.iter().enumerate() {
+        if resolved.points_mm.len() < 3 {
+            continue;
+        }
+
+        let poly_uv = project_points_to_plane_uv(&resolved.points_mm, ipp, row_dir, col_dir, ps_row, ps_col);
+
+        if poly_uv.len() < 3 {
+            continue;
+        }
+
+        let (slice_start, slice_end) = slice_fill_ranges[contour_idx];
+
+        let (mut min_u, mut max_u, mut min_v, mut max_v) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for (u, v) in &poly_uv {
+            min_u = min_u.min(*u);
+            max_u = max_u.max(*u);
+            min_v = min_v.min(*v);
+            max_v = max_v.max(*v);
+        }
+
+        let u0 = min_u.floor() as i32;
+        let u1 = max_u.ceil() as i32;
+        let v0 = min_v.floor() as i32;
+        let v1 = max_v.ceil() as i32;
+
+        for vv in v0..=v1 {
+            for uu in u0..=u1 {
+                if point_in_polygon(uu as f32 + 0.5, vv as f32 + 0.5, &poly_uv) {
+                    let row_local = (vv - shape.row_start) as usize;
+                    let col_local = (uu - shape.col_start) as usize;
+                    for slice_index in slice_start..=slice_end {
+                        let slice_local = (slice_index - shape.slice_start) as usize;
+                        let idx = slice_local * shape.rows * shape.cols
+                            + row_local * shape.cols
+                            + col_local;
+                        if filled_cells[idx] == 0 {
+                            filled_cells[idx] = 1;
+                            filled_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(StructureOccupancy {
+        lattice: OccupancyLattice::Native(native_lattice, shape),
+        filled_cells,
+        voxel_mm3: filled_count as f32 * ps_row * ps_col * slice_spacing,
+    })
+}
+
+fn contour_slice_fill_ranges(
+    resolved_contours: &[ResolvedContourSampling],
+    slice_spacing: f32,
+) -> Vec<(i32, i32)> {
+    let mut contour_slice_indices: Vec<(usize, i32)> = resolved_contours
+        .iter()
+        .enumerate()
+        .map(|(idx, resolved)| {
+            (
+                idx,
+                (resolved.plane_offset_mm / slice_spacing).round() as i32,
+            )
+        })
+        .collect();
+    contour_slice_indices.sort_by_key(|&(_, slice_index)| slice_index);
+
+    let mut grouped_planes: Vec<(i32, Vec<usize>)> = Vec::new();
+    for (contour_idx, slice_index) in contour_slice_indices {
+        match grouped_planes.last_mut() {
+            Some((group_slice_index, contour_indices)) if *group_slice_index == slice_index => {
+                contour_indices.push(contour_idx);
+            }
+            _ => grouped_planes.push((slice_index, vec![contour_idx])),
+        }
+    }
+
+    let mut ranges = vec![(0, 0); resolved_contours.len()];
+    for (group_idx, (slice_index, contour_indices)) in grouped_planes.iter().enumerate() {
+        let start = if group_idx == 0 {
+            *slice_index
+        } else {
+            midpoint_slice_index(grouped_planes[group_idx - 1].0, *slice_index) + 1
+        };
+        let end = if group_idx + 1 == grouped_planes.len() {
+            *slice_index
+        } else {
+            midpoint_slice_index(*slice_index, grouped_planes[group_idx + 1].0)
+        };
+        for &contour_idx in contour_indices {
+            ranges[contour_idx] = (start, end);
+        }
+    }
+
+    ranges
+}
+
+fn midpoint_slice_index(a: i32, b: i32) -> i32 {
+    (a + b).div_euclid(2)
+}
+
+fn project_native_occupancy_to_target_lattice(
+    occupancy: &StructureOccupancy,
+    target_lattice: TargetCacheLattice,
+) -> Option<StructureOccupancy> {
+    let OccupancyLattice::Native(native_lattice, shape) = occupancy.lattice else {
+        return None;
+    };
+    let (nz, ny, nx) = target_lattice.dims;
+    let (dz, dy, dx) = target_lattice.spacing;
+    if nz == 0 || ny == 0 || nx == 0 || dz <= 0.0 || dy <= 0.0 || dx <= 0.0 {
+        return None;
+    }
+
+    let iop = native_lattice.image_orientation;
+    let ipp = native_lattice.image_position;
+    let (ps_row, ps_col) = native_lattice.pixel_spacing;
+    let slice_spacing = native_lattice.slice_spacing;
+    let row_dir = normalize3([iop[0], iop[1], iop[2]]);
+    let col_dir = normalize3([iop[3], iop[4], iop[5]]);
+    let normal = normalize3(cross3(row_dir, col_dir));
+
+    let mut filled_cells = vec![0u8; nz * ny * nx];
+    let mut filled_count = 0usize;
+
+    for slice in 0..shape.slices {
+        for row in 0..shape.rows {
+            for col in 0..shape.cols {
+                let native_idx = slice * shape.rows * shape.cols + row * shape.cols + col;
+                if occupancy.filled_cells[native_idx] == 0 {
+                    continue;
+                }
+
+                let slice_index = shape.slice_start + slice as i32;
+                let row_index = shape.row_start + row as i32;
+                let col_index = shape.col_start + col as i32;
+
+                let u = (col_index as f32 + 0.5) * ps_col;
+                let v = (row_index as f32 + 0.5) * ps_row;
+                let offset = (slice_index as f32 + 0.5) * slice_spacing;
+
+                let px = ipp[0]
+                    + col_dir[0] * u
+                    + row_dir[0] * v
+                    + normal[0] * offset;
+                let py = ipp[1]
+                    + col_dir[1] * u
+                    + row_dir[1] * v
+                    + normal[1] * offset;
+                let pz = ipp[2]
+                    + col_dir[2] * u
+                    + row_dir[2] * v
+                    + normal[2] * offset;
+
+                let xi = (px / dx).round() as isize;
+                let yi = (py / dy).round() as isize;
+                let zi = (pz / dz).round() as isize;
+                if xi < 0 || yi < 0 || zi < 0 {
+                    continue;
+                }
+                let (xu, yu, zu) = (xi as usize, yi as usize, zi as usize);
+                if zu >= nz || yu >= ny || xu >= nx {
+                    continue;
+                }
+                let idx = zu * ny * nx + yu * nx + xu;
+                if filled_cells[idx] == 0 {
+                    filled_cells[idx] = 1;
+                    filled_count += 1;
+                }
+            }
+        }
+    }
+
+    Some(StructureOccupancy {
+        lattice: OccupancyLattice::Target(target_lattice),
+        filled_cells,
+        voxel_mm3: filled_count as f32 * dx * dy * dz,
+    })
+}
+
+fn rasterize_resolved_contours_to_target_occupancy(
+    structure_label: &str,
+    resolved_contours: &[ResolvedContourSampling],
+    target_lattice: TargetCacheLattice,
+) -> Option<StructureOccupancy> {
+    let (nz, ny, nx) = target_lattice.dims;
+    let (dz, dy, dx) = target_lattice.spacing;
+    if nz == 0 || ny == 0 || nx == 0 || dz <= 0.0 || dy <= 0.0 || dx <= 0.0 {
+        return None;
+    }
+
+    let mut mask = vec![0u8; nz * ny * nx];
+    let mut voxel_count = 0usize;
+
+    for resolved in resolved_contours {
+        if resolved.points_mm.len() < 3 {
+            continue;
+        }
+        rasterize_resolved_contour_into_target_mask(
+            &mut mask,
+            &mut voxel_count,
+            target_lattice,
+            structure_label,
+            resolved,
+        );
+    }
+
+    Some(StructureOccupancy {
+        lattice: OccupancyLattice::Target(target_lattice),
+        filled_cells: mask,
+        voxel_mm3: voxel_count as f32 * dx * dy * dz,
+    })
+}
+
+fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampling> {
+    let mut resolved = Vec::new();
+
+    for (contour_index, points_mm) in structure.contours.iter().enumerate() {
+        let Some(geometry) = structure.effective_sampling_geometry(contour_index).cloned() else {
+            continue;
+        };
+        if points_mm.len() < 3 {
+            continue;
+        }
+
+        let Some(plane_offset_mm) = structure
+            .contour_sampling
+            .get(contour_index)
+            .and_then(|meta| meta.plane_offset_mm)
+            .or_else(|| compute_contour_plane_offset_mm(points_mm, &geometry))
+        else {
+            eprintln!(
+                "RTSTRUCT: contour resolution skipped for '{}' contour={} due to incomplete sampling geometry",
+                structure.name,
+                contour_index,
+            );
+            continue;
+        };
+
+        if let Some(normal_span_mm) = contour_normal_span_mm(points_mm, &geometry) {
+            if normal_span_mm > 0.5 {
+                eprintln!(
+                    "RTSTRUCT: contour plane residual for '{}' contour={} is {:.6} mm",
+                    structure.name,
+                    contour_index,
+                    normal_span_mm,
+                );
+            }
+        }
+
+        resolved.push(ResolvedContourSampling {
+            contour_index,
+            points_mm: points_mm.clone(),
+            geometry,
+            plane_offset_mm,
+        });
+    }
+
+    resolved
+}
+
+fn derive_structure_native_lattice(
+    resolved_contours: &[ResolvedContourSampling],
+) -> Option<StructureNativeLattice> {
+    let first = resolved_contours.first()?;
+    let image_orientation = first.geometry.image_orientation?;
+    let image_position = first.geometry.image_position?;
+    let pixel_spacing = first.geometry.pixel_spacing?;
+    let slice_spacing = first.geometry.slice_spacing.filter(|&v| v > 0.0)?;
+
+    let lattice = StructureNativeLattice {
+        image_orientation,
+        image_position,
+        pixel_spacing,
+        slice_spacing,
+    };
+
+    for resolved in resolved_contours.iter().skip(1) {
+        let Some(other_iop) = resolved.geometry.image_orientation else {
+            return None;
+        };
+        let Some(other_spacing) = resolved.geometry.pixel_spacing else {
+            return None;
+        };
+        let Some(other_slice_spacing) = resolved.geometry.slice_spacing else {
+            return None;
+        };
+        if !approx_eq_iop(lattice.image_orientation, other_iop)
+            || !approx_eq2(lattice.pixel_spacing, other_spacing)
+            || (lattice.slice_spacing - other_slice_spacing).abs() > 1e-3
+        {
+            return None;
+        }
+    }
+
+    Some(lattice)
+}
+
+fn compute_contour_plane_offset_mm(
+    points_mm: &[[f32; 3]],
+    geometry: &SamplingGeometry,
+) -> Option<f32> {
+    let ipp = geometry.image_position?;
+    let normal = sampling_geometry_normal(geometry)?;
+    let sum = points_mm.iter().fold(0.0f32, |acc, point| {
+        acc + dot3(
+            [point[0] - ipp[0], point[1] - ipp[1], point[2] - ipp[2]],
+            normal,
+        )
+    });
+    Some(sum / points_mm.len() as f32)
+}
+
+fn contour_normal_span_mm(points_mm: &[[f32; 3]], geometry: &SamplingGeometry) -> Option<f32> {
+    let ipp = geometry.image_position?;
+    let normal = sampling_geometry_normal(geometry)?;
+    let mut min_offset = f32::INFINITY;
+    let mut max_offset = f32::NEG_INFINITY;
+    for point in points_mm {
+        let offset = dot3(
+            [point[0] - ipp[0], point[1] - ipp[1], point[2] - ipp[2]],
+            normal,
+        );
+        min_offset = min_offset.min(offset);
+        max_offset = max_offset.max(offset);
+    }
+    Some(max_offset - min_offset)
+}
+
+fn sampling_geometry_normal(geometry: &SamplingGeometry) -> Option<[f32; 3]> {
+    let iop = geometry.image_orientation?;
+    Some(normalize3(cross3(
+        [iop[0], iop[1], iop[2]],
+        [iop[3], iop[4], iop[5]],
+    )))
+}
+
+fn approx_eq_iop(a: [f32; 6], b: [f32; 6]) -> bool {
+    a.into_iter()
+        .zip(b)
+        .all(|(left, right)| (left - right).abs() <= 1e-4)
+}
+
+fn approx_eq2(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() <= 1e-4 && (a.1 - b.1).abs() <= 1e-4
+}
+
+fn rasterize_resolved_contour_into_target_mask(
+    mask: &mut [u8],
+    voxel_count: &mut usize,
+    target_lattice: TargetCacheLattice,
+    structure_label: &str,
+    resolved: &ResolvedContourSampling,
+) {
+    let (nz, ny, nx) = target_lattice.dims;
+    let (dz, dy, dx) = target_lattice.spacing;
+    let Some(frame) = contour_plane_frame_from_resolved(resolved) else {
+        return;
+    };
+    let poly_uv = project_points_to_plane_uv(
+        &resolved.points_mm,
+        frame.ipp,
+        frame.row_dir,
+        frame.col_dir,
+        frame.ps_row,
+        frame.ps_col,
+    );
     if poly_uv.len() < 3 {
         return;
     }
+    let is_oblique_source_plane = !is_identity_axial_iop(frame.iop);
 
-    // ── Bounding box in pixel coords ────────────────────────────────────
-    let (mut min_u, mut max_u, mut min_v, mut max_v) =
-        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-    for (u, v) in &poly_uv {
-        min_u = min_u.min(*u); max_u = max_u.max(*u);
-        min_v = min_v.min(*v); max_v = max_v.max(*v);
+    if is_oblique_source_plane {
+        let first = resolved.points_mm[0];
+        let mid = resolved.points_mm[resolved.points_mm.len() / 2];
+        let (min_offset, max_offset) = contour_offset_range(&resolved.points_mm, frame.ipp, frame.normal);
+        eprintln!(
+            "RTSTRUCT DEBUG oblique contour plane: label={} contour={} points={} ipp=[{:.4}, {:.4}, {:.4}] normal=[{:.6}, {:.6}, {:.6}] offset_mm[min={:.6}, avg={:.6}, max={:.6}] sample0=[{:.4}, {:.4}, {:.4}] sample_mid=[{:.4}, {:.4}, {:.4}]",
+            structure_label,
+            resolved.contour_index,
+            resolved.points_mm.len(),
+            frame.ipp[0],
+            frame.ipp[1],
+            frame.ipp[2],
+            frame.normal[0],
+            frame.normal[1],
+            frame.normal[2],
+            min_offset,
+            frame.contour_offset_mm,
+            max_offset,
+            first[0],
+            first[1],
+            first[2],
+            mid[0],
+            mid[1],
+            mid[2]
+        );
     }
 
-    let u0 = min_u.floor() as isize;
-    let u1 = max_u.ceil()  as isize;
-    let v0 = min_v.floor() as isize;
-    let v1 = max_v.ceil()  as isize;
+    // ── Bounding box in pixel coords ────────────────────────────────────
+    let ((u0, u1), (v0, v1)) = polygon_bounds_i32(&poly_uv);
+    let mut first_filled_patient: Option<[f32; 3]> = None;
 
     for vv in v0..=v1 {
         for uu in u0..=u1 {
@@ -1767,15 +2164,10 @@ fn rasterize_contour_into_ct_mask(
                 continue;
             }
             // Patient-XYZ mm for this SPPC pixel centre:
-            let px = ipp[0] + col_dir[0] * ((uu as f32 + 0.5) * ps_col)
-                            + row_dir[0] * ((vv as f32 + 0.5) * ps_row)
-                            + normal[0] * 0.0; // on-plane
-            let py = ipp[1] + col_dir[1] * ((uu as f32 + 0.5) * ps_col)
-                            + row_dir[1] * ((vv as f32 + 0.5) * ps_row)
-                            + normal[1] * 0.0;
-            let pz = ipp[2] + col_dir[2] * ((uu as f32 + 0.5) * ps_col)
-                            + row_dir[2] * ((vv as f32 + 0.5) * ps_row)
-                            + normal[2] * 0.0;
+            let [px, py, pz] = plane_uv_to_patient_mm(uu, vv, frame);
+            if first_filled_patient.is_none() {
+                first_filled_patient = Some([px, py, pz]);
+            }
 
             // Map patient-XYZ to CT voxel index.
             let xi = (px / dx).round() as isize;
@@ -1793,27 +2185,158 @@ fn rasterize_contour_into_ct_mask(
             }
         }
     }
+
+    if is_oblique_source_plane {
+        let original = resolved.points_mm[0];
+        let original_offset = dot3(
+            [original[0] - frame.ipp[0], original[1] - frame.ipp[1], original[2] - frame.ipp[2]],
+            frame.normal,
+        );
+        if let Some(reconstructed) = first_filled_patient {
+            let reconstructed_offset = dot3(
+                [
+                    reconstructed[0] - frame.ipp[0],
+                    reconstructed[1] - frame.ipp[1],
+                    reconstructed[2] - frame.ipp[2],
+                ],
+                frame.normal,
+            );
+            eprintln!(
+                "RTSTRUCT DEBUG oblique raster sample: label={} contour={} original=[{:.4}, {:.4}, {:.4}] original_offset_mm={:.6} reconstructed=[{:.4}, {:.4}, {:.4}] reconstructed_offset_mm={:.6}",
+                structure_label,
+                resolved.contour_index,
+                original[0],
+                original[1],
+                original[2],
+                original_offset,
+                reconstructed[0],
+                reconstructed[1],
+                reconstructed[2],
+                reconstructed_offset,
+            );
+        } else {
+            eprintln!(
+                "RTSTRUCT DEBUG oblique raster sample: label={} contour={} original=[{:.4}, {:.4}, {:.4}] original_offset_mm={:.6} reconstructed=<none>",
+                structure_label,
+                resolved.contour_index,
+                original[0],
+                original[1],
+                original[2],
+                original_offset,
+            );
+        }
+    }
 }
 
-fn draw_cached_boundary(
+fn contour_plane_frame_from_resolved(
+    resolved: &ResolvedContourSampling,
+) -> Option<ContourPlaneFrame> {
+    let geometry = &resolved.geometry;
+    let iop = geometry.image_orientation?;
+    let ipp = geometry.image_position?;
+    let (ps_row, ps_col) = geometry.pixel_spacing?;
+    let row_dir = normalize3([iop[0], iop[1], iop[2]]);
+    let col_dir = normalize3([iop[3], iop[4], iop[5]]);
+    let normal = normalize3(cross3(row_dir, col_dir));
+    Some(ContourPlaneFrame {
+        iop,
+        ipp,
+        row_dir,
+        col_dir,
+        normal,
+        ps_row,
+        ps_col,
+        contour_offset_mm: resolved.plane_offset_mm,
+    })
+}
+
+fn project_points_to_plane_uv(
+    points_mm: &[[f32; 3]],
+    ipp: [f32; 3],
+    row_dir: [f32; 3],
+    col_dir: [f32; 3],
+    ps_row: f32,
+    ps_col: f32,
+) -> Vec<(f32, f32)> {
+    let mut poly_uv = Vec::with_capacity(points_mm.len());
+    for point in points_mm {
+        let delta = [point[0] - ipp[0], point[1] - ipp[1], point[2] - ipp[2]];
+        let u = dot3(delta, col_dir) / ps_col;
+        let v = dot3(delta, row_dir) / ps_row;
+        poly_uv.push((u, v));
+    }
+    poly_uv
+}
+
+fn polygon_bounds_i32(poly_uv: &[(f32, f32)]) -> ((i32, i32), (i32, i32)) {
+    let (mut min_u, mut max_u, mut min_v, mut max_v) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for (u, v) in poly_uv {
+        min_u = min_u.min(*u);
+        max_u = max_u.max(*u);
+        min_v = min_v.min(*v);
+        max_v = max_v.max(*v);
+    }
+    (
+        (min_u.floor() as i32, max_u.ceil() as i32),
+        (min_v.floor() as i32, max_v.ceil() as i32),
+    )
+}
+
+fn plane_uv_to_patient_mm(uu: i32, vv: i32, frame: ContourPlaneFrame) -> [f32; 3] {
+    let u = (uu as f32 + 0.5) * frame.ps_col;
+    let v = (vv as f32 + 0.5) * frame.ps_row;
+    [
+        frame.ipp[0] + frame.col_dir[0] * u + frame.row_dir[0] * v + frame.normal[0] * frame.contour_offset_mm,
+        frame.ipp[1] + frame.col_dir[1] * u + frame.row_dir[1] * v + frame.normal[1] * frame.contour_offset_mm,
+        frame.ipp[2] + frame.col_dir[2] * u + frame.row_dir[2] * v + frame.normal[2] * frame.contour_offset_mm,
+    ]
+}
+
+fn contour_offset_range(
+    points_mm: &[[f32; 3]],
+    ipp: [f32; 3],
+    normal: [f32; 3],
+) -> (f32, f32) {
+    let mut min_offset = f32::INFINITY;
+    let mut max_offset = f32::NEG_INFINITY;
+    for point in points_mm {
+        let offset = dot3(
+            [point[0] - ipp[0], point[1] - ipp[1], point[2] - ipp[2]],
+            normal,
+        );
+        min_offset = min_offset.min(offset);
+        max_offset = max_offset.max(offset);
+    }
+    (min_offset, max_offset)
+}
+
+fn draw_cached_occupancy_boundary(
     painter: &egui::Painter,
-    cache: &StructureSliceCache,
+    occupancy: &StructureOccupancy,
     plane: Plane,
     cursor: Cursor3D,
+    target_dims: (usize, usize, usize),
+    target_spacing: (f32, f32, f32),
     origin: Pos2,
     scale: f32,
     v_flip: bool,
     phys_h: f32,
     color: Color32,
-) {
+) -> bool {
     let stroke = Stroke::new(1.25, color);
-    let segments = match plane {
-        Plane::Axial    => cache.axial_segments.get(cursor.axial_index())
-            .map(|s| s.as_slice()).unwrap_or(&[]),
-        Plane::Coronal  => cache.coronal_segments.get(cursor.coronal_index())
-            .map(|s| s.as_slice()).unwrap_or(&[]),
-        Plane::Sagittal => cache.sagittal_segments.get(cursor.sagittal_index())
-            .map(|s| s.as_slice()).unwrap_or(&[]),
+    let Some(segments) = extract_occupancy_segments_for_plane(
+        occupancy,
+        plane,
+        cursor,
+        target_dims,
+        target_spacing,
+    ) else {
+        return false;
     };
     for (a, b) in segments {
         painter.line_segment(
@@ -1824,6 +2347,554 @@ fn draw_cached_boundary(
             stroke,
         );
     }
+    true
+}
+
+fn extract_occupancy_segments_for_plane(
+    occupancy: &StructureOccupancy,
+    plane: Plane,
+    cursor: Cursor3D,
+    target_dims: (usize, usize, usize),
+    target_spacing: (f32, f32, f32),
+) -> Option<Vec<([f32; 2], [f32; 2])>> {
+    match occupancy.lattice {
+        OccupancyLattice::Target(target_lattice) => {
+            Some(extract_target_occupancy_segments_for_plane(occupancy, target_lattice, plane, cursor))
+        }
+        OccupancyLattice::Native(native_lattice, shape) => {
+            extract_native_occupancy_segments_for_plane(
+                occupancy,
+                native_lattice,
+                shape,
+                plane,
+                cursor,
+                target_dims,
+                target_spacing,
+            )
+        }
+    }
+}
+
+fn extract_target_occupancy_segments_for_plane(
+    occupancy: &StructureOccupancy,
+    target_lattice: TargetCacheLattice,
+    plane: Plane,
+    cursor: Cursor3D,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let (nz, ny, nx) = target_lattice.dims;
+    let (dz, dy, dx) = target_lattice.spacing;
+    let mask = &occupancy.filled_cells;
+    let mut plane_mask;
+    let (width, height, u_step, v_step) = match plane {
+        Plane::Axial => {
+            let z = cursor.axial_index();
+            if z >= nz {
+                return Vec::new();
+            }
+            plane_mask = vec![0u8; ny * nx];
+            for y in 0..ny {
+                let src = z * ny * nx + y * nx;
+                let dst = y * nx;
+                plane_mask[dst..dst + nx].copy_from_slice(&mask[src..src + nx]);
+            }
+            (nx, ny, dx, dy)
+        }
+        Plane::Coronal => {
+            let y = cursor.coronal_index();
+            if y >= ny {
+                return Vec::new();
+            }
+            plane_mask = vec![0u8; nz * nx];
+            for z in 0..nz {
+                for x in 0..nx {
+                    plane_mask[z * nx + x] = mask[z * ny * nx + y * nx + x];
+                }
+            }
+            (nx, nz, dx, dz)
+        }
+        Plane::Sagittal => {
+            let x = cursor.sagittal_index();
+            if x >= nx {
+                return Vec::new();
+            }
+            plane_mask = vec![0u8; nz * ny];
+            for z in 0..nz {
+                for y in 0..ny {
+                    plane_mask[z * ny + y] = mask[z * ny * nx + y * nx + x];
+                }
+            }
+            (ny, nz, dy, dz)
+        }
+    };
+
+    extract_boundary_segments_from_plane_mask(&plane_mask, width, height, u_step, v_step, 0.0, 0.0)
+}
+
+fn extract_native_occupancy_segments_for_plane(
+    occupancy: &StructureOccupancy,
+    native_lattice: StructureNativeLattice,
+    shape: NativeOccupancyShape,
+    plane: Plane,
+    cursor: Cursor3D,
+    target_dims: (usize, usize, usize),
+    target_spacing: (f32, f32, f32),
+) -> Option<Vec<([f32; 2], [f32; 2])>> {
+    if !is_identity_axial_iop(native_lattice.image_orientation) {
+        return extract_oblique_native_occupancy_segments_for_plane(
+            occupancy,
+            native_lattice,
+            shape,
+            plane,
+            cursor,
+            target_dims,
+            target_spacing,
+        );
+    }
+
+    let (dz, dy, dx) = target_spacing;
+    let mut plane_mask;
+    let (width, height, u_step, v_step, u_origin, v_origin, plane_mm) = match plane {
+        Plane::Axial => {
+            plane_mask = vec![0u8; shape.cols * shape.rows];
+            (
+                shape.rows,
+                shape.cols,
+                native_lattice.pixel_spacing.0,
+                native_lattice.pixel_spacing.1,
+                native_lattice.image_position[0] + shape.row_start as f32 * native_lattice.pixel_spacing.0,
+                native_lattice.image_position[1] + shape.col_start as f32 * native_lattice.pixel_spacing.1,
+                cursor.z * dz,
+            )
+        }
+        Plane::Coronal => {
+            plane_mask = vec![0u8; shape.slices * shape.rows];
+            (
+                shape.rows,
+                shape.slices,
+                native_lattice.pixel_spacing.0,
+                native_lattice.slice_spacing,
+                native_lattice.image_position[0] + shape.row_start as f32 * native_lattice.pixel_spacing.0,
+                native_lattice.image_position[2] + shape.slice_start as f32 * native_lattice.slice_spacing,
+                cursor.y * dy,
+            )
+        }
+        Plane::Sagittal => {
+            plane_mask = vec![0u8; shape.slices * shape.cols];
+            (
+                shape.cols,
+                shape.slices,
+                native_lattice.pixel_spacing.1,
+                native_lattice.slice_spacing,
+                native_lattice.image_position[1] + shape.col_start as f32 * native_lattice.pixel_spacing.1,
+                native_lattice.image_position[2] + shape.slice_start as f32 * native_lattice.slice_spacing,
+                cursor.x * dx,
+            )
+        }
+    };
+
+    for slice in 0..shape.slices {
+        for row in 0..shape.rows {
+            for col in 0..shape.cols {
+                let native_idx = slice * shape.rows * shape.cols + row * shape.cols + col;
+                if occupancy.filled_cells[native_idx] == 0 {
+                    continue;
+                }
+
+                match plane {
+                    Plane::Axial => {
+                        let z0 = native_lattice.image_position[2]
+                            + (shape.slice_start + slice as i32) as f32 * native_lattice.slice_spacing;
+                        let z1 = z0 + native_lattice.slice_spacing;
+                        if plane_mm >= z0 && plane_mm <= z1 {
+                            plane_mask[col * shape.rows + row] = 1;
+                        }
+                    }
+                    Plane::Coronal => {
+                        let y0 = native_lattice.image_position[1]
+                            + (shape.col_start + col as i32) as f32 * native_lattice.pixel_spacing.1;
+                        let y1 = y0 + native_lattice.pixel_spacing.1;
+                        if plane_mm >= y0 && plane_mm <= y1 {
+                            plane_mask[slice * shape.rows + row] = 1;
+                        }
+                    }
+                    Plane::Sagittal => {
+                        let x0 = native_lattice.image_position[0]
+                            + (shape.row_start + row as i32) as f32 * native_lattice.pixel_spacing.0;
+                        let x1 = x0 + native_lattice.pixel_spacing.0;
+                        if plane_mm >= x0 && plane_mm <= x1 {
+                            plane_mask[slice * shape.cols + col] = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(extract_boundary_segments_from_plane_mask(
+        &plane_mask,
+        width,
+        height,
+        u_step,
+        v_step,
+        u_origin,
+        v_origin,
+    ))
+}
+
+fn extract_oblique_native_occupancy_segments_for_plane(
+    occupancy: &StructureOccupancy,
+    native_lattice: StructureNativeLattice,
+    shape: NativeOccupancyShape,
+    plane: Plane,
+    cursor: Cursor3D,
+    _target_dims: (usize, usize, usize),
+    target_spacing: (f32, f32, f32),
+) -> Option<Vec<([f32; 2], [f32; 2])>> {
+    let plane_mm = match plane {
+        Plane::Axial => cursor.z * target_spacing.0,
+        Plane::Coronal => cursor.y * target_spacing.1,
+        Plane::Sagittal => cursor.x * target_spacing.2,
+    };
+
+    let row_vec = scale3(
+        [
+            native_lattice.image_orientation[0],
+            native_lattice.image_orientation[1],
+            native_lattice.image_orientation[2],
+        ],
+        native_lattice.pixel_spacing.0,
+    );
+    let col_vec = scale3(
+        [
+            native_lattice.image_orientation[3],
+            native_lattice.image_orientation[4],
+            native_lattice.image_orientation[5],
+        ],
+        native_lattice.pixel_spacing.1,
+    );
+    let normal = normalize3(cross3(
+        [
+            native_lattice.image_orientation[0],
+            native_lattice.image_orientation[1],
+            native_lattice.image_orientation[2],
+        ],
+        [
+            native_lattice.image_orientation[3],
+            native_lattice.image_orientation[4],
+            native_lattice.image_orientation[5],
+        ],
+    ));
+    let slice_vec = scale3(normal, native_lattice.slice_spacing);
+
+    let (u_step, v_step) = oblique_plane_steps(row_vec, col_vec, slice_vec, plane)?;
+    let mut polygons: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut min_u = f32::INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+
+    for slice in 0..shape.slices {
+        for row in 0..shape.rows {
+            for col in 0..shape.cols {
+                let native_idx = slice * shape.rows * shape.cols + row * shape.cols + col;
+                if occupancy.filled_cells[native_idx] == 0 {
+                    continue;
+                }
+
+                let voxel_origin = add3(
+                    add3(
+                        add3(
+                            native_lattice.image_position,
+                            scale3(row_vec, (shape.row_start + row as i32) as f32),
+                        ),
+                        scale3(col_vec, (shape.col_start + col as i32) as f32),
+                    ),
+                    scale3(slice_vec, (shape.slice_start + slice as i32) as f32),
+                );
+
+                let corners = voxel_corners(voxel_origin, row_vec, col_vec, slice_vec);
+                let polygon = intersect_voxel_with_view_plane(&corners, plane, plane_mm);
+                if polygon.len() < 3 {
+                    continue;
+                }
+                for point in &polygon {
+                    min_u = min_u.min(point[0]);
+                    min_v = min_v.min(point[1]);
+                    max_u = max_u.max(point[0]);
+                    max_v = max_v.max(point[1]);
+                }
+                polygons.push(polygon);
+            }
+        }
+    }
+
+    if polygons.is_empty() || !min_u.is_finite() || !min_v.is_finite() || !max_u.is_finite() || !max_v.is_finite() {
+        return Some(Vec::new());
+    }
+
+    let width = (((max_u - min_u) / u_step).ceil().max(0.0) as usize).saturating_add(1);
+    let height = (((max_v - min_v) / v_step).ceil().max(0.0) as usize).saturating_add(1);
+    if width == 0 || height == 0 {
+        return Some(Vec::new());
+    }
+
+    let mut plane_mask = vec![0u8; width * height];
+    for polygon_mm in polygons {
+        let polygon_uv: Vec<(f32, f32)> = polygon_mm
+            .iter()
+            .map(|point| ((point[0] - min_u) / u_step, (point[1] - min_v) / v_step))
+            .collect();
+        let ((u0, u1), (v0, v1)) = polygon_bounds_i32(&polygon_uv);
+        for vv in v0..=v1 {
+            for uu in u0..=u1 {
+                if uu < 0 || vv < 0 {
+                    continue;
+                }
+                let (u_idx, v_idx) = (uu as usize, vv as usize);
+                if u_idx >= width || v_idx >= height {
+                    continue;
+                }
+                if polygon_covers_cell(uu as f32, vv as f32, &polygon_uv) {
+                    plane_mask[v_idx * width + u_idx] = 1;
+                }
+            }
+        }
+    }
+
+    Some(extract_boundary_segments_from_plane_mask(
+        &plane_mask,
+        width,
+        height,
+        u_step,
+        v_step,
+        min_u,
+        min_v,
+    ))
+}
+
+fn oblique_plane_steps(
+    row_vec: [f32; 3],
+    col_vec: [f32; 3],
+    slice_vec: [f32; 3],
+    plane: Plane,
+) -> Option<(f32, f32)> {
+    let projected = [
+        project_vector_to_view_plane(row_vec, plane),
+        project_vector_to_view_plane(col_vec, plane),
+        project_vector_to_view_plane(slice_vec, plane),
+    ];
+
+    let mut u_step = f32::INFINITY;
+    let mut v_step = f32::INFINITY;
+    for [u, v] in projected {
+        if u.abs() > 1e-4 {
+            u_step = u_step.min(u.abs());
+        }
+        if v.abs() > 1e-4 {
+            v_step = v_step.min(v.abs());
+        }
+    }
+    if !u_step.is_finite() || !v_step.is_finite() {
+        return None;
+    }
+    Some((u_step, v_step))
+}
+
+fn voxel_corners(
+    origin: [f32; 3],
+    row_vec: [f32; 3],
+    col_vec: [f32; 3],
+    slice_vec: [f32; 3],
+) -> [[f32; 3]; 8] {
+    let rc = add3(row_vec, col_vec);
+    let rs = add3(row_vec, slice_vec);
+    let cs = add3(col_vec, slice_vec);
+    let rcs = add3(rc, slice_vec);
+    [
+        origin,
+        add3(origin, row_vec),
+        add3(origin, col_vec),
+        add3(origin, rc),
+        add3(origin, slice_vec),
+        add3(origin, rs),
+        add3(origin, cs),
+        add3(origin, rcs),
+    ]
+}
+
+fn intersect_voxel_with_view_plane(
+    corners: &[[f32; 3]; 8],
+    plane: Plane,
+    plane_mm: f32,
+) -> Vec<[f32; 2]> {
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (0, 2), (0, 4),
+        (1, 3), (1, 5),
+        (2, 3), (2, 6),
+        (3, 7),
+        (4, 5), (4, 6),
+        (5, 7),
+        (6, 7),
+    ];
+    let axis = match plane {
+        Plane::Axial => 2,
+        Plane::Coronal => 1,
+        Plane::Sagittal => 0,
+    };
+    let mut points = Vec::new();
+    for (a_idx, b_idx) in EDGES {
+        let a = corners[a_idx];
+        let b = corners[b_idx];
+        let da = a[axis] - plane_mm;
+        let db = b[axis] - plane_mm;
+        if da.abs() <= 1e-4 && db.abs() <= 1e-4 {
+            push_unique_plane_point(&mut points, project_point_to_view_plane(a, plane));
+            push_unique_plane_point(&mut points, project_point_to_view_plane(b, plane));
+            continue;
+        }
+        if da.abs() <= 1e-4 {
+            push_unique_plane_point(&mut points, project_point_to_view_plane(a, plane));
+            continue;
+        }
+        if db.abs() <= 1e-4 {
+            push_unique_plane_point(&mut points, project_point_to_view_plane(b, plane));
+            continue;
+        }
+        if da * db > 0.0 {
+            continue;
+        }
+        let t = da / (da - db);
+        let intersection = [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ];
+        push_unique_plane_point(&mut points, project_point_to_view_plane(intersection, plane));
+    }
+    sort_polygon_points(&mut points);
+    points
+}
+
+fn project_point_to_view_plane(point: [f32; 3], plane: Plane) -> [f32; 2] {
+    match plane {
+        Plane::Axial => [point[0], point[1]],
+        Plane::Coronal => [point[0], point[2]],
+        Plane::Sagittal => [point[1], point[2]],
+    }
+}
+
+fn project_vector_to_view_plane(vector: [f32; 3], plane: Plane) -> [f32; 2] {
+    match plane {
+        Plane::Axial => [vector[0], vector[1]],
+        Plane::Coronal => [vector[0], vector[2]],
+        Plane::Sagittal => [vector[1], vector[2]],
+    }
+}
+
+fn push_unique_plane_point(points: &mut Vec<[f32; 2]>, point: [f32; 2]) {
+    if points.iter().any(|existing| {
+        (existing[0] - point[0]).abs() <= 1e-4 && (existing[1] - point[1]).abs() <= 1e-4
+    }) {
+        return;
+    }
+    points.push(point);
+}
+
+fn sort_polygon_points(points: &mut Vec<[f32; 2]>) {
+    if points.len() < 3 {
+        return;
+    }
+    let center = points.iter().fold([0.0f32, 0.0f32], |mut acc, point| {
+        acc[0] += point[0];
+        acc[1] += point[1];
+        acc
+    });
+    let inv_len = 1.0 / points.len() as f32;
+    let centroid = [center[0] * inv_len, center[1] * inv_len];
+    points.sort_by(|a, b| {
+        let angle_a = (a[1] - centroid[1]).atan2(a[0] - centroid[0]);
+        let angle_b = (b[1] - centroid[1]).atan2(b[0] - centroid[0]);
+        angle_a.partial_cmp(&angle_b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+fn extract_boundary_segments_from_plane_mask(
+    plane_mask: &[u8],
+    width: usize,
+    height: usize,
+    u_step: f32,
+    v_step: f32,
+    u_origin: f32,
+    v_origin: f32,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let mut segments = Vec::new();
+
+    let is_set = |row: isize, col: isize| -> bool {
+        if row < 0 || col < 0 {
+            return false;
+        }
+        let (row_u, col_u) = (row as usize, col as usize);
+        if row_u >= height || col_u >= width {
+            return false;
+        }
+        plane_mask[row_u * width + col_u] != 0
+    };
+
+    for row in 0..height {
+        for col in 0..width {
+            if plane_mask[row * width + col] == 0 {
+                continue;
+            }
+            let um = u_origin + col as f32 * u_step + u_step * 0.5;
+            let vm = v_origin + row as f32 * v_step + v_step * 0.5;
+            let row_i = row as isize;
+            let col_i = col as isize;
+            let u0 = um - u_step * 0.5;
+            let u1 = um + u_step * 0.5;
+            let v0 = vm - v_step * 0.5;
+            let v1 = vm + v_step * 0.5;
+            if !is_set(row_i - 1, col_i) { segments.push(([u0, v0], [u1, v0])); }
+            if !is_set(row_i + 1, col_i) { segments.push(([u0, v1], [u1, v1])); }
+            if !is_set(row_i, col_i - 1) { segments.push(([u0, v0], [u0, v1])); }
+            if !is_set(row_i, col_i + 1) { segments.push(([u1, v0], [u1, v1])); }
+        }
+    }
+
+    segments
+}
+
+fn estimate_structure_voxel_volume(structure: &RtStructure, (dz, dy, dx): (f32, f32, f32)) -> usize {
+    if dz <= 0.0 || dy <= 0.0 || dx <= 0.0 {
+        return 0;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+
+    for contour in &structure.contours {
+        for point in contour {
+            min_x = min_x.min(point[0]);
+            min_y = min_y.min(point[1]);
+            min_z = min_z.min(point[2]);
+            max_x = max_x.max(point[0]);
+            max_y = max_y.max(point[1]);
+            max_z = max_z.max(point[2]);
+        }
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite()
+        || !max_x.is_finite() || !max_y.is_finite() || !max_z.is_finite()
+    {
+        return 0;
+    }
+
+    let sx = ((max_x - min_x) / dx).abs().ceil().max(1.0) as usize;
+    let sy = ((max_y - min_y) / dy).abs().ceil().max(1.0) as usize;
+    let sz = ((max_z - min_z) / dz).abs().ceil().max(1.0) as usize;
+    sx.saturating_mul(sy).saturating_mul(sz)
 }
 
 fn structure_z_range_mm(structure: &RtStructure) -> Option<(f32, f32)> {
@@ -1835,26 +2906,11 @@ fn structure_z_range_mm(structure: &RtStructure) -> Option<(f32, f32)> {
             z_max = z_max.max(p[2]);
         }
     }
-    if z_min.is_finite() && z_max.is_finite() { Some((z_min, z_max)) } else { None }
-}
-
-fn estimate_structure_voxel_volume(structure: &RtStructure, (dz, dy, dx): (f32, f32, f32)) -> usize {
-    if structure.contours.is_empty() || dx <= 0.0 || dy <= 0.0 || dz <= 0.0 { return 0; }
-    let mut min_x = f32::INFINITY; let mut max_x = f32::NEG_INFINITY;
-    let mut min_y = f32::INFINITY; let mut max_y = f32::NEG_INFINITY;
-    let mut min_z = f32::INFINITY; let mut max_z = f32::NEG_INFINITY;
-    for contour in &structure.contours {
-        for p in contour {
-            min_x = min_x.min(p[0]); max_x = max_x.max(p[0]);
-            min_y = min_y.min(p[1]); max_y = max_y.max(p[1]);
-            min_z = min_z.min(p[2]); max_z = max_z.max(p[2]);
-        }
+    if z_min.is_finite() && z_max.is_finite() {
+        Some((z_min, z_max))
+    } else {
+        None
     }
-    if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite() { return 0; }
-    let sx = ((max_x - min_x) / dx).abs().ceil().max(1.0) as usize;
-    let sy = ((max_y - min_y) / dy).abs().ceil().max(1.0) as usize;
-    let sz = ((max_z - min_z) / dz).abs().ceil().max(1.0) as usize;
-    sx.saturating_mul(sy).saturating_mul(sz)
 }
 
 fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
@@ -1873,8 +2929,98 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
+fn polygon_covers_cell(cell_u: f32, cell_v: f32, poly: &[(f32, f32)]) -> bool {
+    const SAMPLE_POINTS: [(f32, f32); 9] = [
+        (0.5, 0.5),
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (0.0, 1.0),
+        (1.0, 1.0),
+        (0.5, 0.0),
+        (0.0, 0.5),
+        (1.0, 0.5),
+        (0.5, 1.0),
+    ];
+
+    SAMPLE_POINTS.iter().any(|(du, dv)| {
+        point_in_polygon(cell_u + du, cell_v + dv, poly)
+    }) || polygon_intersects_cell_edges(cell_u, cell_v, poly)
+}
+
+fn polygon_intersects_cell_edges(cell_u: f32, cell_v: f32, poly: &[(f32, f32)]) -> bool {
+    let cell_edges = [
+        ((cell_u, cell_v), (cell_u + 1.0, cell_v)),
+        ((cell_u + 1.0, cell_v), (cell_u + 1.0, cell_v + 1.0)),
+        ((cell_u + 1.0, cell_v + 1.0), (cell_u, cell_v + 1.0)),
+        ((cell_u, cell_v + 1.0), (cell_u, cell_v)),
+    ];
+
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        for (edge_start, edge_end) in cell_edges {
+            if line_segments_intersect(a, b, edge_start, edge_end) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn line_segments_intersect(
+    a0: (f32, f32),
+    a1: (f32, f32),
+    b0: (f32, f32),
+    b1: (f32, f32),
+) -> bool {
+    fn orient(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    }
+
+    fn on_segment(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> bool {
+        let min_x = a.0.min(b.0) - 1e-4;
+        let max_x = a.0.max(b.0) + 1e-4;
+        let min_y = a.1.min(b.1) - 1e-4;
+        let max_y = a.1.max(b.1) + 1e-4;
+        p.0 >= min_x && p.0 <= max_x && p.1 >= min_y && p.1 <= max_y
+    }
+
+    let o1 = orient(a0, a1, b0);
+    let o2 = orient(a0, a1, b1);
+    let o3 = orient(b0, b1, a0);
+    let o4 = orient(b0, b1, a1);
+
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+    {
+        return true;
+    }
+
+    (o1.abs() <= 1e-4 && on_segment(a0, a1, b0))
+        || (o2.abs() <= 1e-4 && on_segment(a0, a1, b1))
+        || (o3.abs() <= 1e-4 && on_segment(b0, b1, a0))
+        || (o4.abs() <= 1e-4 && on_segment(b0, b1, a1))
+}
+
+fn is_identity_axial_iop(iop: [f32; 6]) -> bool {
+    const EPS: f32 = 1e-4;
+    (iop[0] - 1.0).abs() <= EPS
+        && iop[1].abs() <= EPS
+        && iop[2].abs() <= EPS
+        && iop[3].abs() <= EPS
+        && (iop[4] - 1.0).abs() <= EPS
+        && iop[5].abs() <= EPS
+}
+
 #[inline] fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+}
+#[inline] fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+#[inline] fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
 }
 #[inline] fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]

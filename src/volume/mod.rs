@@ -10,5 +10,7 @@ pub use cursor::Cursor3D;
 pub use image_volume::ImageVolume;
 pub use overlay::{Colormap, OverlayLayer};
 pub use raw_frame::RawFrame;
-pub use structures::{RtStructure, SourcePixelPlanesCharacteristics};
+pub use structures::{
+	ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
+};
 pub use windowing::{compute_auto_window, frame_to_color_image, hu_slice_to_color_image};
