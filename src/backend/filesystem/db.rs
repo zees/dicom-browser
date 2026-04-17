@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
@@ -10,6 +11,51 @@ use super::parser::{InstanceRecord, RefTuple};
 // Schema / connection
 // ---------------------------------------------------------------------------
 
+pub(super) fn recover_db_after_unclean_shutdown(db_path: &Path) -> Result<(), BackendError> {
+    let wal_path = db_path.with_file_name(format!(
+        "{}-wal",
+        db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("filesystem_cache.db")
+    ));
+    let shm_path = db_path.with_file_name(format!(
+        "{}-shm",
+        db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("filesystem_cache.db")
+    ));
+
+    let wal_exists = wal_path.exists();
+    let shm_exists = shm_path.exists();
+    if !wal_exists && !shm_exists {
+        return Ok(());
+    }
+
+    eprintln!(
+        "[FS] recovery: detected leftover SQLite sidecar(s) wal={}, shm={} for {:?}",
+        wal_exists, shm_exists, db_path
+    );
+
+    if !db_path.exists() {
+        // If the base DB file is gone, sidecars are stale and can be removed.
+        if wal_exists {
+            let _ = std::fs::remove_file(&wal_path);
+        }
+        if shm_exists {
+            let _ = std::fs::remove_file(&shm_path);
+        }
+        return Ok(());
+    }
+
+    let conn = Connection::open(db_path)
+        .map_err(|e| BackendError(format!("Cannot open SQLite DB for recovery: {e}")))?;
+    finalize_db_connection(conn)?;
+    eprintln!("[FS] recovery: completed checkpoint+close for {:?}", db_path);
+    Ok(())
+}
+
 pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
@@ -17,6 +63,9 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     }
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
+    eprintln!("[FS] open_db: {:?}", db_path);
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS instances (
             file_path             TEXT PRIMARY KEY,
@@ -78,7 +127,37 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             Ok(_) | Err(_) => {}
         }
     }
+    eprintln!("[FS] open_db: done");
+    // Migrate: normalize path separators stored in the DB to the OS-native
+    // separator so that LIKE queries and exact-match lookups are consistent.
+    // On Windows this replaces every '/' in file_path with '\'.
+    #[cfg(windows)]
+    {
+        match conn.execute(
+            "UPDATE instances SET file_path = REPLACE(file_path, '/', '\\') WHERE file_path LIKE '%/%'",
+            [],
+        ) {
+            Ok(n) if n > 0 => eprintln!("[FS] migration: normalized {n} path separator(s) in instances"),
+            Ok(_) => {}
+            Err(e) => eprintln!("[FS] migration: path separator normalization failed (non-fatal): {e}"),
+        }
+    }
+    // Update query-planner statistics so index scans are chosen correctly.
+    if let Err(e) = conn.execute_batch("ANALYZE") {
+        eprintln!("[FS] ANALYZE failed (non-fatal): {e}");
+    }
     Ok(conn)
+}
+
+pub(super) fn finalize_db_connection(conn: Connection) -> Result<(), BackendError> {
+    if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+        eprintln!("[FS] finalize: wal_checkpoint(TRUNCATE) failed (non-fatal): {e}");
+    }
+
+    match conn.close() {
+        Ok(()) => Ok(()),
+        Err((_conn, e)) => Err(BackendError(format!("Cannot close SQLite DB: {e}"))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -130,19 +209,24 @@ fn root_scope_sql() -> &'static str {
     "(file_path = ?1 OR file_path LIKE ?2)"
 }
 
-pub(super) fn count_instances_for_root(
+pub(super) fn load_file_mtimes_for_root(
     conn: &Connection,
     root_path_str: &str,
-) -> Result<usize, BackendError> {
+) -> Result<HashMap<String, i64>, BackendError> {
     let root_with_sep = format!("{}{}", root_path_str.trim_end_matches(['\\', '/']), std::path::MAIN_SEPARATOR);
     let root_prefix = format!("{}%", root_with_sep);
-    conn.query_row(
-        &format!("SELECT COUNT(*) FROM instances WHERE {}", root_scope_sql()),
-        params![root_path_str, root_prefix],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|n| n.max(0) as usize)
-    .map_err(|e| BackendError(format!("DB count failed: {e}")))
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT file_path, file_mtime FROM instances WHERE {}",
+            root_scope_sql()
+        ))
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let map = stmt
+        .query_map(params![root_path_str, root_prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(map.filter_map(|r| r.ok()).collect())
 }
 
 pub(super) fn load_all_for_root(
@@ -174,24 +258,6 @@ pub(super) fn load_all_for_root(
         .query_map(params![root_path_str, root_prefix], instance_from_row)
         .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
-}
-
-pub(super) fn load_cached(conn: &Connection, path_str: &str, mtime: i64) -> Option<InstanceRecord> {
-    conn.query_row(
-        "SELECT file_path, patient_id, patient_name, patient_birth_date, patient_sex,
-                study_instance_uid, study_date, study_description, accession_number,
-                series_instance_uid, series_number, modality, series_description,
-                sop_instance_uid, sop_class_uid, instance_number, attributes_json,
-                structure_set_label, structure_set_name, structure_set_date, structure_set_time,
-                rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
-                plan_intent, treatment_site,
-                content_date, content_time, dose_type, dose_comment, dose_summation_type,
-                image_position_patient, rows, columns
-         FROM instances WHERE file_path = ?1 AND file_mtime = ?2",
-        params![path_str, mtime],
-        instance_from_row,
-    )
-    .ok()
 }
 
 pub(super) fn query_references(

@@ -1,6 +1,7 @@
 mod db;
 mod parser;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::{params, OptionalExtension};
@@ -13,8 +14,8 @@ use super::{
 };
 use super::references::{InstanceReference, ReferenceQueryable};
 use db::{
-    count_instances_for_root, insert_instance, load_all_for_root, load_cached, open_db,
-    query_references, store_references,
+    finalize_db_connection, insert_instance, load_all_for_root, load_file_mtimes_for_root,
+    open_db, query_references, recover_db_after_unclean_shutdown, store_references,
 };
 use parser::{
     file_mtime, group_into_patients, instance_attributes_from_record, parse_dicom_file,
@@ -24,6 +25,19 @@ use parser::{
 // ---------------------------------------------------------------------------
 // Backend struct
 // ---------------------------------------------------------------------------
+
+/// Normalize path separators to the OS-native separator.
+/// On Windows this replaces `/` with `\` so that paths derived from a
+/// forward-slash config address and paths produced by `WalkDir` are identical.
+#[cfg(windows)]
+fn normalize_path_sep(s: String) -> String {
+    s.replace('/', "\\")
+}
+
+#[cfg(not(windows))]
+fn normalize_path_sep(s: String) -> String {
+    s
+}
 
 /// Check that the path configured in `config` exists and is a directory.
 pub fn echo(config: &FileSystemConfig) -> Result<String, String> {
@@ -51,10 +65,36 @@ struct FsScanProgress {
 
 impl FilesystemBackend {
     pub fn new(config: FileSystemConfig, db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        if let Err(e) = recover_db_after_unclean_shutdown(&db_path) {
+            eprintln!("[FS] startup recovery failed (non-fatal): {e}");
+        }
         Self {
             root_path: PathBuf::from(&config.address),
-            db_path: db_path.into(),
+            db_path,
         }
+    }
+
+    fn with_db_connection<T>(
+        &self,
+        op: impl FnOnce(&rusqlite::Connection) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let conn = open_db(&self.db_path)?;
+        let op_result = op(&conn);
+        let close_result = finalize_db_connection(conn);
+
+        let value = match op_result {
+            Ok(v) => v,
+            Err(e) => {
+                if let Err(close_err) = close_result {
+                    eprintln!("[FS] close after failed DB operation also failed: {close_err}");
+                }
+                return Err(e);
+            }
+        };
+
+        close_result?;
+        Ok(value)
     }
 
     /// Scan the root path, update the cache, and return all cached records.
@@ -64,105 +104,88 @@ impl FilesystemBackend {
         on_progress: &mut dyn FnMut(FsScanProgress),
     ) -> Result<Vec<InstanceRecord>, BackendError> {
         eprintln!("[FS] scan_and_sync: root={:?}", self.root_path);
-        let root_path_str = self.root_path.to_string_lossy().into_owned();
-        let file_entries: Vec<_> = WalkDir::new(&self.root_path)
+        let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
+
+        // Collect all files on disk: normalized path → mtime
+        let mut disk_files: HashMap<String, i64> = HashMap::new();
+        for entry in WalkDir::new(&self.root_path)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
-            .collect();
-        let total_files = file_entries.len();
+        {
+            let path = entry.path();
+            let path_str = normalize_path_sep(path.to_string_lossy().into_owned());
+            let mtime = file_mtime(path).unwrap_or(0);
+            disk_files.insert(path_str, mtime);
+        }
+        let total = disk_files.len();
 
-        // Fast path: if the file count matches cached rows for this root, trust cache and skip re-parse.
-        // This intentionally prefers speed over strict change detection.
-        if total_files > 0 {
-            let cached_count = count_instances_for_root(conn, &root_path_str)?;
-            if cached_count == total_files {
-                let cached_records = load_all_for_root(conn, &root_path_str)?;
-                if cached_records.len() == total_files {
-                    on_progress(FsScanProgress { processed: total_files, total: total_files, parsed: 0 });
-                    eprintln!("[FS] scan_and_sync: fast path hit (count={total_files})");
-                    return Ok(cached_records);
-                }
-            }
+        // Load DB state: normalized path → mtime (DICOM files only)
+        let db_files = load_file_mtimes_for_root(conn, &root_path_str)?;
+
+        // Compute diff
+        let to_process: Vec<String> = disk_files
+            .iter()
+            .filter(|(path, &mtime)| db_files.get(*path).copied() != Some(mtime))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let to_remove: Vec<String> = db_files
+            .keys()
+            .filter(|path| !disk_files.contains_key(*path))
+            .cloned()
+            .collect();
+
+        eprintln!(
+            "[FS] scan_and_sync: disk={}, db={}, to_process={}, to_remove={}",
+            total, db_files.len(), to_process.len(), to_remove.len()
+        );
+
+        // Fast path: nothing changed
+        if to_process.is_empty() && to_remove.is_empty() {
+            let cached_records = load_all_for_root(conn, &root_path_str)?;
+            on_progress(FsScanProgress { processed: total, total, parsed: 0 });
+            eprintln!("[FS] scan_and_sync: fast path hit (no changes)");
+            return Ok(cached_records);
         }
 
-        let mut found_paths: Vec<String> = Vec::with_capacity(total_files);
-        let mut records: Vec<InstanceRecord> = Vec::new();
+        // Remove DB rows for files that no longer exist on disk
+        for path in &to_remove {
+            conn.execute(
+                "DELETE FROM instance_references \
+                 WHERE from_sop_instance_uid = \
+                   (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
+                params![path],
+            )
+            .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
+            conn.execute(
+                "DELETE FROM instances WHERE file_path = ?1",
+                params![path],
+            )
+            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
+        }
+
+        // Parse and cache new or modified files (non-DICOM files return None and are skipped)
         let mut parsed = 0usize;
-
-        for (idx, entry) in file_entries.into_iter().enumerate() {
-            let path = entry.path();
-            let path_str = path.to_string_lossy().into_owned();
-            let mtime = file_mtime(path).unwrap_or(0);
-
-            found_paths.push(path_str.clone());
-
-            match load_cached(conn, &path_str, mtime) {
+        for (idx, path_str) in to_process.iter().enumerate() {
+            let path = std::path::Path::new(path_str);
+            let mtime = disk_files[path_str];
+            match parse_and_cache(conn, path, path_str, mtime) {
                 Some(rec) => {
-                    eprintln!("[FS] cached: {path_str}");
-                    records.push(rec);
+                    eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
+                    parsed += 1;
                 }
-                None => {
-                    eprintln!("[FS] parsing: {path_str}");
-                    match parse_and_cache(conn, path, &path_str, mtime) {
-                        Some(rec) => {
-                            eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
-                            records.push(rec);
-                            parsed += 1;
-                        }
-                        None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
-                    }
-                }
+                None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
             }
-
             on_progress(FsScanProgress {
                 processed: idx + 1,
-                total: total_files,
+                total,
                 parsed,
             });
         }
 
-        // Remove DB rows for files that no longer exist on disk, and cascade-delete
-        // their outgoing reference rows from instance_references.
-        if !found_paths.is_empty() {
-            let placeholders = found_paths
-                .iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(", ");
-            let params_refs: Vec<&dyn rusqlite::ToSql> = found_paths
-                .iter()
-                .map(|s| s as &dyn rusqlite::ToSql)
-                .collect();
-            let params_inst: Vec<&dyn rusqlite::ToSql> = found_paths
-                .iter()
-                .map(|s| s as &dyn rusqlite::ToSql)
-                .collect();
-            conn.execute(
-                &format!(
-                    "DELETE FROM instance_references \
-                     WHERE from_sop_instance_uid IN \
-                       (SELECT sop_instance_uid FROM instances \
-                        WHERE file_path NOT IN ({placeholders}))"
-                ),
-                params_refs.as_slice(),
-            )
-            .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
-            conn.execute(
-                &format!("DELETE FROM instances WHERE file_path NOT IN ({placeholders})"),
-                params_inst.as_slice(),
-            )
-            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
-        } else {
-            conn.execute("DELETE FROM instance_references", [])
-                .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
-            conn.execute("DELETE FROM instances", [])
-                .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
-        }
-
-        eprintln!("[FS] scan_and_sync: {} records total", records.len());
-        Ok(records)
+        eprintln!("[FS] scan_and_sync: {} parsed, {} removed", parsed, to_remove.len());
+        load_all_for_root(conn, &root_path_str)
     }
 }
 
@@ -190,30 +213,36 @@ impl DicomBackend for FilesystemBackend {
         "Filesystem"
     }
 
+    fn shutdown(&self) -> Result<(), BackendError> {
+        // Open/close once so SQLite can checkpoint and remove sidecar files.
+        self.with_db_connection(|_| Ok(()))
+    }
+
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
         eprintln!("[FS] query_studies: start");
-        let conn = open_db(&self.db_path)?;
-        let records = self.scan_and_sync(&conn, &mut |_| {})?;
-        eprintln!("[FS] query_studies: {} records after scan", records.len());
+        self.with_db_connection(|conn| {
+            let records = self.scan_and_sync(conn, &mut |_| {})?;
+            eprintln!("[FS] query_studies: {} records after scan", records.len());
 
-        let filtered: Vec<InstanceRecord> = records
-            .into_iter()
-            .filter(|r| record_matches_query(r, query))
-            .collect();
-        eprintln!("[FS] query_studies: {} records after filter", filtered.len());
+            let filtered: Vec<InstanceRecord> = records
+                .into_iter()
+                .filter(|r| record_matches_query(r, query))
+                .collect();
+            eprintln!("[FS] query_studies: {} records after filter", filtered.len());
 
-        let mut patients = group_into_patients(filtered);
-        eprintln!("[FS] query_studies: {} patients grouped", patients.len());
+            let mut patients = group_into_patients(filtered);
+            eprintln!("[FS] query_studies: {} patients grouped", patients.len());
 
-        // Strip instances — only study-level data is requested here.
-        for patient in &mut patients {
-            for study in &mut patient.studies {
-                study.series.clear();
-                study.load_state = LoadState::NotLoaded;
+            // Strip instances — only study-level data is requested here.
+            for patient in &mut patients {
+                for study in &mut patient.studies {
+                    study.series.clear();
+                    study.load_state = LoadState::NotLoaded;
+                }
             }
-        }
 
-        Ok(patients)
+            Ok(patients)
+        })
     }
 
     fn query_studies_with_progress(
@@ -222,68 +251,69 @@ impl DicomBackend for FilesystemBackend {
         on_progress: &mut dyn FnMut(usize, usize, usize),
     ) -> Result<Vec<Patient>, BackendError> {
         eprintln!("[FS] query_studies_with_progress: start");
-        let conn = open_db(&self.db_path)?;
-        let records = self.scan_and_sync(&conn, &mut |p| {
-            on_progress(p.processed, p.total, p.parsed);
-        })?;
-        eprintln!("[FS] query_studies_with_progress: {} records after scan", records.len());
+        self.with_db_connection(|conn| {
+            let records = self.scan_and_sync(conn, &mut |p| {
+                on_progress(p.processed, p.total, p.parsed);
+            })?;
+            eprintln!("[FS] query_studies_with_progress: {} records after scan", records.len());
 
-        let filtered: Vec<InstanceRecord> = records
-            .into_iter()
-            .filter(|r| record_matches_query(r, query))
-            .collect();
-        eprintln!("[FS] query_studies_with_progress: {} records after filter", filtered.len());
+            let filtered: Vec<InstanceRecord> = records
+                .into_iter()
+                .filter(|r| record_matches_query(r, query))
+                .collect();
+            eprintln!("[FS] query_studies_with_progress: {} records after filter", filtered.len());
 
-        let mut patients = group_into_patients(filtered);
-        eprintln!("[FS] query_studies_with_progress: {} patients grouped", patients.len());
+            let mut patients = group_into_patients(filtered);
+            eprintln!("[FS] query_studies_with_progress: {} patients grouped", patients.len());
 
-        for patient in &mut patients {
-            for study in &mut patient.studies {
-                study.series.clear();
-                study.load_state = LoadState::NotLoaded;
+            for patient in &mut patients {
+                for study in &mut patient.studies {
+                    study.series.clear();
+                    study.load_state = LoadState::NotLoaded;
+                }
             }
-        }
 
-        Ok(patients)
+            Ok(patients)
+        })
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
-        let conn = open_db(&self.db_path)?;
+        self.with_db_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT series_instance_uid, series_number, modality, series_description
+                 FROM instances WHERE study_instance_uid = ?1
+                 GROUP BY series_instance_uid",
+            ).map_err(|e| BackendError(e.to_string()))?;
 
-        let mut stmt = conn.prepare(
-            "SELECT series_instance_uid, series_number, modality, series_description
-             FROM instances WHERE study_instance_uid = ?1
-             GROUP BY series_instance_uid",
-        ).map_err(|e| BackendError(e.to_string()))?;
+            let series: Vec<Series> = stmt
+                .query_map(params![study_instance_uid], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| BackendError(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .map(|(uid, num, modality, desc)| Series {
+                    series_instance_uid: uid.clone(),
+                    series_number: num.clone(),
+                    modality: modality.clone(),
+                    series_description: desc.clone(),
+                    instances: Vec::new(),
+                    attributes: vec![
+                        DicomAttribute::new("(0020,000E)", "SeriesInstanceUID", &uid),
+                        DicomAttribute::new("(0020,0011)", "SeriesNumber", &num),
+                        DicomAttribute::new("(0008,0060)", "Modality", &modality),
+                        DicomAttribute::new("(0008,103E)", "SeriesDescription", &desc),
+                    ],
+                    load_state: LoadState::NotLoaded,
+                })
+                .collect();
 
-        let series: Vec<Series> = stmt
-            .query_map(params![study_instance_uid], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|e| BackendError(e.to_string()))?
-            .filter_map(|r| r.ok())
-            .map(|(uid, num, modality, desc)| Series {
-                series_instance_uid: uid.clone(),
-                series_number: num.clone(),
-                modality: modality.clone(),
-                series_description: desc.clone(),
-                instances: Vec::new(),
-                attributes: vec![
-                    DicomAttribute::new("(0020,000E)", "SeriesInstanceUID", &uid),
-                    DicomAttribute::new("(0020,0011)", "SeriesNumber", &num),
-                    DicomAttribute::new("(0008,0060)", "Modality", &modality),
-                    DicomAttribute::new("(0008,103E)", "SeriesDescription", &desc),
-                ],
-                load_state: LoadState::NotLoaded,
-            })
-            .collect();
-
-        Ok(series)
+            Ok(series)
+        })
     }
 
     fn query_instances(
@@ -292,71 +322,71 @@ impl DicomBackend for FilesystemBackend {
         series_instance_uid: &str,
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
-        let conn = open_db(&self.db_path)?;
+        self.with_db_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT sop_instance_uid, sop_class_uid, instance_number,
+                        structure_set_label, structure_set_name, structure_set_date, structure_set_time,
+                        rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
+                        plan_intent, treatment_site,
+                        content_date, content_time, dose_type, dose_comment, dose_summation_type,
+                        image_position_patient, rows, columns
+                 FROM instances
+                 WHERE study_instance_uid = ?1 AND series_instance_uid = ?2",
+            ).map_err(|e| BackendError(e.to_string()))?;
 
-        let mut stmt = conn.prepare(
-            "SELECT sop_instance_uid, sop_class_uid, instance_number,
-                    structure_set_label, structure_set_name, structure_set_date, structure_set_time,
-                    rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
-                    plan_intent, treatment_site,
-                    content_date, content_time, dose_type, dose_comment, dose_summation_type,
-                    image_position_patient, rows, columns
-             FROM instances
-             WHERE study_instance_uid = ?1 AND series_instance_uid = ?2",
-        ).map_err(|e| BackendError(e.to_string()))?;
-
-        let instances: Vec<Instance> = stmt
-            .query_map(params![study_instance_uid, series_instance_uid], |row| {
-                Ok(InstanceRecord {
-                    file_path: String::new(),
-                    patient_id: String::new(),
-                    patient_name: String::new(),
-                    patient_birth_date: String::new(),
-                    patient_sex: String::new(),
-                    study_instance_uid: String::new(),
-                    study_date: String::new(),
-                    study_description: String::new(),
-                    accession_number: String::new(),
-                    series_instance_uid: String::new(),
-                    series_number: String::new(),
-                    modality: String::new(),
-                    series_description: String::new(),
-                    sop_instance_uid: row.get(0)?,
-                    sop_class_uid: row.get(1)?,
-                    instance_number: row.get(2)?,
-                    attributes_json: String::new(),
-                    structure_set_label: row.get(3)?,
-                    structure_set_name: row.get(4)?,
-                    structure_set_date: row.get(5)?,
-                    structure_set_time: row.get(6)?,
-                    rt_plan_label: row.get(7)?,
-                    rt_plan_name: row.get(8)?,
-                    rt_plan_description: row.get(9)?,
-                    rt_plan_date: row.get(10)?,
-                    rt_plan_time: row.get(11)?,
-                    plan_intent: row.get(12)?,
-                    treatment_site: row.get(13)?,
-                    content_date: row.get(14)?,
-                    content_time: row.get(15)?,
-                    dose_type: row.get(16)?,
-                    dose_comment: row.get(17)?,
-                    dose_summation_type: row.get(18)?,
-                    image_position_patient: row.get(19)?,
-                    rows: row.get(20)?,
-                    columns: row.get(21)?,
+            let instances: Vec<Instance> = stmt
+                .query_map(params![study_instance_uid, series_instance_uid], |row| {
+                    Ok(InstanceRecord {
+                        file_path: String::new(),
+                        patient_id: String::new(),
+                        patient_name: String::new(),
+                        patient_birth_date: String::new(),
+                        patient_sex: String::new(),
+                        study_instance_uid: String::new(),
+                        study_date: String::new(),
+                        study_description: String::new(),
+                        accession_number: String::new(),
+                        series_instance_uid: String::new(),
+                        series_number: String::new(),
+                        modality: String::new(),
+                        series_description: String::new(),
+                        sop_instance_uid: row.get(0)?,
+                        sop_class_uid: row.get(1)?,
+                        instance_number: row.get(2)?,
+                        attributes_json: String::new(),
+                        structure_set_label: row.get(3)?,
+                        structure_set_name: row.get(4)?,
+                        structure_set_date: row.get(5)?,
+                        structure_set_time: row.get(6)?,
+                        rt_plan_label: row.get(7)?,
+                        rt_plan_name: row.get(8)?,
+                        rt_plan_description: row.get(9)?,
+                        rt_plan_date: row.get(10)?,
+                        rt_plan_time: row.get(11)?,
+                        plan_intent: row.get(12)?,
+                        treatment_site: row.get(13)?,
+                        content_date: row.get(14)?,
+                        content_time: row.get(15)?,
+                        dose_type: row.get(16)?,
+                        dose_comment: row.get(17)?,
+                        dose_summation_type: row.get(18)?,
+                        image_position_patient: row.get(19)?,
+                        rows: row.get(20)?,
+                        columns: row.get(21)?,
+                    })
                 })
-            })
-            .map_err(|e| BackendError(e.to_string()))?
-            .filter_map(|r| r.ok())
-            .map(|rec| Instance {
-                sop_instance_uid: rec.sop_instance_uid.clone(),
-                sop_class_uid: rec.sop_class_uid.clone(),
-                instance_number: rec.instance_number.clone(),
-                attributes: instance_attributes_from_record(&rec, modality),
-            })
-            .collect();
+                .map_err(|e| BackendError(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .map(|rec| Instance {
+                    sop_instance_uid: rec.sop_instance_uid.clone(),
+                    sop_class_uid: rec.sop_class_uid.clone(),
+                    instance_number: rec.instance_number.clone(),
+                    attributes: instance_attributes_from_record(&rec, modality),
+                })
+                .collect();
 
-        Ok(instances)
+            Ok(instances)
+        })
     }
 
     fn get_instance(
@@ -366,24 +396,24 @@ impl DicomBackend for FilesystemBackend {
         sop_instance_uid: &str,
         _sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
-        let conn = open_db(&self.db_path)?;
+        self.with_db_connection(|conn| {
+            let path_str: String = conn
+                .query_row(
+                    "SELECT file_path FROM instances WHERE sop_instance_uid = ?1",
+                    params![sop_instance_uid],
+                    |row| row.get(0),
+                )
+                .map_err(|_| {
+                    BackendError(format!("Instance not found in cache: {sop_instance_uid}"))
+                })?;
 
-        let path_str: String = conn
-            .query_row(
-                "SELECT file_path FROM instances WHERE sop_instance_uid = ?1",
-                params![sop_instance_uid],
-                |row| row.get(0),
-            )
-            .map_err(|_| {
-                BackendError(format!("Instance not found in cache: {sop_instance_uid}"))
-            })?;
+            let path = PathBuf::from(&path_str);
+            if !path.exists() {
+                return Err(BackendError(format!("File no longer exists: {path_str}")));
+            }
 
-        let path = PathBuf::from(&path_str);
-        if !path.exists() {
-            return Err(BackendError(format!("File no longer exists: {path_str}")));
-        }
-
-        Ok(path)
+            Ok(path)
+        })
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
@@ -410,48 +440,51 @@ impl DicomBackend for FilesystemBackend {
 
 impl ReferenceQueryable for FilesystemBackend {
     fn references_from(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
-        let conn = open_db(&self.db_path)?;
-        query_references(
-            &conn,
-            "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
-                    r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
-                    r.sequence_tag, r.sequence_name, \
-                    EXISTS(SELECT 1 FROM instances i \
-                           WHERE i.sop_instance_uid = r.to_sop_instance_uid) \
-             FROM instance_references r \
-             WHERE r.from_sop_instance_uid = ?1",
-            sop_uid,
-        )
+        self.with_db_connection(|conn| {
+            query_references(
+                conn,
+                "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
+                        r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
+                        r.sequence_tag, r.sequence_name, \
+                        EXISTS(SELECT 1 FROM instances i \
+                               WHERE i.sop_instance_uid = r.to_sop_instance_uid) \
+                 FROM instance_references r \
+                 WHERE r.from_sop_instance_uid = ?1",
+                sop_uid,
+            )
+        })
     }
 
     fn references_to(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
-        let conn = open_db(&self.db_path)?;
-        // JOIN instances on the *from* side so that to_study_instance_uid /
-        // to_series_instance_uid carry the study/series of the referencing instance.
-        // This lets NavigateToSop trigger lazy loading for that instance too.
-        query_references(
-            &conn,
-            "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
-                    r.to_sop_class_uid, \
-                    COALESCE(i.study_instance_uid, ''), \
-                    COALESCE(i.series_instance_uid, ''), \
-                    r.sequence_tag, r.sequence_name, \
-                    (i.sop_instance_uid IS NOT NULL) \
-             FROM instance_references r \
-             LEFT JOIN instances i ON i.sop_instance_uid = r.from_sop_instance_uid \
-             WHERE r.to_sop_instance_uid = ?1",
-            sop_uid,
-        )
+        self.with_db_connection(|conn| {
+            // JOIN instances on the *from* side so that to_study_instance_uid /
+            // to_series_instance_uid carry the study/series of the referencing instance.
+            // This lets NavigateToSop trigger lazy loading for that instance too.
+            query_references(
+                conn,
+                "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
+                        r.to_sop_class_uid, \
+                        COALESCE(i.study_instance_uid, ''), \
+                        COALESCE(i.series_instance_uid, ''), \
+                        r.sequence_tag, r.sequence_name, \
+                        (i.sop_instance_uid IS NOT NULL) \
+                 FROM instance_references r \
+                 LEFT JOIN instances i ON i.sop_instance_uid = r.from_sop_instance_uid \
+                 WHERE r.to_sop_instance_uid = ?1",
+                sop_uid,
+            )
+        })
     }
 
     fn study_series_for_sop(&self, sop_uid: &str) -> Result<Option<(String, String)>, BackendError> {
-        let conn = open_db(&self.db_path)?;
-        let result = conn.query_row(
-            "SELECT study_instance_uid, series_instance_uid \
-             FROM instances WHERE sop_instance_uid = ?1",
-            params![sop_uid],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ).optional().map_err(|e| BackendError(e.to_string()))?;
-        Ok(result)
+        self.with_db_connection(|conn| {
+            let result = conn.query_row(
+                "SELECT study_instance_uid, series_instance_uid \
+                 FROM instances WHERE sop_instance_uid = ?1",
+                params![sop_uid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(|e| BackendError(e.to_string()))?;
+            Ok(result)
+        })
     }
 }

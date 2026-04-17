@@ -12,6 +12,18 @@
             "env": {
                 "RUST_LOG": "debug",
                 "RUST_BACKTRACE": "1"
+            },
+            "windows": {
+                "type": "cppvsdbg",
+                "program": "${workspaceFolder}\\target\\debug\\dicom_browser.exe",
+                "args": [],
+                "cwd": "${workspaceFolder}",
+                "stopAtEntry": false,
+                "console": "integratedTerminal",
+                "env": {
+                    "RUST_LOG": "debug",
+                    "RUST_BACKTRACE": "1"
+                }
             }
         },
         {
@@ -25,6 +37,18 @@
             "env": {
                 "RUST_LOG": "debug",
                 "RUST_BACKTRACE": "1"
+            },
+            "windows": {
+                "type": "cppvsdbg",
+                "program": "${workspaceFolder}\\target\\debug\\dicom_browser.exe",
+                "args": ["${input:dicomFile}"],
+                "cwd": "${workspaceFolder}",
+                "stopAtEntry": false,
+                "console": "externalTerminal",
+                "env": {
+                    "RUST_LOG": "debug",
+                    "RUST_BACKTRACE": "1"
+                }
             }
         }
     ],
