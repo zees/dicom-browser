@@ -9,6 +9,7 @@ mod diff;
 mod local_files;
 mod navigation;
 mod reg_worker;
+mod rtstruct_worker;
 mod search;
 mod series_worker;
 mod tabs;

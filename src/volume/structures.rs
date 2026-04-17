@@ -4,39 +4,67 @@ use egui::Color32;
 // RT structures (contours)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+pub enum SamplingGeometrySource {
+    ReferencedImage,
+    SourcePixelPlanes,
+}
+
+#[derive(Clone)]
+pub struct SamplingGeometry {
+    pub source: SamplingGeometrySource,
+    pub image_orientation: Option<[f32; 6]>,
+    pub image_position: Option<[f32; 3]>,
+    /// Pixel spacing in mm: (row_spacing, col_spacing)
+    pub pixel_spacing: Option<(f32, f32)>,
+    /// Slice spacing in mm.
+    pub slice_spacing: Option<f32>,
+}
+
+#[derive(Clone, Default)]
+pub struct ContourSamplingMetadata {
+    pub referenced_sop_instance_uid: Option<String>,
+    pub sampling_geometry: Option<SamplingGeometry>,
+    pub plane_offset_mm: Option<f32>,
+}
+
 /// A single RT structure (region of interest) from a DICOM RT-Struct file.
 ///
 /// Contours are stored in DICOM patient-space millimetres so they remain
 /// independent of the image voxel grid.  At render time the MPR viewer
 /// intersects each contour with the current plane and draws the resulting
 /// 2-D polyline using egui's painter API.
+#[derive(Clone)]
 pub struct RtStructure {
     pub name:    String,
+    pub interpreted_type: String,
     pub color:   Color32,
     pub visible: bool,
+    /// Canonical base sampling geometry for this ROI, derived either from
+    /// referenced images or from embedded Source Pixel Planes metadata.
+    pub sampling_geometry: Option<SamplingGeometry>,
     /// One entry per DICOM ContourSequence item (typically one per slice).
     /// Each entry is a closed 3-D polyline: `[[x_mm, y_mm, z_mm], ...]`.
     pub contours: Vec<Vec<[f32; 3]>>,
+    /// Per-contour sampling provenance and optional sampling-geometry override.
+    pub contour_sampling: Vec<ContourSamplingMetadata>,
 }
 
 impl RtStructure {
+    pub fn effective_sampling_geometry(&self, contour_index: usize) -> Option<&SamplingGeometry> {
+        self.contour_sampling
+            .get(contour_index)
+            .and_then(|meta| meta.sampling_geometry.as_ref())
+            .or(self.sampling_geometry.as_ref())
+    }
+
     /// Find the intersection of this structure's contours with an axial plane
     /// at `z_mm` (within `tolerance_mm`).
     ///
     /// Returns a list of 2-D closed polylines in `(x_mm, y_mm)` image
     /// coordinates, ready to draw on the axial viewport.
     pub fn intersect_axial(&self, z_mm: f32, tolerance_mm: f32) -> Vec<Vec<[f32; 2]>> {
-        self.contours
-            .iter()
-            .filter_map(|contour| {
-                // Accept contours whose average Z is within tolerance.
-                if contour.is_empty() { return None; }
-                let avg_z = contour.iter().map(|p| p[2]).sum::<f32>() / contour.len() as f32;
-                if (avg_z - z_mm).abs() > tolerance_mm { return None; }
-                let pts: Vec<[f32; 2]> = contour.iter().map(|p| [p[0], p[1]]).collect();
-                Some(pts)
-            })
-            .collect()
+        plane_intersection(self.contours.iter(), 2, 0, 1, z_mm, tolerance_mm)
     }
 
     /// Find the intersection of this structure's contours with a coronal

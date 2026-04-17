@@ -112,6 +112,8 @@ pub enum TreeAction {
     },
     /// User selected "View Registration" on a Spatial Registration instance.
     ViewRegistration(usize, usize, usize, usize),
+    /// User selected "View RT Structure Set" on an RTSTRUCT instance.
+    ViewRtStructureSet(usize, usize, usize, usize),
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),
@@ -422,6 +424,13 @@ pub fn show_tree(
                                             if sop_class == "1.2.840.10008.5.1.4.1.1.66.1" {
                                                 if ui.button("View Registration").clicked() {
                                                     actions.push(TreeAction::ViewRegistration(pi, si, ri, ii));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if crate::backend::is_rtstruct(&series.modality) {
+                                                if ui.button("View RT Structure Set").clicked() {
+                                                    actions.push(TreeAction::ViewRtStructureSet(pi, si, ri, ii));
                                                     ui.close();
                                                 }
                                                 ui.separator();
