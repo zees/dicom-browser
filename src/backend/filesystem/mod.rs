@@ -1,6 +1,7 @@
 mod db;
 mod parser;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::{params, OptionalExtension};
@@ -13,7 +14,7 @@ use super::{
 };
 use super::references::{InstanceReference, ReferenceQueryable};
 use db::{
-    count_instances_for_root, insert_instance, load_all_for_root, load_cached, open_db,
+    insert_instance, load_all_for_root, load_file_mtimes_for_root, open_db,
     query_references, store_references,
 };
 use parser::{
@@ -24,6 +25,19 @@ use parser::{
 // ---------------------------------------------------------------------------
 // Backend struct
 // ---------------------------------------------------------------------------
+
+/// Normalize path separators to the OS-native separator.
+/// On Windows this replaces `/` with `\` so that paths derived from a
+/// forward-slash config address and paths produced by `WalkDir` are identical.
+#[cfg(windows)]
+fn normalize_path_sep(s: String) -> String {
+    s.replace('/', "\\")
+}
+
+#[cfg(not(windows))]
+fn normalize_path_sep(s: String) -> String {
+    s
+}
 
 /// Check that the path configured in `config` exists and is a directory.
 pub fn echo(config: &FileSystemConfig) -> Result<String, String> {
@@ -64,105 +78,88 @@ impl FilesystemBackend {
         on_progress: &mut dyn FnMut(FsScanProgress),
     ) -> Result<Vec<InstanceRecord>, BackendError> {
         eprintln!("[FS] scan_and_sync: root={:?}", self.root_path);
-        let root_path_str = self.root_path.to_string_lossy().into_owned();
-        let file_entries: Vec<_> = WalkDir::new(&self.root_path)
+        let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
+
+        // Collect all files on disk: normalized path → mtime
+        let mut disk_files: HashMap<String, i64> = HashMap::new();
+        for entry in WalkDir::new(&self.root_path)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
-            .collect();
-        let total_files = file_entries.len();
+        {
+            let path = entry.path();
+            let path_str = normalize_path_sep(path.to_string_lossy().into_owned());
+            let mtime = file_mtime(path).unwrap_or(0);
+            disk_files.insert(path_str, mtime);
+        }
+        let total = disk_files.len();
 
-        // Fast path: if the file count matches cached rows for this root, trust cache and skip re-parse.
-        // This intentionally prefers speed over strict change detection.
-        if total_files > 0 {
-            let cached_count = count_instances_for_root(conn, &root_path_str)?;
-            if cached_count == total_files {
-                let cached_records = load_all_for_root(conn, &root_path_str)?;
-                if cached_records.len() == total_files {
-                    on_progress(FsScanProgress { processed: total_files, total: total_files, parsed: 0 });
-                    eprintln!("[FS] scan_and_sync: fast path hit (count={total_files})");
-                    return Ok(cached_records);
-                }
-            }
+        // Load DB state: normalized path → mtime (DICOM files only)
+        let db_files = load_file_mtimes_for_root(conn, &root_path_str)?;
+
+        // Compute diff
+        let to_process: Vec<String> = disk_files
+            .iter()
+            .filter(|(path, &mtime)| db_files.get(*path).copied() != Some(mtime))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let to_remove: Vec<String> = db_files
+            .keys()
+            .filter(|path| !disk_files.contains_key(*path))
+            .cloned()
+            .collect();
+
+        eprintln!(
+            "[FS] scan_and_sync: disk={}, db={}, to_process={}, to_remove={}",
+            total, db_files.len(), to_process.len(), to_remove.len()
+        );
+
+        // Fast path: nothing changed
+        if to_process.is_empty() && to_remove.is_empty() {
+            let cached_records = load_all_for_root(conn, &root_path_str)?;
+            on_progress(FsScanProgress { processed: total, total, parsed: 0 });
+            eprintln!("[FS] scan_and_sync: fast path hit (no changes)");
+            return Ok(cached_records);
         }
 
-        let mut found_paths: Vec<String> = Vec::with_capacity(total_files);
-        let mut records: Vec<InstanceRecord> = Vec::new();
+        // Remove DB rows for files that no longer exist on disk
+        for path in &to_remove {
+            conn.execute(
+                "DELETE FROM instance_references \
+                 WHERE from_sop_instance_uid = \
+                   (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
+                params![path],
+            )
+            .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
+            conn.execute(
+                "DELETE FROM instances WHERE file_path = ?1",
+                params![path],
+            )
+            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
+        }
+
+        // Parse and cache new or modified files (non-DICOM files return None and are skipped)
         let mut parsed = 0usize;
-
-        for (idx, entry) in file_entries.into_iter().enumerate() {
-            let path = entry.path();
-            let path_str = path.to_string_lossy().into_owned();
-            let mtime = file_mtime(path).unwrap_or(0);
-
-            found_paths.push(path_str.clone());
-
-            match load_cached(conn, &path_str, mtime) {
+        for (idx, path_str) in to_process.iter().enumerate() {
+            let path = std::path::Path::new(path_str);
+            let mtime = disk_files[path_str];
+            match parse_and_cache(conn, path, path_str, mtime) {
                 Some(rec) => {
-                    eprintln!("[FS] cached: {path_str}");
-                    records.push(rec);
+                    eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
+                    parsed += 1;
                 }
-                None => {
-                    eprintln!("[FS] parsing: {path_str}");
-                    match parse_and_cache(conn, path, &path_str, mtime) {
-                        Some(rec) => {
-                            eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
-                            records.push(rec);
-                            parsed += 1;
-                        }
-                        None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
-                    }
-                }
+                None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
             }
-
             on_progress(FsScanProgress {
                 processed: idx + 1,
-                total: total_files,
+                total,
                 parsed,
             });
         }
 
-        // Remove DB rows for files that no longer exist on disk, and cascade-delete
-        // their outgoing reference rows from instance_references.
-        if !found_paths.is_empty() {
-            let placeholders = found_paths
-                .iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(", ");
-            let params_refs: Vec<&dyn rusqlite::ToSql> = found_paths
-                .iter()
-                .map(|s| s as &dyn rusqlite::ToSql)
-                .collect();
-            let params_inst: Vec<&dyn rusqlite::ToSql> = found_paths
-                .iter()
-                .map(|s| s as &dyn rusqlite::ToSql)
-                .collect();
-            conn.execute(
-                &format!(
-                    "DELETE FROM instance_references \
-                     WHERE from_sop_instance_uid IN \
-                       (SELECT sop_instance_uid FROM instances \
-                        WHERE file_path NOT IN ({placeholders}))"
-                ),
-                params_refs.as_slice(),
-            )
-            .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
-            conn.execute(
-                &format!("DELETE FROM instances WHERE file_path NOT IN ({placeholders})"),
-                params_inst.as_slice(),
-            )
-            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
-        } else {
-            conn.execute("DELETE FROM instance_references", [])
-                .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
-            conn.execute("DELETE FROM instances", [])
-                .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
-        }
-
-        eprintln!("[FS] scan_and_sync: {} records total", records.len());
-        Ok(records)
+        eprintln!("[FS] scan_and_sync: {} parsed, {} removed", parsed, to_remove.len());
+        load_all_for_root(conn, &root_path_str)
     }
 }
 
