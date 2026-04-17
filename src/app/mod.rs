@@ -328,11 +328,12 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         if self.show_instance_viewer && self.show_browser {
             let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
+            let five_sixth_screen = ui.ctx().content_rect().width() * 5.0 / 6.0;
             egui::Panel::right("instance_viewer_panel")
                 .resizable(true)
                 .default_size(two_third_screen)
                 .min_size(400.0)
-                .max_size(two_third_screen)
+                .max_size(five_sixth_screen)
                 .show_inside(ui, |ui| {
                     show_instance_tabs(
                         &mut self.instance_tabs,

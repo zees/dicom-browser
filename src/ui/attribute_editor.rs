@@ -1,9 +1,12 @@
 use egui::{Color32, Context, RichText, Window};
 use egui_extras::{Column, TableBuilder};
 
+use dicom_core::Tag;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
 use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState, NodeValue, build_tree};
+use crate::ui::attribute_renderers::RendererRegistry;
+use crate::volume::{RawFrame, compute_auto_window, frame_to_color_image};
 
 // ---------------------------------------------------------------------------
 // VR list for "add attribute" dropdown (primitive VRs only for now)
@@ -133,6 +136,39 @@ enum PendingOp {
 }
 
 // ---------------------------------------------------------------------------
+// Attribute detail dialog state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum ViewMode {
+    Raw,
+    Adapted,
+}
+
+struct AttributeDetailState {
+    tag: Tag,
+    keyword: String,
+    vr: String,
+    multiplicity: u32,
+    /// Full, untruncated raw DICOM value string.
+    raw_value: String,
+    view_mode: ViewMode,
+    // ---- Pixel data rendering ----
+    /// Decoded texture for the currently displayed frame.
+    pixel_texture: Option<egui::TextureHandle>,
+    /// Total number of frames in the pixel data (0 = unknown, set after decode).
+    pixel_frame_count: u32,
+    /// Index of the frame currently shown (0-based).
+    pixel_frame: u32,
+    /// Auto-computed or last-used (window_center, window_width).
+    pixel_window: (f64, f64),
+    /// Error message from the last decode attempt.
+    pixel_error: Option<String>,
+    /// Whether a decode has been attempted for `pixel_frame`.
+    pixel_decode_attempted: bool,
+}
+
+// ---------------------------------------------------------------------------
 // Main dialog struct
 // ---------------------------------------------------------------------------
 
@@ -170,6 +206,10 @@ pub struct AttributeEditorDialog {
     search_scroll_to: Option<f32>,
     /// Cached RT-specific summary data; rebuilt once per file load.
     rt_cache: RtCache,
+
+    // Attribute detail dialog (opened by double-clicking a row)
+    detail_dialog: Option<AttributeDetailState>,
+    renderer_registry: RendererRegistry,
 }
 
 impl Default for AttributeEditorDialog {
@@ -190,6 +230,8 @@ impl Default for AttributeEditorDialog {
             search_cursor: 0,
             search_scroll_to: None,
             rt_cache: RtCache::default(),
+            detail_dialog: None,
+            renderer_registry: RendererRegistry::new(),
         }
     }
 }
@@ -212,6 +254,7 @@ impl AttributeEditorDialog {
                 self.search_cursor = 0;
                 self.search_scroll_to = None;
                 self.rt_cache = RtCache::default();
+                self.detail_dialog = None;
             }
             Err(e) => {
                 self.status_msg = Some((format!("Failed to open: {e}"), true));
@@ -344,6 +387,7 @@ impl AttributeEditorDialog {
                 });
         }
         self.show_tree(ui, ui.available_height());
+        self.show_detail_dialog(ui.ctx());
     }
 
     #[allow(dead_code)]
@@ -544,6 +588,9 @@ impl AttributeEditorDialog {
                 self.show_tree(ui, ui.available_height());
             });
 
+            // Detail dialog floats above the viewport
+            self.show_detail_dialog(ctx);
+
             // Process deferred operations
             if let Some(op) = pending {
                 match op {
@@ -623,7 +670,9 @@ impl AttributeEditorDialog {
 
         {
             let mut toggle_row_idx: Option<usize> = None;
-            let mut select_and_edit: Option<usize> = None;
+            let select_and_edit: Option<usize> = None;
+            // (tag, keyword, vr, multiplicity, raw_value) captured on double-click
+            let mut detail_request: Option<(Tag, String, String, u32, String)> = None;
 
                     let rows = collect_visible_rows(tree_ref, 0);
                     let row_count = rows.len();
@@ -667,13 +716,21 @@ impl AttributeEditorDialog {
                                 .body(|mut body: egui_extras::TableBody<'_>| {
                                     for (row_idx, (node, depth)) in rows.iter().enumerate() {
                                         let tag = node.tag;
-                                        let is_selected = self.selected_tag == Some(tag)
+                                        let _is_selected = self.selected_tag == Some(tag)
                                             && !matches!(node.value, NodeValue::SequenceItem { .. });
                                         let indent = *depth as f32 * 16.0;
 
                                         body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
+                                            // Helper: register a transparent click sense over the
+                                            // full cell rect so any column detects double-click.
+                                            let mut row_double_clicked = false;
+                                            let row_id = egui::Id::new("attr_row_dbl").with(row_idx);
+
                                             // Tag column
                                             row.col(|ui| {
+                                                row_double_clicked |= ui
+                                                    .interact(ui.max_rect(), row_id.with(0u8), egui::Sense::click())
+                                                    .double_clicked();
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(indent);
                                                     let has_children = !node.children.is_empty();
@@ -710,11 +767,15 @@ impl AttributeEditorDialog {
                                             });
 
                                             // Keyword column
-                                            row.col(|ui| { ui.label(
-                                                RichText::new(&node.keyword)
-                                                .small()
-                                                .monospace()
-                                            ); 
+                                            row.col(|ui| {
+                                                row_double_clicked |= ui
+                                                    .interact(ui.max_rect(), row_id.with(1u8), egui::Sense::click())
+                                                    .double_clicked();
+                                                ui.label(
+                                                    RichText::new(&node.keyword)
+                                                        .small()
+                                                        .monospace(),
+                                                );
                                             });
 
                                             // VM column
@@ -725,6 +786,9 @@ impl AttributeEditorDialog {
                                                 NodeValue::Other { .. } => "—".to_owned(),
                                             };
                                             row.col(|ui| {
+                                                row_double_clicked |= ui
+                                                    .interact(ui.max_rect(), row_id.with(2u8), egui::Sense::click())
+                                                    .double_clicked();
                                                 ui.label(RichText::new(&vm_str).small().monospace());
                                             });
 
@@ -735,6 +799,9 @@ impl AttributeEditorDialog {
                                                 NodeValue::Other { vr } => vr.clone(),
                                             };
                                             row.col(|ui| {
+                                                row_double_clicked |= ui
+                                                    .interact(ui.max_rect(), row_id.with(3u8), egui::Sense::click())
+                                                    .double_clicked();
                                                 ui.label(RichText::new(&vr_str).small().monospace());
                                             });
 
@@ -744,7 +811,7 @@ impl AttributeEditorDialog {
                                                     if *multiplicity > 1 {
                                                         truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
                                                     } else if vr == "UI" {
-                                                        if let Some(name) = crate::config::resolve_uid_manufacturer(display) {
+                                                        if let Some(name) = crate::config::resolve_uid_label(display) {
                                                             format!("{display} ({name})")
                                                         } else {
                                                             display.clone()
@@ -757,8 +824,36 @@ impl AttributeEditorDialog {
                                                 NodeValue::Other { .. } => "<binary>".to_owned(),
                                             };
                                             row.col(|ui| {
+                                                row_double_clicked |= ui
+                                                    .interact(ui.max_rect(), row_id.with(4u8), egui::Sense::click())
+                                                    .double_clicked();
                                                 ui.label(RichText::new(&val_str).small().monospace());
                                             });
+
+                                            // Open detail dialog after all columns are rendered
+                                            if row_double_clicked {
+                                                match &node.value {
+                                                    NodeValue::Primitive { vr, multiplicity, display } => {
+                                                        detail_request = Some((
+                                                            tag,
+                                                            node.keyword.clone(),
+                                                            vr.clone(),
+                                                            *multiplicity,
+                                                            display.clone(),
+                                                        ));
+                                                    }
+                                                    NodeValue::Other { vr } => {
+                                                        detail_request = Some((
+                                                            tag,
+                                                            node.keyword.clone(),
+                                                            vr.clone(),
+                                                            0,
+                                                            String::new(),
+                                                        ));
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
                                         });
                                     }
                                 });
@@ -796,7 +891,239 @@ impl AttributeEditorDialog {
                             }
                         }
                     }
+
+                    // Open detail dialog on double-click
+                    if let Some((tag, keyword, vr, multiplicity, raw_value)) = detail_request {
+                        let has_adapted = self.renderer_registry
+                            .has_adapted_renderer(&tag, &keyword, &vr);
+                        self.detail_dialog = Some(AttributeDetailState {
+                            tag,
+                            keyword,
+                            vr,
+                            multiplicity,
+                            raw_value,
+                            view_mode: if has_adapted {
+                                ViewMode::Adapted
+                            } else {
+                                ViewMode::Raw
+                            },
+                            pixel_texture: None,
+                            pixel_frame_count: 0,
+                            pixel_frame: 0,
+                            pixel_window: (0.0, 0.0),
+                            pixel_error: None,
+                            pixel_decode_attempted: false,
+                        });
+                    }
                 }
+    }
+
+    // -----------------------------------------------------------------------
+    // Attribute detail dialog
+    // -----------------------------------------------------------------------
+
+    fn show_detail_dialog(&mut self, ctx: &egui::Context) {
+        // ---- Pixel data: lazy decode before any borrow of self.detail_dialog ----
+        // Sequence: read self.detail_dialog (immutable) → read self.file → write self.detail_dialog.
+        // Using three separate accesses keeps the borrow checker happy.
+        let pixel_needs_decode = self.detail_dialog
+            .as_ref()
+            .map(|s| s.tag == Tag(0x7FE0, 0x0010) && !s.pixel_decode_attempted)
+            .unwrap_or(false);
+
+        if pixel_needs_decode {
+            let frame = self.detail_dialog.as_ref().unwrap().pixel_frame;
+            let result = if let Some(file) = &self.file {
+                decode_pixel_frame_from_obj(&file.obj, frame, ctx)
+            } else {
+                Err("Pixel data rendering requires a loaded file.".to_owned())
+            };
+            if let Some(s) = self.detail_dialog.as_mut() {
+                s.pixel_decode_attempted = true;
+                match result {
+                    Ok((tex, nframes, window)) => {
+                        s.pixel_texture = Some(tex);
+                        s.pixel_frame_count = nframes;
+                        s.pixel_window = window;
+                    }
+                    Err(e) => s.pixel_error = Some(e),
+                }
+            }
+        }
+
+        // ---- Render dialog ----
+        let Some(state) = &mut self.detail_dialog else { return; };
+        let mut open = true;
+
+        let is_pixel_data = state.tag == Tag(0x7FE0, 0x0010);
+        let tag_str = format!("({:04X},{:04X})", state.tag.group(), state.tag.element());
+        let title = format!("Attribute Detail – {}", tag_str);
+
+        Window::new(title)
+            .id(egui::Id::new("attr_detail_dialog"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(if is_pixel_data { 600.0 } else { 400.0 })
+            .min_width(320.0)
+            .min_height(200.0)
+            .show(ctx, |ui| {
+                // --- Metadata grid ---
+                egui::Grid::new("attr_detail_meta")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("Tag:");
+                        ui.label(RichText::new(&tag_str).monospace());
+                        ui.end_row();
+                        ui.strong("Keyword:");
+                        ui.label(&state.keyword.clone());
+                        ui.end_row();
+                        ui.strong("VR:");
+                        ui.label(RichText::new(&state.vr.clone()).monospace());
+                        ui.end_row();
+                        ui.strong("VM:");
+                        ui.label(state.multiplicity.to_string());
+                        ui.end_row();
+                    });
+
+                ui.separator();
+
+                // --- View mode toggle ---
+                let has_adapted = self.renderer_registry
+                    .has_adapted_renderer(&state.tag, &state.keyword, &state.vr);
+
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.view_mode, ViewMode::Raw, "Raw");
+                    ui.add_enabled_ui(has_adapted, |ui| {
+                        ui.selectable_value(&mut state.view_mode, ViewMode::Adapted, "Adapted");
+                    });
+                });
+
+                ui.separator();
+
+                // --- Content area ---
+                egui::ScrollArea::both()
+                    .id_salt("attr_detail_scroll")
+                    .show(ui, |ui| {
+                        match state.view_mode {
+                            ViewMode::Raw => {
+                                if state.raw_value.is_empty() {
+                                    ui.label(
+                                        RichText::new("Binary data — not representable as text.")
+                                            .italics()
+                                            .color(Color32::GRAY),
+                                    );
+                                } else {
+                                    let mut v = state.raw_value.clone();
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut v)
+                                            .desired_width(f32::INFINITY)
+                                            .font(egui::TextStyle::Monospace),
+                                    );
+                                }
+                            }
+                            ViewMode::Adapted => {
+                                if is_pixel_data {
+                                    // --- Frame navigation ---
+                                    if state.pixel_frame_count > 1 {
+                                        ui.horizontal(|ui| {
+                                            let can_prev = state.pixel_frame > 0;
+                                            let can_next =
+                                                state.pixel_frame + 1 < state.pixel_frame_count;
+                                            if ui
+                                                .add_enabled(can_prev, egui::Button::new("◀"))
+                                                .clicked()
+                                            {
+                                                state.pixel_frame -= 1;
+                                                state.pixel_decode_attempted = false;
+                                                state.pixel_texture = None;
+                                            }
+                                            ui.label(format!(
+                                                "Frame {} / {}",
+                                                state.pixel_frame + 1,
+                                                state.pixel_frame_count,
+                                            ));
+                                            if ui
+                                                .add_enabled(can_next, egui::Button::new("▶"))
+                                                .clicked()
+                                            {
+                                                state.pixel_frame += 1;
+                                                state.pixel_decode_attempted = false;
+                                                state.pixel_texture = None;
+                                            }
+                                        });
+                                        ui.separator();
+                                    }
+
+                                    // --- Image or status ---
+                                    if let Some(err) = &state.pixel_error {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .color(Color32::from_rgb(200, 60, 60)),
+                                        );
+                                    } else if let Some(tex) = &state.pixel_texture {
+                                        // Scale to available width, never upscale
+                                        let tex_size = egui::vec2(
+                                            tex.size()[0] as f32,
+                                            tex.size()[1] as f32,
+                                        );
+                                        let scale =
+                                            (ui.available_width() / tex_size.x).min(1.0);
+                                        let display_size = tex_size * scale;
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            display_size,
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            rect,
+                                            egui::Rect::from_min_max(
+                                                egui::Pos2::ZERO,
+                                                egui::Pos2::new(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                        ui.add_space(4.0);
+                                        let (wc, ww) = state.pixel_window;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}×{} px   W: {:.0}  L: {:.0}",
+                                                tex.size()[0],
+                                                tex.size()[1],
+                                                ww,
+                                                wc,
+                                            ))
+                                            .small()
+                                            .color(Color32::GRAY),
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Decoding pixel data…");
+                                        });
+                                    }
+                                } else {
+                                    // --- Normal renderer path ---
+                                    let tag = state.tag;
+                                    let keyword = state.keyword.clone();
+                                    let vr = state.vr.clone();
+                                    let raw_value = state.raw_value.clone();
+                                    let multiplicity = state.multiplicity;
+                                    if let Some(renderer) =
+                                        self.renderer_registry.find(&tag, &keyword, &vr)
+                                    {
+                                        renderer.render(ui, &raw_value, multiplicity);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if !open {
+            self.detail_dialog = None;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1260,6 +1587,107 @@ impl AttributeEditorDialog {
             self.navigate_search(-1);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel data decode helper (free function — needs no &self)
+// ---------------------------------------------------------------------------
+
+/// Decode a single frame from a DICOM object and upload it as an egui texture.
+///
+/// Returns `(texture, total_frames, (window_center, window_width))`.
+fn decode_pixel_frame_from_obj(
+    obj: &DefaultDicomObject,
+    frame: u32,
+    ctx: &egui::Context,
+) -> Result<(egui::TextureHandle, u32, (f64, f64)), String> {
+    use dicom_pixeldata::PixelDecoder as _;
+
+    let slope = obj
+        .element_opt(Tag(0x0028, 0x1053))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok())
+        .unwrap_or(1.0);
+    let intercept = obj
+        .element_opt(Tag(0x0028, 0x1052))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok())
+        .unwrap_or(0.0);
+
+    let decoded = obj
+        .decode_pixel_data()
+        .map_err(|e| format!("Could not decode pixel data: {e}"))?;
+
+    let nframes   = decoded.number_of_frames();
+    let rows      = decoded.rows();
+    let cols      = decoded.columns();
+    let bits      = decoded.bits_allocated();
+    let repr      = decoded.pixel_representation() as u16;
+    let photometric = decoded.photometric_interpretation().to_string();
+    let invert    = photometric.contains("MONOCHROME1");
+
+    let frame_idx = frame.min(nframes.saturating_sub(1));
+    let raw = decoded
+        .frame_data(frame_idx)
+        .map_err(|e| format!("Frame {frame_idx} decode error: {e}"))?
+        .to_vec();
+
+    let raw_frame = if photometric.contains("RGB") || photometric.contains("YBR") {
+        let rgba: Vec<u8> = if bits == 8 {
+            raw.chunks(3)
+                .flat_map(|px| {
+                    if photometric.contains("YBR") && px.len() >= 3 {
+                        let y  = px[0] as f32;
+                        let cb = px[1] as f32 - 128.0;
+                        let cr = px[2] as f32 - 128.0;
+                        let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
+                        let g = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
+                        let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
+                        [r, g, b, 255u8]
+                    } else if px.len() >= 3 {
+                        [px[0], px[1], px[2], 255u8]
+                    } else {
+                        [0, 0, 0, 255u8]
+                    }
+                })
+                .collect()
+        } else {
+            vec![128u8; (rows * cols * 4) as usize]
+        };
+        RawFrame::Rgb { rgba, rows, cols }
+    } else {
+        RawFrame::Gray {
+            bytes: raw,
+            rows,
+            cols,
+            bits_allocated: bits,
+            pixel_repr: repr,
+            rescale_slope: slope,
+            rescale_intercept: intercept,
+            invert,
+            image_position: None,
+        }
+    };
+
+    let window = obj
+        .element_opt(Tag(0x0028, 0x1050)).ok().flatten()
+        .and_then(|e| e.to_float64().ok())
+        .zip(
+            obj.element_opt(Tag(0x0028, 0x1051)).ok().flatten()
+               .and_then(|e| e.to_float64().ok())
+        )
+        .filter(|&(_, ww)| ww > 0.0)
+        .unwrap_or_else(|| compute_auto_window(&raw_frame));
+
+    let color_image = frame_to_color_image(&raw_frame, window.0, window.1);
+    let tex = ctx.load_texture(
+        format!("pixel_detail_{frame_idx}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    Ok((tex, nframes, window))
 }
 
 // ---------------------------------------------------------------------------
