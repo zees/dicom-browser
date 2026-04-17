@@ -40,6 +40,35 @@ pub fn resolve_uid_manufacturer(uid: &str) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
+/// Return the most informative human-readable label for a DICOM UID.
+///
+/// Resolution order:
+/// 1. Transfer syntax name from `dicom-transfer-syntax-registry`
+///    (e.g. `"1.2.840.10008.1.2.1"` → `"Explicit VR Little Endian"`)
+/// 2. SOP class / well-known UID name from `dicom-dictionary-std`
+///    (e.g. a Storage SOP class UID → its DICOM standard name)
+/// 3. Manufacturer / organisation root prefix (e.g. `"Siemens"`)
+///
+/// Returns `None` when none of the lookups match.
+pub fn resolve_uid_label(uid: &str) -> Option<String> {
+    use dicom_transfer_syntax_registry::{TransferSyntaxIndex as _, TransferSyntaxRegistry};
+    use dicom_dictionary_std::StandardSopClassDictionary;
+    use dicom_core::dictionary::UidDictionary as _;
+
+    // 1. Transfer syntax registry
+    if let Some(ts) = TransferSyntaxRegistry.get(uid) {
+        return Some(ts.name().to_owned());
+    }
+
+    // 2. SOP class / well-known UID dictionary
+    if let Some(entry) = StandardSopClassDictionary.by_uid(uid) {
+        return Some(entry.name.to_owned());
+    }
+
+    // 3. Manufacturer / organisation root prefix
+    resolve_uid_manufacturer(uid).map(|s| s.to_owned())
+}
+
 // ---------------------------------------------------------------------------
 // Shared enums
 // ---------------------------------------------------------------------------
