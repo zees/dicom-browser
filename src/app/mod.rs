@@ -203,6 +203,16 @@ impl DicomBrowserApp {
     }
 }
 
+impl Drop for DicomBrowserApp {
+    fn drop(&mut self) {
+        if let Some(backend) = self.backend.as_ref() {
+            if let Err(e) = backend.shutdown() {
+                eprintln!("[APP] backend shutdown failed: {e}");
+            }
+        }
+    }
+}
+
 impl eframe::App for DicomBrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_os_drop(ui.ctx());

@@ -147,6 +147,13 @@ impl From<&str> for BackendError {
 pub trait DicomBackend: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Optional backend shutdown hook.
+    ///
+    /// Implementations can use this to flush/close external resources.
+    fn shutdown(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Study Root C-FIND at STUDY level (also returns patient attributes).
     /// Results are grouped into `Patient` objects, each with studies.
     /// Studies are returned with `load_state = NotLoaded`; series are empty.

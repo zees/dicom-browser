@@ -11,6 +11,51 @@ use super::parser::{InstanceRecord, RefTuple};
 // Schema / connection
 // ---------------------------------------------------------------------------
 
+pub(super) fn recover_db_after_unclean_shutdown(db_path: &Path) -> Result<(), BackendError> {
+    let wal_path = db_path.with_file_name(format!(
+        "{}-wal",
+        db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("filesystem_cache.db")
+    ));
+    let shm_path = db_path.with_file_name(format!(
+        "{}-shm",
+        db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("filesystem_cache.db")
+    ));
+
+    let wal_exists = wal_path.exists();
+    let shm_exists = shm_path.exists();
+    if !wal_exists && !shm_exists {
+        return Ok(());
+    }
+
+    eprintln!(
+        "[FS] recovery: detected leftover SQLite sidecar(s) wal={}, shm={} for {:?}",
+        wal_exists, shm_exists, db_path
+    );
+
+    if !db_path.exists() {
+        // If the base DB file is gone, sidecars are stale and can be removed.
+        if wal_exists {
+            let _ = std::fs::remove_file(&wal_path);
+        }
+        if shm_exists {
+            let _ = std::fs::remove_file(&shm_path);
+        }
+        return Ok(());
+    }
+
+    let conn = Connection::open(db_path)
+        .map_err(|e| BackendError(format!("Cannot open SQLite DB for recovery: {e}")))?;
+    finalize_db_connection(conn)?;
+    eprintln!("[FS] recovery: completed checkpoint+close for {:?}", db_path);
+    Ok(())
+}
+
 pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
@@ -105,6 +150,17 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
         eprintln!("[FS] ANALYZE failed (non-fatal): {e}");
     }
     Ok(conn)
+}
+
+pub(super) fn finalize_db_connection(conn: Connection) -> Result<(), BackendError> {
+    if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+        eprintln!("[FS] finalize: wal_checkpoint(TRUNCATE) failed (non-fatal): {e}");
+    }
+
+    match conn.close() {
+        Ok(()) => Ok(()),
+        Err((_conn, e)) => Err(BackendError(format!("Cannot close SQLite DB: {e}"))),
+    }
 }
 
 // ---------------------------------------------------------------------------

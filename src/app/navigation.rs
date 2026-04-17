@@ -39,6 +39,12 @@ impl DicomBrowserApp {
 
         self.persist_address_history();
 
+        if let Some(old_backend) = self.backend.take() {
+            if let Err(e) = old_backend.shutdown() {
+                eprintln!("[APP] backend shutdown during switch failed: {e}");
+            }
+        }
+
         self.reference_backend = None;
         self.instance_refs.clear();
         self.backend = match resolved.connection {
