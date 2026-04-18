@@ -63,7 +63,7 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     }
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
-    eprintln!("[FS] open_db: {:?}", db_path);
+    //eprintln!("[FS] open_db: {:?}", db_path);
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
         .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
     conn.execute_batch(
@@ -127,7 +127,7 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             Ok(_) | Err(_) => {}
         }
     }
-    eprintln!("[FS] open_db: done");
+    //eprintln!("[FS] open_db: done");
     // Migrate: normalize path separators stored in the DB to the OS-native
     // separator so that LIKE queries and exact-match lookups are consistent.
     // On Windows this replaces every '/' in file_path with '\'.

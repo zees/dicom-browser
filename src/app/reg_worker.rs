@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::{mpsc, Mutex};
 
@@ -92,14 +93,18 @@ fn do_load(
         .map_err(|e| format!("Failed to retrieve REG instance: {e}"))?;
 
     // 2 – Parse the Registration Sequence.
-    let (fixed_item, moving_item) = parse_registration_sequence(&reg_obj)?;
+    let (fixed_item, moving_item, series_to_study) =
+        parse_registration_sequence(&reg_obj, study_uid)?;
 
     // 3 – Resolve study UIDs for both referenced series.
+    //     Priority: patient tree → series_to_study map from the REG object → REG's own study.
     let fixed_study_uid =
         find_study_uid_for_series(&fixed_item.series_uid, patients)
+            .or_else(|| series_to_study.get(&fixed_item.series_uid).cloned())
             .unwrap_or_else(|| study_uid.to_owned());
     let moving_study_uid =
         find_study_uid_for_series(&moving_item.series_uid, patients)
+            .or_else(|| series_to_study.get(&moving_item.series_uid).cloned())
             .unwrap_or_else(|| study_uid.to_owned());
 
     // Report progress.
@@ -130,10 +135,8 @@ fn do_load(
     )?;
 
     // 6 – Build volumes from decoded instances.
-    let fixed_vol = build_reg_volume(fixed_instances)
-        .ok_or_else(|| "Could not build fixed image volume".to_owned())?;
-    let moving_vol = build_reg_volume(moving_instances)
-        .ok_or_else(|| "Could not build moving image volume".to_owned())?;
+    let fixed_vol = build_reg_volume("fixed image", fixed_instances)?;
+    let moving_vol = build_reg_volume("moving image", moving_instances)?;
 
     // 7 – Compute the inverse of the registration matrix (moving→fixed).
     let reg_matrix = moving_item.matrix;
@@ -355,10 +358,11 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 /// the viewer module (which lives in `crate::ui`).  The caller re-wraps the
 /// returned data into `RegVolume` inside the task handler.
 pub(super) fn build_reg_volume(
+    label: &str,
     instances: Vec<RegInstanceResult>,
-) -> Option<crate::ui::reg_viewer::RegVolume> {
+) -> Result<crate::ui::reg_viewer::RegVolume, String> {
     if instances.is_empty() {
-        return None;
+        return Err(format!("Could not build {label} volume: no instances were decoded"));
     }
 
     let iop = instances.iter()
@@ -383,9 +387,37 @@ pub(super) fn build_reg_volume(
         }
     }
 
-    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None, |_| {})?;
+    if all_frames.is_empty() {
+        return Err(format!(
+            "Could not build {label} volume: {n} instance(s) decoded but none contained pixel data",
+            n = instances.len(),
+        ));
+    }
 
-    Some(crate::ui::reg_viewer::RegVolume {
+    // Diagnose mixed dimensions or RGB frames before handing off to ImageVolume::build.
+    let (ref_rows, ref_cols) = all_frames[0].dims();
+    for (i, frame) in all_frames.iter().enumerate() {
+        match frame {
+            RawFrame::Rgb { .. } => {
+                return Err(format!(
+                    "Could not build {label} volume: frame {i} is RGB — only grayscale series are supported",
+                ));
+            }
+            RawFrame::Gray { rows, cols, .. } => {
+                if *rows != ref_rows || *cols != ref_cols {
+                    return Err(format!(
+                        "Could not build {label} volume: frame {i} has dimensions {rows}×{cols} \
+                         but frame 0 is {ref_rows}×{ref_cols} — all frames must have the same size",
+                    ));
+                }
+            }
+        }
+    }
+
+    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None, |_| {})
+        .ok_or_else(|| format!("Could not build {label} volume: ImageVolume::build failed unexpectedly"))?;
+
+    Ok(crate::ui::reg_viewer::RegVolume {
         volume,
         slice_ipp,
         iop,
@@ -396,9 +428,87 @@ pub(super) fn build_reg_volume(
 // REG sequence parsing
 // ---------------------------------------------------------------------------
 
+/// Read a trimmed, non-empty UID string from `tag` in `item`. Returns `None` if absent or empty.
+fn read_uid(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> Option<String> {
+    let s = item.element(tag).ok()?.to_str().unwrap_or_default().trim().to_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Scan one Referenced Series Sequence (0008,1115) block and populate:
+/// - `sop_to_series`: SOP Instance UID → Series Instance UID
+/// - `series_to_study`: Series Instance UID → Study Instance UID (only when `study_uid` is given)
+fn scan_ref_series_seq(
+    items: &[dicom_object::mem::InMemDicomObject],
+    study_uid: Option<&str>,
+    sop_to_series: &mut HashMap<String, String>,
+    series_to_study: &mut HashMap<String, String>,
+) {
+    for series_item in items {
+        let Some(series_uid) = read_uid(series_item, Tag(0x0020, 0x000E)) else { continue };
+        if let Some(study) = study_uid {
+            series_to_study.entry(series_uid.clone()).or_insert_with(|| study.to_owned());
+        }
+        let Ok(ref_inst_elem) = series_item.element(Tag(0x0008, 0x114A)) else { continue };
+        let DicomValue::Sequence(ref_inst_seq) = ref_inst_elem.value() else { continue };
+        for inst_item in ref_inst_seq.items() {
+            if let Some(sop_uid) = read_uid(inst_item, Tag(0x0008, 0x1155)) {
+                sop_to_series.insert(sop_uid, series_uid.clone());
+            }
+        }
+    }
+}
+
+/// Build maps from the Common Instance Reference Module of the REG object:
+///
+/// - `sop_to_series`: SOP Instance UID → Series Instance UID
+/// - `series_to_study`: Series Instance UID → Study Instance UID
+///
+/// Sources:
+/// 1. Root-level Referenced Series Sequence (0008,1115) — series in the same study as the REG.
+/// 2. Studies Containing Other Referenced Instances Sequence (0008,1200) — each item carries
+///    a Study Instance UID (0020,000D) and a nested Referenced Series Sequence.
+fn build_reference_maps(
+    obj: &DefaultDicomObject,
+    reg_study_uid: &str,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut sop_to_series: HashMap<String, String> = HashMap::new();
+    let mut series_to_study: HashMap<String, String> = HashMap::new();
+
+    // Same-study references — study UID is the REG object's own study.
+    if let Ok(elem) = obj.element(Tag(0x0008, 0x1115)) {
+        if let DicomValue::Sequence(seq) = elem.value() {
+            scan_ref_series_seq(seq.items(), Some(reg_study_uid), &mut sop_to_series, &mut series_to_study);
+        }
+    }
+
+    // Cross-study references — study UID is explicit in each (0008,1200) item.
+    if let Ok(elem) = obj.element(Tag(0x0008, 0x1200)) {
+        if let DicomValue::Sequence(studies_seq) = elem.value() {
+            for study_item in studies_seq.items() {
+                let study_uid = read_uid(study_item, Tag(0x0020, 0x000D));
+                if let Ok(ref_elem) = study_item.element(Tag(0x0008, 0x1115)) {
+                    if let DicomValue::Sequence(ref_seq) = ref_elem.value() {
+                        scan_ref_series_seq(
+                            ref_seq.items(),
+                            study_uid.as_deref(),
+                            &mut sop_to_series,
+                            &mut series_to_study,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    (sop_to_series, series_to_study)
+}
+
 fn parse_registration_sequence(
     obj: &DefaultDicomObject,
-) -> Result<(RegSeqItem, RegSeqItem), String> {
+    reg_study_uid: &str,
+) -> Result<(RegSeqItem, RegSeqItem, HashMap<String, String>), String> {
+    let (sop_to_series, series_to_study) = build_reference_maps(obj, reg_study_uid);
+
     let reg_elem = obj
         .element(Tag(0x0070, 0x0308))
         .map_err(|_| "No Registration Sequence (0070,0308) found".to_owned())?;
@@ -415,8 +525,8 @@ fn parse_registration_sequence(
         ));
     }
 
-    let item0 = parse_reg_seq_item(&items[0])?;
-    let item1 = parse_reg_seq_item(&items[1])?;
+    let item0 = parse_reg_seq_item(&items[0], &sop_to_series)?;
+    let item1 = parse_reg_seq_item(&items[1], &sop_to_series)?;
 
     let (fixed, moving) = if is_identity(&item0.matrix) {
         (item0, item1)
@@ -430,52 +540,93 @@ fn parse_registration_sequence(
         );
     };
 
-    Ok((fixed, moving))
+    Ok((fixed, moving, series_to_study))
 }
 
 fn parse_reg_seq_item(
     item: &dicom_object::mem::InMemDicomObject,
+    sop_to_series: &HashMap<String, String>,
 ) -> Result<RegSeqItem, String> {
-    // Series UID from Referenced Series Sequence (0008,1115) → Series Instance UID (0020,000E)
+    // Series UID via Referenced Image Sequence (0008,1140) → SOP Instance UID (0008,1155),
+    // then looked up in the root-level Referenced Series Sequence map.
     let series_uid = {
         let ref_elem = item
-            .element(Tag(0x0008, 0x1115))
-            .map_err(|_| "No Referenced Series Sequence (0008,1115) in reg item".to_owned())?;
+            .element(Tag(0x0008, 0x1140))
+            .map_err(|_| "No Referenced Image Sequence (0008,1140) in reg item".to_owned())?;
         let DicomValue::Sequence(ref_seq) = ref_elem.value() else {
-            return Err("(0008,1115) is not a sequence".to_owned());
+            return Err("(0008,1140) is not a sequence".to_owned());
         };
-        let series_items = ref_seq.items();
-        if series_items.is_empty() {
-            return Err("Referenced Series Sequence is empty".to_owned());
+        let ref_items = ref_seq.items();
+        if ref_items.is_empty() {
+            return Err("Referenced Image Sequence is empty".to_owned());
         }
-        let uid_elem = series_items[0]
-            .element(Tag(0x0020, 0x000E))
-            .ok();
-        uid_elem
+        let sop_uid = ref_items[0]
+            .element(Tag(0x0008, 0x1155))
+            .ok()
             .and_then(|e| {
                 let s = e.to_str().unwrap_or_default().trim().to_owned();
                 if s.is_empty() { None } else { Some(s) }
             })
-            .ok_or_else(|| "No Series Instance UID in Referenced Series Sequence".to_owned())?
+            .ok_or_else(|| "No SOP Instance UID (0008,1155) in Referenced Image Sequence".to_owned())?;
+        sop_to_series
+            .get(&sop_uid)
+            .cloned()
+            .ok_or_else(|| format!(
+                "SOP Instance UID {sop_uid} not found in root-level Referenced Series Sequence"
+            ))?
     };
 
-    // Matrix from Matrix Registration Sequence (0070,0309) → Frame of Reference Transformation Matrix (0070,030A)
+    // Matrix from:
+    //   Matrix Registration Sequence (0070,0309)
+    //     → Frame of Reference Transformation Matrix Type (0070,030C)  [must be RIGID]
+    //     → Matrix Sequence (0070,030A)
+    //         → Frame of Reference Transformation Matrix (0070,030B)
     let matrix = {
-        let mat_seq_elem = item
+        let mat_reg_seq_elem = item
             .element(Tag(0x0070, 0x0309))
             .map_err(|_| "No Matrix Registration Sequence (0070,0309)".to_owned())?;
-        let DicomValue::Sequence(mat_seq) = mat_seq_elem.value() else {
+        let DicomValue::Sequence(mat_reg_seq) = mat_reg_seq_elem.value() else {
             return Err("(0070,0309) is not a sequence".to_owned());
+        };
+        let mat_reg_items = mat_reg_seq.items();
+        if mat_reg_items.is_empty() {
+            return Err("Matrix Registration Sequence is empty".to_owned());
+        }
+        let mat_reg_item = &mat_reg_items[0];
+
+        // Check that the transformation type is RIGID.
+        let matrix_type = mat_reg_item
+            .element(Tag(0x0070, 0x030C))
+            .ok()
+            .and_then(|e| {
+                let s = e.to_str().unwrap_or_default().trim().to_owned();
+                if s.is_empty() { None } else { Some(s) }
+            });
+        if let Some(ref t) = matrix_type {
+            if t != "RIGID" {
+                return Err(format!(
+                    "Unsupported Frame of Reference Transformation Matrix Type: {t} (only RIGID is supported)"
+                ));
+            }
+        }
+
+        // Matrix Sequence (0070,030A) contains the actual matrix items.
+        let mat_seq_elem = mat_reg_item
+            .element(Tag(0x0070, 0x030A))
+            .map_err(|_| "No Matrix Sequence (0070,030A)".to_owned())?;
+        let DicomValue::Sequence(mat_seq) = mat_seq_elem.value() else {
+            return Err("(0070,030A) is not a sequence".to_owned());
         };
         let mat_items = mat_seq.items();
         if mat_items.is_empty() {
-            return Err("Matrix Registration Sequence is empty".to_owned());
+            return Err("Matrix Sequence (0070,030A) is empty".to_owned());
         }
-        let mat_elem = mat_items[0]
-            .element(Tag(0x0070, 0x030A))
-            .map_err(|_| "No Frame of Reference Transformation Matrix (0070,030A)".to_owned())?;
 
-        // DS values – parse from the raw string representation.
+        // Frame of Reference Transformation Matrix (0070,030B) — 16 DS values.
+        let mat_elem = mat_items[0]
+            .element(Tag(0x3006, 0x00C6))
+            .map_err(|_| "No Frame of Reference Transformation Matrix (0006,00C6)".to_owned())?;
+
         let raw = mat_elem.to_str().unwrap_or_default().into_owned();
         let vals: Vec<f32> = raw
             .split('\\')

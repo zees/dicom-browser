@@ -344,12 +344,13 @@ impl eframe::App for DicomBrowserApp {
         }
 
         if self.show_query_attrs {
-            let thirdscreen = ui.ctx().content_rect().width() / 3.0;
+            //let thirdscreen = ui.ctx().content_rect().width() / 3.0;
+            let half_screen = ui.ctx().content_rect().width() / 2.0;
             egui::Panel::right("sidebar")
                 .resizable(true)
                 .default_size(420.0)
                 .min_size(280.0)
-                .max_size(thirdscreen)
+                .max_size(half_screen)
                 .show_inside(ui, |ui| {
                     let mut search_ctx = SidebarSearch {
                         active: self.search.active,
