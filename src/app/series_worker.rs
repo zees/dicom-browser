@@ -6,7 +6,7 @@ use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::DicomBackend;
-use crate::volume::{compute_auto_window, RawFrame};
+use crate::model::{compute_auto_window, RawFrame};
 
 use super::types::TaskResult;
 

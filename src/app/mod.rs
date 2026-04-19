@@ -9,6 +9,7 @@ mod diff;
 mod local_files;
 mod navigation;
 mod reg_worker;
+mod rt_bundle_worker;
 mod rtstruct_worker;
 mod search;
 mod series_worker;
@@ -21,7 +22,7 @@ mod types;
 use crate::backend::{DicomBackend, Patient};
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
 use crate::config::Config;
-use crate::volume::RawFrame;
+use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
@@ -96,6 +97,9 @@ pub struct DicomBrowserApp {
     search: SearchUiState,
     // Tree node highlights for the last completed search.
     search_marks: SearchMarks,
+
+    // RT Bundle viewer state. Populated when the user triggers "View RT Data".
+    rt_bundle_state: Option<RtBundleState>,
 }
 
 impl DicomBrowserApp {
@@ -184,6 +188,7 @@ impl DicomBrowserApp {
             trans_move_dialog: TransMoveDialog::default(),
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
+            rt_bundle_state: None,
         };
 
         if show_browser && !app.address_bar.current.is_empty() {
@@ -361,22 +366,34 @@ impl eframe::App for DicomBrowserApp {
                         pending: self.search.pending,
                         total: self.search.total,
                     };
-                    let triggered = structure_view::show_structure_view(
+                    let panel_action = structure_view::show_structure_view(
                         ui,
                         &self.structure_view_content,
                         &self.patients,
                         &self.selection,
                         &mut search_ctx,
+                        self.rt_bundle_state.as_ref(),
                     );
-                    if triggered {
-                        if self.search.running {
-                            // Queue for after current search finishes
-                            self.search.queued = Some(self.search.text.clone());
-                        } else if self.search.text.is_empty() {
-                            // "Clear" pressed
-                            self.search_marks.clear();
-                        } else {
-                            self.start_search_queries(ui.ctx());
+                    match self.structure_view_content {
+                        StructureViewContent::QueryAttributes => {
+                            if panel_action {
+                                if self.search.running {
+                                    // Queue for after current search finishes
+                                    self.search.queued = Some(self.search.text.clone());
+                                } else if self.search.text.is_empty() {
+                                    // "Clear" pressed
+                                    self.search_marks.clear();
+                                } else {
+                                    self.start_search_queries(ui.ctx());
+                                }
+                            }
+                        }
+                        StructureViewContent::RtBundles => {
+                            if panel_action {
+                                // User clicked "← Back": return to query attributes view.
+                                self.structure_view_content = StructureViewContent::QueryAttributes;
+                                self.rt_bundle_state = None;
+                            }
                         }
                     }
                 });

@@ -117,6 +117,9 @@ pub enum TreeAction {
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),
+    /// User selected "View RT Data" on a Patient or Study node.
+    /// `si` is `None` for patient scope, `Some(si)` for a single study.
+    ViewRtData { pi: usize, si: Option<usize> },
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +208,10 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
+                        if ui.button("View RT Data").clicked() {
+                            actions.push(TreeAction::ViewRtData { pi, si: None });
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Trans-Move…").clicked() {
                             actions.push(TreeAction::OpenTransMove {
@@ -262,6 +269,10 @@ pub fn show_tree(
                                         ri: None,
                                         ii: None,
                                     });
+                                    ui.close();
+                                }
+                                if ui.button("View RT Data").clicked() {
+                                    actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
                                     ui.close();
                                 }
                                 ui.separator();

@@ -6,7 +6,7 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
 use crate::backend::DicomBackend;
-use crate::volume::{
+use crate::model::{
     ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
 };
 
@@ -637,9 +637,9 @@ fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
         .unwrap_or_default()
 }
 
-fn first_gray_image_position(frames: &[crate::volume::RawFrame]) -> Option<[f32; 3]> {
+fn first_gray_image_position(frames: &[crate::model::RawFrame]) -> Option<[f32; 3]> {
     for frame in frames {
-        if let crate::volume::RawFrame::Gray {
+        if let crate::model::RawFrame::Gray {
             image_position: Some(pos),
             ..
         } = frame

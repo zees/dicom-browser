@@ -9,7 +9,7 @@ use std::sync::Arc;
 use egui::Rect;
 use rayon::prelude::*;
 
-use crate::volume::{windowing::hu_slice_to_color_image, Cursor3D, ImageVolume};
+use crate::model::{windowing::hu_slice_to_color_image, Cursor3D, ImageVolume};
 
 use super::geometry::{cross3, dot3};
 use super::types::Plane;

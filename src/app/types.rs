@@ -2,7 +2,7 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::volume::{ImageVolume, RawFrame, RtStructure};
+use crate::model::{ImageVolume, RawFrame, RtBundle, RtStructure};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
@@ -149,6 +149,19 @@ pub(super) enum TaskResult {
     /// Intermediate status message while loading.
     RegViewerStatus {
         tab_idx: usize,
+        message: String,
+    },
+    /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
+    /// Phase 2 (RT Dose) continues in the same background thread.
+    RtBundlesPhase1 {
+        bundles: Vec<RtBundle>,
+    },
+    /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
+    RtBundlesPhase2 {
+        bundles: Vec<RtBundle>,
+    },
+    /// RT bundle query failed unrecoverably (e.g. all series queries failed).
+    RtBundlesError {
         message: String,
     },
 }

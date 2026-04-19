@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use egui::TextureHandle;
 
-use crate::volume::SamplingGeometry;
+use crate::model::SamplingGeometry;
 
 // ── Plane ────────────────────────────────────────────────────────────────────
 

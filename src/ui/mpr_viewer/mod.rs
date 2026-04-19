@@ -5,7 +5,7 @@ use egui::{
 
 use std::sync::{mpsc, Arc};
 
-use crate::volume::{
+use crate::model::{
     frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtStructure,
 };
 

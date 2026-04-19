@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui::{Color32, Pos2, Stroke};
 use rayon::prelude::*;
 
-use crate::volume::{Cursor3D, RtStructure, SamplingGeometry};
+use crate::model::{Cursor3D, RtStructure, SamplingGeometry};
 
 use super::geometry::{
     add3, cross3, dot3, extract_boundary_segments_from_plane_mask,

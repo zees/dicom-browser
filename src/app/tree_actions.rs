@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::backend::{self, LoadState};
 use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::ui::sr_viewer::SrViewer;
@@ -496,6 +497,55 @@ impl DicomBrowserApp {
                         });
                         ctx.request_repaint();
                     });
+                }
+                TreeAction::ViewRtData { pi, si } => {
+                    let Some(backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let patient = &self.patients[pi];
+
+                    // Collect study UIDs for the requested scope.
+                    let study_uids: Vec<String> = if let Some(si) = si {
+                        vec![patient.studies[si].study_instance_uid.clone()]
+                    } else {
+                        patient.studies.iter().map(|s| s.study_instance_uid.clone()).collect()
+                    };
+
+                    if study_uids.is_empty() {
+                        self.status =
+                            "No studies loaded — expand the patient node first.".to_owned();
+                        continue;
+                    }
+
+                    let scope_label = if let Some(si) = si {
+                        let study = &patient.studies[si];
+                        if study.study_description.is_empty() {
+                            format!("Study: {}", study.study_instance_uid)
+                        } else {
+                            format!("Study: {}", study.study_description)
+                        }
+                    } else {
+                        format!("Patient: {}", patient.patient_name)
+                    };
+
+                    self.rt_bundle_state = Some(RtBundleState {
+                        bundles: vec![],
+                        phase: RtBundlePhase::Phase1InProgress,
+                        scope_label,
+                    });
+                    self.structure_view_content = StructureViewContent::RtBundles;
+                    self.show_structure_view = true;
+
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(backend);
+                    std::thread::spawn(move || {
+                        super::rt_bundle_worker::run_rt_bundle_worker(
+                            backend, study_uids, tx, ctx,
+                        );
+                    });
+                    self.status = "Querying RT data…".to_owned();
                 }
                 TreeAction::NavigateToSop { sop_uid, study_uid, series_uid } => {
                     use crate::app::types::PendingNavigation;

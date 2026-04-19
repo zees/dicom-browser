@@ -8,7 +8,7 @@ use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::{DicomBackend, Patient};
-use crate::volume::{ImageVolume, RawFrame};
+use crate::model::{ImageVolume, RawFrame};
 
 use super::types::TaskResult;
 

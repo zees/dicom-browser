@@ -6,7 +6,7 @@ use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
 use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState, NodeValue, build_tree};
 use crate::ui::attribute_renderers::RendererRegistry;
-use crate::volume::{RawFrame, compute_auto_window, frame_to_color_image};
+use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 
 // ---------------------------------------------------------------------------
 // VR list for "add attribute" dropdown (primitive VRs only for now)
