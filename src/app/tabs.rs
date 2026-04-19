@@ -230,9 +230,6 @@ pub(super) fn show_instance_tabs(
                         viewer.show(ui);
                     }
                 }
-                TabContent::Registration { viewer, .. } => {
-                    viewer.show(ui);
-                }
                 TabContent::StructuredReport { loading: true, .. } => {
                     show_loading_spinner(ui, "Fetching SR instance...");
                 }
@@ -279,7 +276,6 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Series { loading, .. } => *loading,
         TabContent::Mpr { loading, .. } => *loading,
         TabContent::Diff { loading, .. } => *loading,
-        TabContent::Registration { viewer, .. } => viewer.loading,
         TabContent::StructuredReport { loading, .. } => *loading,
     }
 }
@@ -298,7 +294,6 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
             right_sop_uid,
             ..
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
-        TabContent::Registration { sop_uid, .. } => sop_uid.clone(),
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
     }
 }

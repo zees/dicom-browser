@@ -19,8 +19,11 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
   - **Beam Overview** – show Beam summary for RT Plans
 - **Attribute Differ** – View differences between DICOM messages
 - **Image Series Viewer** – View image series in a multi-planar reconstruction (axial, sagittal, coronal)
+  - View contours from RT Structure Sets (including "HDSS" contours)
 - **Trans-Move** – Move data from any backend (DIMSE / DICOMWeb / file system) to any other backend
 - **Resolve References** - For File System-based queries, resolve references to other instances
+- **Structured Report Viewer** - View content of SR documents as textual reports
+- **Registration Viewer** - View registration between two Frame of References in a fused view
 
 ### Screenshots
 
