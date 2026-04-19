@@ -9,7 +9,7 @@ const GRAY: Color32 = Color32::from_gray(140);
 
 /// Render the RT Bundle panel inside the Structure View.
 ///
-/// Returns `true` when the user clicks the "← Back" button (caller should
+/// Returns `true` when the user clicks the "<- Back" button (caller should
 /// switch back to `StructureViewContent::QueryAttributes`).
 pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>) -> bool {
     let mut back_clicked = false;
@@ -18,7 +18,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>) -> bool {
     ui.horizontal(|ui| {
         ui.heading("RT Bundles");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("← Back").clicked() {
+            if ui.small_button("<- Back").clicked() {
                 back_clicked = true;
             }
             if let Some(state) = state {
@@ -134,12 +134,12 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool)
                         ui.label(RichText::new(format!("({})", plan.plan_name)).color(GRAY).small());
                     }
                     ui.label(
-                        RichText::new(format!("│ {} beam(s)", plan.num_beams))
+                        RichText::new(format!(", {} beam(s)", plan.num_beams))
                             .small()
                             .color(GRAY),
                     );
                     ui.label(
-                        RichText::new(format!("│ …{}", &plan.sop_uid[plan.sop_uid.len().saturating_sub(8)..]))
+                        RichText::new(format!(", …{}", &plan.sop_uid[plan.sop_uid.len().saturating_sub(8)..]))
                             .monospace()
                             .small()
                             .color(GRAY),
@@ -153,12 +153,12 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool)
                     ui.label(RichText::new("Struct:").strong().color(ACCENT));
                     ui.label(&ss.ss_label);
                     ui.label(
-                        RichText::new(format!("│ {} ROI(s)", ss.num_rois))
+                        RichText::new(format!(", {} ROI(s)", ss.num_rois))
                             .small()
                             .color(GRAY),
                     );
                     ui.label(
-                        RichText::new(format!("│ …{}", &ss.sop_uid[ss.sop_uid.len().saturating_sub(8)..]))
+                        RichText::new(format!(", …{}", &ss.sop_uid[ss.sop_uid.len().saturating_sub(8)..]))
                             .monospace()
                             .small()
                             .color(GRAY),
@@ -198,7 +198,7 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool)
                         ui.label(display);
                         if !dose.dose_summation_type.is_empty() {
                             ui.label(
-                                RichText::new(format!("│ {}", dose.dose_summation_type))
+                                RichText::new(format!(", {}", dose.dose_summation_type))
                                     .small()
                                     .color(GRAY),
                             );
