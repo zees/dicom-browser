@@ -5,6 +5,7 @@ use crate::backend::references::{InstanceReferences, RefsLoadState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::ui::sr_viewer::SrViewer;
+use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
@@ -44,8 +45,8 @@ impl DicomBrowserApp {
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
-                        self.show_instance_viewer = true;
-                        self.show_query_attrs = false;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
                     } else {
                         let tab_idx = self.instance_tabs.len();
 
@@ -71,8 +72,8 @@ impl DicomBrowserApp {
                         }
 
                         self.active_tab = tab_idx;
-                        self.show_instance_viewer = true;
-                        self.show_query_attrs = false;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
 
                         let tx = self.task_tx.clone();
                         let ctx = ui.ctx().clone();
@@ -153,8 +154,8 @@ impl DicomBrowserApp {
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
-                        self.show_instance_viewer = true;
-                        self.show_query_attrs = false;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -186,8 +187,8 @@ impl DicomBrowserApp {
                         },
                     });
                     self.active_tab = tab_idx;
-                    self.show_instance_viewer = true;
-                    self.show_query_attrs = false;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
 
                     let study_uid = study.study_instance_uid.clone();
                     let tx = self.task_tx.clone();
@@ -260,7 +261,8 @@ impl DicomBrowserApp {
                     self.search.scope_si = si;
                     self.search.scope_ri = ri;
                     self.search.scope_ii = ii;
-                    self.show_query_attrs = true;
+                    self.show_structure_view = true;
+                    self.structure_view_content = StructureViewContent::QueryAttributes;
                 }
                 TreeAction::OpenTransMove { pi, si, ri, ii } => {
                     if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
@@ -326,8 +328,8 @@ impl DicomBrowserApp {
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
-                        self.show_instance_viewer = true;
-                        self.show_query_attrs = false;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -351,8 +353,8 @@ impl DicomBrowserApp {
                         },
                     });
                     self.active_tab = tab_idx;
-                    self.show_instance_viewer = true;
-                    self.show_query_attrs = false;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
 
                     let tx       = self.task_tx.clone();
                     let ctx      = ui.ctx().clone();
@@ -394,8 +396,8 @@ impl DicomBrowserApp {
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
-                        self.show_instance_viewer = true;
-                        self.show_query_attrs = false;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -420,8 +422,8 @@ impl DicomBrowserApp {
                     });
 
                     self.active_tab = tab_idx;
-                    self.show_instance_viewer = true;
-                    self.show_query_attrs = false;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
@@ -463,8 +465,8 @@ impl DicomBrowserApp {
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
-                        self.show_instance_viewer = true;
-                        self.show_query_attrs = false;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -479,8 +481,8 @@ impl DicomBrowserApp {
                         },
                     });
                     self.active_tab = tab_idx;
-                    self.show_instance_viewer = true;
-                    self.show_query_attrs = false;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
 
                     let tx      = self.task_tx.clone();
                     let ctx     = ui.ctx().clone();

@@ -292,8 +292,8 @@ impl DicomBrowserApp {
         });
         if let Some(idx) = already_open {
             self.active_tab = idx;
-            self.show_instance_viewer = true;
-            self.show_query_attrs = false;
+            self.show_viewer = true;
+            self.show_structure_view = false;
         } else {
             let tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
@@ -306,8 +306,8 @@ impl DicomBrowserApp {
                 },
             });
             self.active_tab = tab_idx;
-            self.show_instance_viewer = true;
-            self.show_query_attrs = false;
+            self.show_viewer = true;
+            self.show_structure_view = false;
 
             let tx = self.task_tx.clone();
             let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
