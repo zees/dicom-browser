@@ -7,7 +7,6 @@ use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
     mpr_viewer::MprViewer,
-    series_viewer::SeriesViewer,
     sr_viewer::SrViewer,
 };
 
@@ -127,8 +126,6 @@ pub(super) enum TaskResult {
         tab_idx:              usize,
         primary_series_uid:   String,
         primary_study_uid:    String,
-        secondary_series_uid: String,
-        secondary_study_uid:  String,
         /// Secondary-space → primary-space 4×4 matrix (forward).
         reg_matrix:     [[f32; 4]; 4],
         /// Pre-computed inverse: primary-space → secondary-space.
@@ -173,19 +170,6 @@ pub(super) enum TabContent {
         path: std::path::PathBuf,
         viewer: AttributeEditorDialog,
         loading: bool,
-    },
-    Series {
-        /// Series Instance UID - used for deduplication.
-        series_uid: String,
-        viewer: SeriesViewer,
-        /// Still fetching/decoding frames.
-        loading: bool,
-        /// Total expected frame count (0 = unknown).
-        total_frames: usize,
-        /// Number of DICOM instances retrieved so far.
-        retrieved_instances: usize,
-        /// Total number of DICOM instances to retrieve.
-        total_instances: usize,
     },
     Mpr {
         /// Series Instance UID - used for deduplication.

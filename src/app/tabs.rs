@@ -74,82 +74,6 @@ pub(super) fn show_instance_tabs(
                 TabContent::Attribute { viewer, .. } => {
                     viewer.show_inline(ui);
                 }
-                TabContent::Series {
-                    loading,
-                    viewer,
-                    total_frames,
-                    retrieved_instances,
-                    total_instances,
-                    ..
-                } => {
-                    let loaded = viewer.frame_count();
-                    let frame_total = *total_frames;
-                    let retrieve_total = *total_instances;
-                    let retrieved = *retrieved_instances;
-                    let has_retrieve_progress = *loading && retrieve_total > 0;
-                    let has_decode_progress = *loading && frame_total > 0;
-
-                    if *loading && loaded == 0 {
-                        ui.centered_and_justified(|ui| {
-                            ui.vertical_centered(|ui| {
-                                if has_retrieve_progress {
-                                    let progress = retrieved as f32 / retrieve_total as f32;
-                                    ui.add(
-                                        egui::ProgressBar::new(progress)
-                                            .text(format!(
-                                                "Retrieving: {retrieved} / {retrieve_total} instances"
-                                            ))
-                                            .animate(true),
-                                    );
-                                    ui.add_space(6.0);
-                                }
-                                if has_decode_progress {
-                                    let progress = loaded as f32 / frame_total as f32;
-                                    ui.add(
-                                        egui::ProgressBar::new(progress)
-                                            .text(format!(
-                                                "Decoding: {loaded} / {frame_total} frames"
-                                            ))
-                                            .animate(true),
-                                    );
-                                }
-                                if !has_retrieve_progress && !has_decode_progress {
-                                    ui.add(egui::Spinner::new().size(32.0));
-                                }
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new("Retrieving and decoding series...")
-                                        .italics()
-                                        .color(egui::Color32::GRAY),
-                                );
-                            });
-                        });
-                        ui.ctx().request_repaint();
-                    } else {
-                        if *loading {
-                            if has_retrieve_progress {
-                                let progress = retrieved as f32 / retrieve_total as f32;
-                                ui.add(
-                                    egui::ProgressBar::new(progress)
-                                        .text(format!(
-                                            "Retrieving: {retrieved} / {retrieve_total} instances"
-                                        ))
-                                        .animate(true),
-                                );
-                            }
-                            if has_decode_progress {
-                                let progress = loaded as f32 / frame_total as f32;
-                                ui.add(
-                                    egui::ProgressBar::new(progress)
-                                        .text(format!("Decoding: {loaded} / {frame_total} frames"))
-                                        .animate(true),
-                                );
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                        viewer.show(ui);
-                    }
-                }
                 TabContent::Mpr {
                     loading,
                     viewer,
@@ -273,7 +197,6 @@ pub(super) fn show_instance_tabs(
 fn tab_is_loading(tab: &ViewerTab) -> bool {
     match &tab.content {
         TabContent::Attribute { loading, .. } => *loading,
-        TabContent::Series { loading, .. } => *loading,
         TabContent::Mpr { loading, .. } => *loading,
         TabContent::Diff { loading, .. } => *loading,
         TabContent::StructuredReport { loading, .. } => *loading,
@@ -287,7 +210,6 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
-        TabContent::Series { series_uid, .. } => series_uid.clone(),
         TabContent::Mpr { series_uid, .. } => series_uid.clone(),
         TabContent::Diff {
             left_sop_uid,

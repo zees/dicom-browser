@@ -15,6 +15,7 @@ pub struct InstanceReference {
     /// Empty string when the source sequence does not carry series-level context.
     pub to_series_instance_uid: String,
     /// The DICOM tag of the sequence that carries the reference, e.g. `"(300C,0060)"`.
+    #[allow(dead_code)]
     pub sequence_tag: String,
     /// Human-readable name of that sequence, e.g. `"ReferencedStructureSetSequence"`.
     pub sequence_name: String,

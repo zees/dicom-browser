@@ -240,6 +240,7 @@ pub struct MprViewer {
 
     // ── Future extension points ──────────────────────────────────────────────
     /// Dose-wash / PET / secondary-volume overlays (not yet rendered).
+    #[allow(dead_code)]
     pub overlays: Vec<OverlayLayer>,
     /// RT structure contours (not yet rendered).
     pub structures: Vec<RtStructure>,
@@ -1672,18 +1673,6 @@ fn _structure_max_normal_span_mm(structure: &RtStructure, normal: [f32; 3]) -> f
     max_span
 }
 
-
-#[inline]
-fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
-    let r = [iop[0], iop[1], iop[2]];
-    let c = [iop[3], iop[4], iop[5]];
-    [
-        r[1] * c[2] - r[2] * c[1],
-        r[2] * c[0] - r[0] * c[2],
-        r[0] * c[1] - r[1] * c[0],
-    ]
-}
-
 #[inline]
 fn map_plane_mm_to_screen(
     u_mm: f32,
@@ -2178,85 +2167,6 @@ fn contour_slice_fill_ranges(
 
 fn midpoint_slice_index(a: i32, b: i32) -> i32 {
     (a + b).div_euclid(2)
-}
-
-fn project_native_occupancy_to_target_lattice(
-    occupancy: &StructureOccupancy,
-    target_lattice: TargetCacheLattice,
-) -> Option<StructureOccupancy> {
-    let OccupancyLattice::Native(native_lattice, shape) = occupancy.lattice else {
-        return None;
-    };
-    let (nz, ny, nx) = target_lattice.dims;
-    let (dz, dy, dx) = target_lattice.spacing;
-    if nz == 0 || ny == 0 || nx == 0 || dz <= 0.0 || dy <= 0.0 || dx <= 0.0 {
-        return None;
-    }
-
-    let iop = native_lattice.image_orientation;
-    let ipp = native_lattice.image_position;
-    let (ps_row, ps_col) = native_lattice.pixel_spacing;
-    let slice_spacing = native_lattice.slice_spacing;
-    let row_dir = normalize3([iop[0], iop[1], iop[2]]);
-    let col_dir = normalize3([iop[3], iop[4], iop[5]]);
-    let normal = normalize3(cross3(row_dir, col_dir));
-
-    let mut filled_cells = vec![0u8; nz * ny * nx];
-    let mut filled_count = 0usize;
-
-    for slice in 0..shape.slices {
-        for row in 0..shape.rows {
-            for col in 0..shape.cols {
-                let native_idx = slice * shape.rows * shape.cols + row * shape.cols + col;
-                if occupancy.filled_cells[native_idx] == 0 {
-                    continue;
-                }
-
-                let slice_index = shape.slice_start + slice as i32;
-                let row_index = shape.row_start + row as i32;
-                let col_index = shape.col_start + col as i32;
-
-                let u = (col_index as f32 + 0.5) * ps_col;
-                let v = (row_index as f32 + 0.5) * ps_row;
-                let offset = (slice_index as f32 + 0.5) * slice_spacing;
-
-                let px = ipp[0]
-                    + col_dir[0] * u
-                    + row_dir[0] * v
-                    + normal[0] * offset;
-                let py = ipp[1]
-                    + col_dir[1] * u
-                    + row_dir[1] * v
-                    + normal[1] * offset;
-                let pz = ipp[2]
-                    + col_dir[2] * u
-                    + row_dir[2] * v
-                    + normal[2] * offset;
-
-                let xi = (px / dx).round() as isize;
-                let yi = (py / dy).round() as isize;
-                let zi = (pz / dz).round() as isize;
-                if xi < 0 || yi < 0 || zi < 0 {
-                    continue;
-                }
-                let (xu, yu, zu) = (xi as usize, yi as usize, zi as usize);
-                if zu >= nz || yu >= ny || xu >= nx {
-                    continue;
-                }
-                let idx = zu * ny * nx + yu * nx + xu;
-                if filled_cells[idx] == 0 {
-                    filled_cells[idx] = 1;
-                    filled_count += 1;
-                }
-            }
-        }
-    }
-
-    Some(StructureOccupancy {
-        lattice: OccupancyLattice::Target(target_lattice),
-        filled_cells,
-        voxel_mm3: filled_count as f32 * dx * dy * dz,
-    })
 }
 
 fn rasterize_resolved_contours_to_target_occupancy(

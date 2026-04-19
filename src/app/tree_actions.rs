@@ -147,10 +147,7 @@ impl DicomBrowserApp {
 
                     // Deduplicate by series UID
                     let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content,
-                            TabContent::Series { series_uid: u, .. }
-                            | TabContent::Mpr   { series_uid: u, .. }
-                            if *u == series_uid)
+                        matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == series_uid)
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;

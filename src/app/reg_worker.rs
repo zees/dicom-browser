@@ -111,8 +111,6 @@ fn do_load(
         tab_idx,
         primary_series_uid:   primary_item.series_uid.clone(),
         primary_study_uid:    primary_study_uid.clone(),
-        secondary_series_uid: secondary_item.series_uid.clone(),
-        secondary_study_uid:  secondary_study_uid.clone(),
         reg_matrix,
         reg_matrix_inv,
     });

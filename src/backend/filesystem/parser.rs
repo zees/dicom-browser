@@ -32,7 +32,6 @@ pub(super) const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 pub(super) const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 pub(super) const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 pub(super) const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 // RT Structure Set
 pub(super) const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
 pub(super) const TAG_STRUCTURE_SET_NAME: Tag = Tag(0x3006, 0x0004);
