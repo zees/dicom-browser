@@ -112,12 +112,10 @@ pub(super) enum TaskResult {
         sop_uid: String,
         result: Result<(Vec<InstanceReference>, Vec<InstanceReference>), BackendError>,
     },
-    /// Two DICOM files are ready to load into the diff viewer.
+    /// Two DICOM objects are ready to load into the diff viewer.
     DiffViewerReady {
         tab_idx: usize,
-        left_path: std::path::PathBuf,
-        right_path: std::path::PathBuf,
-        result: Result<(), String>,
+        result: Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>,
     },
     /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
     /// The primary series is loaded via the standard MPR pipeline; the secondary

@@ -5,6 +5,7 @@ pub mod references;
 
 use std::path::PathBuf;
 use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
+use uuid::Uuid;
 
 use crate::config::{Connection, DimseConfig, DicomWebConfig, FileSystemConfig};
 
@@ -203,15 +204,23 @@ pub trait DicomBackend: Send + Sync {
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError>;
 
-    /// Retrieve a single SOP instance via C-GET.
-    /// Returns the path to a temp DICOM file.
+    /// Retrieve a single SOP instance as a Part-10 file path.
+    /// The default implementation calls `get_instance_object` and writes a temp file;
+    /// file-backed backends (filesystem) override this to return the real path directly.
     fn get_instance(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
         sop_instance_uid: &str,
         sop_class_uid: &str,
-    ) -> Result<std::path::PathBuf, BackendError>;
+    ) -> Result<std::path::PathBuf, BackendError> {
+        let obj = self.get_instance_object(
+            study_instance_uid, series_instance_uid, sop_instance_uid, sop_class_uid,
+        )?;
+        let path = std::env::temp_dir().join(format!("{}.dcm", Uuid::new_v4()));
+        obj.write_to_file(&path).map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
+        Ok(path)
+    }
 
     /// Retrieve a single SOP instance as a parsed DICOM object (including meta).
     /// The default implementation calls `get_instance` and parses the Part-10 file.
@@ -285,6 +294,9 @@ pub trait DicomBackend: Send + Sync {
     /// Store a single SOP instance (C-STORE / STOW-RS / file copy depending on backend).
     /// `file_path` points to a DICOM Part-10 file on disk.
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError>;
+
+    /// Store a single SOP instance from an in-memory DICOM object (no disk I/O).
+    fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError>;
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,8 @@ use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use dicom_object::DefaultDicomObject;
+
 use crate::config::FileSystemConfig;
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, StudyQuery,
@@ -430,6 +432,19 @@ impl DicomBackend for FilesystemBackend {
         let dest = self.root_path.join(&dest_name);
         std::fs::copy(file_path, &dest)
             .map_err(|e| BackendError(format!("FS store: copy to {}: {e}", dest.display())))?;
+        Ok(())
+    }
+
+    fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
+        let uid = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
+        let dest_name = if uid.is_empty() {
+            format!("{}.dcm", Uuid::new_v4())
+        } else {
+            format!("{uid}.dcm")
+        };
+        let dest = self.root_path.join(&dest_name);
+        obj.write_to_file(&dest)
+            .map_err(|e| BackendError(format!("FS store: write to {}: {e}", dest.display())))?;
         Ok(())
     }
 }

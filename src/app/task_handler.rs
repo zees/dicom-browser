@@ -312,12 +312,7 @@ impl DicomBrowserApp {
                     self.status = message;
                     let _ = tab_idx;
                 }
-                TaskResult::DiffViewerReady {
-                    tab_idx,
-                    left_path,
-                    right_path,
-                    result,
-                } => {
+                TaskResult::DiffViewerReady { tab_idx, result } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Diff {
                             viewer,
@@ -327,7 +322,7 @@ impl DicomBrowserApp {
                         } = &mut tab.content
                         {
                             match result {
-                                Ok(()) => match DicomDiffViewer::from_files(&left_path, &right_path) {
+                                Ok((ll, lo, rl, ro)) => match DicomDiffViewer::from_objects(ll, lo, rl, ro) {
                                     Ok(diff) => {
                                         *viewer = Some(diff);
                                         *loading = false;

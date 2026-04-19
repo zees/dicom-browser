@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use dicom_core::Tag;
+use dicom_object::DefaultDicomObject;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
@@ -60,6 +61,18 @@ impl DicomDiffViewer {
             right_path: right_state.path.to_string_lossy().into_owned(),
             rows,
         })
+    }
+
+    pub fn from_objects(
+        left_label: String,
+        left: DefaultDicomObject,
+        right_label: String,
+        right: DefaultDicomObject,
+    ) -> Result<Self, String> {
+        let left_state = DicomFileState::from_object(std::path::PathBuf::new(), left);
+        let right_state = DicomFileState::from_object(std::path::PathBuf::new(), right);
+        let rows = merge_nodes(&left_state.tree, &right_state.tree);
+        Ok(Self { left_path: left_label, right_path: right_label, rows })
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {

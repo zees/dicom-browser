@@ -10,8 +10,7 @@ use dicom_core::value::PrimitiveValue;
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::TransferSyntaxIndex;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
-use dicom_object::file::ReadPreamble;
-use dicom_object::{FileMetaTableBuilder, OpenFileOptions};
+use dicom_object::FileMetaTableBuilder;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
 use dicom_ul::association::server::{AcceptAny, ServerAssociation, ServerAssociationOptions};
@@ -325,21 +324,6 @@ impl DicomBackend for DimseBackend {
         Ok(instances)
     }
 
-    fn get_instance(
-        &self,
-        study_instance_uid: &str,
-        series_instance_uid: &str,
-        sop_instance_uid: &str,
-        sop_class_uid: &str,
-    ) -> Result<PathBuf, BackendError> {
-        self.do_cget(
-            study_instance_uid,
-            series_instance_uid,
-            sop_instance_uid,
-            sop_class_uid,
-        )
-    }
-
     fn get_instance_object(
         &self,
         study_instance_uid: &str,
@@ -348,18 +332,12 @@ impl DicomBackend for DimseBackend {
         sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
         match self.config.retrieve_method {
-            RetrieveMethod::CGet => {
-                let path = self.do_cget(
-                    study_instance_uid,
-                    series_instance_uid,
-                    sop_instance_uid,
-                    sop_class_uid,
-                )?;
-                OpenFileOptions::new()
-                    .read_preamble(ReadPreamble::Auto)
-                    .open_file(&path)
-                    .map_err(|e| BackendError(e.to_string()))
-            }
+            RetrieveMethod::CGet => self.do_cget(
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+                sop_class_uid,
+            ),
             RetrieveMethod::CMove => {
                 self.do_cmove_instance(study_instance_uid, series_instance_uid, sop_instance_uid)
             }
@@ -372,11 +350,22 @@ impl DicomBackend for DimseBackend {
         series_instance_uid: &str,
         on_instance: &mut dyn FnMut(PathBuf),
     ) -> Result<(), BackendError> {
+        let write_temp = |obj: DefaultDicomObject| -> Option<PathBuf> {
+            let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
+            obj.write_to_file(&path)
+                .map_err(|e| eprintln!("Warning: C-GET write_temp error: {e}"))
+                .ok()?;
+            Some(path)
+        };
         match self.config.retrieve_mode {
             RetrieveMode::SeriesGet =>
-                self.do_cget_series(study_instance_uid, series_instance_uid, on_instance),
+                self.do_cget_series(study_instance_uid, series_instance_uid, &mut |obj| {
+                    if let Some(p) = write_temp(obj) { on_instance(p); }
+                }),
             RetrieveMode::ParallelInstanceGet =>
-                self.do_cget_parallel_instances(study_instance_uid, series_instance_uid, on_instance),
+                self.do_cget_parallel_instances(study_instance_uid, series_instance_uid, &mut |obj| {
+                    if let Some(p) = write_temp(obj) { on_instance(p); }
+                }),
         }
     }
 
@@ -387,17 +376,12 @@ impl DicomBackend for DimseBackend {
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         match self.config.retrieve_method {
-            RetrieveMethod::CGet => {
-                self.get_series(study_instance_uid, series_instance_uid, &mut |path| {
-                    match OpenFileOptions::new()
-                        .read_preamble(ReadPreamble::Auto)
-                        .open_file(&path)
-                    {
-                        Ok(obj) => on_instance(obj),
-                        Err(e) => eprintln!("Warning: could not parse DIMSE temp file: {e}"),
-                    }
-                })
-            }
+            RetrieveMethod::CGet => match self.config.retrieve_mode {
+                RetrieveMode::SeriesGet =>
+                    self.do_cget_series(study_instance_uid, series_instance_uid, on_instance),
+                RetrieveMode::ParallelInstanceGet =>
+                    self.do_cget_parallel_instances(study_instance_uid, series_instance_uid, on_instance),
+            },
             RetrieveMethod::CMove => {
                 self.do_cmove_series(study_instance_uid, series_instance_uid, on_instance)
             }
@@ -406,6 +390,10 @@ impl DicomBackend for DimseBackend {
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         self.do_cstore(file_path)
+    }
+
+    fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
+        self.do_cstore_object(obj)
     }
 }
 
@@ -512,14 +500,14 @@ impl DimseBackend {
         Ok(())
     }
 
-    /// Perform a C-GET to retrieve one SOP instance. Returns a temp DICOM file path.
+    /// Perform a C-GET to retrieve one SOP instance. Returns an in-memory DICOM object.
     fn do_cget(
         &self,
         study_uid: &str,
         series_uid: &str,
         sop_uid: &str,
         sop_class_uid: &str,
-    ) -> Result<PathBuf, BackendError> {
+    ) -> Result<DefaultDicomObject, BackendError> {
         let _permit = self.acquire_assoc_permit();
         let connect_address = normalize_dimse_connect_address(&self.config.address);
 
@@ -585,7 +573,7 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("Send C-GET-RQ: {e}")))?;
 
         // Process interleaved C-STORE-RQ sub-ops and C-GET-RSP.
-        let mut temp_path: Option<PathBuf> = None;
+        let mut result: Option<DefaultDicomObject> = None;
 
         'recv: loop {
             match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
@@ -619,17 +607,17 @@ impl DimseBackend {
                                 )
                                 .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
 
-                                // Save only the first received instance.
-                                if temp_path.is_none() {
-                                    match save_temp_dcm(
+                                // Parse only the first received instance into memory.
+                                if result.is_none() {
+                                    match parse_as_dcm_object(
                                         &store_data,
                                         &store_ts,
                                         &store_sop_class,
                                         &store_sop_instance,
                                     ) {
-                                        Ok(p) => temp_path = Some(p),
+                                        Ok(obj) => result = Some(obj),
                                         Err(e) => {
-                                            eprintln!("Warning: C-GET save error: {e}");
+                                            eprintln!("Warning: C-GET parse error: {e}");
                                         }
                                     }
                                 }
@@ -683,7 +671,7 @@ impl DimseBackend {
         // briefly sees N+1 simultaneous associations (the old one still closing
         // and the new one already opening) and rejects with "local limit exceeded".
         std::thread::yield_now();
-        temp_path.ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
+        result.ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
     }
 
     /// Perform a SERIES-level C-GET, receiving all instances in one association.
@@ -693,7 +681,7 @@ impl DimseBackend {
         &self,
         study_uid: &str,
         series_uid: &str,
-        on_instance: &mut dyn FnMut(PathBuf),
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         let t_total = std::time::Instant::now();
         let _permit = self.acquire_assoc_permit();
@@ -792,13 +780,13 @@ impl DimseBackend {
                                 )
                                 .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
 
-                                match save_temp_dcm(
+                                match parse_as_dcm_object(
                                     &store_data,
                                     &store_ts,
                                     &store_sop_class,
                                     &store_sop_instance,
                                 ) {
-                                    Ok(p) => {
+                                    Ok(obj) => {
                                         instance_count += 1;
                                         let elapsed = t_total.elapsed();
                                         if t_first.is_none() {
@@ -811,9 +799,9 @@ impl DimseBackend {
                                             t_sub.elapsed().as_secs_f64() * 1000.0,
                                             store_data.len(),
                                         );
-                                        on_instance(p);
+                                        on_instance(obj);
                                     }
-                                    Err(e) => eprintln!("Warning: C-GET series save error: {e}"),
+                                    Err(e) => eprintln!("Warning: C-GET series parse error: {e}"),
                                 }
 
                                 // Always respond with C-STORE-RSP success so the SCP
@@ -880,7 +868,7 @@ impl DimseBackend {
         &self,
         study_uid: &str,
         series_uid: &str,
-        on_instance: &mut dyn FnMut(PathBuf),
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         let t_total = std::time::Instant::now();
 
@@ -902,7 +890,7 @@ impl DimseBackend {
         // Spawn one thread per instance. The association semaphore inside
         // `do_cget` limits actual concurrent associations to `max_associations`.
         let (result_tx, result_rx) = std::sync::mpsc::channel::<
-            Result<(usize, PathBuf, std::time::Duration), String>,
+            Result<(usize, DefaultDicomObject, std::time::Duration), String>,
         >();
 
         for (idx, inst) in instances.into_iter().enumerate() {
@@ -934,7 +922,7 @@ impl DimseBackend {
 
         for result in result_rx {
             match result {
-                Ok((idx, path, inst_elapsed)) => {
+                Ok((idx, obj, inst_elapsed)) => {
                     received += 1;
                     let elapsed = t_total.elapsed();
                     if t_first.is_none() {
@@ -946,7 +934,7 @@ impl DimseBackend {
                         elapsed.as_secs_f64() * 1000.0,
                         inst_elapsed.as_secs_f64() * 1000.0,
                     );
-                    on_instance(path);
+                    on_instance(obj);
                 }
                 Err(e) => eprintln!("[TIMING parallel-get] instance error: {e}"),
             }
@@ -1248,6 +1236,110 @@ impl DimseBackend {
                             )));
                         }
                         break 'recv; // warning status — treat as success
+                    }
+                }
+                _ => break 'recv,
+            }
+        }
+
+        let _ = assoc.abort();
+        Ok(())
+    }
+
+    /// C-STORE SCU: send an in-memory DICOM object to the remote SCP (no disk I/O).
+    fn do_cstore_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
+        let _permit = self.acquire_assoc_permit();
+        let meta = obj.meta();
+        let sop_class_uid = meta.media_storage_sop_class_uid().trim().to_owned();
+        let sop_instance_uid = meta.media_storage_sop_instance_uid().trim().to_owned();
+        let file_ts_uid = meta.transfer_syntax().trim().to_owned();
+
+        let connect_address = normalize_dimse_connect_address(&self.config.address);
+        let mut assoc = with_read_timeout(
+            ClientAssociationOptions::new()
+                .calling_ae_title(self.config.calling_ae_title.as_str())
+                .max_pdu_length(self.config.max_pdu_length)
+                .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
+                .with_presentation_context(&sop_class_uid, vec![&file_ts_uid]),
+            self.config.response_timeout_secs,
+        )
+            .establish_with(&connect_address)
+            .map_err(|e| BackendError(format!("C-STORE association failed: {e}")))?;
+
+        let pc = assoc
+            .presentation_contexts()
+            .first()
+            .cloned()
+            .ok_or_else(|| BackendError("C-STORE: no accepted presentation context".to_owned()))?;
+
+        let accepted_ts_uid = pc.transfer_syntax.trim().to_owned();
+        let ts = dicom_transfer_syntax_registry::TransferSyntaxRegistry
+            .get(&accepted_ts_uid)
+            .ok_or_else(|| BackendError(format!("C-STORE: unknown transfer syntax {accepted_ts_uid}")))?;
+        let mut dataset_buf: Vec<u8> = Vec::new();
+        obj.write_dataset_with_ts(&mut dataset_buf, ts)
+            .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
+
+        let msg_id = 1u16;
+        let cmd = build_cstore_rq(&sop_class_uid, &sop_instance_uid, msg_id);
+        assoc
+            .send(&Pdu::PData {
+                data: vec![PDataValue {
+                    presentation_context_id: pc.id,
+                    value_type: PDataValueType::Command,
+                    is_last: true,
+                    data: cmd,
+                }],
+            })
+            .map_err(|e| BackendError(format!("C-STORE: send command: {e}")))?;
+
+        let chunk_size = (self.config.max_pdu_length as usize).saturating_sub(32).max(512);
+        let data = &dataset_buf;
+        if data.is_empty() {
+            assoc
+                .send(&Pdu::PData {
+                    data: vec![PDataValue {
+                        presentation_context_id: pc.id,
+                        value_type: PDataValueType::Data,
+                        is_last: true,
+                        data: Vec::new(),
+                    }],
+                })
+                .map_err(|e| BackendError(format!("C-STORE: send dataset: {e}")))?;
+        } else {
+            let mut offset = 0;
+            while offset < data.len() {
+                let end = (offset + chunk_size).min(data.len());
+                let is_last = end == data.len();
+                assoc
+                    .send(&Pdu::PData {
+                        data: vec![PDataValue {
+                            presentation_context_id: pc.id,
+                            value_type: PDataValueType::Data,
+                            is_last,
+                            data: data[offset..end].to_vec(),
+                        }],
+                    })
+                    .map_err(|e| BackendError(format!("C-STORE: send dataset chunk: {e}")))?;
+                offset = end;
+            }
+        }
+
+        'recv: loop {
+            match assoc.receive().map_err(|e| BackendError(format!("C-STORE: receive: {e}")))? {
+                Pdu::PData { data } => {
+                    let (cmd_pdv, _) = split_command_data(data);
+                    if let Some((_, cmd_bytes)) = cmd_pdv {
+                        let obj = decode_implicit_le(&cmd_bytes)?;
+                        let status = get_u16(&obj, tags::STATUS);
+                        if status == 0x0000 {
+                            break 'recv;
+                        } else if status & 0xF000 != 0 {
+                            return Err(BackendError(format!(
+                                "C-STORE failed with status 0x{status:04X}"
+                            )));
+                        }
+                        break 'recv;
                     }
                 }
                 _ => break 'recv,
@@ -1616,77 +1708,15 @@ fn collect_attributes(obj: &InMemDicomObject) -> Vec<DicomAttribute> {
 
 /// Find the transfer syntax for a given presentation context ID.
 fn find_pc_ts(pcs: &[PresentationContextNegotiated], _pc_id: u8) -> Option<String> {
-    pcs.iter()
+    let result = pcs.iter()
         .find(|pc| pc.id == _pc_id)
-        .map(|pc| pc.transfer_syntax.clone())
-}
-
-/// Write a DICOM Part-10 file to a temp path from raw received dataset bytes.
-///
-/// The dataset bytes are already encoded in `ts_uid`; we just wrap them in a
-/// minimal File Meta Information block so `dicom_object::open_file` can read them.
-fn save_temp_dcm(
-    dataset_bytes: &[u8],
-    ts_uid: &str,
-    sop_class_uid: &str,
-    sop_instance_uid: &str,
-) -> Result<PathBuf, BackendError> {
-    let mut file: Vec<u8> = vec![0u8; 128]; // 128-byte preamble
-    file.extend_from_slice(b"DICM"); // magic bytes
-
-    let fme = build_file_meta(ts_uid, sop_class_uid, sop_instance_uid);
-    file.extend_from_slice(&fme);
-    file.extend_from_slice(dataset_bytes);
-
-    let path = std::env::temp_dir()
-        .join(format!("{}.dcm", uuid::Uuid::new_v4()));
-    std::fs::write(&path, &file)
-        .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
-    Ok(path)
-}
-
-/// Build minimal File Meta Information (group 0002) in Explicit VR LE.
-///
-/// Produces the raw bytes for:
-///   (0002,0000) UL FileMetaInformationGroupLength
-///   (0002,0002) UI MediaStorageSOPClassUID
-///   (0002,0003) UI MediaStorageSOPInstanceUID
-///   (0002,0010) UI TransferSyntaxUID
-fn build_file_meta(ts_uid: &str, sop_class: &str, sop_instance: &str) -> Vec<u8> {
-    // Encode three UI elements in Explicit VR LE (2-byte length field for UI).
-    let mut body: Vec<u8> = Vec::new();
-    for (group, element, uid) in [
-        (0x0002u16, 0x0002u16, sop_class),
-        (0x0002u16, 0x0003u16, sop_instance),
-        (0x0002u16, 0x0010u16, ts_uid),
-    ] {
-        let uid_bytes = uid.as_bytes();
-        let padded = if uid_bytes.len() % 2 == 0 {
-            uid_bytes.len()
-        } else {
-            uid_bytes.len() + 1
-        };
-        body.extend_from_slice(&group.to_le_bytes());
-        body.extend_from_slice(&element.to_le_bytes());
-        body.extend_from_slice(b"UI");
-        body.extend_from_slice(&(padded as u16).to_le_bytes()); // 2-byte length for UI
-        body.extend_from_slice(uid_bytes);
-        if uid_bytes.len() % 2 != 0 {
-            body.push(0x00); // null-pad
-        }
-    }
-
-    // Prepend (0002,0000) UL FileMetaInformationGroupLength.
-    let fme_len = body.len() as u32;
-    let mut result: Vec<u8> = Vec::new();
-    result.extend_from_slice(&0x0002u16.to_le_bytes());
-    result.extend_from_slice(&0x0000u16.to_le_bytes());
-    result.extend_from_slice(b"UL");
-    result.extend_from_slice(&4u16.to_le_bytes()); // 2-byte length for UL
-    result.extend_from_slice(&fme_len.to_le_bytes());
-    result.extend_from_slice(&body);
+        .map(|pc| pc.transfer_syntax.clone());
+    eprintln!("[DIMSE] find_pc_ts: pc_id={_pc_id} → {result:?}");
+    eprintln!("[DIMSE] all negotiated PCs: {:?}",
+        pcs.iter().map(|pc| (pc.id, &pc.transfer_syntax)).collect::<Vec<_>>());
     result
 }
+
 
 // ── C-MOVE SCP helpers ───────────────────────────────────────────────────────
 

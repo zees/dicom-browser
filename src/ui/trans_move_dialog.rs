@@ -476,14 +476,9 @@ fn transfer_instance(
             }
             std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         }
-        match source.get_instance(study_uid, series_uid, &inst.sop_uid, &inst.sop_class_uid) {
-            Ok(path) => {
-                let store_result = target.store_instance(&path);
-                let temp_dir = std::env::temp_dir();
-                if path.starts_with(&temp_dir) {
-                    let _ = std::fs::remove_file(&path);
-                }
-                return store_result.map_err(|e| format!("store: {e}"));
+        match source.get_instance_object(study_uid, series_uid, &inst.sop_uid, &inst.sop_class_uid) {
+            Ok(obj) => {
+                return target.store_instance_object(&obj).map_err(|e| format!("store: {e}"));
             }
             Err(e) => {
                 last_err = e.to_string();

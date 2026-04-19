@@ -1,7 +1,6 @@
 //! DICOMweb backend using QIDO-RS for queries and WADO-RS for retrieval.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -295,23 +294,6 @@ impl DicomBackend for DicomwebBackend {
             .collect())
     }
 
-    fn get_instance(
-        &self,
-        study_instance_uid: &str,
-        series_instance_uid: &str,
-        sop_instance_uid: &str,
-        sop_class_uid: &str,
-    ) -> Result<PathBuf, BackendError> {
-        // Fallback: write the in-memory object to a temp Part-10 file.
-        let obj = self.get_instance_object(
-            study_instance_uid, series_instance_uid, sop_instance_uid, sop_class_uid,
-        )?;
-        let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
-        obj.write_to_file(&path)
-            .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
-        Ok(path)
-    }
-
     fn get_instance_object(
         &self,
         study_instance_uid: &str,
@@ -373,8 +355,19 @@ impl DicomBackend for DicomwebBackend {
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         let file_bytes = std::fs::read(file_path)
             .map_err(|e| BackendError(format!("STOW-RS: read file: {e}")))?;
+        self.stow_rs_bytes(file_bytes)
+    }
 
-        // Build a multipart/related body with one DICOM part.
+    fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
+        let mut file_bytes: Vec<u8> = Vec::new();
+        obj.write_all(&mut file_bytes)
+            .map_err(|e| BackendError(format!("STOW-RS: serialize object: {e}")))?;
+        self.stow_rs_bytes(file_bytes)
+    }
+}
+
+impl DicomwebBackend {
+    fn stow_rs_bytes(&self, file_bytes: Vec<u8>) -> Result<(), super::BackendError> {
         let boundary = format!("dicom_{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 128);
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -392,20 +385,18 @@ impl DicomBackend for DicomwebBackend {
             .header("Content-Type", content_type)
             .body(body)
             .send()
-            .map_err(|e| BackendError(format!("STOW-RS request failed for {url}: {e}")))?;
+            .map_err(|e| super::BackendError(format!("STOW-RS request failed for {url}: {e}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().unwrap_or_default();
-            return Err(BackendError(format!(
+            return Err(super::BackendError(format!(
                 "STOW-RS failed for {url}: HTTP {status} {body_text}"
             )));
         }
         Ok(())
     }
-}
 
-impl DicomwebBackend {
     /// Fetch raw Part-10 bytes for a single instance, stripping multipart wrapper if present.
     fn fetch_instance_bytes(
         &self,
