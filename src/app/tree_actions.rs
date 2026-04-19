@@ -4,7 +4,6 @@ use crate::backend::{self, LoadState};
 use crate::backend::references::{InstanceReferences, RefsLoadState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::MprViewer;
-use crate::ui::reg_viewer::RegistrationViewer;
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
@@ -183,6 +182,7 @@ impl DicomBrowserApp {
                             // Use the known count if instances are already
                             // loaded; otherwise 0 (updated as frames arrive).
                             total_instances: series.instances.len(),
+                            reg_sop_uid: None,
                         },
                     });
                     self.active_tab = tab_idx;
@@ -320,9 +320,9 @@ impl DicomBrowserApp {
                     let study_uid     = study.study_instance_uid.clone();
                     let series_uid    = series.series_instance_uid.clone();
 
-                    // Deduplicate by SOP UID.
+                    // Deduplicate by REG SOP UID stored in the Mpr tab's reg_sop_uid field.
                     let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Registration { sop_uid: u, .. } if *u == sop_uid)
+                        matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid)
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
@@ -332,20 +332,31 @@ impl DicomBrowserApp {
                     }
 
                     let tab_idx = self.instance_tabs.len();
+                    let mut mpr_viewer = MprViewer::new(128.0, 256.0);
+                    mpr_viewer.patient_name = patient.patient_name.clone();
+                    mpr_viewer.patient_id   = patient.patient_id.clone();
+                    mpr_viewer.birth_date   = patient.birth_date.clone();
+                    mpr_viewer.sex          = patient.sex.clone();
+
                     self.instance_tabs.push(ViewerTab {
                         label: "REG".to_owned(),
-                        content: TabContent::Registration {
-                            sop_uid: sop_uid.clone(),
-                            viewer: RegistrationViewer::new(),
+                        content: TabContent::Mpr {
+                            series_uid:          series_uid.clone(),
+                            viewer:              mpr_viewer,
+                            loading:             true,
+                            total_frames:        0,
+                            retrieved_instances: 0,
+                            total_instances:     0,
+                            reg_sop_uid:         Some(sop_uid.clone()),
                         },
                     });
                     self.active_tab = tab_idx;
                     self.show_instance_viewer = true;
                     self.show_query_attrs = false;
 
-                    let tx      = self.task_tx.clone();
-                    let ctx     = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let tx       = self.task_tx.clone();
+                    let ctx      = ui.ctx().clone();
+                    let backend  = Arc::clone(self.backend.as_ref().unwrap());
                     let patients = self.patients.clone();
                     std::thread::spawn(move || {
                         load_registration(
@@ -404,6 +415,7 @@ impl DicomBrowserApp {
                             total_frames: 0,
                             retrieved_instances: 0,
                             total_instances: 0,
+                            reg_sop_uid: None,
                         },
                     });
 

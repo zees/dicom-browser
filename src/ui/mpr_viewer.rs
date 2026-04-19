@@ -255,6 +255,22 @@ pub struct MprViewer {
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
+
+    // ── Registration overlay (optional) ──────────────────────────────────────
+    /// Secondary series volume to overlay (resampled into primary space).
+    pub reg_secondary:      Option<Arc<ImageVolume>>,
+    /// ImageOrientationPatient of the secondary series.
+    pub reg_secondary_iop:  Option<[f32; 6]>,
+    /// Secondary→primary 4×4 matrix (forward direction).
+    pub reg_matrix_fwd:     Option<[[f32; 4]; 4]>,
+    /// Primary→secondary 4×4 matrix (inverse; used for per-pixel lookup).
+    pub reg_matrix_inv:     Option<[[f32; 4]; 4]>,
+    /// 0 = primary only (blue), 1 = secondary only (amber).
+    pub reg_blend:          f32,
+    pub reg_show_primary:   bool,
+    pub reg_show_secondary: bool,
+    pub reg_secondary_wc:   f64,
+    pub reg_secondary_ww:   f64,
 }
 
 impl MprViewer {
@@ -295,6 +311,16 @@ impl MprViewer {
             patient_id:   String::new(),
             birth_date:   String::new(),
             sex:          String::new(),
+            reg_secondary:      None,
+            reg_secondary_iop:  None,
+            reg_matrix_fwd:     None,
+            reg_matrix_inv:     None,
+            reg_blend:          0.5,
+            reg_show_primary:   true,
+            reg_show_secondary: true,
+            reg_secondary_wc:   128.0,
+            reg_secondary_ww:   256.0,
+
         }
     }
 
@@ -344,6 +370,27 @@ impl MprViewer {
         self.invalidate_structure_cache();
         for vp in &mut self.viewports {
             vp.reset();
+        }
+    }
+
+    /// Attach a secondary volume as registration overlay.  Invalidates all viewports.
+    pub fn apply_reg_overlay(
+        &mut self,
+        secondary: ImageVolume,
+        iop:            [f32; 6],
+        reg_matrix_fwd: [[f32; 4]; 4],
+        reg_matrix_inv: [[f32; 4]; 4],
+        wc:  f64,
+        ww:  f64,
+    ) {
+        self.reg_secondary     = Some(Arc::new(secondary));
+        self.reg_secondary_iop = Some(iop);
+        self.reg_matrix_fwd    = Some(reg_matrix_fwd);
+        self.reg_matrix_inv    = Some(reg_matrix_inv);
+        self.reg_secondary_wc  = wc;
+        self.reg_secondary_ww  = ww;
+        for vp in &mut self.viewports {
+            vp.invalidate();
         }
     }
 
@@ -572,6 +619,26 @@ impl MprViewer {
             // Clone the Arc once — cheap, zero-copy.
             let vol_arc = self.volume.as_ref().map(Arc::clone);
 
+            // Snapshot overlay params for the rayon closures (must be Send).
+            let primary_iop: [f32; 6] = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let overlay_snapshot: Option<RegOverlayParams> = {
+                match (&self.reg_secondary, self.reg_secondary_iop, self.reg_matrix_inv) {
+                    (Some(sec), Some(sec_iop), Some(matrix_inv)) => Some(RegOverlayParams {
+                        secondary_vol:  Arc::clone(sec),
+                        secondary_iop:  sec_iop,
+                        matrix_inv,
+                        secondary_wc:   self.reg_secondary_wc,
+                        secondary_ww:   self.reg_secondary_ww,
+                        blend:          self.reg_blend,
+                        show_primary:   self.reg_show_primary,
+                        show_secondary: self.reg_show_secondary,
+                    }),
+                    _ => None,
+                }
+            };
+            // Wrap in Arc so each viewport closure can clone cheaply.
+            let overlay_arc: Arc<Option<RegOverlayParams>> = Arc::new(overlay_snapshot);
+
             let mut any_pending = false;
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
@@ -585,15 +652,22 @@ impl MprViewer {
                 // 2. Schedule: if dirty and no task is running, launch one.
                 if vp.dirty && vp.pending.is_none() {
                     if let Some(vol) = vol_arc.as_ref().map(Arc::clone) {
-                        let (tx, rx)  = mpsc::channel();
-                        vp.pending    = Some(rx);
-                        vp.dirty      = false;
-                        let plane     = vp.plane;
-                        let ctx2      = ctx.clone();
+                        let (tx, rx)   = mpsc::channel();
+                        vp.pending     = Some(rx);
+                        vp.dirty       = false;
+                        let plane      = vp.plane;
+                        let ctx2       = ctx.clone();
+                        let ov_arc     = Arc::clone(&overlay_arc);
                         rayon::spawn(move || {
-                            let img = extract_slice_image(&vol, cursor, plane, wc, ww);
-                            // If the receiver was dropped (viewport invalidated again
-                            // before we finished), the send is silently ignored.
+                            let img = extract_slice_image(
+                                &vol,
+                                primary_iop,
+                                cursor,
+                                plane,
+                                wc,
+                                ww,
+                                ov_arc.as_ref().as_ref(),
+                            );
                             let _ = tx.send(img);
                             ctx2.request_repaint();
                         });
@@ -955,6 +1029,60 @@ impl MprViewer {
                 child.separator();
             }
 
+            // ── Registration overlay controls ─────────────────────────────────
+            if self.reg_secondary.is_some() {
+                let mut dirty_overlay = false;
+                child.separator();
+                child.label(RichText::new("Registration overlay").small().color(Color32::from_gray(180)));
+
+                const BLUE_COL:  Color32 = Color32::from_rgb(0,   90, 255);
+                const AMBER_COL: Color32 = Color32::from_rgb(255, 191,   0);
+
+                // WC / WW for primary (blue)
+                child.horizontal(|ui| {
+                    ui.label(RichText::new("■").color(BLUE_COL).small());
+                    ui.label(RichText::new("WC").small());
+                    if ui.add(egui::DragValue::new(&mut self.window_center).speed(1.0)).changed() {
+                        dirty_overlay = true;
+                    }
+                    ui.label(RichText::new("WW").small());
+                    if ui.add(egui::DragValue::new(&mut self.window_width).speed(1.0).range(1.0..=f64::MAX)).changed() {
+                        dirty_overlay = true;
+                    }
+                });
+
+                // WC / WW for secondary (amber)
+                child.horizontal(|ui| {
+                    ui.label(RichText::new("■").color(AMBER_COL).small());
+                    ui.label(RichText::new("WC").small());
+                    if ui.add(egui::DragValue::new(&mut self.reg_secondary_wc).speed(1.0)).changed() {
+                        dirty_overlay = true;
+                    }
+                    ui.label(RichText::new("WW").small());
+                    if ui.add(egui::DragValue::new(&mut self.reg_secondary_ww).speed(1.0).range(1.0..=f64::MAX)).changed() {
+                        dirty_overlay = true;
+                    }
+                });
+
+                // Blend slider + visibility toggles
+                child.horizontal(|ui| {
+                    if ui.checkbox(&mut self.reg_show_primary, "").changed()   { dirty_overlay = true; }
+                    ui.label(RichText::new("■").color(BLUE_COL).small());
+                    if ui.add(
+                        egui::Slider::new(&mut self.reg_blend, 0.0..=1.0)
+                            .show_value(false)
+                            .clamping(egui::SliderClamping::Always),
+                    ).changed() { dirty_overlay = true; }
+                    ui.label(RichText::new("■").color(AMBER_COL).small());
+                    if ui.checkbox(&mut self.reg_show_secondary, "").changed() { dirty_overlay = true; }
+                });
+
+                if dirty_overlay {
+                    dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                }
+                child.separator();
+            }
+
             if !self.structures.is_empty() {
                 child.label(RichText::new("ROIs").small().color(Color32::from_gray(180)));
                 let avail_h = child.available_rect_before_wrap().height().min(140.0);
@@ -1167,32 +1295,228 @@ fn format_dicom_date(raw: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Registration overlay compositing
+// ---------------------------------------------------------------------------
+
+/// Parameters for the per-pixel registration overlay compositing.
+/// All fields must be `Send` so they can be moved into the rayon closure.
+struct RegOverlayParams {
+    secondary_vol: Arc<ImageVolume>,
+    secondary_iop: [f32; 6],
+    /// Primary-space → secondary-space transform (inverse of the REG matrix).
+    matrix_inv:    [[f32; 4]; 4],
+    secondary_wc:  f64,
+    secondary_ww:  f64,
+    blend:         f32,
+    show_primary:  bool,
+    show_secondary: bool,
+}
+
+#[inline]
+fn reg_cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn reg_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Bilinear sample of a volume at fractional voxel position (c, r) on slice z.
+fn reg_sample_bilinear(vol: &ImageVolume, z: usize, c: f32, r: f32) -> f64 {
+    let rows = vol.rows() as isize;
+    let cols = vol.cols() as isize;
+    let c0 = c.floor() as isize;
+    let r0 = r.floor() as isize;
+    let c1 = c0 + 1;
+    let r1 = r0 + 1;
+    let tc = (c - c.floor()) as f64;
+    let tr = (r - r.floor()) as f64;
+    let s = |ri: isize, ci: isize| -> f64 {
+        if ri < 0 || ri >= rows || ci < 0 || ci >= cols { return 0.0; }
+        vol.axial_slice(z)[[ri as usize, ci as usize]] as f64
+    };
+    s(r0,c0)*(1.0-tr)*(1.0-tc) + s(r0,c1)*(1.0-tr)*tc
+    + s(r1,c0)*tr*(1.0-tc)     + s(r1,c1)*tr*tc
+}
+
+/// Build a composited (blue primary + amber secondary) slice image.
+///
+/// For every pixel the function:
+/// 1. Maps screen coords → primary voxel → patient coords (via primary IOP + origin)
+/// 2. Applies `ov.matrix_inv` → secondary patient coords
+/// 3. Looks up the secondary voxel via bilinear interpolation
+/// 4. Composites blue (primary) and amber (secondary) using the blend weight
+fn extract_slice_image_overlay(
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    cursor: Cursor3D,
+    plane: Plane,
+    primary_wc: f64,
+    primary_ww: f64,
+    ov: &RegOverlayParams,
+) -> egui::ColorImage {
+    use rayon::prelude::*;
+
+    // ── Extract the primary slice data ────────────────────────────────────────
+    let (rows, cols, primary_data): (usize, usize, Vec<f32>) = match plane {
+        Plane::Axial => {
+            let s = vol.axial_slice(cursor.axial_index());
+            let r = s.shape()[0]; let c = s.shape()[1];
+            (r, c, s.as_slice().unwrap_or(&[]).to_vec())
+        }
+        Plane::Coronal => {
+            let s = vol.coronal_slice(cursor.coronal_index());
+            (s.shape()[0], s.shape()[1], s.into_raw_vec_and_offset().0)
+        }
+        Plane::Sagittal => {
+            let s = vol.sagittal_slice(cursor.sagittal_index());
+            (s.shape()[0], s.shape()[1], s.into_raw_vec_and_offset().0)
+        }
+    };
+
+    // ── Primary geometry ──────────────────────────────────────────────────────
+    let (dz, dy, dx) = vol.spacing;
+    let origin       = vol.origin;
+    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]]; // direction of increasing col
+    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]]; // direction of increasing row
+    let normal  = reg_cross3(col_dir, row_dir);
+
+    // ── Secondary geometry ────────────────────────────────────────────────────
+    let sec_iop     = ov.secondary_iop;
+    let sec_col_dir = [sec_iop[0], sec_iop[1], sec_iop[2]];
+    let sec_row_dir = [sec_iop[3], sec_iop[4], sec_iop[5]];
+    let sec_normal  = reg_cross3(sec_col_dir, sec_row_dir);
+    let (sec_dz, sec_dy, sec_dx) = ov.secondary_vol.spacing;
+    let sec_origin  = ov.secondary_vol.origin;
+    let sec_nz      = ov.secondary_vol.n_slices();
+
+    // ── Window/level ─────────────────────────────────────────────────────────
+    let p_lower = primary_wc - primary_ww / 2.0;
+    let p_range = primary_ww.max(1.0);
+    let s_lower = ov.secondary_wc - ov.secondary_ww / 2.0;
+    let s_range = ov.secondary_ww.max(1.0);
+
+    let m = ov.matrix_inv;
+
+    let pixels: Vec<egui::epaint::Color32> = (0..(rows * cols))
+        .into_par_iter()
+        .map(|idx| {
+            let sr = idx / cols; // screen row
+            let sc = idx % cols; // screen col
+
+            // Primary voxel coordinates.
+            let (xv, yv, zv) = match plane {
+                Plane::Axial    => (sc, sr, cursor.axial_index()),
+                Plane::Coronal  => (sc, cursor.coronal_index(), sr),
+                Plane::Sagittal => (cursor.sagittal_index(), sc, sr),
+            };
+
+            // Primary HU → normalised intensity.
+            let p_hu   = primary_data[sr * cols + sc];
+            let p_norm = ((p_hu as f64 - p_lower) / p_range).clamp(0.0, 1.0);
+
+            // Primary voxel → patient coordinates.
+            let px = origin[0] + xv as f32 * dx * col_dir[0]
+                               + yv as f32 * dy * row_dir[0]
+                               + zv as f32 * dz * normal[0];
+            let py = origin[1] + xv as f32 * dx * col_dir[1]
+                               + yv as f32 * dy * row_dir[1]
+                               + zv as f32 * dz * normal[1];
+            let pz = origin[2] + xv as f32 * dx * col_dir[2]
+                               + yv as f32 * dy * row_dir[2]
+                               + zv as f32 * dz * normal[2];
+
+            // Apply M_inv: primary patient → secondary patient space.
+            let sx = m[0][0]*px + m[0][1]*py + m[0][2]*pz + m[0][3];
+            let sy = m[1][0]*px + m[1][1]*py + m[1][2]*pz + m[1][3];
+            let sz = m[2][0]*px + m[2][1]*py + m[2][2]*pz + m[2][3];
+
+            // Secondary patient → voxel index.
+            let sec_off = [sx - sec_origin[0], sy - sec_origin[1], sz - sec_origin[2]];
+            let sec_z_f = reg_dot3(sec_off, sec_normal) / sec_dz;
+            let sec_z   = sec_z_f.round() as isize;
+
+            let s_norm: f64 = if sec_z < 0 || sec_z as usize >= sec_nz {
+                0.0
+            } else {
+                let sec_z_us = sec_z as usize;
+                // IPP of this secondary slice (uniformly spaced from origin).
+                let sz_ipp = [
+                    sec_origin[0] + sec_z_us as f32 * sec_dz * sec_normal[0],
+                    sec_origin[1] + sec_z_us as f32 * sec_dz * sec_normal[1],
+                    sec_origin[2] + sec_z_us as f32 * sec_dz * sec_normal[2],
+                ];
+                let off2 = [sx - sz_ipp[0], sy - sz_ipp[1], sz - sz_ipp[2]];
+                let sec_c = reg_dot3(off2, sec_col_dir) / sec_dx;
+                let sec_r = reg_dot3(off2, sec_row_dir) / sec_dy;
+                let hu = reg_sample_bilinear(&ov.secondary_vol, sec_z_us, sec_c, sec_r);
+                ((hu - s_lower) / s_range).clamp(0.0, 1.0)
+            };
+
+            // Blend weights.
+            let (fw, sw) = match (ov.show_primary, ov.show_secondary) {
+                (true,  true)  => ((1.0 - ov.blend) as f64, ov.blend as f64),
+                (true,  false) => (1.0, 0.0),
+                (false, true)  => (0.0, 1.0),
+                (false, false) => (0.0, 0.0),
+            };
+
+            // Blue = primary, amber = secondary.
+            let r = (               1.0  * s_norm * sw).clamp(0.0, 1.0);
+            let g = (0.35 * p_norm * fw + 0.75 * s_norm * sw).clamp(0.0, 1.0);
+            let b = (1.0  * p_norm * fw                     ).clamp(0.0, 1.0);
+
+            egui::epaint::Color32::from_rgb(
+                (r * 255.0) as u8,
+                (g * 255.0) as u8,
+                (b * 255.0) as u8,
+            )
+        })
+        .collect();
+
+    egui::ColorImage {
+        size:        [cols, rows],
+        pixels,
+        source_size: egui::epaint::vec2(cols as f32, rows as f32),
+    }
+}
+
 /// Extract the appropriate 2-D slice from the volume and apply W/L windowing.
 fn extract_slice_image(
     vol: &ImageVolume,
+    primary_iop: [f32; 6],
     cursor: Cursor3D,
     plane: Plane,
     wc: f64,
     ww: f64,
+    overlay: Option<&RegOverlayParams>,
 ) -> egui::ColorImage {
+    if let Some(ov) = overlay {
+        return extract_slice_image_overlay(vol, primary_iop, cursor, plane, wc, ww, ov);
+    }
     match plane {
         Plane::Axial => {
             let slice = vol.axial_slice(cursor.axial_index());
             let rows  = slice.shape()[0];
             let cols  = slice.shape()[1];
-            // axial_slice returns a contiguous ArrayView2 — as_slice() is always Some.
             hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
         }
         Plane::Coronal => {
             let slice = vol.coronal_slice(cursor.coronal_index());
-            let rows  = slice.shape()[0]; // n_slices
-            let cols  = slice.shape()[1]; // n_cols (X)
+            let rows  = slice.shape()[0];
+            let cols  = slice.shape()[1];
             hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
         }
         Plane::Sagittal => {
             let slice = vol.sagittal_slice(cursor.sagittal_index());
-            let rows  = slice.shape()[0]; // n_slices
-            let cols  = slice.shape()[1]; // n_rows (Y)
+            let rows  = slice.shape()[0];
+            let cols  = slice.shape()[1];
             hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
         }
     }

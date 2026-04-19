@@ -7,7 +7,6 @@ use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
     mpr_viewer::MprViewer,
-    reg_viewer::{RegVolume, RegistrationViewer},
     series_viewer::SeriesViewer,
     sr_viewer::SrViewer,
 };
@@ -121,17 +120,29 @@ pub(super) enum TaskResult {
         right_path: std::path::PathBuf,
         result: Result<(), String>,
     },
-    /// Both volumes plus the registration data are ready for the viewer.
-    RegViewerReady {
-        tab_idx: usize,
-        fixed:          RegVolume,
-        moving:         RegVolume,
-        /// Moving-space → fixed-space 4×4 homogeneous matrix.
+    /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
+    /// The primary series is loaded via the standard MPR pipeline; the secondary
+    /// is loaded in the same background thread and arrives as RegSecondaryVolumeReady.
+    RegParsed {
+        tab_idx:              usize,
+        primary_series_uid:   String,
+        primary_study_uid:    String,
+        secondary_series_uid: String,
+        secondary_study_uid:  String,
+        /// Secondary-space → primary-space 4×4 matrix (forward).
         reg_matrix:     [[f32; 4]; 4],
-        /// Pre-computed inverse: fixed-space → moving-space.
+        /// Pre-computed inverse: primary-space → secondary-space.
         reg_matrix_inv: [[f32; 4]; 4],
-        window_center:  f64,
-        window_width:   f64,
+    },
+    /// Secondary series volume built and ready to attach as MPR registration overlay.
+    RegSecondaryVolumeReady {
+        tab_idx:        usize,
+        volume:         ImageVolume,
+        iop:            [f32; 6],
+        reg_matrix:     [[f32; 4]; 4],
+        reg_matrix_inv: [[f32; 4]; 4],
+        wc:             f64,
+        ww:             f64,
     },
     /// Loading failed.
     RegViewerError {
@@ -188,6 +199,8 @@ pub(super) enum TabContent {
         retrieved_instances: usize,
         /// Total number of DICOM instances to retrieve.
         total_instances: usize,
+        /// When this tab was opened from a REG instance, the REG SOP UID (for dedup).
+        reg_sop_uid: Option<String>,
     },
     Diff {
         left_sop_uid: String,
@@ -195,11 +208,6 @@ pub(super) enum TabContent {
         viewer: Option<DicomDiffViewer>,
         loading: bool,
         error: Option<String>,
-    },
-    Registration {
-        /// SOP Instance UID of the REG instance – used for deduplication.
-        sop_uid: String,
-        viewer: RegistrationViewer,
     },
     StructuredReport {
         /// SOP Instance UID – used for deduplication.

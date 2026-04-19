@@ -16,8 +16,12 @@ use super::types::TaskResult;
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Load and parse a Spatial Registration instance, then decode both referenced
-/// image series.  Results are sent as a single [`TaskResult::RegViewerReady`].
+/// Parse a Spatial Registration instance, then load the secondary series.
+///
+/// 1. Sends [`TaskResult::RegParsed`] immediately after parsing the REG DICOM
+///    so the task handler can kick off the primary series loading in parallel.
+/// 2. Loads and spatially sorts the secondary series in this thread.
+/// 3. Sends [`TaskResult::RegSecondaryVolumeReady`] when done.
 pub(super) fn load_registration(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
@@ -29,7 +33,7 @@ pub(super) fn load_registration(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let result = do_load(
+    if let Err(e) = do_load(
         backend,
         &study_uid,
         &series_uid,
@@ -39,17 +43,10 @@ pub(super) fn load_registration(
         tab_idx,
         &tx,
         &ctx,
-    );
-
-    match result {
-        Ok(ready) => {
-            let _ = tx.send(ready);
-        }
-        Err(e) => {
-            let _ = tx.send(TaskResult::RegViewerError { tab_idx, error: e });
-        }
+    ) {
+        let _ = tx.send(TaskResult::RegViewerError { tab_idx, error: e });
+        ctx.request_repaint();
     }
-    ctx.request_repaint();
 }
 
 // ---------------------------------------------------------------------------
@@ -58,9 +55,7 @@ pub(super) fn load_registration(
 
 /// One decoded instance with spatial metadata.
 struct RegInstanceResult {
-    instance_number: i32,
     frames: Vec<RawFrame>,
-    window: Option<(f64, f64)>,
     spacing_mm: Option<(f32, f32, f32)>,
     image_position: Option<[f32; 3]>,
     image_orientation: Option<[f32; 6]>,
@@ -86,75 +81,75 @@ fn do_load(
     tab_idx: usize,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
-) -> Result<TaskResult, String> {
+) -> Result<(), String> {
     // 1 – Fetch the REG DICOM object.
     let reg_obj = backend
         .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
         .map_err(|e| format!("Failed to retrieve REG instance: {e}"))?;
 
     // 2 – Parse the Registration Sequence.
-    let (fixed_item, moving_item, series_to_study) =
+    let (primary_item, secondary_item, series_to_study) =
         parse_registration_sequence(&reg_obj, study_uid)?;
 
     // 3 – Resolve study UIDs for both referenced series.
-    //     Priority: patient tree → series_to_study map from the REG object → REG's own study.
-    let fixed_study_uid =
-        find_study_uid_for_series(&fixed_item.series_uid, patients)
-            .or_else(|| series_to_study.get(&fixed_item.series_uid).cloned())
+    let primary_study_uid =
+        find_study_uid_for_series(&primary_item.series_uid, patients)
+            .or_else(|| series_to_study.get(&primary_item.series_uid).cloned())
             .unwrap_or_else(|| study_uid.to_owned());
-    let moving_study_uid =
-        find_study_uid_for_series(&moving_item.series_uid, patients)
-            .or_else(|| series_to_study.get(&moving_item.series_uid).cloned())
+    let secondary_study_uid =
+        find_study_uid_for_series(&secondary_item.series_uid, patients)
+            .or_else(|| series_to_study.get(&secondary_item.series_uid).cloned())
             .unwrap_or_else(|| study_uid.to_owned());
 
-    // Report progress.
-    let _ = tx.send(TaskResult::RegViewerStatus {
-        tab_idx,
-        message: "Loading fixed series…".to_owned(),
-    });
-    ctx.request_repaint();
-
-    // 4 – Decode fixed series.
-    let fixed_instances = decode_reg_series(
-        Arc::clone(&backend),
-        &fixed_study_uid,
-        &fixed_item.series_uid,
-    )?;
-
-    let _ = tx.send(TaskResult::RegViewerStatus {
-        tab_idx,
-        message: "Loading moving series…".to_owned(),
-    });
-    ctx.request_repaint();
-
-    // 5 – Decode moving series.
-    let moving_instances = decode_reg_series(
-        Arc::clone(&backend),
-        &moving_study_uid,
-        &moving_item.series_uid,
-    )?;
-
-    // 6 – Build volumes from decoded instances.
-    let fixed_vol = build_reg_volume("fixed image", fixed_instances)?;
-    let moving_vol = build_reg_volume("moving image", moving_instances)?;
-
-    // 7 – Compute the inverse of the registration matrix (moving→fixed).
-    let reg_matrix = moving_item.matrix;
+    // 4 – Invert the matrix (secondary→primary becomes primary→secondary).
+    let reg_matrix = secondary_item.matrix;
     let reg_matrix_inv = invert_4x4(&reg_matrix)
         .ok_or_else(|| "Registration matrix is singular; cannot invert".to_owned())?;
 
-    // Auto window/level from the fixed volume's first slice.
-    let (wc, ww) = auto_window_from_volume(&fixed_vol.volume);
-
-    Ok(TaskResult::RegViewerReady {
+    // 5 – Report that parsing is done; primary series loading is now possible.
+    let _ = tx.send(TaskResult::RegParsed {
         tab_idx,
-        fixed: fixed_vol,
-        moving: moving_vol,
+        primary_series_uid:   primary_item.series_uid.clone(),
+        primary_study_uid:    primary_study_uid.clone(),
+        secondary_series_uid: secondary_item.series_uid.clone(),
+        secondary_study_uid:  secondary_study_uid.clone(),
         reg_matrix,
         reg_matrix_inv,
-        window_center: wc,
-        window_width: ww,
-    })
+    });
+    ctx.request_repaint();
+
+    // 6 – Load the secondary series (while primary series loads in parallel via the MPR pipeline).
+    let _ = tx.send(TaskResult::RegViewerStatus {
+        tab_idx,
+        message: "Loading secondary series…".to_owned(),
+    });
+    ctx.request_repaint();
+
+    let secondary_instances = decode_reg_series(
+        Arc::clone(&backend),
+        &secondary_study_uid,
+        &secondary_item.series_uid,
+    )?;
+
+    // 7 – Build secondary volume with correct spatial sorting.
+    let (secondary_volume, secondary_iop) =
+        build_reg_volume_spatial("secondary", secondary_instances)?;
+
+    let (wc, ww) = auto_window_from_volume(&secondary_volume);
+
+    // 8 – Send secondary volume.
+    let _ = tx.send(TaskResult::RegSecondaryVolumeReady {
+        tab_idx,
+        volume: secondary_volume,
+        iop:    secondary_iop,
+        reg_matrix,
+        reg_matrix_inv,
+        wc,
+        ww,
+    });
+    ctx.request_repaint();
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -200,12 +195,10 @@ fn decode_reg_series(
         });
     }
 
-    let mut instances: Vec<RegInstanceResult> = result_rx
+    let instances: Vec<RegInstanceResult> = result_rx
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
 
-    // Sort by instance number.
-    instances.sort_by_key(|r| r.instance_number);
     Ok(instances)
 }
 
@@ -213,11 +206,6 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     if obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
         return Err("Instance has no pixel data".to_owned());
     }
-
-    let instance_number = obj
-        .element_opt(Tag(0x0020, 0x0013)).ok().flatten()
-        .and_then(|e| e.to_int::<i32>().ok())
-        .unwrap_or(0);
 
     let window_center = obj
         .element_opt(Tag(0x0028, 0x1050)).ok().flatten()
@@ -309,7 +297,6 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
             .to_vec();
 
         let frame = if photometric.contains("RGB") || photometric.contains("YBR") {
-            // Fallback – not expected for CT/MR but handle gracefully.
             RawFrame::Rgb {
                 rgba: raw.chunks(3)
                     .flat_map(|px| {
@@ -338,10 +325,9 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         frames.push(frame);
     }
 
+    let _ = window; // extracted but not used now that volumes go through the auto-window path
     Ok(RegInstanceResult {
-        instance_number,
         frames,
-        window,
         spacing_mm: Some((dz, row_spacing, col_spacing)),
         image_position,
         image_orientation,
@@ -349,18 +335,17 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 }
 
 // ---------------------------------------------------------------------------
-// RegVolume assembly
+// Volume assembly with spatial sorting
 // ---------------------------------------------------------------------------
 
-/// Build a [`crate::ui::reg_viewer::RegVolume`] from decoded instances.
+/// Build an `ImageVolume` from decoded instances, sorting slices spatially
+/// (by IPP · slice-normal) rather than by instance number.
 ///
-/// This is a free function so it can be called from the worker without importing
-/// the viewer module (which lives in `crate::ui`).  The caller re-wraps the
-/// returned data into `RegVolume` inside the task handler.
-pub(super) fn build_reg_volume(
+/// Returns `(volume, iop)` where `iop` is the ImageOrientationPatient of the series.
+fn build_reg_volume_spatial(
     label: &str,
     instances: Vec<RegInstanceResult>,
-) -> Result<crate::ui::reg_viewer::RegVolume, String> {
+) -> Result<(ImageVolume, [f32; 6]), String> {
     if instances.is_empty() {
         return Err(format!("Could not build {label} volume: no instances were decoded"));
     }
@@ -373,30 +358,41 @@ pub(super) fn build_reg_volume(
         .find_map(|r| r.spacing_mm)
         .unwrap_or((1.0, 1.0, 1.0));
 
-    // Collect window from first instance that has it.
-    let _window = instances.iter().find_map(|r| r.window);
-
-    // Collect all frames in slice order.
-    let mut all_frames: Vec<RawFrame> = Vec::new();
-    let mut slice_ipp: Vec<[f32; 3]>  = Vec::new();
-    for inst in &instances {
+    // Collect all frames with their IPPs.
+    let mut frames_with_ipp: Vec<(RawFrame, [f32; 3])> = Vec::new();
+    for (inst_idx, inst) in instances.iter().enumerate() {
         for (fi, frame) in inst.frames.iter().enumerate() {
-            all_frames.push(frame.clone());
-            let ipp = inst.image_position.unwrap_or([0.0, 0.0, fi as f32]);
-            slice_ipp.push(ipp);
+            let ipp = inst.image_position.unwrap_or([0.0, 0.0, (inst_idx * 1000 + fi) as f32]);
+            frames_with_ipp.push((frame.clone(), ipp));
         }
     }
 
-    if all_frames.is_empty() {
+    if frames_with_ipp.is_empty() {
         return Err(format!(
-            "Could not build {label} volume: {n} instance(s) decoded but none contained pixel data",
-            n = instances.len(),
+            "Could not build {label} volume: instances decoded but contained no frames",
         ));
     }
 
-    // Diagnose mixed dimensions or RGB frames before handing off to ImageVolume::build.
-    let (ref_rows, ref_cols) = all_frames[0].dims();
-    for (i, frame) in all_frames.iter().enumerate() {
+    // Slice normal = cross(col_dir, row_dir).
+    let normal = [
+        iop[1] * iop[5] - iop[2] * iop[4],
+        iop[2] * iop[3] - iop[0] * iop[5],
+        iop[0] * iop[4] - iop[1] * iop[3],
+    ];
+
+    // Sort spatially: ascending IPP · normal (inferior → superior).
+    frames_with_ipp.sort_by(|(_, a), (_, b)| {
+        let ta = a[0] * normal[0] + a[1] * normal[1] + a[2] * normal[2];
+        let tb = b[0] * normal[0] + b[1] * normal[1] + b[2] * normal[2];
+        ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Origin = IPP of the first (spatially lowest) slice.
+    let origin = frames_with_ipp[0].1;
+
+    // Validate: only grayscale frames with consistent dimensions.
+    let (ref_rows, ref_cols) = frames_with_ipp[0].0.dims();
+    for (i, (frame, _)) in frames_with_ipp.iter().enumerate() {
         match frame {
             RawFrame::Rgb { .. } => {
                 return Err(format!(
@@ -414,14 +410,12 @@ pub(super) fn build_reg_volume(
         }
     }
 
-    let volume = ImageVolume::build(&all_frames, Some(spacing_mm), None, |_| {})
+    let frames: Vec<RawFrame> = frames_with_ipp.into_iter().map(|(f, _)| f).collect();
+
+    let volume = ImageVolume::build(&frames, Some(spacing_mm), Some(origin), |_| {})
         .ok_or_else(|| format!("Could not build {label} volume: ImageVolume::build failed unexpectedly"))?;
 
-    Ok(crate::ui::reg_viewer::RegVolume {
-        volume,
-        slice_ipp,
-        iop,
-    })
+    Ok((volume, iop))
 }
 
 // ---------------------------------------------------------------------------
@@ -458,15 +452,6 @@ fn scan_ref_series_seq(
     }
 }
 
-/// Build maps from the Common Instance Reference Module of the REG object:
-///
-/// - `sop_to_series`: SOP Instance UID → Series Instance UID
-/// - `series_to_study`: Series Instance UID → Study Instance UID
-///
-/// Sources:
-/// 1. Root-level Referenced Series Sequence (0008,1115) — series in the same study as the REG.
-/// 2. Studies Containing Other Referenced Instances Sequence (0008,1200) — each item carries
-///    a Study Instance UID (0020,000D) and a nested Referenced Series Sequence.
 fn build_reference_maps(
     obj: &DefaultDicomObject,
     reg_study_uid: &str,
@@ -528,27 +513,26 @@ fn parse_registration_sequence(
     let item0 = parse_reg_seq_item(&items[0], &sop_to_series)?;
     let item1 = parse_reg_seq_item(&items[1], &sop_to_series)?;
 
-    let (fixed, moving) = if is_identity(&item0.matrix) {
+    // The item with the identity matrix is the primary (shares the REG's frame of reference).
+    let (primary, secondary) = if is_identity(&item0.matrix) {
         (item0, item1)
     } else if is_identity(&item1.matrix) {
         (item1, item0)
     } else {
         return Err(
             "Neither Registration Sequence item has an identity matrix; \
-             cannot determine fixed/moving assignment"
+             cannot determine primary/secondary assignment"
                 .to_owned(),
         );
     };
 
-    Ok((fixed, moving, series_to_study))
+    Ok((primary, secondary, series_to_study))
 }
 
 fn parse_reg_seq_item(
     item: &dicom_object::mem::InMemDicomObject,
     sop_to_series: &HashMap<String, String>,
 ) -> Result<RegSeqItem, String> {
-    // Series UID via Referenced Image Sequence (0008,1140) → SOP Instance UID (0008,1155),
-    // then looked up in the root-level Referenced Series Sequence map.
     let series_uid = {
         let ref_elem = item
             .element(Tag(0x0008, 0x1140))
@@ -576,11 +560,6 @@ fn parse_reg_seq_item(
             ))?
     };
 
-    // Matrix from:
-    //   Matrix Registration Sequence (0070,0309)
-    //     → Frame of Reference Transformation Matrix Type (0070,030C)  [must be RIGID]
-    //     → Matrix Sequence (0070,030A)
-    //         → Frame of Reference Transformation Matrix (0070,030B)
     let matrix = {
         let mat_reg_seq_elem = item
             .element(Tag(0x0070, 0x0309))
@@ -594,7 +573,6 @@ fn parse_reg_seq_item(
         }
         let mat_reg_item = &mat_reg_items[0];
 
-        // Check that the transformation type is RIGID.
         let matrix_type = mat_reg_item
             .element(Tag(0x0070, 0x030C))
             .ok()
@@ -610,7 +588,6 @@ fn parse_reg_seq_item(
             }
         }
 
-        // Matrix Sequence (0070,030A) contains the actual matrix items.
         let mat_seq_elem = mat_reg_item
             .element(Tag(0x0070, 0x030A))
             .map_err(|_| "No Matrix Sequence (0070,030A)".to_owned())?;
@@ -622,7 +599,6 @@ fn parse_reg_seq_item(
             return Err("Matrix Sequence (0070,030A) is empty".to_owned());
         }
 
-        // Frame of Reference Transformation Matrix (0070,030B) — 16 DS values.
         let mat_elem = mat_items[0]
             .element(Tag(0x3006, 0x00C6))
             .map_err(|_| "No Frame of Reference Transformation Matrix (0006,00C6)".to_owned())?;
@@ -667,7 +643,6 @@ fn is_identity(m: &[[f32; 4]; 4]) -> bool {
     true
 }
 
-/// Search all loaded patients for the study that contains `series_uid`.
 fn find_study_uid_for_series(series_uid: &str, patients: &[Patient]) -> Option<String> {
     for patient in patients {
         for study in &patient.studies {
@@ -681,7 +656,6 @@ fn find_study_uid_for_series(series_uid: &str, patients: &[Patient]) -> Option<S
     None
 }
 
-/// Simple auto-window from the first slice of a volume.
 fn auto_window_from_volume(vol: &ImageVolume) -> (f64, f64) {
     if vol.n_slices() == 0 {
         return (128.0, 256.0);

@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use crate::backend::references::{InstanceReferences, RefsLoadState};
 use crate::ui::diff_viewer::DicomDiffViewer;
 
 use super::DicomBrowserApp;
+use super::series_worker::decode_series_frames;
 use super::types::{TabContent, TaskResult};
 
 impl DicomBrowserApp {
@@ -274,47 +277,61 @@ impl DicomBrowserApp {
                         }
                     }
                 }
-                TaskResult::RegViewerReady {
+                TaskResult::RegParsed {
                     tab_idx,
-                    fixed,
-                    moving,
+                    primary_series_uid,
+                    primary_study_uid,
+                    secondary_series_uid: _,
+                    secondary_study_uid:  _,
                     reg_matrix,
                     reg_matrix_inv,
-                    window_center,
-                    window_width,
                 } => {
+                    // Store the matrix in the MPR viewer so it's available when the
+                    // secondary volume arrives later.
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Registration { viewer, .. } = &mut tab.content {
-                            viewer.apply_volumes(
-                                fixed,
-                                moving,
-                                reg_matrix,
-                                reg_matrix_inv,
-                                window_center,
-                                window_width,
-                            );
-                            tab.label = "REG".to_owned();
-                            self.status = "Registration viewer ready".to_owned();
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.reg_matrix_fwd = Some(reg_matrix);
+                            viewer.reg_matrix_inv = Some(reg_matrix_inv);
                         }
                     }
+                    // Kick off primary series loading through the normal MPR pipeline.
+                    if let Some(backend) = self.backend.as_ref().map(Arc::clone) {
+                        let tx  = self.task_tx.clone();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            decode_series_frames(
+                                backend,
+                                primary_study_uid,
+                                primary_series_uid,
+                                tab_idx,
+                                tx,
+                                ctx,
+                            );
+                        });
+                    }
+                    self.status = "REG parsed — loading primary series…".to_owned();
+                }
+                TaskResult::RegSecondaryVolumeReady { tab_idx, volume, iop, reg_matrix, reg_matrix_inv, wc, ww } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.apply_reg_overlay(volume, iop, reg_matrix, reg_matrix_inv, wc, ww);
+                        }
+                    }
+                    self.status = "Registration overlay ready".to_owned();
                 }
                 TaskResult::RegViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Registration { viewer, .. } = &mut tab.content {
-                            viewer.loading = false;
-                            viewer.error   = Some(error.clone());
+                        if let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
+                            viewer.error = Some(error.clone());
+                            *loading     = false;
                         }
                         tab.label = "!".to_owned();
                     }
-                    self.status = format!("Registration viewer error: {error}");
+                    self.status = format!("Registration error: {error}");
                 }
                 TaskResult::RegViewerStatus { tab_idx, message } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Registration { viewer, .. } = &mut tab.content {
-                            viewer.status_message = message.clone();
-                        }
-                    }
                     self.status = message;
+                    let _ = tab_idx;
                 }
                 TaskResult::DiffViewerReady {
                     tab_idx,
@@ -446,6 +463,15 @@ impl DicomBrowserApp {
                             });
                             let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
                             let total = sorted.len();
+                            // Extract origin IPP from the first spatially-sorted frame so the
+                            // primary volume's patient-coordinate math works for the REG overlay.
+                            let origin = sorted.first().and_then(|f| {
+                                if let crate::volume::RawFrame::Gray { image_position: Some(p), .. } = f {
+                                    Some(*p)
+                                } else {
+                                    None
+                                }
+                            });
                             // Report progress at most ~50 times to avoid flooding the channel.
                             // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
                             let step       = (total / 50).max(1);
@@ -454,7 +480,7 @@ impl DicomBrowserApp {
                             let volume = crate::volume::ImageVolume::build(
                                 &sorted,
                                 spacing_mm,
-                                None,
+                                origin,
                                 move |done| {
                                     if done % step == 0 || done == total {
                                         if let Ok(guard) = tx_prog.lock() {
