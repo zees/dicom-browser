@@ -37,6 +37,7 @@ const GRAPHIC_TYPE_3D:      Tag = Tag(0x0070, 0x0297);
 pub struct SrNode {
     pub concept_name: String,
     pub value_type: String,
+    #[allow(dead_code)]
     pub relationship: String,
     pub value: String,
     pub children: Vec<SrNode>,

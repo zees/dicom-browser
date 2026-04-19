@@ -20,6 +20,7 @@ use dicom_core::Tag;
 /// |  0            | Fallback / raw display |
 pub trait AttributeRenderer: Send + Sync {
     /// Human-readable name for this renderer (shown in the detail dialog).
+    #[allow(dead_code)]
     fn name(&self) -> &str;
 
     /// Priority — higher wins when multiple renderers match.

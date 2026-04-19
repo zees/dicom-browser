@@ -1,6 +1,6 @@
 use egui::{ComboBox, RichText, Ui};
 
-use crate::backend::{classify_address, default_connection_for_address, AddressKind};
+use crate::backend::default_connection_for_address;
 use crate::config::Connection;
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 

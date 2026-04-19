@@ -22,8 +22,8 @@ impl DicomBrowserApp {
             matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
         }) {
             self.active_tab = idx;
-            self.show_instance_viewer = true;
-            self.show_query_attrs = false;
+            self.show_viewer = true;
+            self.show_structure_view = false;
             return;
         }
 
@@ -42,8 +42,8 @@ impl DicomBrowserApp {
             },
         });
         self.active_tab = self.instance_tabs.len() - 1;
-        self.show_instance_viewer = true;
-        self.show_query_attrs = false;
+        self.show_viewer = true;
+        self.show_structure_view = false;
     }
 
     pub(super) fn process_local_paths(&mut self, local_paths: Vec<std::path::PathBuf>) {

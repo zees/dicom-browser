@@ -269,6 +269,7 @@ impl AttributeEditorDialog {
     }
 
     /// Open a file for read-only inline viewing (no editing, no save).
+    #[allow(dead_code)]
     pub fn view_file(&mut self, path: impl AsRef<std::path::Path>) {
         self.open_file(path);
         self.read_only = true;
@@ -304,6 +305,7 @@ impl AttributeEditorDialog {
     }
 
     /// Display an in-memory DICOM dataset for read-only viewing (no file involved).
+    #[allow(dead_code)]
     pub fn view_dataset(&mut self, obj: InMemDicomObject) {
         self.view_tree = Some(build_tree(&obj));
         self.file = None;

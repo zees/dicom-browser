@@ -25,7 +25,7 @@ use crate::volume::RawFrame;
 use crate::ui::{
     address_bar::AddressBar,
     attribute_editor::AttributeEditorDialog,
-    sidebar::{self, SidebarSearch},
+    structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
     tree_view::{self, SearchMarks, TreeSelection, TreeViewState},
 };
@@ -52,8 +52,10 @@ pub struct DicomBrowserApp {
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,
-    show_query_attrs: bool,
-    show_instance_viewer: bool,
+    show_structure_view: bool,
+    show_viewer: bool,
+    // Which content the Structure View panel displays.
+    structure_view_content: StructureViewContent,
 
     // Tabbed viewer (attribute views + series image views)
     instance_tabs: Vec<ViewerTab>,
@@ -106,7 +108,7 @@ impl DicomBrowserApp {
     pub fn new_with_options(
         _cc: &CreationContext,
         show_browser: bool,
-        show_query_attrs: bool,
+        show_structure_view: bool,
         preload_file: Option<&str>,
         startup_input: Option<&str>,
     ) -> Self {
@@ -160,8 +162,9 @@ impl DicomBrowserApp {
             tree_state,
             selection: TreeSelection::default(),
             show_browser,
-            show_query_attrs,
-            show_instance_viewer: preload_file.is_some(),
+            show_structure_view,
+            show_viewer: preload_file.is_some(),
+            structure_view_content: StructureViewContent::default(),
             instance_tabs,
             active_tab: 0,
             task_rx,
@@ -198,8 +201,8 @@ impl DicomBrowserApp {
         right_path: std::path::PathBuf,
     ) {
         self.show_browser = false;
-        self.show_query_attrs = false;
-        self.show_instance_viewer = true;
+        self.show_structure_view = false;
+        self.show_viewer = true;
         self.open_local_diff_files(left_path, right_path);
     }
 }
@@ -246,8 +249,8 @@ impl eframe::App for DicomBrowserApp {
                     });
                     ui.menu_button("View", |ui| {
                         ui.checkbox(&mut self.show_browser, "Browser");
-                        ui.checkbox(&mut self.show_query_attrs, "DICOM Query Attributes");
-                        ui.checkbox(&mut self.show_instance_viewer, "Instance Viewer");
+                        ui.checkbox(&mut self.show_structure_view, "Structure View");
+                        ui.checkbox(&mut self.show_viewer, "Viewer");
                     });
                     ui.menu_button("Help", |ui| {
                         if ui.button("About").clicked() {
@@ -323,13 +326,13 @@ impl eframe::App for DicomBrowserApp {
 
         // ----------------------------------------------------------------
         // Right panels — added furthest-right first.
-        // Instance viewer is only a side panel when the browser is also
+        // Viewer is only a side panel when the browser is also
         // visible; when the browser is off it fills the central panel.
         // ----------------------------------------------------------------
-        if self.show_instance_viewer && self.show_browser {
+        if self.show_viewer && self.show_browser {
             let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
             let five_sixth_screen = ui.ctx().content_rect().width() * 5.0 / 6.0;
-            egui::Panel::right("instance_viewer_panel")
+            egui::Panel::right("viewer_panel")
                 .resizable(true)
                 .default_size(two_third_screen)
                 .min_size(400.0)
@@ -343,24 +346,24 @@ impl eframe::App for DicomBrowserApp {
                 });
         }
 
-        if self.show_query_attrs {
-            //let thirdscreen = ui.ctx().content_rect().width() / 3.0;
+        if self.show_structure_view {
             let half_screen = ui.ctx().content_rect().width() / 2.0;
-            egui::Panel::right("sidebar")
+            egui::Panel::right("structure_view_panel")
                 .resizable(true)
                 .default_size(420.0)
                 .min_size(280.0)
                 .max_size(half_screen)
                 .show_inside(ui, |ui| {
-                    let mut search_ctx = SidebarSearch {
+                    let mut search_ctx = QueryAttributesSearch {
                         active: self.search.active,
                         text: &mut self.search.text,
                         running: self.search.running,
                         pending: self.search.pending,
                         total: self.search.total,
                     };
-                    let triggered = sidebar::show_sidebar(
+                    let triggered = structure_view::show_structure_view(
                         ui,
+                        &self.structure_view_content,
                         &self.patients,
                         &self.selection,
                         &mut search_ctx,
@@ -470,8 +473,8 @@ impl eframe::App for DicomBrowserApp {
                     self.reference_backend.is_some(),
                 );
                 self.handle_tree_actions(actions, ui);
-            } else if self.show_instance_viewer {
-                // Browser is off — instance viewer fills the full central panel.
+            } else if self.show_viewer {
+                // Browser is off — viewer fills the full central panel.
                 show_instance_tabs(
                     &mut self.instance_tabs,
                     &mut self.active_tab,

@@ -158,37 +158,24 @@ impl DicomBrowserApp {
                 }
                 TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        match &mut tab.content {
-                            TabContent::Series { viewer, .. } => {
-                                viewer.window_center = wc;
-                                viewer.window_width  = ww;
-                            }
-                            TabContent::Mpr { viewer, .. } => {
-                                viewer.window_center = wc;
-                                viewer.window_width  = ww;
-                            }
-                            _ => {}
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.window_center = wc;
+                            viewer.window_width  = ww;
                         }
                     }
                 }
                 TaskResult::SeriesViewerTotal { tab_idx, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        match &mut tab.content {
-                            TabContent::Series { total_frames, .. } => *total_frames = total,
-                            TabContent::Mpr    { total_frames, .. } => *total_frames = total,
-                            _ => {}
+                        if let TabContent::Mpr { total_frames, .. } = &mut tab.content {
+                            *total_frames = total;
                         }
                     }
                 }
                 TaskResult::SeriesViewerRetrieveProgress { tab_idx, retrieved, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        match &mut tab.content {
-                            TabContent::Series { retrieved_instances, total_instances, .. }
-                            | TabContent::Mpr  { retrieved_instances, total_instances, .. } => {
-                                *retrieved_instances = retrieved;
-                                *total_instances     = total;
-                            }
-                            _ => {}
+                        if let TabContent::Mpr { retrieved_instances, total_instances, .. } = &mut tab.content {
+                            *retrieved_instances = retrieved;
+                            *total_instances     = total;
                         }
                     }
                 }
@@ -205,16 +192,9 @@ impl DicomBrowserApp {
                 }
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        match &mut tab.content {
-                            TabContent::Series { viewer, loading, .. } => {
-                                viewer.error = Some(error.clone());
-                                *loading = false;
-                            }
-                            TabContent::Mpr { viewer, loading, .. } => {
-                                viewer.error = Some(error.clone());
-                                *loading = false;
-                            }
-                            _ => {}
+                        if let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
+                            viewer.error = Some(error.clone());
+                            *loading = false;
                         }
                         tab.label = "!".to_owned();
                     }
@@ -281,8 +261,6 @@ impl DicomBrowserApp {
                     tab_idx,
                     primary_series_uid,
                     primary_study_uid,
-                    secondary_series_uid: _,
-                    secondary_study_uid:  _,
                     reg_matrix,
                     reg_matrix_inv,
                 } => {
@@ -390,14 +368,8 @@ impl DicomBrowserApp {
         for _ in 0..MAX_FRAMES_PER_REPAINT {
             let Some((tab_idx, instance_order, frame_in_instance, frame)) = self.frame_inbox.pop_front() else { break };
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                match &mut tab.content {
-                    TabContent::Series { viewer, .. } => {
-                        viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
-                    }
-                    TabContent::Mpr { viewer, .. } => {
-                        viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
-                    }
-                    _ => {}
+                if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
                 }
             }
         }
@@ -412,11 +384,6 @@ impl DicomBrowserApp {
             self.pending_done.remove(&tab_idx);
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                 match &mut tab.content {
-                    TabContent::Series { loading, viewer, .. } => {
-                        viewer.sort_frames_by_order();
-                        *loading = false;
-                        self.status = format!("Series loaded: {} frames", viewer.frame_count());
-                    }
                     TabContent::Mpr { loading, viewer, .. } => {
                         // Hand off the heavy build to a background thread so
                         // the UI stays responsive (the spinner keeps animating).

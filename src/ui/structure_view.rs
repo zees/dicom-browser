@@ -10,18 +10,20 @@ const VALUE_MAX_CHARS: usize = 80;
 
 const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
 
-fn truncate_with_ellipsis(text: &str, max_chars: usize) -> (String, bool) {
-    let mut it = text.chars();
-    let preview: String = it.by_ref().take(max_chars).collect();
-    if it.next().is_some() {
-        (format!("{preview}..."), true)
-    } else {
-        (preview, false)
-    }
+/// Determines what the Structure View panel displays.
+/// This is the extension point for adding new structural representations.
+///
+/// See `src/ui/doc/three-panel-architecture.md` for the full design.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum StructureViewContent {
+    /// DICOM Query/Retrieve attributes for the selected tree node, plus C-FIND search.
+    #[default]
+    QueryAttributes,
+    // future: RtBundles,
 }
 
-/// Context passed from the app to the sidebar for search UI state.
-pub struct SidebarSearch<'a> {
+/// Context passed from the app for the Query Attributes content type.
+pub struct QueryAttributesSearch<'a> {
     /// Whether the search panel should be shown at all.
     pub active: bool,
     /// Editable search text buffer.
@@ -34,15 +36,41 @@ pub struct SidebarSearch<'a> {
     pub total: usize,
 }
 
-/// Render the DICOM query attribute sidebar.
+/// Render the Structure View panel.
 ///
-/// Returns `true` when the user pressed the Search button (caller should
-/// start a new search using the current `search.text`).
-pub fn show_sidebar(
+/// Dispatches to a content-specific renderer based on `content`.
+/// Returns `true` when the user pressed the Search button (for `QueryAttributes` content:
+/// caller should start a new search using the current `search.text`).
+pub fn show_structure_view(
+    ui: &mut Ui,
+    content: &StructureViewContent,
+    patients: &[Patient],
+    selection: &TreeSelection,
+    search: &mut QueryAttributesSearch,
+) -> bool {
+    match content {
+        StructureViewContent::QueryAttributes => {
+            show_query_attributes(ui, patients, selection, search)
+        }
+        // future: StructureViewContent::RtBundles => show_rt_bundles(ui, ...),
+    }
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> (String, bool) {
+    let mut it = text.chars();
+    let preview: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        (format!("{preview}..."), true)
+    } else {
+        (preview, false)
+    }
+}
+
+fn show_query_attributes(
     ui: &mut Ui,
     patients: &[Patient],
     selection: &TreeSelection,
-    search: &mut SidebarSearch,
+    search: &mut QueryAttributesSearch,
 ) -> bool {
     let mut search_triggered = false;
 
@@ -156,7 +184,7 @@ pub fn show_sidebar(
 
     // One ScrollArea wrapping all sections
     egui::ScrollArea::vertical()
-        .id_salt("sidebar_scroll")
+        .id_salt("structure_view_scroll")
         .show(ui, |ui| {
             for (section_title, attrs) in &sections {
                 ui.add_space(4.0);
