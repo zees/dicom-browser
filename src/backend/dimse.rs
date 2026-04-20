@@ -97,6 +97,11 @@ pub struct DimseBackend {
     move_port: u16,
     /// Counting semaphore — limits concurrent associations to `config.max_associations`.
     assoc_sem: Arc<(Mutex<usize>, Condvar)>,
+    /// Serializes C-MOVE operations: only one `do_cmove` call may bind the local
+    /// SCP port at a time.  The lock is held for the full duration of `do_cmove`
+    /// (including the `scp_handle.join()` teardown) so the OS port is guaranteed
+    /// free before the next caller proceeds.
+    cmove_lock: Arc<Mutex<()>>,
 }
 
 impl DimseBackend {
@@ -108,6 +113,7 @@ impl DimseBackend {
             .unwrap_or_else(|| aet_implied_port(&move_aet).unwrap_or(11112));
         Self {
             assoc_sem: Arc::new((Mutex::new(slots), Condvar::new())),
+            cmove_lock: Arc::new(Mutex::new(())),
             move_aet,
             move_port,
             config,
@@ -997,6 +1003,9 @@ impl DimseBackend {
         sop_uid: Option<&str>,
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
+        // Serialize all C-MOVE calls: only one may hold the local SCP port at a time.
+        let _cmove_guard = self.cmove_lock.lock().unwrap();
+
         let move_aet = self.move_aet.clone();
         let move_port = self.move_port;
         let max_pdu = self.config.effective_transfer_pdu_length();
