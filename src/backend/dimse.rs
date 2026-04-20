@@ -1129,7 +1129,7 @@ impl DimseBackend {
 }
 
 impl DimseBackend {
-    /// C-STORE SCU: send a DICOM Part-10 file to the remote SCP.
+    #[allow(dead_code)]
     fn do_cstore(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         use dicom_object::open_file as dicom_open_file;
 

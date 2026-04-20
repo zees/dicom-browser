@@ -250,6 +250,7 @@ pub trait DicomBackend: Send + Sync {
     /// The default implementation falls back to `query_instances` + `get_instance`
     /// (one association per instance). Backends that support series-level retrieval
     /// (e.g. DIMSE C-GET at SERIES level) should override this for efficiency.
+    #[allow(dead_code)]
     fn get_series(
         &self,
         study_instance_uid: &str,
@@ -293,6 +294,7 @@ pub trait DicomBackend: Send + Sync {
 
     /// Store a single SOP instance (C-STORE / STOW-RS / file copy depending on backend).
     /// `file_path` points to a DICOM Part-10 file on disk.
+    #[allow(dead_code)]
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError>;
 
     /// Store a single SOP instance from an in-memory DICOM object (no disk I/O).

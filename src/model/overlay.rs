@@ -58,6 +58,19 @@ impl Colormap {
 }
 
 // ---------------------------------------------------------------------------
+// Dose color stop
+// ---------------------------------------------------------------------------
+
+/// One control point in the dose-wash colour gradient.
+#[derive(Clone, Debug)]
+pub struct DoseColorStop {
+    /// Absolute dose value in Gray.
+    pub dose_gy: f32,
+    /// RGB colour at this stop (alpha is applied separately by the renderer).
+    pub color: Color32,
+}
+
+// ---------------------------------------------------------------------------
 // Overlay layer
 // ---------------------------------------------------------------------------
 
@@ -73,6 +86,11 @@ pub struct OverlayLayer {
     /// Opacity in `[0, 1]`.
     pub alpha:         f32,
     /// The value range mapped to `[0, 1]` by the colormap.
+    /// `display_range.0` is the minimum dose to display (transparent below).
     pub display_range: (f32, f32),
     pub visible:       bool,
+    /// Configurable colour stops for the dose-wash gradient, sorted ascending
+    /// by `dose_gy`.  When non-empty and `colormap == Wash`, the renderer
+    /// interpolates between these stops instead of using the built-in wash.
+    pub dose_stops: Vec<DoseColorStop>,
 }

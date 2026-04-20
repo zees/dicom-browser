@@ -158,7 +158,7 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
     };
 
     let id = ui.make_persistent_id(("rt_bundle", idx));
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     state
         .show_header(ui, |ui| {
             ui.strong(title_rich);
