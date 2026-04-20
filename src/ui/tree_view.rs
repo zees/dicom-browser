@@ -114,9 +114,42 @@ pub enum TreeAction {
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
+    /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
+    ViewRtStructureSetFromBundle {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
+    /// User clicked "View" on a bundle whose primary component is an RT Plan.
+    ViewRtPlan {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
+    /// User clicked "View" on a bundle whose primary component is an RT Dose.
+    ViewRtDose {
+        pi: usize,
+        /// RT Dose instance UIDs.
+        study_uid:    String,
+        series_uid:   String,
+        sop_uid:      String,
+        sop_class_uid: String,
+        /// Referenced RT Structure Set (from the same bundle), if present.
+        rtstruct_study_uid:    Option<String>,
+        rtstruct_series_uid:   Option<String>,
+        rtstruct_sop_uid:      Option<String>,
+        rtstruct_sop_class_uid: Option<String>,
+    },
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),
+    /// User selected "View RT Data" on a Patient or Study node.
+    /// `si` is `None` for patient scope, `Some(si)` for a single study.
+    ViewRtData { pi: usize, si: Option<usize> },
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +238,10 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
+                        if ui.button("View RT Data").clicked() {
+                            actions.push(TreeAction::ViewRtData { pi, si: None });
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Trans-Move…").clicked() {
                             actions.push(TreeAction::OpenTransMove {
@@ -262,6 +299,10 @@ pub fn show_tree(
                                         ri: None,
                                         ii: None,
                                     });
+                                    ui.close();
+                                }
+                                if ui.button("View RT Data").clicked() {
+                                    actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
                                     ui.close();
                                 }
                                 ui.separator();

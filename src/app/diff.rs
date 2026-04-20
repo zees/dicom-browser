@@ -90,31 +90,21 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         let backend = Arc::clone(backend);
+        let right_label = right.label.clone();
         std::thread::spawn(move || {
-            let right_path = backend.get_instance(
-                &right.study_uid,
-                &right.series_uid,
-                &right.sop_uid,
-                &right.sop_class_uid,
-            );
-            match right_path {
-                Ok(right_path) => {
-                    let _ = tx.send(TaskResult::DiffViewerReady {
-                        tab_idx,
-                        left_path,
-                        right_path,
-                        result: Ok(()),
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(TaskResult::DiffViewerReady {
-                        tab_idx,
-                        left_path: std::path::PathBuf::new(),
-                        right_path: std::path::PathBuf::new(),
-                        result: Err(format!("Could not retrieve selected instance: {e}")),
-                    });
-                }
-            }
+            let result = (|| {
+                let left_label = left_path.to_string_lossy().into_owned();
+                let left_obj = dicom_open_file(&left_path)
+                    .map_err(|e| format!("Could not open left file: {e}"))?;
+                let right_obj = backend.get_instance_object(
+                    &right.study_uid,
+                    &right.series_uid,
+                    &right.sop_uid,
+                    &right.sop_class_uid,
+                ).map_err(|e| e.to_string())?;
+                Ok((left_label, left_obj, right_label, right_obj))
+            })();
+            let _ = tx.send(TaskResult::DiffViewerReady { tab_idx, result });
             ctx.request_repaint();
         });
 
@@ -171,50 +161,28 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         let backend = Arc::clone(backend);
+        let status_label = format!("Preparing diff: {} vs {}", left.label, right.label);
         std::thread::spawn(move || {
-            let left_path = backend.get_instance(
-                &left.study_uid,
-                &left.series_uid,
-                &left.sop_uid,
-                &left.sop_class_uid,
-            );
-            let right_path = backend.get_instance(
-                &right.study_uid,
-                &right.series_uid,
-                &right.sop_uid,
-                &right.sop_class_uid,
-            );
-
-            match (left_path, right_path) {
-                (Ok(left_path), Ok(right_path)) => {
-                    let _ = tx.send(TaskResult::DiffViewerReady {
-                        tab_idx,
-                        left_path,
-                        right_path,
-                        result: Ok(()),
-                    });
-                }
-                (Err(e), _) => {
-                    let _ = tx.send(TaskResult::DiffViewerReady {
-                        tab_idx,
-                        left_path: std::path::PathBuf::new(),
-                        right_path: std::path::PathBuf::new(),
-                        result: Err(format!("Could not retrieve file A: {e}")),
-                    });
-                }
-                (_, Err(e)) => {
-                    let _ = tx.send(TaskResult::DiffViewerReady {
-                        tab_idx,
-                        left_path: std::path::PathBuf::new(),
-                        right_path: std::path::PathBuf::new(),
-                        result: Err(format!("Could not retrieve file B: {e}")),
-                    });
-                }
-            }
+            let result = (|| {
+                let left_obj = backend.get_instance_object(
+                    &left.study_uid,
+                    &left.series_uid,
+                    &left.sop_uid,
+                    &left.sop_class_uid,
+                ).map_err(|e| format!("Could not retrieve file A: {e}"))?;
+                let right_obj = backend.get_instance_object(
+                    &right.study_uid,
+                    &right.series_uid,
+                    &right.sop_uid,
+                    &right.sop_class_uid,
+                ).map_err(|e| format!("Could not retrieve file B: {e}"))?;
+                Ok((left.label, left_obj, right.label, right_obj))
+            })();
+            let _ = tx.send(TaskResult::DiffViewerReady { tab_idx, result });
             ctx.request_repaint();
         });
 
-        self.status = format!("Preparing diff: {} vs {}", left.label, right.label);
+        self.status = status_label;
     }
 
     pub(super) fn sop_uid_or_path(path: &std::path::Path) -> String {

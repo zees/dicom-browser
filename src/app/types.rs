@@ -2,7 +2,7 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::volume::{ImageVolume, RawFrame, RtStructure};
+use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtStructure};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
@@ -107,17 +107,20 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         structures: Vec<RtStructure>,
     },
+    /// RT Dose pixel grid decoded and ready to display as a dose-wash overlay.
+    DoseOverlayReady {
+        tab_idx: usize,
+        overlay: Box<OverlayLayer>,
+    },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {
         sop_uid: String,
         result: Result<(Vec<InstanceReference>, Vec<InstanceReference>), BackendError>,
     },
-    /// Two DICOM files are ready to load into the diff viewer.
+    /// Two DICOM objects are ready to load into the diff viewer.
     DiffViewerReady {
         tab_idx: usize,
-        left_path: std::path::PathBuf,
-        right_path: std::path::PathBuf,
-        result: Result<(), String>,
+        result: Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>,
     },
     /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
     /// The primary series is loaded via the standard MPR pipeline; the secondary
@@ -149,6 +152,19 @@ pub(super) enum TaskResult {
     /// Intermediate status message while loading.
     RegViewerStatus {
         tab_idx: usize,
+        message: String,
+    },
+    /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
+    /// Phase 2 (RT Dose) continues in the same background thread.
+    RtBundlesPhase1 {
+        bundles: Vec<RtBundle>,
+    },
+    /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
+    RtBundlesPhase2 {
+        bundles: Vec<RtBundle>,
+    },
+    /// RT bundle query failed unrecoverably (e.g. all series queries failed).
+    RtBundlesError {
         message: String,
     },
 }

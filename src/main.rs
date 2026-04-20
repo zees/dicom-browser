@@ -5,7 +5,7 @@ mod backend;
 pub mod config;
 pub mod dicomhelper;
 mod ui;
-pub mod volume;
+pub mod model;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::Path;

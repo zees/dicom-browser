@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::model::RtBundlePhase;
 use crate::ui::diff_viewer::DicomDiffViewer;
 
 use super::DicomBrowserApp;
@@ -242,6 +243,14 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::DoseOverlayReady { tab_idx, overlay } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.overlays.push(*overlay);
+                        }
+                    }
+                    self.status = "Dose overlay ready".to_owned();
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)
@@ -311,12 +320,7 @@ impl DicomBrowserApp {
                     self.status = message;
                     let _ = tab_idx;
                 }
-                TaskResult::DiffViewerReady {
-                    tab_idx,
-                    left_path,
-                    right_path,
-                    result,
-                } => {
+                TaskResult::DiffViewerReady { tab_idx, result } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Diff {
                             viewer,
@@ -326,7 +330,7 @@ impl DicomBrowserApp {
                         } = &mut tab.content
                         {
                             match result {
-                                Ok(()) => match DicomDiffViewer::from_files(&left_path, &right_path) {
+                                Ok((ll, lo, rl, ro)) => match DicomDiffViewer::from_objects(ll, lo, rl, ro) {
                                     Ok(diff) => {
                                         *viewer = Some(diff);
                                         *loading = false;
@@ -352,6 +356,26 @@ impl DicomBrowserApp {
                             }
                         }
                     }
+                }
+                TaskResult::RtBundlesPhase1 { bundles } => {
+                    if let Some(state) = self.rt_bundle_state.as_mut() {
+                        state.bundles = bundles;
+                        state.phase = RtBundlePhase::Phase2InProgress;
+                    }
+                }
+                TaskResult::RtBundlesPhase2 { bundles } => {
+                    if let Some(state) = self.rt_bundle_state.as_mut() {
+                        let count = bundles.len();
+                        state.bundles = bundles;
+                        state.phase = RtBundlePhase::Complete;
+                        self.status = format!("RT data loaded: {count} bundle(s)");
+                    }
+                }
+                TaskResult::RtBundlesError { message } => {
+                    if let Some(state) = self.rt_bundle_state.as_mut() {
+                        state.phase = RtBundlePhase::Error(message.clone());
+                    }
+                    self.status = format!("RT data error: {message}");
                 }
             }
         }
@@ -411,7 +435,7 @@ impl DicomBrowserApp {
                             // IPP is missing.
                             let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
                             combined.sort_by(|(fa, oa), (fb, ob)| {
-                                use crate::volume::RawFrame;
+                                use crate::model::RawFrame;
                                 let ta = match fa {
                                     RawFrame::Gray { image_position: Some(p), .. } =>
                                         Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
@@ -433,7 +457,7 @@ impl DicomBrowserApp {
                             // Extract origin IPP from the first spatially-sorted frame so the
                             // primary volume's patient-coordinate math works for the REG overlay.
                             let origin = sorted.first().and_then(|f| {
-                                if let crate::volume::RawFrame::Gray { image_position: Some(p), .. } = f {
+                                if let crate::model::RawFrame::Gray { image_position: Some(p), .. } = f {
                                     Some(*p)
                                 } else {
                                     None
@@ -444,7 +468,7 @@ impl DicomBrowserApp {
                             let step       = (total / 50).max(1);
                             let tx_prog    = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
                             let ctx_prog   = ctx.clone();
-                            let volume = crate::volume::ImageVolume::build(
+                            let volume = crate::model::ImageVolume::build(
                                 &sorted,
                                 spacing_mm,
                                 origin,

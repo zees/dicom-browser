@@ -2,7 +2,8 @@ use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::backend::{DicomAttribute, Patient};
-use crate::ui::tree_view::{SelectionLevel, TreeSelection};
+use crate::model::RtBundleState;
+use crate::ui::tree_view::{SelectionLevel, TreeAction, TreeSelection};
 
 const TAG_MAX_CHARS: usize = 28;
 const NAME_MAX_CHARS: usize = 48;
@@ -19,7 +20,8 @@ pub enum StructureViewContent {
     /// DICOM Query/Retrieve attributes for the selected tree node, plus C-FIND search.
     #[default]
     QueryAttributes,
-    // future: RtBundles,
+    /// RT treatment bundle overview (RT Plan + RT Struct + RT Dose groupings).
+    RtBundles,
 }
 
 /// Context passed from the app for the Query Attributes content type.
@@ -39,20 +41,26 @@ pub struct QueryAttributesSearch<'a> {
 /// Render the Structure View panel.
 ///
 /// Dispatches to a content-specific renderer based on `content`.
-/// Returns `true` when the user pressed the Search button (for `QueryAttributes` content:
-/// caller should start a new search using the current `search.text`).
+///
+/// Return value semantics differ by content type:
+/// - `QueryAttributes`: returns `true` when the user pressed Search or Clear.
+/// - `RtBundles`: returns `true` when the user clicks the "← Back" button.
 pub fn show_structure_view(
     ui: &mut Ui,
     content: &StructureViewContent,
     patients: &[Patient],
     selection: &TreeSelection,
     search: &mut QueryAttributesSearch,
+    rt_bundle_state: Option<&RtBundleState>,
+    rt_bundle_actions: &mut Vec<TreeAction>,
 ) -> bool {
     match content {
         StructureViewContent::QueryAttributes => {
             show_query_attributes(ui, patients, selection, search)
         }
-        // future: StructureViewContent::RtBundles => show_rt_bundles(ui, ...),
+        StructureViewContent::RtBundles => {
+            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions)
+        }
     }
 }
 

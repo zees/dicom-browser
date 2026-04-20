@@ -4,6 +4,7 @@ pub mod connection_settings_dialog;
 pub mod attribute_editor;
 pub mod diff_viewer;
 pub mod mpr_viewer;
+pub mod rt_bundle_viewer;
 pub mod structure_view;
 pub mod sr_viewer;
 pub mod trans_move_dialog;

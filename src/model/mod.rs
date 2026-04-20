@@ -2,6 +2,7 @@ pub mod cursor;
 pub mod image_volume;
 pub mod overlay;
 pub mod raw_frame;
+pub mod rt_bundle;
 pub mod structures;
 pub mod windowing;
 
@@ -10,6 +11,7 @@ pub use cursor::Cursor3D;
 pub use image_volume::ImageVolume;
 pub use overlay::{Colormap, OverlayLayer};
 pub use raw_frame::RawFrame;
+pub use rt_bundle::{RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo};
 pub use structures::{
 	ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
 };
