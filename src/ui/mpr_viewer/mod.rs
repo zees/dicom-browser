@@ -19,7 +19,7 @@ use types::{
     DEFER_LARGE_ROI_VOXEL_THRESHOLD,
 };
 use slice_extraction::{
-    dose_sample_trilinear, extract_slice_image, fit_scale_phys, in_plane_cursor_mm,
+    extract_slice_image, fit_scale_phys, in_plane_cursor_mm,
     plane_phys_size, DoseOverlayParams, RegOverlayParams,
 };
 use structure_cache::{
