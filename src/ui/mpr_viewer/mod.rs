@@ -521,6 +521,7 @@ impl MprViewer {
                     alpha:         o.alpha,
                     display_range: o.display_range,
                     colormap:      o.colormap,
+                    dose_stops:    Arc::new(o.dose_stops.clone()),
                 });
             let dose_arc: Arc<Option<DoseOverlayParams>> = Arc::new(dose_snapshot);
 
@@ -922,6 +923,68 @@ impl MprViewer {
                         }
                     });
                 child.separator();
+            }
+
+            // ── Dose wash controls ────────────────────────────────────────────
+            if !self.overlays.is_empty() {
+                let mut dose_dirty = false;
+                child.separator();
+                let header_resp = egui::CollapsingHeader::new(
+                    RichText::new("Dose wash").small().color(Color32::from_gray(180))
+                )
+                .default_open(true)
+                .show(&mut child, |ui| {
+                    if let Some(ov) = self.overlays.iter_mut().find(|o| o.visible) {
+                        let max_gy = ov.display_range.1;
+
+                        // Min dose field.
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Min dose").small());
+                            if ui.add(
+                                egui::DragValue::new(&mut ov.display_range.0)
+                                    .speed(0.1)
+                                    .suffix(" Gy")
+                                    .range(0.0..=max_gy),
+                            ).changed() {
+                                dose_dirty = true;
+                            }
+                        });
+
+                        // Colour-stop table (reversed: highest dose first).
+                        egui::Grid::new("dose_stops_grid")
+                            .num_columns(2)
+                            .spacing([6.0, 2.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Dose (Gy)").small().color(Color32::from_gray(110)));
+                                ui.label(RichText::new("Colour").small().color(Color32::from_gray(110)));
+                                ui.end_row();
+
+                                for stop in ov.dose_stops.iter_mut().rev() {
+                                    if ui.add(
+                                        egui::DragValue::new(&mut stop.dose_gy)
+                                            .speed(0.1)
+                                            .suffix(" Gy")
+                                            .range(0.0..=max_gy),
+                                    ).changed() {
+                                        dose_dirty = true;
+                                    }
+                                    if egui::color_picker::color_edit_button_srgba(
+                                        ui,
+                                        &mut stop.color,
+                                        egui::color_picker::Alpha::Opaque,
+                                    ).changed() {
+                                        dose_dirty = true;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+                let _ = header_resp;
+                if dose_dirty {
+                    dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
+                }
             }
 
             // ── Registration overlay controls ─────────────────────────────────

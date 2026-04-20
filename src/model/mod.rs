@@ -9,7 +9,7 @@ pub mod windowing;
 // Convenient re-exports used throughout the crate.
 pub use cursor::Cursor3D;
 pub use image_volume::ImageVolume;
-pub use overlay::{Colormap, OverlayLayer};
+pub use overlay::{Colormap, DoseColorStop, OverlayLayer};
 pub use raw_frame::RawFrame;
 pub use rt_bundle::{RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo};
 pub use structures::{

@@ -4,7 +4,9 @@ use dicom_core::Tag;
 use ndarray::Array3;
 
 use crate::backend::DicomBackend;
-use crate::model::{Colormap, ImageVolume, OverlayLayer};
+use crate::model::{Colormap, DoseColorStop, ImageVolume, OverlayLayer};
+
+use egui::Color32;
 
 use super::types::TaskResult;
 
@@ -40,7 +42,9 @@ pub(super) fn load_dose_overlay(
 ) {
     match decode_dose(&backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid) {
         Ok((volume, iop, max_dose, label)) => {
-            let display_range = (0.0_f32, max_dose.max(1.0));
+            let max = max_dose.max(1.0);
+            let display_range = (0.1 * max, max);
+            let dose_stops = default_dose_stops(max);
             let overlay = Box::new(OverlayLayer {
                 label,
                 volume: Arc::new(volume),
@@ -49,6 +53,7 @@ pub(super) fn load_dose_overlay(
                 alpha:         0.7,
                 display_range,
                 visible:       true,
+                dose_stops,
             });
             let _ = tx.send(TaskResult::DoseOverlayReady { tab_idx, overlay });
         }
@@ -94,6 +99,22 @@ pub(super) fn load_dose_as_primary(
         }
     }
     ctx.request_repaint();
+}
+
+// ── Dose stop defaults ────────────────────────────────────────────────────────
+
+fn default_dose_stops(max_gy: f32) -> Vec<DoseColorStop> {
+    [
+        (0.10, Color32::from_rgb(  0,   0, 139)),  // dark blue
+        (0.28, Color32::from_rgb(  0, 128,   0)),  // dark green
+        (0.46, Color32::from_rgb(144, 238, 144)),  // light green
+        (0.64, Color32::from_rgb(255, 255,   0)),  // yellow
+        (0.82, Color32::from_rgb(255, 140,   0)),  // orange
+        (1.00, Color32::from_rgb(139,   0,   0)),  // dark red
+    ]
+    .iter()
+    .map(|&(frac, color)| DoseColorStop { dose_gy: frac * max_gy, color })
+    .collect()
 }
 
 // ── Internal decoder ──────────────────────────────────────────────────────────
