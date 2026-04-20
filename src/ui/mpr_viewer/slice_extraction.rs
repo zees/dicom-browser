@@ -211,6 +211,29 @@ fn extract_slice_image_overlay(
 
 // ── Dose-wash compositing ─────────────────────────────────────────────────────
 
+/// Sampling quality used when compositing the dose overlay onto a slice image.
+///
+/// `NearestNeighbor` is used for interactive display (1 lookup per pixel).
+/// `Trilinear` is reserved for point measurements where accuracy matters.
+#[derive(Clone, Copy)]
+pub(super) enum DoseSamplingMode {
+    NearestNeighbor,
+    Trilinear,
+}
+
+/// Nearest-neighbor sample of the dose volume at a continuous voxel position.
+#[inline]
+pub(super) fn dose_sample_nearest(vol: &ImageVolume, zf: f32, rf: f32, cf: f32) -> f32 {
+    let z = zf.round() as isize;
+    let r = rf.round() as isize;
+    let c = cf.round() as isize;
+    let nz = vol.n_slices() as isize;
+    let nr = vol.rows()    as isize;
+    let nc = vol.cols()    as isize;
+    if z < 0 || z >= nz || r < 0 || r >= nr || c < 0 || c >= nc { return 0.0; }
+    vol.axial_slice(z as usize)[[r as usize, c as usize]]
+}
+
 /// Trilinear sample of the dose volume at a continuous voxel position.
 pub(super) fn dose_sample_trilinear(vol: &ImageVolume, zf: f32, rf: f32, cf: f32) -> f32 {
     let nz = vol.n_slices() as isize;
@@ -261,7 +284,7 @@ fn blend_dose_pixel(primary: egui::Color32, dose_color: egui::Color32) -> egui::
 /// For every pixel the function:
 /// 1. Maps primary voxel coordinates → patient space (via primary IOP + origin)
 /// 2. Maps patient space → dose voxel coordinates (via dose IOP + origin + spacing)
-/// 3. Trilinearly samples the dose volume
+/// 3. Samples the dose volume (nearest-neighbor or trilinear depending on `mode`)
 /// 4. Maps the sampled value through the colormap and alpha-blends over the pixel
 ///
 /// The compositing runs via `rayon::par_iter_mut` so it overlaps with whatever
@@ -273,6 +296,7 @@ pub(super) fn composite_dose_overlay(
     cursor:      Cursor3D,
     plane:       Plane,
     dose:        &DoseOverlayParams,
+    mode:        DoseSamplingMode,
 ) {
     let cols = image.size[0];
     let _rows = image.size[1];
@@ -325,18 +349,23 @@ pub(super) fn composite_dose_overlay(
         let dr = dot3(off, d_row_dir) / d_dy;
         let dz_f = dot3(off, d_normal)  / d_dz;
 
-        // Sample only if within dose grid bounds (with 1-voxel margin for trilinear).
+        // Sample only if within dose grid bounds.
+        // Trilinear needs a 1-voxel margin for its z1/r1/c1 neighbours; nearest does not.
         let nz = dose.volume.n_slices() as f32;
         let nr = dose.volume.rows()    as f32;
         let nc = dose.volume.cols()    as f32;
-        if dz_f < 0.0 || dz_f >= nz - 1.0
-            || dr < 0.0 || dr >= nr - 1.0
-            || dc < 0.0 || dc >= nc - 1.0
+        let margin = match mode { DoseSamplingMode::Trilinear => 1.0, DoseSamplingMode::NearestNeighbor => 0.0 };
+        if dz_f < 0.0 || dz_f >= nz - margin
+            || dr < 0.0 || dr >= nr - margin
+            || dc < 0.0 || dc >= nc - margin
         {
             return;
         }
 
-        let val = dose_sample_trilinear(&dose.volume, dz_f, dr, dc);
+        let val = match mode {
+            DoseSamplingMode::NearestNeighbor => dose_sample_nearest(&dose.volume, dz_f, dr, dc),
+            DoseSamplingMode::Trilinear       => dose_sample_trilinear(&dose.volume, dz_f, dr, dc),
+        };
 
         // Pixels below the minimum display threshold are transparent.
         if val < d_min { return; }
@@ -404,6 +433,7 @@ pub(super) fn extract_slice_image(
     plane: Plane,
     wc: f64,
     ww: f64,
+    zoom: f32,
     reg_overlay:  Option<&RegOverlayParams>,
     dose_overlay: Option<&DoseOverlayParams>,
 ) -> egui::ColorImage {
@@ -433,8 +463,15 @@ pub(super) fn extract_slice_image(
     };
 
     // Dose-wash: alpha-blend over the already-composited image in parallel.
+    // Use nearest-neighbor when zoomed out (≤1×) or at normal zoom for interactive speed;
+    // switch to trilinear when zoomed in so the wash stays smooth at large magnifications.
     if let Some(dose) = dose_overlay {
-        composite_dose_overlay(&mut img, vol, primary_iop, cursor, plane, dose);
+        let mode = if zoom > 1.0 {
+            DoseSamplingMode::Trilinear
+        } else {
+            DoseSamplingMode::NearestNeighbor
+        };
+        composite_dose_overlay(&mut img, vol, primary_iop, cursor, plane, dose, mode);
     }
 
     img

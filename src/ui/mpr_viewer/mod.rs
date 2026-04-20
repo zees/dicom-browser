@@ -524,6 +524,7 @@ impl MprViewer {
                     dose_stops:    Arc::new(o.dose_stops.clone()),
                 });
             let dose_arc: Arc<Option<DoseOverlayParams>> = Arc::new(dose_snapshot);
+            let zoom = self.zoom;
 
             let mut any_pending = false;
             for (i, vp) in self.viewports.iter_mut().enumerate() {
@@ -553,6 +554,7 @@ impl MprViewer {
                                 plane,
                                 wc,
                                 ww,
+                                zoom,
                                 ov_arc.as_ref().as_ref(),
                                 dose_arc.as_ref().as_ref(),
                             );
