@@ -114,6 +114,30 @@ pub enum TreeAction {
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
+    /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
+    ViewRtStructureSetFromBundle {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
+    /// User clicked "View" on a bundle whose primary component is an RT Plan.
+    ViewRtPlan {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
+    /// User clicked "View" on a bundle whose primary component is an RT Dose.
+    ViewRtDose {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),

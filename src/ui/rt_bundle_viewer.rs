@@ -1,6 +1,7 @@
 use egui::{Color32, RichText, Ui};
 
 use crate::model::{RtBundlePhase, RtBundleState, RtBundle};
+use crate::ui::tree_view::TreeAction;
 
 // Accent colour matching the rest of the Structure View.
 const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
@@ -11,7 +12,7 @@ const GRAY: Color32 = Color32::from_gray(140);
 ///
 /// Returns `true` when the user clicks the "<- Back" button (caller should
 /// switch back to `StructureViewContent::QueryAttributes`).
-pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>) -> bool {
+pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut Vec<TreeAction>) -> bool {
     let mut back_clicked = false;
 
     // ── Header ──────────────────────────────────────────────────────────────
@@ -83,7 +84,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>) -> bool {
             .id_salt("rt_bundle_scroll")
             .show(ui, |ui| {
                 for (idx, bundle) in state.bundles.iter().enumerate() {
-                    show_bundle(ui, bundle, idx, phase2_pending);
+                    show_bundle(ui, bundle, idx, phase2_pending, state.pi, actions);
                     ui.add_space(4.0);
                 }
 
@@ -110,7 +111,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>) -> bool {
 // Per-bundle rendering
 // ---------------------------------------------------------------------------
 
-fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool) {
+fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool, pi: usize, actions: &mut Vec<TreeAction>) {
     let has_all_three =
         bundle.plan.is_some() && bundle.structure_set.is_some() && !bundle.doses.is_empty();
 
@@ -121,10 +122,50 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool)
         RichText::new(bundle.label.clone()).strong()
     };
 
-    egui::CollapsingHeader::new(title_rich)
-        .id_salt(("rt_bundle", idx))
-        .default_open(true)
-        .show(ui, |ui| {
+    // Determine the view action following DICOM reference priority:
+    // RT Dose → RT Plan → RT Structure Set.
+    let view_action: Option<TreeAction> = if let Some(dose) = bundle.doses.first() {
+        Some(TreeAction::ViewRtDose {
+            pi,
+            study_uid: dose.study_uid.clone(),
+            series_uid: dose.series_uid.clone(),
+            sop_uid: dose.sop_uid.clone(),
+            sop_class_uid: dose.sop_class_uid.clone(),
+        })
+    } else if let Some(plan) = &bundle.plan {
+        Some(TreeAction::ViewRtPlan {
+            pi,
+            study_uid: plan.study_uid.clone(),
+            series_uid: plan.series_uid.clone(),
+            sop_uid: plan.sop_uid.clone(),
+            sop_class_uid: plan.sop_class_uid.clone(),
+        })
+    } else if let Some(ss) = &bundle.structure_set {
+        Some(TreeAction::ViewRtStructureSetFromBundle {
+            pi,
+            study_uid: ss.study_uid.clone(),
+            series_uid: ss.series_uid.clone(),
+            sop_uid: ss.sop_uid.clone(),
+            sop_class_uid: ss.sop_class_uid.clone(),
+        })
+    } else {
+        None
+    };
+
+    let id = ui.make_persistent_id(("rt_bundle", idx));
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    state
+        .show_header(ui, |ui| {
+            ui.strong(title_rich);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(action) = view_action {
+                    if ui.add_enabled(!phase2_pending, egui::Button::new("View").small()).clicked() {
+                        actions.push(action);
+                    }
+                }
+            });
+        })
+        .body(|ui| {
             // ── RT Plan ───────────────────────────────────────────────────
             if let Some(plan) = &bundle.plan {
                 ui.horizontal_wrapped(|ui| {

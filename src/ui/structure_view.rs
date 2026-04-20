@@ -3,7 +3,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::backend::{DicomAttribute, Patient};
 use crate::model::RtBundleState;
-use crate::ui::tree_view::{SelectionLevel, TreeSelection};
+use crate::ui::tree_view::{SelectionLevel, TreeAction, TreeSelection};
 
 const TAG_MAX_CHARS: usize = 28;
 const NAME_MAX_CHARS: usize = 48;
@@ -52,13 +52,14 @@ pub fn show_structure_view(
     selection: &TreeSelection,
     search: &mut QueryAttributesSearch,
     rt_bundle_state: Option<&RtBundleState>,
+    rt_bundle_actions: &mut Vec<TreeAction>,
 ) -> bool {
     match content {
         StructureViewContent::QueryAttributes => {
             show_query_attributes(ui, patients, selection, search)
         }
         StructureViewContent::RtBundles => {
-            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state)
+            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions)
         }
     }
 }

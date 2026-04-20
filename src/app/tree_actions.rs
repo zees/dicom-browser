@@ -439,6 +439,74 @@ impl DicomBrowserApp {
                         );
                     });
                 }
+                TreeAction::ViewRtStructureSetFromBundle {
+                    pi,
+                    study_uid: rtstruct_study_uid,
+                    series_uid: rtstruct_series_uid,
+                    sop_uid: rtstruct_sop_uid,
+                    sop_class_uid: rtstruct_sop_class_uid,
+                } => {
+                    let Some(_backend) = self.backend.as_ref() else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let patient = &self.patients[pi];
+
+                    let tab_series_uid = format!("RTSTRUCT:{rtstruct_sop_uid}");
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_viewer = true;
+                        continue;
+                    }
+
+                    let mut viewer = MprViewer::new(128.0, 256.0);
+                    viewer.patient_name = patient.patient_name.clone();
+                    viewer.patient_id   = patient.patient_id.clone();
+                    viewer.birth_date   = patient.birth_date.clone();
+                    viewer.sex          = patient.sex.clone();
+
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: "RTSTRUCT".to_owned(),
+                        content: TabContent::Mpr {
+                            series_uid: tab_series_uid,
+                            viewer,
+                            loading: true,
+                            total_frames: 0,
+                            retrieved_instances: 0,
+                            total_instances: 0,
+                            reg_sop_uid: None,
+                        },
+                    });
+
+                    self.active_tab = tab_idx;
+                    self.show_viewer = true;
+
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    std::thread::spawn(move || {
+                        load_rtstruct_into_mpr(
+                            backend,
+                            rtstruct_study_uid,
+                            rtstruct_series_uid,
+                            rtstruct_sop_uid,
+                            rtstruct_sop_class_uid,
+                            tab_idx,
+                            tx,
+                            ctx,
+                        );
+                    });
+                }
+                TreeAction::ViewRtPlan { .. } => {
+                    // TODO: implement RT Plan viewer
+                }
+                TreeAction::ViewRtDose { .. } => {
+                    // TODO: implement RT Dose viewer
+                }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
                     let Some(_backend) = self.backend.as_ref() else {
                         self.status = "No active backend".to_owned();
@@ -533,6 +601,7 @@ impl DicomBrowserApp {
                         bundles: vec![],
                         phase: RtBundlePhase::Phase1InProgress,
                         scope_label,
+                        pi,
                     });
                     self.structure_view_content = StructureViewContent::RtBundles;
                     self.show_structure_view = true;

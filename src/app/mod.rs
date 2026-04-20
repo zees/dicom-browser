@@ -366,6 +366,7 @@ impl eframe::App for DicomBrowserApp {
                         pending: self.search.pending,
                         total: self.search.total,
                     };
+                    let mut rt_bundle_actions = Vec::new();
                     let panel_action = structure_view::show_structure_view(
                         ui,
                         &self.structure_view_content,
@@ -373,6 +374,7 @@ impl eframe::App for DicomBrowserApp {
                         &self.selection,
                         &mut search_ctx,
                         self.rt_bundle_state.as_ref(),
+                        &mut rt_bundle_actions,
                     );
                     match self.structure_view_content {
                         StructureViewContent::QueryAttributes => {
@@ -395,6 +397,9 @@ impl eframe::App for DicomBrowserApp {
                                 self.rt_bundle_state = None;
                             }
                         }
+                    }
+                    if !rt_bundle_actions.is_empty() {
+                        self.handle_tree_actions(rt_bundle_actions, ui);
                     }
                 });
         }

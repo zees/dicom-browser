@@ -101,4 +101,6 @@ pub struct RtBundleState {
     pub phase: RtBundlePhase,
     /// Human-readable description of the query scope, shown in the panel header.
     pub scope_label: String,
+    /// Index into `DicomBrowserApp::patients` for the patient that owns these bundles.
+    pub pi: usize,
 }
