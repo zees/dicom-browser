@@ -10,9 +10,22 @@ use egui::Rect;
 use rayon::prelude::*;
 
 use crate::model::{windowing::hu_slice_to_color_image, Cursor3D, ImageVolume};
+use crate::model::overlay::Colormap;
 
 use super::geometry::{cross3, dot3};
 use super::types::Plane;
+
+// ── Dose overlay parameters ───────────────────────────────────────────────────
+
+/// Parameters for per-pixel dose-wash compositing.
+/// Built from an `OverlayLayer` each render frame; all fields must be `Send`.
+pub(super) struct DoseOverlayParams {
+    pub(super) volume:        Arc<ImageVolume>,
+    pub(super) iop:           [f32; 6],
+    pub(super) alpha:         f32,
+    pub(super) display_range: (f32, f32),
+    pub(super) colormap:      Colormap,
+}
 
 // ── Registration overlay parameters ─────────────────────────────────────────
 
@@ -192,9 +205,150 @@ fn extract_slice_image_overlay(
     }
 }
 
+// ── Dose-wash compositing ─────────────────────────────────────────────────────
+
+/// Trilinear sample of the dose volume at a continuous voxel position.
+pub(super) fn dose_sample_trilinear(vol: &ImageVolume, zf: f32, rf: f32, cf: f32) -> f32 {
+    let nz = vol.n_slices() as isize;
+    let nr = vol.rows()    as isize;
+    let nc = vol.cols()    as isize;
+
+    let z0 = zf.floor() as isize; let z1 = z0 + 1;
+    let r0 = rf.floor() as isize; let r1 = r0 + 1;
+    let c0 = cf.floor() as isize; let c1 = c0 + 1;
+
+    let tz = (zf - zf.floor()) as f32;
+    let tr = (rf - rf.floor()) as f32;
+    let tc = (cf - cf.floor()) as f32;
+
+    let s = |z: isize, r: isize, c: isize| -> f32 {
+        if z < 0 || z >= nz || r < 0 || r >= nr || c < 0 || c >= nc { return 0.0; }
+        vol.axial_slice(z as usize)[[r as usize, c as usize]]
+    };
+
+    let c00 = s(z0,r0,c0)*(1.0-tc) + s(z0,r0,c1)*tc;
+    let c10 = s(z0,r1,c0)*(1.0-tc) + s(z0,r1,c1)*tc;
+    let c01 = s(z1,r0,c0)*(1.0-tc) + s(z1,r0,c1)*tc;
+    let c11 = s(z1,r1,c0)*(1.0-tc) + s(z1,r1,c1)*tc;
+
+    let c0_ = c00*(1.0-tr) + c10*tr;
+    let c1_ = c01*(1.0-tr) + c11*tr;
+
+    c0_*(1.0-tz) + c1_*tz
+}
+
+/// Alpha-blend a dose-wash colormap colour over an existing RGBA pixel.
+///
+/// `primary_color` is RGB (each component in `[0, 255]`).
+/// Returns the composited `Color32`.
+#[inline]
+fn blend_dose_pixel(primary: egui::Color32, dose_color: egui::Color32) -> egui::Color32 {
+    let a  = dose_color.a() as f32 / 255.0;
+    let ia = 1.0 - a;
+    egui::Color32::from_rgb(
+        (primary.r() as f32 * ia + dose_color.r() as f32 * a) as u8,
+        (primary.g() as f32 * ia + dose_color.g() as f32 * a) as u8,
+        (primary.b() as f32 * ia + dose_color.b() as f32 * a) as u8,
+    )
+}
+
+/// Composite a dose-wash overlay onto an already-computed `ColorImage` in parallel.
+///
+/// For every pixel the function:
+/// 1. Maps primary voxel coordinates → patient space (via primary IOP + origin)
+/// 2. Maps patient space → dose voxel coordinates (via dose IOP + origin + spacing)
+/// 3. Trilinearly samples the dose volume
+/// 4. Maps the sampled value through the colormap and alpha-blends over the pixel
+///
+/// The compositing runs via `rayon::par_iter_mut` so it overlaps with whatever
+/// else is in the rayon thread pool (e.g. structure cache building).
+pub(super) fn composite_dose_overlay(
+    image:       &mut egui::ColorImage,
+    primary_vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    cursor:      Cursor3D,
+    plane:       Plane,
+    dose:        &DoseOverlayParams,
+) {
+    let cols = image.size[0];
+    let _rows = image.size[1];
+
+    // Primary geometry.
+    let (dz, dy, dx)  = primary_vol.spacing;
+    let p_origin      = primary_vol.origin;
+    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
+    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
+    let normal  = cross3(col_dir, row_dir);
+
+    // Dose geometry.
+    let d_iop     = dose.iop;
+    let d_col_dir = [d_iop[0], d_iop[1], d_iop[2]];
+    let d_row_dir = [d_iop[3], d_iop[4], d_iop[5]];
+    let d_normal  = cross3(d_col_dir, d_row_dir);
+    let (d_dz, d_dy, d_dx) = dose.volume.spacing;
+    let d_origin  = dose.volume.origin;
+
+    let (d_min, d_max) = dose.display_range;
+    let d_range = (d_max - d_min).max(1e-6);
+    let alpha   = dose.alpha;
+    let colormap = dose.colormap;
+
+    image.pixels.par_iter_mut().enumerate().for_each(|(idx, pixel)| {
+        let sr = idx / cols;
+        let sc = idx % cols;
+
+        // Primary voxel indices for this screen pixel.
+        let (xv, yv, zv): (usize, usize, usize) = match plane {
+            Plane::Axial    => (sc, sr, cursor.axial_index()),
+            Plane::Coronal  => (sc, cursor.coronal_index(), sr),
+            Plane::Sagittal => (cursor.sagittal_index(), sc, sr),
+        };
+
+        // Primary voxel → patient coordinates.
+        let px = p_origin[0] + xv as f32 * dx * col_dir[0]
+                              + yv as f32 * dy * row_dir[0]
+                              + zv as f32 * dz * normal[0];
+        let py = p_origin[1] + xv as f32 * dx * col_dir[1]
+                              + yv as f32 * dy * row_dir[1]
+                              + zv as f32 * dz * normal[1];
+        let pz = p_origin[2] + xv as f32 * dx * col_dir[2]
+                              + yv as f32 * dy * row_dir[2]
+                              + zv as f32 * dz * normal[2];
+
+        // Patient coordinates → dose voxel indices.
+        let off = [px - d_origin[0], py - d_origin[1], pz - d_origin[2]];
+        let dc = dot3(off, d_col_dir) / d_dx;
+        let dr = dot3(off, d_row_dir) / d_dy;
+        let dz_f = dot3(off, d_normal)  / d_dz;
+
+        // Sample only if within dose grid bounds (with 1-voxel margin for trilinear).
+        let nz = dose.volume.n_slices() as f32;
+        let nr = dose.volume.rows()    as f32;
+        let nc = dose.volume.cols()    as f32;
+        if dz_f < 0.0 || dz_f >= nz - 1.0
+            || dr < 0.0 || dr >= nr - 1.0
+            || dc < 0.0 || dc >= nc - 1.0
+        {
+            return;
+        }
+
+        let val = dose_sample_trilinear(&dose.volume, dz_f, dr, dc);
+        let t   = ((val - d_min) / d_range).clamp(0.0, 1.0);
+        let color = colormap.map(t, alpha);
+
+        if color.a() == 0 { return; }
+
+        *pixel = blend_dose_pixel(*pixel, color);
+    });
+}
+
 // ── Public slice extraction API ──────────────────────────────────────────────
 
 /// Extract the appropriate 2-D slice from the volume and apply W/L windowing.
+///
+/// If `reg_overlay` is present the slice is composited blue+amber (registration).
+/// If `dose_overlay` is present the dose-wash is alpha-blended on top afterwards.
+/// Both overlays may be active simultaneously.
 pub(super) fn extract_slice_image(
     vol: &ImageVolume,
     primary_iop: [f32; 6],
@@ -202,31 +356,40 @@ pub(super) fn extract_slice_image(
     plane: Plane,
     wc: f64,
     ww: f64,
-    overlay: Option<&RegOverlayParams>,
+    reg_overlay:  Option<&RegOverlayParams>,
+    dose_overlay: Option<&DoseOverlayParams>,
 ) -> egui::ColorImage {
-    if let Some(ov) = overlay {
-        return extract_slice_image_overlay(vol, primary_iop, cursor, plane, wc, ww, ov);
+    let mut img = if let Some(ov) = reg_overlay {
+        extract_slice_image_overlay(vol, primary_iop, cursor, plane, wc, ww, ov)
+    } else {
+        match plane {
+            Plane::Axial => {
+                let slice = vol.axial_slice(cursor.axial_index());
+                let rows  = slice.shape()[0];
+                let cols  = slice.shape()[1];
+                hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
+            }
+            Plane::Coronal => {
+                let slice = vol.coronal_slice(cursor.coronal_index());
+                let rows  = slice.shape()[0];
+                let cols  = slice.shape()[1];
+                hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
+            }
+            Plane::Sagittal => {
+                let slice = vol.sagittal_slice(cursor.sagittal_index());
+                let rows  = slice.shape()[0];
+                let cols  = slice.shape()[1];
+                hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
+            }
+        }
+    };
+
+    // Dose-wash: alpha-blend over the already-composited image in parallel.
+    if let Some(dose) = dose_overlay {
+        composite_dose_overlay(&mut img, vol, primary_iop, cursor, plane, dose);
     }
-    match plane {
-        Plane::Axial => {
-            let slice = vol.axial_slice(cursor.axial_index());
-            let rows  = slice.shape()[0];
-            let cols  = slice.shape()[1];
-            hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
-        }
-        Plane::Coronal => {
-            let slice = vol.coronal_slice(cursor.coronal_index());
-            let rows  = slice.shape()[0];
-            let cols  = slice.shape()[1];
-            hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
-        }
-        Plane::Sagittal => {
-            let slice = vol.sagittal_slice(cursor.sagittal_index());
-            let rows  = slice.shape()[0];
-            let cols  = slice.shape()[1];
-            hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
-        }
-    }
+
+    img
 }
 
 /// Physical size of a plane's image in mm: `(width_mm, height_mm)`.

@@ -6,6 +6,7 @@ use egui::{Color32, RichText};
 use rfd::FileDialog;
 
 mod diff;
+mod dose_worker;
 mod local_files;
 mod navigation;
 mod reg_worker;

@@ -125,12 +125,17 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
     // Determine the view action following DICOM reference priority:
     // RT Dose → RT Plan → RT Structure Set.
     let view_action: Option<TreeAction> = if let Some(dose) = bundle.doses.first() {
+        let ss = bundle.structure_set.as_ref();
         Some(TreeAction::ViewRtDose {
             pi,
-            study_uid: dose.study_uid.clone(),
-            series_uid: dose.series_uid.clone(),
-            sop_uid: dose.sop_uid.clone(),
+            study_uid:    dose.study_uid.clone(),
+            series_uid:   dose.series_uid.clone(),
+            sop_uid:      dose.sop_uid.clone(),
             sop_class_uid: dose.sop_class_uid.clone(),
+            rtstruct_study_uid:    ss.map(|s| s.study_uid.clone()),
+            rtstruct_series_uid:   ss.map(|s| s.series_uid.clone()),
+            rtstruct_sop_uid:      ss.map(|s| s.sop_uid.clone()),
+            rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
         })
     } else if let Some(plan) = &bundle.plan {
         Some(TreeAction::ViewRtPlan {

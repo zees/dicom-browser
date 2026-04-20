@@ -19,7 +19,8 @@ use types::{
     DEFER_LARGE_ROI_VOXEL_THRESHOLD,
 };
 use slice_extraction::{
-    extract_slice_image, fit_scale_phys, in_plane_cursor_mm, plane_phys_size, RegOverlayParams,
+    dose_sample_trilinear, extract_slice_image, fit_scale_phys, in_plane_cursor_mm,
+    plane_phys_size, DoseOverlayParams, RegOverlayParams,
 };
 use structure_cache::{
     build_structure_slice_cache_with_progress, draw_structure_overlays,
@@ -37,10 +38,12 @@ use structure_cache::{
 /// dose in Gy) can be added here when the corresponding overlays are available.
 #[derive(Clone)]
 pub struct PointMarker {
-    pub x_mm: f32,
-    pub y_mm: f32,
-    pub z_mm: f32,
-    pub hu:   f32,
+    pub x_mm:    f32,
+    pub y_mm:    f32,
+    pub z_mm:    f32,
+    pub hu:      f32,
+    /// Dose value sampled from the first visible overlay at click time, if present.
+    pub dose_gy: Option<f32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -123,8 +126,7 @@ pub struct MprViewer {
     zoom: f32,
 
     // ── Future extension points ──────────────────────────────────────────────
-    /// Dose-wash / PET / secondary-volume overlays (not yet rendered).
-    #[allow(dead_code)]
+    /// Dose-wash / PET / secondary-volume overlays.
     pub overlays: Vec<OverlayLayer>,
     /// RT structure contours (not yet rendered).
     pub structures: Vec<RtStructure>,
@@ -509,6 +511,19 @@ impl MprViewer {
             };
             let overlay_arc: Arc<Option<RegOverlayParams>> = Arc::new(overlay_snapshot);
 
+            // Dose-wash: snapshot the first visible overlay (if any).
+            // Arc::clone is cheap — no voxel data copied per frame.
+            let dose_snapshot: Option<DoseOverlayParams> = self.overlays.iter()
+                .find(|o| o.visible)
+                .map(|o| DoseOverlayParams {
+                    volume:        Arc::clone(&o.volume),
+                    iop:           o.iop,
+                    alpha:         o.alpha,
+                    display_range: o.display_range,
+                    colormap:      o.colormap,
+                });
+            let dose_arc: Arc<Option<DoseOverlayParams>> = Arc::new(dose_snapshot);
+
             let mut any_pending = false;
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
@@ -528,6 +543,7 @@ impl MprViewer {
                         let plane      = vp.plane;
                         let ctx2       = ctx.clone();
                         let ov_arc     = Arc::clone(&overlay_arc);
+                        let dose_arc   = Arc::clone(&dose_arc);
                         rayon::spawn(move || {
                             let img = extract_slice_image(
                                 &vol,
@@ -537,6 +553,7 @@ impl MprViewer {
                                 wc,
                                 ww,
                                 ov_arc.as_ref().as_ref(),
+                                dose_arc.as_ref().as_ref(),
                             );
                             let _ = tx.send(img);
                             ctx2.request_repaint();
@@ -820,11 +837,42 @@ impl MprViewer {
                             };
                             let hu = self.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
                             if let Some(hu) = hu {
+                                // Sample dose at the same patient position, if an overlay is present.
+                                let dose_gy = self.overlays.iter().find(|o| o.visible).and_then(|ov| {
+                                    let vol = self.volume.as_ref()?;
+                                    let p_iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+                                    let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
+                                    let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
+                                    let normal  = geometry::cross3(col_dir, row_dir);
+                                    let (pdz, pdy, pdx) = vol.spacing;
+                                    let orig = vol.origin;
+                                    let px = orig[0] + xi as f32 * pdx * col_dir[0] + yi as f32 * pdy * row_dir[0] + zi as f32 * pdz * normal[0];
+                                    let py = orig[1] + xi as f32 * pdx * col_dir[1] + yi as f32 * pdy * row_dir[1] + zi as f32 * pdz * normal[1];
+                                    let pz = orig[2] + xi as f32 * pdx * col_dir[2] + yi as f32 * pdy * row_dir[2] + zi as f32 * pdz * normal[2];
+                                    let d_iop = ov.iop;
+                                    let d_col = [d_iop[0], d_iop[1], d_iop[2]];
+                                    let d_row = [d_iop[3], d_iop[4], d_iop[5]];
+                                    let d_nrm = geometry::cross3(d_col, d_row);
+                                    let (d_dz, d_dy, d_dx) = ov.volume.spacing;
+                                    let d_orig = ov.volume.origin;
+                                    let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
+                                    let dc  = geometry::dot3(off, d_col) / d_dx;
+                                    let dr  = geometry::dot3(off, d_row) / d_dy;
+                                    let dz_f = geometry::dot3(off, d_nrm) / d_dz;
+                                    let nz = ov.volume.n_slices() as f32;
+                                    let nr = ov.volume.rows()    as f32;
+                                    let nc = ov.volume.cols()    as f32;
+                                    if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
+                                        return None;
+                                    }
+                                    Some(slice_extraction::dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+                                });
                                 self.markers.push(PointMarker {
                                     x_mm: xi as f32 * dx,
                                     y_mm: yi as f32 * dy,
                                     z_mm: zi as f32 * dz,
                                     hu,
+                                    dose_gy,
                                 });
                             }
                         }
@@ -1044,18 +1092,25 @@ impl MprViewer {
             if !self.markers.is_empty() {
                 child.separator();
 
+                let show_dose_col = self.markers.iter().any(|m| m.dose_gy.is_some());
+                let ncols = if show_dose_col { 6 } else { 5 };
+
                 egui::Grid::new("marker_header")
-                    .num_columns(5)
+                    .num_columns(ncols)
                     .spacing([4.0, 2.0])
                     .show(&mut child, |ui| {
-                        for h in ["X mm", "Y mm", "Z mm", "HU", ""] {
+                        for h in ["X mm", "Y mm", "Z mm", "HU"] {
                             ui.label(RichText::new(h).color(Color32::from_gray(120)).small());
                         }
+                        if show_dose_col {
+                            ui.label(RichText::new("Gy").color(Color32::from_gray(120)).small());
+                        }
+                        ui.label(RichText::new("").small());
                         ui.end_row();
                     });
 
-                let marker_data: Vec<(f32, f32, f32, f32)> = self.markers.iter()
-                    .map(|m| (m.x_mm, m.y_mm, m.z_mm, m.hu))
+                let marker_data: Vec<(f32, f32, f32, f32, Option<f32>)> = self.markers.iter()
+                    .map(|m| (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy))
                     .collect();
 
                 let avail_h = child.available_rect_before_wrap().height();
@@ -1066,17 +1121,24 @@ impl MprViewer {
                     .id_salt("markers_scroll")
                     .show(&mut child, |ui| {
                         egui::Grid::new("marker_rows")
-                            .num_columns(5)
+                            .num_columns(ncols)
                             .spacing([4.0, 2.0])
                             .striped(true)
                             .show(ui, |ui| {
-                                for (i, (x, y, z, hu)) in marker_data.iter().enumerate() {
+                                for (i, (x, y, z, hu, dose)) in marker_data.iter().enumerate() {
                                     let r = [
                                         ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
                                         ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
                                         ui.add(egui::Label::new(RichText::new(format!("{z:.1}")).small()).sense(Sense::click())),
                                         ui.add(egui::Label::new(RichText::new(format!("{hu:.0}")).small()).sense(Sense::click())),
                                     ];
+                                    if show_dose_col {
+                                        let dose_text = match dose {
+                                            Some(d) => format!("{d:.3}"),
+                                            None    => "—".to_owned(),
+                                        };
+                                        ui.label(RichText::new(dose_text).small());
+                                    }
                                     if ui.small_button("×").clicked() {
                                         to_delete = Some(i);
                                     }
@@ -1093,7 +1155,7 @@ impl MprViewer {
                 if let Some(i) = to_jump {
                     if let Some((nz, ny, nx)) = vol_dims {
                         let (dz, dy, dx) = spacing;
-                        let (x, y, z, _) = marker_data[i];
+                        let (x, y, z, _, _) = marker_data[i];
                         if dx > 0.0 && dy > 0.0 && dz > 0.0 {
                             self.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
                             self.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);

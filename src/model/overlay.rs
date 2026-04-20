@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use egui::Color32;
 
 use super::image_volume::ImageVolume;
@@ -61,13 +63,12 @@ impl Colormap {
 
 /// A secondary volumetric overlay (dose grid, PET volume, etc.) displayed
 /// on top of the primary image in all MPR viewports.
-///
-/// Not yet rendered — this struct exists so the data model is in place and
-/// the MPR viewer can hold `Vec<OverlayLayer>` without a later refactor.
 pub struct OverlayLayer {
-    pub label:         String,
-    /// The overlay data, potentially at a different grid/spacing than the image.
-    pub volume:        ImageVolume,
+    pub label:   String,
+    /// The overlay voxel data, wrapped in `Arc` so per-frame snapshots are cheap.
+    pub volume:  Arc<ImageVolume>,
+    /// ImageOrientationPatient: `[row_x, row_y, row_z, col_x, col_y, col_z]`.
+    pub iop:           [f32; 6],
     pub colormap:      Colormap,
     /// Opacity in `[0, 1]`.
     pub alpha:         f32,

@@ -133,10 +133,16 @@ pub enum TreeAction {
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
     ViewRtDose {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
+        /// RT Dose instance UIDs.
+        study_uid:    String,
+        series_uid:   String,
+        sop_uid:      String,
         sop_class_uid: String,
+        /// Referenced RT Structure Set (from the same bundle), if present.
+        rtstruct_study_uid:    Option<String>,
+        rtstruct_series_uid:   Option<String>,
+        rtstruct_sop_uid:      Option<String>,
+        rtstruct_sop_class_uid: Option<String>,
     },
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).

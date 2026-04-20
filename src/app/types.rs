@@ -2,7 +2,7 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::model::{ImageVolume, RawFrame, RtBundle, RtStructure};
+use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtStructure};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
@@ -106,6 +106,11 @@ pub(super) enum TaskResult {
     RtStructContoursReady {
         tab_idx: usize,
         structures: Vec<RtStructure>,
+    },
+    /// RT Dose pixel grid decoded and ready to display as a dose-wash overlay.
+    DoseOverlayReady {
+        tab_idx: usize,
+        overlay: Box<OverlayLayer>,
     },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {

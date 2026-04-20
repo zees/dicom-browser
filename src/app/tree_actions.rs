@@ -10,6 +10,7 @@ use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
+use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::reg_worker::load_registration;
 use super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::series_worker::decode_series_frames;
@@ -373,139 +374,77 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
-                    let Some(_backend) = self.backend.as_ref() else {
+                    if self.backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
-                    };
-                    let patient = &self.patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-
-                    let rtstruct_study_uid = study.study_instance_uid.clone();
-                    let rtstruct_series_uid = series.series_instance_uid.clone();
-                    let rtstruct_sop_uid = instance.sop_instance_uid.clone();
-                    let rtstruct_sop_class_uid = instance.sop_class_uid.clone();
-
-                    // Deduplicate by RTSTRUCT SOP UID encoded in a synthetic MPR series key.
-                    let tab_series_uid = format!("RTSTRUCT:{rtstruct_sop_uid}");
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        self.show_structure_view = false;
-                        continue;
                     }
-
-                    let mut viewer = MprViewer::new(128.0, 256.0);
-                    viewer.patient_name = patient.patient_name.clone();
-                    viewer.patient_id   = patient.patient_id.clone();
-                    viewer.birth_date   = patient.birth_date.clone();
-                    viewer.sex          = patient.sex.clone();
-
-                    let tab_idx = self.instance_tabs.len();
-                    self.instance_tabs.push(ViewerTab {
-                        label: "RTSTRUCT".to_owned(),
-                        content: TabContent::Mpr {
-                            series_uid: tab_series_uid,
-                            viewer,
-                            loading: true,
-                            total_frames: 0,
-                            retrieved_instances: 0,
-                            total_instances: 0,
-                            reg_sop_uid: None,
-                        },
-                    });
-
-                    self.active_tab = tab_idx;
-                    self.show_viewer = true;
-                    self.show_structure_view = false;
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
-                    std::thread::spawn(move || {
-                        load_rtstruct_into_mpr(
-                            backend,
-                            rtstruct_study_uid,
-                            rtstruct_series_uid,
-                            rtstruct_sop_uid,
-                            rtstruct_sop_class_uid,
-                            tab_idx,
-                            tx,
-                            ctx,
-                        );
-                    });
+                    let patient = &self.patients[pi];
+                    let study   = &patient.studies[si];
+                    let series  = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
+                        study.study_instance_uid.clone(),
+                        series.series_instance_uid.clone(),
+                        instance.sop_instance_uid.clone(),
+                        instance.sop_class_uid.clone(),
+                    );
+                    self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, true);
                 }
                 TreeAction::ViewRtStructureSetFromBundle {
                     pi,
-                    study_uid: rtstruct_study_uid,
-                    series_uid: rtstruct_series_uid,
-                    sop_uid: rtstruct_sop_uid,
-                    sop_class_uid: rtstruct_sop_class_uid,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
                 } => {
-                    let Some(_backend) = self.backend.as_ref() else {
+                    if self.backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
-                    };
-                    let patient = &self.patients[pi];
-
-                    let tab_series_uid = format!("RTSTRUCT:{rtstruct_sop_uid}");
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        continue;
                     }
-
-                    let mut viewer = MprViewer::new(128.0, 256.0);
-                    viewer.patient_name = patient.patient_name.clone();
-                    viewer.patient_id   = patient.patient_id.clone();
-                    viewer.birth_date   = patient.birth_date.clone();
-                    viewer.sex          = patient.sex.clone();
-
-                    let tab_idx = self.instance_tabs.len();
-                    self.instance_tabs.push(ViewerTab {
-                        label: "RTSTRUCT".to_owned(),
-                        content: TabContent::Mpr {
-                            series_uid: tab_series_uid,
-                            viewer,
-                            loading: true,
-                            total_frames: 0,
-                            retrieved_instances: 0,
-                            total_instances: 0,
-                            reg_sop_uid: None,
-                        },
-                    });
-
-                    self.active_tab = tab_idx;
-                    self.show_viewer = true;
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
-                    std::thread::spawn(move || {
-                        load_rtstruct_into_mpr(
-                            backend,
-                            rtstruct_study_uid,
-                            rtstruct_series_uid,
-                            rtstruct_sop_uid,
-                            rtstruct_sop_class_uid,
-                            tab_idx,
-                            tx,
-                            ctx,
-                        );
-                    });
+                    self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
                 }
                 TreeAction::ViewRtPlan { .. } => {
                     // TODO: implement RT Plan viewer
                 }
-                TreeAction::ViewRtDose { .. } => {
-                    // TODO: implement RT Dose viewer
+                TreeAction::ViewRtDose {
+                    pi,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    rtstruct_study_uid,
+                    rtstruct_series_uid,
+                    rtstruct_sop_uid,
+                    rtstruct_sop_class_uid,
+                } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    match (rtstruct_study_uid, rtstruct_series_uid, rtstruct_sop_uid, rtstruct_sop_class_uid) {
+                        (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) => {
+                            // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT images.
+                            let tab_idx = self.open_rtstruct_viewer(
+                                ui, pi, ss_study, ss_series, ss_sop, ss_cls, false,
+                            );
+                            // Thread 2: dose overlay — starts in parallel with thread 1.
+                            let tx      = self.task_tx.clone();
+                            let ctx     = ui.ctx().clone();
+                            let backend = Arc::clone(self.backend.as_ref().unwrap());
+                            std::thread::spawn(move || {
+                                load_dose_overlay(
+                                    backend, study_uid, series_uid, sop_uid, sop_class_uid,
+                                    tab_idx, tx, ctx,
+                                );
+                            });
+                        }
+                        _ => {
+                            // Dose-only bundle: load dose as the primary MPR volume.
+                            self.open_dose_viewer(
+                                ui, pi, study_uid, series_uid, sop_uid, sop_class_uid,
+                            );
+                        }
+                    }
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
                     let Some(_backend) = self.backend.as_ref() else {
@@ -671,5 +610,120 @@ impl DicomBrowserApp {
                 }
             }
         }
+    }
+
+    /// Open (or focus) an RTSTRUCT MPR viewer tab, spawn the loading thread,
+    /// and return the tab index so callers can attach additional overlays.
+    fn open_rtstruct_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        close_structure_view: bool,
+    ) -> usize {
+        let tab_series_uid = format!("RTSTRUCT:{sop_uid}");
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            if close_structure_view {
+                self.show_structure_view = false;
+            }
+            return idx;
+        }
+
+        let patient = &self.patients[pi];
+        let mut viewer = MprViewer::new(128.0, 256.0);
+        viewer.patient_name = patient.patient_name.clone();
+        viewer.patient_id   = patient.patient_id.clone();
+        viewer.birth_date   = patient.birth_date.clone();
+        viewer.sex          = patient.sex.clone();
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "RTSTRUCT".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer,
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        if close_structure_view {
+            self.show_structure_view = false;
+        }
+
+        let tx      = self.task_tx.clone();
+        let ctx     = ui.ctx().clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            load_rtstruct_into_mpr(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
+    /// Open an RTDOSE-only MPR viewer tab (no RTSTRUCT in bundle).
+    /// The dose volume is loaded as the primary MPR volume.
+    fn open_dose_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) {
+        let tab_series_uid = format!("RTDOSE:{sop_uid}");
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return;
+        }
+
+        let patient = &self.patients[pi];
+        let mut viewer = MprViewer::new(0.0, 1.0);
+        viewer.patient_name = patient.patient_name.clone();
+        viewer.patient_id   = patient.patient_id.clone();
+        viewer.birth_date   = patient.birth_date.clone();
+        viewer.sex          = patient.sex.clone();
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "RTDOSE".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer,
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx      = self.task_tx.clone();
+        let ctx     = ui.ctx().clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            load_dose_as_primary(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+        });
     }
 }
