@@ -939,19 +939,6 @@ impl MprViewer {
                     if let Some(ov) = self.overlays.iter_mut().find(|o| o.visible) {
                         let max_gy = ov.display_range.1;
 
-                        // Min dose field.
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Min dose").small());
-                            if ui.add(
-                                egui::DragValue::new(&mut ov.display_range.0)
-                                    .speed(0.1)
-                                    .suffix(" Gy")
-                                    .range(0.0..=max_gy),
-                            ).changed() {
-                                dirty = true;
-                            }
-                        });
-
                         // Colour-stop table (reversed: highest dose first).
                         egui::Grid::new("dose_stops_grid")
                             .num_columns(2)
