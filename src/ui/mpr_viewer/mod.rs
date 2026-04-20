@@ -929,13 +929,13 @@ impl MprViewer {
 
             // ── Dose wash controls ────────────────────────────────────────────
             if !self.overlays.is_empty() {
-                let mut dose_dirty = false;
                 child.separator();
-                let header_resp = egui::CollapsingHeader::new(
+                let dose_dirty = egui::CollapsingHeader::new(
                     RichText::new("Dose wash").small().color(Color32::from_gray(180))
                 )
                 .default_open(true)
-                .show(&mut child, |ui| {
+                .show(&mut child, |ui| -> bool {
+                    let mut dirty = false;
                     if let Some(ov) = self.overlays.iter_mut().find(|o| o.visible) {
                         let max_gy = ov.display_range.1;
 
@@ -948,7 +948,7 @@ impl MprViewer {
                                     .suffix(" Gy")
                                     .range(0.0..=max_gy),
                             ).changed() {
-                                dose_dirty = true;
+                                dirty = true;
                             }
                         });
 
@@ -969,21 +969,23 @@ impl MprViewer {
                                             .suffix(" Gy")
                                             .range(0.0..=max_gy),
                                     ).changed() {
-                                        dose_dirty = true;
+                                        dirty = true;
                                     }
                                     if egui::color_picker::color_edit_button_srgba(
                                         ui,
                                         &mut stop.color,
                                         egui::color_picker::Alpha::Opaque,
                                     ).changed() {
-                                        dose_dirty = true;
+                                        dirty = true;
                                     }
                                     ui.end_row();
                                 }
                             });
                     }
-                });
-                let _ = header_resp;
+                    dirty
+                })
+                .body_returned
+                .unwrap_or(false);
                 if dose_dirty {
                     dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
                 }
