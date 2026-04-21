@@ -14,7 +14,9 @@ use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::reg_worker::load_registration;
 use super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::series_worker::decode_series_frames;
-use super::types::{DiffSource, TabContent, TaskResult, ViewerTab};
+use super::types::{
+    DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
+};
 
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
@@ -22,79 +24,7 @@ impl DicomBrowserApp {
         for action in actions {
             match action {
                 TreeAction::InstanceActivated(pi, si, ri, ii) => {
-                    let Some(_backend) = self.backend.as_ref() else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    let patient = &self.patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-                    let study_uid = study.study_instance_uid.clone();
-                    let series_uid = series.series_instance_uid.clone();
-                    let sop_uid = instance.sop_instance_uid.clone();
-                    let sop_class_uid = instance.sop_class_uid.clone();
-                    let modality = series.modality.clone();
-                    let series_desc = series.series_description.clone();
-                    let inst_num = instance.instance_number.clone();
-
-                    // Deduplicate by SOP UID (check both Attribute and StructuredReport tabs).
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content,
-                            TabContent::Attribute       { sop_uid: u, .. }
-                            | TabContent::StructuredReport { sop_uid: u, .. }
-                            if *u == sop_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        self.show_structure_view = false;
-                    } else {
-                        let tab_idx = self.instance_tabs.len();
-
-                        if backend::is_structured_report(&modality) {
-                            self.instance_tabs.push(ViewerTab {
-                                label: modality.clone(),
-                                content: TabContent::StructuredReport {
-                                    sop_uid: sop_uid.clone(),
-                                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
-                                    viewer: SrViewer::default(),
-                                    loading: true,
-                                },
-                            });
-                        } else {
-                            self.instance_tabs.push(ViewerTab {
-                                label: modality.clone(),
-                                content: TabContent::Attribute {
-                                    sop_uid: sop_uid.clone(),
-                                    path: std::path::PathBuf::new(),
-                                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
-                                    viewer: AttributeEditorDialog::default(),
-                                    loading: true,
-                                },
-                            });
-                        }
-
-                        self.active_tab = tab_idx;
-                        self.show_viewer = true;
-                        self.show_structure_view = false;
-
-                        let tx = self.task_tx.clone();
-                        let ctx = ui.ctx().clone();
-                        let backend = Arc::clone(self.backend.as_ref().unwrap());
-                        std::thread::spawn(move || {
-                            let result = backend.get_instance_object(
-                                &study_uid, &series_uid, &sop_uid, &sop_class_uid,
-                            );
-                            let _ = tx.send(TaskResult::InstanceFileReady {
-                                series_desc,
-                                inst_num,
-                                tab_idx,
-                                result,
-                            });
-                            ctx.request_repaint();
-                        });
-                    }
+                    self.open_remote_instance_view(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::SelectDiffBase(pi, si, ri, ii) => {
                     let base = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
@@ -290,71 +220,7 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::ViewRegistration(pi, si, ri, ii) => {
-                    let Some(_backend) = self.backend.as_ref() else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    let patient = &self.patients[pi];
-                    let study   = &patient.studies[si];
-                    let series  = &study.series[ri];
-                    let inst    = &series.instances[ii];
-
-                    let sop_uid       = inst.sop_instance_uid.clone();
-                    let sop_class_uid = inst.sop_class_uid.clone();
-                    let study_uid     = study.study_instance_uid.clone();
-                    let series_uid    = series.series_instance_uid.clone();
-
-                    // Deduplicate by REG SOP UID stored in the Mpr tab's reg_sop_uid field.
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        self.show_structure_view = false;
-                        continue;
-                    }
-
-                    let tab_idx = self.instance_tabs.len();
-                    let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-                    mpr_viewer.patient_name = patient.patient_name.clone();
-                    mpr_viewer.patient_id   = patient.patient_id.clone();
-                    mpr_viewer.birth_date   = patient.birth_date.clone();
-                    mpr_viewer.sex          = patient.sex.clone();
-
-                    self.instance_tabs.push(ViewerTab {
-                        label: "REG".to_owned(),
-                        content: TabContent::Mpr {
-                            series_uid:          series_uid.clone(),
-                            viewer:              mpr_viewer,
-                            loading:             true,
-                            total_frames:        0,
-                            retrieved_instances: 0,
-                            total_instances:     0,
-                            reg_sop_uid:         Some(sop_uid.clone()),
-                        },
-                    });
-                    self.active_tab = tab_idx;
-                    self.show_viewer = true;
-                    self.show_structure_view = false;
-
-                    let tx       = self.task_tx.clone();
-                    let ctx      = ui.ctx().clone();
-                    let backend  = Arc::clone(self.backend.as_ref().unwrap());
-                    let patients = self.patients.clone();
-                    std::thread::spawn(move || {
-                        load_registration(
-                            backend,
-                            study_uid,
-                            series_uid,
-                            sop_uid,
-                            sop_class_uid,
-                            patients,
-                            tab_idx,
-                            tx,
-                            ctx,
-                        );
-                    });
+                    self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
                     if self.backend.is_none() {
@@ -465,6 +331,7 @@ impl DicomBrowserApp {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
                             diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                            specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
                             viewer: AttributeEditorDialog::default(),
                             loading: true,
                         },
@@ -708,6 +575,270 @@ impl DicomBrowserApp {
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
             load_dose_as_primary(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+        });
+    }
+
+    pub(super) fn find_instance_indices_by_selection(
+        &self,
+        selection: &DiffSelection,
+    ) -> Option<(usize, usize, usize, usize)> {
+        for (pi, patient) in self.patients.iter().enumerate() {
+            for (si, study) in patient.studies.iter().enumerate() {
+                if study.study_instance_uid != selection.study_uid {
+                    continue;
+                }
+                for (ri, series) in study.series.iter().enumerate() {
+                    if series.series_instance_uid != selection.series_uid {
+                        continue;
+                    }
+                    if let Some(ii) = series
+                        .instances
+                        .iter()
+                        .position(|inst| inst.sop_instance_uid == selection.sop_uid)
+                    {
+                        return Some((pi, si, ri, ii));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn find_instance_indices_by_sop_uid(
+        &self,
+        sop_uid: &str,
+    ) -> Option<(usize, usize, usize, usize)> {
+        for (pi, patient) in self.patients.iter().enumerate() {
+            for (si, study) in patient.studies.iter().enumerate() {
+                for (ri, series) in study.series.iter().enumerate() {
+                    if let Some(ii) = series
+                        .instances
+                        .iter()
+                        .position(|inst| inst.sop_instance_uid == sop_uid)
+                    {
+                        return Some((pi, si, ri, ii));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn open_remote_instance_view(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        let Some(_backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let patient = &self.patients[pi];
+        let study = &patient.studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        let study_uid = study.study_instance_uid.clone();
+        let series_uid = series.series_instance_uid.clone();
+        let sop_uid = instance.sop_instance_uid.clone();
+        let sop_class_uid = instance.sop_class_uid.clone();
+        let modality = series.modality.clone();
+        let series_desc = series.series_description.clone();
+        let inst_num = instance.instance_number.clone();
+
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(
+                &t.content,
+                TabContent::Attribute { sop_uid: u, .. }
+                    | TabContent::StructuredReport { sop_uid: u, .. }
+                    if *u == sop_uid
+            )
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        if backend::is_structured_report(&modality) {
+            self.instance_tabs.push(ViewerTab {
+                label: modality.clone(),
+                content: TabContent::StructuredReport {
+                    sop_uid: sop_uid.clone(),
+                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                    viewer: SrViewer::default(),
+                    loading: true,
+                },
+            });
+        } else {
+            self.instance_tabs.push(ViewerTab {
+                label: modality.clone(),
+                content: TabContent::Attribute {
+                    sop_uid: sop_uid.clone(),
+                    path: std::path::PathBuf::new(),
+                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                    specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                    viewer: AttributeEditorDialog::default(),
+                    loading: true,
+                },
+            });
+        }
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let result = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let _ = tx.send(TaskResult::InstanceFileReady {
+                series_desc,
+                inst_num,
+                tab_idx,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn open_remote_structured_report_view(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        let Some(_backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let study = &self.patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        let study_uid = study.study_instance_uid.clone();
+        let series_uid = series.series_instance_uid.clone();
+        let sop_uid = instance.sop_instance_uid.clone();
+        let sop_class_uid = instance.sop_class_uid.clone();
+        let series_desc = series.series_description.clone();
+        let inst_num = instance.instance_number.clone();
+
+        if let Some(idx) = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::StructuredReport { sop_uid: u, .. } if *u == sop_uid)
+        }) {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: series.modality.clone(),
+            content: TabContent::StructuredReport {
+                sop_uid: sop_uid.clone(),
+                diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                viewer: SrViewer::default(),
+                loading: true,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let result = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let _ = tx.send(TaskResult::InstanceFileReady {
+                series_desc,
+                inst_num,
+                tab_idx,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn open_remote_registration_view(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        let Some(_backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let patient = &self.patients[pi];
+        let study = &patient.studies[si];
+        let series = &study.series[ri];
+        let inst = &series.instances[ii];
+
+        let sop_uid = inst.sop_instance_uid.clone();
+        let sop_class_uid = inst.sop_class_uid.clone();
+        let study_uid = study.study_instance_uid.clone();
+        let series_uid = series.series_instance_uid.clone();
+
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        let mut mpr_viewer = MprViewer::new(128.0, 256.0);
+        mpr_viewer.patient_name = patient.patient_name.clone();
+        mpr_viewer.patient_id = patient.patient_id.clone();
+        mpr_viewer.birth_date = patient.birth_date.clone();
+        mpr_viewer.sex = patient.sex.clone();
+
+        self.instance_tabs.push(ViewerTab {
+            label: "REG".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: series_uid.clone(),
+                viewer: mpr_viewer,
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: Some(sop_uid.clone()),
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let patients = self.patients.clone();
+        std::thread::spawn(move || {
+            load_registration(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                patients,
+                tab_idx,
+                tx,
+                ctx,
+            );
         });
     }
 }

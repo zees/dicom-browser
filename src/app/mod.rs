@@ -235,6 +235,54 @@ impl DicomBrowserApp {
     fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
         for action in actions {
             match action {
+                TabAction::ViewRegistration(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote(selection) => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
+                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "Could not resolve the selected registration instance.".to_owned();
+                            }
+                        }
+                        DiffSource::Local { sop_uid, .. } => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
+                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "View Registration requires the instance to be available in the active backend.".to_owned();
+                            }
+                        }
+                    }
+                }
+                TabAction::ViewStructuredReport(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote(selection) => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
+                                self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "Could not resolve the selected structured report instance.".to_owned();
+                            }
+                        }
+                        DiffSource::Local { path, .. } => {
+                            self.open_local_structured_report_file(path);
+                        }
+                    }
+                }
                 TabAction::SetDiffBase(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
                         self.status = "The selected tab is not ready for diff yet.".to_owned();

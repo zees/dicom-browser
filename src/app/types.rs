@@ -208,6 +208,28 @@ impl DiffSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpecializedViewAction {
+    Registration,
+    StructuredReport,
+}
+
+impl SpecializedViewAction {
+    pub fn for_instance(modality: &str, sop_class_uid: &str) -> Option<Self> {
+        if crate::backend::is_spatial_reg(modality)
+            || sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.1"
+        {
+            Some(Self::Registration)
+        } else if crate::backend::is_structured_report(modality)
+            || sop_class_uid.starts_with("1.2.840.10008.5.1.4.1.1.88.")
+        {
+            Some(Self::StructuredReport)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) enum TabContent {
     Attribute {
         /// SOP Instance UID - used for deduplication.
@@ -215,6 +237,7 @@ pub(super) enum TabContent {
         /// The downloaded file path (empty while loading).
         path: std::path::PathBuf,
         diff_source: DiffSource,
+        specialized_view: Option<SpecializedViewAction>,
         viewer: AttributeEditorDialog,
         loading: bool,
     },

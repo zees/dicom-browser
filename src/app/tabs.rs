@@ -1,8 +1,10 @@
 use egui::{Color32, RichText};
 
-use super::types::{TabContent, ViewerTab};
+use super::types::{SpecializedViewAction, TabContent, ViewerTab};
 
 pub(super) enum TabAction {
+    ViewRegistration(usize),
+    ViewStructuredReport(usize),
     SetDiffBase(usize),
     CompareWithDiffBase(usize),
     CompareWithOpenTab {
@@ -64,6 +66,23 @@ pub(super) fn show_instance_tabs(
                                 }
                                 if tab_has_instance_menu(tab) {
                                     ui.menu_button("...", |ui| {
+                                        if let Some(action) = tab_specialized_action(tab) {
+                                            match action {
+                                                SpecializedViewAction::Registration => {
+                                                    if ui.button("View Registration").clicked() {
+                                                        actions.push(TabAction::ViewRegistration(i));
+                                                        ui.close();
+                                                    }
+                                                }
+                                                SpecializedViewAction::StructuredReport => {
+                                                    if ui.button("View Structured Report").clicked() {
+                                                        actions.push(TabAction::ViewStructuredReport(i));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            }
+                                            ui.separator();
+                                        }
                                         if ui.button("Set as Diff File A").clicked() {
                                             actions.push(TabAction::SetDiffBase(i));
                                             ui.close();
@@ -271,6 +290,17 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
 
 fn tab_has_instance_menu(tab: &ViewerTab) -> bool {
     matches!(tab.content, TabContent::Attribute { .. } | TabContent::StructuredReport { .. })
+}
+
+fn tab_specialized_action(tab: &ViewerTab) -> Option<SpecializedViewAction> {
+    match &tab.content {
+        TabContent::Attribute {
+            specialized_view,
+            loading,
+            ..
+        } if !*loading => *specialized_view,
+        _ => None,
+    }
 }
 
 fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {

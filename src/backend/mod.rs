@@ -569,7 +569,10 @@ pub fn is_spatial_reg(modality: &str) -> bool {
 }
 
 pub fn is_structured_report(modality: &str) -> bool {
-    modality.eq_ignore_ascii_case("SR")
+    matches!(
+        modality.to_uppercase().as_str(),
+        "SR" | "KOS"
+    )
 }
 
 /// Returns true for modalities that produce spatial image data

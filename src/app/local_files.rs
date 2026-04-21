@@ -1,10 +1,11 @@
 use dicom_object::open_file as dicom_open_file;
 
 use crate::ui::attribute_editor::AttributeEditorDialog;
+use crate::ui::sr_viewer::SrViewer;
 
 use super::DicomBrowserApp;
 use super::recent_items::RecentItemMetadata;
-use super::types::{DiffSource, TabContent, ViewerTab};
+use super::types::{DiffSource, SpecializedViewAction, TabContent, ViewerTab};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
@@ -23,6 +24,25 @@ impl DicomBrowserApp {
                     .map(|s| s.into_owned())
             })
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let modality = obj
+            .as_ref()
+            .and_then(|o| {
+                o.element_by_name("Modality")
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.into_owned())
+            })
+            .unwrap_or_default();
+        let sop_class_uid = obj
+            .as_ref()
+            .and_then(|o| {
+                o.element_by_name("SOPClassUID")
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.into_owned())
+            })
+            .unwrap_or_default();
+        let specialized_view = SpecializedViewAction::for_instance(&modality, &sop_class_uid);
 
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
@@ -43,6 +63,54 @@ impl DicomBrowserApp {
             content: TabContent::Attribute {
                 sop_uid: sop_uid.clone(),
                 path: path.clone(),
+                diff_source: DiffSource::Local {
+                    sop_uid,
+                    path: path.clone(),
+                    label: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+                specialized_view,
+                viewer,
+                loading: false,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+    }
+
+    pub(super) fn open_local_structured_report_file(&mut self, path: std::path::PathBuf) {
+        let Ok(obj) = dicom_open_file(&path) else {
+            self.status = format!("Could not parse local SR file: {}", path.display());
+            return;
+        };
+
+        let sop_uid = obj
+            .element_by_name("SOPInstanceUID")
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+        if let Some(idx) = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::StructuredReport { sop_uid: u, .. } if *u == sop_uid)
+        }) {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return;
+        }
+
+        let mut viewer = SrViewer::default();
+        viewer.parse_object(&obj);
+
+        self.instance_tabs.push(ViewerTab {
+            label: "SR".to_owned(),
+            content: TabContent::StructuredReport {
+                sop_uid: sop_uid.clone(),
                 diff_source: DiffSource::Local {
                     sop_uid,
                     path: path.clone(),
