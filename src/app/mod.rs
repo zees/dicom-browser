@@ -476,6 +476,8 @@ impl eframe::App for DicomBrowserApp {
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     ui.add_space(6.0);
                     ui.label("Open DICOM files, browse studies/series/instances, and compare instances.");
+                    ui.add_space(6.0);
+                    ui.label("NOTE: This is not a medical device. Do not use for clinical diagnosis or treatment decisions.");
                 });
             self.show_about_dialog = about_open;
         }

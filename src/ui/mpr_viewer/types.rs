@@ -21,6 +21,30 @@ pub(super) enum Plane {
     Sagittal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InfoPaneKind {
+    RoiTable,
+    DoseWash,
+    Markers,
+    Registration,
+    Bev,
+}
+
+#[derive(Default)]
+pub(super) struct PaneDirtyFlags {
+    pub(super) axial: bool,
+    pub(super) coronal: bool,
+    pub(super) sagittal: bool,
+}
+
+impl PaneDirtyFlags {
+    pub(super) fn mark_all(&mut self) {
+        self.axial = true;
+        self.coronal = true;
+        self.sagittal = true;
+    }
+}
+
 // ── ViewportState ────────────────────────────────────────────────────────────
 
 pub(super) struct ViewportState {
