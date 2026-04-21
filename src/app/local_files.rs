@@ -1,13 +1,20 @@
 use dicom_object::open_file as dicom_open_file;
 
 use crate::ui::attribute_editor::AttributeEditorDialog;
+use crate::ui::sr_viewer::SrViewer;
 
 use super::DicomBrowserApp;
-use super::types::{TabContent, ViewerTab};
+use super::recent_items::RecentItemMetadata;
+use super::types::{DiffSource, SpecializedViewAction, TabContent, ViewerTab};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
         let obj = dicom_open_file(&path).ok();
+        let recent_metadata = obj
+            .as_ref()
+            .map(|obj| RecentItemMetadata::from_dicom_object(&path, obj))
+            .unwrap_or_else(|| RecentItemMetadata::for_local_path(&path));
+        self.record_recent_local_file(&path, Some(&recent_metadata));
         let sop_uid = obj
             .as_ref()
             .and_then(|o| {
@@ -17,6 +24,25 @@ impl DicomBrowserApp {
                     .map(|s| s.into_owned())
             })
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let modality = obj
+            .as_ref()
+            .and_then(|o| {
+                o.element_by_name("Modality")
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.into_owned())
+            })
+            .unwrap_or_default();
+        let sop_class_uid = obj
+            .as_ref()
+            .and_then(|o| {
+                o.element_by_name("SOPClassUID")
+                    .ok()
+                    .and_then(|e| e.to_str().ok())
+                    .map(|s| s.into_owned())
+            })
+            .unwrap_or_default();
+        let specialized_view = SpecializedViewAction::for_instance(&modality, &sop_class_uid);
 
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
@@ -35,8 +61,65 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             label: "FS".to_owned(),
             content: TabContent::Attribute {
-                sop_uid,
-                path,
+                sop_uid: sop_uid.clone(),
+                path: path.clone(),
+                diff_source: DiffSource::Local {
+                    sop_uid,
+                    path: path.clone(),
+                    label: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+                specialized_view,
+                viewer,
+                loading: false,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+    }
+
+    pub(super) fn open_local_structured_report_file(&mut self, path: std::path::PathBuf) {
+        let Ok(obj) = dicom_open_file(&path) else {
+            self.status = format!("Could not parse local SR file: {}", path.display());
+            return;
+        };
+
+        let sop_uid = obj
+            .element_by_name("SOPInstanceUID")
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+        if let Some(idx) = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::StructuredReport { sop_uid: u, .. } if *u == sop_uid)
+        }) {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return;
+        }
+
+        let mut viewer = SrViewer::default();
+        viewer.parse_object(&obj);
+
+        self.instance_tabs.push(ViewerTab {
+            label: "SR".to_owned(),
+            content: TabContent::StructuredReport {
+                sop_uid: sop_uid.clone(),
+                diff_source: DiffSource::Local {
+                    sop_uid,
+                    path: path.clone(),
+                    label: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                },
                 viewer,
                 loading: false,
             },
@@ -80,6 +163,12 @@ impl DicomBrowserApp {
             return;
         }
 
+        if path.is_file() {
+            self.open_local_instance_file(path.clone());
+            self.status = format!("Opened file: {}", path.display());
+            return;
+        }
+
         let path_text = path.to_string_lossy().into_owned();
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
@@ -92,7 +181,26 @@ impl DicomBrowserApp {
         self.connect_to_address();
     }
 
+    pub(super) fn record_recent_local_file(
+        &mut self,
+        path: &std::path::Path,
+        metadata: Option<&RecentItemMetadata>,
+    ) {
+        let Some(store) = self.recent_items.as_mut() else {
+            return;
+        };
+        if let Err(error) = store.record_local_file(path, metadata) {
+            self.recent_items_error = Some(error.clone());
+            eprintln!("[APP] recent-item recording failed: {error}");
+        }
+    }
+
     pub(super) fn handle_os_drop(&mut self, ctx: &egui::Context) {
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
+        if !hovered_files.is_empty() {
+            ctx.request_repaint();
+        }
+
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if dropped_files.is_empty() {
             return;
@@ -102,6 +210,143 @@ impl DicomBrowserApp {
             .into_iter()
             .filter_map(|file| file.path)
             .collect();
+        if dropped_paths.is_empty() {
+            self.status = "Input ignored: dropped items did not contain local filesystem paths".to_owned();
+            ctx.request_repaint();
+            return;
+        }
         self.process_local_paths(dropped_paths);
+        ctx.request_repaint();
     }
+
+    pub(super) fn request_foreground(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Critical,
+        ));
+        #[cfg(windows)]
+        unsafe {
+            windows_raise_current_window();
+        }
+    }
+}
+
+#[cfg(windows)]
+type Hwnd = isize;
+
+#[cfg(windows)]
+type HwndInsertAfter = isize;
+
+#[cfg(windows)]
+type Bool = i32;
+
+#[cfg(windows)]
+type Lparam = isize;
+
+#[cfg(windows)]
+const SW_RESTORE: i32 = 9;
+
+#[cfg(windows)]
+const SW_SHOW: i32 = 5;
+
+#[cfg(windows)]
+const SWP_NOMOVE: u32 = 0x0002;
+
+#[cfg(windows)]
+const SWP_NOSIZE: u32 = 0x0001;
+
+#[cfg(windows)]
+const SWP_SHOWWINDOW: u32 = 0x0040;
+
+#[cfg(windows)]
+const HWND_TOPMOST: HwndInsertAfter = -1;
+
+#[cfg(windows)]
+const HWND_NOTOPMOST: HwndInsertAfter = -2;
+
+#[cfg(windows)]
+unsafe fn windows_raise_current_window() {
+    let mut hwnd: Hwnd = 0;
+    let hwnd_ptr = &mut hwnd as *mut Hwnd;
+    EnumWindows(Some(enum_windows_proc), hwnd_ptr as Lparam);
+    if hwnd == 0 {
+        return;
+    }
+
+    let foreground = GetForegroundWindow();
+    let current_thread = GetCurrentThreadId();
+    let mut foreground_thread = 0u32;
+    if foreground != 0 {
+        foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+    }
+
+    if foreground_thread != 0 && foreground_thread != current_thread {
+        let _ = AttachThreadInput(foreground_thread, current_thread, 1);
+    }
+
+    if IsIconic(hwnd) != 0 {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetActiveWindow(hwnd);
+    let _ = SetFocus(hwnd);
+
+    if foreground_thread != 0 && foreground_thread != current_thread {
+        let _ = AttachThreadInput(foreground_thread, current_thread, 0);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != std::process::id() {
+        return 1;
+    }
+
+    let slot = lparam as *mut Hwnd;
+    if !slot.is_null() {
+        *slot = hwnd;
+    }
+    0
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: Bool) -> Bool;
+    fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+    fn EnumWindows(
+        lp_enum_func: Option<unsafe extern "system" fn(Hwnd, Lparam) -> Bool>,
+        lparam: Lparam,
+    ) -> Bool;
+    fn GetCurrentThreadId() -> u32;
+    fn GetForegroundWindow() -> Hwnd;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+    fn IsIconic(hwnd: Hwnd) -> Bool;
+    fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
+    fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+    fn SetWindowPos(
+        hwnd: Hwnd,
+        hwnd_insert_after: HwndInsertAfter,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> Bool;
+    fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
 }

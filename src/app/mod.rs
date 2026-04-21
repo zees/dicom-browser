@@ -1,6 +1,5 @@
 use std::sync::{Arc, mpsc::{self, Receiver}};
 
-use dicom_object::open_file as dicom_open_file;
 use eframe::CreationContext;
 use egui::{Color32, RichText};
 use rfd::FileDialog;
@@ -9,6 +8,7 @@ mod diff;
 mod dose_worker;
 mod local_files;
 mod navigation;
+mod recent_items;
 mod reg_worker;
 mod rt_bundle_worker;
 mod rtstruct_worker;
@@ -26,15 +26,15 @@ use crate::config::Config;
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
-    attribute_editor::AttributeEditorDialog,
     structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
     tree_view::{self, SearchMarks, TreeSelection, TreeViewState},
 };
 
 use self::search::SearchUiState;
-use self::tabs::{show_instance_tabs, show_loading_spinner};
-use self::types::{DiffSelection, PendingNavigation, TabContent, TaskResult, ViewerTab};
+use self::tabs::{show_instance_tabs, show_loading_spinner, TabAction};
+use self::types::{DiffSource, PendingNavigation, TabContent, TaskResult, ViewerTab};
+use self::recent_items::{RecentItem, RecentItemsStore};
 
 pub struct DicomBrowserApp {
     // Address bar
@@ -86,7 +86,7 @@ pub struct DicomBrowserApp {
     pending_navigation: Option<PendingNavigation>,
 
     // Base instance chosen as File A for DICOM diffing.
-    diff_base: Option<DiffSelection>,
+    diff_base: Option<DiffSource>,
 
     // About window visibility.
     show_about_dialog: bool,
@@ -101,19 +101,27 @@ pub struct DicomBrowserApp {
 
     // RT Bundle viewer state. Populated when the user triggers "View RT Data".
     rt_bundle_state: Option<RtBundleState>,
+
+    // Recent open items (local files now; URL-backed items later).
+    recent_items: Option<RecentItemsStore>,
+    recent_items_error: Option<String>,
+    show_recent_items_dialog: bool,
+    recent_items_search: String,
+    recent_items_selected: Option<String>,
 }
 
 impl DicomBrowserApp {
-    pub fn new(cc: &CreationContext) -> Self {
-        Self::new_with_options(cc, true, true, None, None)
+    pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
+        Self::new_with_options(cc, true, true, ipc_rx, None, None)
     }
 
     /// Create the app with explicit panel visibility and an optional file to preload
     /// into the instance viewer.
     pub fn new_with_options(
-        _cc: &CreationContext,
+        cc: &CreationContext,
         show_browser: bool,
         show_structure_view: bool,
+        ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>,
         preload_file: Option<&str>,
         startup_input: Option<&str>,
     ) -> Self {
@@ -135,28 +143,30 @@ impl DicomBrowserApp {
         }
         let patients = Vec::new();
         let tree_state = TreeViewState::from_patients(&patients);
+        let instance_tabs: Vec<ViewerTab> = Vec::new();
 
-        let mut instance_tabs: Vec<ViewerTab> = Vec::new();
-        if let Some(path) = preload_file {
-            let path_buf = std::path::PathBuf::from(path);
-            let obj = dicom_open_file(&path_buf).ok();
-            let mut viewer = AttributeEditorDialog::default();
-            match obj {
-                Some(o) => viewer.open_object(path_buf.clone(), o),
-                None => viewer.open_file(&path_buf),
-            }
-            instance_tabs.push(ViewerTab {
-                label: "—".to_owned(),
-                content: TabContent::Attribute {
-                    sop_uid: String::new(),
-                    path: path_buf,
-                    viewer,
-                    loading: false,
-                },
+        let (task_tx, task_rx) = mpsc::channel::<TaskResult>();
+        if let Some(ipc_rx) = ipc_rx {
+            let task_tx = task_tx.clone();
+            let egui_ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for paths in ipc_rx {
+                    let _ = task_tx.send(TaskResult::ExternalOpenPaths {
+                        paths,
+                        focus: true,
+                    });
+                    egui_ctx.request_repaint();
+                }
             });
         }
 
-        let (task_tx, task_rx) = mpsc::channel::<TaskResult>();
+        let (recent_items, recent_items_error) = match RecentItemsStore::open_default() {
+            Ok(store) => (Some(store), None),
+            Err(error) => {
+                eprintln!("[APP] recent-items DB unavailable: {error}");
+                (None, Some(error))
+            }
+        };
 
         let mut app = Self {
             address_bar,
@@ -190,7 +200,17 @@ impl DicomBrowserApp {
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
             rt_bundle_state: None,
+            recent_items,
+            recent_items_error,
+            show_recent_items_dialog: false,
+            recent_items_search: String::new(),
+            recent_items_selected: None,
         };
+
+        if let Some(path) = preload_file {
+            app.open_local_instance_file(std::path::PathBuf::from(path));
+            app.status = "File opened for viewing.".to_owned();
+        }
 
         if show_browser && !app.address_bar.current.is_empty() {
             app.connect_to_address();
@@ -210,6 +230,166 @@ impl DicomBrowserApp {
         self.show_structure_view = false;
         self.show_viewer = true;
         self.open_local_diff_files(left_path, right_path);
+    }
+
+    fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
+        for action in actions {
+            match action {
+                TabAction::ViewRegistration(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote(selection) => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
+                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "Could not resolve the selected registration instance.".to_owned();
+                            }
+                        }
+                        DiffSource::Local { sop_uid, .. } => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
+                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "View Registration requires the instance to be available in the active backend.".to_owned();
+                            }
+                        }
+                    }
+                }
+                TabAction::ViewStructuredReport(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote(selection) => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
+                                self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "Could not resolve the selected structured report instance.".to_owned();
+                            }
+                        }
+                        DiffSource::Local { path, .. } => {
+                            self.open_local_structured_report_file(path);
+                        }
+                    }
+                }
+                TabAction::SetDiffBase(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.status = format!("Diff file A selected: {}", source.label());
+                    self.diff_base = Some(source);
+                }
+                TabAction::CompareWithDiffBase(tab_idx) => {
+                    let Some(base) = self.diff_base.clone() else {
+                        self.status = "No diff file A selected yet.".to_owned();
+                        continue;
+                    };
+                    let Some(right) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.open_diff_between(base, right, ctx);
+                }
+                TabAction::CompareWithOpenTab {
+                    current_idx,
+                    other_idx,
+                } => {
+                    let Some(current) = self.diff_source_for_tab(current_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    let Some(other) = self.diff_source_for_tab(other_idx) else {
+                        self.status = "The selected open file is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.open_diff_between(other, current, ctx);
+                }
+                TabAction::OpenTransMove(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
+                        eprintln!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
+                        continue;
+                    };
+                    match source {
+                        DiffSource::Remote(selection) => {
+                            eprintln!(
+                                "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
+                                selection.study_uid,
+                                selection.series_uid,
+                                selection.sop_uid,
+                            );
+                            if let Some(spec) = self.build_trans_move_spec_for_selection(&selection) {
+                                let Some(backend) = self.backend.as_ref() else {
+                                    self.status = "Trans-Move: no active source backend.".to_owned();
+                                    ctx.request_repaint();
+                                    continue;
+                                };
+                                let first_addr = self.address_bar.history.first()
+                                    .map(|c| c.address().to_owned());
+                                self.status = format!("Opening Trans-Move for {}", selection.label);
+                                self.trans_move_dialog.open_for(
+                                    spec,
+                                    crate::ui::trans_move_dialog::TransMoveSource::Backend(std::sync::Arc::clone(backend)),
+                                    first_addr.as_deref(),
+                                );
+                                ctx.request_repaint();
+                            } else {
+                                self.status = format!(
+                                    "Could not resolve the tab instance for Trans-Move: {}",
+                                    selection.label,
+                                );
+                                eprintln!(
+                                    "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
+                                    selection.study_uid,
+                                    selection.series_uid,
+                                    selection.sop_uid,
+                                );
+                                ctx.request_repaint();
+                            }
+                        }
+                        DiffSource::Local { path, label, .. } => {
+                            match self.build_local_send_context(&path, &label) {
+                                Ok((spec, source)) => {
+                                    let first_addr = self.address_bar.history.first()
+                                        .map(|c| c.address().to_owned());
+                                    self.status = format!("Opening Send dialog for {}", label);
+                                    self.trans_move_dialog.open_for(
+                                        spec,
+                                        source,
+                                        first_addr.as_deref(),
+                                    );
+                                    eprintln!(
+                                        "[TAB] Send requested for local file: {}",
+                                        path.display(),
+                                    );
+                                }
+                                Err(error) => {
+                                    self.status = error.clone();
+                                    eprintln!(
+                                        "[TAB] Send setup failed for local file {}: {}",
+                                        path.display(),
+                                        error,
+                                    );
+                                }
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -239,6 +419,10 @@ impl eframe::App for DicomBrowserApp {
                             if let Some(path) = FileDialog::new().pick_file() {
                                 self.process_local_paths(vec![path]);
                             }
+                            ui.close();
+                        }
+                        if ui.button("Open Recent...").clicked() {
+                            self.show_recent_items_dialog = true;
                             ui.close();
                         }
                         if ui.button("Open Folder...").clicked() {
@@ -288,7 +472,7 @@ impl eframe::App for DicomBrowserApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.heading("DICOM Query Browser");
+                    ui.heading("DICOM Browser");
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     ui.add_space(6.0);
                     ui.label("Open DICOM files, browse studies/series/instances, and compare instances.");
@@ -296,16 +480,8 @@ impl eframe::App for DicomBrowserApp {
             self.show_about_dialog = about_open;
         }
 
-        // Trans-Move dialog — show every frame while open; handle start requests.
-        if self.trans_move_dialog.open {
-            let ctx = ui.ctx().clone();
-            if let Some(req) = self.trans_move_dialog.show(
-                &ctx,
-                ui,
-                &mut self.address_bar.history,
-            ) {
-                self.start_trans_move(req, &ctx);
-            }
+        if self.show_recent_items_dialog {
+            self.show_recent_items_window(ui.ctx());
         }
 
         // ----------------------------------------------------------------
@@ -344,11 +520,12 @@ impl eframe::App for DicomBrowserApp {
                 .min_size(400.0)
                 .max_size(five_sixth_screen)
                 .show_inside(ui, |ui| {
-                    show_instance_tabs(
+                    let actions = show_instance_tabs(
                         &mut self.instance_tabs,
                         &mut self.active_tab,
                         ui,
                     );
+                    self.handle_tab_actions(actions, ui.ctx());
                 });
         }
 
@@ -498,11 +675,12 @@ impl eframe::App for DicomBrowserApp {
                 self.handle_tree_actions(actions, ui);
             } else if self.show_viewer {
                 // Browser is off — viewer fills the full central panel.
-                show_instance_tabs(
+                let actions = show_instance_tabs(
                     &mut self.instance_tabs,
                     &mut self.active_tab,
                     ui,
                 );
+                self.handle_tab_actions(actions, ui.ctx());
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -513,5 +691,135 @@ impl eframe::App for DicomBrowserApp {
                 });
             }
         });
+
+        // Trans-Move dialog — show after panel actions so a tab-menu request can
+        // open the dialog in the same frame.
+        if self.trans_move_dialog.open {
+            let ctx = ui.ctx().clone();
+            if let Some(req) = self.trans_move_dialog.show(
+                &ctx,
+                ui,
+                &mut self.address_bar.history,
+            ) {
+                self.start_trans_move(req, &ctx);
+            }
+        }
+    }
+}
+
+impl DicomBrowserApp {
+    fn show_recent_items_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_recent_items_dialog;
+        let mut selected_item: Option<RecentItem> = None;
+        egui::Window::new("Open Recent")
+            .open(&mut open)
+            .default_size([720.0, 420.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.recent_items_search)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("File name, patient, ID, modality"),
+                    );
+                });
+                ui.add_space(8.0);
+
+                let Some(store) = self.recent_items.as_ref() else {
+                    let message = self
+                        .recent_items_error
+                        .as_deref()
+                        .unwrap_or("Recent items are currently unavailable.");
+                    ui.label(RichText::new(message).color(Color32::from_rgb(200, 80, 80)));
+                    return;
+                };
+
+                let items = match store.query(&self.recent_items_search, 100) {
+                    Ok(items) => items,
+                    Err(error) => {
+                        ui.label(RichText::new(error).color(Color32::from_rgb(200, 80, 80)));
+                        return;
+                    }
+                };
+
+                if items.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("No recent items found")
+                                .italics()
+                                .color(Color32::GRAY),
+                        );
+                    });
+                    return;
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("recent_items_scroll")
+                    .show(ui, |ui| {
+                        for item in &items {
+                            let selected = self.recent_items_selected.as_deref() == Some(item.locator.as_str());
+                            ui.group(|ui| {
+                                let response = ui
+                                    .selectable_label(selected, &item.display_name)
+                                    .on_hover_text(item.details());
+                                if response.clicked() {
+                                    self.recent_items_selected = Some(item.locator.clone());
+                                }
+                                if response.double_clicked() && item.exists() {
+                                    selected_item = Some(item.clone());
+                                }
+                                if !item.subtitle().is_empty() {
+                                    ui.label(RichText::new(item.subtitle()).small().color(Color32::from_gray(180)));
+                                }
+                                ui.label(
+                                    RichText::new(&item.locator)
+                                        .small()
+                                        .monospace()
+                                        .color(Color32::from_gray(140)),
+                                );
+                                if !item.exists() {
+                                    ui.label(
+                                        RichText::new("Missing")
+                                            .small()
+                                            .color(Color32::from_rgb(220, 140, 80)),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                if let Some(locator) = self.recent_items_selected.as_deref() {
+                    if let Some(item) = items.iter().find(|item| item.locator == locator) {
+                        ui.separator();
+                        let can_open = item.exists();
+                        if ui
+                            .add_enabled(can_open, egui::Button::new("Open Selected"))
+                            .clicked()
+                        {
+                            selected_item = Some(item.clone());
+                        }
+                    }
+                }
+            });
+        self.show_recent_items_dialog = open;
+
+        if let Some(item) = selected_item {
+            self.open_recent_item(item);
+            self.show_recent_items_dialog = false;
+        }
+    }
+
+    fn open_recent_item(&mut self, item: RecentItem) {
+        match item.kind {
+            recent_items::RecentItemKind::LocalFile => {
+                if let Some(path) = item.local_path() {
+                    self.process_local_paths(vec![path]);
+                }
+            }
+            recent_items::RecentItemKind::DicomwebUrl => {
+                self.status = "Reopening DICOMWeb recent items is not implemented yet.".to_owned();
+            }
+        }
     }
 }

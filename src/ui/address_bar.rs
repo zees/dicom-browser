@@ -1,6 +1,8 @@
+use std::path::Path;
+
 use egui::{ComboBox, RichText, Ui};
 
-use crate::backend::default_connection_for_address;
+use crate::backend::{AddressKind, classify_address, default_connection_for_address};
 use crate::config::Connection;
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 
@@ -29,13 +31,21 @@ impl Default for AddressBar {
 
 impl AddressBar {
     pub fn from_history(history: Vec<Connection>, last_address: String) -> Self {
+        let mut history: Vec<Connection> = history
+            .into_iter()
+            .filter(|conn| should_persist_in_server_history(conn.address()))
+            .collect();
+
         let current = if last_address.is_empty() {
             history.first().map(|c| c.address().to_owned()).unwrap_or_default()
         } else {
-            last_address
+            if should_persist_in_server_history(&last_address) {
+                last_address
+            } else {
+                history.first().map(|c| c.address().to_owned()).unwrap_or_default()
+            }
         };
 
-        let mut history = history;
         if !current.is_empty() && !history.iter().any(|c| c.address() == current) {
             history.insert(0, default_connection_for_address(&current));
         }
@@ -141,7 +151,9 @@ impl AddressBar {
 
         if confirmed && !self.editing.is_empty() {
             self.current = self.editing.clone();
-            if !self.history.iter().any(|c| c.address() == self.current) {
+            if should_persist_in_server_history(&self.current)
+                && !self.history.iter().any(|c| c.address() == self.current)
+            {
                 self.history.insert(0, default_connection_for_address(&self.current));
                 self.history.truncate(20);
             }
@@ -153,4 +165,13 @@ impl AddressBar {
 
         confirmed
     }
+}
+
+fn should_persist_in_server_history(address: &str) -> bool {
+    if classify_address(address) != AddressKind::FileSystem {
+        return true;
+    }
+
+    let path = Path::new(address);
+    !path.is_file()
 }

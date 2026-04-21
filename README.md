@@ -1,4 +1,4 @@
-# DICOM Query Browser
+# DICOM Browser
 
 A DICOM-Query-Browser in Rust using `egui` / `eframe`.
 
