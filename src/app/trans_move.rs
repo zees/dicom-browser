@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
+use dicom_object::open_file as dicom_open_file;
 use crate::backend::{resolve_address, DicomBackend};
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::config::Connection;
 use crate::ui::trans_move_dialog::{
-    spawn_trans_move_worker, TransMoveInstance, TransMoveSeries, TransMoveSpec, TransMoveStudy,
-    TransMoveRequest,
+    spawn_trans_move_worker, LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance,
+    TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveRequest,
 };
 
 use super::DicomBrowserApp;
@@ -189,13 +190,50 @@ impl DicomBrowserApp {
         None
     }
 
-    /// Called when the user presses Trans-Move in the dialog.
-    pub(super) fn start_trans_move(&mut self, req: TransMoveRequest, ctx: &egui::Context) {
-        let Some(source) = self.backend.as_ref() else {
-            self.status = "Trans-Move: no active source backend.".to_owned();
-            return;
+    pub(super) fn build_local_send_context(
+        &self,
+        path: &std::path::Path,
+        label: &str,
+    ) -> Result<(TransMoveSpec, TransMoveSource), String> {
+        let obj = dicom_open_file(path)
+            .map_err(|e| format!("Could not parse local DICOM file {}: {e}", path.display()))?;
+
+        let instance_number = obj
+            .element_by_name("InstanceNumber")
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| "1".to_owned());
+        let modality = obj
+            .element_by_name("Modality")
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+
+        let series_label = if modality.is_empty() {
+            label.to_owned()
+        } else {
+            format!("[{modality}] {label}")
         };
 
+        Ok((
+            TransMoveSpec {
+                studies: Vec::new(),
+                source_label: format!("Local file — {}", path.display()),
+            },
+            TransMoveSource::LocalFiles(vec![LocalTransMoveSeries {
+                series_label,
+                instances: vec![LocalTransMoveInstance {
+                    path: path.to_path_buf(),
+                    instance_number,
+                }],
+            }]),
+        ))
+    }
+
+    /// Called when the user presses Trans-Move in the dialog.
+    pub(super) fn start_trans_move(&mut self, req: TransMoveRequest, ctx: &egui::Context) {
         let resolved = resolve_address(
             &req.target_address,
             &self.address_bar.history,
@@ -215,7 +253,7 @@ impl DicomBrowserApp {
         self.trans_move_dialog.mark_running(rx, Arc::clone(&cancel));
 
         spawn_trans_move_worker(
-            Arc::clone(source),
+            req.source,
             target,
             req.spec,
             cancel,

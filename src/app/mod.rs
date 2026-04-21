@@ -319,23 +319,72 @@ impl DicomBrowserApp {
                 TabAction::OpenTransMove(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
                         self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
+                        eprintln!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
                         continue;
                     };
                     match source {
                         DiffSource::Remote(selection) => {
+                            eprintln!(
+                                "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
+                                selection.study_uid,
+                                selection.series_uid,
+                                selection.sop_uid,
+                            );
                             if let Some(spec) = self.build_trans_move_spec_for_selection(&selection) {
+                                let Some(backend) = self.backend.as_ref() else {
+                                    self.status = "Trans-Move: no active source backend.".to_owned();
+                                    ctx.request_repaint();
+                                    continue;
+                                };
                                 let first_addr = self.address_bar.history.first()
                                     .map(|c| c.address().to_owned());
+                                self.status = format!("Opening Trans-Move for {}", selection.label);
                                 self.trans_move_dialog.open_for(
                                     spec,
+                                    crate::ui::trans_move_dialog::TransMoveSource::Backend(std::sync::Arc::clone(backend)),
                                     first_addr.as_deref(),
                                 );
+                                ctx.request_repaint();
                             } else {
-                                self.status = "Could not resolve the tab instance for Trans-Move.".to_owned();
+                                self.status = format!(
+                                    "Could not resolve the tab instance for Trans-Move: {}",
+                                    selection.label,
+                                );
+                                eprintln!(
+                                    "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
+                                    selection.study_uid,
+                                    selection.series_uid,
+                                    selection.sop_uid,
+                                );
+                                ctx.request_repaint();
                             }
                         }
-                        DiffSource::Local { .. } => {
-                            self.status = "Trans-Move is only available for instances from the active backend.".to_owned();
+                        DiffSource::Local { path, label, .. } => {
+                            match self.build_local_send_context(&path, &label) {
+                                Ok((spec, source)) => {
+                                    let first_addr = self.address_bar.history.first()
+                                        .map(|c| c.address().to_owned());
+                                    self.status = format!("Opening Send dialog for {}", label);
+                                    self.trans_move_dialog.open_for(
+                                        spec,
+                                        source,
+                                        first_addr.as_deref(),
+                                    );
+                                    eprintln!(
+                                        "[TAB] Send requested for local file: {}",
+                                        path.display(),
+                                    );
+                                }
+                                Err(error) => {
+                                    self.status = error.clone();
+                                    eprintln!(
+                                        "[TAB] Send setup failed for local file {}: {}",
+                                        path.display(),
+                                        error,
+                                    );
+                                }
+                            }
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -423,7 +472,7 @@ impl eframe::App for DicomBrowserApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.heading("DICOM Query Browser");
+                    ui.heading("DICOM Browser");
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     ui.add_space(6.0);
                     ui.label("Open DICOM files, browse studies/series/instances, and compare instances.");
@@ -433,18 +482,6 @@ impl eframe::App for DicomBrowserApp {
 
         if self.show_recent_items_dialog {
             self.show_recent_items_window(ui.ctx());
-        }
-
-        // Trans-Move dialog — show every frame while open; handle start requests.
-        if self.trans_move_dialog.open {
-            let ctx = ui.ctx().clone();
-            if let Some(req) = self.trans_move_dialog.show(
-                &ctx,
-                ui,
-                &mut self.address_bar.history,
-            ) {
-                self.start_trans_move(req, &ctx);
-            }
         }
 
         // ----------------------------------------------------------------
@@ -654,6 +691,19 @@ impl eframe::App for DicomBrowserApp {
                 });
             }
         });
+
+        // Trans-Move dialog — show after panel actions so a tab-menu request can
+        // open the dialog in the same frame.
+        if self.trans_move_dialog.open {
+            let ctx = ui.ctx().clone();
+            if let Some(req) = self.trans_move_dialog.show(
+                &ctx,
+                ui,
+                &mut self.address_bar.history,
+            ) {
+                self.start_trans_move(req, &ctx);
+            }
+        }
     }
 }
 

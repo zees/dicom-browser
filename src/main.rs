@@ -97,7 +97,7 @@ fn main() -> eframe::Result<()> {
     // Default: full browser
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("DICOM Query Browser")
+            .with_title("DICOM Browser")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(icon),
@@ -105,7 +105,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "DICOM Query Browser",
+        "DICOM Browser",
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);

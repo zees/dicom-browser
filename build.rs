@@ -23,6 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     winresource::WindowsResource::new()
         .set_icon(ico_path.to_string_lossy().as_ref())
+        .set("FileDescription", "DICOM Browser")
+        .set("ProductName", "DICOM Browser")
+        .set("CompanyName", "RTSEC Tooling")
         .compile()?;
 
     Ok(())

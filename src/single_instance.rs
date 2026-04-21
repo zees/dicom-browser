@@ -62,7 +62,7 @@ pub fn initialize(startup_paths: Option<&[PathBuf]>) -> Result<StartupMode, Stri
 
 pub fn show_handoff_error(message: &str) {
     let _ = rfd::MessageDialog::new()
-        .set_title("DICOM Query Browser")
+        .set_title("DICOM Browser")
         .set_description(message)
         .set_level(rfd::MessageLevel::Error)
         .set_buttons(rfd::MessageButtons::Ok)

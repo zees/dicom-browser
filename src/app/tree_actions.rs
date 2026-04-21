@@ -178,10 +178,15 @@ impl DicomBrowserApp {
                 }
                 TreeAction::OpenTransMove { pi, si, ri, ii } => {
                     if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
+                        let Some(backend) = self.backend.as_ref() else {
+                            self.status = "No active backend to move from.".to_owned();
+                            continue;
+                        };
                         let first_addr = self.address_bar.history.first()
                             .map(|c| c.address().to_owned());
                         self.trans_move_dialog.open_for(
                             spec,
+                            crate::ui::trans_move_dialog::TransMoveSource::Backend(Arc::clone(backend)),
                             first_addr.as_deref(),
                         );
                     } else {

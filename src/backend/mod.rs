@@ -571,7 +571,7 @@ pub fn is_spatial_reg(modality: &str) -> bool {
 pub fn is_structured_report(modality: &str) -> bool {
     matches!(
         modality.to_uppercase().as_str(),
-        "SR" | "KOS"
+        "SR" | "KO"
     )
 }
 

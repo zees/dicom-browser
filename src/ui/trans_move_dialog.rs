@@ -1,11 +1,13 @@
 //! Trans-Move dialog — copy DICOM data from the active source backend to any target.
 
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
     Arc, Mutex,
 };
 
+use dicom_object::open_file as dicom_open_file;
 use egui::{Color32, RichText, ScrollArea, Ui};
 
 use crate::backend::{classify_address, AddressKind, DicomBackend, Instance, Series};
@@ -72,6 +74,33 @@ pub struct TransMoveSpec {
     pub source_label: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct LocalTransMoveInstance {
+    pub path: PathBuf,
+    pub instance_number: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalTransMoveSeries {
+    pub series_label: String,
+    pub instances: Vec<LocalTransMoveInstance>,
+}
+
+#[derive(Clone)]
+pub enum TransMoveSource {
+    Backend(Arc<dyn DicomBackend>),
+    LocalFiles(Vec<LocalTransMoveSeries>),
+}
+
+impl TransMoveSource {
+    fn action_label(&self) -> &'static str {
+        match self {
+            TransMoveSource::Backend(_) => "Trans-Move",
+            TransMoveSource::LocalFiles(_) => "Send",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dialog state
 // ---------------------------------------------------------------------------
@@ -81,6 +110,7 @@ pub struct TransMoveDialog {
 
     /// What to transfer (set when the dialog is opened).
     spec: Option<TransMoveSpec>,
+    source: Option<TransMoveSource>,
 
     /// Currently typed / selected target address.
     pub target_editing: String,
@@ -112,6 +142,7 @@ impl Default for TransMoveDialog {
         Self {
             open: false,
             spec: None,
+            source: None,
             target_editing: String::new(),
             log: Vec::new(),
             running: false,
@@ -129,8 +160,14 @@ impl Default for TransMoveDialog {
 impl TransMoveDialog {
     /// Open (or re-open) the dialog for a new scope.
     /// Resets all progress state.
-    pub fn open_for(&mut self, spec: TransMoveSpec, history_first: Option<&str>) {
+    pub fn open_for(
+        &mut self,
+        spec: TransMoveSpec,
+        source: TransMoveSource,
+        history_first: Option<&str>,
+    ) {
         self.spec = Some(spec);
+        self.source = Some(source);
         self.log.clear();
         self.running = false;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -254,8 +291,13 @@ impl TransMoveDialog {
                 // ── Buttons ──────────────────────────────────────────────
                 ui.horizontal(|ui| {
                     let can_start = !self.running && !self.target_editing.trim().is_empty();
+                    let action_label = self
+                        .source
+                        .as_ref()
+                        .map(TransMoveSource::action_label)
+                        .unwrap_or("Trans-Move");
                     if ui
-                        .add_enabled(can_start, egui::Button::new("Trans-Move"))
+                        .add_enabled(can_start, egui::Button::new(action_label))
                         .clicked()
                     {
                         // Persist the target address to history.
@@ -264,10 +306,13 @@ impl TransMoveDialog {
                             history.insert(0, default_connection_for_address(&addr));
                             history.truncate(20);
                         }
-                        request = Some(TransMoveRequest {
-                            spec: spec.clone(),
-                            target_address: addr,
-                        });
+                        if let Some(source) = self.source.clone() {
+                            request = Some(TransMoveRequest {
+                                spec: spec.clone(),
+                                source,
+                                target_address: addr,
+                            });
+                        }
                     }
 
                     if self.running {
@@ -415,6 +460,7 @@ impl TransMoveDialog {
 /// Returned by `show()` when the user presses Trans-Move.
 pub struct TransMoveRequest {
     pub spec: TransMoveSpec,
+    pub source: TransMoveSource,
     pub target_address: String,
 }
 
@@ -424,7 +470,7 @@ pub struct TransMoveRequest {
 
 /// Spawn the trans-move worker on a new thread.
 pub fn spawn_trans_move_worker(
-    source: Arc<dyn DicomBackend>,
+    source: TransMoveSource,
     target: Arc<dyn DicomBackend>,
     spec: TransMoveSpec,
     cancel: Arc<AtomicBool>,
@@ -455,7 +501,7 @@ pub fn spawn_trans_move_worker(
 
 /// Retrieve one instance from `source` and store it to `target`.
 /// Retries with exponential backoff on association-level rejections.
-fn transfer_instance(
+fn transfer_instance_from_backend(
     source: &dyn DicomBackend,
     target: &dyn DicomBackend,
     study_uid: &str,
@@ -491,7 +537,16 @@ fn transfer_instance(
     Err(format!("retrieve: {last_err}"))
 }
 
-fn run_trans_move(
+fn transfer_local_instance(
+    target: &dyn DicomBackend,
+    inst: &LocalTransMoveInstance,
+) -> Result<(), String> {
+    let obj = dicom_open_file(&inst.path)
+        .map_err(|e| format!("open {}: {e}", inst.path.display()))?;
+    target.store_instance_object(&obj).map_err(|e| format!("store: {e}"))
+}
+
+fn run_backend_trans_move(
     source: Arc<dyn DicomBackend>,
     target: Arc<dyn DicomBackend>,
     spec: TransMoveSpec,
@@ -586,7 +641,7 @@ fn run_trans_move(
                     let error = if cancel.load(Ordering::Relaxed) {
                         Some("cancelled".to_owned())
                     } else {
-                        transfer_instance(
+                        transfer_instance_from_backend(
                             &*source, &*target,
                             &study_uid, &series_uid,
                             &inst, &cancel,
@@ -628,6 +683,77 @@ fn run_trans_move(
         total_errors,
     });
     ctx.request_repaint();
+}
+
+fn run_local_send(
+    target: Arc<dyn DicomBackend>,
+    series_list: Vec<LocalTransMoveSeries>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<TransMoveUpdate>,
+    ctx: egui::Context,
+) {
+    let mut total_done = 0usize;
+    let mut total_errors = 0usize;
+
+    for series in &series_list {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let total_in_series = series.instances.len();
+        let _ = tx.send(TransMoveUpdate::SeriesStart {
+            label: series.series_label.clone(),
+            total: total_in_series,
+        });
+        ctx.request_repaint();
+
+        for (index, inst) in series.instances.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let error = transfer_local_instance(&*target, inst).err();
+            let is_error = error.is_some();
+            if is_error {
+                total_errors += 1;
+            } else {
+                total_done += 1;
+            }
+
+            let _ = tx.send(TransMoveUpdate::InstanceDone {
+                number: inst.instance_number.clone(),
+                done_in_series: index + 1,
+                total_in_series,
+                is_error,
+                message: error.unwrap_or_default(),
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    let _ = tx.send(TransMoveUpdate::Done {
+        total_done,
+        total_errors,
+    });
+    ctx.request_repaint();
+}
+
+fn run_trans_move(
+    source: TransMoveSource,
+    target: Arc<dyn DicomBackend>,
+    spec: TransMoveSpec,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<TransMoveUpdate>,
+    ctx: egui::Context,
+) {
+    match source {
+        TransMoveSource::Backend(source) => {
+            run_backend_trans_move(source, target, spec, cancel, tx, ctx);
+        }
+        TransMoveSource::LocalFiles(series_list) => {
+            run_local_send(target, series_list, cancel, tx, ctx);
+        }
+    }
 }
 
 // ── Conversion helpers ───────────────────────────────────────────────────────
