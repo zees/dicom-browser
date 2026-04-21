@@ -33,8 +33,8 @@ use crate::ui::{
 };
 
 use self::search::SearchUiState;
-use self::tabs::{show_instance_tabs, show_loading_spinner};
-use self::types::{DiffSelection, PendingNavigation, TabContent, TaskResult, ViewerTab};
+use self::tabs::{show_instance_tabs, show_loading_spinner, TabAction};
+use self::types::{DiffSource, PendingNavigation, TabContent, TaskResult, ViewerTab};
 
 pub struct DicomBrowserApp {
     // Address bar
@@ -86,7 +86,7 @@ pub struct DicomBrowserApp {
     pending_navigation: Option<PendingNavigation>,
 
     // Base instance chosen as File A for DICOM diffing.
-    diff_base: Option<DiffSelection>,
+    diff_base: Option<DiffSource>,
 
     // About window visibility.
     show_about_dialog: bool,
@@ -104,16 +104,17 @@ pub struct DicomBrowserApp {
 }
 
 impl DicomBrowserApp {
-    pub fn new(cc: &CreationContext) -> Self {
-        Self::new_with_options(cc, true, true, None, None)
+    pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
+        Self::new_with_options(cc, true, true, ipc_rx, None, None)
     }
 
     /// Create the app with explicit panel visibility and an optional file to preload
     /// into the instance viewer.
     pub fn new_with_options(
-        _cc: &CreationContext,
+        cc: &CreationContext,
         show_browser: bool,
         show_structure_view: bool,
+        ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>,
         preload_file: Option<&str>,
         startup_input: Option<&str>,
     ) -> Self {
@@ -140,6 +141,12 @@ impl DicomBrowserApp {
         if let Some(path) = preload_file {
             let path_buf = std::path::PathBuf::from(path);
             let obj = dicom_open_file(&path_buf).ok();
+            let sop_uid = Self::sop_uid_or_path(&path_buf);
+            let label = path_buf
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             let mut viewer = AttributeEditorDialog::default();
             match obj {
                 Some(o) => viewer.open_object(path_buf.clone(), o),
@@ -148,8 +155,13 @@ impl DicomBrowserApp {
             instance_tabs.push(ViewerTab {
                 label: "—".to_owned(),
                 content: TabContent::Attribute {
-                    sop_uid: String::new(),
-                    path: path_buf,
+                    sop_uid: sop_uid.clone(),
+                    path: path_buf.clone(),
+                    diff_source: DiffSource::Local {
+                        sop_uid,
+                        path: path_buf,
+                        label,
+                    },
                     viewer,
                     loading: false,
                 },
@@ -157,6 +169,19 @@ impl DicomBrowserApp {
         }
 
         let (task_tx, task_rx) = mpsc::channel::<TaskResult>();
+        if let Some(ipc_rx) = ipc_rx {
+            let task_tx = task_tx.clone();
+            let egui_ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for paths in ipc_rx {
+                    let _ = task_tx.send(TaskResult::ExternalOpenPaths {
+                        paths,
+                        focus: true,
+                    });
+                    egui_ctx.request_repaint();
+                }
+            });
+        }
 
         let mut app = Self {
             address_bar,
@@ -210,6 +235,69 @@ impl DicomBrowserApp {
         self.show_structure_view = false;
         self.show_viewer = true;
         self.open_local_diff_files(left_path, right_path);
+    }
+
+    fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
+        for action in actions {
+            match action {
+                TabAction::SetDiffBase(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.status = format!("Diff file A selected: {}", source.label());
+                    self.diff_base = Some(source);
+                }
+                TabAction::CompareWithDiffBase(tab_idx) => {
+                    let Some(base) = self.diff_base.clone() else {
+                        self.status = "No diff file A selected yet.".to_owned();
+                        continue;
+                    };
+                    let Some(right) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.open_diff_between(base, right, ctx);
+                }
+                TabAction::CompareWithOpenTab {
+                    current_idx,
+                    other_idx,
+                } => {
+                    let Some(current) = self.diff_source_for_tab(current_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    let Some(other) = self.diff_source_for_tab(other_idx) else {
+                        self.status = "The selected open file is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.open_diff_between(other, current, ctx);
+                }
+                TabAction::OpenTransMove(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
+                        continue;
+                    };
+                    match source {
+                        DiffSource::Remote(selection) => {
+                            if let Some(spec) = self.build_trans_move_spec_for_selection(&selection) {
+                                let first_addr = self.address_bar.history.first()
+                                    .map(|c| c.address().to_owned());
+                                self.trans_move_dialog.open_for(
+                                    spec,
+                                    first_addr.as_deref(),
+                                );
+                            } else {
+                                self.status = "Could not resolve the tab instance for Trans-Move.".to_owned();
+                            }
+                        }
+                        DiffSource::Local { .. } => {
+                            self.status = "Trans-Move is only available for instances from the active backend.".to_owned();
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -344,11 +432,12 @@ impl eframe::App for DicomBrowserApp {
                 .min_size(400.0)
                 .max_size(five_sixth_screen)
                 .show_inside(ui, |ui| {
-                    show_instance_tabs(
+                    let actions = show_instance_tabs(
                         &mut self.instance_tabs,
                         &mut self.active_tab,
                         ui,
                     );
+                    self.handle_tab_actions(actions, ui.ctx());
                 });
         }
 
@@ -498,11 +587,12 @@ impl eframe::App for DicomBrowserApp {
                 self.handle_tree_actions(actions, ui);
             } else if self.show_viewer {
                 // Browser is off — viewer fills the full central panel.
-                show_instance_tabs(
+                let actions = show_instance_tabs(
                     &mut self.instance_tabs,
                     &mut self.active_tab,
                     ui,
                 );
+                self.handle_tab_actions(actions, ui.ctx());
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(

@@ -4,11 +4,12 @@ mod app;
 mod backend;
 pub mod config;
 pub mod dicomhelper;
+mod single_instance;
 mod ui;
 pub mod model;
 
 use egui::{FontData, FontDefinitions, FontFamily};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -59,6 +60,36 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
+    let startup_paths = startup_single_file
+        .as_ref()
+        .map(|path| vec![PathBuf::from(path)])
+        .or_else(|| {
+            startup_diff_files
+                .as_ref()
+                .map(|(left, right)| vec![PathBuf::from(left), PathBuf::from(right)])
+        });
+
+    let mut ipc_rx = None;
+    let mut single_instance_guard = None;
+    match single_instance::initialize(startup_paths.as_deref()) {
+        Ok(single_instance::StartupMode::Primary(primary)) => {
+            let (guard, receiver) = primary.into_parts();
+            single_instance_guard = Some(guard);
+            ipc_rx = Some(receiver);
+        }
+        Ok(single_instance::StartupMode::SecondaryHandled) => {
+            return Ok(());
+        }
+        Ok(single_instance::StartupMode::SecondaryCanContinue) => {}
+        Err(message) => {
+            if startup_paths.is_some() {
+                single_instance::show_handoff_error(&message);
+                return Ok(());
+            }
+            eprintln!("[APP] single-instance setup unavailable: {message}");
+        }
+    }
+    let _single_instance_guard = single_instance_guard;
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon/dicom_browser_logo.png"))
         .expect("Failed to load application icon");
@@ -83,6 +114,7 @@ fn main() -> eframe::Result<()> {
                     cc,
                     false,
                     false,
+                    ipc_rx,
                     Some(path),
                     None,
                 )))
@@ -91,6 +123,7 @@ fn main() -> eframe::Result<()> {
                     cc,
                     false,
                     false,
+                    ipc_rx,
                     None,
                     None,
                 );
@@ -101,11 +134,12 @@ fn main() -> eframe::Result<()> {
                     cc,
                     true,
                     true,
+                    ipc_rx,
                     None,
                     startup_input.as_deref(),
                 )))
             } else {
-                Ok(Box::new(app::DicomBrowserApp::new(cc)))
+                Ok(Box::new(app::DicomBrowserApp::new(cc, ipc_rx)))
             }
         }),
     )

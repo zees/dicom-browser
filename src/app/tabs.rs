@@ -2,11 +2,22 @@ use egui::{Color32, RichText};
 
 use super::types::{TabContent, ViewerTab};
 
+pub(super) enum TabAction {
+    SetDiffBase(usize),
+    CompareWithDiffBase(usize),
+    CompareWithOpenTab {
+        current_idx: usize,
+        other_idx: usize,
+    },
+    OpenTransMove(usize),
+}
+
 pub(super) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
     ui: &mut egui::Ui,
-) {
+) -> Vec<TabAction> {
+    let mut actions = Vec::new();
     if tabs.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(
@@ -15,11 +26,12 @@ pub(super) fn show_instance_tabs(
                     .color(Color32::GRAY),
             );
         });
-        return;
+        return actions;
     }
 
     let mut close_idx: Option<usize> = None;
     let mut clicked_tab: Option<usize> = None;
+    let diff_targets = collect_diff_targets(tabs);
 
     egui::Panel::left("instance_tab_bar")
         .resizable(false)
@@ -49,6 +61,41 @@ pub(super) fn show_instance_tabs(
                                     .on_hover_text(hover);
                                 if label_resp.clicked() {
                                     clicked_tab = Some(i);
+                                }
+                                if tab_has_instance_menu(tab) {
+                                    ui.menu_button("...", |ui| {
+                                        if ui.button("Set as Diff File A").clicked() {
+                                            actions.push(TabAction::SetDiffBase(i));
+                                            ui.close();
+                                        }
+                                        if ui.button("Compare with Diff File A").clicked() {
+                                            actions.push(TabAction::CompareWithDiffBase(i));
+                                            ui.close();
+                                        }
+                                        if diff_targets.iter().any(|(idx, _)| *idx != i) {
+                                            ui.menu_button("Diff against open file", |ui| {
+                                                for (other_idx, other_label) in &diff_targets {
+                                                    if *other_idx == i {
+                                                        continue;
+                                                    }
+                                                    if ui.button(other_label).clicked() {
+                                                        actions.push(TabAction::CompareWithOpenTab {
+                                                            current_idx: i,
+                                                            other_idx: *other_idx,
+                                                        });
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            ui.add_enabled(false, egui::Button::new("Diff against open file"));
+                                        }
+                                        ui.separator();
+                                        if ui.button("Trans-Move").clicked() {
+                                            actions.push(TabAction::OpenTransMove(i));
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -192,6 +239,8 @@ pub(super) fn show_instance_tabs(
             }
         }
     });
+
+    actions
 }
 
 fn tab_is_loading(tab: &ViewerTab) -> bool {
@@ -218,6 +267,34 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
     }
+}
+
+fn tab_has_instance_menu(tab: &ViewerTab) -> bool {
+    matches!(tab.content, TabContent::Attribute { .. } | TabContent::StructuredReport { .. })
+}
+
+fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
+    tabs.iter()
+        .enumerate()
+        .filter_map(|(idx, tab)| match &tab.content {
+            TabContent::Attribute { loading, path, .. } if !*loading => {
+                let detail = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let label = if detail.is_empty() {
+                    tab.label.clone()
+                } else {
+                    format!("{}: {}", tab.label, detail)
+                };
+                Some((idx, label))
+            }
+            TabContent::StructuredReport { loading, sop_uid, .. } if !*loading => {
+                Some((idx, format!("{}: {}", tab.label, sop_uid)))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn show_loading_spinner(ui: &mut egui::Ui, msg: &str) {

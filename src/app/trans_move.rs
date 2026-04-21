@@ -11,6 +11,7 @@ use crate::ui::trans_move_dialog::{
 };
 
 use super::DicomBrowserApp;
+use super::types::DiffSelection;
 
 impl DicomBrowserApp {
     /// Build a `TransMoveSpec` from the tree selection indices.
@@ -164,6 +165,28 @@ impl DicomBrowserApp {
             }
             _ => format!("Patient {}", patient.patient_name),
         }
+    }
+
+    pub(super) fn build_trans_move_spec_for_selection(
+        &self,
+        selection: &DiffSelection,
+    ) -> Option<TransMoveSpec> {
+        for (pi, patient) in self.patients.iter().enumerate() {
+            for (si, study) in patient.studies.iter().enumerate() {
+                if study.study_instance_uid != selection.study_uid {
+                    continue;
+                }
+                for (ri, series) in study.series.iter().enumerate() {
+                    if series.series_instance_uid != selection.series_uid {
+                        continue;
+                    }
+                    if let Some(ii) = series.instances.iter().position(|inst| inst.sop_instance_uid == selection.sop_uid) {
+                        return self.build_trans_move_spec(pi, Some(si), Some(ri), Some(ii));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Called when the user presses Trans-Move in the dialog.

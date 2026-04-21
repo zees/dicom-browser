@@ -23,6 +23,12 @@ impl DicomBrowserApp {
             };
             processed += 1;
             match result {
+                TaskResult::ExternalOpenPaths { paths, focus } => {
+                    self.process_local_paths(paths);
+                    if focus {
+                        self.request_foreground(ui.ctx());
+                    }
+                }
                 TaskResult::PatientsLoadProgress { processed, total, parsed } => {
                     self.patients_load_progress = Some((processed, total, parsed));
                     if total > 0 {

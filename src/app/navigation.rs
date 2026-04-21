@@ -13,7 +13,7 @@ use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{TreeSelection, TreeViewState};
 
 use super::DicomBrowserApp;
-use super::types::{PendingNavigation, TabContent, TaskResult, ViewerTab};
+use super::types::{DiffSelection, DiffSource, PendingNavigation, TabContent, TaskResult, ViewerTab};
 
 impl DicomBrowserApp {
     /// Switch to the appropriate backend for the current address bar value,
@@ -301,6 +301,13 @@ impl DicomBrowserApp {
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),
+                    diff_source: DiffSource::Remote(DiffSelection {
+                        study_uid: study_uid.clone(),
+                        series_uid: series_uid.clone(),
+                        sop_uid: sop_uid.clone(),
+                        sop_class_uid: sop_class_uid.clone(),
+                        label: format!("{} #{}", series.modality, instance.instance_number),
+                    }),
                     viewer: AttributeEditorDialog::default(),
                     loading: true,
                 },

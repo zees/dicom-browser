@@ -14,7 +14,7 @@ use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::reg_worker::load_registration;
 use super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::series_worker::decode_series_frames;
-use super::types::{TabContent, TaskResult, ViewerTab};
+use super::types::{DiffSource, TabContent, TaskResult, ViewerTab};
 
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
@@ -57,6 +57,7 @@ impl DicomBrowserApp {
                                 label: modality.clone(),
                                 content: TabContent::StructuredReport {
                                     sop_uid: sop_uid.clone(),
+                                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                                     viewer: SrViewer::default(),
                                     loading: true,
                                 },
@@ -67,6 +68,7 @@ impl DicomBrowserApp {
                                 content: TabContent::Attribute {
                                     sop_uid: sop_uid.clone(),
                                     path: std::path::PathBuf::new(),
+                                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                                     viewer: AttributeEditorDialog::default(),
                                     loading: true,
                                 },
@@ -95,8 +97,8 @@ impl DicomBrowserApp {
                     }
                 }
                 TreeAction::SelectDiffBase(pi, si, ri, ii) => {
-                    let base = self.make_diff_selection(pi, si, ri, ii);
-                    self.status = format!("Diff file A selected: {}", base.label);
+                    let base = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
+                    self.status = format!("Diff file A selected: {}", base.label());
                     self.diff_base = Some(base);
                 }
                 TreeAction::CompareWithDiffBase(pi, si, ri, ii) => {
@@ -104,37 +106,18 @@ impl DicomBrowserApp {
                         self.status = "No diff file A selected yet. Right-click an instance and choose 'Set as Diff File A'.".to_owned();
                         continue;
                     };
-                    let right = self.make_diff_selection(pi, si, ri, ii);
-                    self.open_diff_tab(base, right, ui.ctx());
+                    let right = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
+                    self.open_diff_between(base, right, ui.ctx());
                 }
                 TreeAction::CompareWithOpenFile(pi, si, ri, ii, open_sop_uid) => {
-                    let right = self.make_diff_selection(pi, si, ri, ii);
+                    let right = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
 
-                    if let Some(left) = self.find_diff_selection_by_sop_uid(&open_sop_uid) {
-                        self.open_diff_tab(left, right, ui.ctx());
+                    if let Some(left) = self.find_open_diff_source_by_sop_uid(&open_sop_uid) {
+                        self.open_diff_between(left, right, ui.ctx());
                         continue;
                     }
 
-                    let left_path = self.instance_tabs.iter().find_map(|tab| {
-                        if let TabContent::Attribute {
-                            sop_uid,
-                            path,
-                            loading,
-                            ..
-                        } = &tab.content
-                        {
-                            if !*loading && *sop_uid == open_sop_uid && !path.as_os_str().is_empty() {
-                                return Some(path.clone());
-                            }
-                        }
-                        None
-                    });
-
-                    if let Some(path) = left_path {
-                        self.open_diff_tab_with_left_path(open_sop_uid, path, right, ui.ctx());
-                    } else {
-                        self.status = "Selected open file is no longer available for diff".to_owned();
-                    }
+                    self.status = "Selected open file is no longer available for diff".to_owned();
                 }
                 TreeAction::ViewSeries(pi, si, ri) => {
                     let Some(_backend) = self.backend.as_ref() else {
@@ -481,6 +464,7 @@ impl DicomBrowserApp {
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
+                            diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                             viewer: AttributeEditorDialog::default(),
                             loading: true,
                         },

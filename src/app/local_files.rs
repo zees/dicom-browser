@@ -3,7 +3,7 @@ use dicom_object::open_file as dicom_open_file;
 use crate::ui::attribute_editor::AttributeEditorDialog;
 
 use super::DicomBrowserApp;
-use super::types::{TabContent, ViewerTab};
+use super::types::{DiffSource, TabContent, ViewerTab};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
@@ -35,8 +35,17 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             label: "FS".to_owned(),
             content: TabContent::Attribute {
-                sop_uid,
-                path,
+                sop_uid: sop_uid.clone(),
+                path: path.clone(),
+                diff_source: DiffSource::Local {
+                    sop_uid,
+                    path: path.clone(),
+                    label: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                },
                 viewer,
                 loading: false,
             },
@@ -80,6 +89,12 @@ impl DicomBrowserApp {
             return;
         }
 
+        if path.is_file() {
+            self.open_local_instance_file(path.clone());
+            self.status = format!("Opened file: {}", path.display());
+            return;
+        }
+
         let path_text = path.to_string_lossy().into_owned();
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
@@ -104,4 +119,135 @@ impl DicomBrowserApp {
             .collect();
         self.process_local_paths(dropped_paths);
     }
+
+    pub(super) fn request_foreground(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Critical,
+        ));
+        #[cfg(windows)]
+        unsafe {
+            windows_raise_current_window();
+        }
+    }
+}
+
+#[cfg(windows)]
+type Hwnd = isize;
+
+#[cfg(windows)]
+type HwndInsertAfter = isize;
+
+#[cfg(windows)]
+type Bool = i32;
+
+#[cfg(windows)]
+type Lparam = isize;
+
+#[cfg(windows)]
+const SW_RESTORE: i32 = 9;
+
+#[cfg(windows)]
+const SW_SHOW: i32 = 5;
+
+#[cfg(windows)]
+const SWP_NOMOVE: u32 = 0x0002;
+
+#[cfg(windows)]
+const SWP_NOSIZE: u32 = 0x0001;
+
+#[cfg(windows)]
+const SWP_SHOWWINDOW: u32 = 0x0040;
+
+#[cfg(windows)]
+const HWND_TOPMOST: HwndInsertAfter = -1;
+
+#[cfg(windows)]
+const HWND_NOTOPMOST: HwndInsertAfter = -2;
+
+#[cfg(windows)]
+unsafe fn windows_raise_current_window() {
+    let mut hwnd: Hwnd = 0;
+    let hwnd_ptr = &mut hwnd as *mut Hwnd;
+    EnumWindows(Some(enum_windows_proc), hwnd_ptr as Lparam);
+    if hwnd == 0 {
+        return;
+    }
+
+    let foreground = GetForegroundWindow();
+    let current_thread = GetCurrentThreadId();
+    let mut foreground_thread = 0u32;
+    if foreground != 0 {
+        foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+    }
+
+    if foreground_thread != 0 && foreground_thread != current_thread {
+        let _ = AttachThreadInput(foreground_thread, current_thread, 1);
+    }
+
+    if IsIconic(hwnd) != 0 {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetActiveWindow(hwnd);
+    let _ = SetFocus(hwnd);
+
+    if foreground_thread != 0 && foreground_thread != current_thread {
+        let _ = AttachThreadInput(foreground_thread, current_thread, 0);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != std::process::id() {
+        return 1;
+    }
+
+    let slot = lparam as *mut Hwnd;
+    if !slot.is_null() {
+        *slot = hwnd;
+    }
+    0
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: Bool) -> Bool;
+    fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+    fn EnumWindows(
+        lp_enum_func: Option<unsafe extern "system" fn(Hwnd, Lparam) -> Bool>,
+        lparam: Lparam,
+    ) -> Bool;
+    fn GetCurrentThreadId() -> u32;
+    fn GetForegroundWindow() -> Hwnd;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+    fn IsIconic(hwnd: Hwnd) -> Bool;
+    fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
+    fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+    fn SetWindowPos(
+        hwnd: Hwnd,
+        hwnd_insert_after: HwndInsertAfter,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> Bool;
+    fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
 }

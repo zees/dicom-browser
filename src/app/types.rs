@@ -11,6 +11,10 @@ use crate::ui::{
 };
 
 pub(super) enum TaskResult {
+    ExternalOpenPaths {
+        paths: Vec<std::path::PathBuf>,
+        focus: bool,
+    },
     /// Filesystem scan progress while loading studies.
     PatientsLoadProgress {
         processed: usize,
@@ -178,12 +182,39 @@ pub(super) enum PendingNavigation {
     },
 }
 
+#[derive(Clone)]
+pub(super) enum DiffSource {
+    Remote(DiffSelection),
+    Local {
+        sop_uid: String,
+        path: std::path::PathBuf,
+        label: String,
+    },
+}
+
+impl DiffSource {
+    pub fn sop_uid(&self) -> &str {
+        match self {
+            DiffSource::Remote(selection) => &selection.sop_uid,
+            DiffSource::Local { sop_uid, .. } => sop_uid,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            DiffSource::Remote(selection) => &selection.label,
+            DiffSource::Local { label, .. } => label,
+        }
+    }
+}
+
 pub(super) enum TabContent {
     Attribute {
         /// SOP Instance UID - used for deduplication.
         sop_uid: String,
         /// The downloaded file path (empty while loading).
         path: std::path::PathBuf,
+        diff_source: DiffSource,
         viewer: AttributeEditorDialog,
         loading: bool,
     },
@@ -212,6 +243,7 @@ pub(super) enum TabContent {
     StructuredReport {
         /// SOP Instance UID – used for deduplication.
         sop_uid: String,
+        diff_source: DiffSource,
         viewer: SrViewer,
         loading: bool,
     },
