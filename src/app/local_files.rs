@@ -3,11 +3,17 @@ use dicom_object::open_file as dicom_open_file;
 use crate::ui::attribute_editor::AttributeEditorDialog;
 
 use super::DicomBrowserApp;
+use super::recent_items::RecentItemMetadata;
 use super::types::{DiffSource, TabContent, ViewerTab};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
         let obj = dicom_open_file(&path).ok();
+        let recent_metadata = obj
+            .as_ref()
+            .map(|obj| RecentItemMetadata::from_dicom_object(&path, obj))
+            .unwrap_or_else(|| RecentItemMetadata::for_local_path(&path));
+        self.record_recent_local_file(&path, Some(&recent_metadata));
         let sop_uid = obj
             .as_ref()
             .and_then(|o| {
@@ -107,7 +113,26 @@ impl DicomBrowserApp {
         self.connect_to_address();
     }
 
+    pub(super) fn record_recent_local_file(
+        &mut self,
+        path: &std::path::Path,
+        metadata: Option<&RecentItemMetadata>,
+    ) {
+        let Some(store) = self.recent_items.as_mut() else {
+            return;
+        };
+        if let Err(error) = store.record_local_file(path, metadata) {
+            self.recent_items_error = Some(error.clone());
+            eprintln!("[APP] recent-item recording failed: {error}");
+        }
+    }
+
     pub(super) fn handle_os_drop(&mut self, ctx: &egui::Context) {
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
+        if !hovered_files.is_empty() {
+            ctx.request_repaint();
+        }
+
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if dropped_files.is_empty() {
             return;
@@ -117,7 +142,13 @@ impl DicomBrowserApp {
             .into_iter()
             .filter_map(|file| file.path)
             .collect();
+        if dropped_paths.is_empty() {
+            self.status = "Input ignored: dropped items did not contain local filesystem paths".to_owned();
+            ctx.request_repaint();
+            return;
+        }
         self.process_local_paths(dropped_paths);
+        ctx.request_repaint();
     }
 
     pub(super) fn request_foreground(&self, ctx: &egui::Context) {

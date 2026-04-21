@@ -142,6 +142,8 @@ impl DicomBrowserApp {
         left_path: std::path::PathBuf,
         right_path: std::path::PathBuf,
     ) {
+        self.record_recent_local_file(&left_path, None);
+        self.record_recent_local_file(&right_path, None);
         let left_sop_uid = Self::sop_uid_or_path(&left_path);
         let right_sop_uid = Self::sop_uid_or_path(&right_path);
 
