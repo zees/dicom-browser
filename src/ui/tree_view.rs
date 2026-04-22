@@ -130,6 +130,10 @@ pub enum TreeAction {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
+        rtstruct_study_uid: Option<String>,
+        rtstruct_series_uid: Option<String>,
+        rtstruct_sop_uid: Option<String>,
+        rtstruct_sop_class_uid: Option<String>,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
     ViewRtDose {
@@ -139,6 +143,11 @@ pub enum TreeAction {
         series_uid:   String,
         sop_uid:      String,
         sop_class_uid: String,
+        /// Referenced RT Plan (from the same bundle), if present.
+        rtplan_study_uid:    Option<String>,
+        rtplan_series_uid:   Option<String>,
+        rtplan_sop_uid:      Option<String>,
+        rtplan_sop_class_uid: Option<String>,
         /// Referenced RT Structure Set (from the same bundle), if present.
         rtstruct_study_uid:    Option<String>,
         rtstruct_series_uid:   Option<String>,

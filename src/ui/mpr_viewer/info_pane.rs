@@ -1,4 +1,4 @@
-use egui::{Color32, RichText, Sense, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::{format_dicom_date, format_patient_name, MprViewer};
 use super::types::{InfoPaneKind, PaneDirtyFlags};
@@ -39,6 +39,12 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         render: render_dose_wash,
     },
     InfoPanePlugin {
+        kind: InfoPaneKind::Dvh,
+        label: "DVH",
+        is_visible: |viewer| !viewer.structures.is_empty() && !viewer.overlays.is_empty(),
+        render: render_dvh_placeholder,
+    },
+    InfoPanePlugin {
         kind: InfoPaneKind::Markers,
         label: "Markers",
         is_visible: |viewer| !viewer.markers.is_empty(),
@@ -58,6 +64,20 @@ const INFO_PANES: &[InfoPanePlugin] = &[
     },
 ];
 
+fn render_dvh_placeholder(
+    _viewer: &mut MprViewer,
+    ui: &mut Ui,
+    _vol_dims: Option<(usize, usize, usize)>,
+    _spacing: (f32, f32, f32),
+    _dirty: &mut PaneDirtyFlags,
+) {
+    ui.label(
+        RichText::new("DVH content will be added later.")
+            .small()
+            .italics()
+            .color(TEXT_SECONDARY),
+    );
+}
 pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
     if (plugin_for(viewer.active_info_pane).is_visible)(viewer) {
         return;
@@ -307,6 +327,7 @@ fn render_dose_wash(
 
     if changed {
         dirty.mark_all();
+        viewer.invalidate_bev();
     }
 }
 
@@ -551,26 +572,216 @@ fn render_markers(
 }
 
 fn render_bev_dummy(
-    _viewer: &mut MprViewer,
+    viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
     _spacing: (f32, f32, f32),
     _dirty: &mut PaneDirtyFlags,
 ) {
-    let mut animate_control_points = false;
+    if viewer.volume.is_none() {
+        ui.label(RichText::new("No image volume available for BEV rendering.").small().italics().color(TEXT_SECONDARY));
+        return;
+    }
+    let Some((plan_label, beam_choices)) = viewer.rt_plan.as_ref().map(|plan| {
+        (
+            plan.label.clone(),
+            plan.beams
+                .iter()
+                .enumerate()
+                .map(|(idx, beam)| {
+                    let label = if beam.name.is_empty() {
+                        format!("Beam {}", beam.number)
+                    } else {
+                        format!("{} ({})", beam.name, beam.number)
+                    };
+                    (idx, label)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }) else {
+        ui.label(RichText::new("No RT Plan is attached to this viewer.").small().italics().color(TEXT_SECONDARY));
+        return;
+    };
+    if beam_choices.is_empty() {
+        ui.label(RichText::new("The RT Plan does not contain any beam definitions.").small().italics().color(TEXT_SECONDARY));
+        return;
+    }
 
-    ui.add_space(8.0);
-    ui.label(RichText::new("BEV placeholder").strong());
-    ui.label(
-        RichText::new("This panel is reserved for the future beams-eye view. The current refactor only establishes the layout and plugin/tab structure.")
-            .small()
-            .color(TEXT_SECONDARY),
-    );
-    ui.add_space(12.0);
-    ui.add_enabled_ui(false, |ui| {
-        egui::ComboBox::from_label("Beam")
-            .selected_text("Not available yet")
-            .show_ui(ui, |_ui| {});
-        ui.checkbox(&mut animate_control_points, "Animate control points");
+    let selected_beam = viewer.bev_state.active_beam.min(beam_choices.len().saturating_sub(1));
+    let selected_label = beam_choices
+        .get(selected_beam)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| "Beam".to_owned());
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Plan").color(TEXT_SECONDARY));
+        ui.label(RichText::new(&plan_label).color(TEXT_PRIMARY));
     });
+    ui.add_space(4.0);
+    egui::ComboBox::from_label("Beam")
+        .selected_text(selected_label)
+        .show_ui(ui, |ui| {
+            for (idx, label) in &beam_choices {
+                if ui.selectable_label(viewer.bev_state.active_beam == *idx, label).clicked() {
+                    viewer.set_active_beam(*idx);
+                }
+            }
+        });
+
+    let Some(beam) = viewer.active_beam().cloned() else { return; };
+    let cp_index = viewer
+        .bev_state
+        .active_control_point
+        .min(beam.control_points.len().saturating_sub(1));
+    let cp = beam.control_points[cp_index].clone();
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("Control point {}/{}", cp_index + 1, beam.control_points.len())).color(TEXT_PRIMARY));
+        ui.label(RichText::new(format!("Gantry {:.1}°", cp.gantry_angle_deg)).color(TEXT_SECONDARY));
+        ui.label(RichText::new(format!("Collimator {:.1}°", cp.collimator_angle_deg)).color(TEXT_SECONDARY));
+        ui.label(RichText::new(format!("Table {:.1}°", cp.patient_support_angle_deg)).color(TEXT_SECONDARY));
+        ui.label(RichText::new(format!("Zoom {:.2}x", viewer.bev_state.zoom)).color(TEXT_SECONDARY));
+    });
+    ui.add_space(8.0);
+
+    let bev_side = ui.available_width().min(420.0).max(180.0);
+    viewer.ensure_bev_texture(ui.ctx(), bev_side.round() as usize);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(bev_side), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::BLACK);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, TAB_STROKE), egui::StrokeKind::Outside);
+
+    if let Some(tex) = &viewer.bev_state.tex {
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Rendering BEV…",
+            egui::FontId::proportional(14.0),
+            TEXT_SECONDARY,
+        );
+    }
+
+    draw_bev_overlay(&painter, rect, &beam, &cp, viewer.bev_state.extent_mm.max(1.0));
+
+    if response.dragged_by(egui::PointerButton::Secondary) {
+        let delta = ui.input(|i| i.pointer.delta());
+        viewer.adjust_bev_windowing(delta.x, delta.y);
+        ui.ctx().request_repaint();
+    }
+
+    let (ctrl_scroll_delta, plain_scroll_delta) = ui.input(|i| {
+        if !response.hovered() {
+            return (0.0, 0.0);
+        }
+        i.events.iter().fold((0.0, 0.0), |(ctrl_sum, plain_sum), event| match event {
+            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
+                (ctrl_sum + delta.y, plain_sum)
+            }
+            egui::Event::MouseWheel { delta, modifiers, .. } if !modifiers.ctrl => {
+                (ctrl_sum, plain_sum + delta.y)
+            }
+            _ => (ctrl_sum, plain_sum),
+        })
+    });
+    if ctrl_scroll_delta != 0.0 {
+        viewer.zoom_bev(ctrl_scroll_delta.signum());
+        ui.ctx().request_repaint();
+    } else if plain_scroll_delta != 0.0 && beam.control_points.len() > 1 {
+        let step = if plain_scroll_delta > 0.0 { -1 } else { 1 };
+        viewer.step_bev_control_point(step);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn draw_bev_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    beam: &crate::model::RtPlanBeam,
+    cp: &crate::model::RtControlPoint,
+    extent_mm: f32,
+) {
+    let to_screen = |u_mm: f32, v_mm: f32| -> Pos2 {
+        let x = rect.left() + ((u_mm / extent_mm) + 1.0) * 0.5 * rect.width();
+        let y = rect.top() + (1.0 - ((v_mm / extent_mm) + 1.0) * 0.5) * rect.height();
+        Pos2::new(x, y)
+    };
+
+    let center = to_screen(0.0, 0.0);
+    painter.line_segment(
+        [Pos2::new(center.x - 6.0, center.y), Pos2::new(center.x + 6.0, center.y)],
+        Stroke::new(1.0, Color32::from_rgb(255, 220, 0)),
+    );
+    painter.line_segment(
+        [Pos2::new(center.x, center.y - 6.0), Pos2::new(center.x, center.y + 6.0)],
+        Stroke::new(1.0, Color32::from_rgb(255, 220, 0)),
+    );
+
+    if let (Some(jx), Some(jy)) = (cp.jaws_x_mm, cp.jaws_y_mm) {
+        let jaw_rect = Rect::from_min_max(to_screen(jx[0], jy[1]), to_screen(jx[1], jy[0]));
+        painter.rect_stroke(
+            jaw_rect,
+            0.0,
+            Stroke::new(1.5, Color32::from_rgb(255, 200, 80)),
+            egui::StrokeKind::Outside,
+        );
+    }
+
+    let Some(mlc) = &beam.mlc else { return; };
+    let Some(positions) = &cp.mlc_leaf_positions_mm else { return; };
+
+    let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
+    if pairs == 0 {
+        return;
+    }
+
+    let jaw_x = cp.jaws_x_mm.unwrap_or([-extent_mm, extent_mm]);
+    let jaw_y = cp.jaws_y_mm.unwrap_or([-extent_mm, extent_mm]);
+    let fill = Color32::from_rgba_unmultiplied(80, 220, 120, 32);
+    let stroke = Stroke::new(1.0, Color32::from_rgb(80, 220, 120));
+
+    for leaf_idx in 0..pairs {
+        let bank_b = leaf_idx + pairs;
+        if bank_b >= positions.len() || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len() {
+            break;
+        }
+
+        let boundary0 = mlc.leaf_boundaries_mm[leaf_idx];
+        let boundary1 = mlc.leaf_boundaries_mm[leaf_idx + 1];
+        let pos0 = positions[leaf_idx];
+        let pos1 = positions[bank_b];
+        let low = pos0.min(pos1);
+        let high = pos0.max(pos1);
+
+        if mlc.device_type == "MLCY" {
+            let x0 = boundary0.max(jaw_x[0]);
+            let x1 = boundary1.min(jaw_x[1]);
+            let y0 = low.max(jaw_y[0]);
+            let y1 = high.min(jaw_y[1]);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let open_rect = Rect::from_min_max(to_screen(x0, y1), to_screen(x1, y0));
+            painter.rect_filled(open_rect, 0.0, fill);
+            painter.rect_stroke(open_rect, 0.0, stroke, egui::StrokeKind::Outside);
+        } else {
+            let x0 = low.max(jaw_x[0]);
+            let x1 = high.min(jaw_x[1]);
+            let y0 = boundary0.max(jaw_y[0]);
+            let y1 = boundary1.min(jaw_y[1]);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let open_rect = Rect::from_min_max(to_screen(x0, y1), to_screen(x1, y0));
+            painter.rect_filled(open_rect, 0.0, fill);
+            painter.rect_stroke(open_rect, 0.0, stroke, egui::StrokeKind::Outside);
+        }
+    }
 }

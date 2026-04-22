@@ -10,6 +10,7 @@ mod local_files;
 mod navigation;
 mod recent_items;
 mod reg_worker;
+mod rtplan_worker;
 mod rt_bundle_worker;
 mod rtstruct_worker;
 mod search;

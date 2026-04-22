@@ -4,7 +4,7 @@
 
 use std::sync::mpsc;
 
-use egui::TextureHandle;
+use egui::{ColorImage, TextureHandle};
 
 use crate::model::SamplingGeometry;
 
@@ -28,6 +28,7 @@ pub(super) enum InfoPaneKind {
     Markers,
     Registration,
     Bev,
+    Dvh,
 }
 
 #[derive(Default)]
@@ -35,6 +36,61 @@ pub(super) struct PaneDirtyFlags {
     pub(super) axial: bool,
     pub(super) coronal: bool,
     pub(super) sagittal: bool,
+}
+
+pub(super) struct BevRenderMsg {
+    pub(super) image: ColorImage,
+    pub(super) extent_mm: f32,
+}
+
+pub(super) struct BevState {
+    pub(super) active_beam: usize,
+    pub(super) active_control_point: usize,
+    pub(super) requested_size_px: usize,
+    pub(super) base_extent_mm: f32,
+    pub(super) extent_mm: f32,
+    pub(super) zoom: f32,
+    pub(super) window_center: f64,
+    pub(super) window_width: f64,
+    pub(super) tex: Option<TextureHandle>,
+    pub(super) dirty: bool,
+    pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
+}
+
+impl BevState {
+    pub(super) fn new() -> Self {
+        Self {
+            active_beam: 0,
+            active_control_point: 0,
+            requested_size_px: 0,
+            base_extent_mm: 150.0,
+            extent_mm: 150.0,
+            zoom: 1.5,
+            window_center: 40.0,
+            window_width: 400.0,
+            tex: None,
+            dirty: true,
+            pending: None,
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.active_beam = 0;
+        self.active_control_point = 0;
+        self.requested_size_px = 0;
+        self.base_extent_mm = 150.0;
+        self.extent_mm = 150.0;
+        self.zoom = 1.5;
+        self.window_center = 40.0;
+        self.window_width = 400.0;
+        self.tex = None;
+        self.dirty = true;
+        self.pending = None;
+    }
 }
 
 impl PaneDirtyFlags {

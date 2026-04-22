@@ -257,6 +257,14 @@ impl DicomBrowserApp {
                     }
                     self.status = "Dose overlay ready".to_owned();
                 }
+                TaskResult::RtPlanReady { tab_idx, plan } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.set_rt_plan(plan);
+                        }
+                    }
+                    self.status = "RT plan ready".to_owned();
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)

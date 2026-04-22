@@ -3,6 +3,7 @@ pub mod image_volume;
 pub mod overlay;
 pub mod raw_frame;
 pub mod rt_bundle;
+pub mod rt_plan;
 pub mod structures;
 pub mod windowing;
 
@@ -12,6 +13,7 @@ pub use image_volume::ImageVolume;
 pub use overlay::{Colormap, DoseColorStop, OverlayLayer};
 pub use raw_frame::RawFrame;
 pub use rt_bundle::{RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo};
+pub use rt_plan::{RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam};
 pub use structures::{
 	ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
 };

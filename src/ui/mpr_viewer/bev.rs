@@ -1,0 +1,283 @@
+use rayon::prelude::*;
+
+use crate::model::{ImageVolume, RtControlPoint, RtPlanBeam};
+
+use super::geometry::{add3, cross3, dot3, normalize3, scale3};
+
+pub(super) struct BevProjection {
+    pub(super) iso_center_mm: [f32; 3],
+    pub(super) right: [f32; 3],
+    pub(super) up: [f32; 3],
+    pub(super) beam_dir: [f32; 3],
+    pub(super) extent_mm: f32,
+    pub(super) depth_half_mm: f32,
+}
+
+pub(super) struct BevRenderResult {
+    pub(super) image: egui::ColorImage,
+    pub(super) extent_mm: f32,
+}
+
+pub(super) fn compute_bev_projection(
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    control_point: &RtControlPoint,
+    iso_center_override: Option<[f32; 3]>,
+    extent_override: Option<f32>,
+) -> BevProjection {
+    let iso_center_mm = iso_center_override
+        .or(control_point.isocenter_mm)
+        .unwrap_or_else(|| volume_center_patient_mm(vol, primary_iop));
+
+    let beam_dir = beam_direction(
+        control_point.gantry_angle_deg,
+        control_point.patient_support_angle_deg,
+    );
+    let base_up = if beam_dir[2].abs() < 0.95 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let right = normalize3(cross3(base_up, beam_dir));
+    let up = normalize3(cross3(beam_dir, right));
+
+    let collimator_rad = control_point.collimator_angle_deg.to_radians();
+    let right = rotate_about_axis(right, beam_dir, collimator_rad);
+    let up = rotate_about_axis(up, beam_dir, collimator_rad);
+
+    let mut extent_mm = 0.0_f32;
+    let mut depth_half_mm = 0.0_f32;
+    for corner in volume_corners_patient_mm(vol, primary_iop) {
+        let rel = [
+            corner[0] - iso_center_mm[0],
+            corner[1] - iso_center_mm[1],
+            corner[2] - iso_center_mm[2],
+        ];
+        extent_mm = extent_mm.max(dot3(rel, right).abs());
+        extent_mm = extent_mm.max(dot3(rel, up).abs());
+        depth_half_mm = depth_half_mm.max(dot3(rel, beam_dir).abs());
+    }
+
+    let computed_extent_mm = (extent_mm * 1.05).max(50.0);
+
+    BevProjection {
+        iso_center_mm,
+        right,
+        up,
+        beam_dir,
+        extent_mm: extent_override.unwrap_or(computed_extent_mm),
+        depth_half_mm: (depth_half_mm * 1.05).max(100.0),
+    }
+}
+
+pub(super) fn beam_reference_isocenter(
+    beam: &RtPlanBeam,
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+) -> [f32; 3] {
+    beam.control_points
+        .iter()
+        .find_map(|cp| cp.isocenter_mm)
+        .unwrap_or_else(|| volume_center_patient_mm(vol, primary_iop))
+}
+
+pub(super) fn beam_extent_mm(
+    beam: &RtPlanBeam,
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+) -> f32 {
+    let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
+    beam.control_points
+        .iter()
+        .map(|cp| compute_bev_projection(vol, primary_iop, cp, Some(iso_center_mm), None).extent_mm)
+        .fold(50.0_f32, f32::max)
+}
+
+pub(super) fn render_bev_image(
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    beam: &RtPlanBeam,
+    control_point: &RtControlPoint,
+    wc: f64,
+    ww: f64,
+    size_px: usize,
+    extent_mm: f32,
+) -> BevRenderResult {
+    let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
+    let projection = compute_bev_projection(
+        vol,
+        primary_iop,
+        control_point,
+        Some(iso_center_mm),
+        Some(extent_mm),
+    );
+    let lower = wc - ww / 2.0;
+    let range = ww.max(1.0);
+    let depth = projection.depth_half_mm;
+    let extent = projection.extent_mm;
+    let samples = 96usize;
+
+    let pixels: Vec<egui::Color32> = (0..size_px * size_px)
+        .into_par_iter()
+        .map(|idx| {
+            let row = idx / size_px;
+            let col = idx % size_px;
+
+            let u = (((col as f32 + 0.5) / size_px as f32) * 2.0 - 1.0) * extent;
+            let v = (1.0 - ((row as f32 + 0.5) / size_px as f32) * 2.0) * extent;
+            let plane_point = add3(
+                projection.iso_center_mm,
+                add3(scale3(projection.right, u), scale3(projection.up, v)),
+            );
+
+            let mut best = 0.0_f32;
+            let mut hit = false;
+            for sample_idx in 0..samples {
+                let t = -depth + (2.0 * depth) * ((sample_idx as f32 + 0.5) / samples as f32);
+                let patient_point = add3(plane_point, scale3(projection.beam_dir, t));
+                if let Some((zf, yf, xf)) = patient_to_voxel(primary_iop, vol, patient_point) {
+                    let hu = sample_trilinear(vol, zf, yf, xf) as f64;
+                    let norm = ((hu - lower) / range).clamp(0.0, 1.0) as f32;
+                    best = best.max(norm);
+                    hit = true;
+                }
+            }
+
+            if !hit {
+                return egui::Color32::BLACK;
+            }
+
+            let gray = (best * 255.0) as u8;
+            egui::Color32::from_gray(gray)
+        })
+        .collect();
+
+    BevRenderResult {
+        image: egui::ColorImage {
+            size: [size_px, size_px],
+            pixels,
+            source_size: egui::epaint::vec2(size_px as f32, size_px as f32),
+        },
+        extent_mm: extent,
+    }
+}
+
+fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
+    let gantry = gantry_deg.to_radians();
+    let couch = couch_deg.to_radians();
+    normalize3([
+        -gantry.sin() * couch.cos(),
+        gantry.cos() * couch.cos(),
+        -couch.sin(),
+    ])
+}
+
+fn rotate_about_axis(v: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [f32; 3] {
+    let axis = normalize3(axis);
+    let cos = angle_rad.cos();
+    let sin = angle_rad.sin();
+    let term1 = scale3(v, cos);
+    let term2 = scale3(cross3(axis, v), sin);
+    let term3 = scale3(axis, dot3(axis, v) * (1.0 - cos));
+    add3(add3(term1, term2), term3)
+}
+
+fn volume_center_patient_mm(vol: &ImageVolume, primary_iop: [f32; 6]) -> [f32; 3] {
+    let (dz, dy, dx) = vol.spacing;
+    let z = (vol.n_slices().saturating_sub(1) as f32) * dz * 0.5;
+    let y = (vol.rows().saturating_sub(1) as f32) * dy * 0.5;
+    let x = (vol.cols().saturating_sub(1) as f32) * dx * 0.5;
+    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
+    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
+    let normal = cross3(col_dir, row_dir);
+    add3(
+        vol.origin,
+        add3(
+            scale3(col_dir, x),
+            add3(scale3(row_dir, y), scale3(normal, z)),
+        ),
+    )
+}
+
+fn volume_corners_patient_mm(vol: &ImageVolume, primary_iop: [f32; 6]) -> [[f32; 3]; 8] {
+    let (dz, dy, dx) = vol.spacing;
+    let max_z = (vol.n_slices().saturating_sub(1) as f32) * dz;
+    let max_y = (vol.rows().saturating_sub(1) as f32) * dy;
+    let max_x = (vol.cols().saturating_sub(1) as f32) * dx;
+    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
+    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
+    let normal = cross3(col_dir, row_dir);
+    let x_vec = scale3(col_dir, max_x);
+    let y_vec = scale3(row_dir, max_y);
+    let z_vec = scale3(normal, max_z);
+    let origin = vol.origin;
+
+    [
+        origin,
+        add3(origin, x_vec),
+        add3(origin, y_vec),
+        add3(add3(origin, x_vec), y_vec),
+        add3(origin, z_vec),
+        add3(add3(origin, z_vec), x_vec),
+        add3(add3(origin, z_vec), y_vec),
+        add3(add3(add3(origin, z_vec), x_vec), y_vec),
+    ]
+}
+
+fn patient_to_voxel(primary_iop: [f32; 6], vol: &ImageVolume, patient_mm: [f32; 3]) -> Option<(f32, f32, f32)> {
+    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
+    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
+    let normal = cross3(col_dir, row_dir);
+    let offset = [
+        patient_mm[0] - vol.origin[0],
+        patient_mm[1] - vol.origin[1],
+        patient_mm[2] - vol.origin[2],
+    ];
+    let (dz, dy, dx) = vol.spacing;
+    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return None;
+    }
+    let x = dot3(offset, col_dir) / dx;
+    let y = dot3(offset, row_dir) / dy;
+    let z = dot3(offset, normal) / dz;
+
+    let max_x = vol.cols().saturating_sub(1) as f32;
+    let max_y = vol.rows().saturating_sub(1) as f32;
+    let max_z = vol.n_slices().saturating_sub(1) as f32;
+    if x < 0.0 || y < 0.0 || z < 0.0 || x > max_x || y > max_y || z > max_z {
+        return None;
+    }
+    Some((z, y, x))
+}
+
+fn sample_trilinear(vol: &ImageVolume, zf: f32, yf: f32, xf: f32) -> f32 {
+    let nz = vol.n_slices() as isize;
+    let ny = vol.rows() as isize;
+    let nx = vol.cols() as isize;
+
+    let z0 = zf.floor() as isize;
+    let y0 = yf.floor() as isize;
+    let x0 = xf.floor() as isize;
+    let z1 = (z0 + 1).min(nz - 1);
+    let y1 = (y0 + 1).min(ny - 1);
+    let x1 = (x0 + 1).min(nx - 1);
+
+    let tz = zf - z0 as f32;
+    let ty = yf - y0 as f32;
+    let tx = xf - x0 as f32;
+
+    let s = |z: isize, y: isize, x: isize| -> f32 {
+        if z < 0 || y < 0 || x < 0 || z >= nz || y >= ny || x >= nx {
+            return 0.0;
+        }
+        vol.data[[z as usize, y as usize, x as usize]]
+    };
+
+    let c00 = s(z0, y0, x0) * (1.0 - tx) + s(z0, y0, x1) * tx;
+    let c01 = s(z0, y1, x0) * (1.0 - tx) + s(z0, y1, x1) * tx;
+    let c10 = s(z1, y0, x0) * (1.0 - tx) + s(z1, y0, x1) * tx;
+    let c11 = s(z1, y1, x0) * (1.0 - tx) + s(z1, y1, x1) * tx;
+    let c0 = c00 * (1.0 - ty) + c01 * ty;
+    let c1 = c10 * (1.0 - ty) + c11 * ty;
+    c0 * (1.0 - tz) + c1 * tz
+}

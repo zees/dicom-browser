@@ -6,9 +6,10 @@ use egui::{
 use std::sync::{mpsc, Arc};
 
 use crate::model::{
-    frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtStructure,
+    frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure,
 };
 
+mod bev;
 mod geometry;
 mod info_pane;
 mod types;
@@ -17,7 +18,8 @@ mod structure_cache;
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use types::{
-    InfoPaneKind, PaneDirtyFlags, Plane, ViewportState, StructureMaskCache, StructureBuildMsg,
+    BevRenderMsg, BevState, InfoPaneKind, PaneDirtyFlags, Plane, ViewportState,
+    StructureMaskCache, StructureBuildMsg,
     DEFER_LARGE_ROI_VOXEL_THRESHOLD,
 };
 use slice_extraction::{
@@ -109,6 +111,8 @@ pub struct MprViewer {
     pub birth_date:   String,
     pub sex:          String,
     active_info_pane: InfoPaneKind,
+    rt_plan: Option<RtPlan>,
+    bev_state: BevState,
 
     /// Set to `true` once `prepare_for_build()` drains the frames and a
     /// background thread has started building the volume.  Cleared by
@@ -202,6 +206,8 @@ impl MprViewer {
             birth_date:   String::new(),
             sex:          String::new(),
             active_info_pane: InfoPaneKind::Bev,
+            rt_plan: None,
+            bev_state: BevState::new(),
             reg_secondary:      None,
             reg_secondary_iop:  None,
             reg_matrix_fwd:     None,
@@ -257,6 +263,7 @@ impl MprViewer {
             volume.n_slices(),
         );
         self.volume = Some(Arc::new(volume));
+        self.bev_state.invalidate();
         self.invalidate_structure_cache();
         for vp in &mut self.viewports {
             vp.reset();
@@ -301,6 +308,122 @@ impl MprViewer {
         self.structure_volume_mm3 = vec![None; self.structures.len()];
         self.structure_auto_activate_pending = vec![false; self.structures.len()];
         self.invalidate_structure_cache();
+    }
+
+    pub fn set_rt_plan(&mut self, plan: RtPlan) {
+        self.rt_plan = Some(plan);
+        self.bev_state.reset();
+        self.bev_state.window_center = self.window_center;
+        self.bev_state.window_width = self.window_width;
+        self.active_info_pane = InfoPaneKind::Bev;
+    }
+
+    fn invalidate_bev(&mut self) {
+        self.bev_state.invalidate();
+    }
+
+    pub(super) fn active_beam(&self) -> Option<&crate::model::RtPlanBeam> {
+        self.rt_plan
+            .as_ref()
+            .and_then(|plan| plan.beams.get(self.bev_state.active_beam))
+    }
+
+    pub(super) fn active_control_point(&self) -> Option<&crate::model::RtControlPoint> {
+        self.active_beam()
+            .and_then(|beam| beam.control_points.get(self.bev_state.active_control_point))
+    }
+
+    pub(super) fn set_active_beam(&mut self, beam_index: usize) {
+        let Some(plan) = self.rt_plan.as_ref() else { return; };
+        let max_index = plan.beams.len().saturating_sub(1);
+        let beam_index = beam_index.min(max_index);
+        if self.bev_state.active_beam != beam_index {
+            self.bev_state.active_beam = beam_index;
+            self.bev_state.active_control_point = 0;
+            self.bev_state.base_extent_mm = 150.0;
+            self.bev_state.invalidate();
+        }
+    }
+
+    pub(super) fn step_bev_control_point(&mut self, delta: i32) {
+        let Some(beam) = self.active_beam() else { return; };
+        let max_index = beam.control_points.len().saturating_sub(1) as i32;
+        let next = (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
+        if self.bev_state.active_control_point != next {
+            self.bev_state.active_control_point = next;
+            self.bev_state.invalidate();
+        }
+    }
+
+    pub(super) fn zoom_bev(&mut self, scroll_delta: f32) {
+        if scroll_delta == 0.0 {
+            return;
+        }
+        self.bev_state.zoom = (self.bev_state.zoom * (1.0 + scroll_delta * 0.1)).clamp(0.1, 20.0);
+        self.bev_state.invalidate();
+    }
+
+    pub(super) fn adjust_bev_windowing(&mut self, delta_x: f32, delta_y: f32) {
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
+        self.bev_state.window_width = (self.bev_state.window_width + delta_x as f64 * 2.0).max(1.0);
+        self.bev_state.window_center -= delta_y as f64 * 2.0;
+        self.bev_state.invalidate();
+    }
+
+    pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
+        if let Some(rx) = &self.bev_state.pending {
+            if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
+                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, TextureOptions::default()));
+                self.bev_state.extent_mm = extent_mm;
+                self.bev_state.pending = None;
+            }
+        }
+
+        let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
+    let Some(beam) = self.active_beam().cloned() else { return; };
+        let Some(control_point) = self.active_control_point().cloned() else { return; };
+
+        let size_px = size_px.max(128);
+        if self.bev_state.requested_size_px != size_px {
+            self.bev_state.requested_size_px = size_px;
+            self.bev_state.invalidate();
+        }
+        if !self.bev_state.dirty || self.bev_state.pending.is_some() {
+            if self.bev_state.pending.is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
+        self.bev_state.base_extent_mm = base_extent_mm;
+        let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(5.0);
+        let wc = self.bev_state.window_center;
+        let ww = self.bev_state.window_width;
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        self.bev_state.pending = Some(rx);
+        self.bev_state.dirty = false;
+        rayon::spawn(move || {
+            let result = bev::render_bev_image(
+                &vol,
+                iop,
+                &beam,
+                &control_point,
+                wc,
+                ww,
+                size_px,
+                render_extent_mm,
+            );
+            let _ = tx.send(BevRenderMsg {
+                image: result.image,
+                extent_mm: result.extent_mm,
+            });
+            ctx2.request_repaint();
+        });
     }
 
     fn invalidate_structure_cache(&mut self) {
@@ -631,7 +754,11 @@ impl MprViewer {
         ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
 
         let ctrl_scroll: f32 = ui.input(|i| {
-            if !avail.contains(i.pointer.hover_pos().unwrap_or_default()) {
+            let hover_pos = i.pointer.hover_pos().unwrap_or_default();
+            if !avail.contains(hover_pos) {
+                return 0.0;
+            }
+            if self.active_info_pane == InfoPaneKind::Bev && info_content_rect.contains(hover_pos) {
                 return 0.0;
             }
             i.events
@@ -841,6 +968,7 @@ impl MprViewer {
                 self.window_width  = (self.window_width  + delta.x as f64 * 2.0).max(1.0);
                 self.window_center -= delta.y as f64 * 2.0;
                 dirty.mark_all();
+                self.invalidate_bev();
             }
 
             // ── Double-click: place point marker ─────────────────────────────
