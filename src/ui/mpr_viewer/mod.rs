@@ -6,16 +6,20 @@ use egui::{
 use std::sync::{mpsc, Arc};
 
 use crate::model::{
-    frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtStructure,
+    frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure,
 };
 
+mod bev;
 mod geometry;
+mod info_pane;
 mod types;
 mod slice_extraction;
 mod structure_cache;
 
+use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use types::{
-    Plane, ViewportState, StructureMaskCache, StructureBuildMsg,
+    BevRenderMsg, BevState, InfoPaneKind, PaneDirtyFlags, Plane, ViewportState,
+    StructureMaskCache, StructureBuildMsg,
     DEFER_LARGE_ROI_VOXEL_THRESHOLD,
 };
 use slice_extraction::{
@@ -106,6 +110,9 @@ pub struct MprViewer {
     /// Raw DICOM date string (YYYYMMDD).
     pub birth_date:   String,
     pub sex:          String,
+    active_info_pane: InfoPaneKind,
+    rt_plan: Option<RtPlan>,
+    bev_state: BevState,
 
     /// Set to `true` once `prepare_for_build()` drains the frames and a
     /// background thread has started building the volume.  Cleared by
@@ -198,6 +205,9 @@ impl MprViewer {
             patient_id:   String::new(),
             birth_date:   String::new(),
             sex:          String::new(),
+            active_info_pane: InfoPaneKind::Bev,
+            rt_plan: None,
+            bev_state: BevState::new(),
             reg_secondary:      None,
             reg_secondary_iop:  None,
             reg_matrix_fwd:     None,
@@ -253,6 +263,7 @@ impl MprViewer {
             volume.n_slices(),
         );
         self.volume = Some(Arc::new(volume));
+        self.bev_state.invalidate();
         self.invalidate_structure_cache();
         for vp in &mut self.viewports {
             vp.reset();
@@ -299,6 +310,122 @@ impl MprViewer {
         self.invalidate_structure_cache();
     }
 
+    pub fn set_rt_plan(&mut self, plan: RtPlan) {
+        self.rt_plan = Some(plan);
+        self.bev_state.reset();
+        self.bev_state.window_center = self.window_center;
+        self.bev_state.window_width = self.window_width;
+        self.active_info_pane = InfoPaneKind::Bev;
+    }
+
+    fn invalidate_bev(&mut self) {
+        self.bev_state.invalidate();
+    }
+
+    pub(super) fn active_beam(&self) -> Option<&crate::model::RtPlanBeam> {
+        self.rt_plan
+            .as_ref()
+            .and_then(|plan| plan.beams.get(self.bev_state.active_beam))
+    }
+
+    pub(super) fn active_control_point(&self) -> Option<&crate::model::RtControlPoint> {
+        self.active_beam()
+            .and_then(|beam| beam.control_points.get(self.bev_state.active_control_point))
+    }
+
+    pub(super) fn set_active_beam(&mut self, beam_index: usize) {
+        let Some(plan) = self.rt_plan.as_ref() else { return; };
+        let max_index = plan.beams.len().saturating_sub(1);
+        let beam_index = beam_index.min(max_index);
+        if self.bev_state.active_beam != beam_index {
+            self.bev_state.active_beam = beam_index;
+            self.bev_state.active_control_point = 0;
+            self.bev_state.base_extent_mm = 150.0;
+            self.bev_state.invalidate();
+        }
+    }
+
+    pub(super) fn step_bev_control_point(&mut self, delta: i32) {
+        let Some(beam) = self.active_beam() else { return; };
+        let max_index = beam.control_points.len().saturating_sub(1) as i32;
+        let next = (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
+        if self.bev_state.active_control_point != next {
+            self.bev_state.active_control_point = next;
+            self.bev_state.invalidate();
+        }
+    }
+
+    pub(super) fn zoom_bev(&mut self, scroll_delta: f32) {
+        if scroll_delta == 0.0 {
+            return;
+        }
+        self.bev_state.zoom = (self.bev_state.zoom * (1.0 + scroll_delta * 0.1)).clamp(0.1, 20.0);
+        self.bev_state.invalidate();
+    }
+
+    pub(super) fn adjust_bev_windowing(&mut self, delta_x: f32, delta_y: f32) {
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
+        self.bev_state.window_width = (self.bev_state.window_width + delta_x as f64 * 2.0).max(1.0);
+        self.bev_state.window_center -= delta_y as f64 * 2.0;
+        self.bev_state.invalidate();
+    }
+
+    pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
+        if let Some(rx) = &self.bev_state.pending {
+            if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
+                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, TextureOptions::default()));
+                self.bev_state.extent_mm = extent_mm;
+                self.bev_state.pending = None;
+            }
+        }
+
+        let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
+    let Some(beam) = self.active_beam().cloned() else { return; };
+        let Some(control_point) = self.active_control_point().cloned() else { return; };
+
+        let size_px = size_px.max(128);
+        if self.bev_state.requested_size_px != size_px {
+            self.bev_state.requested_size_px = size_px;
+            self.bev_state.invalidate();
+        }
+        if !self.bev_state.dirty || self.bev_state.pending.is_some() {
+            if self.bev_state.pending.is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
+        self.bev_state.base_extent_mm = base_extent_mm;
+        let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(5.0);
+        let wc = self.bev_state.window_center;
+        let ww = self.bev_state.window_width;
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        self.bev_state.pending = Some(rx);
+        self.bev_state.dirty = false;
+        rayon::spawn(move || {
+            let result = bev::render_bev_image(
+                &vol,
+                iop,
+                &beam,
+                &control_point,
+                wc,
+                ww,
+                size_px,
+                render_extent_mm,
+            );
+            let _ = tx.send(BevRenderMsg {
+                image: result.image,
+                extent_mm: result.extent_mm,
+            });
+            ctx2.request_repaint();
+        });
+    }
+
     fn invalidate_structure_cache(&mut self) {
         self.structure_masks = None;
         self.request_structure_cache_rebuild();
@@ -326,14 +453,31 @@ impl MprViewer {
     // -----------------------------------------------------------------------
 
     fn show_building(&mut self, ui: &mut egui::Ui) {
-        let avail  = ui.available_rect_before_wrap();
-        let half_w = (avail.width()  / 2.0).max(1.0);
+        let avail = ui.available_rect_before_wrap();
         let half_h = (avail.height() / 2.0).max(1.0);
+        let left_w = (avail.width() / 2.0).max(1.0);
+        let right_w = (avail.width() - left_w).max(1.0);
+        let mut side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        side_w = side_w.min((right_w - 120.0).max(120.0));
+        let content_w = (right_w - side_w).max(1.0);
 
-        let axial_rect    = Rect::from_min_size(avail.min,                             Vec2::new(half_w, half_h));
-        let coronal_rect  = Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),    Vec2::new(half_w, half_h));
-        let sagittal_rect = Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h), Vec2::new(half_w, half_h));
-        let info_rect     = Rect::from_min_size(avail.min + Vec2::new(half_w, half_h), Vec2::new(half_w, half_h));
+        let axial_rect = Rect::from_min_size(avail.min, Vec2::new(left_w, half_h));
+        let coronal_rect = Rect::from_min_size(
+            avail.min + Vec2::new(left_w, 0.0),
+            Vec2::new(content_w, half_h),
+        );
+        let sagittal_rect = Rect::from_min_size(
+            avail.min + Vec2::new(0.0, half_h),
+            Vec2::new(left_w, half_h),
+        );
+        let info_rect = Rect::from_min_size(
+            avail.min + Vec2::new(left_w, half_h),
+            Vec2::new(content_w, half_h),
+        );
+        let side_rect = Rect::from_min_size(
+            avail.min + Vec2::new(left_w + content_w, 0.0),
+            Vec2::new(side_w, avail.height()),
+        );
 
         ui.allocate_rect(avail, Sense::hover());
 
@@ -424,6 +568,12 @@ impl MprViewer {
             painter.rect_stroke(info_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
         }
 
+        {
+            let painter = ui.painter().with_clip_rect(side_rect);
+            painter.rect_filled(side_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(side_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+        }
+
         ui.ctx().request_repaint();
     }
 
@@ -459,29 +609,39 @@ impl MprViewer {
 
         // ── Layout ────────────────────────────────────────────────────────────
         //
-        //   ┌──────────────┬──────────────┐
-        //   │   Axial      │   Coronal    │
-        //   │   [0]        │   [1]        │
-        //   ├──────────────┼──────────────┤
-        //   │   Sagittal   │   Info       │
-        //   │   [2]        │              │
-        //   └──────────────┴──────────────┘
+        //   ┌──────────────┬──────────────┬──────────┐
+        //   │   Axial      │   Coronal    │ Patient  │
+        //   │   [0]        │   [1]        │ + tabs   │
+        //   ├──────────────┼──────────────┤          │
+        //   │   Sagittal   │  Info panel  │          │
+        //   │   [2]        │              │          │
+        //   └──────────────┴──────────────┴──────────┘
         //
-        let avail  = ui.available_rect_before_wrap();
-        let half_w = (avail.width()  / 2.0).max(1.0);
+        let avail = ui.available_rect_before_wrap();
         let half_h = (avail.height() / 2.0).max(1.0);
+        let left_w = (avail.width() / 2.0).max(1.0);
+        let right_w = (avail.width() - left_w).max(1.0);
+        let mut side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        side_w = side_w.min((right_w - 120.0).max(120.0));
+        let content_w = (right_w - side_w).max(1.0);
 
         let vp_rects = [
-            Rect::from_min_size(avail.min,                                    Vec2::new(half_w, half_h)), // [0] Axial    top-left
-            Rect::from_min_size(avail.min + Vec2::new(half_w, 0.0),           Vec2::new(half_w, half_h)), // [1] Coronal  top-right
-            Rect::from_min_size(avail.min + Vec2::new(0.0,    half_h),        Vec2::new(half_w, half_h)), // [2] Sagittal bottom-left
+            Rect::from_min_size(avail.min, Vec2::new(left_w, half_h)),
+            Rect::from_min_size(avail.min + Vec2::new(left_w, 0.0), Vec2::new(content_w, half_h)),
+            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(left_w, half_h)),
         ];
-        let info_rect = Rect::from_min_size(
-            avail.min + Vec2::new(half_w, half_h),
-            Vec2::new(half_w, half_h),
+        let info_content_rect = Rect::from_min_size(
+            avail.min + Vec2::new(left_w, half_h),
+            Vec2::new(content_w, half_h),
+        );
+        let info_side_rect = Rect::from_min_size(
+            avail.min + Vec2::new(left_w + content_w, 0.0),
+            Vec2::new(side_w, avail.height()),
         );
 
         ui.allocate_rect(avail, Sense::hover());
+
+        ensure_active_info_pane(self);
 
         // ── Async texture refresh ─────────────────────────────────────────────
         {
@@ -594,7 +754,11 @@ impl MprViewer {
         ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
 
         let ctrl_scroll: f32 = ui.input(|i| {
-            if !avail.contains(i.pointer.hover_pos().unwrap_or_default()) {
+            let hover_pos = i.pointer.hover_pos().unwrap_or_default();
+            if !avail.contains(hover_pos) {
+                return 0.0;
+            }
+            if self.active_info_pane == InfoPaneKind::Bev && info_content_rect.contains(hover_pos) {
                 return 0.0;
             }
             i.events
@@ -612,9 +776,7 @@ impl MprViewer {
         }
 
         // ── Per-viewport render + input ───────────────────────────────────────
-        let mut dirty_axial    = false;
-        let mut dirty_coronal  = false;
-        let mut dirty_sagittal = false;
+        let mut dirty = PaneDirtyFlags::default();
 
         const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
 
@@ -712,17 +874,17 @@ impl MprViewer {
                         Plane::Axial => {
                             self.cursor.z = (self.cursor.z + step)
                                 .clamp(0.0, nz.saturating_sub(1) as f32);
-                            dirty_axial = true;
+                            dirty.axial = true;
                         }
                         Plane::Coronal => {
                             self.cursor.y = (self.cursor.y + step)
                                 .clamp(0.0, ny.saturating_sub(1) as f32);
-                            dirty_coronal = true;
+                            dirty.coronal = true;
                         }
                         Plane::Sagittal => {
                             self.cursor.x = (self.cursor.x + step)
                                 .clamp(0.0, nx.saturating_sub(1) as f32);
-                            dirty_sagittal = true;
+                            dirty.sagittal = true;
                         }
                     }
                 }
@@ -776,24 +938,24 @@ impl MprViewer {
                                     .clamp(0.0, nx.saturating_sub(1) as f32);
                                 self.cursor.y = (self.cursor.y - delta.y / (dy * scale))
                                     .clamp(0.0, ny.saturating_sub(1) as f32);
-                                dirty_sagittal = true;
-                                dirty_coronal  = true;
+                                dirty.sagittal = true;
+                                dirty.coronal  = true;
                             }
                             Plane::Coronal => {
                                 self.cursor.x = (self.cursor.x - delta.x / (dx * scale))
                                     .clamp(0.0, nx.saturating_sub(1) as f32);
                                 self.cursor.z = (self.cursor.z + delta.y / (dz * scale))
                                     .clamp(0.0, nz.saturating_sub(1) as f32);
-                                dirty_sagittal = true;
-                                dirty_axial    = true;
+                                dirty.sagittal = true;
+                                dirty.axial    = true;
                             }
                             Plane::Sagittal => {
                                 self.cursor.y = (self.cursor.y - delta.x / (dy * scale))
                                     .clamp(0.0, ny.saturating_sub(1) as f32);
                                 self.cursor.z = (self.cursor.z + delta.y / (dz * scale))
                                     .clamp(0.0, nz.saturating_sub(1) as f32);
-                                dirty_coronal = true;
-                                dirty_axial   = true;
+                                dirty.coronal = true;
+                                dirty.axial   = true;
                             }
                         }
                     }
@@ -805,9 +967,8 @@ impl MprViewer {
                 let delta = response.drag_delta();
                 self.window_width  = (self.window_width  + delta.x as f64 * 2.0).max(1.0);
                 self.window_center -= delta.y as f64 * 2.0;
-                dirty_axial    = true;
-                dirty_coronal  = true;
-                dirty_sagittal = true;
+                dirty.mark_all();
+                self.invalidate_bev();
             }
 
             // ── Double-click: place point marker ─────────────────────────────
@@ -884,347 +1045,30 @@ impl MprViewer {
             }
         }
 
-        // ── Info pane (bottom-right) ──────────────────────────────────────────
+        // ── Info content pane (bottom-middle) ───────────────────────────────
         {
-            let painter = ui.painter().with_clip_rect(info_rect);
-            painter.rect_filled(info_rect, 0.0, Color32::BLACK);
-            painter.rect_stroke(info_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            let painter = ui.painter().with_clip_rect(info_content_rect);
+            painter.rect_filled(info_content_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(info_content_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
 
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_rect.shrink(8.0)));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_content_rect.shrink(8.0)));
+            show_info_content(self, &mut child, vol_dims, spacing, &mut dirty);
+        }
 
-            // ── Patient demographics ──────────────────────────────────────────
-            if !self.patient_name.is_empty()
-                || !self.patient_id.is_empty()
-                || !self.birth_date.is_empty()
-                || !self.sex.is_empty()
-            {
-                let dim = Color32::from_gray(140);
-                egui::Grid::new("patient_grid")
-                    .num_columns(2)
-                    .spacing([6.0, 3.0])
-                    .show(&mut child, |ui| {
-                        if !self.patient_name.is_empty() {
-                            ui.label(RichText::new("Name").color(dim).small());
-                            ui.label(RichText::new(format_patient_name(&self.patient_name)).small());
-                            ui.end_row();
-                        }
-                        if !self.patient_id.is_empty() {
-                            ui.label(RichText::new("ID").color(dim).small());
-                            ui.label(RichText::new(&self.patient_id).small());
-                            ui.end_row();
-                        }
-                        if !self.birth_date.is_empty() {
-                            ui.label(RichText::new("DOB").color(dim).small());
-                            ui.label(RichText::new(format_dicom_date(&self.birth_date)).small());
-                            ui.end_row();
-                        }
-                        if !self.sex.is_empty() {
-                            ui.label(RichText::new("Sex").color(dim).small());
-                            ui.label(RichText::new(&self.sex).small());
-                            ui.end_row();
-                        }
-                    });
-                child.separator();
-            }
+        // ── Right-side patient/tabs pane ────────────────────────────────────
+        {
+            let painter = ui.painter().with_clip_rect(info_side_rect);
+            painter.rect_filled(info_side_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(info_side_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
 
-            // ── Dose wash controls ────────────────────────────────────────────
-            if !self.overlays.is_empty() {
-                child.separator();
-                let dose_dirty = egui::CollapsingHeader::new(
-                    RichText::new("Dose wash").small().color(Color32::from_gray(180))
-                )
-                .default_open(true)
-                .show(&mut child, |ui| -> bool {
-                    let mut dirty = false;
-                    if let Some(ov) = self.overlays.iter_mut().find(|o| o.visible) {
-                        let max_gy = ov.display_range.1;
-
-                        // Colour-stop table (reversed: highest dose first).
-                        egui::Grid::new("dose_stops_grid")
-                            .num_columns(2)
-                            .spacing([6.0, 2.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Dose (Gy)").small().color(Color32::from_gray(110)));
-                                ui.label(RichText::new("Colour").small().color(Color32::from_gray(110)));
-                                ui.end_row();
-
-                                for stop in ov.dose_stops.iter_mut().rev() {
-                                    if ui.add(
-                                        egui::DragValue::new(&mut stop.dose_gy)
-                                            .speed(0.1)
-                                            .suffix(" Gy")
-                                            .range(0.0..=max_gy),
-                                    ).changed() {
-                                        dirty = true;
-                                    }
-                                    if egui::color_picker::color_edit_button_srgba(
-                                        ui,
-                                        &mut stop.color,
-                                        egui::color_picker::Alpha::Opaque,
-                                    ).changed() {
-                                        dirty = true;
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                    dirty
-                })
-                .body_returned
-                .unwrap_or(false);
-                if dose_dirty {
-                    dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                }
-            }
-
-            // ── Registration overlay controls ─────────────────────────────────
-            if self.reg_secondary.is_some() {
-                let mut dirty_overlay = false;
-                child.separator();
-                child.label(RichText::new("Registration overlay").small().color(Color32::from_gray(180)));
-
-                const BLUE_COL:  Color32 = Color32::from_rgb(0,   90, 255);
-                const AMBER_COL: Color32 = Color32::from_rgb(255, 191,   0);
-
-                child.horizontal(|ui| {
-                    ui.label(RichText::new("■").color(BLUE_COL).small());
-                    ui.label(RichText::new("WC").small());
-                    if ui.add(egui::DragValue::new(&mut self.window_center).speed(1.0)).changed() {
-                        dirty_overlay = true;
-                    }
-                    ui.label(RichText::new("WW").small());
-                    if ui.add(egui::DragValue::new(&mut self.window_width).speed(1.0).range(1.0..=f64::MAX)).changed() {
-                        dirty_overlay = true;
-                    }
-                });
-
-                child.horizontal(|ui| {
-                    ui.label(RichText::new("■").color(AMBER_COL).small());
-                    ui.label(RichText::new("WC").small());
-                    if ui.add(egui::DragValue::new(&mut self.reg_secondary_wc).speed(1.0)).changed() {
-                        dirty_overlay = true;
-                    }
-                    ui.label(RichText::new("WW").small());
-                    if ui.add(egui::DragValue::new(&mut self.reg_secondary_ww).speed(1.0).range(1.0..=f64::MAX)).changed() {
-                        dirty_overlay = true;
-                    }
-                });
-
-                child.horizontal(|ui| {
-                    if ui.checkbox(&mut self.reg_show_primary, "").changed()   { dirty_overlay = true; }
-                    ui.label(RichText::new("■").color(BLUE_COL).small());
-                    if ui.add(
-                        egui::Slider::new(&mut self.reg_blend, 0.0..=1.0)
-                            .show_value(false)
-                            .clamping(egui::SliderClamping::Always),
-                    ).changed() { dirty_overlay = true; }
-                    ui.label(RichText::new("■").color(AMBER_COL).small());
-                    if ui.checkbox(&mut self.reg_show_secondary, "").changed() { dirty_overlay = true; }
-                });
-
-                if dirty_overlay {
-                    dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                }
-                child.separator();
-            }
-
-            if !self.structures.is_empty() {
-                child.label(RichText::new("ROIs").small().color(Color32::from_gray(180)));
-                let avail_h = child.available_rect_before_wrap().height().min(140.0);
-                let mut any_changed = false;
-                egui::ScrollArea::vertical()
-                    .max_height(avail_h)
-                    .id_salt("roi_list_scroll")
-                    .show(&mut child, |ui| {
-                        egui::Grid::new("roi_rows")
-                            .num_columns(5)
-                            .spacing([6.0, 2.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(" ").small().color(Color32::from_gray(110)));
-                                ui.label(RichText::new(" ").small().color(Color32::from_gray(110)));
-                                ui.label(RichText::new("Name").small().color(Color32::from_gray(110)));
-                                ui.label(RichText::new("Type").small().color(Color32::from_gray(110)));
-                                ui.label(RichText::new("Volume (cm^3)").small().color(Color32::from_gray(110)));
-                                ui.end_row();
-
-                                for (i, roi) in self.structures.iter_mut().enumerate() {
-                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                                    ui.painter().rect_filled(rect, 1.0, roi.color);
-
-                                    let mut vis = roi.visible;
-                                    if ui.checkbox(&mut vis, "").changed() {
-                                        roi.visible = vis;
-                                        if let Some(touched) = self.structure_visibility_touched.get_mut(i) {
-                                            *touched = true;
-                                        }
-                                        any_changed = true;
-                                    }
-
-                                    ui.label(RichText::new(&roi.name).small());
-
-                                    let mut type_text = if roi.interpreted_type.is_empty() {
-                                        "(n/a)".to_owned()
-                                    } else {
-                                        roi.interpreted_type.clone()
-                                    };
-                                    if self.structure_deferred_large.get(i).copied().unwrap_or(false) && !roi.visible {
-                                        type_text.push_str(" [deferred]");
-                                    }
-                                    ui.label(RichText::new(type_text).small().color(Color32::from_gray(140)));
-
-                                    let vol_text = match self.structure_volume_mm3.get(i).and_then(|v| *v) {
-                                        Some(v) => format!("{:.2}", v / 1000.0),
-                                        None if self.structure_deferred_large.get(i).copied().unwrap_or(false) && !roi.visible => "deferred".to_owned(),
-                                        None => "-".to_owned(),
-                                    };
-                                    ui.label(RichText::new(vol_text).small().color(Color32::from_gray(140)));
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                if any_changed {
-                    self.request_structure_cache_rebuild();
-                }
-                child.separator();
-            }
-
-            if let Some((done, total)) = self.structure_build_progress {
-                if total > 0 {
-                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-                    child.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!("Preparing contour cache… ROI {done} / {total}"))
-                            .animate(done < total),
-                    );
-                } else {
-                    child.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(RichText::new("Preparing contour cache…").small().weak());
-                    });
-                }
-                child.separator();
-            }
-
-            // ── X / Y / Z coordinates ─────────────────────────────────────────
-            if let Some((nz, ny, nx)) = vol_dims {
-                let (dz, dy, dx) = spacing;
-                let mut x_mm = self.cursor.x * dx;
-                let mut y_mm = self.cursor.y * dy;
-                let mut z_mm = self.cursor.z * dz;
-                let label_color = Color32::from_gray(190);
-
-                child.horizontal(|ui| {
-                    ui.label(RichText::new("X").color(label_color));
-                    if ui.add(egui::DragValue::new(&mut x_mm).suffix(" mm").speed(dx)).changed()
-                        && dx > 0.0
-                    {
-                        self.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                        dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Y").color(label_color));
-                    if ui.add(egui::DragValue::new(&mut y_mm).suffix(" mm").speed(dy)).changed()
-                        && dy > 0.0
-                    {
-                        self.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                        dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Z").color(label_color));
-                    if ui.add(egui::DragValue::new(&mut z_mm).suffix(" mm").speed(dz)).changed()
-                        && dz > 0.0
-                    {
-                        self.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                        dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                    }
-                });
-            }
-
-            // ── Point marker table ────────────────────────────────────────────
-            if !self.markers.is_empty() {
-                child.separator();
-
-                let show_dose_col = self.markers.iter().any(|m| m.dose_gy.is_some());
-                let ncols = if show_dose_col { 6 } else { 5 };
-
-                egui::Grid::new("marker_header")
-                    .num_columns(ncols)
-                    .spacing([4.0, 2.0])
-                    .show(&mut child, |ui| {
-                        for h in ["X mm", "Y mm", "Z mm", "HU"] {
-                            ui.label(RichText::new(h).color(Color32::from_gray(120)).small());
-                        }
-                        if show_dose_col {
-                            ui.label(RichText::new("Gy").color(Color32::from_gray(120)).small());
-                        }
-                        ui.label(RichText::new("").small());
-                        ui.end_row();
-                    });
-
-                let marker_data: Vec<(f32, f32, f32, f32, Option<f32>)> = self.markers.iter()
-                    .map(|m| (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy))
-                    .collect();
-
-                let avail_h = child.available_rect_before_wrap().height();
-                let mut to_delete: Option<usize> = None;
-                let mut to_jump:   Option<usize> = None;
-                egui::ScrollArea::vertical()
-                    .max_height(avail_h)
-                    .id_salt("markers_scroll")
-                    .show(&mut child, |ui| {
-                        egui::Grid::new("marker_rows")
-                            .num_columns(ncols)
-                            .spacing([4.0, 2.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (i, (x, y, z, hu, dose)) in marker_data.iter().enumerate() {
-                                    let r = [
-                                        ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
-                                        ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
-                                        ui.add(egui::Label::new(RichText::new(format!("{z:.1}")).small()).sense(Sense::click())),
-                                        ui.add(egui::Label::new(RichText::new(format!("{hu:.0}")).small()).sense(Sense::click())),
-                                    ];
-                                    if show_dose_col {
-                                        let dose_text = match dose {
-                                            Some(d) => format!("{d:.3}"),
-                                            None    => "—".to_owned(),
-                                        };
-                                        ui.label(RichText::new(dose_text).small());
-                                    }
-                                    if ui.small_button("×").clicked() {
-                                        to_delete = Some(i);
-                                    }
-                                    if r.iter().any(|r| r.double_clicked()) {
-                                        to_jump = Some(i);
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                if let Some(i) = to_delete {
-                    self.markers.remove(i);
-                }
-                if let Some(i) = to_jump {
-                    if let Some((nz, ny, nx)) = vol_dims {
-                        let (dz, dy, dx) = spacing;
-                        let (x, y, z, _, _) = marker_data[i];
-                        if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                            self.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                            self.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                            self.cursor.z = (z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                            dirty_axial = true; dirty_coronal = true; dirty_sagittal = true;
-                        }
-                    }
-                }
-            }
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_side_rect.shrink(8.0)));
+            show_info_sidebar(self, &mut child, vol_dims, spacing, &mut dirty);
         }
 
         // ── Propagate dirty flags ─────────────────────────────────────────────
-        if dirty_axial    { self.viewports[0].invalidate(); }
-        if dirty_coronal  { self.viewports[1].invalidate(); }
-        if dirty_sagittal { self.viewports[2].invalidate(); }
+        if dirty.axial    { self.viewports[0].invalidate(); }
+        if dirty.coronal  { self.viewports[1].invalidate(); }
+        if dirty.sagittal { self.viewports[2].invalidate(); }
     }
 
     // -----------------------------------------------------------------------
@@ -1427,14 +1271,14 @@ impl MprViewer {
 
 /// Format a DICOM DS patient name (e.g. `"SMITH^JOHN^A"`) for display.
 /// Replaces `^` separators with spaces and trims trailing whitespace.
-fn format_patient_name(raw: &str) -> String {
+pub(super) fn format_patient_name(raw: &str) -> String {
     let formatted = raw.replace('^', " ");
     formatted.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Format a raw DICOM date string `YYYYMMDD` as `DD.MM.YYYY`.
 /// Returns the original string unchanged if it doesn't match the expected length.
-fn format_dicom_date(raw: &str) -> String {
+pub(super) fn format_dicom_date(raw: &str) -> String {
     let s = raw.trim();
     if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
         format!("{}.{}.{}", &s[6..8], &s[4..6], &s[0..4])

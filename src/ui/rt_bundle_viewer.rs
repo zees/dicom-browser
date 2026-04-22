@@ -126,24 +126,34 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
     // RT Dose → RT Plan → RT Structure Set.
     let view_action: Option<TreeAction> = if let Some(dose) = bundle.doses.first() {
         let ss = bundle.structure_set.as_ref();
+        let plan = bundle.plan.as_ref();
         Some(TreeAction::ViewRtDose {
             pi,
             study_uid:    dose.study_uid.clone(),
             series_uid:   dose.series_uid.clone(),
             sop_uid:      dose.sop_uid.clone(),
             sop_class_uid: dose.sop_class_uid.clone(),
+            rtplan_study_uid:    plan.map(|p| p.study_uid.clone()),
+            rtplan_series_uid:   plan.map(|p| p.series_uid.clone()),
+            rtplan_sop_uid:      plan.map(|p| p.sop_uid.clone()),
+            rtplan_sop_class_uid: plan.map(|p| p.sop_class_uid.clone()),
             rtstruct_study_uid:    ss.map(|s| s.study_uid.clone()),
             rtstruct_series_uid:   ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid:      ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
         })
     } else if let Some(plan) = &bundle.plan {
+        let ss = bundle.structure_set.as_ref();
         Some(TreeAction::ViewRtPlan {
             pi,
             study_uid: plan.study_uid.clone(),
             series_uid: plan.series_uid.clone(),
             sop_uid: plan.sop_uid.clone(),
             sop_class_uid: plan.sop_class_uid.clone(),
+            rtstruct_study_uid:    ss.map(|s| s.study_uid.clone()),
+            rtstruct_series_uid:   ss.map(|s| s.series_uid.clone()),
+            rtstruct_sop_uid:      ss.map(|s| s.sop_uid.clone()),
+            rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
         })
     } else if let Some(ss) = &bundle.structure_set {
         Some(TreeAction::ViewRtStructureSetFromBundle {

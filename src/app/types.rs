@@ -2,7 +2,7 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtStructure};
+use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
@@ -115,6 +115,11 @@ pub(super) enum TaskResult {
     DoseOverlayReady {
         tab_idx: usize,
         overlay: Box<OverlayLayer>,
+    },
+    /// Parsed RT Plan beam/control-point data ready to attach to the MPR viewer.
+    RtPlanReady {
+        tab_idx: usize,
+        plan: RtPlan,
     },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {

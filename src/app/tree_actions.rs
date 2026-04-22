@@ -257,8 +257,45 @@ impl DicomBrowserApp {
                     }
                     self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
                 }
-                TreeAction::ViewRtPlan { .. } => {
-                    // TODO: implement RT Plan viewer
+                TreeAction::ViewRtPlan {
+                    pi,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    rtstruct_study_uid,
+                    rtstruct_series_uid,
+                    rtstruct_sop_uid,
+                    rtstruct_sop_class_uid,
+                } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) =
+                        (rtstruct_study_uid, rtstruct_series_uid, rtstruct_sop_uid, rtstruct_sop_class_uid)
+                    else {
+                        self.status = "RT Plan BEV requires a linked RT Structure Set with image data.".to_owned();
+                        continue;
+                    };
+
+                    let tab_idx = self.open_rtstruct_viewer(
+                        ui,
+                        pi,
+                        ss_study,
+                        ss_series,
+                        ss_sop,
+                        ss_cls,
+                        false,
+                    );
+                    self.spawn_rtplan_load(
+                        ui,
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
+                        tab_idx,
+                    );
                 }
                 TreeAction::ViewRtDose {
                     pi,
@@ -266,6 +303,10 @@ impl DicomBrowserApp {
                     series_uid,
                     sop_uid,
                     sop_class_uid,
+                    rtplan_study_uid,
+                    rtplan_series_uid,
+                    rtplan_sop_uid,
+                    rtplan_sop_class_uid,
                     rtstruct_study_uid,
                     rtstruct_series_uid,
                     rtstruct_sop_uid,
@@ -291,12 +332,36 @@ impl DicomBrowserApp {
                                     tab_idx, tx, ctx,
                                 );
                             });
+                            if let (Some(plan_study), Some(plan_series), Some(plan_sop), Some(plan_cls)) =
+                                (rtplan_study_uid, rtplan_series_uid, rtplan_sop_uid, rtplan_sop_class_uid)
+                            {
+                                self.spawn_rtplan_load(
+                                    ui,
+                                    plan_study,
+                                    plan_series,
+                                    plan_sop,
+                                    plan_cls,
+                                    tab_idx,
+                                );
+                            }
                         }
                         _ => {
                             // Dose-only bundle: load dose as the primary MPR volume.
-                            self.open_dose_viewer(
+                            let tab_idx = self.open_dose_viewer(
                                 ui, pi, study_uid, series_uid, sop_uid, sop_class_uid,
                             );
+                            if let (Some(plan_study), Some(plan_series), Some(plan_sop), Some(plan_cls)) =
+                                (rtplan_study_uid, rtplan_series_uid, rtplan_sop_uid, rtplan_sop_class_uid)
+                            {
+                                self.spawn_rtplan_load(
+                                    ui,
+                                    plan_study,
+                                    plan_series,
+                                    plan_sop,
+                                    plan_cls,
+                                    tab_idx,
+                                );
+                            }
                         }
                     }
                 }
@@ -540,7 +605,7 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
-    ) {
+    ) -> usize {
         let tab_series_uid = format!("RTDOSE:{sop_uid}");
         let already_open = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
@@ -548,7 +613,7 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return;
+            return idx;
         }
 
         let patient = &self.patients[pi];
@@ -580,6 +645,36 @@ impl DicomBrowserApp {
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
             load_dose_as_primary(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
+    fn spawn_rtplan_load(
+        &self,
+        ui: &egui::Ui,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        tab_idx: usize,
+    ) {
+        let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            super::rtplan_worker::load_rtplan_into_mpr(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
         });
     }
 
