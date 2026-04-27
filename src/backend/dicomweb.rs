@@ -15,6 +15,7 @@ use super::{
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 use crate::config::DicomWebConfig;
+use crate::backend::tls;
 
 pub struct DicomwebBackend {
     base_url: String,
@@ -23,10 +24,7 @@ pub struct DicomwebBackend {
 
 impl DicomwebBackend {
     pub fn new(config: DicomWebConfig) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = build_http_client(Duration::from_secs(30));
 
         Self {
             base_url: config.address.trim_end_matches('/').to_owned(),
@@ -83,10 +81,7 @@ impl DicomwebBackend {
 /// Returns `Ok(description)` or `Err(message)`.
 pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("HTTP client: {e}"))?;
+    let client = build_http_client(Duration::from_secs(10));
 
     // Try a known health path first.
     let health_url = format!("{base}/health");
@@ -104,6 +99,16 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
         Ok(resp) => Err(format!("HEAD → HTTP {}", resp.status().as_u16())),
         Err(e) => Err(format!("HEAD request failed: {e}")),
     }
+}
+
+fn build_http_client(timeout: Duration) -> Client {
+    let mut builder = Client::builder().timeout(timeout);
+    if let Ok(extra_roots) = tls::load_reqwest_root_certificates() {
+        for cert in extra_roots {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
 }
 
 impl DicomBackend for DicomwebBackend {

@@ -37,6 +37,12 @@ use self::tabs::{show_instance_tabs, show_loading_spinner, TabAction};
 use self::types::{DiffSource, PendingNavigation, TabContent, TaskResult, ViewerTab};
 use self::recent_items::{RecentItem, RecentItemsStore};
 
+#[derive(Clone)]
+struct TlsCertPromptState {
+    diagnostics: crate::backend::tls::CertDiagnostics,
+    error: String,
+}
+
 pub struct DicomBrowserApp {
     // Address bar
     address_bar: AddressBar,
@@ -85,6 +91,9 @@ pub struct DicomBrowserApp {
 
     // Deferred navigation extracted from an address with /study.../series.../instance...
     pending_navigation: Option<PendingNavigation>,
+
+    // Pending app-wide TLS certificate trust prompt from backend operations.
+    tls_cert_prompt: Option<TlsCertPromptState>,
 
     // Base instance chosen as File A for DICOM diffing.
     diff_base: Option<DiffSource>,
@@ -195,6 +204,7 @@ impl DicomBrowserApp {
                 "Ready - enter an address and connect".to_owned()
             },
             pending_navigation: None,
+            tls_cert_prompt: None,
             diff_base: None,
             show_about_dialog: false,
             trans_move_dialog: TransMoveDialog::default(),
@@ -487,6 +497,8 @@ impl eframe::App for DicomBrowserApp {
             self.show_recent_items_window(ui.ctx());
         }
 
+        self.show_tls_cert_prompt(ui.ctx());
+
         // ----------------------------------------------------------------
         // Status bar (bottom)
         // ----------------------------------------------------------------
@@ -711,6 +723,138 @@ impl eframe::App for DicomBrowserApp {
 }
 
 impl DicomBrowserApp {
+    pub(super) fn try_open_tls_prompt_for_current_error(&mut self, error: &str) -> bool {
+        if self.tls_cert_prompt.is_some() {
+            return true;
+        }
+        if !crate::backend::tls::looks_like_certificate_error(error) {
+            return false;
+        }
+
+        let resolved = crate::backend::resolve_address(&self.address_bar.current, &self.address_bar.history);
+        let diagnostics = match resolved.connection {
+            crate::config::Connection::DicomWeb(cfg) => {
+                crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
+            }
+            crate::config::Connection::Dimse(cfg) => {
+                crate::backend::tls::diagnose_dimse_certificate(&cfg.address, cfg.tls_server_name.as_deref()).ok()
+            }
+            crate::config::Connection::FileSystem(_) => None,
+        };
+
+        if let Some(diag) = diagnostics {
+            self.tls_cert_prompt = Some(TlsCertPromptState {
+                diagnostics: diag,
+                error: error.to_owned(),
+            });
+            self.status = "TLS certificate validation failed. Review certificate details before trusting.".to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn show_tls_cert_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.tls_cert_prompt.clone() else {
+            return;
+        };
+
+        let mut open = true;
+        let mut trust_and_retry = false;
+        let mut cancel = false;
+
+        egui::Window::new("Untrusted TLS Certificate")
+            .open(&mut open)
+            .resizable(true)
+            .min_width(640.0)
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Certificate was collected using unverified diagnostics mode. Verify fingerprint out-of-band before trusting.",
+                );
+                ui.separator();
+
+                ui.label(format!(
+                    "Endpoint: {}:{}",
+                    prompt.diagnostics.host,
+                    prompt.diagnostics.port
+                ));
+
+                if prompt.diagnostics.info.is_self_signed {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Self-signed certificate detected (Subject == Issuer)",
+                    );
+                }
+
+                egui::Grid::new("app_tls_cert_details")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Subject:");
+                        ui.label(&prompt.diagnostics.info.subject);
+                        ui.end_row();
+
+                        ui.label("Issuer:");
+                        ui.label(&prompt.diagnostics.info.issuer);
+                        ui.end_row();
+
+                        ui.label("Valid from:");
+                        ui.label(&prompt.diagnostics.info.not_before);
+                        ui.end_row();
+
+                        ui.label("Valid until:");
+                        ui.label(&prompt.diagnostics.info.not_after);
+                        ui.end_row();
+
+                        ui.label("SHA-256 fingerprint:");
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&prompt.diagnostics.info.fingerprint_sha256)
+                                .monospace()
+                                .small(),
+                        ));
+                        ui.end_row();
+                    });
+
+                if !prompt.diagnostics.info.sans.is_empty() {
+                    ui.separator();
+                    ui.label("Subject Alternative Names:");
+                    for san in &prompt.diagnostics.info.sans {
+                        ui.label(format!("- {san}"));
+                    }
+                }
+
+                ui.separator();
+                ui.label(format!("Original error: {}", prompt.error));
+
+                ui.horizontal(|ui| {
+                    if ui.button("Trust & reconnect").clicked() {
+                        trust_and_retry = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if trust_and_retry {
+            match crate::backend::tls::import_der_cert(&prompt.diagnostics.cert_der) {
+                Ok(()) => {
+                    self.tls_cert_prompt = None;
+                    self.status = "Certificate trusted locally. Reconnecting...".to_owned();
+                    self.connect_to_address();
+                }
+                Err(e) => {
+                    self.status = format!("Could not trust certificate: {e}");
+                    self.tls_cert_prompt = None;
+                }
+            }
+        } else if cancel || !open {
+            self.tls_cert_prompt = None;
+            self.status = "Certificate trust was cancelled".to_owned();
+        }
+    }
+
     fn show_recent_items_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_recent_items_dialog;
         let mut selected_item: Option<RecentItem> = None;

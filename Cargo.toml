@@ -17,7 +17,7 @@ uuid = { version = "1.23.1", features = ["v4"] }
 dicom-object = "0.9"
 dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
 dicom-core = "0.9"
-dicom-ul = "0.9"
+dicom-ul = { version = "0.9", features = ["sync-tls"] }
 dicom-encoding = "0.9"
 dicom-transfer-syntax-registry = "0.9"
 rfd = "0.17.2"
@@ -31,6 +31,12 @@ image = "=0.25.6"
 ndarray = { version = "0.17.2", features = ["rayon"] }
 rayon = "=1.10.0"
 chrono = "0.4.44"
+rustls = "0.23"
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
+x509-parser = "0.16"
+sha2 = "0.10"
+hex = "0.4"
 
 [target.'cfg(windows)'.build-dependencies]
 ico = "0.5.0"

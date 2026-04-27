@@ -178,6 +178,12 @@ pub struct DimseConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_port: Option<u16>,
 
+    // --- TLS ---
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+
     // --- Expert settings ---
     pub calling_ae_title: String,
     pub connection_timeout_secs: u64,
@@ -211,6 +217,8 @@ impl Default for DimseConfig {
             retrieve_mode: RetrieveMode::default(),
             move_aet: None,
             move_port: None,
+            use_tls: false,
+            tls_server_name: None,
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,

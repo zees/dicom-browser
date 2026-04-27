@@ -14,6 +14,19 @@ enum EchoState {
     Running,
     Ok(String),
     Err(String),
+    CertPrompt {
+        connection: Connection,
+        error: String,
+        diagnostics: crate::backend::tls::CertDiagnostics,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingCertDecision {
+    idx: usize,
+    connection: Connection,
+    error: String,
+    diagnostics: crate::backend::tls::CertDiagnostics,
 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +71,9 @@ struct EntryEditBuffer {
     retrieve_mode: RetrieveMode,
     move_aet: String,
     move_port: String,
+    // DIMSE - TLS
+    use_tls: bool,
+    tls_server_name: String,
     // DIMSE — expert
     calling_ae_title: String,
     connection_timeout_secs: String,
@@ -78,6 +94,8 @@ impl Default for EntryEditBuffer {
             retrieve_mode: RetrieveMode::default(),
             move_aet: String::new(),
             move_port: String::new(),
+            use_tls: defaults.use_tls,
+            tls_server_name: defaults.tls_server_name.unwrap_or_default(),
             calling_ae_title: defaults.calling_ae_title,
             connection_timeout_secs: defaults.connection_timeout_secs.to_string(),
             response_timeout_secs: defaults.response_timeout_secs.to_string(),
@@ -99,6 +117,8 @@ impl EntryEditBuffer {
             buf.retrieve_mode = d.retrieve_mode.clone();
             buf.move_aet = d.move_aet.clone().unwrap_or_default();
             buf.move_port = d.move_port.map(|p| p.to_string()).unwrap_or_default();
+            buf.use_tls = d.use_tls;
+            buf.tls_server_name = d.tls_server_name.clone().unwrap_or_default();
             buf.calling_ae_title = d.calling_ae_title.clone();
             buf.connection_timeout_secs = d.connection_timeout_secs.to_string();
             buf.response_timeout_secs = d.response_timeout_secs.to_string();
@@ -114,7 +134,15 @@ impl EntryEditBuffer {
             let n = self.name.trim().to_owned();
             if n.is_empty() { None } else { Some(n) }
         };
-        let address = self.address.trim().to_owned();
+        let mut address = self.address.trim().trim_end_matches('/').to_owned();
+        let mut use_tls = self.use_tls;
+        if let Some(stripped) = address.strip_prefix("dimses://") {
+            address = stripped.to_owned();
+            use_tls = true;
+        } else if let Some(stripped) = address.strip_prefix("dimse://") {
+            address = stripped.to_owned();
+            use_tls = false;
+        }
         match self.kind {
             ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig { name, address }),
             ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig { name, address }),
@@ -128,6 +156,11 @@ impl EntryEditBuffer {
                     if s.is_empty() { None } else { Some(s) }
                 },
                 move_port: self.move_port.trim().parse().ok(),
+                use_tls,
+                tls_server_name: {
+                    let s = self.tls_server_name.trim().to_owned();
+                    if s.is_empty() { None } else { Some(s) }
+                },
                 calling_ae_title: self.calling_ae_title.trim().to_owned(),
                 connection_timeout_secs: self.connection_timeout_secs.trim().parse().unwrap_or(10),
                 response_timeout_secs: self.response_timeout_secs.trim().parse().unwrap_or(0),
@@ -178,6 +211,8 @@ pub struct ConnectionSettingsDialog {
     show_form: bool,
     /// Echo result per connection index.
     echo_states: HashMap<usize, EchoState>,
+    cert_prompt: Option<PendingCertDecision>,
+    tls_message: Option<String>,
     echo_tx: mpsc::Sender<(usize, EchoState)>,
     echo_rx: mpsc::Receiver<(usize, EchoState)>,
 }
@@ -191,6 +226,8 @@ impl Default for ConnectionSettingsDialog {
             buffer: EntryEditBuffer::default(),
             show_form: false,
             echo_states: HashMap::new(),
+            cert_prompt: None,
+            tls_message: None,
             echo_tx,
             echo_rx,
         }
@@ -201,7 +238,24 @@ impl ConnectionSettingsDialog {
     pub fn show(&mut self, ctx: &egui::Context, entries: &mut Vec<Connection>) -> bool {
         // Drain completed echo results.
         while let Ok((idx, state)) = self.echo_rx.try_recv() {
-            self.echo_states.insert(idx, state);
+            match state {
+                EchoState::CertPrompt {
+                    connection,
+                    error,
+                    diagnostics,
+                } => {
+                    self.echo_states.insert(idx, EchoState::Err(error.clone()));
+                    self.cert_prompt = Some(PendingCertDecision {
+                        idx,
+                        connection,
+                        error,
+                        diagnostics,
+                    });
+                }
+                other => {
+                    self.echo_states.insert(idx, other);
+                }
+            }
             ctx.request_repaint();
         }
 
@@ -218,6 +272,7 @@ impl ConnectionSettingsDialog {
                 changed = self.show_contents(ui, entries);
             });
         self.open = open;
+        self.show_cert_prompt(ctx);
         changed
     }
 
@@ -274,6 +329,13 @@ impl ConnectionSettingsDialog {
                                         )
                                         .on_hover_text(msg);
                                     }
+                                    Some(EchoState::CertPrompt { error, .. }) => {
+                                        ui.label(
+                                            egui::RichText::new("⚠ Cert")
+                                                .color(egui::Color32::YELLOW),
+                                        )
+                                        .on_hover_text(error);
+                                    }
                                 }
 
                                 if ui.small_button("🔔 Echo").clicked() { to_echo = Some(i); }
@@ -307,7 +369,7 @@ impl ConnectionSettingsDialog {
 
         ui.separator();
 
-        if ui.button("＋  Add new connection").clicked() {
+        if ui.button("+ Add new connection").clicked() {
             self.buffer = EntryEditBuffer::default();
             self.edit_idx = None;
             self.show_form = true;
@@ -430,6 +492,19 @@ impl ConnectionSettingsDialog {
                                 );
                             });
                         ui.end_row();
+
+                        ui.label("Use TLS:");
+                        ui.checkbox(&mut self.buffer.use_tls, "DIMSE over TLS");
+                        ui.end_row();
+
+                        if self.buffer.use_tls {
+                            ui.label("TLS server name\n(optional):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.buffer.tls_server_name)
+                                    .hint_text("Hostname for certificate validation"),
+                            );
+                            ui.end_row();
+                        }
                     });
 
                 ui.add_space(4.0);
@@ -489,6 +564,35 @@ impl ConnectionSettingsDialog {
             });
         }
 
+        ui.separator();
+        ui.label(egui::RichText::new("TLS trusted certificates (global)").strong());
+        let trust_path = crate::backend::tls::trusted_certs_path();
+        let trust_count = crate::backend::tls::count_trusted_certs().unwrap_or(0);
+        ui.label(format!("Bundle: {}", trust_path.display()));
+        ui.label(format!("Loaded certificates: {trust_count}"));
+        if let Some(msg) = &self.tls_message {
+            ui.label(msg);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Import PEM/CRT").clicked() {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Certificates", &["pem", "crt", "cer"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    self.tls_message = match crate::backend::tls::import_pem_file(&path) {
+                        Ok(count) => Some(format!("Imported {count} certificate(s) from {}", path.display())),
+                        Err(e) => Some(format!("Import failed: {e}")),
+                    };
+                }
+            }
+            if ui.button("Clear local trust store").clicked() {
+                self.tls_message = match crate::backend::tls::clear_trusted_certs() {
+                    Ok(()) => Some("Cleared local trusted certificate bundle".to_owned()),
+                    Err(e) => Some(format!("Clear failed: {e}")),
+                };
+            }
+        });
+
         changed
     }
 
@@ -510,9 +614,130 @@ impl ConnectionSettingsDialog {
             };
             let state = match result {
                 Ok(msg) => EchoState::Ok(msg),
-                Err(msg) => EchoState::Err(msg),
+                Err(msg) => {
+                    if let Some(diagnostics) = diagnose_certificate(&conn, &msg) {
+                        EchoState::CertPrompt {
+                            connection: conn.clone(),
+                            error: msg,
+                            diagnostics,
+                        }
+                    } else {
+                        EchoState::Err(msg)
+                    }
+                }
             };
             let _ = tx.send((idx, state));
         });
+    }
+
+    fn show_cert_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.cert_prompt.clone() else {
+            return;
+        };
+
+        let mut open = true;
+        let mut trust_and_retry = false;
+        let mut cancel = false;
+
+        egui::Window::new("Untrusted TLS Certificate")
+            .open(&mut open)
+            .resizable(true)
+            .min_width(620.0)
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Connection attempted without trust. The certificate below was collected in unverified diagnostics mode.",
+                );
+                ui.label("Verify the fingerprint out-of-band before trusting this certificate.");
+                ui.separator();
+
+                ui.label(format!(
+                    "Endpoint: {}:{}",
+                    prompt.diagnostics.host, prompt.diagnostics.port
+                ));
+
+                if prompt.diagnostics.info.is_self_signed {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Self-signed certificate detected (Subject == Issuer)",
+                    );
+                }
+
+                Grid::new("tls_cert_details").num_columns(2).show(ui, |ui| {
+                    ui.label("Subject:");
+                    ui.label(&prompt.diagnostics.info.subject);
+                    ui.end_row();
+
+                    ui.label("Issuer:");
+                    ui.label(&prompt.diagnostics.info.issuer);
+                    ui.end_row();
+
+                    ui.label("Valid from:");
+                    ui.label(&prompt.diagnostics.info.not_before);
+                    ui.end_row();
+
+                    ui.label("Valid until:");
+                    ui.label(&prompt.diagnostics.info.not_after);
+                    ui.end_row();
+
+                    ui.label("SHA-256 fingerprint:");
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(&prompt.diagnostics.info.fingerprint_sha256)
+                            .monospace()
+                            .small(),
+                    ));
+                    ui.end_row();
+                });
+
+                if !prompt.diagnostics.info.sans.is_empty() {
+                    ui.separator();
+                    ui.label("Subject Alternative Names:");
+                    for san in &prompt.diagnostics.info.sans {
+                        ui.label(format!("- {san}"));
+                    }
+                }
+
+                ui.separator();
+                ui.label(format!("Original error: {}", prompt.error));
+
+                ui.horizontal(|ui| {
+                    if ui.button("Trust & retry").clicked() {
+                        trust_and_retry = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if trust_and_retry {
+            self.tls_message = match crate::backend::tls::import_der_cert(&prompt.diagnostics.cert_der) {
+                Ok(()) => {
+                    self.spawn_echo(prompt.idx, prompt.connection.clone());
+                    Some("Certificate trusted locally. Retrying connection test...".to_owned())
+                }
+                Err(e) => Some(format!("Could not trust certificate: {e}")),
+            };
+            self.cert_prompt = None;
+        } else if cancel || !open {
+            self.cert_prompt = None;
+            self.tls_message = Some("Certificate trust was cancelled".to_owned());
+        }
+    }
+}
+
+fn diagnose_certificate(conn: &Connection, error: &str) -> Option<crate::backend::tls::CertDiagnostics> {
+    if !crate::backend::tls::looks_like_certificate_error(error) {
+        return None;
+    }
+
+    match conn {
+        Connection::DicomWeb(cfg) => crate::backend::tls::diagnose_https_certificate(&cfg.address).ok(),
+        Connection::Dimse(cfg) => crate::backend::tls::diagnose_dimse_certificate(
+            &cfg.address,
+            cfg.tls_server_name.as_deref(),
+        )
+        .ok(),
+        Connection::FileSystem(_) => None,
     }
 }
