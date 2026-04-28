@@ -28,7 +28,7 @@ pub struct CertInfo {
 pub struct CertDiagnostics {
     pub host: String,
     pub port: u16,
-    pub cert_der: Vec<u8>,
+    pub cert_chain_der: Vec<Vec<u8>>,
     pub info: CertInfo,
 }
 
@@ -64,6 +64,23 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
         return Err("No PEM certificates found in selected file".to_owned());
     }
 
+    let existing = load_custom_certs().map_err(|e| e.to_string())?;
+    let existing_set: std::collections::HashSet<Vec<u8>> = existing
+        .into_iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
+
+    let mut blocks_to_append: Vec<String> = Vec::new();
+    for cert in &certs {
+        if !existing_set.contains(cert.as_ref()) {
+            blocks_to_append.push(pem_block(cert.as_ref()));
+        }
+    }
+
+    if blocks_to_append.is_empty() {
+        return Ok(0);
+    }
+
     let bundle_path = trusted_certs_path();
     if let Some(parent) = bundle_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -81,18 +98,18 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
         }
     }
 
-    file.write_all(data)
-        .map_err(|e| format!("Write {}: {e}", bundle_path.display()))?;
-    if !data.ends_with(b"\n") {
+    for block in &blocks_to_append {
+        file.write_all(block.as_bytes())
+            .map_err(|e| format!("Write {}: {e}", bundle_path.display()))?;
         file.write_all(b"\n").map_err(|e| e.to_string())?;
     }
 
-    Ok(certs.len())
+    Ok(blocks_to_append.len())
 }
 
-pub fn import_der_cert(cert_der: &[u8]) -> Result<(), String> {
+pub fn import_der_cert(cert_der: &[u8]) -> Result<bool, String> {
     let pem = pem_block(cert_der);
-    import_pem_data(pem.as_bytes()).map(|_| ())
+    import_pem_data(pem.as_bytes()).map(|count| count > 0)
 }
 
 pub fn load_reqwest_root_certificates() -> Result<Vec<reqwest::Certificate>, String> {
@@ -133,6 +150,16 @@ pub fn looks_like_certificate_error(message: &str) -> bool {
         || m.contains("x509")
         || m.contains("cert")
 }
+
+    pub fn looks_like_tls_handshake_error(message: &str) -> bool {
+        let m = message.to_ascii_lowercase();
+        m.contains("tls")
+        || m.contains("handshake")
+        || m.contains("negotiation")
+        || m.contains("alert")
+        || m.contains("peer closed")
+        || m.contains("unexpected eof")
+    }
 
 pub fn diagnose_https_certificate(url: &str) -> Result<CertDiagnostics, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -302,7 +329,7 @@ fn fetch_server_certificate(host: &str, port: u16, server_name: &str) -> Result<
     Ok(CertDiagnostics {
         host: host.to_owned(),
         port,
-        cert_der: leaf,
+        cert_chain_der: chain,
         info,
     })
 }

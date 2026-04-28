@@ -7,5 +7,6 @@ pub mod mpr_viewer;
 pub mod rt_bundle_viewer;
 pub mod structure_view;
 pub mod sr_viewer;
+pub mod tls_cert_dialog;
 pub mod trans_move_dialog;
 pub mod tree_view;

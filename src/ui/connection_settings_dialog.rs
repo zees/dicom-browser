@@ -272,8 +272,8 @@ impl ConnectionSettingsDialog {
                 changed = self.show_contents(ui, entries);
             });
         self.open = open;
-        self.show_cert_prompt(ctx);
-        changed
+        let cert_changed = self.show_cert_prompt(ctx, entries);
+        changed || cert_changed
     }
 
     fn show_contents(&mut self, ui: &mut Ui, entries: &mut Vec<Connection>) -> bool {
@@ -630,114 +630,123 @@ impl ConnectionSettingsDialog {
         });
     }
 
-    fn show_cert_prompt(&mut self, ctx: &egui::Context) {
+    fn show_cert_prompt(&mut self, ctx: &egui::Context, entries: &mut [Connection]) -> bool {
         let Some(prompt) = self.cert_prompt.clone() else {
-            return;
+            return false;
         };
 
         let mut open = true;
-        let mut trust_and_retry = false;
-        let mut cancel = false;
+        let action = crate::ui::tls_cert_dialog::show_tls_cert_dialog(
+            ctx,
+            &mut open,
+            &prompt.diagnostics,
+            &prompt.error,
+            crate::ui::tls_cert_dialog::TlsCertDialogTexts {
+                title: "Untrusted TLS Certificate",
+                warning: "Connection attempted without trust. The certificate below was collected in unverified diagnostics mode.",
+                warning_color: egui::Color32::DARK_RED,
+                trust_label: "Trust & retry",
+                cancel_label: "Cancel",
+                min_width: 620.0,
+                id_prefix: "settings",
+            },
+        );
 
-        egui::Window::new("Untrusted TLS Certificate")
-            .open(&mut open)
-            .resizable(true)
-            .min_width(620.0)
-            .show(ctx, |ui| {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    "Connection attempted without trust. The certificate below was collected in unverified diagnostics mode.",
-                );
-                ui.label("Verify the fingerprint out-of-band before trusting this certificate.");
-                ui.separator();
+        if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust) {
+            let mut imported = 0usize;
+            let mut last_error: Option<String> = None;
+            let mut changed = false;
 
-                ui.label(format!(
-                    "Endpoint: {}:{}",
-                    prompt.diagnostics.host, prompt.diagnostics.port
-                ));
-
-                if prompt.diagnostics.info.is_self_signed {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "Self-signed certificate detected (Subject == Issuer)",
-                    );
+            for cert in &prompt.diagnostics.cert_chain_der {
+                match crate::backend::tls::import_der_cert(cert) {
+                    Ok(was_imported) => {
+                        if was_imported {
+                            imported += 1;
+                        }
+                    }
+                    Err(e) => last_error = Some(e),
                 }
+            }
 
-                Grid::new("tls_cert_details").num_columns(2).show(ui, |ui| {
-                    ui.label("Subject:");
-                    ui.label(&prompt.diagnostics.info.subject);
-                    ui.end_row();
-
-                    ui.label("Issuer:");
-                    ui.label(&prompt.diagnostics.info.issuer);
-                    ui.end_row();
-
-                    ui.label("Valid from:");
-                    ui.label(&prompt.diagnostics.info.not_before);
-                    ui.end_row();
-
-                    ui.label("Valid until:");
-                    ui.label(&prompt.diagnostics.info.not_after);
-                    ui.end_row();
-
-                    ui.label("SHA-256 fingerprint:");
-                    ui.add(egui::Label::new(
-                        egui::RichText::new(&prompt.diagnostics.info.fingerprint_sha256)
-                            .monospace()
-                            .small(),
-                    ));
-                    ui.end_row();
-                });
-
-                if !prompt.diagnostics.info.sans.is_empty() {
-                    ui.separator();
-                    ui.label("Subject Alternative Names:");
-                    for san in &prompt.diagnostics.info.sans {
-                        ui.label(format!("- {san}"));
+            let mut retry_conn = prompt.connection.clone();
+            if let Connection::Dimse(cfg) = &mut retry_conn {
+                let tls_name_empty = cfg
+                    .tls_server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|s| s.is_empty())
+                    .unwrap_or(true);
+                let host_is_ip = prompt.diagnostics.host.parse::<std::net::IpAddr>().is_ok();
+                if tls_name_empty && host_is_ip {
+                    if let Some(dns) = first_dns_san(&prompt.diagnostics.info.sans) {
+                        cfg.tls_server_name = Some(dns.to_owned());
                     }
                 }
+            }
+            let retry_due_to_cfg_change = retry_conn != prompt.connection;
 
-                ui.separator();
-                ui.label(format!("Original error: {}", prompt.error));
+            if prompt.idx < entries.len() {
+                entries[prompt.idx] = retry_conn.clone();
+                changed = true;
+            }
 
-                ui.horizontal(|ui| {
-                    if ui.button("Trust & retry").clicked() {
-                        trust_and_retry = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-
-        if trust_and_retry {
-            self.tls_message = match crate::backend::tls::import_der_cert(&prompt.diagnostics.cert_der) {
-                Ok(()) => {
-                    self.spawn_echo(prompt.idx, prompt.connection.clone());
-                    Some("Certificate trusted locally. Retrying connection test...".to_owned())
+            self.tls_message = if imported > 0 || retry_due_to_cfg_change {
+                self.spawn_echo(prompt.idx, retry_conn);
+                if imported > 0 {
+                    Some(format!(
+                        "Trusted {imported} certificate(s) locally. Retrying connection test..."
+                    ))
+                } else {
+                    Some("Applied TLS server-name fallback. Retrying connection test...".to_owned())
                 }
-                Err(e) => Some(format!("Could not trust certificate: {e}")),
+            } else {
+                Some(format!(
+                    "Could not trust certificate chain{}",
+                    last_error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                ))
             };
             self.cert_prompt = None;
-        } else if cancel || !open {
+            changed
+        } else if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel) {
             self.cert_prompt = None;
             self.tls_message = Some("Certificate trust was cancelled".to_owned());
+            false
+        } else {
+            false
         }
     }
 }
 
-fn diagnose_certificate(conn: &Connection, error: &str) -> Option<crate::backend::tls::CertDiagnostics> {
-    if !crate::backend::tls::looks_like_certificate_error(error) {
-        return None;
-    }
+fn first_dns_san(sans: &[String]) -> Option<&str> {
+    sans.iter()
+        .find_map(|s| s.strip_prefix("DNS:"))
+        .filter(|s| !s.trim().is_empty())
+}
 
+fn diagnose_certificate(conn: &Connection, error: &str) -> Option<crate::backend::tls::CertDiagnostics> {
     match conn {
-        Connection::DicomWeb(cfg) => crate::backend::tls::diagnose_https_certificate(&cfg.address).ok(),
-        Connection::Dimse(cfg) => crate::backend::tls::diagnose_dimse_certificate(
-            &cfg.address,
-            cfg.tls_server_name.as_deref(),
-        )
-        .ok(),
+        Connection::DicomWeb(cfg) => {
+            if crate::backend::tls::looks_like_certificate_error(error) {
+                crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
+            } else {
+                None
+            }
+        }
+        Connection::Dimse(cfg) => {
+            let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
+            if dimse_tls_enabled {
+                crate::backend::tls::diagnose_dimse_certificate(
+                    &cfg.address,
+                    cfg.tls_server_name.as_deref(),
+                )
+                .ok()
+            } else {
+                None
+            }
+        }
         Connection::FileSystem(_) => None,
     }
 }
