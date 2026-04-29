@@ -733,7 +733,10 @@ impl DicomBrowserApp {
         let likely_tls_problem = crate::backend::tls::looks_like_tls_handshake_error(error);
 
         let should_probe = match &resolved.connection {
-            crate::config::Connection::DicomWeb(_) => likely_cert_problem,
+            crate::config::Connection::DicomWeb(cfg) => {
+                let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+                is_https || likely_cert_problem || likely_tls_problem
+            }
             crate::config::Connection::Dimse(cfg) => {
                 let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
                 if dimse_tls_enabled {
@@ -784,7 +787,7 @@ impl DicomBrowserApp {
             crate::ui::tls_cert_dialog::TlsCertDialogTexts {
                 title: "Untrusted TLS Certificate",
                 warning: "Certificate was collected using unverified diagnostics mode.",
-                warning_color: egui::Color32::YELLOW,
+                warning_color: egui::Color32::DARK_RED,
                 trust_label: "Trust & reconnect",
                 cancel_label: "Cancel",
                 min_width: 640.0,
@@ -796,6 +799,7 @@ impl DicomBrowserApp {
             let mut imported = 0usize;
             let mut last_error: Option<String> = None;
             let mut updated_tls_server_name = false;
+            let mut updated_dicomweb_address = false;
             for cert in &prompt.diagnostics.cert_chain_der {
                 match crate::backend::tls::import_der_cert(cert) {
                     Ok(was_imported) => {
@@ -808,7 +812,7 @@ impl DicomBrowserApp {
             }
 
             if self.address_bar.current.contains('@') && prompt.diagnostics.host.parse::<std::net::IpAddr>().is_ok() {
-                if let Some(dns) = prompt.diagnostics.info.sans.iter().find_map(|s| s.strip_prefix("DNS:")) {
+                if let Some(dns) = crate::backend::tls::first_dns_san(&prompt.diagnostics.info.sans) {
                     if let Some(conn) = self
                         .address_bar
                         .history
@@ -831,13 +835,43 @@ impl DicomBrowserApp {
                 }
             }
 
+            if let Some(conn) = self
+                .address_bar
+                .history
+                .iter_mut()
+                .find(|c| c.address() == self.address_bar.current)
+            {
+                if let crate::config::Connection::DicomWeb(cfg) = conn {
+                    if let Ok(Some(rewritten)) = crate::backend::tls::apply_dicomweb_dns_san_fallback(
+                        &cfg.address,
+                        &prompt.diagnostics.host,
+                        &prompt.diagnostics.info.sans,
+                    ) {
+                        cfg.address = rewritten.clone();
+                        if self.address_bar.current.starts_with("https://") {
+                            self.address_bar.current = rewritten.clone();
+                            self.address_bar.editing = rewritten;
+                        }
+                        updated_dicomweb_address = true;
+                    }
+                }
+            }
+
             self.persist_address_history();
-            if imported > 0 || updated_tls_server_name {
+            let can_reconnect = imported > 0
+                || updated_tls_server_name
+                || updated_dicomweb_address
+                || last_error.is_none();
+            if can_reconnect {
                 self.tls_cert_prompt = None;
                 self.status = if imported > 0 {
                     format!("Trusted {imported} certificate(s) locally. Reconnecting...")
-                } else {
+                } else if updated_dicomweb_address {
+                    "Applied DICOMWeb hostname fallback from certificate SAN. Reconnecting...".to_owned()
+                } else if updated_tls_server_name {
                     "Applied TLS server-name fallback. Reconnecting...".to_owned()
+                } else {
+                    "Certificate already trusted. Reconnecting...".to_owned()
                 };
                 self.connect_to_address();
             } else {

@@ -97,18 +97,50 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
             Ok(format!("HEAD → HTTP {}", resp.status().as_u16()))
         }
         Ok(resp) => Err(format!("HEAD → HTTP {}", resp.status().as_u16())),
-        Err(e) => Err(format!("HEAD request failed: {e}")),
+        Err(e) => {
+            let detail = reqwest_error_chain(&e);
+            eprintln!("[DICOMWEB] echo failed for {base}: {detail}");
+            Err(format!("Connection failed: {detail}"))
+        }
     }
 }
 
+fn reqwest_error_chain(e: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut msg = format!("{e}");
+    let mut source: Option<&dyn StdError> = e.source();
+    while let Some(s) = source {
+        msg.push_str(&format!(" → {s}"));
+        source = s.source();
+    }
+    msg
+}
+
 fn build_http_client(timeout: Duration) -> Client {
-    let mut builder = Client::builder().timeout(timeout);
-    if let Ok(extra_roots) = tls::load_reqwest_root_certificates() {
-        for cert in extra_roots {
-            builder = builder.add_root_certificate(cert);
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .tls_backend_native();
+
+    match tls::load_reqwest_root_certificates() {
+        Ok(extra_roots) => {
+            let count = extra_roots.len();
+            if count > 0 {
+                builder = builder.tls_certs_merge(extra_roots);
+                eprintln!("[DICOMWEB] HTTP client built with {count} local TLS cert(s)");
+            }
+        }
+        Err(e) => {
+            eprintln!("[DICOMWEB] failed to load local TLS certs for HTTP client: {e}");
         }
     }
-    builder.build().unwrap_or_else(|_| Client::new())
+
+    match builder.build() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("[DICOMWEB] HTTP client build failed, falling back to defaults: {e:?}");
+            Client::builder().timeout(timeout).build().unwrap_or_else(|_| Client::new())
+        }
+    }
 }
 
 impl DicomBackend for DicomwebBackend {

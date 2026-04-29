@@ -115,8 +115,11 @@ pub fn import_der_cert(cert_der: &[u8]) -> Result<bool, String> {
 pub fn load_reqwest_root_certificates() -> Result<Vec<reqwest::Certificate>, String> {
     let mut roots = Vec::new();
     for cert in load_custom_certs().map_err(|e| e.to_string())? {
-        if let Ok(root) = reqwest::Certificate::from_der(cert.as_ref()) {
-            roots.push(root);
+        match reqwest::Certificate::from_der(cert.as_ref()) {
+            Ok(root) => roots.push(root),
+            Err(e) => {
+                eprintln!("[TLS] skipped invalid local certificate while loading reqwest roots: {e}");
+            }
         }
     }
     Ok(roots)
@@ -200,6 +203,44 @@ pub fn diagnose_dimse_certificate(address: &str, tls_server_name: Option<&str>) 
         .to_owned();
 
     fetch_server_certificate(&host, port, &server_name)
+}
+
+pub fn first_dns_san(sans: &[String]) -> Option<&str> {
+    sans.iter()
+        .find_map(|s| s.strip_prefix("DNS:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn apply_dicomweb_dns_san_fallback(
+    address: &str,
+    observed_host: &str,
+    sans: &[String],
+) -> Result<Option<String>, String> {
+    if observed_host.parse::<std::net::IpAddr>().is_err() {
+        return Ok(None);
+    }
+
+    let Some(dns_name) = first_dns_san(sans) else {
+        return Ok(None);
+    };
+
+    let mut url = reqwest::Url::parse(address)
+        .map_err(|e| format!("Invalid DICOMweb URL {address}: {e}"))?;
+    if url.scheme() != "https" {
+        return Ok(None);
+    }
+
+    url
+        .set_host(Some(dns_name))
+        .map_err(|_| format!("Invalid DNS SAN host: {dns_name}"))?;
+
+    let rewritten = url.to_string();
+    if rewritten == address {
+        Ok(None)
+    } else {
+        Ok(Some(rewritten))
+    }
 }
 
 pub fn parse_cert_info(cert_der: &[u8]) -> Result<CertInfo, String> {
