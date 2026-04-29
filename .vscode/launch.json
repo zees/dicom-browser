@@ -2,7 +2,7 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "type": "lldb",
+            "type": "cppvsdbg",
             "request": "launch",
             "name": "Debug DICOM Browser",
             "program": "${workspaceFolder}/target/debug/dicom_browser",

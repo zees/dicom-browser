@@ -14,7 +14,7 @@ use dicom_encoding::TransferSyntaxIndex;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use dicom_object::FileMetaTableBuilder;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
-use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions};
+use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions, TlsStream};
 use dicom_ul::association::server::{AcceptAny, ServerAssociation, ServerAssociationOptions};
 use dicom_ul::pdu::{PDataValue, PDataValueType, PresentationContextNegotiated, Pdu};
 
@@ -24,6 +24,7 @@ use super::{
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
 use crate::dicomhelper::private_attributes::lookup_private_name;
+use crate::backend::tls;
 
 // ── SOP class / transfer syntax UIDs ────────────────────────────────────────
 
@@ -70,6 +71,95 @@ fn with_read_timeout(opts: ClientAssociationOptions, secs: u64) -> ClientAssocia
         opts.read_timeout(Duration::from_secs(secs))
     } else {
         opts
+    }
+}
+
+enum DimseClientAssociation {
+    Plain(ClientAssociation<std::net::TcpStream>),
+    Tls(ClientAssociation<TlsStream>),
+}
+
+impl DimseClientAssociation {
+    fn presentation_contexts(&self) -> &[PresentationContextNegotiated] {
+        match self {
+            DimseClientAssociation::Plain(a) => a.presentation_contexts(),
+            DimseClientAssociation::Tls(a) => a.presentation_contexts(),
+        }
+    }
+
+    fn send(&mut self, pdu: &Pdu) -> Result<(), String> {
+        match self {
+            DimseClientAssociation::Plain(a) => a.send(pdu).map_err(|e| e.to_string()),
+            DimseClientAssociation::Tls(a) => a.send(pdu).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn receive(&mut self) -> Result<Pdu, String> {
+        match self {
+            DimseClientAssociation::Plain(a) => a.receive().map_err(|e| e.to_string()),
+            DimseClientAssociation::Tls(a) => a.receive().map_err(|e| e.to_string()),
+        }
+    }
+
+    fn release(self) -> Result<(), String> {
+        match self {
+            DimseClientAssociation::Plain(a) => a.release().map_err(|e| e.to_string()),
+            DimseClientAssociation::Tls(a) => a.release().map_err(|e| e.to_string()),
+        }
+    }
+
+    fn abort(self) -> Result<(), String> {
+        match self {
+            DimseClientAssociation::Plain(a) => a.abort().map_err(|e| e.to_string()),
+            DimseClientAssociation::Tls(a) => a.abort().map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn is_dimse_tls_enabled(config: &DimseConfig) -> bool {
+    config.use_tls || config.address.starts_with("dimses://")
+}
+
+fn dimse_server_name(config: &DimseConfig, connect_address: &str) -> Option<String> {
+    config
+        .tls_server_name
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned())
+        .or_else(|| {
+            connect_address
+                .split_once('@')
+                .map(|(_, host_port)| host_port)
+                .and_then(|host_port| host_port.rsplit_once(':').map(|(h, _)| h).or(Some(host_port)))
+                .map(|host| host.trim_matches(['[', ']']))
+                .filter(|host| !host.is_empty())
+                .map(|host| host.to_owned())
+        })
+}
+
+fn establish_dimse_assoc(
+    opts: ClientAssociationOptions,
+    config: &DimseConfig,
+    operation: &str,
+) -> Result<DimseClientAssociation, BackendError> {
+    let connect_address = normalize_dimse_connect_address(&config.address);
+    if is_dimse_tls_enabled(config) {
+        let server_name = dimse_server_name(config, &connect_address)
+            .ok_or_else(|| BackendError(format!("{operation}: missing TLS server name")))?;
+        let tls_config = tls::build_rustls_client_config()
+            .map_err(|e| BackendError(format!("{operation}: build TLS config: {e}")))?;
+        let assoc = opts
+            .tls_config(tls_config)
+            .server_name(&server_name)
+            .establish_with_tls(&connect_address)
+            .map_err(|e| BackendError(format!("{operation} association failed: {e}")))?;
+        Ok(DimseClientAssociation::Tls(assoc))
+    } else {
+        let assoc = opts
+            .establish_with(&connect_address)
+            .map_err(|e| BackendError(format!("{operation} association failed: {e}")))?;
+        Ok(DimseClientAssociation::Plain(assoc))
     }
 }
 
@@ -464,17 +554,18 @@ impl DimseBackend {
         on_dataset: &mut dyn FnMut(InMemDicomObject),
     ) -> Result<(), BackendError> {
         let _permit = self.acquire_assoc_permit();
-        let connect_address = normalize_dimse_connect_address(&self.config.address);
-        let mut assoc = with_read_timeout(
+        let mut assoc = establish_dimse_assoc(
+            with_read_timeout(
             ClientAssociationOptions::new()
                 .calling_ae_title(self.config.calling_ae_title.as_str())
                 .with_abstract_syntax(sop_class_uid)
                 .max_pdu_length(self.config.max_pdu_length)
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs)),
-            self.config.response_timeout_secs,
-        )
-            .establish_with(&connect_address)
-            .map_err(|e| BackendError(format!("C-FIND association failed: {e}")))?;
+                self.config.response_timeout_secs,
+            ),
+            &self.config,
+            "C-FIND",
+        )?;
 
         let pc = assoc
             .presentation_contexts()
@@ -553,7 +644,6 @@ impl DimseBackend {
         sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
         let _permit = self.acquire_assoc_permit();
-        let connect_address = normalize_dimse_connect_address(&self.config.address);
 
         // Propose Study Root C-GET + common storage SOP classes for sub-ops.
         let mut opts = with_read_timeout(
@@ -572,9 +662,7 @@ impl DimseBackend {
             opts = opts.with_abstract_syntax(sop_class_uid);
         }
 
-        let mut assoc = opts
-            .establish_with(&connect_address)
-            .map_err(|e| BackendError(format!("C-GET association failed: {e}")))?;
+        let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET")?;
 
         // Find the presentation context for the C-GET service.
         let get_pc = assoc
@@ -731,8 +819,6 @@ impl DimseBackend {
         let _permit = self.acquire_assoc_permit();
         let t_assoc_start = std::time::Instant::now();
 
-        let connect_address = normalize_dimse_connect_address(&self.config.address);
-
         let mut opts = with_read_timeout(
             ClientAssociationOptions::new()
                 .calling_ae_title(self.config.calling_ae_title.as_str())
@@ -746,9 +832,7 @@ impl DimseBackend {
             opts = opts.with_abstract_syntax(sc);
         }
 
-        let mut assoc = opts
-            .establish_with(&connect_address)
-            .map_err(|e| BackendError(format!("C-GET series association failed: {e}")))?;
+        let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET series")?;
 
         eprintln!(
             "[TIMING series-get] association established in {:.0}ms",
@@ -1054,18 +1138,19 @@ impl DimseBackend {
         // channel registration regardless of how (or whether) it returns.
         let scu_result: Result<(), BackendError> = (|| {
             let _permit = self.acquire_assoc_permit();
-            let connect_address = normalize_dimse_connect_address(&self.config.address);
 
-            let mut assoc = with_read_timeout(
+            let mut assoc = establish_dimse_assoc(
+                with_read_timeout(
                 ClientAssociationOptions::new()
                     .calling_ae_title(self.config.calling_ae_title.as_str())
                     .max_pdu_length(self.config.max_pdu_length)
                     .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                     .with_abstract_syntax(STUDY_ROOT_MOVE),
-                self.config.response_timeout_secs,
-            )
-                .establish_with(&connect_address)
-                .map_err(|e| BackendError(format!("C-MOVE association failed: {e}")))?;
+                    self.config.response_timeout_secs,
+                ),
+                &self.config,
+                "C-MOVE",
+            )?;
 
             let move_pc = assoc
                 .presentation_contexts()
@@ -1162,17 +1247,18 @@ impl DimseBackend {
         let file_ts_uid = meta.transfer_syntax().trim().to_owned();
 
         // Establish association, proposing the file's SOP class and transfer syntax.
-        let connect_address = normalize_dimse_connect_address(&self.config.address);
-        let mut assoc = with_read_timeout(
+        let mut assoc = establish_dimse_assoc(
+            with_read_timeout(
             ClientAssociationOptions::new()
                 .calling_ae_title(self.config.calling_ae_title.as_str())
                 .max_pdu_length(self.config.max_pdu_length)
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                 .with_presentation_context(&sop_class_uid, vec![&file_ts_uid]),
-            self.config.response_timeout_secs,
-        )
-            .establish_with(&connect_address)
-            .map_err(|e| BackendError(format!("C-STORE association failed: {e}")))?;
+                self.config.response_timeout_secs,
+            ),
+            &self.config,
+            "C-STORE",
+        )?;
 
         let pc = assoc
             .presentation_contexts()
@@ -1273,17 +1359,18 @@ impl DimseBackend {
         let sop_instance_uid = meta.media_storage_sop_instance_uid().trim().to_owned();
         let file_ts_uid = meta.transfer_syntax().trim().to_owned();
 
-        let connect_address = normalize_dimse_connect_address(&self.config.address);
-        let mut assoc = with_read_timeout(
+        let mut assoc = establish_dimse_assoc(
+            with_read_timeout(
             ClientAssociationOptions::new()
                 .calling_ae_title(self.config.calling_ae_title.as_str())
                 .max_pdu_length(self.config.max_pdu_length)
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                 .with_presentation_context(&sop_class_uid, vec![&file_ts_uid]),
-            self.config.response_timeout_secs,
-        )
-            .establish_with(&connect_address)
-            .map_err(|e| BackendError(format!("C-STORE association failed: {e}")))?;
+                self.config.response_timeout_secs,
+            ),
+            &self.config,
+            "C-STORE",
+        )?;
 
         let pc = assoc
             .presentation_contexts()
@@ -1380,6 +1467,11 @@ fn aet_implied_port(aet: &str) -> Option<u16> {
 }
 
 fn normalize_dimse_connect_address(addr: &str) -> String {
+    let addr = addr
+        .strip_prefix("dimse://")
+        .or_else(|| addr.strip_prefix("dimses://"))
+        .unwrap_or(addr);
+
     let Some((aet, host_port)) = addr.split_once('@') else {
         return addr.to_owned();
     };
@@ -1407,17 +1499,19 @@ const CF_C_ECHO_RSP: u16 = 0x8030;
 /// Perform a C-ECHO (Verification) to the remote SCP described by `config`.
 /// Returns `Ok(())` on success or `Err(message)` on failure.
 pub fn echo(config: &DimseConfig) -> Result<(), String> {
-    let connect_address = normalize_dimse_connect_address(&config.address);
-    let mut assoc = with_read_timeout(
-        ClientAssociationOptions::new()
-            .calling_ae_title(config.calling_ae_title.as_str())
-            .with_abstract_syntax(uids::VERIFICATION)
-            .max_pdu_length(config.max_pdu_length)
-            .write_timeout(Duration::from_secs(config.connection_timeout_secs)),
-        config.response_timeout_secs,
+    let mut assoc = establish_dimse_assoc(
+        with_read_timeout(
+            ClientAssociationOptions::new()
+                .calling_ae_title(config.calling_ae_title.as_str())
+                .with_abstract_syntax(uids::VERIFICATION)
+                .max_pdu_length(config.max_pdu_length)
+                .write_timeout(Duration::from_secs(config.connection_timeout_secs)),
+            config.response_timeout_secs,
+        ),
+        config,
+        "C-ECHO",
     )
-    .establish_with(&connect_address)
-    .map_err(|e| format!("Association failed: {e}"))?;
+    .map_err(|e| e.0)?;
 
     let pc = assoc
         .presentation_contexts()
@@ -1663,7 +1757,7 @@ fn split_command_data(pdvs: Vec<PDataValue>) -> (Option<(u8, Vec<u8>)>, Option<(
 }
 
 /// Receive P-DATA PDUs and accumulate data bytes until `is_last = true`.
-fn collect_data_pdus(assoc: &mut ClientAssociation<std::net::TcpStream>) -> Result<Vec<u8>, BackendError> {
+fn collect_data_pdus(assoc: &mut DimseClientAssociation) -> Result<Vec<u8>, BackendError> {
     let mut all: Vec<u8> = Vec::new();
     loop {
         match assoc

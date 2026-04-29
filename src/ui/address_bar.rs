@@ -70,6 +70,7 @@ impl AddressBar {
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         self.settings_changed = false;
         let mut confirmed = false;
+        let tls_state = self.current_tls_state();
 
         ui.horizontal(|ui| {
 
@@ -90,6 +91,16 @@ impl AddressBar {
             */
 
             ui.label("Server / Path:");
+
+            if let Some((use_tls, label)) = tls_state {
+                let (icon, state_text) = if use_tls {
+                    ("🔒", "enabled")
+                } else {
+                    ("🔓", "disabled")
+                };
+                let hover = format!("{} TLS is {}", label, state_text);
+                ui.label(RichText::new(icon)).on_hover_text(hover);
+            }
 
             // History dropdown
             let selected_label = {
@@ -164,6 +175,40 @@ impl AddressBar {
         }
 
         confirmed
+    }
+
+    fn current_tls_state(&self) -> Option<(bool, &'static str)> {
+        if self.editing.starts_with("dimses://") {
+            return Some((true, "DIMSE"));
+        }
+        if self.editing.starts_with("dimse://") {
+            return Some((false, "DIMSE"));
+        }
+        if self.editing.starts_with("https://") {
+            return Some((true, "DICOMweb"));
+        }
+        if self.editing.starts_with("http://") {
+            return Some((false, "DICOMweb"));
+        }
+
+        self.history.iter().find_map(|conn| {
+            if conn.address() != self.editing {
+                return None;
+            }
+            match conn {
+                Connection::Dimse(cfg) => Some((cfg.use_tls, "DIMSE")),
+                Connection::DicomWeb(cfg) => {
+                    if cfg.address.starts_with("https://") {
+                        Some((true, "DICOMweb"))
+                    } else if cfg.address.starts_with("http://") {
+                        Some((false, "DICOMweb"))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        })
     }
 }
 

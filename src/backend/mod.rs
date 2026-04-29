@@ -2,6 +2,7 @@ pub mod dimse;
 pub mod dicomweb;
 pub mod filesystem;
 pub mod references;
+pub mod tls;
 
 use std::path::PathBuf;
 use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
@@ -389,7 +390,18 @@ pub fn looks_like_address_input(input: &str) -> bool {
 pub fn default_connection_for_address(addr: &str) -> Connection {
     let addr = addr.trim().to_owned();
     match classify_address(&addr) {
-        AddressKind::Dimse => Connection::Dimse(DimseConfig::new(addr)),
+        AddressKind::Dimse => {
+            let (base, use_tls) = if let Some(stripped) = addr.strip_prefix("dimses://") {
+                (stripped.trim_end_matches('/').to_owned(), true)
+            } else if let Some(stripped) = addr.strip_prefix("dimse://") {
+                (stripped.trim_end_matches('/').to_owned(), false)
+            } else {
+                (addr, false)
+            };
+            let mut cfg = DimseConfig::new(base);
+            cfg.use_tls = use_tls;
+            Connection::Dimse(cfg)
+        }
         AddressKind::DICOMweb => Connection::DicomWeb(DicomWebConfig::new(addr)),
         AddressKind::FileSystem => Connection::FileSystem(FileSystemConfig::new(addr)),
     }
@@ -419,16 +431,30 @@ fn resolve_dicomweb(addr: &str, saved: &[Connection]) -> ResolvedAddress {
 }
 
 fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
+    let use_tls = addr.starts_with("dimses://");
     let stripped = addr
         .strip_prefix("dimse://")
         .or_else(|| addr.strip_prefix("dimses://"))
         .unwrap_or(addr)
         .trim_end_matches('/');
     let (base, nav_path) = split_base_and_navigation(stripped);
-    let connection = saved.iter()
+    let connection = saved
+        .iter()
         .find(|c| c.address() == base)
         .cloned()
-        .unwrap_or_else(|| Connection::Dimse(DimseConfig::new(base)));
+        .map(|mut c| {
+            if use_tls {
+                if let Connection::Dimse(cfg) = &mut c {
+                    cfg.use_tls = true;
+                }
+            }
+            c
+        })
+        .unwrap_or_else(|| {
+            let mut cfg = DimseConfig::new(base);
+            cfg.use_tls = use_tls;
+            Connection::Dimse(cfg)
+        });
     ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
 }
 

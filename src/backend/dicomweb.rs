@@ -15,6 +15,7 @@ use super::{
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 use crate::config::DicomWebConfig;
+use crate::backend::tls;
 
 pub struct DicomwebBackend {
     base_url: String,
@@ -23,10 +24,7 @@ pub struct DicomwebBackend {
 
 impl DicomwebBackend {
     pub fn new(config: DicomWebConfig) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = build_http_client(Duration::from_secs(30));
 
         Self {
             base_url: config.address.trim_end_matches('/').to_owned(),
@@ -83,10 +81,7 @@ impl DicomwebBackend {
 /// Returns `Ok(description)` or `Err(message)`.
 pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("HTTP client: {e}"))?;
+    let client = build_http_client(Duration::from_secs(10));
 
     // Try a known health path first.
     let health_url = format!("{base}/health");
@@ -102,7 +97,49 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
             Ok(format!("HEAD → HTTP {}", resp.status().as_u16()))
         }
         Ok(resp) => Err(format!("HEAD → HTTP {}", resp.status().as_u16())),
-        Err(e) => Err(format!("HEAD request failed: {e}")),
+        Err(e) => {
+            let detail = reqwest_error_chain(&e);
+            eprintln!("[DICOMWEB] echo failed for {base}: {detail}");
+            Err(format!("Connection failed: {detail}"))
+        }
+    }
+}
+
+fn reqwest_error_chain(e: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut msg = format!("{e}");
+    let mut source: Option<&dyn StdError> = e.source();
+    while let Some(s) = source {
+        msg.push_str(&format!(" → {s}"));
+        source = s.source();
+    }
+    msg
+}
+
+fn build_http_client(timeout: Duration) -> Client {
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .tls_backend_native();
+
+    match tls::load_reqwest_root_certificates() {
+        Ok(extra_roots) => {
+            let count = extra_roots.len();
+            if count > 0 {
+                builder = builder.tls_certs_merge(extra_roots);
+                eprintln!("[DICOMWEB] HTTP client built with {count} local TLS cert(s)");
+            }
+        }
+        Err(e) => {
+            eprintln!("[DICOMWEB] failed to load local TLS certs for HTTP client: {e}");
+        }
+    }
+
+    match builder.build() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("[DICOMWEB] HTTP client build failed, falling back to defaults: {e:?}");
+            Client::builder().timeout(timeout).build().unwrap_or_else(|_| Client::new())
+        }
     }
 }
 

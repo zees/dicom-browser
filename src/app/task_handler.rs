@@ -53,7 +53,10 @@ impl DicomBrowserApp {
                             self.try_progress_pending_navigation(ui.ctx());
                         }
                         Err(e) => {
-                            self.status = format!("Error: {e}");
+                            let msg = e.to_string();
+                            if !self.try_open_tls_prompt_for_current_error(&msg) {
+                                self.status = format!("Error: {e}");
+                            }
                             self.pending_navigation = None;
                         }
                     }
@@ -75,7 +78,10 @@ impl DicomBrowserApp {
                         Err(e) => {
                             self.patients[pi].studies[si].load_state =
                                 crate::backend::LoadState::Error(e.to_string());
-                            self.status = format!("Error loading series: {e}");
+                            let msg = e.to_string();
+                            if !self.try_open_tls_prompt_for_current_error(&msg) {
+                                self.status = format!("Error loading series: {e}");
+                            }
                             self.pending_navigation = None;
                         }
                     }
@@ -121,7 +127,10 @@ impl DicomBrowserApp {
                             } else {
                                 self.patients[pi].studies[si].series[ri].load_state =
                                     crate::backend::LoadState::Error(e.to_string());
-                                self.status = format!("Error loading instances: {e}");
+                                let msg = e.to_string();
+                                if !self.try_open_tls_prompt_for_current_error(&msg) {
+                                    self.status = format!("Error loading instances: {e}");
+                                }
                                 self.pending_navigation = None;
                             }
                         }
