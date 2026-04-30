@@ -118,8 +118,7 @@ fn reqwest_error_chain(e: &reqwest::Error) -> String {
 
 fn build_http_client(timeout: Duration) -> Client {
     let mut builder = Client::builder()
-        .timeout(timeout)
-        .tls_backend_native();
+        .timeout(timeout);
 
     match tls::load_reqwest_root_certificates() {
         Ok(extra_roots) => {
