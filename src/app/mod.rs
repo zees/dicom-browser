@@ -796,93 +796,31 @@ impl DicomBrowserApp {
         );
 
         if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust) {
-            let mut imported = 0usize;
-            let mut last_error: Option<String> = None;
-            let mut updated_tls_server_name = false;
-            let mut updated_dicomweb_address = false;
-            for cert in &prompt.diagnostics.cert_chain_der {
-                match crate::backend::tls::import_der_cert(cert) {
-                    Ok(was_imported) => {
-                        if was_imported {
-                            imported += 1;
-                        }
-                    }
-                    Err(e) => last_error = Some(e),
-                }
-            }
-
-            if self.address_bar.current.contains('@') && prompt.diagnostics.host.parse::<std::net::IpAddr>().is_ok() {
-                if let Some(dns) = crate::backend::tls::first_dns_san(&prompt.diagnostics.info.sans) {
-                    if let Some(conn) = self
-                        .address_bar
-                        .history
-                        .iter_mut()
-                        .find(|c| c.address() == self.address_bar.current)
-                    {
-                        if let crate::config::Connection::Dimse(cfg) = conn {
-                            let empty = cfg
-                                .tls_server_name
-                                .as_deref()
-                                .map(str::trim)
-                                .map(|s| s.is_empty())
-                                .unwrap_or(true);
-                            if empty {
-                                cfg.tls_server_name = Some(dns.to_owned());
-                                updated_tls_server_name = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(conn) = self
-                .address_bar
-                .history
-                .iter_mut()
+            let current_conn = self.address_bar.history
+                .iter()
                 .find(|c| c.address() == self.address_bar.current)
-            {
-                if let crate::config::Connection::DicomWeb(cfg) = conn {
-                    if let Ok(Some(rewritten)) = crate::backend::tls::apply_dicomweb_dns_san_fallback(
-                        &cfg.address,
-                        &prompt.diagnostics.host,
-                        &prompt.diagnostics.info.sans,
-                    ) {
-                        cfg.address = rewritten.clone();
-                        if self.address_bar.current.starts_with("https://") {
-                            self.address_bar.current = rewritten.clone();
-                            self.address_bar.editing = rewritten;
-                        }
-                        updated_dicomweb_address = true;
+                .cloned()
+                .unwrap_or_else(|| crate::backend::default_connection_for_address(&self.address_bar.current));
+
+            let result = crate::backend::tls::apply_cert_trust(current_conn, &prompt.diagnostics);
+
+            if let Some(entry) = self.address_bar.history.iter_mut().find(|c| c.address() == self.address_bar.current) {
+                *entry = result.connection.clone();
+            }
+            if result.address_rewritten {
+                if let crate::config::Connection::DicomWeb(cfg) = &result.connection {
+                    if self.address_bar.current.starts_with("https://") {
+                        self.address_bar.current = cfg.address.clone();
+                        self.address_bar.editing = cfg.address.clone();
                     }
                 }
             }
 
             self.persist_address_history();
-            let can_reconnect = imported > 0
-                || updated_tls_server_name
-                || updated_dicomweb_address
-                || last_error.is_none();
-            if can_reconnect {
-                self.tls_cert_prompt = None;
-                self.status = if imported > 0 {
-                    format!("Trusted {imported} certificate(s) locally. Reconnecting...")
-                } else if updated_dicomweb_address {
-                    "Applied DICOMWeb hostname fallback from certificate SAN. Reconnecting...".to_owned()
-                } else if updated_tls_server_name {
-                    "Applied TLS server-name fallback. Reconnecting...".to_owned()
-                } else {
-                    "Certificate already trusted. Reconnecting...".to_owned()
-                };
+            self.status = result.status_message("Reconnecting...");
+            self.tls_cert_prompt = None;
+            if result.can_proceed() {
                 self.connect_to_address();
-            } else {
-                self.status = format!(
-                    "Could not trust certificate chain{}",
-                    last_error
-                        .as_deref()
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_default()
-                );
-                self.tls_cert_prompt = None;
             }
         } else if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel) {
             self.tls_cert_prompt = None;

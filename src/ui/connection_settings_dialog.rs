@@ -615,7 +615,7 @@ impl ConnectionSettingsDialog {
             let state = match result {
                 Ok(msg) => EchoState::Ok(msg),
                 Err(msg) => {
-                    if let Some(diagnostics) = diagnose_certificate(&conn, &msg) {
+                    if let Some(diagnostics) = crate::backend::tls::diagnose_connection_certificate(&conn, &msg) {
                         EchoState::CertPrompt {
                             connection: conn.clone(),
                             error: msg,
@@ -653,72 +653,19 @@ impl ConnectionSettingsDialog {
         );
 
         if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust) {
-            let mut imported = 0usize;
-            let mut last_error: Option<String> = None;
+            let result = crate::backend::tls::apply_cert_trust(prompt.connection.clone(), &prompt.diagnostics);
+            let can_retry = result.can_proceed();
+
             let mut changed = false;
-
-            for cert in &prompt.diagnostics.cert_chain_der {
-                match crate::backend::tls::import_der_cert(cert) {
-                    Ok(was_imported) => {
-                        if was_imported {
-                            imported += 1;
-                        }
-                    }
-                    Err(e) => last_error = Some(e),
-                }
-            }
-
-            let mut retry_conn = prompt.connection.clone();
-            if let Connection::Dimse(cfg) = &mut retry_conn {
-                let tls_name_empty = cfg
-                    .tls_server_name
-                    .as_deref()
-                    .map(str::trim)
-                    .map(|s| s.is_empty())
-                    .unwrap_or(true);
-                let host_is_ip = prompt.diagnostics.host.parse::<std::net::IpAddr>().is_ok();
-                if tls_name_empty && host_is_ip {
-                    if let Some(dns) = crate::backend::tls::first_dns_san(&prompt.diagnostics.info.sans) {
-                        cfg.tls_server_name = Some(dns.to_owned());
-                    }
-                }
-            } else if let Connection::DicomWeb(cfg) = &mut retry_conn {
-                if let Ok(Some(rewritten)) = crate::backend::tls::apply_dicomweb_dns_san_fallback(
-                    &cfg.address,
-                    &prompt.diagnostics.host,
-                    &prompt.diagnostics.info.sans,
-                ) {
-                    cfg.address = rewritten;
-                }
-            }
-            let retry_due_to_cfg_change = retry_conn != prompt.connection;
-            let can_retry = imported > 0 || retry_due_to_cfg_change || last_error.is_none();
-
             if prompt.idx < entries.len() {
-                entries[prompt.idx] = retry_conn.clone();
+                entries[prompt.idx] = result.connection.clone();
                 changed = true;
             }
 
-            self.tls_message = if can_retry {
-                self.spawn_echo(prompt.idx, retry_conn);
-                if imported > 0 {
-                    Some(format!(
-                        "Trusted {imported} certificate(s) locally. Retrying connection test..."
-                    ))
-                } else if retry_due_to_cfg_change {
-                    Some("Applied certificate hostname fallback. Retrying connection test...".to_owned())
-                } else {
-                    Some("Certificate already trusted. Retrying connection test...".to_owned())
-                }
-            } else {
-                Some(format!(
-                    "Could not trust certificate chain{}",
-                    last_error
-                        .as_deref()
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_default()
-                ))
-            };
+            if can_retry {
+                self.spawn_echo(prompt.idx, result.connection.clone());
+            }
+            self.tls_message = Some(result.status_message("Retrying connection test..."));
             self.cert_prompt = None;
             changed
         } else if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel) {
@@ -728,34 +675,5 @@ impl ConnectionSettingsDialog {
         } else {
             false
         }
-    }
-}
-
-fn diagnose_certificate(conn: &Connection, error: &str) -> Option<crate::backend::tls::CertDiagnostics> {
-    match conn {
-        Connection::DicomWeb(cfg) => {
-            let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
-            if is_https
-                || crate::backend::tls::looks_like_certificate_error(error)
-                || crate::backend::tls::looks_like_tls_handshake_error(error)
-            {
-                crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
-            } else {
-                None
-            }
-        }
-        Connection::Dimse(cfg) => {
-            let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
-            if dimse_tls_enabled {
-                crate::backend::tls::diagnose_dimse_certificate(
-                    &cfg.address,
-                    cfg.tls_server_name.as_deref(),
-                )
-                .ok()
-            } else {
-                None
-            }
-        }
-        Connection::FileSystem(_) => None,
     }
 }
