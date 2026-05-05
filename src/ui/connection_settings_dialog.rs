@@ -21,6 +21,30 @@ enum EchoState {
     },
 }
 
+// ---------------------------------------------------------------------------
+// Capabilities state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Capabilities {
+    allow_header: Option<String>,
+    status: u16,
+    has_qido: bool,
+    has_wado: bool,
+    has_stow: bool,
+    qido_mime_types: Vec<String>,
+    wado_mime_types: Vec<String>,
+    stow_mime_types: Vec<String>,
+    query_parameters: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum CapabilitiesState {
+    Running,
+    Success(Capabilities),
+    Err(String),
+}
+
 #[derive(Debug, Clone)]
 struct PendingCertDecision {
     idx: usize,
@@ -215,11 +239,16 @@ pub struct ConnectionSettingsDialog {
     tls_message: Option<String>,
     echo_tx: mpsc::Sender<(usize, EchoState)>,
     echo_rx: mpsc::Receiver<(usize, EchoState)>,
+    capabilities_states: HashMap<usize, CapabilitiesState>,
+    capabilities_tx: mpsc::Sender<(usize, CapabilitiesState)>,
+    capabilities_rx: mpsc::Receiver<(usize, CapabilitiesState)>,
+    capabilities_dialog_idx: Option<usize>,
 }
 
 impl Default for ConnectionSettingsDialog {
     fn default() -> Self {
         let (echo_tx, echo_rx) = mpsc::channel();
+        let (capabilities_tx, capabilities_rx) = mpsc::channel();
         Self {
             open: false,
             edit_idx: None,
@@ -230,6 +259,10 @@ impl Default for ConnectionSettingsDialog {
             tls_message: None,
             echo_tx,
             echo_rx,
+            capabilities_states: HashMap::new(),
+            capabilities_tx,
+            capabilities_rx,
+            capabilities_dialog_idx: None,
         }
     }
 }
@@ -259,6 +292,11 @@ impl ConnectionSettingsDialog {
             ctx.request_repaint();
         }
 
+        while let Ok((idx, state)) = self.capabilities_rx.try_recv() {
+            self.capabilities_states.insert(idx, state);
+            ctx.request_repaint();
+        }
+
         let mut changed = false;
         if !self.open {
             return false;
@@ -273,6 +311,7 @@ impl ConnectionSettingsDialog {
             });
         self.open = open;
         let cert_changed = self.show_cert_prompt(ctx, entries);
+        self.show_capabilities_dialog(ctx);
         changed || cert_changed
     }
 
@@ -281,6 +320,7 @@ impl ConnectionSettingsDialog {
         let mut to_delete: Option<usize> = None;
         let mut to_edit: Option<usize> = None;
         let mut to_echo: Option<usize> = None;
+        let mut to_capabilities: Option<usize> = None;
 
         // ---- Saved connection list ------------------------------------------
         ui.label(egui::RichText::new("Saved connections").strong());
@@ -294,7 +334,7 @@ impl ConnectionSettingsDialog {
                     ui.label(egui::RichText::new("No saved connections.").weak());
                 } else {
                     Grid::new("conn_list")
-                        .num_columns(5)
+                        .num_columns(6)
                         .striped(true)
                         .spacing([8.0, 4.0])
                         .show(ui, |ui| {
@@ -309,34 +349,65 @@ impl ConnectionSettingsDialog {
                                     Connection::FileSystem(_) => "File System",
                                 });
 
-                                // Echo result indicator
-                                match self.echo_states.get(&i) {
-                                    None => { ui.label(""); }
-                                    Some(EchoState::Running) => {
-                                        ui.label(egui::RichText::new("⟳ …").weak());
+                                // Echo result indicator + optional capabilities badge
+                                ui.horizontal(|ui| {
+                                    match self.echo_states.get(&i) {
+                                        None => { ui.label(""); }
+                                        Some(EchoState::Running) => {
+                                            ui.label(egui::RichText::new("⟳ …").weak());
+                                        }
+                                        Some(EchoState::Ok(msg)) => {
+                                            ui.label(
+                                                egui::RichText::new(format!("✓ {msg}"))
+                                                    .color(egui::Color32::from_rgb(0x2e, 0x8b, 0x57)),
+                                            )
+                                            .on_hover_text(msg);
+                                        }
+                                        Some(EchoState::Err(msg)) => {
+                                            ui.label(
+                                                egui::RichText::new("✗ Failed")
+                                                    .color(egui::Color32::RED),
+                                            )
+                                            .on_hover_text(msg);
+                                        }
+                                        Some(EchoState::CertPrompt { error, .. }) => {
+                                            ui.label(
+                                                egui::RichText::new("⚠ Cert")
+                                                    .color(egui::Color32::DARK_RED),
+                                            )
+                                            .on_hover_text(error);
+                                        }
                                     }
-                                    Some(EchoState::Ok(msg)) => {
-                                        ui.label(
-                                            egui::RichText::new(format!("✓ {msg}"))
-                                                .color(egui::Color32::from_rgb(0x2e, 0x8b, 0x57)),
-                                        )
-                                        .on_hover_text(msg);
+                                    if matches!(conn, Connection::DicomWeb(_)) {
+                                        match self.capabilities_states.get(&i) {
+                                            Some(CapabilitiesState::Running) => {
+                                                ui.label(egui::RichText::new("📋⟳").weak())
+                                                    .on_hover_text("Querying capabilities…");
+                                            }
+                                            Some(CapabilitiesState::Success(caps)) => {
+                                                let services: Vec<&str> = [
+                                                    caps.has_qido.then_some("QIDO"),
+                                                    caps.has_wado.then_some("WADO"),
+                                                    caps.has_stow.then_some("STOW"),
+                                                ].into_iter().flatten().collect();
+                                                let tip = if services.is_empty() {
+                                                    format!("HTTP {} — no capabilities body", caps.status)
+                                                } else {
+                                                    format!("HTTP {} — {}", caps.status, services.join(", "))
+                                                };
+                                                ui.label(egui::RichText::new("📋")
+                                                    .color(egui::Color32::from_rgb(0x2e, 0x8b, 0x57)))
+                                                    .on_hover_text(tip);
+                                            }
+                                            Some(CapabilitiesState::Err(msg)) => {
+                                                ui.label(egui::RichText::new("📋")
+                                                    .color(egui::Color32::RED))
+                                                    .on_hover_text(msg.clone());
+                                            }
+                                            None => {}
+                                        }
                                     }
-                                    Some(EchoState::Err(msg)) => {
-                                        ui.label(
-                                            egui::RichText::new("✗ Failed")
-                                                .color(egui::Color32::RED),
-                                        )
-                                        .on_hover_text(msg);
-                                    }
-                                    Some(EchoState::CertPrompt { error, .. }) => {
-                                        ui.label(
-                                            egui::RichText::new("⚠ Cert")
-                                                .color(egui::Color32::DARK_RED),
-                                        )
-                                        .on_hover_text(error);
-                                    }
-                                }
+                                });
 
                                 if ui.small_button("🔔 Echo").clicked() { to_echo = Some(i); }
                                 if ui.small_button("✏ Edit").clicked() { to_edit = Some(i); }
@@ -355,6 +426,7 @@ impl ConnectionSettingsDialog {
         if let Some(i) = to_delete {
             entries.remove(i);
             self.echo_states.remove(&i);
+            self.capabilities_states.remove(&i);
             if self.edit_idx == Some(i) {
                 self.show_form = false;
                 self.edit_idx = None;
@@ -542,6 +614,25 @@ impl ConnectionSettingsDialog {
                     });
             }
 
+            if self.buffer.kind == ConnectionKind::DicomWeb {
+                ui.add_space(6.0);
+                let is_running = matches!(
+                    self.edit_idx.and_then(|i| self.capabilities_states.get(&i)),
+                    Some(CapabilitiesState::Running)
+                );
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(
+                        !is_running && self.buffer.is_valid() && self.edit_idx.is_some(),
+                        Button::new("📋 Query Capabilities"),
+                    ).clicked() {
+                        to_capabilities = Some(self.edit_idx.unwrap());
+                    }
+                    if is_running {
+                        ui.label(egui::RichText::new("⟳ Querying…").weak());
+                    }
+                });
+            }
+
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
@@ -562,6 +653,12 @@ impl ConnectionSettingsDialog {
                     self.edit_idx = None;
                 }
             });
+        }
+
+        if let Some(i) = to_capabilities {
+            let cfg = DicomWebConfig { address: self.buffer.address.clone(), name: None };
+            self.spawn_capabilities(i, cfg);
+            self.capabilities_dialog_idx = Some(i);
         }
 
         ui.separator();
@@ -628,6 +725,104 @@ impl ConnectionSettingsDialog {
             };
             let _ = tx.send((idx, state));
         });
+    }
+
+    fn spawn_capabilities(&mut self, idx: usize, config: DicomWebConfig) {
+        self.capabilities_states.insert(idx, CapabilitiesState::Running);
+        let tx = self.capabilities_tx.clone();
+        std::thread::spawn(move || {
+            let state = match crate::backend::dicomweb::query_capabilities(&config) {
+                Err(msg) => CapabilitiesState::Err(msg),
+                Ok(result) => {
+                    let studies = result.body.as_ref().and_then(|b| b.studies.as_ref());
+                    let qido = studies.and_then(|s| s.qido_rs.as_ref());
+                    let wado = studies.and_then(|s| s.wado_rs.as_ref());
+                    let stow = studies.and_then(|s| s.stow_rs.as_ref());
+                    CapabilitiesState::Success(Capabilities {
+                        allow_header: result.allow_header,
+                        status: result.status,
+                        has_qido: qido.is_some(),
+                        has_wado: wado.is_some(),
+                        has_stow: stow.is_some(),
+                        qido_mime_types: qido.map(|s| s.mime_types.clone()).unwrap_or_default(),
+                        wado_mime_types: wado.map(|s| s.mime_types.clone()).unwrap_or_default(),
+                        stow_mime_types: stow.map(|s| s.mime_types.clone()).unwrap_or_default(),
+                        query_parameters: qido.map(|s| s.query_parameters.clone()).unwrap_or_default(),
+                    })
+                }
+            };
+            let _ = tx.send((idx, state));
+        });
+    }
+
+    fn show_capabilities_dialog(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.capabilities_dialog_idx else { return; };
+        let mut open = true;
+        egui::Window::new("Server Capabilities")
+            .open(&mut open)
+            .resizable(true)
+            .min_width(420.0)
+            .show(ctx, |ui| {
+                match self.capabilities_states.get(&idx) {
+                    None | Some(CapabilitiesState::Running) => {
+                        ui.label(egui::RichText::new("⟳ Querying…").weak());
+                    }
+                    Some(CapabilitiesState::Err(msg)) => {
+                        ui.colored_label(egui::Color32::RED, format!("✗ {msg}"));
+                    }
+                    Some(CapabilitiesState::Success(caps)) => {
+                        Grid::new("caps_dialog_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                            ui.label("HTTP status:");
+                            ui.label(caps.status.to_string());
+                            ui.end_row();
+                            if let Some(allow) = &caps.allow_header {
+                                ui.label("Allow:");
+                                ui.label(allow);
+                                ui.end_row();
+                            }
+                            ui.label("QIDO-RS:");
+                            ui.label(if caps.has_qido { "✓ advertised" } else { "— not advertised" });
+                            ui.end_row();
+                            ui.label("WADO-RS:");
+                            ui.label(if caps.has_wado { "✓ advertised" } else { "— not advertised" });
+                            ui.end_row();
+                            ui.label("STOW-RS:");
+                            ui.label(if caps.has_stow { "✓ advertised" } else { "— not advertised" });
+                            ui.end_row();
+                            if !caps.qido_mime_types.is_empty() {
+                                ui.label("QIDO-RS MIME:");
+                                ui.label(caps.qido_mime_types.join(", "));
+                                ui.end_row();
+                            }
+                            if !caps.wado_mime_types.is_empty() {
+                                ui.label("WADO-RS MIME:");
+                                ui.label(caps.wado_mime_types.join(", "));
+                                ui.end_row();
+                            }
+                            if !caps.stow_mime_types.is_empty() {
+                                ui.label("STOW-RS MIME:");
+                                ui.label(caps.stow_mime_types.join(", "));
+                                ui.end_row();
+                            }
+                        });
+                        if !caps.query_parameters.is_empty() {
+                            CollapsingHeader::new(format!(
+                                "QIDO-RS query parameters ({})", caps.query_parameters.len()
+                            ))
+                            .id_salt("caps_dialog_qido_params")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                for param in &caps.query_parameters {
+                                    ui.label(egui::RichText::new(param).monospace().small());
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        if !open {
+            self.capabilities_dialog_idx = None;
+        }
     }
 
     fn show_cert_prompt(&mut self, ctx: &egui::Context, entries: &mut [Connection]) -> bool {
