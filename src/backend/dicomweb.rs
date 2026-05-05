@@ -7,6 +7,7 @@ use std::time::Duration;
 use dicom_core::{DataDictionary, Tag};
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use reqwest::blocking::Client;
+use serde::Deserialize;
 use serde_json::Value;
 use crate::dicomhelper::private_attributes::lookup_private_name;
 
@@ -16,6 +17,36 @@ use super::{
 };
 use crate::config::DicomWebConfig;
 use crate::backend::tls;
+
+// ---------------------------------------------------------------------------
+// OPTIONS / Capabilities (PS3.18 §8.9 / Annex H)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServiceCapabilities {
+    #[serde(default)] pub description: String,
+    #[serde(rename = "mimeTypes", default)] pub mime_types: Vec<String>,
+    #[serde(rename = "queryParameters", default)] pub query_parameters: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResourceCapabilities {
+    #[serde(rename = "QIDO-RS")] pub qido_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "WADO-RS")] pub wado_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "STOW-RS")] pub stow_rs: Option<ServiceCapabilities>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CapabilitiesBody {
+    pub studies: Option<ResourceCapabilities>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapabilitiesResult {
+    pub allow_header: Option<String>,
+    pub body: Option<CapabilitiesBody>,
+    pub status: u16,
+}
 
 pub struct DicomwebBackend {
     base_url: String,
@@ -103,6 +134,29 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
             Err(format!("Connection failed: {detail}"))
         }
     }
+}
+
+/// Send an HTTP OPTIONS request (PS3.18 §8.9) to the DICOMWeb base URL.
+///
+/// Sends `Accept: application/dicom+json` so compliant servers return the
+/// Annex H capabilities body. Falls back gracefully when the body is absent
+/// or not parseable — the `Allow` header alone is still returned.
+pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult, String> {
+    let base = config.address.trim_end_matches('/');
+    let client = build_http_client(Duration::from_secs(10));
+    let resp = client
+        .request(reqwest::Method::OPTIONS, base)
+        .header("Accept", "application/dicom+json")
+        .send()
+        .map_err(|e| format!("OPTIONS request failed: {}", reqwest_error_chain(&e)))?;
+    let status = resp.status().as_u16();
+    let allow_header = resp
+        .headers()
+        .get(reqwest::header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = resp.json::<CapabilitiesBody>().ok();
+    Ok(CapabilitiesResult { allow_header, body, status })
 }
 
 fn reqwest_error_chain(e: &reqwest::Error) -> String {
