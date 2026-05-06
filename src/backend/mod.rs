@@ -317,9 +317,7 @@ pub fn classify_address(addr: &str) -> AddressKind {
     let addr = addr.trim();
     if addr.starts_with("http://") || addr.starts_with("https://") {
         AddressKind::DICOMweb
-    } else if addr.starts_with("dimse://") || addr.starts_with("dimses://") {
-        AddressKind::Dimse
-    } else if addr.contains('@') {
+    } else if addr.starts_with("dimse://") || addr.starts_with("dimses://") || addr.contains('@') {
         AddressKind::Dimse
     } else {
         AddressKind::FileSystem

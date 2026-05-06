@@ -17,7 +17,7 @@ enum EchoState {
     CertPrompt {
         connection: Connection,
         error: String,
-        diagnostics: crate::backend::tls::CertDiagnostics,
+        diagnostics: Box<crate::backend::tls::CertDiagnostics>,
     },
 }
 
@@ -135,8 +135,7 @@ impl Default for EntryEditBuffer {
 
 impl EntryEditBuffer {
     fn from_connection(c: &Connection) -> Self {
-        let mut buf = Self::default();
-        buf.kind = ConnectionKind::from_connection(c);
+        let mut buf = Self { kind: ConnectionKind::from_connection(c), ..Self::default() };
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         if let Connection::DicomWeb(d) = c {
@@ -294,7 +293,7 @@ impl ConnectionSettingsDialog {
                         idx,
                         connection,
                         error,
-                        diagnostics,
+                        diagnostics: *diagnostics,
                     });
                 }
                 other => {
@@ -746,7 +745,7 @@ impl ConnectionSettingsDialog {
                         EchoState::CertPrompt {
                             connection: conn.clone(),
                             error: msg,
-                            diagnostics,
+                            diagnostics: Box::new(diagnostics),
                         }
                     } else {
                         EchoState::Err(msg)

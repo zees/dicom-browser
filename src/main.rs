@@ -69,14 +69,18 @@ fn main() -> eframe::Result<()> {
                 .map(|(left, right)| vec![PathBuf::from(left), PathBuf::from(right)])
         });
 
-    let mut ipc_rx = None;
-    let mut single_instance_guard = None;
+    #[allow(unused_mut)]
+    let mut ipc_rx: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>> = None;
+    #[allow(unused_mut)]
+    let mut single_instance_guard: Option<single_instance::SingleInstanceGuard> = None;
     match single_instance::initialize(startup_paths.as_deref()) {
+        #[cfg(windows)]
         Ok(single_instance::StartupMode::Primary(primary)) => {
             let (guard, receiver) = primary.into_parts();
             single_instance_guard = Some(guard);
             ipc_rx = Some(receiver);
         }
+        #[cfg(windows)]
         Ok(single_instance::StartupMode::SecondaryHandled) => {
             return Ok(());
         }

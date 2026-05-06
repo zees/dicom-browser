@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::backend::{self, LoadState};
-use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::backend::references::RefsLoadState;
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::MprViewer;
@@ -209,7 +209,7 @@ impl DicomBrowserApp {
                     }
                     self.instance_refs
                         .entry(sop_uid.clone())
-                        .or_insert_with(InstanceReferences::default)
+                        .or_default()
                         .load_state = RefsLoadState::Loading;
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
@@ -535,6 +535,7 @@ impl DicomBrowserApp {
 
     /// Open (or focus) an RTSTRUCT MPR viewer tab, spawn the loading thread,
     /// and return the tab index so callers can attach additional overlays.
+    #[allow(clippy::too_many_arguments)]
     fn open_rtstruct_viewer(
         &mut self,
         ui: &mut egui::Ui,

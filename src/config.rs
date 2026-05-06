@@ -87,16 +87,15 @@ pub enum RetrieveMethod {
 /// How series pixel data is retrieved via DIMSE.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RetrieveMode {
     /// Single SERIES-level C-GET association.
+    #[default]
     SeriesGet,
     /// One IMAGE-level C-GET association per instance, run in parallel.
     ParallelInstanceGet,
 }
 
-impl Default for RetrieveMode {
-    fn default() -> Self { RetrieveMode::SeriesGet }
-}
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -302,6 +301,7 @@ impl Connection {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct Config {
     #[serde(default)]
     pub connections: Vec<Connection>,
@@ -310,14 +310,6 @@ pub struct Config {
     pub last_connection_idx: Option<usize>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            connections: Vec::new(),
-            last_connection_idx: None,
-        }
-    }
-}
 
 impl Config {
     pub fn load_or_default() -> Self {

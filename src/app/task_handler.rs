@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::backend::references::RefsLoadState;
 use crate::model::RtBundlePhase;
 use crate::ui::diff_viewer::DicomDiffViewer;
 
@@ -277,7 +277,7 @@ impl DicomBrowserApp {
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)
-                        .or_insert_with(InstanceReferences::default);
+                        .or_default();
                     match result {
                         Ok((from, to)) => {
                             entry.from = from;
@@ -343,7 +343,8 @@ impl DicomBrowserApp {
                     self.status = message;
                     let _ = tab_idx;
                 }
-                TaskResult::DiffViewerReady { tab_idx, result } => {
+                TaskResult::DiffViewerReady { tab_idx, result: boxed_result } => {
+                    let result = *boxed_result;
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Diff {
                             viewer,
@@ -430,89 +431,86 @@ impl DicomBrowserApp {
         for tab_idx in finalized {
             self.pending_done.remove(&tab_idx);
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                match &mut tab.content {
-                    TabContent::Mpr { loading, viewer, .. } => {
-                        // Hand off the heavy build to a background thread so
-                        // the UI stays responsive (the spinner keeps animating).
-                        let (frames, order, spacing_mm, iop) = viewer.prepare_for_build();
-                        let tx  = self.task_tx.clone();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || {
-                            // Compute slice normal from IOP via cross product of
-                            // the row and column direction cosines.  Falls back
-                            // to (0,0,1) when IOP is absent.
-                            let normal: [f32; 3] = if let Some(o) = iop {
-                                let r = [o[0], o[1], o[2]];
-                                let c = [o[3], o[4], o[5]];
-                                [
-                                    r[1]*c[2] - r[2]*c[1],
-                                    r[2]*c[0] - r[0]*c[2],
-                                    r[0]*c[1] - r[1]*c[0],
-                                ]
-                            } else {
-                                [0.0, 0.0, 1.0]
-                            };
+                if let TabContent::Mpr { loading, viewer, .. } = &mut tab.content {
+                    // Hand off the heavy build to a background thread so
+                    // the UI stays responsive (the spinner keeps animating).
+                    let (frames, order, spacing_mm, iop) = viewer.prepare_for_build();
+                    let tx  = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        // Compute slice normal from IOP via cross product of
+                        // the row and column direction cosines.  Falls back
+                        // to (0,0,1) when IOP is absent.
+                        let normal: [f32; 3] = if let Some(o) = iop {
+                            let r = [o[0], o[1], o[2]];
+                            let c = [o[3], o[4], o[5]];
+                            [
+                                r[1]*c[2] - r[2]*c[1],
+                                r[2]*c[0] - r[0]*c[2],
+                                r[0]*c[1] - r[1]*c[0],
+                            ]
+                        } else {
+                            [0.0, 0.0, 1.0]
+                        };
 
-                            // Sort by IPP · normal (ascending = inferior → superior).
-                            // Falls back to (instance_order, frame_in_instance) when
-                            // IPP is missing.
-                            let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
-                            combined.sort_by(|(fa, oa), (fb, ob)| {
-                                use crate::model::RawFrame;
-                                let ta = match fa {
-                                    RawFrame::Gray { image_position: Some(p), .. } =>
-                                        Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
-                                    _ => None,
-                                };
-                                let tb = match fb {
-                                    RawFrame::Gray { image_position: Some(p), .. } =>
-                                        Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
-                                    _ => None,
-                                };
-                                match (ta, tb) {
-                                    (Some(a), Some(b)) =>
-                                        a.partial_cmp(&b).unwrap_or_else(|| oa.cmp(ob)),
-                                    _ => oa.cmp(ob),
-                                }
-                            });
-                            let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
-                            let total = sorted.len();
-                            // Extract origin IPP from the first spatially-sorted frame so the
-                            // primary volume's patient-coordinate math works for the REG overlay.
-                            let origin = sorted.first().and_then(|f| {
-                                if let crate::model::RawFrame::Gray { image_position: Some(p), .. } = f {
-                                    Some(*p)
-                                } else {
-                                    None
-                                }
-                            });
-                            // Report progress at most ~50 times to avoid flooding the channel.
-                            // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
-                            let step       = (total / 50).max(1);
-                            let tx_prog    = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
-                            let ctx_prog   = ctx.clone();
-                            let volume = crate::model::ImageVolume::build(
-                                &sorted,
-                                spacing_mm,
-                                origin,
-                                move |done| {
-                                    if done % step == 0 || done == total {
-                                        if let Ok(guard) = tx_prog.lock() {
-                                            let _ = guard.send(TaskResult::MprBuildProgress { tab_idx, done, total });
-                                        }
-                                        ctx_prog.request_repaint();
-                                    }
-                                },
-                            );
-                            if let Some(volume) = volume {
-                                let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
-                                ctx.request_repaint();
+                        // Sort by IPP · normal (ascending = inferior → superior).
+                        // Falls back to (instance_order, frame_in_instance) when
+                        // IPP is missing.
+                        let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
+                        combined.sort_by(|(fa, oa), (fb, ob)| {
+                            use crate::model::RawFrame;
+                            let ta = match fa {
+                                RawFrame::Gray { image_position: Some(p), .. } =>
+                                    Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
+                                _ => None,
+                            };
+                            let tb = match fb {
+                                RawFrame::Gray { image_position: Some(p), .. } =>
+                                    Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
+                                _ => None,
+                            };
+                            match (ta, tb) {
+                                (Some(a), Some(b)) =>
+                                    a.partial_cmp(&b).unwrap_or_else(|| oa.cmp(ob)),
+                                _ => oa.cmp(ob),
                             }
                         });
-                        *loading = true; // stays loading until MprVolumeReady arrives
-                        self.status = "Building MPR volume…".to_owned();
-                    }
-                    _ => {}
+                        let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
+                        let total = sorted.len();
+                        // Extract origin IPP from the first spatially-sorted frame so the
+                        // primary volume's patient-coordinate math works for the REG overlay.
+                        let origin = sorted.first().and_then(|f| {
+                            if let crate::model::RawFrame::Gray { image_position: Some(p), .. } = f {
+                                Some(*p)
+                            } else {
+                                None
+                            }
+                        });
+                        // Report progress at most ~50 times to avoid flooding the channel.
+                        // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
+                        let step       = (total / 50).max(1);
+                        let tx_prog    = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
+                        let ctx_prog   = ctx.clone();
+                        let volume = crate::model::ImageVolume::build(
+                            &sorted,
+                            spacing_mm,
+                            origin,
+                            move |done| {
+                                if done % step == 0 || done == total {
+                                    if let Ok(guard) = tx_prog.lock() {
+                                        let _ = guard.send(TaskResult::MprBuildProgress { tab_idx, done, total });
+                                    }
+                                    ctx_prog.request_repaint();
+                                }
+                            },
+                        );
+                        if let Some(volume) = volume {
+                            let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                            ctx.request_repaint();
+                        }
+                    });
+                    *loading = true; // stays loading until MprVolumeReady arrives
+                    self.status = "Building MPR volume…".to_owned();
                 }
             }
         }

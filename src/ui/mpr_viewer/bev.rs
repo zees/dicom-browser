@@ -93,6 +93,7 @@ pub(super) fn beam_extent_mm(
         .fold(50.0_f32, f32::max)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_bev_image(
     vol: &ImageVolume,
     primary_iop: [f32; 6],

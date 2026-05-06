@@ -278,7 +278,7 @@ impl TransMoveDialog {
                     // pass (where available_width is INFINITY) never stores
                     // infinity as the window size, which would make the next
                     // frame compute a NaN x position and crash.
-                    let field_w = ui.available_width().min(400.0).max(100.0);
+                    let field_w = ui.available_width().clamp(100.0, 400.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.target_editing)
                             .desired_width(field_w)
@@ -658,6 +658,7 @@ fn run_backend_trans_move(
             drop(inst_tx);
 
             let mut done_in_series = 0usize;
+            #[allow(clippy::explicit_counter_loop)]
             for res in res_rx {
                 done_in_series += 1;
                 let is_error = res.error.is_some();

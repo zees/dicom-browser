@@ -1,26 +1,40 @@
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::io::{Read, Write};
+#[cfg(windows)]
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::path::Path;
+#[cfg(windows)]
 use std::sync::mpsc::{self, Receiver};
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use uuid::Uuid;
 
+#[cfg(windows)]
 use crate::config;
 
 pub enum StartupMode {
+    #[cfg(windows)]
     Primary(PrimaryInstance),
+    #[cfg(windows)]
     SecondaryHandled,
     SecondaryCanContinue,
 }
 
+#[cfg(windows)]
 pub struct PrimaryInstance {
     guard: SingleInstanceGuard,
     ipc_rx: Receiver<Vec<PathBuf>>,
 }
 
+#[cfg(windows)]
 impl PrimaryInstance {
     pub fn into_parts(self) -> (SingleInstanceGuard, Receiver<Vec<PathBuf>>) {
         (self.guard, self.ipc_rx)
@@ -34,6 +48,7 @@ pub struct SingleInstanceGuard {
     endpoint_path: PathBuf,
 }
 
+#[cfg(windows)]
 #[derive(Serialize, Deserialize)]
 struct EndpointInfo {
     pid: u32,
@@ -41,6 +56,7 @@ struct EndpointInfo {
     token: String,
 }
 
+#[cfg(windows)]
 #[derive(Serialize, Deserialize)]
 struct OpenRequest {
     token: String,

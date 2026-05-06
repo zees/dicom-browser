@@ -87,7 +87,7 @@ fn with_read_timeout(opts: ClientAssociationOptions, secs: u64) -> ClientAssocia
 
 enum DimseClientAssociation {
     Plain(ClientAssociation<std::net::TcpStream>),
-    Tls(ClientAssociation<TlsStream>),
+    Tls(Box<ClientAssociation<TlsStream>>),
 }
 
 impl DimseClientAssociation {
@@ -165,7 +165,7 @@ fn establish_dimse_assoc(
             .server_name(&server_name)
             .establish_with_tls(&connect_address)
             .map_err(|e| BackendError(format!("{operation} association failed: {e}")))?;
-        Ok(DimseClientAssociation::Tls(assoc))
+        Ok(DimseClientAssociation::Tls(Box::new(assoc)))
     } else {
         let assoc = opts
             .establish_with(&connect_address)
@@ -204,6 +204,7 @@ pub struct DimseBackend {
     /// Resolved C-MOVE AET (Option unwrapped with fallback to calling AE title).
     move_aet: String,
     /// Resolved C-MOVE port (Option unwrapped with fallback).
+    #[allow(dead_code)]
     move_port: u16,
     /// Counting semaphore — limits concurrent associations to `config.max_associations`.
     assoc_sem: Arc<(Mutex<usize>, Condvar)>,
@@ -1674,7 +1675,7 @@ fn encode_u16(v: u16) -> Vec<u8> {
 fn encode_ui(uid: &str) -> Vec<u8> {
     // UI padding is null (0x00).
     let bytes = uid.as_bytes();
-    if bytes.len() % 2 == 0 {
+    if bytes.len().is_multiple_of(2) {
         bytes.to_vec()
     } else {
         let mut v = bytes.to_vec();
@@ -1747,8 +1748,10 @@ fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool), BackendE
 
 // ── P-DATA helpers ───────────────────────────────────────────────────────────
 
+type PDataParts = (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>)>);
+
 /// Separate a list of `PDataValue`s into (command_bytes, data_bytes).
-fn split_command_data(pdvs: Vec<PDataValue>) -> (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>)>) {
+fn split_command_data(pdvs: Vec<PDataValue>) -> PDataParts {
     let mut cmd: Option<(u8, Vec<u8>)> = None;
     let mut dat: Option<(u8, Vec<u8>)> = None;
     for pdv in pdvs {

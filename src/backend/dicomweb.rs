@@ -24,7 +24,7 @@ use crate::backend::tls;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServiceCapabilities {
-    #[serde(default)] pub description: String,
+    #[allow(dead_code)] #[serde(default)] pub description: String,
     #[serde(rename = "mimeTypes", default)] pub mime_types: Vec<String>,
     #[serde(rename = "queryParameters", default)] pub query_parameters: Vec<String>,
 }

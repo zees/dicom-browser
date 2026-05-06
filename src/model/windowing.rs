@@ -109,6 +109,7 @@ pub fn compute_auto_window(frame: &RawFrame) -> (f64, f64) {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn apply_windowing_gray(
     bytes: &[u8],
     rows: u32,

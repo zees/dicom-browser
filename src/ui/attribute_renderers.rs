@@ -63,7 +63,7 @@ impl RendererRegistry {
     /// The registry re-sorts by priority after insertion.
     pub fn register(&mut self, renderer: Box<dyn AttributeRenderer>) {
         self.renderers.push(renderer);
-        self.renderers.sort_by(|a, b| b.priority().cmp(&a.priority()));
+        self.renderers.sort_by_key(|b| std::cmp::Reverse(b.priority()));
     }
 
     /// Find the highest-priority renderer that matches the attribute.
@@ -208,7 +208,7 @@ fn render_dt_grid(ui: &mut egui::Ui, v: &str) {
 fn split_dt_timezone(v: &str) -> (&str, &str) {
     if v.len() >= 5 {
         // Search from position 1 to avoid treating a leading '-' as timezone
-        if let Some(pos) = v[1..].rfind(|c| c == '+' || c == '-').map(|p| p + 1) {
+        if let Some(pos) = v[1..].rfind(['+', '-']).map(|p| p + 1) {
             return (&v[..pos], &v[pos..]);
         }
     }

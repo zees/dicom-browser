@@ -64,6 +64,7 @@ struct ParsedRtStruct {
     structures: Vec<ParsedStructure>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtstruct_into_mpr(
     backend: Arc<dyn DicomBackend>,
     rtstruct_study_uid: String,
@@ -111,6 +112,7 @@ pub(super) fn load_rtstruct_into_mpr(
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
 
+    #[allow(clippy::explicit_counter_loop)]
     for (fallback_order, img_ref) in parsed.referenced_images.iter().enumerate() {
         let study_uid = if img_ref.study_instance_uid.is_empty() {
             rtstruct_study_uid.as_str()

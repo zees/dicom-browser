@@ -30,6 +30,7 @@ const TAG_DOSE_COMMENT:          Tag = Tag(0x3004, 0x0006);
 ///
 /// Runs entirely on the calling thread; meant to be spawned with
 /// `std::thread::spawn` in parallel with the RTSTRUCT loading thread.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_overlay(
     backend:      Arc<dyn DicomBackend>,
     study_uid:    String,
@@ -71,6 +72,7 @@ pub(super) fn load_dose_overlay(
 /// no referenced RTSTRUCT available).  Sends the standard
 /// `SeriesViewerSpacing` / `SeriesViewerIop` / `MprVolumeReady` results so
 /// the existing MPR pipeline handles it without special-casing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_as_primary(
     backend:      Arc<dyn DicomBackend>,
     study_uid:    String,

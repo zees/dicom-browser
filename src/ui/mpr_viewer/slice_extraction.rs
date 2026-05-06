@@ -244,9 +244,9 @@ pub(super) fn dose_sample_trilinear(vol: &ImageVolume, zf: f32, rf: f32, cf: f32
     let r0 = rf.floor() as isize; let r1 = r0 + 1;
     let c0 = cf.floor() as isize; let c1 = c0 + 1;
 
-    let tz = (zf - zf.floor()) as f32;
-    let tr = (rf - rf.floor()) as f32;
-    let tc = (cf - cf.floor()) as f32;
+    let tz = zf - zf.floor();
+    let tr = rf - rf.floor();
+    let tc = cf - cf.floor();
 
     let s = |z: isize, r: isize, c: isize| -> f32 {
         if z < 0 || z >= nz || r < 0 || r >= nr || c < 0 || c >= nc { return 0.0; }
@@ -426,6 +426,7 @@ fn interpolate_dose_stop_color(dose_gy: f32, stops: &[DoseColorStop], alpha: f32
 /// If `reg_overlay` is present the slice is composited blue+amber (registration).
 /// If `dose_overlay` is present the dose-wash is alpha-blended on top afterwards.
 /// Both overlays may be active simultaneously.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_slice_image(
     vol: &ImageVolume,
     primary_iop: [f32; 6],

@@ -6,6 +6,7 @@ use crate::backend::{AddressKind, classify_address, default_connection_for_addre
 use crate::config::Connection;
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 
+#[derive(Default)]
 pub struct AddressBar {
     pub current: String,
     pub history: Vec<Connection>,
@@ -16,18 +17,6 @@ pub struct AddressBar {
     settings_dialog: ConnectionSettingsDialog,
 }
 
-impl Default for AddressBar {
-    fn default() -> Self {
-        Self {
-            current: String::new(),
-            history: Vec::new(),
-            editing: String::new(),
-            search: String::new(),
-            settings_changed: false,
-            settings_dialog: ConnectionSettingsDialog::default(),
-        }
-    }
-}
 
 impl AddressBar {
     pub fn from_history(history: Vec<Connection>, last_address: String) -> Self {
