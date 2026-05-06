@@ -90,6 +90,8 @@ struct EntryEditBuffer {
     kind: ConnectionKind,
     name: String,
     address: String,
+    // Authentication
+    jwt_token: String,
     // DIMSE — retrieval method
     retrieve_method: RetrieveMethod,
     retrieve_mode: RetrieveMode,
@@ -114,6 +116,7 @@ impl Default for EntryEditBuffer {
             kind: ConnectionKind::Dimse,
             name: String::new(),
             address: String::new(),
+            jwt_token: String::new(),
             retrieve_method: RetrieveMethod::default(),
             retrieve_mode: RetrieveMode::default(),
             move_aet: String::new(),
@@ -136,7 +139,11 @@ impl EntryEditBuffer {
         buf.kind = ConnectionKind::from_connection(c);
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
+        if let Connection::DicomWeb(d) = c {
+            buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
+        }
         if let Connection::Dimse(d) = c {
+            buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
             buf.retrieve_method = d.retrieve_method.clone();
             buf.retrieve_mode = d.retrieve_mode.clone();
             buf.move_aet = d.move_aet.clone().unwrap_or_default();
@@ -167,12 +174,17 @@ impl EntryEditBuffer {
             address = stripped.to_owned();
             use_tls = false;
         }
+        let jwt_token = {
+            let t = self.jwt_token.trim().to_owned();
+            if t.is_empty() { None } else { Some(t) }
+        };
         match self.kind {
-            ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig { name, address }),
+            ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig { name, address, jwt_token }),
             ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig { name, address }),
             ConnectionKind::Dimse => Connection::Dimse(DimseConfig {
                 name,
                 address,
+                jwt_token,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
                 move_aet: {
@@ -485,6 +497,17 @@ impl ConnectionSettingsDialog {
                             .desired_width(280.0),
                     );
                     ui.end_row();
+
+                    if self.buffer.kind != ConnectionKind::FileSystem {
+                        ui.label("JWT token\n(optional):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.buffer.jwt_token)
+                                .password(true)
+                                .hint_text("Bearer token for authentication")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+                    }
                 });
 
             if self.buffer.kind == ConnectionKind::Dimse {
@@ -656,7 +679,14 @@ impl ConnectionSettingsDialog {
         }
 
         if let Some(i) = to_capabilities {
-            let cfg = DicomWebConfig { address: self.buffer.address.clone(), name: None };
+            let cfg = DicomWebConfig {
+                address: self.buffer.address.clone(),
+                name: None,
+                jwt_token: {
+                    let t = self.buffer.jwt_token.trim().to_owned();
+                    if t.is_empty() { None } else { Some(t) }
+                },
+            };
             self.spawn_capabilities(i, cfg);
             self.capabilities_dialog_idx = Some(i);
         }

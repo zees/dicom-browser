@@ -55,7 +55,7 @@ pub struct DicomwebBackend {
 
 impl DicomwebBackend {
     pub fn new(config: DicomWebConfig) -> Self {
-        let client = build_http_client(Duration::from_secs(30));
+        let client = build_http_client(Duration::from_secs(30), config.jwt_token.as_deref());
 
         Self {
             base_url: config.address.trim_end_matches('/').to_owned(),
@@ -112,7 +112,7 @@ impl DicomwebBackend {
 /// Returns `Ok(description)` or `Err(message)`.
 pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
-    let client = build_http_client(Duration::from_secs(10));
+    let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
 
     // Try a known health path first.
     let health_url = format!("{base}/health");
@@ -143,7 +143,7 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
 /// or not parseable — the `Allow` header alone is still returned.
 pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult, String> {
     let base = config.address.trim_end_matches('/');
-    let client = build_http_client(Duration::from_secs(10));
+    let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
     let resp = client
         .request(reqwest::Method::OPTIONS, base)
         .header("Accept", "application/dicom+json")
@@ -170,9 +170,16 @@ fn reqwest_error_chain(e: &reqwest::Error) -> String {
     msg
 }
 
-fn build_http_client(timeout: Duration) -> Client {
-    let mut builder = Client::builder()
-        .timeout(timeout);
+fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
+    let mut builder = Client::builder().timeout(timeout);
+
+    if let Some(token) = jwt_token.filter(|t| !t.is_empty()) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        builder = builder.default_headers(headers);
+    }
 
     match tls::load_reqwest_root_certificates() {
         Ok(extra_roots) => {
