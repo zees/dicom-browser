@@ -173,6 +173,8 @@ pub struct TreeViewState {
     /// Whether the reference children of an instance are expanded.
     /// Key: (pi, si, ri, ii). Only present (and true) when explicitly opened.
     pub refs_open: HashMap<(usize, usize, usize, usize), bool>,
+    /// When true, the next render will call scroll_to_me() on the selected instance row.
+    pub scroll_to_selection: bool,
 }
 
 impl TreeViewState {
@@ -193,6 +195,7 @@ impl TreeViewState {
                 })
                 .collect(),
             refs_open: HashMap::new(),
+            scroll_to_selection: false,
         }
     }
 }
@@ -470,6 +473,10 @@ pub fn show_tree(
                                             }
                                             ui.selectable_label(inst_selected, &inst_label)
                                         }).inner;
+                                        if inst_selected && state.scroll_to_selection {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                            state.scroll_to_selection = false;
+                                        }
                                         resp.context_menu(|ui| {
                                             // "View Registration" only for Spatial Registration Storage.
                                             let sop_class = &instance.sop_class_uid;
@@ -613,22 +620,22 @@ fn show_instance_references(
             None | Some(RefsLoadState::NotLoaded) | Some(RefsLoadState::Loading) => {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(RichText::new("Loading references…").small().weak());
+                    ui.label(RichText::new("Loading references…").weak());
                 });
             }
             Some(RefsLoadState::Error(e)) => {
-                ui.label(RichText::new(format!("⚠ {e}")).small().color(Color32::RED));
+                ui.label(RichText::new(format!("⚠ {e}")).color(Color32::RED));
             }
             Some(RefsLoadState::Loaded) => {
                 let r = refs.unwrap();
                 if r.from.is_empty() && r.to.is_empty() {
-                    ui.label(RichText::new("no references").small().weak());
+                    ui.label(RichText::new("no references").weak());
                     return;
                 }
 
                 // ── Referencing ──────────────────────────────────────────
                 if !r.from.is_empty() {
-                    ui.label(RichText::new("↗ Referencing:").small());
+                    ui.label(RichText::new("↗ Referencing:"));
                     for refr in &r.from {
                         let uid_tail = refr.to_sop_instance_uid
                             [refr.to_sop_instance_uid.len().saturating_sub(8)..]
@@ -646,7 +653,7 @@ fn show_instance_references(
                         let study_uid = refr.to_study_instance_uid.clone();
                         let series_uid = refr.to_series_instance_uid.clone();
                         ui.indent(format!("refr{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.add(egui::Label::new(RichText::new(label).small().color(color)).sense(Sense::click()))
+                            let resp = ui.add(egui::Label::new(RichText::new(label).color(color)).sense(Sense::click()))
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
                                 actions.push(TreeAction::NavigateToSop {
@@ -661,12 +668,12 @@ fn show_instance_references(
 
                 // ── Referenced by ─────────────────────────────────────────
                 if !r.to.is_empty() {
-                    ui.label(RichText::new("↙ Referenced by:").small());
+                    ui.label(RichText::new("↙ Referenced by:"));
                     for refr in &r.to {
                         let uid_tail = refr.from_sop_instance_uid
                             [refr.from_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
-                        let label = format!("{} ← …{}", refr.sequence_name, uid_tail);
+                        let label = format!("{} <- …{}", refr.sequence_name, uid_tail);
                         let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
                         let from_uid = refr.from_sop_instance_uid.clone();
                         // to_study/series_instance_uid are repurposed by references_to()
@@ -681,7 +688,7 @@ fn show_instance_references(
                                 refr.from_sop_instance_uid, refr.to_sop_class_uid)
                         };
                         ui.indent(format!("reft{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.add(egui::Label::new(RichText::new(label).small().color(color)).sense(Sense::click()))
+                            let resp = ui.add(egui::Label::new(RichText::new(label).color(color)).sense(Sense::click()))
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
                                 actions.push(TreeAction::NavigateToSop {
