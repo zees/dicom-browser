@@ -637,21 +637,19 @@ fn render_mlc_view(
     let base_extent = mlc_max.max(jaw_max).max(50.0) * 1.15;
     let mlc_zoom = viewer.bev_state.mlc_view_zoom;
     let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
-    let rotation_deg = viewer.bev_state.mlc_view_rotation_deg;
-    let cos_r = rotation_deg.to_radians().cos();
-    let sin_r = rotation_deg.to_radians().sin();
 
     // Snapshot projection vectors (Copy types).
-    let right = projection.right;
-    let up    = projection.up;
-    let iso   = projection.iso_center_mm;
+    let right     = projection.right;
+    let up        = projection.up;
+    let beam_dir  = projection.beam_dir;
+    let iso       = projection.iso_center_mm;
 
     // Snapshot beam/CP info for the overlay label.
-    let cp_count     = beam.control_points.len();
-    let gantry_deg   = cp.gantry_angle_deg;
-    let coll_deg     = cp.collimator_angle_deg;
-    let support_deg  = cp.patient_support_angle_deg;
-    let mlc_def      = beam.mlc.clone();
+    let cp_count    = beam.control_points.len();
+    let gantry_deg  = cp.gantry_angle_deg;
+    let coll_deg    = cp.collimator_angle_deg;
+    let support_deg = cp.patient_support_angle_deg;
+    let mlc_def     = beam.mlc.clone();
     let mlc_positions = cp.mlc_leaf_positions_mm.clone();
 
     // Allocate the full available content rect.
@@ -672,30 +670,58 @@ fn render_mlc_view(
     let cx = rect.center().x;
     let cy = rect.center().y;
 
-    // Coordinate transforms between beam (u_mm, v_mm) and screen pixels.
+    // Coordinate transforms: beam (u_mm, v_mm) ↔ screen pixels.
     let to_screen = move |u_mm: f32, v_mm: f32| -> Pos2 {
-        let u_rot = u_mm * cos_r - v_mm * sin_r;
-        let v_rot = u_mm * sin_r + v_mm * cos_r;
-        Pos2::new(cx + u_rot * scale, cy - v_rot * scale)
+        Pos2::new(cx + u_mm * scale, cy - v_mm * scale)
     };
     let from_screen = move |pos: Pos2| -> (f32, f32) {
-        let dx = (pos.x - cx) / scale;
-        let dy = -(pos.y - cy) / scale;
-        let u = dx * cos_r + dy * sin_r;
-        let v = -dx * sin_r + dy * cos_r;
-        (u, v)
+        ((pos.x - cx) / scale, -(pos.y - cy) / scale)
     };
 
-    // ── Structure contours projected onto the beam isocenter plane ──────────
+    // ── Structure contours at the isocenter plane ─────────────────────────────
+    // For each visible structure, show only the contour(s) whose plane is
+    // closest to the isocenter along the beam direction (i.e. the beam's
+    // isocenter plane cross-section, not a full orthographic projection of
+    // all depth slices).
     for structure in &viewer.structures {
         if !structure.visible {
             continue;
         }
         let color = structure.color;
-        for contour in &structure.contours {
-            if contour.len() < 2 {
+
+        // Compute the signed depth of each contour's centroid along beam_dir.
+        let contours_with_depth: Vec<(f32, usize)> = structure
+            .contours
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.len() >= 2)
+            .map(|(idx, c)| {
+                let n = c.len() as f32;
+                let centroid = c.iter().fold([0.0f32; 3], |acc, p| {
+                    [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]]
+                });
+                let centroid = [centroid[0] / n, centroid[1] / n, centroid[2] / n];
+                let rel = [centroid[0] - iso[0], centroid[1] - iso[1], centroid[2] - iso[2]];
+                let depth = dot3(rel, beam_dir).abs();
+                (depth, idx)
+            })
+            .collect();
+
+        // Find the minimum distance to the isocenter plane.
+        let Some(&(min_depth, _)) = contours_with_depth
+            .iter()
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        else {
+            continue;
+        };
+
+        // Draw all contours within 2.5 mm of the nearest depth level.
+        let threshold = min_depth + 2.5;
+        for (depth, idx) in &contours_with_depth {
+            if *depth > threshold {
                 continue;
             }
+            let contour = &structure.contours[*idx];
             let pts: Vec<Pos2> = contour
                 .iter()
                 .map(|p| {
@@ -706,7 +732,7 @@ fn render_mlc_view(
             for i in 0..pts.len() {
                 painter.line_segment(
                     [pts[i], pts[(i + 1) % pts.len()]],
-                    Stroke::new(1.0, color),
+                    Stroke::new(1.5, color),
                 );
             }
         }
@@ -726,13 +752,13 @@ fn render_mlc_view(
     }
 
     // ── MLC leaves ────────────────────────────────────────────────────────────
-    let hover_pos  = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-    let hover_uv   = hover_pos.map(from_screen);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let hover_uv  = hover_pos.map(from_screen);
     let mut hovered_tooltip: Option<(Pos2, String)> = None;
 
     if let (Some(mlc), Some(positions)) = (mlc_def.as_ref(), mlc_positions.as_ref()) {
-        let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
-        let far   = view_extent * 2.5;
+        let pairs   = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
+        let far     = view_extent * 2.5;
         let is_mlcy = mlc.device_type == "MLCY";
 
         let leaf_fill         = Color32::from_rgba_unmultiplied(55, 55, 55, 200);
@@ -811,10 +837,10 @@ fn render_mlc_view(
 
     // ── Isocenter crosshair ──────────────────────────────────────────────────
     {
-        let iso_s   = to_screen(0.0, 0.0);
-        let arm_px  = rect.width().min(rect.height()) * 0.06;
-        let gap_px  = 7.0_f32;
-        let ch      = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
+        let iso_s  = to_screen(0.0, 0.0);
+        let arm_px = rect.width().min(rect.height()) * 0.06;
+        let gap_px = 7.0_f32;
+        let ch     = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
         painter.line_segment(
             [Pos2::new(iso_s.x - arm_px, iso_s.y), Pos2::new(iso_s.x - gap_px, iso_s.y)],
             ch,
@@ -844,15 +870,6 @@ fn render_mlc_view(
         FontId::monospace(10.0),
         Color32::from_gray(170),
     );
-    if rotation_deg.abs() > 0.1 {
-        painter.text(
-            rect.min + Vec2::new(6.0, 17.0),
-            Align2::LEFT_TOP,
-            format!("View rot: {:.1}°", rotation_deg),
-            FontId::monospace(10.0),
-            Color32::from_gray(140),
-        );
-    }
 
     // ── Hover tooltip ─────────────────────────────────────────────────────────
     if let Some((pos, text)) = hovered_tooltip {
@@ -884,7 +901,7 @@ fn render_mlc_view(
         egui::StrokeKind::Outside,
     );
 
-    // ── Input: plain scroll = rotate, Ctrl+scroll = zoom ─────────────────────
+    // ── Input: plain scroll = step control point, Ctrl+scroll = zoom ─────────
     let (ctrl_delta, plain_delta) = ui.input(|i| {
         if !response.hovered() {
             return (0.0f32, 0.0f32);
@@ -899,8 +916,9 @@ fn render_mlc_view(
             _ => (c, p),
         })
     });
-    if plain_delta != 0.0 {
-        viewer.bev_state.mlc_view_rotation_deg += plain_delta * 5.0;
+    if plain_delta != 0.0 && cp_count > 1 {
+        let step = if plain_delta > 0.0 { -1 } else { 1 };
+        viewer.step_bev_control_point(step);
         ui.ctx().request_repaint();
     }
     if ctrl_delta != 0.0 {
