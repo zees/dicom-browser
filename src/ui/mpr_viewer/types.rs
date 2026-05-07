@@ -57,6 +57,12 @@ pub(super) struct BevState {
     pub(super) dirty: bool,
     pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
     pub(super) mlc_view_zoom: f32,
+    /// Oblique CT slice at the beam isocenter plane (background for MLC view).
+    pub(super) beam_plane_tex: Option<TextureHandle>,
+    pub(super) beam_plane_pending: Option<mpsc::Receiver<BevRenderMsg>>,
+    pub(super) beam_plane_dirty: bool,
+    pub(super) beam_plane_size_px: usize,
+    pub(super) beam_plane_extent_mm: f32,
 }
 
 impl BevState {
@@ -74,11 +80,17 @@ impl BevState {
             dirty: true,
             pending: None,
             mlc_view_zoom: 1.0,
+            beam_plane_tex: None,
+            beam_plane_pending: None,
+            beam_plane_dirty: true,
+            beam_plane_size_px: 0,
+            beam_plane_extent_mm: 0.0,
         }
     }
 
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
+        self.beam_plane_dirty = true;
     }
 
     pub(super) fn reset(&mut self) {
@@ -94,6 +106,11 @@ impl BevState {
         self.dirty = true;
         self.pending = None;
         self.mlc_view_zoom = 1.0;
+        self.beam_plane_tex = None;
+        self.beam_plane_pending = None;
+        self.beam_plane_dirty = true;
+        self.beam_plane_size_px = 0;
+        self.beam_plane_extent_mm = 0.0;
     }
 }
 

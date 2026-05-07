@@ -428,6 +428,56 @@ impl MprViewer {
         });
     }
 
+    pub(super) fn ensure_beam_plane_texture(
+        &mut self,
+        ctx: &egui::Context,
+        size_px: usize,
+        view_extent: f32,
+    ) {
+        if let Some(rx) = &self.bev_state.beam_plane_pending {
+            if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
+                self.bev_state.beam_plane_tex = Some(
+                    ctx.load_texture("mpr_beam_plane", image, TextureOptions::default()),
+                );
+                self.bev_state.beam_plane_extent_mm = extent_mm;
+                self.bev_state.beam_plane_pending = None;
+            }
+        }
+
+        let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
+        let Some(beam) = self.active_beam().cloned() else { return; };
+        let Some(cp) = self.active_control_point().cloned() else { return; };
+
+        let size_px = size_px.max(64);
+        if self.bev_state.beam_plane_size_px != size_px {
+            self.bev_state.beam_plane_size_px = size_px;
+            self.bev_state.beam_plane_dirty = true;
+        }
+        if (self.bev_state.beam_plane_extent_mm - view_extent).abs() > 0.5 {
+            self.bev_state.beam_plane_dirty = true;
+        }
+
+        if !self.bev_state.beam_plane_dirty || self.bev_state.beam_plane_pending.is_some() {
+            if self.bev_state.beam_plane_pending.is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let wc = self.bev_state.window_center;
+        let ww = self.bev_state.window_width;
+        let (tx, rx) = mpsc::channel::<BevRenderMsg>();
+        let ctx2 = ctx.clone();
+        self.bev_state.beam_plane_pending = Some(rx);
+        self.bev_state.beam_plane_dirty = false;
+        rayon::spawn(move || {
+            let image = bev::render_beam_plane_slice(&vol, iop, &beam, &cp, wc, ww, size_px, view_extent);
+            let _ = tx.send(BevRenderMsg { image, extent_mm: view_extent });
+            ctx2.request_repaint();
+        });
+    }
+
     fn invalidate_structure_cache(&mut self) {
         self.structure_masks = None;
         self.request_structure_cache_rebuild();

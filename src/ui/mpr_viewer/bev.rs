@@ -173,6 +173,61 @@ pub(super) fn render_bev_image(
     }
 }
 
+/// Oblique single-slice MPR at the beam isocenter plane.
+///
+/// Samples the CT volume once per pixel along the pre-collimation beam axes
+/// (`right_beam` / `up_beam`), without any MIP.  The result is a square image
+/// whose axes align with the non-collimated beam frame so it registers directly
+/// with structure contours drawn the same way in the MLC view.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_beam_plane_slice(
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    beam: &RtPlanBeam,
+    control_point: &RtControlPoint,
+    wc: f64,
+    ww: f64,
+    size_px: usize,
+    extent_mm: f32,
+) -> egui::ColorImage {
+    let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
+    let projection = compute_bev_projection(
+        vol,
+        primary_iop,
+        control_point,
+        Some(iso_center_mm),
+        Some(extent_mm),
+    );
+    let iso = projection.iso_center_mm;
+    let right = projection.right_beam;
+    let up    = projection.up_beam;
+    let lower = wc - ww / 2.0;
+    let range = ww.max(1.0);
+
+    let pixels: Vec<egui::Color32> = (0..size_px * size_px)
+        .into_par_iter()
+        .map(|idx| {
+            let row = idx / size_px;
+            let col = idx % size_px;
+            let u = (((col as f32 + 0.5) / size_px as f32) * 2.0 - 1.0) * extent_mm;
+            let v = (1.0 - ((row as f32 + 0.5) / size_px as f32) * 2.0) * extent_mm;
+            let patient_mm = add3(iso, add3(scale3(right, u), scale3(up, v)));
+            let Some((zf, yf, xf)) = patient_to_voxel(primary_iop, vol, patient_mm) else {
+                return egui::Color32::BLACK;
+            };
+            let hu = sample_trilinear(vol, zf, yf, xf) as f64;
+            let norm = ((hu - lower) / range).clamp(0.0, 1.0) as f32;
+            egui::Color32::from_gray((norm * 255.0) as u8)
+        })
+        .collect();
+
+    egui::ColorImage {
+        size: [size_px, size_px],
+        pixels,
+        source_size: egui::epaint::vec2(size_px as f32, size_px as f32),
+    }
+}
+
 fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
     let gantry = gantry_deg.to_radians();
     let couch = couch_deg.to_radians();

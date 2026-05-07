@@ -702,7 +702,17 @@ fn render_mlc_view(
         return;
     }
 
+    // ── Beam-plane oblique MPR texture (background) ──────────────────────────
+    let side_px = rect.width().min(rect.height()) as usize;
+    viewer.ensure_beam_plane_texture(ui.ctx(), side_px, view_extent);
+
     painter.rect_filled(rect, 0.0, Color32::from_gray(8));
+    if let Some(tex) = viewer.bev_state.beam_plane_tex.as_ref().map(|t| t.id()) {
+        let half = rect.width().min(rect.height()) * 0.5;
+        let tex_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(half * 2.0));
+        let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        painter.image(tex, tex_rect, uv, Color32::WHITE);
+    }
 
     let scale = rect.width().min(rect.height()) / (2.0 * view_extent);
     if scale <= 0.0 {
@@ -944,6 +954,7 @@ fn render_mlc_view(
     if ctrl_delta != 0.0 {
         viewer.bev_state.mlc_view_zoom =
             (mlc_zoom * (1.0 + ctrl_delta.signum() * 0.1)).clamp(0.1, 20.0);
+        viewer.bev_state.beam_plane_dirty = true;
         ui.ctx().request_repaint();
     }
 }
