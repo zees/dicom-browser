@@ -277,6 +277,8 @@ impl DicomBrowserApp {
         };
 
         self.selection.instance_idx = Some(ii);
+        self.tree_state.scroll_to_selection = true;
+        self.tree_state.refs_open.insert((pi, si, ri, ii), true);
 
         let study = &self.patients[pi].studies[si];
         let series = &study.series[ri];

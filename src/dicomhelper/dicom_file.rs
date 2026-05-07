@@ -23,7 +23,7 @@ pub enum NodeValue {
         display: String,
     },
     /// A sequence attribute – children are SequenceItem nodes.
-    Sequence { item_count: usize },
+    Sequence { item_count: usize, display: String },
     /// A sequence item ("Item n").
     SequenceItem { index: usize },
     /// Pixel data / other non-text value.
@@ -74,10 +74,19 @@ fn node_from_element(elem: &InMemElement) -> AttrNode {
                     }
                 })
                 .collect();
+            let display = if keyword.ends_with("CodeSequence") {
+                let codes: Vec<String> = children
+                    .iter()
+                    .filter_map(|item| extract_code_from_item_children(&item.children))
+                    .collect();
+                codes.join(", ")
+            } else {
+                String::new()
+            };
             AttrNode {
                 tag,
                 keyword,
-                value: NodeValue::Sequence { item_count: items.len() },
+                value: NodeValue::Sequence { item_count: items.len(), display },
                 children,
                 expanded: false,
             }
@@ -105,6 +114,27 @@ fn node_from_element(elem: &InMemElement) -> AttrNode {
             }
         }
     }
+}
+
+/// Extract a formatted code triple from a sequence item's children, if present.
+/// Returns `(<CodeValue>, <CodingSchemeDesignator>, <CodeMeaning>)` or None when
+/// CodeValue (0008,0100) is absent.
+fn extract_code_from_item_children(children: &[AttrNode]) -> Option<String> {
+    let find = |group: u16, element: u16| -> Option<String> {
+        let tag = Tag(group, element);
+        children.iter().find_map(|n| {
+            if n.tag == tag {
+                if let NodeValue::Primitive { display, .. } = &n.value {
+                    return Some(display.trim().to_owned());
+                }
+            }
+            None
+        })
+    };
+    let code_value = find(0x0008, 0x0100)?;
+    let scheme     = find(0x0008, 0x0102).unwrap_or_default();
+    let meaning    = find(0x0008, 0x0104).unwrap_or_default();
+    Some(format!("({code_value}, {scheme}, {meaning})"))
 }
 
 pub fn build_tree(obj: &InMemDicomObject) -> Vec<AttrNode> {

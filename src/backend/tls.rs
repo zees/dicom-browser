@@ -355,9 +355,12 @@ pub fn diagnose_connection_certificate(
         }
         config::Connection::Dimse(cfg) => {
             let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
-            if dimse_tls_enabled
-                && (looks_like_certificate_error(error) || looks_like_tls_handshake_error(error))
-            {
+            // dicom-ul error Display messages are generic (e.g. "could not connect to server",
+            // "operation timed out") and never contain TLS/cert keywords, so we cannot gate on
+            // the error text for cert detection. Instead we suppress the dialog only when the
+            // error is a clear DICOM-protocol rejection ("association rejected …") — those are
+            // not cert issues and would loop the dialog endlessly.
+            if dimse_tls_enabled && !error.to_ascii_lowercase().contains("association rejected") {
                 diagnose_dimse_certificate(&cfg.address, cfg.tls_server_name.as_deref()).ok()
             } else {
                 None

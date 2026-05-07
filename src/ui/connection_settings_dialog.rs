@@ -32,9 +32,11 @@ struct Capabilities {
     has_qido: bool,
     has_wado: bool,
     has_stow: bool,
+    has_send: bool,
     qido_mime_types: Vec<String>,
     wado_mime_types: Vec<String>,
     stow_mime_types: Vec<String>,
+    send_mime_types: Vec<String>,
     query_parameters: Vec<String>,
 }
 
@@ -400,6 +402,7 @@ impl ConnectionSettingsDialog {
                                                     caps.has_qido.then_some("QIDO"),
                                                     caps.has_wado.then_some("WADO"),
                                                     caps.has_stow.then_some("STOW"),
+                                                    caps.has_send.then_some("SEND"),
                                                 ].into_iter().flatten().collect();
                                                 let tip = if services.is_empty() {
                                                     format!("HTTP {} — no capabilities body", caps.status)
@@ -767,15 +770,18 @@ impl ConnectionSettingsDialog {
                     let qido = studies.and_then(|s| s.qido_rs.as_ref());
                     let wado = studies.and_then(|s| s.wado_rs.as_ref());
                     let stow = studies.and_then(|s| s.stow_rs.as_ref());
+                    let send = studies.and_then(|s| s.send_rs.as_ref());
                     CapabilitiesState::Success(Capabilities {
                         allow_header: result.allow_header,
                         status: result.status,
                         has_qido: qido.is_some(),
                         has_wado: wado.is_some(),
                         has_stow: stow.is_some(),
+                        has_send: send.is_some(),
                         qido_mime_types: qido.map(|s| s.mime_types.clone()).unwrap_or_default(),
                         wado_mime_types: wado.map(|s| s.mime_types.clone()).unwrap_or_default(),
                         stow_mime_types: stow.map(|s| s.mime_types.clone()).unwrap_or_default(),
+                        send_mime_types: send.map(|s| s.mime_types.clone()).unwrap_or_default(),
                         query_parameters: qido.map(|s| s.query_parameters.clone()).unwrap_or_default(),
                     })
                 }
@@ -818,6 +824,14 @@ impl ConnectionSettingsDialog {
                             ui.label("STOW-RS:");
                             ui.label(if caps.has_stow { "✓ advertised" } else { "— not advertised" });
                             ui.end_row();
+                            ui.label("SEND-RS:");
+                            ui.label(if caps.has_send { "✓ advertised" } else { "— not advertised" });
+                            ui.end_row();
+                            if !caps.send_mime_types.is_empty() {
+                                ui.label("SEND-RS MIME:");
+                                ui.label(caps.send_mime_types.join(", "));
+                                ui.end_row();
+                            }
                             if !caps.qido_mime_types.is_empty() {
                                 ui.label("QIDO-RS MIME:");
                                 ui.label(caps.qido_mime_types.join(", "));

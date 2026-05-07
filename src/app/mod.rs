@@ -541,6 +541,9 @@ impl eframe::App for DicomBrowserApp {
                         ui,
                     );
                     self.handle_tab_actions(actions, ui.ctx());
+                    if self.instance_tabs.is_empty() {
+                        self.show_viewer = false;
+                    }
                 });
         }
 
@@ -696,6 +699,9 @@ impl eframe::App for DicomBrowserApp {
                     ui,
                 );
                 self.handle_tab_actions(actions, ui.ctx());
+                if self.instance_tabs.is_empty() {
+                    self.show_viewer = false;
+                }
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(

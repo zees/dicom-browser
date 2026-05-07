@@ -169,8 +169,21 @@ fn establish_dimse_assoc(
     } else {
         let assoc = opts
             .establish_with(&connect_address)
-            .map_err(|e| BackendError(format!("{operation} association failed: {e}")))?;
+            .map_err(|e| {
+                let hint = dimse_tls_mismatch_hint(&e.to_string());
+                BackendError(format!("{operation} association failed: {e}{hint}"))
+            })?;
         Ok(DimseClientAssociation::Plain(assoc))
+    }
+}
+
+/// Returns a hint when a plain DIMSE connection receives what looks like TLS bytes.
+/// "Incoming pdu was too large" is the DICOM PDU parser's reaction to a TLS ServerHello.
+fn dimse_tls_mismatch_hint(error: &str) -> &'static str {
+    if error.to_ascii_lowercase().contains("too large") {
+        " — server may require TLS (enable 'Use TLS' in connection settings)"
+    } else {
+        ""
     }
 }
 

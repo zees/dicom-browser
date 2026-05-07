@@ -6,8 +6,15 @@ use super::geometry::{add3, cross3, dot3, normalize3, scale3};
 
 pub(super) struct BevProjection {
     pub(super) iso_center_mm: [f32; 3],
+    /// BLD-frame axes (collimator-rotated).  Used by the BEV renderer and for
+    /// anything that wants BLD coordinates.
     pub(super) right: [f32; 3],
     pub(super) up: [f32; 3],
+    /// Pre-collimation beam-frame axes.  Used by the MLC view to show anatomy
+    /// in the natural beam orientation while the field aperture is rotated.
+    pub(super) right_beam: [f32; 3],
+    pub(super) up_beam: [f32; 3],
+    pub(super) collimator_angle_deg: f32,
     pub(super) beam_dir: [f32; 3],
     pub(super) extent_mm: f32,
     pub(super) depth_half_mm: f32,
@@ -38,12 +45,12 @@ pub(super) fn compute_bev_projection(
     } else {
         [1.0, 0.0, 0.0]
     };
-    let right = normalize3(cross3(base_up, beam_dir));
-    let up = normalize3(cross3(beam_dir, right));
+    let right_beam = normalize3(cross3(base_up, beam_dir));
+    let up_beam = normalize3(cross3(beam_dir, right_beam));
 
     let collimator_rad = control_point.collimator_angle_deg.to_radians();
-    let right = rotate_about_axis(right, beam_dir, collimator_rad);
-    let up = rotate_about_axis(up, beam_dir, collimator_rad);
+    let right = rotate_about_axis(right_beam, beam_dir, collimator_rad);
+    let up = rotate_about_axis(up_beam, beam_dir, collimator_rad);
 
     let mut extent_mm = 0.0_f32;
     let mut depth_half_mm = 0.0_f32;
@@ -64,6 +71,9 @@ pub(super) fn compute_bev_projection(
         iso_center_mm,
         right,
         up,
+        right_beam,
+        up_beam,
+        collimator_angle_deg: control_point.collimator_angle_deg,
         beam_dir,
         extent_mm: extent_override.unwrap_or(computed_extent_mm),
         depth_half_mm: (depth_half_mm * 1.05).max(100.0),
@@ -160,6 +170,61 @@ pub(super) fn render_bev_image(
             source_size: egui::epaint::vec2(size_px as f32, size_px as f32),
         },
         extent_mm: extent,
+    }
+}
+
+/// Oblique single-slice MPR at the beam isocenter plane.
+///
+/// Samples the CT volume once per pixel along the pre-collimation beam axes
+/// (`right_beam` / `up_beam`), without any MIP.  The result is a square image
+/// whose axes align with the non-collimated beam frame so it registers directly
+/// with structure contours drawn the same way in the MLC view.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_beam_plane_slice(
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    beam: &RtPlanBeam,
+    control_point: &RtControlPoint,
+    wc: f64,
+    ww: f64,
+    size_px: usize,
+    extent_mm: f32,
+) -> egui::ColorImage {
+    let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
+    let projection = compute_bev_projection(
+        vol,
+        primary_iop,
+        control_point,
+        Some(iso_center_mm),
+        Some(extent_mm),
+    );
+    let iso = projection.iso_center_mm;
+    let right = projection.right_beam;
+    let up    = projection.up_beam;
+    let lower = wc - ww / 2.0;
+    let range = ww.max(1.0);
+
+    let pixels: Vec<egui::Color32> = (0..size_px * size_px)
+        .into_par_iter()
+        .map(|idx| {
+            let row = idx / size_px;
+            let col = idx % size_px;
+            let u = (((col as f32 + 0.5) / size_px as f32) * 2.0 - 1.0) * extent_mm;
+            let v = (1.0 - ((row as f32 + 0.5) / size_px as f32) * 2.0) * extent_mm;
+            let patient_mm = add3(iso, add3(scale3(right, u), scale3(up, v)));
+            let Some((zf, yf, xf)) = patient_to_voxel(primary_iop, vol, patient_mm) else {
+                return egui::Color32::BLACK;
+            };
+            let hu = sample_trilinear(vol, zf, yf, xf) as f64;
+            let norm = ((hu - lower) / range).clamp(0.0, 1.0) as f32;
+            egui::Color32::from_gray((norm * 255.0) as u8)
+        })
+        .collect();
+
+    egui::ColorImage {
+        size: [size_px, size_px],
+        pixels,
+        source_size: egui::epaint::vec2(size_px as f32, size_px as f32),
     }
 }
 

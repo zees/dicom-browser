@@ -34,6 +34,7 @@ pub struct ResourceCapabilities {
     #[serde(rename = "QIDO-RS")] pub qido_rs: Option<ServiceCapabilities>,
     #[serde(rename = "WADO-RS")] pub wado_rs: Option<ServiceCapabilities>,
     #[serde(rename = "STOW-RS")] pub stow_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "SEND-RS")] pub send_rs: Option<ServiceCapabilities>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,7 +90,7 @@ impl DicomwebBackend {
             .client
             .get(request_url)
             .send()
-            .map_err(|e| BackendError(format!("DICOMweb request failed for {url}: {e}")))?;
+            .map_err(|e| BackendError(format!("DICOMweb request failed for {url}: {e}{}", https_mismatch_hint(&url, &e))))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -107,31 +108,44 @@ impl DicomwebBackend {
 
 /// Test reachability of a DICOMWeb endpoint.
 ///
-/// Tries `GET {base}/health` first; if that returns 4xx/5xx or fails,
-/// falls back to a `HEAD` request to the base URL.
+/// Tries `OPTIONS` first (PS3.18 §8.9), then `GET {base}/health`, then `HEAD`
+/// on the base URL as a last resort.
 /// Returns `Ok(description)` or `Err(message)`.
 pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
     let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
 
-    // Try a known health path first.
-    let health_url = format!("{base}/health");
-    if let Ok(resp) = client.get(&health_url).send() {
-        if resp.status().is_success() {
-            return Ok(format!("GET /health → HTTP {}", resp.status().as_u16()));
+    // 1. Try OPTIONS on the base URL (DICOMweb capabilities probe).
+    if let Ok(resp) = client
+        .request(reqwest::Method::OPTIONS, base)
+        .header("Accept", "application/dicom+json")
+        .send()
+    {
+        let status = resp.status().as_u16();
+        if status < 500 {
+            return Ok(format!("OPTIONS -> HTTP {status}"));
         }
     }
 
-    // Fall back to HEAD on the base URL.
+    // 2. Try a known health path.
+    let health_url = format!("{base}/health");
+    if let Ok(resp) = client.get(&health_url).send() {
+        if resp.status().is_success() {
+            return Ok(format!("GET /health -> HTTP {}", resp.status().as_u16()));
+        }
+    }
+
+    // 3. Fall back to HEAD on the base URL.
     match client.head(base).send() {
         Ok(resp) if resp.status().as_u16() < 500 => {
-            Ok(format!("HEAD → HTTP {}", resp.status().as_u16()))
+            Ok(format!("HEAD -> HTTP {}", resp.status().as_u16()))
         }
-        Ok(resp) => Err(format!("HEAD → HTTP {}", resp.status().as_u16())),
+        Ok(resp) => Err(format!("HEAD -> HTTP {}", resp.status().as_u16())),
         Err(e) => {
             let detail = reqwest_error_chain(&e);
+            let hint = https_mismatch_hint(base, &e);
             eprintln!("[DICOMWEB] echo failed for {base}: {detail}");
-            Err(format!("Connection failed: {detail}"))
+            Err(format!("Connection failed: {detail}{hint}"))
         }
     }
 }
@@ -164,10 +178,22 @@ fn reqwest_error_chain(e: &reqwest::Error) -> String {
     let mut msg = format!("{e}");
     let mut source: Option<&dyn StdError> = e.source();
     while let Some(s) = source {
-        msg.push_str(&format!(" → {s}"));
+        msg.push_str(&format!(" -> {s}"));
         source = s.source();
     }
     msg
+}
+
+/// Returns a hint when a plain-HTTP URL receives a transport-level failure,
+/// which is a common symptom of sending HTTP to an HTTPS port.
+fn https_mismatch_hint(url: &str, e: &reqwest::Error) -> &'static str {
+    let is_http = url.trim_start().to_ascii_lowercase().starts_with("http://");
+    let is_transport_error = !e.is_status() && !e.is_timeout() && !e.is_redirect() && !e.is_decode();
+    if is_http && is_transport_error {
+        " — server may require HTTPS (try changing http:// to https://)"
+    } else {
+        ""
+    }
 }
 
 fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {

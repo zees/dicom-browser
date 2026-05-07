@@ -1,7 +1,10 @@
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use std::sync::Arc;
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::{format_dicom_date, format_patient_name, MprViewer};
 use super::types::{InfoPaneKind, PaneDirtyFlags};
+use super::structure_cache;
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -55,6 +58,12 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         label: "Overlay",
         is_visible: |viewer| viewer.reg_secondary.is_some(),
         render: render_registration_overlay,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::MlcView,
+        label: "MLC",
+        is_visible: |viewer| viewer.rt_plan.is_some(),
+        render: render_mlc_view,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Bev,
@@ -148,6 +157,13 @@ pub(super) fn show_info_content(
     ensure_active_info_pane(viewer);
 
     let plugin = plugin_for(viewer.active_info_pane);
+
+    // MLC view fills the entire content area — skip the header and scroll wrapper.
+    if viewer.active_info_pane == InfoPaneKind::MlcView {
+        (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+        return;
+    }
+
     ui.vertical(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
         ui.horizontal(|ui| {
@@ -494,13 +510,16 @@ fn render_markers(
     spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
+    use super::MarkerKind;
+
     if viewer.markers.is_empty() {
         ui.label(RichText::new("No markers placed.").small().italics().color(TEXT_SECONDARY));
         return;
     }
 
     let show_dose_col = viewer.markers.iter().any(|marker| marker.dose_gy.is_some());
-    let ncols = if show_dose_col { 6 } else { 5 };
+    // cols: X mm | Y mm | Z mm | HU | [Gy] | Description | View | ×
+    let ncols = if show_dose_col { 8 } else { 7 };
 
     egui::Grid::new("marker_header")
         .num_columns(ncols)
@@ -512,14 +531,23 @@ fn render_markers(
             if show_dose_col {
                 ui.label(RichText::new("Gy").color(TEXT_SECONDARY).small());
             }
-            ui.label(RichText::new("").small());
+            ui.label(RichText::new("Description").color(TEXT_SECONDARY).small());
+            ui.label(RichText::new("").small()); // View
+            ui.label(RichText::new("").small()); // ×
             ui.end_row();
         });
 
-    let marker_data: Vec<(f32, f32, f32, f32, Option<f32>)> = viewer
+    let marker_data: Vec<(f32, f32, f32, f32, Option<f32>, String, bool)> = viewer
         .markers
         .iter()
-        .map(|marker| (marker.x_mm, marker.y_mm, marker.z_mm, marker.hu, marker.dose_gy))
+        .map(|m| {
+            let desc = match &m.kind {
+                MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
+                MarkerKind::UserDefined  => "user-defined".to_owned(),
+            };
+            let deletable = matches!(m.kind, MarkerKind::UserDefined);
+            (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
+        })
         .collect();
 
     let mut to_delete: Option<usize> = None;
@@ -529,7 +557,7 @@ fn render_markers(
         .spacing([4.0, 2.0])
         .striped(true)
         .show(ui, |ui| {
-            for (i, (x, y, z, hu, dose)) in marker_data.iter().enumerate() {
+            for (i, (x, y, z, hu, dose, desc, deletable)) in marker_data.iter().enumerate() {
                 let responses = [
                     ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
                     ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
@@ -543,8 +571,16 @@ fn render_markers(
                     };
                     ui.label(RichText::new(dose_text).small());
                 }
-                if ui.small_button("×").clicked() {
-                    to_delete = Some(i);
+                ui.label(RichText::new(desc.as_str()).small().color(TEXT_MUTED));
+                if ui.small_button("View").clicked() {
+                    to_jump = Some(i);
+                }
+                if *deletable {
+                    if ui.small_button("×").clicked() {
+                        to_delete = Some(i);
+                    }
+                } else {
+                    ui.label(RichText::new("").small());
                 }
                 if responses.iter().any(|response| response.double_clicked()) {
                     to_jump = Some(i);
@@ -560,7 +596,7 @@ fn render_markers(
     if let Some(i) = to_jump {
         if let Some((nz, ny, nx)) = vol_dims {
             let (dz, dy, dx) = spacing;
-            let (x, y, z, _, _) = marker_data[i];
+            let (x, y, z, _, _, _, _) = marker_data[i];
             if dx > 0.0 && dy > 0.0 && dz > 0.0 {
                 viewer.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
                 viewer.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
@@ -568,6 +604,415 @@ fn render_markers(
                 dirty.mark_all();
             }
         }
+    }
+}
+
+fn render_mlc_view(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    _vol_dims: Option<(usize, usize, usize)>,
+    _spacing: (f32, f32, f32),
+    _dirty: &mut PaneDirtyFlags,
+) {
+    use super::bev;
+
+    let Some(vol) = viewer.volume.as_ref().map(Arc::clone) else {
+        ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
+        return;
+    };
+    let Some(rt_plan) = viewer.rt_plan.as_ref() else {
+        ui.label(RichText::new("No RT Plan.").small().italics().color(TEXT_SECONDARY));
+        return;
+    };
+
+    // ── Beam selector ─────────────────────────────────────────────────────────
+    let beam_choices: Vec<(usize, String)> = rt_plan.beams.iter().enumerate()
+        .map(|(i, b)| {
+            let label = if b.name.is_empty() {
+                format!("Beam {}", b.number)
+            } else {
+                format!("{} ({})", b.name, b.number)
+            };
+            (i, label)
+        })
+        .collect();
+    if !beam_choices.is_empty() {
+        let selected = viewer.bev_state.active_beam.min(beam_choices.len().saturating_sub(1));
+        let sel_label = beam_choices.get(selected).map(|(_, l)| l.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("mlc_beam_sel")
+                .selected_text(sel_label)
+                .show_ui(ui, |ui| {
+                    for (idx, label) in &beam_choices {
+                        if ui.selectable_label(viewer.bev_state.active_beam == *idx, label).clicked() {
+                            viewer.set_active_beam(*idx);
+                        }
+                    }
+                });
+        });
+        ui.add_space(2.0);
+    }
+
+    let Some(beam) = viewer.active_beam().cloned() else {
+        ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
+        return;
+    };
+
+    let iop = viewer.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let cp_idx = viewer.bev_state.active_control_point
+        .min(beam.control_points.len().saturating_sub(1));
+    let cp = beam.control_points[cp_idx].clone();
+    let iso_center = bev::beam_reference_isocenter(&beam, &vol, iop);
+    let projection = bev::compute_bev_projection(&vol, iop, &cp, Some(iso_center), None);
+
+    // Jaws: use current CP, fall back to first CP that has the data.
+    let jaws_x = cp.jaws_x_mm
+        .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_x_mm));
+    let jaws_y = cp.jaws_y_mm
+        .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_y_mm));
+
+    // View extent driven by MLC boundaries and jaws.
+    let mlc_max = beam.mlc.as_ref()
+        .map(|m| m.leaf_boundaries_mm.iter().cloned().fold(0.0f32, |a, b| a.max(b.abs())))
+        .unwrap_or(100.0);
+    let jaw_max = [
+        jaws_x.map(|j| j[0].abs().max(j[1].abs())),
+        jaws_y.map(|j| j[0].abs().max(j[1].abs())),
+    ]
+    .iter()
+    .flatten()
+    .cloned()
+    .fold(0.0f32, f32::max);
+    let base_extent = mlc_max.max(jaw_max).max(50.0) * 1.15;
+    let mlc_zoom = viewer.bev_state.mlc_view_zoom;
+    let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
+
+    // iso_center_mm is in absolute patient LPS space.  Structure masks store
+    // coordinates shifted by vol.origin (origin-relative), so we must subtract
+    // vol.origin before sampling the occupancy lattice.
+    let vol_origin = vol.origin;
+    let iso = {
+        let a = projection.iso_center_mm;
+        [a[0] - vol_origin[0], a[1] - vol_origin[1], a[2] - vol_origin[2]]
+    };
+    // Pre-collimation beam-frame axes: anatomy is sampled in this frame so
+    // structures appear in their natural orientation.  The BLD field aperture
+    // (leaves / jaws) is then drawn rotated by the collimator angle so the
+    // 45° BLD rotation is visually obvious.
+    let right_beam = projection.right_beam;
+    let up_beam    = projection.up_beam;
+    let coll_deg   = projection.collimator_angle_deg;
+    let coll_rad   = coll_deg.to_radians();
+    let cos_c      = coll_rad.cos();
+    let sin_c      = coll_rad.sin();
+
+    // Snapshot beam/CP info for the overlay label.
+    let cp_count    = beam.control_points.len();
+    let gantry_deg  = cp.gantry_angle_deg;
+    let support_deg = cp.patient_support_angle_deg;
+    let mlc_def     = beam.mlc.clone();
+    let mlc_positions = cp.mlc_leaf_positions_mm.clone();
+
+    // Allocate the full available content rect.
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+
+    // ── Beam-plane oblique MPR texture (background) ──────────────────────────
+    // Render at max(w,h) with a proportionally larger extent so the image fills
+    // the full rect rather than leaving dark strips beside a min-side square.
+    // The painter is already clipped to rect, so the oversize square is trimmed.
+    let min_side = rect.width().min(rect.height());
+    let max_side = rect.width().max(rect.height());
+    let tex_view_extent = view_extent * max_side / min_side;
+    let side_px = max_side as usize;
+    viewer.ensure_beam_plane_texture(ui.ctx(), side_px, tex_view_extent);
+
+    painter.rect_filled(rect, 0.0, Color32::from_gray(8));
+    if let Some(tex) = viewer.bev_state.beam_plane_tex.as_ref().map(|t| t.id()) {
+        let tex_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(max_side));
+        let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        painter.image(tex, tex_rect, uv, Color32::WHITE);
+    }
+
+    let scale = rect.width().min(rect.height()) / (2.0 * view_extent);
+    if scale <= 0.0 {
+        return;
+    }
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+
+    // Coordinate transforms: beam (u_mm, v_mm) ↔ screen pixels.
+    let to_screen = move |u_mm: f32, v_mm: f32| -> Pos2 {
+        Pos2::new(cx + u_mm * scale, cy - v_mm * scale)
+    };
+    let from_screen = move |pos: Pos2| -> (f32, f32) {
+        ((pos.x - cx) / scale, -(pos.y - cy) / scale)
+    };
+    // BLD → beam-frame transform: un-rotate the collimator angle so that the
+    // MLC leaves and jaws appear tilted by the BLD angle against the anatomy.
+    //   u_beam = u_bld * cos(c) - v_bld * sin(c)
+    //   v_beam = u_bld * sin(c) + v_bld * cos(c)
+    let to_screen_bld = move |u_bld: f32, v_bld: f32| -> Pos2 {
+        to_screen(u_bld * cos_c - v_bld * sin_c, u_bld * sin_c + v_bld * cos_c)
+    };
+    // Beam → BLD transform for hover hit-testing against leaf BLD positions.
+    let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let hover_uv  = hover_pos.map(from_screen);
+    let hover_uv_bld = hover_uv.map(|(hu, hv)| (
+        hu * cos_c + hv * sin_c,
+        -hu * sin_c + hv * cos_c,
+    ));
+
+    // ── Structure contours: beam-plane cross-section from voxel volume ───────
+    // Sample the 3-D occupancy mask on a 2-D grid in the beam's isocenter
+    // plane.  The masks are built in the background while the user works in
+    // the MPR view, so they are ready by the time the MLC tab is opened.
+    // Nothing is drawn for structures whose mask isn't ready yet.
+    for (si, structure) in viewer.structures.iter().enumerate() {
+        if !structure.visible {
+            continue;
+        }
+        let Some(occupancy) = viewer.structure_masks
+            .as_ref()
+            .and_then(|m| m.per_structure.get(si))
+            .and_then(|o| o.as_ref())
+        else {
+            continue;
+        };
+        for (a, b) in structure_cache::beam_plane_boundary_segments(
+            occupancy, iso, right_beam, up_beam, 3.0, view_extent,
+        ) {
+            painter.line_segment(
+                [to_screen(a[0], a[1]), to_screen(b[0], b[1])],
+                Stroke::new(1.5, structure.color),
+            );
+        }
+    }
+
+    // ── Jaws ─────────────────────────────────────────────────────────────────
+    if let (Some(jx), Some(jy)) = (jaws_x, jaws_y) {
+        painter.add(egui::epaint::PathShape::closed_line(
+            vec![
+                to_screen_bld(jx[0], jy[0]),
+                to_screen_bld(jx[1], jy[0]),
+                to_screen_bld(jx[1], jy[1]),
+                to_screen_bld(jx[0], jy[1]),
+            ],
+            Stroke::new(2.0, Color32::from_rgb(255, 200, 80)),
+        ));
+    }
+
+    // ── MLC leaves ────────────────────────────────────────────────────────────
+    let mut hovered_tooltip: Option<(Pos2, String)> = None;
+
+    if let (Some(mlc), Some(positions)) = (mlc_def.as_ref(), mlc_positions.as_ref()) {
+        let pairs   = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
+        let is_mlcy = mlc.device_type == "MLCY";
+
+        let leaf_fill         = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
+        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
+        let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
+        // Leaves are drawn as short gradient meshes near the aperture tip only.
+        // Beyond grad_len from the tip there is no mesh, so the background shows through.
+        let grad_len = 25.0_f32;
+
+        for leaf_idx in 0..pairs {
+            let bank_b_idx = leaf_idx + pairs;
+            if bank_b_idx >= positions.len()
+                || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len()
+            {
+                break;
+            }
+
+            let b0    = mlc.leaf_boundaries_mm[leaf_idx];
+            let b1    = mlc.leaf_boundaries_mm[leaf_idx + 1];
+            let pos_a = positions[leaf_idx];
+            let pos_b = positions[bank_b_idx];
+
+            // Hover detection in BLD (u, v) space (hover_uv is beam-frame,
+            // so convert to BLD frame for hit-testing against leaf positions).
+            let hovered_a = hover_uv_bld
+                .map(|(hu, hv)| {
+                    if is_mlcy { hu >= b0 && hu <= b1 && hv <= pos_a }
+                    else        { hv >= b0 && hv <= b1 && hu <= pos_a }
+                })
+                .unwrap_or(false);
+            let hovered_b = hover_uv_bld
+                .map(|(hu, hv)| {
+                    if is_mlcy { hu >= b0 && hu <= b1 && hv >= pos_b }
+                    else        { hv >= b0 && hv <= b1 && hu >= pos_b }
+                })
+                .unwrap_or(false);
+
+            // Bank A: gradient mesh — transparent at far end, opaque at aperture tip.
+            {
+                let fill = if hovered_a { leaf_fill_hovered } else { leaf_fill };
+                let (ax0, ay0, ax1, ay1) = if is_mlcy { (b0, pos_a - grad_len, b1, pos_a) }
+                                            else        { (pos_a - grad_len, b0, pos_a, b1) };
+                let (c00, c10, c01, c11) = if is_mlcy {
+                    (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
+                } else {
+                    (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
+                };
+                let mut m = egui::Mesh::default();
+                m.colored_vertex(to_screen_bld(ax0, ay0), c00);
+                m.colored_vertex(to_screen_bld(ax1, ay0), c10);
+                m.colored_vertex(to_screen_bld(ax0, ay1), c01);
+                m.colored_vertex(to_screen_bld(ax1, ay1), c11);
+                m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                painter.add(egui::Shape::Mesh(Arc::new(m)));
+                if hovered_a {
+                    let (e0, e1) = if is_mlcy { ((b0, pos_a), (b1, pos_a)) }
+                                   else        { ((pos_a, b0), (pos_a, b1)) };
+                    painter.line_segment(
+                        [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                        leaf_stroke_hovered,
+                    );
+                }
+            }
+
+            // Bank B: gradient mesh — opaque at aperture tip, transparent at far end.
+            {
+                let fill = if hovered_b { leaf_fill_hovered } else { leaf_fill };
+                let (bx0, by0, bx1, by1) = if is_mlcy { (b0, pos_b, b1, pos_b + grad_len) }
+                                             else        { (pos_b, b0, pos_b + grad_len, b1) };
+                let (c00, c10, c01, c11) = if is_mlcy {
+                    (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
+                } else {
+                    (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
+                };
+                let mut m = egui::Mesh::default();
+                m.colored_vertex(to_screen_bld(bx0, by0), c00);
+                m.colored_vertex(to_screen_bld(bx1, by0), c10);
+                m.colored_vertex(to_screen_bld(bx0, by1), c01);
+                m.colored_vertex(to_screen_bld(bx1, by1), c11);
+                m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                painter.add(egui::Shape::Mesh(Arc::new(m)));
+                if hovered_b {
+                    let (e0, e1) = if is_mlcy { ((b0, pos_b), (b1, pos_b)) }
+                                   else        { ((pos_b, b0), (pos_b, b1)) };
+                    painter.line_segment(
+                        [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                        leaf_stroke_hovered,
+                    );
+                }
+            }
+
+            if hovered_a && hovered_tooltip.is_none() {
+                if let Some(pos) = hover_pos {
+                    hovered_tooltip = Some((
+                        pos,
+                        format!("Leaf {} Bank A: {:.1} mm", leaf_idx + 1, pos_a),
+                    ));
+                }
+            } else if hovered_b && hovered_tooltip.is_none() {
+                if let Some(pos) = hover_pos {
+                    hovered_tooltip = Some((
+                        pos,
+                        format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
+                    ));
+                }
+            }
+        }
+
+    }
+
+    // ── Isocenter crosshair ──────────────────────────────────────────────────
+    {
+        let iso_s  = to_screen(0.0, 0.0);
+        let arm_px = rect.width().min(rect.height()) * 0.06;
+        let gap_px = 7.0_f32;
+        let ch     = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
+        painter.line_segment(
+            [Pos2::new(iso_s.x - arm_px, iso_s.y), Pos2::new(iso_s.x - gap_px, iso_s.y)],
+            ch,
+        );
+        painter.line_segment(
+            [Pos2::new(iso_s.x + gap_px, iso_s.y), Pos2::new(iso_s.x + arm_px, iso_s.y)],
+            ch,
+        );
+        painter.line_segment(
+            [Pos2::new(iso_s.x, iso_s.y - arm_px), Pos2::new(iso_s.x, iso_s.y - gap_px)],
+            ch,
+        );
+        painter.line_segment(
+            [Pos2::new(iso_s.x, iso_s.y + gap_px), Pos2::new(iso_s.x, iso_s.y + arm_px)],
+            ch,
+        );
+    }
+
+    // ── Info overlay (top-left) ───────────────────────────────────────────────
+    painter.text(
+        rect.min + Vec2::new(6.0, 4.0),
+        Align2::LEFT_TOP,
+        format!(
+            "CP {}/{} | G:{:.1}° C:{:.1}° T:{:.1}°",
+            cp_idx + 1, cp_count, gantry_deg, coll_deg, support_deg
+        ),
+        FontId::monospace(10.0),
+        Color32::from_gray(170),
+    );
+
+    // ── Hover tooltip ─────────────────────────────────────────────────────────
+    if let Some((pos, text)) = hovered_tooltip {
+        let galley = painter.layout_no_wrap(
+            text,
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+        let tl = Pos2::new(
+            (pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
+            (pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
+        );
+        let bg = Rect::from_min_size(tl, galley.size() + Vec2::splat(6.0));
+        painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(20, 20, 20, 220));
+        painter.rect_stroke(
+            bg,
+            3.0,
+            Stroke::new(0.5, Color32::from_gray(90)),
+            egui::StrokeKind::Outside,
+        );
+        painter.galley(bg.min + Vec2::splat(3.0), galley, Color32::WHITE);
+    }
+
+    // ── Border ────────────────────────────────────────────────────────────────
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, TAB_STROKE),
+        egui::StrokeKind::Outside,
+    );
+
+    // ── Input: plain scroll = step control point, Ctrl+scroll = zoom ─────────
+    let (ctrl_delta, plain_delta) = ui.input(|i| {
+        if !response.hovered() {
+            return (0.0f32, 0.0f32);
+        }
+        i.events.iter().fold((0.0, 0.0), |(c, p), e| match e {
+            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
+                (c + delta.y, p)
+            }
+            egui::Event::MouseWheel { delta, modifiers, .. } if !modifiers.ctrl => {
+                (c, p + delta.y)
+            }
+            _ => (c, p),
+        })
+    });
+    if plain_delta != 0.0 && cp_count > 1 {
+        let step = if plain_delta > 0.0 { -1 } else { 1 };
+        viewer.step_bev_control_point(step);
+        ui.ctx().request_repaint();
+    }
+    if ctrl_delta != 0.0 {
+        viewer.bev_state.mlc_view_zoom =
+            (mlc_zoom * (1.0 + ctrl_delta.signum() * 0.1)).clamp(0.1, 20.0);
+        viewer.bev_state.beam_plane_dirty = true;
+        ui.ctx().request_repaint();
     }
 }
 
@@ -744,8 +1189,8 @@ fn draw_bev_overlay(
 
     let jaw_x = cp.jaws_x_mm.unwrap_or([-extent_mm, extent_mm]);
     let jaw_y = cp.jaws_y_mm.unwrap_or([-extent_mm, extent_mm]);
-    let fill = Color32::from_rgba_unmultiplied(80, 220, 120, 32);
-    let stroke = Stroke::new(1.0, Color32::from_rgb(80, 220, 120));
+    let fill = Color32::from_rgba_unmultiplied(180, 140, 0, 32);
+    let stroke = Stroke::new(1.0, Color32::from_rgb(180, 140, 0));
 
     for leaf_idx in 0..pairs {
         let bank_b = leaf_idx + pairs;

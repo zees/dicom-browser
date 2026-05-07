@@ -37,7 +37,16 @@ type PrepareForBuildResult = (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f
 // Public types
 // ---------------------------------------------------------------------------
 
-/// A point marker placed by the user via double-click.
+/// Distinguishes user-placed markers from plan-derived isocenter markers.
+#[derive(Clone)]
+pub enum MarkerKind {
+    UserDefined,
+    /// 1-based isocenter index (plan may have more than one unique isocenter).
+    Isocenter(usize),
+}
+
+/// A point marker — either placed by the user via double-click or derived from
+/// an RT plan isocenter.
 ///
 /// Coordinates are in millimetres in voxel space.  The `hu` field holds the
 /// Hounsfield value sampled at the voxel.  Additional per-point values (e.g.
@@ -50,6 +59,7 @@ pub struct PointMarker {
     pub hu:      f32,
     /// Dose value sampled from the first visible overlay at click time, if present.
     pub dose_gy: Option<f32>,
+    pub kind:    MarkerKind,
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +280,7 @@ impl MprViewer {
         for vp in &mut self.viewports {
             vp.reset();
         }
+        self.refresh_isocenter_markers();
     }
 
     /// Attach a secondary volume as registration overlay.  Invalidates all viewports.
@@ -317,7 +328,102 @@ impl MprViewer {
         self.bev_state.reset();
         self.bev_state.window_center = self.window_center;
         self.bev_state.window_width = self.window_width;
-        self.active_info_pane = InfoPaneKind::Bev;
+        self.active_info_pane = InfoPaneKind::MlcView;
+        self.refresh_isocenter_markers();
+    }
+
+    fn compute_isocenter_markers(&self) -> Vec<PointMarker> {
+        let Some(plan) = &self.rt_plan else { return Vec::new(); };
+        let Some(vol)  = &self.volume  else { return Vec::new(); };
+
+        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let col_dir = [iop[0], iop[1], iop[2]];
+        let row_dir = [iop[3], iop[4], iop[5]];
+        let normal  = geometry::cross3(col_dir, row_dir);
+        let (dz, dy, dx) = vol.spacing;
+
+        let dose_overlay = self.overlays.iter().find(|o| o.visible);
+
+        // Collect unique patient-space isocenters (< 0.5 mm tolerance per axis).
+        let mut unique: Vec<[f32; 3]> = Vec::new();
+        for beam in &plan.beams {
+            for cp in &beam.control_points {
+                let Some(iso) = cp.isocenter_mm else { continue; };
+                let dup = unique.iter().any(|e| {
+                    (iso[0] - e[0]).abs() < 0.5
+                        && (iso[1] - e[1]).abs() < 0.5
+                        && (iso[2] - e[2]).abs() < 0.5
+                });
+                if !dup {
+                    unique.push(iso);
+                }
+            }
+        }
+
+        unique
+            .into_iter()
+            .enumerate()
+            .map(|(i, iso)| {
+                let off = [
+                    iso[0] - vol.origin[0],
+                    iso[1] - vol.origin[1],
+                    iso[2] - vol.origin[2],
+                ];
+                let x_mm = geometry::dot3(off, col_dir);
+                let y_mm = geometry::dot3(off, row_dir);
+                let z_mm = geometry::dot3(off, normal);
+
+                let xi = (x_mm / dx).round() as isize;
+                let yi = (y_mm / dy).round() as isize;
+                let zi = (z_mm / dz).round() as isize;
+                let nx = vol.cols()     as isize;
+                let ny = vol.rows()     as isize;
+                let nz = vol.n_slices() as isize;
+                let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
+                    vol.data[[zi as usize, yi as usize, xi as usize]]
+                } else {
+                    0.0
+                };
+
+                // Sample dose at the patient-space isocenter position.
+                let dose_gy = dose_overlay.and_then(|ov| {
+                    let d_iop  = ov.iop;
+                    let d_col  = [d_iop[0], d_iop[1], d_iop[2]];
+                    let d_row  = [d_iop[3], d_iop[4], d_iop[5]];
+                    let d_nrm  = geometry::cross3(d_col, d_row);
+                    let (d_dz, d_dy, d_dx) = ov.volume.spacing;
+                    let d_orig = ov.volume.origin;
+                    let doff   = [iso[0] - d_orig[0], iso[1] - d_orig[1], iso[2] - d_orig[2]];
+                    let dc     = geometry::dot3(doff, d_col) / d_dx;
+                    let dr     = geometry::dot3(doff, d_row) / d_dy;
+                    let dz_f   = geometry::dot3(doff, d_nrm) / d_dz;
+                    let vnz = ov.volume.n_slices() as f32;
+                    let vnr = ov.volume.rows()     as f32;
+                    let vnc = ov.volume.cols()     as f32;
+                    if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
+                        return None;
+                    }
+                    Some(slice_extraction::dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+                });
+
+                PointMarker { x_mm, y_mm, z_mm, hu, dose_gy, kind: MarkerKind::Isocenter(i + 1) }
+            })
+            .collect()
+    }
+
+    pub fn push_overlay(&mut self, overlay: OverlayLayer) {
+        self.overlays.push(overlay);
+        self.refresh_isocenter_markers();
+    }
+
+    fn refresh_isocenter_markers(&mut self) {
+        let user_markers: Vec<PointMarker> = self.markers
+            .drain(..)
+            .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
+            .collect();
+        let mut iso_markers = self.compute_isocenter_markers();
+        iso_markers.extend(user_markers);
+        self.markers = iso_markers;
     }
 
     fn invalidate_bev(&mut self) {
@@ -428,6 +534,56 @@ impl MprViewer {
         });
     }
 
+    pub(super) fn ensure_beam_plane_texture(
+        &mut self,
+        ctx: &egui::Context,
+        size_px: usize,
+        view_extent: f32,
+    ) {
+        if let Some(rx) = &self.bev_state.beam_plane_pending {
+            if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
+                self.bev_state.beam_plane_tex = Some(
+                    ctx.load_texture("mpr_beam_plane", image, TextureOptions::default()),
+                );
+                self.bev_state.beam_plane_extent_mm = extent_mm;
+                self.bev_state.beam_plane_pending = None;
+            }
+        }
+
+        let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
+        let Some(beam) = self.active_beam().cloned() else { return; };
+        let Some(cp) = self.active_control_point().cloned() else { return; };
+
+        let size_px = size_px.max(64);
+        if self.bev_state.beam_plane_size_px != size_px {
+            self.bev_state.beam_plane_size_px = size_px;
+            self.bev_state.beam_plane_dirty = true;
+        }
+        if (self.bev_state.beam_plane_extent_mm - view_extent).abs() > 0.5 {
+            self.bev_state.beam_plane_dirty = true;
+        }
+
+        if !self.bev_state.beam_plane_dirty || self.bev_state.beam_plane_pending.is_some() {
+            if self.bev_state.beam_plane_pending.is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let wc = self.bev_state.window_center;
+        let ww = self.bev_state.window_width;
+        let (tx, rx) = mpsc::channel::<BevRenderMsg>();
+        let ctx2 = ctx.clone();
+        self.bev_state.beam_plane_pending = Some(rx);
+        self.bev_state.beam_plane_dirty = false;
+        rayon::spawn(move || {
+            let image = bev::render_beam_plane_slice(&vol, iop, &beam, &cp, wc, ww, size_px, view_extent);
+            let _ = tx.send(BevRenderMsg { image, extent_mm: view_extent });
+            ctx2.request_repaint();
+        });
+    }
+
     fn invalidate_structure_cache(&mut self) {
         self.structure_masks = None;
         self.request_structure_cache_rebuild();
@@ -457,27 +613,24 @@ impl MprViewer {
     fn show_building(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
         let half_h = (avail.height() / 2.0).max(1.0);
-        let left_w = (avail.width() / 2.0).max(1.0);
-        let right_w = (avail.width() - left_w).max(1.0);
-        let mut side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
-        side_w = side_w.min((right_w - 120.0).max(120.0));
-        let content_w = (right_w - side_w).max(1.0);
+        let side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
 
-        let axial_rect = Rect::from_min_size(avail.min, Vec2::new(left_w, half_h));
+        let axial_rect = Rect::from_min_size(avail.min, Vec2::new(col_w, half_h));
         let coronal_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w, 0.0),
-            Vec2::new(content_w, half_h),
+            avail.min + Vec2::new(col_w, 0.0),
+            Vec2::new(col_w, half_h),
         );
         let sagittal_rect = Rect::from_min_size(
             avail.min + Vec2::new(0.0, half_h),
-            Vec2::new(left_w, half_h),
+            Vec2::new(col_w, half_h),
         );
         let info_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w, half_h),
-            Vec2::new(content_w, half_h),
+            avail.min + Vec2::new(col_w, half_h),
+            Vec2::new(col_w, half_h),
         );
         let side_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w + content_w, 0.0),
+            avail.min + Vec2::new(col_w * 2.0, 0.0),
             Vec2::new(side_w, avail.height()),
         );
 
@@ -621,23 +774,20 @@ impl MprViewer {
         //
         let avail = ui.available_rect_before_wrap();
         let half_h = (avail.height() / 2.0).max(1.0);
-        let left_w = (avail.width() / 2.0).max(1.0);
-        let right_w = (avail.width() - left_w).max(1.0);
-        let mut side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
-        side_w = side_w.min((right_w - 120.0).max(120.0));
-        let content_w = (right_w - side_w).max(1.0);
+        let side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
 
         let vp_rects = [
-            Rect::from_min_size(avail.min, Vec2::new(left_w, half_h)),
-            Rect::from_min_size(avail.min + Vec2::new(left_w, 0.0), Vec2::new(content_w, half_h)),
-            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(left_w, half_h)),
+            Rect::from_min_size(avail.min, Vec2::new(col_w, half_h)),
+            Rect::from_min_size(avail.min + Vec2::new(col_w, 0.0), Vec2::new(col_w, half_h)),
+            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(col_w, half_h)),
         ];
         let info_content_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w, half_h),
-            Vec2::new(content_w, half_h),
+            avail.min + Vec2::new(col_w, half_h),
+            Vec2::new(col_w, half_h),
         );
         let info_side_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w + content_w, 0.0),
+            avail.min + Vec2::new(col_w * 2.0, 0.0),
             Vec2::new(side_w, avail.height()),
         );
 
@@ -914,11 +1064,27 @@ impl MprViewer {
                     if on_slice {
                         let sx = origin.x + mu_mm * scale;
                         let sy = origin.y + mv_mm * scale;
-                        painter.circle_stroke(
-                            Pos2::new(sx, sy),
-                            5.0,
-                            Stroke::new(1.5, Color32::from_rgb(255, 80, 80)),
-                        );
+                        match &marker.kind {
+                            MarkerKind::Isocenter(_) => {
+                                let arm = 5.0_f32;
+                                let color = Color32::from_rgb(255, 220, 0);
+                                painter.line_segment(
+                                    [Pos2::new(sx - arm, sy - arm), Pos2::new(sx + arm, sy + arm)],
+                                    Stroke::new(1.5, color),
+                                );
+                                painter.line_segment(
+                                    [Pos2::new(sx + arm, sy - arm), Pos2::new(sx - arm, sy + arm)],
+                                    Stroke::new(1.5, color),
+                                );
+                            }
+                            MarkerKind::UserDefined => {
+                                painter.circle_stroke(
+                                    Pos2::new(sx, sy),
+                                    5.0,
+                                    Stroke::new(1.5, Color32::from_rgb(255, 80, 80)),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1039,6 +1205,7 @@ impl MprViewer {
                                     z_mm: zi as f32 * dz,
                                     hu,
                                     dose_gy,
+                                    kind: MarkerKind::UserDefined,
                                 });
                             }
                         }

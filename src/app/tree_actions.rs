@@ -494,6 +494,8 @@ impl DicomBrowserApp {
                                         self.tree_state.patients_open[pi] = true;
                                         self.tree_state.studies_open[pi][si] = true;
                                         self.tree_state.series_open[pi][si][ri] = true;
+                                        self.tree_state.scroll_to_selection = true;
+                                        self.tree_state.refs_open.insert((pi, si, ri, ii), true);
                                         found = true;
                                         break 'outer;
                                     }

@@ -6,7 +6,7 @@ use dicom_core::dictionary::DataDictionary;
 use dicom_core::value::Value as DicomValue;
 use dicom_core::Tag;
 use dicom_dictionary_std::StandardDataDictionary;
-use dicom_object::OpenFileOptions;
+use dicom_object::{OpenFileOptions, file::ReadPreamble};
 
 use crate::backend::{
     DicomAttribute, Instance, LoadState, Patient, Series, Study, StudyQuery,
@@ -569,6 +569,22 @@ fn extract_general_or_common_refs(obj: &dicom_object::DefaultDicomObject) -> Vec
 // Top-level parse entry point
 // ---------------------------------------------------------------------------
 
+/// Open a DICOM file up to `stop_tag`, trying Part-10 (Auto) first and falling
+/// back to a preamble-less dataset (Never) for files stored without a preamble.
+fn open_until(path: &Path, stop_tag: Tag) -> Option<dicom_object::DefaultDicomObject> {
+    OpenFileOptions::new()
+        .read_until(stop_tag)
+        .open_file(path)
+        .ok()
+        .or_else(|| {
+            OpenFileOptions::new()
+                .read_preamble(ReadPreamble::Never)
+                .read_until(stop_tag)
+                .open_file(path)
+                .ok()
+        })
+}
+
 /// Parse a DICOM file and extract all indexable data.
 /// Returns `None` if the file is not valid DICOM or is missing mandatory UIDs.
 pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInstance> {
@@ -585,17 +601,11 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
 
     // Quick first-pass read: Modality is at (0008,0060); stop just past it.
     let stop_tag = {
-        let peek = OpenFileOptions::new()
-            .read_until(Tag(0x0008, 0x0061))
-            .open_file(path)
-            .ok()?;
+        let peek = open_until(path, Tag(0x0008, 0x0061))?;
         if is_rtplan(&get_str(&peek, TAG_MODALITY)) { TAG_STOP_RTPLAN } else { TAG_STOP_DEFAULT }
     };
 
-    let obj = OpenFileOptions::new()
-        .read_until(stop_tag)
-        .open_file(path)
-        .ok()?;
+    let obj = open_until(path, stop_tag)?;
 
     let record = InstanceRecord {
         file_path: path_str.to_owned(),
