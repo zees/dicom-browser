@@ -415,6 +415,7 @@ pub fn resolve_address(input: &str, saved: &[Connection]) -> ResolvedAddress {
     match classify_address(addr) {
         AddressKind::DICOMweb => resolve_dicomweb(addr, saved),
         AddressKind::Dimse => resolve_dimse(addr, saved),
+        AddressKind::FileSystem if addr.starts_with("dicomfile://") => resolve_dicomfile(addr, saved),
         AddressKind::FileSystem => resolve_filesystem(addr, saved),
     }
 }
@@ -453,6 +454,17 @@ fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
             cfg.use_tls = use_tls;
             Connection::Dimse(cfg)
         });
+    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
+}
+
+fn resolve_dicomfile(addr: &str, saved: &[Connection]) -> ResolvedAddress {
+    let stripped = addr.strip_prefix("dicomfile://").unwrap_or(addr);
+    let (base, nav_path) = split_base_and_navigation(stripped);
+    let connection = saved
+        .iter()
+        .find(|c| c.address() == base)
+        .cloned()
+        .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(base)));
     ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
 }
 
