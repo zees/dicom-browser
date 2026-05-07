@@ -19,7 +19,7 @@ const PRIMITIVE_VRS: &[&str] = &[
     "UN", "UR", "US", "UT", "UV",
 ];
 
-const VALUE_PREVIEW_MAX_CHARS: usize = 30;
+const VALUE_PREVIEW_MAX_CHARS: usize = 100;
 
 // VRs whose values must match specific formats for validation
 #[allow(dead_code)]
