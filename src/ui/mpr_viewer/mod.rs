@@ -507,27 +507,24 @@ impl MprViewer {
     fn show_building(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
         let half_h = (avail.height() / 2.0).max(1.0);
-        let left_w = (avail.width() / 2.0).max(1.0);
-        let right_w = (avail.width() - left_w).max(1.0);
-        let mut side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
-        side_w = side_w.min((right_w - 120.0).max(120.0));
-        let content_w = (right_w - side_w).max(1.0);
+        let side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
 
-        let axial_rect = Rect::from_min_size(avail.min, Vec2::new(left_w, half_h));
+        let axial_rect = Rect::from_min_size(avail.min, Vec2::new(col_w, half_h));
         let coronal_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w, 0.0),
-            Vec2::new(content_w, half_h),
+            avail.min + Vec2::new(col_w, 0.0),
+            Vec2::new(col_w, half_h),
         );
         let sagittal_rect = Rect::from_min_size(
             avail.min + Vec2::new(0.0, half_h),
-            Vec2::new(left_w, half_h),
+            Vec2::new(col_w, half_h),
         );
         let info_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w, half_h),
-            Vec2::new(content_w, half_h),
+            avail.min + Vec2::new(col_w, half_h),
+            Vec2::new(col_w, half_h),
         );
         let side_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w + content_w, 0.0),
+            avail.min + Vec2::new(col_w * 2.0, 0.0),
             Vec2::new(side_w, avail.height()),
         );
 
@@ -671,23 +668,20 @@ impl MprViewer {
         //
         let avail = ui.available_rect_before_wrap();
         let half_h = (avail.height() / 2.0).max(1.0);
-        let left_w = (avail.width() / 2.0).max(1.0);
-        let right_w = (avail.width() - left_w).max(1.0);
-        let mut side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
-        side_w = side_w.min((right_w - 120.0).max(120.0));
-        let content_w = (right_w - side_w).max(1.0);
+        let side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
 
         let vp_rects = [
-            Rect::from_min_size(avail.min, Vec2::new(left_w, half_h)),
-            Rect::from_min_size(avail.min + Vec2::new(left_w, 0.0), Vec2::new(content_w, half_h)),
-            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(left_w, half_h)),
+            Rect::from_min_size(avail.min, Vec2::new(col_w, half_h)),
+            Rect::from_min_size(avail.min + Vec2::new(col_w, 0.0), Vec2::new(col_w, half_h)),
+            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(col_w, half_h)),
         ];
         let info_content_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w, half_h),
-            Vec2::new(content_w, half_h),
+            avail.min + Vec2::new(col_w, half_h),
+            Vec2::new(col_w, half_h),
         );
         let info_side_rect = Rect::from_min_size(
-            avail.min + Vec2::new(left_w + content_w, 0.0),
+            avail.min + Vec2::new(col_w * 2.0, 0.0),
             Vec2::new(side_w, avail.height()),
         );
 
