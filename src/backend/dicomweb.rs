@@ -107,14 +107,26 @@ impl DicomwebBackend {
 
 /// Test reachability of a DICOMWeb endpoint.
 ///
-/// Tries `GET {base}/health` first; if that returns 4xx/5xx or fails,
-/// falls back to a `HEAD` request to the base URL.
+/// Tries `OPTIONS` first (PS3.18 §8.9), then `GET {base}/health`, then `HEAD`
+/// on the base URL as a last resort.
 /// Returns `Ok(description)` or `Err(message)`.
 pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
     let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
 
-    // Try a known health path first.
+    // 1. Try OPTIONS on the base URL (DICOMweb capabilities probe).
+    if let Ok(resp) = client
+        .request(reqwest::Method::OPTIONS, base)
+        .header("Accept", "application/dicom+json")
+        .send()
+    {
+        let status = resp.status().as_u16();
+        if status < 500 {
+            return Ok(format!("OPTIONS -> HTTP {status}"));
+        }
+    }
+
+    // 2. Try a known health path.
     let health_url = format!("{base}/health");
     if let Ok(resp) = client.get(&health_url).send() {
         if resp.status().is_success() {
@@ -122,7 +134,7 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
         }
     }
 
-    // Fall back to HEAD on the base URL.
+    // 3. Fall back to HEAD on the base URL.
     match client.head(base).send() {
         Ok(resp) if resp.status().as_u16() < 500 => {
             Ok(format!("HEAD -> HTTP {}", resp.status().as_u16()))
