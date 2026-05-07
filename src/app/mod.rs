@@ -112,6 +112,9 @@ pub struct DicomBrowserApp {
     // RT Bundle viewer state. Populated when the user triggers "View RT Data".
     rt_bundle_state: Option<RtBundleState>,
 
+    // Standalone MLC leaf position viewer dialog.
+    mlc_viewer_dialog: Option<crate::ui::mlc_view::MlcViewerDialog>,
+
     // Recent open items (local files now; URL-backed items later).
     recent_items: Option<RecentItemsStore>,
     recent_items_error: Option<String>,
@@ -211,6 +214,7 @@ impl DicomBrowserApp {
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
             rt_bundle_state: None,
+            mlc_viewer_dialog: None,
             recent_items,
             recent_items_error,
             show_recent_items_dialog: false,
@@ -495,6 +499,13 @@ impl eframe::App for DicomBrowserApp {
 
         if self.show_recent_items_dialog {
             self.show_recent_items_window(ui.ctx());
+        }
+
+        if let Some(dlg) = self.mlc_viewer_dialog.as_mut() {
+            dlg.show(ui.ctx());
+            if !dlg.open {
+                self.mlc_viewer_dialog = None;
+            }
         }
 
         self.show_tls_cert_prompt(ui.ctx());

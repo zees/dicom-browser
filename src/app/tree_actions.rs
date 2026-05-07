@@ -227,6 +227,31 @@ impl DicomBrowserApp {
                 TreeAction::ViewRegistration(pi, si, ri, ii) => {
                     self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
                 }
+                TreeAction::ViewMlcLeaves { pi, si, ri, ii } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient  = &self.patients[pi];
+                    let study    = &patient.studies[si];
+                    let series   = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
+                        study.study_instance_uid.clone(),
+                        series.series_instance_uid.clone(),
+                        instance.sop_instance_uid.clone(),
+                        instance.sop_class_uid.clone(),
+                    );
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let tx  = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        super::rtplan_worker::load_rtplan_for_mlc_dialog(
+                            backend, study_uid, series_uid, sop_uid, sop_class_uid, tx, ctx,
+                        );
+                    });
+                    self.status = "Loading MLC leaves…".to_owned();
+                }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
                     if self.backend.is_none() {
                         self.status = "No active backend".to_owned();

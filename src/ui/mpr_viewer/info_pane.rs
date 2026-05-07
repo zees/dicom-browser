@@ -750,23 +750,7 @@ fn render_mlc_view(
     let to_screen = move |u_mm: f32, v_mm: f32| -> Pos2 {
         Pos2::new(cx + u_mm * scale, cy - v_mm * scale)
     };
-    let from_screen = move |pos: Pos2| -> (f32, f32) {
-        ((pos.x - cx) / scale, -(pos.y - cy) / scale)
-    };
-    // BLD → beam-frame transform: un-rotate the collimator angle so that the
-    // MLC leaves and jaws appear tilted by the BLD angle against the anatomy.
-    //   u_beam = u_bld * cos(c) - v_bld * sin(c)
-    //   v_beam = u_bld * sin(c) + v_bld * cos(c)
-    let to_screen_bld = move |u_bld: f32, v_bld: f32| -> Pos2 {
-        to_screen(u_bld * cos_c - v_bld * sin_c, u_bld * sin_c + v_bld * cos_c)
-    };
-    // Beam → BLD transform for hover hit-testing against leaf BLD positions.
     let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-    let hover_uv  = hover_pos.map(from_screen);
-    let hover_uv_bld = hover_uv.map(|(hu, hv)| (
-        hu * cos_c + hv * sin_c,
-        -hu * sin_c + hv * cos_c,
-    ));
 
     // ── Structure contours: beam-plane cross-section from voxel volume ───────
     // Sample the 3-D occupancy mask on a 2-D grid in the beam's isocenter
@@ -794,157 +778,12 @@ fn render_mlc_view(
         }
     }
 
-    // ── Jaws ─────────────────────────────────────────────────────────────────
-    if let (Some(jx), Some(jy)) = (jaws_x, jaws_y) {
-        painter.add(egui::epaint::PathShape::closed_line(
-            vec![
-                to_screen_bld(jx[0], jy[0]),
-                to_screen_bld(jx[1], jy[0]),
-                to_screen_bld(jx[1], jy[1]),
-                to_screen_bld(jx[0], jy[1]),
-            ],
-            Stroke::new(2.0, Color32::from_rgb(255, 200, 80)),
-        ));
-    }
-
-    // ── MLC leaves ────────────────────────────────────────────────────────────
-    let mut hovered_tooltip: Option<(Pos2, String)> = None;
-
-    if let (Some(mlc), Some(positions)) = (mlc_def.as_ref(), mlc_positions.as_ref()) {
-        let pairs   = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
-        let is_mlcy = mlc.device_type == "MLCY";
-
-        let leaf_fill         = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
-        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
-        let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
-        // Leaves are drawn as short gradient meshes near the aperture tip only.
-        // Beyond grad_len from the tip there is no mesh, so the background shows through.
-        let grad_len = 25.0_f32;
-
-        for leaf_idx in 0..pairs {
-            let bank_b_idx = leaf_idx + pairs;
-            if bank_b_idx >= positions.len()
-                || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len()
-            {
-                break;
-            }
-
-            let b0    = mlc.leaf_boundaries_mm[leaf_idx];
-            let b1    = mlc.leaf_boundaries_mm[leaf_idx + 1];
-            let pos_a = positions[leaf_idx];
-            let pos_b = positions[bank_b_idx];
-
-            // Hover detection in BLD (u, v) space (hover_uv is beam-frame,
-            // so convert to BLD frame for hit-testing against leaf positions).
-            let hovered_a = hover_uv_bld
-                .map(|(hu, hv)| {
-                    if is_mlcy { hu >= b0 && hu <= b1 && hv <= pos_a }
-                    else        { hv >= b0 && hv <= b1 && hu <= pos_a }
-                })
-                .unwrap_or(false);
-            let hovered_b = hover_uv_bld
-                .map(|(hu, hv)| {
-                    if is_mlcy { hu >= b0 && hu <= b1 && hv >= pos_b }
-                    else        { hv >= b0 && hv <= b1 && hu >= pos_b }
-                })
-                .unwrap_or(false);
-
-            // Bank A: gradient mesh — transparent at far end, opaque at aperture tip.
-            {
-                let fill = if hovered_a { leaf_fill_hovered } else { leaf_fill };
-                let (ax0, ay0, ax1, ay1) = if is_mlcy { (b0, pos_a - grad_len, b1, pos_a) }
-                                            else        { (pos_a - grad_len, b0, pos_a, b1) };
-                let (c00, c10, c01, c11) = if is_mlcy {
-                    (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
-                } else {
-                    (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
-                };
-                let mut m = egui::Mesh::default();
-                m.colored_vertex(to_screen_bld(ax0, ay0), c00);
-                m.colored_vertex(to_screen_bld(ax1, ay0), c10);
-                m.colored_vertex(to_screen_bld(ax0, ay1), c01);
-                m.colored_vertex(to_screen_bld(ax1, ay1), c11);
-                m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                painter.add(egui::Shape::Mesh(Arc::new(m)));
-                if hovered_a {
-                    let (e0, e1) = if is_mlcy { ((b0, pos_a), (b1, pos_a)) }
-                                   else        { ((pos_a, b0), (pos_a, b1)) };
-                    painter.line_segment(
-                        [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                        leaf_stroke_hovered,
-                    );
-                }
-            }
-
-            // Bank B: gradient mesh — opaque at aperture tip, transparent at far end.
-            {
-                let fill = if hovered_b { leaf_fill_hovered } else { leaf_fill };
-                let (bx0, by0, bx1, by1) = if is_mlcy { (b0, pos_b, b1, pos_b + grad_len) }
-                                             else        { (pos_b, b0, pos_b + grad_len, b1) };
-                let (c00, c10, c01, c11) = if is_mlcy {
-                    (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
-                } else {
-                    (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
-                };
-                let mut m = egui::Mesh::default();
-                m.colored_vertex(to_screen_bld(bx0, by0), c00);
-                m.colored_vertex(to_screen_bld(bx1, by0), c10);
-                m.colored_vertex(to_screen_bld(bx0, by1), c01);
-                m.colored_vertex(to_screen_bld(bx1, by1), c11);
-                m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                painter.add(egui::Shape::Mesh(Arc::new(m)));
-                if hovered_b {
-                    let (e0, e1) = if is_mlcy { ((b0, pos_b), (b1, pos_b)) }
-                                   else        { ((pos_b, b0), (pos_b, b1)) };
-                    painter.line_segment(
-                        [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                        leaf_stroke_hovered,
-                    );
-                }
-            }
-
-            if hovered_a && hovered_tooltip.is_none() {
-                if let Some(pos) = hover_pos {
-                    hovered_tooltip = Some((
-                        pos,
-                        format!("Leaf {} Bank A: {:.1} mm", leaf_idx + 1, pos_a),
-                    ));
-                }
-            } else if hovered_b && hovered_tooltip.is_none() {
-                if let Some(pos) = hover_pos {
-                    hovered_tooltip = Some((
-                        pos,
-                        format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
-                    ));
-                }
-            }
-        }
-
-    }
-
-    // ── Isocenter crosshair ──────────────────────────────────────────────────
-    {
-        let iso_s  = to_screen(0.0, 0.0);
-        let arm_px = rect.width().min(rect.height()) * 0.06;
-        let gap_px = 7.0_f32;
-        let ch     = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
-        painter.line_segment(
-            [Pos2::new(iso_s.x - arm_px, iso_s.y), Pos2::new(iso_s.x - gap_px, iso_s.y)],
-            ch,
-        );
-        painter.line_segment(
-            [Pos2::new(iso_s.x + gap_px, iso_s.y), Pos2::new(iso_s.x + arm_px, iso_s.y)],
-            ch,
-        );
-        painter.line_segment(
-            [Pos2::new(iso_s.x, iso_s.y - arm_px), Pos2::new(iso_s.x, iso_s.y - gap_px)],
-            ch,
-        );
-        painter.line_segment(
-            [Pos2::new(iso_s.x, iso_s.y + gap_px), Pos2::new(iso_s.x, iso_s.y + arm_px)],
-            ch,
-        );
-    }
+    let hovered_tooltip = crate::ui::mlc_view::paint_mlc_aperture(
+        &painter, rect, hover_pos,
+        jaws_x, jaws_y,
+        mlc_def.as_ref(), mlc_positions.as_deref(),
+        cos_c, sin_c, scale,
+    );
 
     // ── Info overlay (top-left) ───────────────────────────────────────────────
     painter.text(

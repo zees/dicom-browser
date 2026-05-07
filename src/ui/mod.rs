@@ -1,4 +1,5 @@
 pub mod address_bar;
+pub mod mlc_view;
 pub mod attribute_renderers;
 pub mod connection_settings_dialog;
 pub mod attribute_editor;

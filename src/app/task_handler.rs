@@ -274,6 +274,12 @@ impl DicomBrowserApp {
                     }
                     self.status = "RT plan ready".to_owned();
                 }
+                TaskResult::RtPlanForMlcDialog { plan } => {
+                    self.mlc_viewer_dialog = Some(
+                        crate::ui::mlc_view::MlcViewerDialog::new(plan),
+                    );
+                    self.status = "MLC viewer ready".to_owned();
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)

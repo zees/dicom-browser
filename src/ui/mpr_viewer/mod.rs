@@ -910,7 +910,10 @@ impl MprViewer {
             if !avail.contains(hover_pos) {
                 return 0.0;
             }
-            if self.active_info_pane == InfoPaneKind::Bev && info_content_rect.contains(hover_pos) {
+            if (self.active_info_pane == InfoPaneKind::Bev
+                || self.active_info_pane == InfoPaneKind::MlcView)
+                && info_content_rect.contains(hover_pos)
+            {
                 return 0.0;
             }
             i.events
