@@ -600,10 +600,39 @@ fn render_mlc_view(
         ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
         return;
     };
-    if viewer.rt_plan.is_none() {
+    let Some(rt_plan) = viewer.rt_plan.as_ref() else {
         ui.label(RichText::new("No RT Plan.").small().italics().color(TEXT_SECONDARY));
         return;
+    };
+
+    // ── Beam selector ─────────────────────────────────────────────────────────
+    let beam_choices: Vec<(usize, String)> = rt_plan.beams.iter().enumerate()
+        .map(|(i, b)| {
+            let label = if b.name.is_empty() {
+                format!("Beam {}", b.number)
+            } else {
+                format!("{} ({})", b.name, b.number)
+            };
+            (i, label)
+        })
+        .collect();
+    if !beam_choices.is_empty() {
+        let selected = viewer.bev_state.active_beam.min(beam_choices.len().saturating_sub(1));
+        let sel_label = beam_choices.get(selected).map(|(_, l)| l.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("mlc_beam_sel")
+                .selected_text(sel_label)
+                .show_ui(ui, |ui| {
+                    for (idx, label) in &beam_choices {
+                        if ui.selectable_label(viewer.bev_state.active_beam == *idx, label).clicked() {
+                            viewer.set_active_beam(*idx);
+                        }
+                    }
+                });
+        });
+        ui.add_space(2.0);
     }
+
     let Some(beam) = viewer.active_beam().cloned() else {
         ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
         return;
@@ -638,9 +667,6 @@ fn render_mlc_view(
     let mlc_zoom = viewer.bev_state.mlc_view_zoom;
     let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
 
-    // Snapshot projection vectors (Copy types).
-    let right = projection.right;
-    let up    = projection.up;
     // iso_center_mm is in absolute patient LPS space.  Structure masks store
     // coordinates shifted by vol.origin (origin-relative), so we must subtract
     // vol.origin before sampling the occupancy lattice.
@@ -649,11 +675,20 @@ fn render_mlc_view(
         let a = projection.iso_center_mm;
         [a[0] - vol_origin[0], a[1] - vol_origin[1], a[2] - vol_origin[2]]
     };
+    // Pre-collimation beam-frame axes: anatomy is sampled in this frame so
+    // structures appear in their natural orientation.  The BLD field aperture
+    // (leaves / jaws) is then drawn rotated by the collimator angle so the
+    // 45° BLD rotation is visually obvious.
+    let right_beam = projection.right_beam;
+    let up_beam    = projection.up_beam;
+    let coll_deg   = projection.collimator_angle_deg;
+    let coll_rad   = coll_deg.to_radians();
+    let cos_c      = coll_rad.cos();
+    let sin_c      = coll_rad.sin();
 
     // Snapshot beam/CP info for the overlay label.
     let cp_count    = beam.control_points.len();
     let gantry_deg  = cp.gantry_angle_deg;
-    let coll_deg    = cp.collimator_angle_deg;
     let support_deg = cp.patient_support_angle_deg;
     let mlc_def     = beam.mlc.clone();
     let mlc_positions = cp.mlc_leaf_positions_mm.clone();
@@ -683,6 +718,20 @@ fn render_mlc_view(
     let from_screen = move |pos: Pos2| -> (f32, f32) {
         ((pos.x - cx) / scale, -(pos.y - cy) / scale)
     };
+    // BLD → beam-frame transform: un-rotate the collimator angle so that the
+    // MLC leaves and jaws appear tilted by the BLD angle against the anatomy.
+    //   u_beam = u_bld * cos(c) - v_bld * sin(c)
+    //   v_beam = u_bld * sin(c) + v_bld * cos(c)
+    let to_screen_bld = move |u_bld: f32, v_bld: f32| -> Pos2 {
+        to_screen(u_bld * cos_c - v_bld * sin_c, u_bld * sin_c + v_bld * cos_c)
+    };
+    // Beam → BLD transform for hover hit-testing against leaf BLD positions.
+    let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let hover_uv  = hover_pos.map(from_screen);
+    let hover_uv_bld = hover_uv.map(|(hu, hv)| (
+        hu * cos_c + hv * sin_c,
+        -hu * sin_c + hv * cos_c,
+    ));
 
     // ── Structure contours: beam-plane cross-section from voxel volume ───────
     // Sample the 3-D occupancy mask on a 2-D grid in the beam's isocenter
@@ -701,7 +750,7 @@ fn render_mlc_view(
             continue;
         };
         for (a, b) in structure_cache::beam_plane_boundary_segments(
-            occupancy, iso, right, up, 3.0, view_extent,
+            occupancy, iso, right_beam, up_beam, 3.0, view_extent,
         ) {
             painter.line_segment(
                 [to_screen(a[0], a[1]), to_screen(b[0], b[1])],
@@ -714,18 +763,16 @@ fn render_mlc_view(
     if let (Some(jx), Some(jy)) = (jaws_x, jaws_y) {
         painter.add(egui::epaint::PathShape::closed_line(
             vec![
-                to_screen(jx[0], jy[0]),
-                to_screen(jx[1], jy[0]),
-                to_screen(jx[1], jy[1]),
-                to_screen(jx[0], jy[1]),
+                to_screen_bld(jx[0], jy[0]),
+                to_screen_bld(jx[1], jy[0]),
+                to_screen_bld(jx[1], jy[1]),
+                to_screen_bld(jx[0], jy[1]),
             ],
             Stroke::new(2.0, Color32::from_rgb(255, 200, 80)),
         ));
     }
 
     // ── MLC leaves ────────────────────────────────────────────────────────────
-    let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-    let hover_uv  = hover_pos.map(from_screen);
     let mut hovered_tooltip: Option<(Pos2, String)> = None;
 
     if let (Some(mlc), Some(positions)) = (mlc_def.as_ref(), mlc_positions.as_ref()) {
@@ -751,14 +798,15 @@ fn render_mlc_view(
             let pos_a = positions[leaf_idx];
             let pos_b = positions[bank_b_idx];
 
-            // Hover detection in beam (u, v) space.
-            let hovered_a = hover_uv
+            // Hover detection in BLD (u, v) space (hover_uv is beam-frame,
+            // so convert to BLD frame for hit-testing against leaf positions).
+            let hovered_a = hover_uv_bld
                 .map(|(hu, hv)| {
                     if is_mlcy { hu >= b0 && hu <= b1 && hv <= pos_a }
                     else        { hv >= b0 && hv <= b1 && hu <= pos_a }
                 })
                 .unwrap_or(false);
-            let hovered_b = hover_uv
+            let hovered_b = hover_uv_bld
                 .map(|(hu, hv)| {
                     if is_mlcy { hu >= b0 && hu <= b1 && hv >= pos_b }
                     else        { hv >= b0 && hv <= b1 && hu >= pos_b }
@@ -770,8 +818,8 @@ fn render_mlc_view(
                                         else        { (-far, b0, pos_a, b1) };
             painter.add(egui::epaint::PathShape::convex_polygon(
                 vec![
-                    to_screen(ax0, ay0), to_screen(ax1, ay0),
-                    to_screen(ax1, ay1), to_screen(ax0, ay1),
+                    to_screen_bld(ax0, ay0), to_screen_bld(ax1, ay0),
+                    to_screen_bld(ax1, ay1), to_screen_bld(ax0, ay1),
                 ],
                 if hovered_a { leaf_fill_hovered } else { leaf_fill },
                 if hovered_a { leaf_stroke_hovered } else { leaf_stroke },
@@ -782,8 +830,8 @@ fn render_mlc_view(
                                         else        { (pos_b, b0, far, b1) };
             painter.add(egui::epaint::PathShape::convex_polygon(
                 vec![
-                    to_screen(bx0, by0), to_screen(bx1, by0),
-                    to_screen(bx1, by1), to_screen(bx0, by1),
+                    to_screen_bld(bx0, by0), to_screen_bld(bx1, by0),
+                    to_screen_bld(bx1, by1), to_screen_bld(bx0, by1),
                 ],
                 if hovered_b { leaf_fill_hovered } else { leaf_fill },
                 if hovered_b { leaf_stroke_hovered } else { leaf_stroke },

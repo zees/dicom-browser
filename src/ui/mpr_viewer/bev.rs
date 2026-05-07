@@ -6,8 +6,15 @@ use super::geometry::{add3, cross3, dot3, normalize3, scale3};
 
 pub(super) struct BevProjection {
     pub(super) iso_center_mm: [f32; 3],
+    /// BLD-frame axes (collimator-rotated).  Used by the BEV renderer and for
+    /// anything that wants BLD coordinates.
     pub(super) right: [f32; 3],
     pub(super) up: [f32; 3],
+    /// Pre-collimation beam-frame axes.  Used by the MLC view to show anatomy
+    /// in the natural beam orientation while the field aperture is rotated.
+    pub(super) right_beam: [f32; 3],
+    pub(super) up_beam: [f32; 3],
+    pub(super) collimator_angle_deg: f32,
     pub(super) beam_dir: [f32; 3],
     pub(super) extent_mm: f32,
     pub(super) depth_half_mm: f32,
@@ -38,12 +45,12 @@ pub(super) fn compute_bev_projection(
     } else {
         [1.0, 0.0, 0.0]
     };
-    let right = normalize3(cross3(base_up, beam_dir));
-    let up = normalize3(cross3(beam_dir, right));
+    let right_beam = normalize3(cross3(base_up, beam_dir));
+    let up_beam = normalize3(cross3(beam_dir, right_beam));
 
     let collimator_rad = control_point.collimator_angle_deg.to_radians();
-    let right = rotate_about_axis(right, beam_dir, collimator_rad);
-    let up = rotate_about_axis(up, beam_dir, collimator_rad);
+    let right = rotate_about_axis(right_beam, beam_dir, collimator_rad);
+    let up = rotate_about_axis(up_beam, beam_dir, collimator_rad);
 
     let mut extent_mm = 0.0_f32;
     let mut depth_half_mm = 0.0_f32;
@@ -64,6 +71,9 @@ pub(super) fn compute_bev_projection(
         iso_center_mm,
         right,
         up,
+        right_beam,
+        up_beam,
+        collimator_angle_deg: control_point.collimator_angle_deg,
         beam_dir,
         extent_mm: extent_override.unwrap_or(computed_extent_mm),
         depth_half_mm: (depth_half_mm * 1.05).max(100.0),
