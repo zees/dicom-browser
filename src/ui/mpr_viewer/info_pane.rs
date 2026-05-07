@@ -641,7 +641,14 @@ fn render_mlc_view(
     // Snapshot projection vectors (Copy types).
     let right = projection.right;
     let up    = projection.up;
-    let iso   = projection.iso_center_mm;
+    // iso_center_mm is in absolute patient LPS space.  Structure masks store
+    // coordinates shifted by vol.origin (origin-relative), so we must subtract
+    // vol.origin before sampling the occupancy lattice.
+    let vol_origin = vol.origin;
+    let iso = {
+        let a = projection.iso_center_mm;
+        [a[0] - vol_origin[0], a[1] - vol_origin[1], a[2] - vol_origin[2]]
+    };
 
     // Snapshot beam/CP info for the overlay label.
     let cp_count    = beam.control_points.len();
