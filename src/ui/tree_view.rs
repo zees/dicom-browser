@@ -162,6 +162,21 @@ pub enum TreeAction {
     /// User selected "View RT Data" on a Patient or Study node.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
     ViewRtData { pi: usize, si: Option<usize> },
+    /// User chose "Create DicomLocator" – generate a shareable UID-based URI for this scope.
+    CreateDicomLocator {
+        pi: usize,
+        si: usize,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
+    /// User chose "Create FileLocator" – copy the actual file:// path of this instance.
+    /// Only emitted when the active backend is a filesystem backend.
+    CreateFileLocator {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +346,16 @@ pub fn show_tree(
                                     });
                                     ui.close();
                                 }
+                                ui.separator();
+                                if ui.button("Create DicomLocator").clicked() {
+                                    actions.push(TreeAction::CreateDicomLocator {
+                                        pi,
+                                        si,
+                                        ri: None,
+                                        ii: None,
+                                    });
+                                    ui.close();
+                                }
                             });
 
                             let mut will_open = state.studies_open[pi][si];
@@ -408,6 +433,16 @@ pub fn show_tree(
                                             actions.push(TreeAction::OpenTransMove {
                                                 pi,
                                                 si: Some(si),
+                                                ri: Some(ri),
+                                                ii: None,
+                                            });
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Create DicomLocator").clicked() {
+                                            actions.push(TreeAction::CreateDicomLocator {
+                                                pi,
+                                                si,
                                                 ri: Some(ri),
                                                 ii: None,
                                             });
@@ -556,6 +591,24 @@ pub fn show_tree(
                                                         }
                                                     }
                                                 });
+                                            }
+                                            ui.separator();
+                                            if ui.button("Create DicomLocator").clicked() {
+                                                actions.push(TreeAction::CreateDicomLocator {
+                                                    pi,
+                                                    si,
+                                                    ri: Some(ri),
+                                                    ii: Some(ii),
+                                                });
+                                                ui.close();
+                                            }
+                                            if has_ref_backend {
+                                                if ui.button("Create FileLocator").clicked() {
+                                                    actions.push(TreeAction::CreateFileLocator {
+                                                        pi, si, ri, ii,
+                                                    });
+                                                    ui.close();
+                                                }
                                             }
                                         });
                                         if resp.clicked() {
