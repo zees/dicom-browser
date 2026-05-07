@@ -510,13 +510,16 @@ fn render_markers(
     spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
+    use super::MarkerKind;
+
     if viewer.markers.is_empty() {
         ui.label(RichText::new("No markers placed.").small().italics().color(TEXT_SECONDARY));
         return;
     }
 
     let show_dose_col = viewer.markers.iter().any(|marker| marker.dose_gy.is_some());
-    let ncols = if show_dose_col { 6 } else { 5 };
+    // cols: X mm | Y mm | Z mm | HU | [Gy] | Description | View | ×
+    let ncols = if show_dose_col { 8 } else { 7 };
 
     egui::Grid::new("marker_header")
         .num_columns(ncols)
@@ -528,14 +531,23 @@ fn render_markers(
             if show_dose_col {
                 ui.label(RichText::new("Gy").color(TEXT_SECONDARY).small());
             }
-            ui.label(RichText::new("").small());
+            ui.label(RichText::new("Description").color(TEXT_SECONDARY).small());
+            ui.label(RichText::new("").small()); // View
+            ui.label(RichText::new("").small()); // ×
             ui.end_row();
         });
 
-    let marker_data: Vec<(f32, f32, f32, f32, Option<f32>)> = viewer
+    let marker_data: Vec<(f32, f32, f32, f32, Option<f32>, String, bool)> = viewer
         .markers
         .iter()
-        .map(|marker| (marker.x_mm, marker.y_mm, marker.z_mm, marker.hu, marker.dose_gy))
+        .map(|m| {
+            let desc = match &m.kind {
+                MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
+                MarkerKind::UserDefined  => "user-defined".to_owned(),
+            };
+            let deletable = matches!(m.kind, MarkerKind::UserDefined);
+            (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
+        })
         .collect();
 
     let mut to_delete: Option<usize> = None;
@@ -545,7 +557,7 @@ fn render_markers(
         .spacing([4.0, 2.0])
         .striped(true)
         .show(ui, |ui| {
-            for (i, (x, y, z, hu, dose)) in marker_data.iter().enumerate() {
+            for (i, (x, y, z, hu, dose, desc, deletable)) in marker_data.iter().enumerate() {
                 let responses = [
                     ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
                     ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
@@ -559,8 +571,16 @@ fn render_markers(
                     };
                     ui.label(RichText::new(dose_text).small());
                 }
-                if ui.small_button("×").clicked() {
-                    to_delete = Some(i);
+                ui.label(RichText::new(desc.as_str()).small().color(TEXT_MUTED));
+                if ui.small_button("View").clicked() {
+                    to_jump = Some(i);
+                }
+                if *deletable {
+                    if ui.small_button("×").clicked() {
+                        to_delete = Some(i);
+                    }
+                } else {
+                    ui.label(RichText::new("").small());
                 }
                 if responses.iter().any(|response| response.double_clicked()) {
                     to_jump = Some(i);
@@ -576,7 +596,7 @@ fn render_markers(
     if let Some(i) = to_jump {
         if let Some((nz, ny, nx)) = vol_dims {
             let (dz, dy, dx) = spacing;
-            let (x, y, z, _, _) = marker_data[i];
+            let (x, y, z, _, _, _, _) = marker_data[i];
             if dx > 0.0 && dy > 0.0 && dz > 0.0 {
                 viewer.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
                 viewer.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);

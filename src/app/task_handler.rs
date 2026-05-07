@@ -261,7 +261,7 @@ impl DicomBrowserApp {
                 TaskResult::DoseOverlayReady { tab_idx, overlay } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.overlays.push(*overlay);
+                            viewer.push_overlay(*overlay);
                         }
                     }
                     self.status = "Dose overlay ready".to_owned();
