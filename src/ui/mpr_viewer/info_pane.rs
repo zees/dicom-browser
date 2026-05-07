@@ -595,6 +595,7 @@ fn render_mlc_view(
     _dirty: &mut PaneDirtyFlags,
 ) {
     use super::bev;
+    use super::geometry;
 
     let Some(vol) = viewer.volume.as_ref().map(Arc::clone) else {
         ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
@@ -639,9 +640,10 @@ fn render_mlc_view(
     let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
 
     // Snapshot projection vectors (Copy types).
-    let right = projection.right;
-    let up    = projection.up;
-    let iso   = projection.iso_center_mm;
+    let right    = projection.right;
+    let up       = projection.up;
+    let beam_dir = projection.beam_dir;
+    let iso      = projection.iso_center_mm;
 
     // Snapshot beam/CP info for the overlay label.
     let cp_count    = beam.control_points.len();
@@ -677,30 +679,58 @@ fn render_mlc_view(
         ((pos.x - cx) / scale, -(pos.y - cy) / scale)
     };
 
-    // ── Structure contours: beam-plane cross-section from voxel volume ───────
-    // Sample the 3-D occupancy mask (the same volumes used in the MPR viewer)
-    // on a 2-D grid in the beam's isocenter plane.  This produces a single
-    // clean cross-section outline instead of stacked CT-slice polylines.
+    // ── Structure contours: beam-plane cross-section ─────────────────────────
+    // Primary path: sample the 3-D occupancy mask on a 2-D grid in the beam's
+    // isocenter plane — one clean outline instead of stacked CT-slice rings.
+    // Fallback: nearest-depth polyline projection while the mask is building.
     for (si, structure) in viewer.structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
-        let Some(occupancy) = viewer.structure_masks
+        let stroke = Stroke::new(1.5, structure.color);
+
+        let mask_segments = viewer.structure_masks
             .as_ref()
             .and_then(|m| m.per_structure.get(si))
             .and_then(|o| o.as_ref())
-        else {
-            continue; // mask still building — structure will appear once ready
-        };
+            .map(|occ| structure_cache::beam_plane_boundary_segments(
+                occ, iso, right, up, 3.0, view_extent,
+            ));
 
-        let segments = structure_cache::beam_plane_boundary_segments(
-            occupancy, iso, right, up, 3.0, view_extent,
-        );
-        for (a, b) in segments {
-            painter.line_segment(
-                [to_screen(a[0], a[1]), to_screen(b[0], b[1])],
-                Stroke::new(1.5, structure.color),
-            );
+        if let Some(segs) = mask_segments {
+            if !segs.is_empty() {
+                for (a, b) in segs {
+                    painter.line_segment([to_screen(a[0], a[1]), to_screen(b[0], b[1])], stroke);
+                }
+                continue;
+            }
+        }
+
+        // Fallback: nearest-depth polyline projection.
+        let contours_with_depth: Vec<(f32, usize)> = structure
+            .contours.iter().enumerate()
+            .filter(|(_, c)| c.len() >= 2)
+            .map(|(idx, c)| {
+                let n = c.len() as f32;
+                let sum = c.iter().fold([0.0f32; 3], |a, p| [a[0]+p[0], a[1]+p[1], a[2]+p[2]]);
+                let centroid = [sum[0]/n, sum[1]/n, sum[2]/n];
+                let rel = [centroid[0]-iso[0], centroid[1]-iso[1], centroid[2]-iso[2]];
+                (geometry::dot3(rel, beam_dir).abs(), idx)
+            })
+            .collect();
+        let Some(&(min_depth, _)) = contours_with_depth.iter()
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        else { continue; };
+        for (depth, idx) in &contours_with_depth {
+            if *depth > min_depth + 2.5 { continue; }
+            let contour = &structure.contours[*idx];
+            let pts: Vec<Pos2> = contour.iter().map(|p| {
+                let rel = [p[0]-iso[0], p[1]-iso[1], p[2]-iso[2]];
+                to_screen(geometry::dot3(rel, right), geometry::dot3(rel, up))
+            }).collect();
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i+1) % pts.len()]], stroke);
+            }
         }
     }
 
