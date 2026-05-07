@@ -114,6 +114,8 @@ pub enum TreeAction {
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
+    /// User selected "View MLC Leaves" on an RTPLAN instance.
+    ViewMlcLeaves { pi: usize, si: usize, ri: usize, ii: usize },
     /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
     ViewRtStructureSetFromBundle {
         pi: usize,
@@ -490,6 +492,13 @@ pub fn show_tree(
                                             if crate::backend::is_rtstruct(&series.modality) {
                                                 if ui.button("View RT Structure Set").clicked() {
                                                     actions.push(TreeAction::ViewRtStructureSet(pi, si, ri, ii));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if crate::backend::is_rtplan(&series.modality) {
+                                                if ui.button("View MLC Leaves").clicked() {
+                                                    actions.push(TreeAction::ViewMlcLeaves { pi, si, ri, ii });
                                                     ui.close();
                                                 }
                                                 ui.separator();

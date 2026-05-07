@@ -121,6 +121,10 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         plan: RtPlan,
     },
+    /// Parsed RT Plan for the standalone MLC viewer dialog (no tab needed).
+    RtPlanForMlcDialog {
+        plan: RtPlan,
+    },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {
         sop_uid: String,

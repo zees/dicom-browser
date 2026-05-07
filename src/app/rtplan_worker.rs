@@ -65,6 +65,29 @@ pub(super) fn load_rtplan_into_mpr(
     ctx.request_repaint();
 }
 
+pub(super) fn load_rtplan_for_mlc_dialog(
+    backend: Arc<dyn DicomBackend>,
+    study_uid: String,
+    series_uid: String,
+    sop_uid: String,
+    sop_class_uid: String,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let Some(plan) = parse_rtplan(&obj) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let _ = tx.send(TaskResult::RtPlanForMlcDialog { plan });
+    ctx.request_repaint();
+}
+
 fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let plan_label = prim_str(obj, TAG_RT_PLAN_LABEL);
     let plan_name = prim_str(obj, TAG_RT_PLAN_NAME);
