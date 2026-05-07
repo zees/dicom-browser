@@ -173,10 +173,6 @@ impl DicomBrowserApp {
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
         self.address_bar.search.clear();
-        if !self.address_bar.history.iter().any(|c| c.address() == path_text) {
-            self.address_bar.history.insert(0, crate::backend::default_connection_for_address(&path_text));
-            self.address_bar.history.truncate(20);
-        }
 
         self.connect_to_address();
     }
