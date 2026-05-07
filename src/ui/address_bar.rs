@@ -156,12 +156,6 @@ impl AddressBar {
 
         if confirmed && !self.editing.is_empty() {
             self.current = self.editing.clone();
-            if should_persist_in_server_history(&self.current)
-                && !self.history.iter().any(|c| c.address() == self.current)
-            {
-                self.history.insert(0, default_connection_for_address(&self.current));
-                self.history.truncate(20);
-            }
         }
 
         if self.settings_dialog.show(ui.ctx(), &mut self.history) {

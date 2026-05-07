@@ -10,6 +10,8 @@ use crate::config;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecentItemKind {
     LocalFile,
+    LocalFolder,
+    ServerAddress,
     DicomwebUrl,
 }
 
@@ -17,6 +19,8 @@ impl RecentItemKind {
     fn as_str(self) -> &'static str {
         match self {
             RecentItemKind::LocalFile => "local_file",
+            RecentItemKind::LocalFolder => "local_folder",
+            RecentItemKind::ServerAddress => "server_address",
             RecentItemKind::DicomwebUrl => "dicomweb_url",
         }
     }
@@ -24,6 +28,8 @@ impl RecentItemKind {
     fn from_str(value: &str) -> Option<Self> {
         match value {
             "local_file" => Some(RecentItemKind::LocalFile),
+            "local_folder" => Some(RecentItemKind::LocalFolder),
+            "server_address" => Some(RecentItemKind::ServerAddress),
             "dicomweb_url" => Some(RecentItemKind::DicomwebUrl),
             _ => None,
         }
@@ -92,13 +98,15 @@ pub(super) struct RecentItem {
 
 impl RecentItem {
     pub fn local_path(&self) -> Option<PathBuf> {
-        (self.kind == RecentItemKind::LocalFile).then(|| PathBuf::from(&self.locator))
+        matches!(self.kind, RecentItemKind::LocalFile | RecentItemKind::LocalFolder)
+            .then(|| PathBuf::from(&self.locator))
     }
 
     pub fn exists(&self) -> bool {
         match self.kind {
             RecentItemKind::LocalFile => Path::new(&self.locator).is_file(),
-            RecentItemKind::DicomwebUrl => true,
+            RecentItemKind::LocalFolder => Path::new(&self.locator).is_dir(),
+            RecentItemKind::ServerAddress | RecentItemKind::DicomwebUrl => true,
         }
     }
 
@@ -191,6 +199,24 @@ impl RecentItemsStore {
         let metadata = metadata.unwrap_or(&fallback);
         let locator = path.to_string_lossy().into_owned();
         self.upsert_item(&locator, RecentItemKind::LocalFile, metadata)
+    }
+
+    pub fn record_local_folder(&mut self, path: &Path) -> Result<(), String> {
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let metadata = RecentItemMetadata { display_name, ..RecentItemMetadata::default() };
+        let locator = path.to_string_lossy().into_owned();
+        self.upsert_item(&locator, RecentItemKind::LocalFolder, &metadata)
+    }
+
+    pub fn record_server_address(&mut self, address: &str) -> Result<(), String> {
+        let metadata = RecentItemMetadata {
+            display_name: address.to_owned(),
+            ..RecentItemMetadata::default()
+        };
+        self.upsert_item(address, RecentItemKind::ServerAddress, &metadata)
     }
 
     pub fn query(&self, search: &str, limit: usize) -> Result<Vec<RecentItem>, String> {

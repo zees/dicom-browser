@@ -147,11 +147,6 @@ impl DicomBrowserApp {
             if !input.is_empty() {
                 address_bar.current = input.to_owned();
                 address_bar.editing = input.to_owned();
-                if !address_bar.history.iter().any(|c| c.address() == input) {
-                    let conn = crate::backend::default_connection_for_address(input);
-                    address_bar.history.insert(0, conn);
-                    address_bar.history.truncate(20);
-                }
             }
         }
         let patients = Vec::new();
@@ -949,10 +944,15 @@ impl DicomBrowserApp {
 
     fn open_recent_item(&mut self, item: RecentItem) {
         match item.kind {
-            recent_items::RecentItemKind::LocalFile => {
+            recent_items::RecentItemKind::LocalFile | recent_items::RecentItemKind::LocalFolder => {
                 if let Some(path) = item.local_path() {
                     self.process_local_paths(vec![path]);
                 }
+            }
+            recent_items::RecentItemKind::ServerAddress => {
+                self.address_bar.current = item.locator.clone();
+                self.address_bar.editing = item.locator.clone();
+                self.connect_to_address();
             }
             recent_items::RecentItemKind::DicomwebUrl => {
                 self.status = "Reopening DICOMWeb recent items is not implemented yet.".to_owned();

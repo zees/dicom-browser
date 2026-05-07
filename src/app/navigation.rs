@@ -13,6 +13,7 @@ use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{TreeSelection, TreeViewState};
 
 use super::DicomBrowserApp;
+use super::recent_items::RecentItemKind;
 use super::types::{
     DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
     TaskResult, ViewerTab,
@@ -50,6 +51,10 @@ impl DicomBrowserApp {
 
         self.reference_backend = None;
         self.instance_refs.clear();
+        let recent_kind = match &resolved.connection {
+            Connection::Dimse(_) | Connection::DicomWeb(_) => RecentItemKind::ServerAddress,
+            Connection::FileSystem(_) => RecentItemKind::LocalFolder,
+        };
         self.backend = match resolved.connection {
             Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
             Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
@@ -60,6 +65,12 @@ impl DicomBrowserApp {
                 Some(fs as Arc<dyn DicomBackend>)
             }
         };
+        if let Some(store) = self.recent_items.as_mut() {
+            let _ = match recent_kind {
+                RecentItemKind::LocalFolder => store.record_local_folder(std::path::Path::new(&addr)),
+                _ => store.record_server_address(&addr),
+            };
+        }
 
         match resolved.target {
             NavigationTarget::BrowseRoot | NavigationTarget::LocalBrowse { .. } => {}
