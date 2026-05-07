@@ -4,6 +4,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 
 use super::{format_dicom_date, format_patient_name, MprViewer};
 use super::types::{InfoPaneKind, PaneDirtyFlags};
+use super::structure_cache;
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -594,7 +595,6 @@ fn render_mlc_view(
     _dirty: &mut PaneDirtyFlags,
 ) {
     use super::bev;
-    use super::geometry::dot3;
 
     let Some(vol) = viewer.volume.as_ref().map(Arc::clone) else {
         ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
@@ -639,10 +639,9 @@ fn render_mlc_view(
     let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
 
     // Snapshot projection vectors (Copy types).
-    let right     = projection.right;
-    let up        = projection.up;
-    let beam_dir  = projection.beam_dir;
-    let iso       = projection.iso_center_mm;
+    let right = projection.right;
+    let up    = projection.up;
+    let iso   = projection.iso_center_mm;
 
     // Snapshot beam/CP info for the overlay label.
     let cp_count    = beam.control_points.len();
@@ -678,63 +677,30 @@ fn render_mlc_view(
         ((pos.x - cx) / scale, -(pos.y - cy) / scale)
     };
 
-    // ── Structure contours at the isocenter plane ─────────────────────────────
-    // For each visible structure, show only the contour(s) whose plane is
-    // closest to the isocenter along the beam direction (i.e. the beam's
-    // isocenter plane cross-section, not a full orthographic projection of
-    // all depth slices).
-    for structure in &viewer.structures {
+    // ── Structure contours: beam-plane cross-section from voxel volume ───────
+    // Sample the 3-D occupancy mask (the same volumes used in the MPR viewer)
+    // on a 2-D grid in the beam's isocenter plane.  This produces a single
+    // clean cross-section outline instead of stacked CT-slice polylines.
+    for (si, structure) in viewer.structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
-        let color = structure.color;
-
-        // Compute the signed depth of each contour's centroid along beam_dir.
-        let contours_with_depth: Vec<(f32, usize)> = structure
-            .contours
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.len() >= 2)
-            .map(|(idx, c)| {
-                let n = c.len() as f32;
-                let centroid = c.iter().fold([0.0f32; 3], |acc, p| {
-                    [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]]
-                });
-                let centroid = [centroid[0] / n, centroid[1] / n, centroid[2] / n];
-                let rel = [centroid[0] - iso[0], centroid[1] - iso[1], centroid[2] - iso[2]];
-                let depth = dot3(rel, beam_dir).abs();
-                (depth, idx)
-            })
-            .collect();
-
-        // Find the minimum distance to the isocenter plane.
-        let Some(&(min_depth, _)) = contours_with_depth
-            .iter()
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        let Some(occupancy) = viewer.structure_masks
+            .as_ref()
+            .and_then(|m| m.per_structure.get(si))
+            .and_then(|o| o.as_ref())
         else {
-            continue;
+            continue; // mask still building — structure will appear once ready
         };
 
-        // Draw all contours within 2.5 mm of the nearest depth level.
-        let threshold = min_depth + 2.5;
-        for (depth, idx) in &contours_with_depth {
-            if *depth > threshold {
-                continue;
-            }
-            let contour = &structure.contours[*idx];
-            let pts: Vec<Pos2> = contour
-                .iter()
-                .map(|p| {
-                    let rel = [p[0] - iso[0], p[1] - iso[1], p[2] - iso[2]];
-                    to_screen(dot3(rel, right), dot3(rel, up))
-                })
-                .collect();
-            for i in 0..pts.len() {
-                painter.line_segment(
-                    [pts[i], pts[(i + 1) % pts.len()]],
-                    Stroke::new(1.5, color),
-                );
-            }
+        let segments = structure_cache::beam_plane_boundary_segments(
+            occupancy, iso, right, up, 3.0, view_extent,
+        );
+        for (a, b) in segments {
+            painter.line_segment(
+                [to_screen(a[0], a[1]), to_screen(b[0], b[1])],
+                Stroke::new(1.5, structure.color),
+            );
         }
     }
 

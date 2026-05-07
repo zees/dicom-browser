@@ -1232,3 +1232,88 @@ pub(super) fn structure_z_range_mm(structure: &RtStructure) -> Option<(f32, f32)
         None
     }
 }
+
+/// Sample the 3D occupancy mask on the beam's isocenter plane and return
+/// boundary segments in beam (u, v) mm coordinates (u along `right`, v along
+/// `up`, zero at `iso`).
+///
+/// `step` is the 2-D sampling grid resolution in mm; `extent` is the
+/// half-width of the sampled square.  The function is fast enough to call
+/// each frame for a handful of structures at typical field sizes.
+pub(super) fn beam_plane_boundary_segments(
+    occupancy: &StructureOccupancy,
+    iso: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    step: f32,
+    extent: f32,
+) -> Vec<([f32; 2], [f32; 2])> {
+    if step <= 0.0 || extent <= 0.0 {
+        return Vec::new();
+    }
+    let n = ((2.0 * extent / step).ceil() as usize + 1).max(2);
+    let half = step * (n as f32 - 1.0) * 0.5;
+    let mut plane_mask = vec![0u8; n * n];
+
+    for vi in 0..n {
+        let v = -half + vi as f32 * step;
+        for ui in 0..n {
+            let u = -half + ui as f32 * step;
+            let px = iso[0] + u * right[0] + v * up[0];
+            let py = iso[1] + u * right[1] + v * up[1];
+            let pz = iso[2] + u * right[2] + v * up[2];
+            if sample_occupancy_at_patient_mm(occupancy, [px, py, pz]) {
+                plane_mask[vi * n + ui] = 1;
+            }
+        }
+    }
+
+    extract_boundary_segments_from_plane_mask(&plane_mask, n, n, step, step, -half, -half)
+}
+
+fn sample_occupancy_at_patient_mm(occupancy: &StructureOccupancy, p: [f32; 3]) -> bool {
+    match occupancy.lattice {
+        OccupancyLattice::Target(lattice) => {
+            let (nz, ny, nx) = lattice.dims;
+            let (dz, dy, dx) = lattice.spacing;
+            if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+                return false;
+            }
+            let xi = (p[0] / dx).round();
+            let yi = (p[1] / dy).round();
+            let zi = (p[2] / dz).round();
+            if xi < 0.0 || yi < 0.0 || zi < 0.0 {
+                return false;
+            }
+            let (xu, yu, zu) = (xi as usize, yi as usize, zi as usize);
+            if zu >= nz || yu >= ny || xu >= nx {
+                return false;
+            }
+            occupancy.filled_cells[zu * ny * nx + yu * nx + xu] != 0
+        }
+        OccupancyLattice::Native(nl, shape) => {
+            let iop = nl.image_orientation;
+            let ipp = nl.image_position;
+            let (ps_row, ps_col) = nl.pixel_spacing;
+            let ss = nl.slice_spacing;
+            if ps_row <= 0.0 || ps_col <= 0.0 || ss <= 0.0 {
+                return false;
+            }
+            let row_dir = normalize3([iop[0], iop[1], iop[2]]);
+            let col_dir = normalize3([iop[3], iop[4], iop[5]]);
+            let normal = normalize3(cross3(row_dir, col_dir));
+            let offset = [p[0] - ipp[0], p[1] - ipp[1], p[2] - ipp[2]];
+            let uu = (dot3(offset, col_dir) / ps_col).round() as i64 - shape.col_start as i64;
+            let vv = (dot3(offset, row_dir) / ps_row).round() as i64 - shape.row_start as i64;
+            let sl = (dot3(offset, normal) / ss).round() as i64 - shape.slice_start as i64;
+            if uu < 0 || vv < 0 || sl < 0 {
+                return false;
+            }
+            let (c, r, s) = (uu as usize, vv as usize, sl as usize);
+            if s >= shape.slices || r >= shape.rows || c >= shape.cols {
+                return false;
+            }
+            occupancy.filled_cells[s * shape.rows * shape.cols + r * shape.cols + c] != 0
+        }
+    }
+}
