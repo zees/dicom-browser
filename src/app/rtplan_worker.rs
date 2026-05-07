@@ -40,6 +40,7 @@ struct ControlPointState {
     mlc_leaf_positions_mm: Option<Vec<f32>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtplan_into_mpr(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
@@ -81,7 +82,7 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let beams: Vec<RtPlanBeam> = beam_seq
         .items()
         .iter()
-        .filter_map(|item| parse_beam(item))
+        .filter_map(parse_beam)
         .collect();
 
     Some(RtPlan { label, beams })
@@ -95,7 +96,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
                 let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
                 let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
-                if device_type.starts_with("MLC") && !boundaries.is_empty() && boundaries.len() >= pair_count as usize + 1 {
+                if device_type.starts_with("MLC") && !boundaries.is_empty() && boundaries.len() > pair_count as usize {
                     mlc_definition = Some(RtMlcDefinition {
                         device_type,
                         leaf_boundaries_mm: boundaries,

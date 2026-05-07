@@ -335,7 +335,7 @@ pub(super) fn run_rt_bundle_worker(
                 // Try matching to an existing bundle: plan UID first, then RTSTRUCT UID.
                 let matched = if let Some(plan_uid) = &referenced_plan_uid {
                     if let Some(bundle) = bundles.iter_mut().find(|b| {
-                        b.plan.as_ref().map_or(false, |p| &p.sop_uid == plan_uid)
+                        b.plan.as_ref().is_some_and(|p| &p.sop_uid == plan_uid)
                     }) {
                         bundle.doses.push(dose.clone());
                         bundle.label = compute_label(
@@ -354,7 +354,7 @@ pub(super) fn run_rt_bundle_worker(
                 if !matched {
                     let matched_by_ss = if let Some(ss_uid) = &referenced_rtstruct_uid {
                         if let Some(bundle) = bundles.iter_mut().find(|b| {
-                            b.structure_set.as_ref().map_or(false, |s| &s.sop_uid == ss_uid)
+                            b.structure_set.as_ref().is_some_and(|s| &s.sop_uid == ss_uid)
                         }) {
                             bundle.doses.push(dose.clone());
                             bundle.label = compute_label(
@@ -382,7 +382,7 @@ pub(super) fn run_rt_bundle_worker(
                                     .cloned()
                                     .or_else(|| fetch_rtstruct(backend.as_ref(), uid, &lookup))
                             });
-                        let label = compute_label(None, &[dose.clone()], ss_info.as_ref());
+                        let label = compute_label(None, std::slice::from_ref(&dose), ss_info.as_ref());
                         bundles.push(RtBundle {
                             label,
                             plan: None,

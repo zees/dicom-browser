@@ -202,6 +202,7 @@ impl TreeViewState {
 // ---------------------------------------------------------------------------
 
 /// Returns the list of actions the caller should handle (lazy loads + instance activation).
+#[allow(clippy::too_many_arguments)]
 pub fn show_tree(
     ui: &mut Ui,
     patients: &[Patient],

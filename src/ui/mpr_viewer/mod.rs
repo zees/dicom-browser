@@ -31,6 +31,8 @@ use structure_cache::{
     estimate_structure_voxel_volume, structure_z_range_mm,
 };
 
+type PrepareForBuildResult = (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>, Option<[f32; 6]>);
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -243,7 +245,7 @@ impl MprViewer {
     /// Returns `(frames, order_keys, spacing_mm, iop)`. The caller is responsible for
     /// sorting, building the `ImageVolume`, and handing it back via
     /// [`apply_volume`].
-    pub fn prepare_for_build(&mut self) -> (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>, Option<[f32; 6]>) {
+    pub fn prepare_for_build(&mut self) -> PrepareForBuildResult {
         self.building = true;
         (
             std::mem::take(&mut self.frames),

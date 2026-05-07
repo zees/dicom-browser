@@ -46,6 +46,7 @@ fn map_plane_mm_to_screen(
 ///
 /// Falls back to direct geometric contour intersection while the occupancy
 /// cache is still building.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_structure_overlays(
     painter: &egui::Painter,
     structures: &[RtStructure],
@@ -153,6 +154,7 @@ fn _structure_max_normal_span_mm(structure: &RtStructure, normal: [f32; 3]) -> f
     max_span
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_cached_occupancy_boundary(
     painter: &egui::Painter,
     occupancy: &StructureOccupancy,
@@ -903,15 +905,9 @@ fn derive_structure_native_lattice(
     };
 
     for resolved in resolved_contours.iter().skip(1) {
-        let Some(other_iop) = resolved.geometry.image_orientation else {
-            return None;
-        };
-        let Some(other_spacing) = resolved.geometry.pixel_spacing else {
-            return None;
-        };
-        let Some(other_slice_spacing) = resolved.geometry.slice_spacing else {
-            return None;
-        };
+        let other_iop = resolved.geometry.image_orientation?;
+        let other_spacing = resolved.geometry.pixel_spacing?;
+        let other_slice_spacing = resolved.geometry.slice_spacing?;
         if !approx_eq_iop(lattice.image_orientation, other_iop)
             || !approx_eq2(lattice.pixel_spacing, other_spacing)
             || (lattice.slice_spacing - other_slice_spacing).abs() > 1e-3

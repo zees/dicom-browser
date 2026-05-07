@@ -355,7 +355,9 @@ pub fn diagnose_connection_certificate(
         }
         config::Connection::Dimse(cfg) => {
             let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
-            if dimse_tls_enabled {
+            if dimse_tls_enabled
+                && (looks_like_certificate_error(error) || looks_like_tls_handshake_error(error))
+            {
                 diagnose_dimse_certificate(&cfg.address, cfg.tls_server_name.as_deref()).ok()
             } else {
                 None

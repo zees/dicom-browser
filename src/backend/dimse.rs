@@ -63,6 +63,17 @@ const CF_C_STORE_RSP: u16 = 0x8001;
 /// CommandDataSetType value indicating no dataset follows.
 const NO_DATASET: u16 = 0x0101;
 
+/// Build a `ClientAssociationOptions` pre-loaded with the calling AE title and,
+/// when configured, the JWT token for User Identity Negotiation (PS3.7 D.3.3.7 type 5).
+fn base_assoc_opts(config: &DimseConfig) -> ClientAssociationOptions<'_> {
+    let opts = ClientAssociationOptions::new()
+        .calling_ae_title(config.calling_ae_title.as_str());
+    match config.jwt_token.as_deref().filter(|t| !t.is_empty()) {
+        Some(token) => opts.jwt(token),
+        None => opts,
+    }
+}
+
 /// Apply a read timeout to `ClientAssociationOptions` only when `secs > 0`.
 /// Passing `Duration::ZERO` to `read_timeout` maps to
 /// `TcpStream::set_read_timeout(Some(Duration::ZERO))`, which the OS rejects.
@@ -76,7 +87,7 @@ fn with_read_timeout(opts: ClientAssociationOptions, secs: u64) -> ClientAssocia
 
 enum DimseClientAssociation {
     Plain(ClientAssociation<std::net::TcpStream>),
-    Tls(ClientAssociation<TlsStream>),
+    Tls(Box<ClientAssociation<TlsStream>>),
 }
 
 impl DimseClientAssociation {
@@ -154,7 +165,7 @@ fn establish_dimse_assoc(
             .server_name(&server_name)
             .establish_with_tls(&connect_address)
             .map_err(|e| BackendError(format!("{operation} association failed: {e}")))?;
-        Ok(DimseClientAssociation::Tls(assoc))
+        Ok(DimseClientAssociation::Tls(Box::new(assoc)))
     } else {
         let assoc = opts
             .establish_with(&connect_address)
@@ -193,6 +204,7 @@ pub struct DimseBackend {
     /// Resolved C-MOVE AET (Option unwrapped with fallback to calling AE title).
     move_aet: String,
     /// Resolved C-MOVE port (Option unwrapped with fallback).
+    #[allow(dead_code)]
     move_port: u16,
     /// Counting semaphore — limits concurrent associations to `config.max_associations`.
     assoc_sem: Arc<(Mutex<usize>, Condvar)>,
@@ -556,8 +568,7 @@ impl DimseBackend {
         let _permit = self.acquire_assoc_permit();
         let mut assoc = establish_dimse_assoc(
             with_read_timeout(
-            ClientAssociationOptions::new()
-                .calling_ae_title(self.config.calling_ae_title.as_str())
+            base_assoc_opts(&self.config)
                 .with_abstract_syntax(sop_class_uid)
                 .max_pdu_length(self.config.max_pdu_length)
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs)),
@@ -647,8 +658,7 @@ impl DimseBackend {
 
         // Propose Study Root C-GET + common storage SOP classes for sub-ops.
         let mut opts = with_read_timeout(
-            ClientAssociationOptions::new()
-                .calling_ae_title(self.config.calling_ae_title.as_str())
+            base_assoc_opts(&self.config)
                 .max_pdu_length(self.config.effective_transfer_pdu_length())
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                 .with_abstract_syntax(STUDY_ROOT_GET),
@@ -820,8 +830,7 @@ impl DimseBackend {
         let t_assoc_start = std::time::Instant::now();
 
         let mut opts = with_read_timeout(
-            ClientAssociationOptions::new()
-                .calling_ae_title(self.config.calling_ae_title.as_str())
+            base_assoc_opts(&self.config)
                 .max_pdu_length(self.config.effective_transfer_pdu_length())
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                 .with_abstract_syntax(STUDY_ROOT_GET),
@@ -1141,8 +1150,7 @@ impl DimseBackend {
 
             let mut assoc = establish_dimse_assoc(
                 with_read_timeout(
-                ClientAssociationOptions::new()
-                    .calling_ae_title(self.config.calling_ae_title.as_str())
+                base_assoc_opts(&self.config)
                     .max_pdu_length(self.config.max_pdu_length)
                     .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                     .with_abstract_syntax(STUDY_ROOT_MOVE),
@@ -1249,8 +1257,7 @@ impl DimseBackend {
         // Establish association, proposing the file's SOP class and transfer syntax.
         let mut assoc = establish_dimse_assoc(
             with_read_timeout(
-            ClientAssociationOptions::new()
-                .calling_ae_title(self.config.calling_ae_title.as_str())
+            base_assoc_opts(&self.config)
                 .max_pdu_length(self.config.max_pdu_length)
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                 .with_presentation_context(&sop_class_uid, vec![&file_ts_uid]),
@@ -1361,8 +1368,7 @@ impl DimseBackend {
 
         let mut assoc = establish_dimse_assoc(
             with_read_timeout(
-            ClientAssociationOptions::new()
-                .calling_ae_title(self.config.calling_ae_title.as_str())
+            base_assoc_opts(&self.config)
                 .max_pdu_length(self.config.max_pdu_length)
                 .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
                 .with_presentation_context(&sop_class_uid, vec![&file_ts_uid]),
@@ -1501,8 +1507,7 @@ const CF_C_ECHO_RSP: u16 = 0x8030;
 pub fn echo(config: &DimseConfig) -> Result<(), String> {
     let mut assoc = establish_dimse_assoc(
         with_read_timeout(
-            ClientAssociationOptions::new()
-                .calling_ae_title(config.calling_ae_title.as_str())
+            base_assoc_opts(config)
                 .with_abstract_syntax(uids::VERIFICATION)
                 .max_pdu_length(config.max_pdu_length)
                 .write_timeout(Duration::from_secs(config.connection_timeout_secs)),
@@ -1670,7 +1675,7 @@ fn encode_u16(v: u16) -> Vec<u8> {
 fn encode_ui(uid: &str) -> Vec<u8> {
     // UI padding is null (0x00).
     let bytes = uid.as_bytes();
-    if bytes.len() % 2 == 0 {
+    if bytes.len().is_multiple_of(2) {
         bytes.to_vec()
     } else {
         let mut v = bytes.to_vec();
@@ -1743,8 +1748,10 @@ fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool), BackendE
 
 // ── P-DATA helpers ───────────────────────────────────────────────────────────
 
+type PDataParts = (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>)>);
+
 /// Separate a list of `PDataValue`s into (command_bytes, data_bytes).
-fn split_command_data(pdvs: Vec<PDataValue>) -> (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>)>) {
+fn split_command_data(pdvs: Vec<PDataValue>) -> PDataParts {
     let mut cmd: Option<(u8, Vec<u8>)> = None;
     let mut dat: Option<(u8, Vec<u8>)> = None;
     for pdv in pdvs {

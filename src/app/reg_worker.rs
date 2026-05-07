@@ -22,6 +22,7 @@ use super::types::TaskResult;
 ///    so the task handler can kick off the primary series loading in parallel.
 /// 2. Loads and spatially sorts the secondary series in this thread.
 /// 3. Sends [`TaskResult::RegSecondaryVolumeReady`] when done.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_registration(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
@@ -71,6 +72,7 @@ struct RegSeqItem {
 // Main loading logic
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn do_load(
     backend: Arc<dyn DicomBackend>,
     study_uid: &str,
@@ -628,6 +630,7 @@ fn parse_reg_seq_item(
 // Helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::needless_range_loop)]
 fn is_identity(m: &[[f32; 4]; 4]) -> bool {
     let eps = 1e-4f32;
     for i in 0..4 {

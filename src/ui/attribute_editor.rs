@@ -44,14 +44,14 @@ fn validate_vr(vr: &str, value: &str) -> Option<String> {
         }
         "DS" => {
             if value.parse::<f64>().is_err() {
-                Some(format!("VR DS requires a decimal string"))
+                Some("VR DS requires a decimal string".to_string())
             } else {
                 None
             }
         }
         "IS" => {
             if value.parse::<i64>().is_err() {
-                Some(format!("VR IS requires an integer string"))
+                Some("VR IS requires an integer string".to_string())
             } else {
                 None
             }
@@ -172,6 +172,7 @@ struct AttributeDetailState {
 // Main dialog struct
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub struct AttributeEditorDialog {
     pub open: bool,
     /// Set when opened from a file path — enables save/edit.
@@ -212,29 +213,6 @@ pub struct AttributeEditorDialog {
     renderer_registry: RendererRegistry,
 }
 
-impl Default for AttributeEditorDialog {
-    fn default() -> Self {
-        Self {
-            open: false,
-            file: None,
-            view_tree: None,
-            view_title: None,
-            read_only: false,
-            selected_tag: None,
-            editing: None,
-            adding: false,
-            confirm_close: false,
-            status_msg: None,
-            search_text: String::new(),
-            search_matches: Vec::new(),
-            search_cursor: 0,
-            search_scroll_to: None,
-            rt_cache: RtCache::default(),
-            detail_dialog: None,
-            renderer_registry: RendererRegistry::new(),
-        }
-    }
-}
 
 impl AttributeEditorDialog {
     pub fn open_file(&mut self, path: impl AsRef<std::path::Path>) {
@@ -979,10 +957,10 @@ impl AttributeEditorDialog {
                         ui.label(RichText::new(&tag_str).monospace());
                         ui.end_row();
                         ui.strong("Keyword:");
-                        ui.label(&state.keyword.clone());
+                        ui.label(state.keyword.clone());
                         ui.end_row();
                         ui.strong("VR:");
-                        ui.label(RichText::new(&state.vr.clone()).monospace());
+                        ui.label(RichText::new(state.vr.clone()).monospace());
                         ui.end_row();
                         ui.strong("VM:");
                         ui.label(state.multiplicity.to_string());
@@ -1722,11 +1700,10 @@ fn toggle_expanded_by_visible_row(nodes: &mut Vec<AttrNode>, target_row: usize) 
                 return true;
             }
 
-            if node.expanded && !node.children.is_empty() {
-                if visit(&mut node.children, target_row, idx) {
+            if node.expanded && !node.children.is_empty()
+                && visit(&mut node.children, target_row, idx) {
                     return true;
                 }
-            }
         }
         false
     }
@@ -1833,8 +1810,10 @@ fn count_all_flat(nodes: &[AttrNode], counter: &mut usize) {
 // RT cache + data structs
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 enum RtCache {
     /// Not yet computed for the current file.
+    #[default]
     NotComputed,
     /// The file is not an RT Structure Set or RT Plan.
     NotRt,
@@ -1842,11 +1821,6 @@ enum RtCache {
     RtPlan(Vec<BeamRow>),
 }
 
-impl Default for RtCache {
-    fn default() -> Self {
-        Self::NotComputed
-    }
-}
 
 #[derive(Default)]
 struct RoiRow {
@@ -1900,7 +1874,7 @@ fn prim_val(nodes: &[AttrNode], group: u16, element: u16) -> Option<String> {
 /// Borrow the SequenceItem nodes of a Sequence without cloning their children.
 /// Returns a slice of SequenceItem AttrNodes; the actual item attributes are in
 /// `item_node.children`.
-fn seq_item_refs<'a>(nodes: &'a [AttrNode], group: u16, element: u16) -> &'a [AttrNode] {
+fn seq_item_refs(nodes: &[AttrNode], group: u16, element: u16) -> &[AttrNode] {
     let tag = dicom_core::Tag(group, element);
     nodes
         .iter()
@@ -1989,6 +1963,7 @@ fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
 }
 
 /// Build per-beam summary rows from an RT Plan tree (runs once at load).
+#[allow(clippy::field_reassign_with_default)]
 fn build_rtplan_rows(tree: &[AttrNode]) -> Vec<BeamRow> {
     let mut beams: Vec<BeamRow> = Vec::new();
     for item_node in seq_item_refs(tree, 0x300a, 0x00b0) {

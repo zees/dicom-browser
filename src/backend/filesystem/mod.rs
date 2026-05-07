@@ -421,11 +421,10 @@ impl DicomBackend for FilesystemBackend {
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         let dest_name = dicom_object::open_file(file_path)
             .ok()
-            .map(|obj| {
+            .and_then(|obj| {
                 let uid = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
                 if uid.is_empty() { None } else { Some(format!("{uid}.dcm")) }
             })
-            .flatten()
             .or_else(|| file_path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| format!("{}.dcm", Uuid::new_v4()));
 

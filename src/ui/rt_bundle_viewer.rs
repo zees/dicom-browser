@@ -155,17 +155,13 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
             rtstruct_sop_uid:      ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
         })
-    } else if let Some(ss) = &bundle.structure_set {
-        Some(TreeAction::ViewRtStructureSetFromBundle {
+    } else { bundle.structure_set.as_ref().map(|ss| TreeAction::ViewRtStructureSetFromBundle {
             pi,
             study_uid: ss.study_uid.clone(),
             series_uid: ss.series_uid.clone(),
             sop_uid: ss.sop_uid.clone(),
             sop_class_uid: ss.sop_class_uid.clone(),
-        })
-    } else {
-        None
-    };
+        }) };
 
     let id = ui.make_persistent_id(("rt_bundle", idx));
     let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);

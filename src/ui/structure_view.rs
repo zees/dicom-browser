@@ -154,11 +154,10 @@ fn show_query_attributes(
             let resp = ui.add(text_edit);
             let enter_pressed = resp.lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Search").clicked() || enter_pressed {
-                if !search.text.is_empty() {
+            if (ui.button("Search").clicked() || enter_pressed)
+                && !search.text.is_empty() {
                     search_triggered = true;
                 }
-            }
         });
 
         if search.running {

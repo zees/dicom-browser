@@ -6,6 +6,7 @@ use crate::backend::{AddressKind, classify_address, default_connection_for_addre
 use crate::config::Connection;
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 
+#[derive(Default)]
 pub struct AddressBar {
     pub current: String,
     pub history: Vec<Connection>,
@@ -16,18 +17,6 @@ pub struct AddressBar {
     settings_dialog: ConnectionSettingsDialog,
 }
 
-impl Default for AddressBar {
-    fn default() -> Self {
-        Self {
-            current: String::new(),
-            history: Vec::new(),
-            editing: String::new(),
-            search: String::new(),
-            settings_changed: false,
-            settings_dialog: ConnectionSettingsDialog::default(),
-        }
-    }
-}
 
 impl AddressBar {
     pub fn from_history(history: Vec<Connection>, last_address: String) -> Self {
@@ -71,6 +60,7 @@ impl AddressBar {
         self.settings_changed = false;
         let mut confirmed = false;
         let tls_state = self.current_tls_state();
+        let jwt_active = self.current_jwt_state();
 
         ui.horizontal(|ui| {
 
@@ -100,6 +90,10 @@ impl AddressBar {
                 };
                 let hover = format!("{} TLS is {}", label, state_text);
                 ui.label(RichText::new(icon)).on_hover_text(hover);
+            }
+
+            if jwt_active {
+                ui.label(RichText::new("🪪")).on_hover_text("JWT authentication enabled");
             }
 
             // History dropdown
@@ -175,6 +169,19 @@ impl AddressBar {
         }
 
         confirmed
+    }
+
+    fn current_jwt_state(&self) -> bool {
+        self.history.iter().find_map(|conn| {
+            if conn.address() != self.editing {
+                return None;
+            }
+            match conn {
+                Connection::Dimse(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
+                Connection::DicomWeb(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
+                _ => None,
+            }
+        }).unwrap_or(false)
     }
 
     fn current_tls_state(&self) -> Option<(bool, &'static str)> {

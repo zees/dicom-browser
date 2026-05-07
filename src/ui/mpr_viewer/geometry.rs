@@ -268,7 +268,7 @@ pub(super) fn push_unique_plane_point(points: &mut Vec<[f32; 2]>, point: [f32; 2
     points.push(point);
 }
 
-fn sort_polygon_points(points: &mut Vec<[f32; 2]>) {
+fn sort_polygon_points(points: &mut [[f32; 2]]) {
     if points.len() < 3 {
         return;
     }

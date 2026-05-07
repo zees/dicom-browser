@@ -645,7 +645,7 @@ fn render_bev_dummy(
     });
     ui.add_space(8.0);
 
-    let bev_side = ui.available_width().min(420.0).max(180.0);
+    let bev_side = ui.available_width().clamp(180.0, 420.0);
     viewer.ensure_bev_texture(ui.ctx(), bev_side.round() as usize);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(bev_side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);

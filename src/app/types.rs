@@ -129,7 +129,7 @@ pub(super) enum TaskResult {
     /// Two DICOM objects are ready to load into the diff viewer.
     DiffViewerReady {
         tab_idx: usize,
-        result: Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>,
+        result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
     },
     /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
     /// The primary series is loaded via the standard MPR pipeline; the secondary

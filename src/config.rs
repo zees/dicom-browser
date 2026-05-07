@@ -87,16 +87,15 @@ pub enum RetrieveMethod {
 /// How series pixel data is retrieved via DIMSE.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RetrieveMode {
     /// Single SERIES-level C-GET association.
+    #[default]
     SeriesGet,
     /// One IMAGE-level C-GET association per instance, run in parallel.
     ParallelInstanceGet,
 }
 
-impl Default for RetrieveMode {
-    fn default() -> Self { RetrieveMode::SeriesGet }
-}
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -123,11 +122,14 @@ pub struct DicomWebConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub address: String,
+    /// JWT token sent as `Authorization: Bearer <token>` on every HTTP request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
 }
 
 impl DicomWebConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        Self { name: None, address: address.into() }
+        Self { name: None, address: address.into(), jwt_token: None }
     }
 }
 
@@ -178,6 +180,11 @@ pub struct DimseConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_port: Option<u16>,
 
+    // --- Authentication ---
+    /// JWT token sent in the User Identity Negotiation (PS3.7 Annex D.3.3.7, IdentityType 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+
     // --- TLS ---
     #[serde(default)]
     pub use_tls: bool,
@@ -217,6 +224,7 @@ impl Default for DimseConfig {
             retrieve_mode: RetrieveMode::default(),
             move_aet: None,
             move_port: None,
+            jwt_token: None,
             use_tls: false,
             tls_server_name: None,
             calling_ae_title: "DICOM_BROWSER".to_owned(),
@@ -293,6 +301,7 @@ impl Connection {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct Config {
     #[serde(default)]
     pub connections: Vec<Connection>,
@@ -301,14 +310,6 @@ pub struct Config {
     pub last_connection_idx: Option<usize>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            connections: Vec::new(),
-            last_connection_idx: None,
-        }
-    }
-}
 
 impl Config {
     pub fn load_or_default() -> Self {

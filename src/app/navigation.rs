@@ -146,8 +146,7 @@ impl DicomBrowserApp {
         // The spinner in the tree area calls request_repaint() every frame, so
         // the channel will be drained promptly once the query result arrives.
         std::thread::spawn(move || {
-            let mut query = StudyQuery::default();
-            query.patient_name = search_value;
+            let query = StudyQuery { patient_name: search_value, ..StudyQuery::default() };
             let tx_progress = tx.clone();
             let result = backend.query_studies_with_progress(&query, &mut |processed, total, parsed| {
                 let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
