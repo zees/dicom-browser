@@ -83,8 +83,13 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
         egui::ScrollArea::vertical()
             .id_salt("rt_bundle_scroll")
             .show(ui, |ui| {
-                for (idx, bundle) in state.bundles.iter().enumerate() {
-                    show_bundle(ui, bundle, idx, phase2_pending, state.pi, actions);
+                let mut sorted_indices: Vec<usize> = (0..state.bundles.len()).collect();
+                sorted_indices.sort_by(|&a, &b| {
+                    state.bundles[a].label.to_ascii_lowercase()
+                        .cmp(&state.bundles[b].label.to_ascii_lowercase())
+                });
+                for idx in sorted_indices {
+                    show_bundle(ui, &state.bundles[idx], idx, phase2_pending, state.pi, actions);
                     ui.add_space(4.0);
                 }
 
