@@ -34,6 +34,7 @@ pub struct ResourceCapabilities {
     #[serde(rename = "QIDO-RS")] pub qido_rs: Option<ServiceCapabilities>,
     #[serde(rename = "WADO-RS")] pub wado_rs: Option<ServiceCapabilities>,
     #[serde(rename = "STOW-RS")] pub stow_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "SEND-RS")] pub send_rs: Option<ServiceCapabilities>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
