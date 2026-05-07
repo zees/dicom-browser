@@ -60,16 +60,16 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         render: render_registration_overlay,
     },
     InfoPanePlugin {
-        kind: InfoPaneKind::Bev,
-        label: "BEV",
-        is_visible: |_viewer| true,
-        render: render_bev_dummy,
-    },
-    InfoPanePlugin {
         kind: InfoPaneKind::MlcView,
         label: "MLC",
         is_visible: |viewer| viewer.rt_plan.is_some(),
         render: render_mlc_view,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::Bev,
+        label: "BEV",
+        is_visible: |_viewer| true,
+        render: render_bev_dummy,
     },
 ];
 
@@ -723,13 +723,18 @@ fn render_mlc_view(
     }
 
     // ── Beam-plane oblique MPR texture (background) ──────────────────────────
-    let side_px = rect.width().min(rect.height()) as usize;
-    viewer.ensure_beam_plane_texture(ui.ctx(), side_px, view_extent);
+    // Render at max(w,h) with a proportionally larger extent so the image fills
+    // the full rect rather than leaving dark strips beside a min-side square.
+    // The painter is already clipped to rect, so the oversize square is trimmed.
+    let min_side = rect.width().min(rect.height());
+    let max_side = rect.width().max(rect.height());
+    let tex_view_extent = view_extent * max_side / min_side;
+    let side_px = max_side as usize;
+    viewer.ensure_beam_plane_texture(ui.ctx(), side_px, tex_view_extent);
 
     painter.rect_filled(rect, 0.0, Color32::from_gray(8));
     if let Some(tex) = viewer.bev_state.beam_plane_tex.as_ref().map(|t| t.id()) {
-        let half = rect.width().min(rect.height()) * 0.5;
-        let tex_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(half * 2.0));
+        let tex_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(max_side));
         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         painter.image(tex, tex_rect, uv, Color32::WHITE);
     }
@@ -807,13 +812,14 @@ fn render_mlc_view(
 
     if let (Some(mlc), Some(positions)) = (mlc_def.as_ref(), mlc_positions.as_ref()) {
         let pairs   = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
-        let far     = view_extent * 2.5;
         let is_mlcy = mlc.device_type == "MLCY";
 
-        let leaf_fill         = Color32::from_rgba_unmultiplied(55, 55, 55, 200);
-        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(85, 110, 85, 230);
-        let leaf_stroke         = Stroke::new(0.8, Color32::from_gray(110));
-        let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(140, 220, 140));
+        let leaf_fill         = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
+        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
+        let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
+        // Leaves are drawn as short gradient meshes near the aperture tip only.
+        // Beyond grad_len from the tip there is no mesh, so the background shows through.
+        let grad_len = 25.0_f32;
 
         for leaf_idx in 0..pairs {
             let bank_b_idx = leaf_idx + pairs;
@@ -843,29 +849,59 @@ fn render_mlc_view(
                 })
                 .unwrap_or(false);
 
-            // Bank A: from -far to pos_a (in the leaf-motion direction).
-            let (ax0, ay0, ax1, ay1) = if is_mlcy { (b0, -far, b1, pos_a) }
-                                        else        { (-far, b0, pos_a, b1) };
-            painter.add(egui::epaint::PathShape::convex_polygon(
-                vec![
-                    to_screen_bld(ax0, ay0), to_screen_bld(ax1, ay0),
-                    to_screen_bld(ax1, ay1), to_screen_bld(ax0, ay1),
-                ],
-                if hovered_a { leaf_fill_hovered } else { leaf_fill },
-                if hovered_a { leaf_stroke_hovered } else { leaf_stroke },
-            ));
+            // Bank A: gradient mesh — transparent at far end, opaque at aperture tip.
+            {
+                let fill = if hovered_a { leaf_fill_hovered } else { leaf_fill };
+                let (ax0, ay0, ax1, ay1) = if is_mlcy { (b0, pos_a - grad_len, b1, pos_a) }
+                                            else        { (pos_a - grad_len, b0, pos_a, b1) };
+                let (c00, c10, c01, c11) = if is_mlcy {
+                    (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
+                } else {
+                    (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
+                };
+                let mut m = egui::Mesh::default();
+                m.colored_vertex(to_screen_bld(ax0, ay0), c00);
+                m.colored_vertex(to_screen_bld(ax1, ay0), c10);
+                m.colored_vertex(to_screen_bld(ax0, ay1), c01);
+                m.colored_vertex(to_screen_bld(ax1, ay1), c11);
+                m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                painter.add(egui::Shape::Mesh(Arc::new(m)));
+                if hovered_a {
+                    let (e0, e1) = if is_mlcy { ((b0, pos_a), (b1, pos_a)) }
+                                   else        { ((pos_a, b0), (pos_a, b1)) };
+                    painter.line_segment(
+                        [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                        leaf_stroke_hovered,
+                    );
+                }
+            }
 
-            // Bank B: from pos_b to +far.
-            let (bx0, by0, bx1, by1) = if is_mlcy { (b0, pos_b, b1, far) }
-                                        else        { (pos_b, b0, far, b1) };
-            painter.add(egui::epaint::PathShape::convex_polygon(
-                vec![
-                    to_screen_bld(bx0, by0), to_screen_bld(bx1, by0),
-                    to_screen_bld(bx1, by1), to_screen_bld(bx0, by1),
-                ],
-                if hovered_b { leaf_fill_hovered } else { leaf_fill },
-                if hovered_b { leaf_stroke_hovered } else { leaf_stroke },
-            ));
+            // Bank B: gradient mesh — opaque at aperture tip, transparent at far end.
+            {
+                let fill = if hovered_b { leaf_fill_hovered } else { leaf_fill };
+                let (bx0, by0, bx1, by1) = if is_mlcy { (b0, pos_b, b1, pos_b + grad_len) }
+                                             else        { (pos_b, b0, pos_b + grad_len, b1) };
+                let (c00, c10, c01, c11) = if is_mlcy {
+                    (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
+                } else {
+                    (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
+                };
+                let mut m = egui::Mesh::default();
+                m.colored_vertex(to_screen_bld(bx0, by0), c00);
+                m.colored_vertex(to_screen_bld(bx1, by0), c10);
+                m.colored_vertex(to_screen_bld(bx0, by1), c01);
+                m.colored_vertex(to_screen_bld(bx1, by1), c11);
+                m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                painter.add(egui::Shape::Mesh(Arc::new(m)));
+                if hovered_b {
+                    let (e0, e1) = if is_mlcy { ((b0, pos_b), (b1, pos_b)) }
+                                   else        { ((pos_b, b0), (pos_b, b1)) };
+                    painter.line_segment(
+                        [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                        leaf_stroke_hovered,
+                    );
+                }
+            }
 
             if hovered_a && hovered_tooltip.is_none() {
                 if let Some(pos) = hover_pos {
@@ -883,6 +919,7 @@ fn render_mlc_view(
                 }
             }
         }
+
     }
 
     // ── Isocenter crosshair ──────────────────────────────────────────────────
@@ -1152,8 +1189,8 @@ fn draw_bev_overlay(
 
     let jaw_x = cp.jaws_x_mm.unwrap_or([-extent_mm, extent_mm]);
     let jaw_y = cp.jaws_y_mm.unwrap_or([-extent_mm, extent_mm]);
-    let fill = Color32::from_rgba_unmultiplied(80, 220, 120, 32);
-    let stroke = Stroke::new(1.0, Color32::from_rgb(80, 220, 120));
+    let fill = Color32::from_rgba_unmultiplied(180, 140, 0, 32);
+    let stroke = Stroke::new(1.0, Color32::from_rgb(180, 140, 0));
 
     for leaf_idx in 0..pairs {
         let bank_b = leaf_idx + pairs;

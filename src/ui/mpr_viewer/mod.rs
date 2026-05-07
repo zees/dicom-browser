@@ -328,7 +328,7 @@ impl MprViewer {
         self.bev_state.reset();
         self.bev_state.window_center = self.window_center;
         self.bev_state.window_width = self.window_width;
-        self.active_info_pane = InfoPaneKind::Bev;
+        self.active_info_pane = InfoPaneKind::MlcView;
         self.refresh_isocenter_markers();
     }
 
