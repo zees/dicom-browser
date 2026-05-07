@@ -1,4 +1,6 @@
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use std::sync::Arc;
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::{format_dicom_date, format_patient_name, MprViewer};
 use super::types::{InfoPaneKind, PaneDirtyFlags};
@@ -61,6 +63,12 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         label: "BEV",
         is_visible: |_viewer| true,
         render: render_bev_dummy,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::MlcView,
+        label: "MLC",
+        is_visible: |viewer| viewer.rt_plan.is_some(),
+        render: render_mlc_view,
     },
 ];
 
@@ -148,6 +156,13 @@ pub(super) fn show_info_content(
     ensure_active_info_pane(viewer);
 
     let plugin = plugin_for(viewer.active_info_pane);
+
+    // MLC view fills the entire content area — skip the header and scroll wrapper.
+    if viewer.active_info_pane == InfoPaneKind::MlcView {
+        (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+        return;
+    }
+
     ui.vertical(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
         ui.horizontal(|ui| {
@@ -568,6 +583,330 @@ fn render_markers(
                 dirty.mark_all();
             }
         }
+    }
+}
+
+fn render_mlc_view(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    _vol_dims: Option<(usize, usize, usize)>,
+    _spacing: (f32, f32, f32),
+    _dirty: &mut PaneDirtyFlags,
+) {
+    use super::bev;
+    use super::geometry::dot3;
+
+    let Some(vol) = viewer.volume.as_ref().map(Arc::clone) else {
+        ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
+        return;
+    };
+    if viewer.rt_plan.is_none() {
+        ui.label(RichText::new("No RT Plan.").small().italics().color(TEXT_SECONDARY));
+        return;
+    }
+    let Some(beam) = viewer.active_beam().cloned() else {
+        ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
+        return;
+    };
+
+    let iop = viewer.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let cp_idx = viewer.bev_state.active_control_point
+        .min(beam.control_points.len().saturating_sub(1));
+    let cp = beam.control_points[cp_idx].clone();
+    let iso_center = bev::beam_reference_isocenter(&beam, &vol, iop);
+    let projection = bev::compute_bev_projection(&vol, iop, &cp, Some(iso_center), None);
+
+    // Jaws: use current CP, fall back to first CP that has the data.
+    let jaws_x = cp.jaws_x_mm
+        .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_x_mm));
+    let jaws_y = cp.jaws_y_mm
+        .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_y_mm));
+
+    // View extent driven by MLC boundaries and jaws.
+    let mlc_max = beam.mlc.as_ref()
+        .map(|m| m.leaf_boundaries_mm.iter().cloned().fold(0.0f32, |a, b| a.max(b.abs())))
+        .unwrap_or(100.0);
+    let jaw_max = [
+        jaws_x.map(|j| j[0].abs().max(j[1].abs())),
+        jaws_y.map(|j| j[0].abs().max(j[1].abs())),
+    ]
+    .iter()
+    .flatten()
+    .cloned()
+    .fold(0.0f32, f32::max);
+    let base_extent = mlc_max.max(jaw_max).max(50.0) * 1.15;
+    let mlc_zoom = viewer.bev_state.mlc_view_zoom;
+    let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
+    let rotation_deg = viewer.bev_state.mlc_view_rotation_deg;
+    let cos_r = rotation_deg.to_radians().cos();
+    let sin_r = rotation_deg.to_radians().sin();
+
+    // Snapshot projection vectors (Copy types).
+    let right = projection.right;
+    let up    = projection.up;
+    let iso   = projection.iso_center_mm;
+
+    // Snapshot beam/CP info for the overlay label.
+    let cp_count     = beam.control_points.len();
+    let gantry_deg   = cp.gantry_angle_deg;
+    let coll_deg     = cp.collimator_angle_deg;
+    let support_deg  = cp.patient_support_angle_deg;
+    let mlc_def      = beam.mlc.clone();
+    let mlc_positions = cp.mlc_leaf_positions_mm.clone();
+
+    // Allocate the full available content rect.
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+
+    painter.rect_filled(rect, 0.0, Color32::from_gray(8));
+
+    let scale = rect.width().min(rect.height()) / (2.0 * view_extent);
+    if scale <= 0.0 {
+        return;
+    }
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+
+    // Coordinate transforms between beam (u_mm, v_mm) and screen pixels.
+    let to_screen = move |u_mm: f32, v_mm: f32| -> Pos2 {
+        let u_rot = u_mm * cos_r - v_mm * sin_r;
+        let v_rot = u_mm * sin_r + v_mm * cos_r;
+        Pos2::new(cx + u_rot * scale, cy - v_rot * scale)
+    };
+    let from_screen = move |pos: Pos2| -> (f32, f32) {
+        let dx = (pos.x - cx) / scale;
+        let dy = -(pos.y - cy) / scale;
+        let u = dx * cos_r + dy * sin_r;
+        let v = -dx * sin_r + dy * cos_r;
+        (u, v)
+    };
+
+    // ── Structure contours projected onto the beam isocenter plane ──────────
+    for structure in &viewer.structures {
+        if !structure.visible {
+            continue;
+        }
+        let color = structure.color;
+        for contour in &structure.contours {
+            if contour.len() < 2 {
+                continue;
+            }
+            let pts: Vec<Pos2> = contour
+                .iter()
+                .map(|p| {
+                    let rel = [p[0] - iso[0], p[1] - iso[1], p[2] - iso[2]];
+                    to_screen(dot3(rel, right), dot3(rel, up))
+                })
+                .collect();
+            for i in 0..pts.len() {
+                painter.line_segment(
+                    [pts[i], pts[(i + 1) % pts.len()]],
+                    Stroke::new(1.0, color),
+                );
+            }
+        }
+    }
+
+    // ── Jaws ─────────────────────────────────────────────────────────────────
+    if let (Some(jx), Some(jy)) = (jaws_x, jaws_y) {
+        painter.add(egui::epaint::PathShape::closed_line(
+            vec![
+                to_screen(jx[0], jy[0]),
+                to_screen(jx[1], jy[0]),
+                to_screen(jx[1], jy[1]),
+                to_screen(jx[0], jy[1]),
+            ],
+            Stroke::new(2.0, Color32::from_rgb(255, 200, 80)),
+        ));
+    }
+
+    // ── MLC leaves ────────────────────────────────────────────────────────────
+    let hover_pos  = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let hover_uv   = hover_pos.map(from_screen);
+    let mut hovered_tooltip: Option<(Pos2, String)> = None;
+
+    if let (Some(mlc), Some(positions)) = (mlc_def.as_ref(), mlc_positions.as_ref()) {
+        let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
+        let far   = view_extent * 2.5;
+        let is_mlcy = mlc.device_type == "MLCY";
+
+        let leaf_fill         = Color32::from_rgba_unmultiplied(55, 55, 55, 200);
+        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(85, 110, 85, 230);
+        let leaf_stroke         = Stroke::new(0.8, Color32::from_gray(110));
+        let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(140, 220, 140));
+
+        for leaf_idx in 0..pairs {
+            let bank_b_idx = leaf_idx + pairs;
+            if bank_b_idx >= positions.len()
+                || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len()
+            {
+                break;
+            }
+
+            let b0    = mlc.leaf_boundaries_mm[leaf_idx];
+            let b1    = mlc.leaf_boundaries_mm[leaf_idx + 1];
+            let pos_a = positions[leaf_idx];
+            let pos_b = positions[bank_b_idx];
+
+            // Hover detection in beam (u, v) space.
+            let hovered_a = hover_uv
+                .map(|(hu, hv)| {
+                    if is_mlcy { hu >= b0 && hu <= b1 && hv <= pos_a }
+                    else        { hv >= b0 && hv <= b1 && hu <= pos_a }
+                })
+                .unwrap_or(false);
+            let hovered_b = hover_uv
+                .map(|(hu, hv)| {
+                    if is_mlcy { hu >= b0 && hu <= b1 && hv >= pos_b }
+                    else        { hv >= b0 && hv <= b1 && hu >= pos_b }
+                })
+                .unwrap_or(false);
+
+            // Bank A: from -far to pos_a (in the leaf-motion direction).
+            let (ax0, ay0, ax1, ay1) = if is_mlcy { (b0, -far, b1, pos_a) }
+                                        else        { (-far, b0, pos_a, b1) };
+            painter.add(egui::epaint::PathShape::convex_polygon(
+                vec![
+                    to_screen(ax0, ay0), to_screen(ax1, ay0),
+                    to_screen(ax1, ay1), to_screen(ax0, ay1),
+                ],
+                if hovered_a { leaf_fill_hovered } else { leaf_fill },
+                if hovered_a { leaf_stroke_hovered } else { leaf_stroke },
+            ));
+
+            // Bank B: from pos_b to +far.
+            let (bx0, by0, bx1, by1) = if is_mlcy { (b0, pos_b, b1, far) }
+                                        else        { (pos_b, b0, far, b1) };
+            painter.add(egui::epaint::PathShape::convex_polygon(
+                vec![
+                    to_screen(bx0, by0), to_screen(bx1, by0),
+                    to_screen(bx1, by1), to_screen(bx0, by1),
+                ],
+                if hovered_b { leaf_fill_hovered } else { leaf_fill },
+                if hovered_b { leaf_stroke_hovered } else { leaf_stroke },
+            ));
+
+            if hovered_a && hovered_tooltip.is_none() {
+                if let Some(pos) = hover_pos {
+                    hovered_tooltip = Some((
+                        pos,
+                        format!("Leaf {} Bank A: {:.1} mm", leaf_idx + 1, pos_a),
+                    ));
+                }
+            } else if hovered_b && hovered_tooltip.is_none() {
+                if let Some(pos) = hover_pos {
+                    hovered_tooltip = Some((
+                        pos,
+                        format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
+                    ));
+                }
+            }
+        }
+    }
+
+    // ── Isocenter crosshair ──────────────────────────────────────────────────
+    {
+        let iso_s   = to_screen(0.0, 0.0);
+        let arm_px  = rect.width().min(rect.height()) * 0.06;
+        let gap_px  = 7.0_f32;
+        let ch      = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
+        painter.line_segment(
+            [Pos2::new(iso_s.x - arm_px, iso_s.y), Pos2::new(iso_s.x - gap_px, iso_s.y)],
+            ch,
+        );
+        painter.line_segment(
+            [Pos2::new(iso_s.x + gap_px, iso_s.y), Pos2::new(iso_s.x + arm_px, iso_s.y)],
+            ch,
+        );
+        painter.line_segment(
+            [Pos2::new(iso_s.x, iso_s.y - arm_px), Pos2::new(iso_s.x, iso_s.y - gap_px)],
+            ch,
+        );
+        painter.line_segment(
+            [Pos2::new(iso_s.x, iso_s.y + gap_px), Pos2::new(iso_s.x, iso_s.y + arm_px)],
+            ch,
+        );
+    }
+
+    // ── Info overlay (top-left) ───────────────────────────────────────────────
+    painter.text(
+        rect.min + Vec2::new(6.0, 4.0),
+        Align2::LEFT_TOP,
+        format!(
+            "CP {}/{} | G:{:.1}° C:{:.1}° T:{:.1}°",
+            cp_idx + 1, cp_count, gantry_deg, coll_deg, support_deg
+        ),
+        FontId::monospace(10.0),
+        Color32::from_gray(170),
+    );
+    if rotation_deg.abs() > 0.1 {
+        painter.text(
+            rect.min + Vec2::new(6.0, 17.0),
+            Align2::LEFT_TOP,
+            format!("View rot: {:.1}°", rotation_deg),
+            FontId::monospace(10.0),
+            Color32::from_gray(140),
+        );
+    }
+
+    // ── Hover tooltip ─────────────────────────────────────────────────────────
+    if let Some((pos, text)) = hovered_tooltip {
+        let galley = painter.layout_no_wrap(
+            text,
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+        let tl = Pos2::new(
+            (pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
+            (pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
+        );
+        let bg = Rect::from_min_size(tl, galley.size() + Vec2::splat(6.0));
+        painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(20, 20, 20, 220));
+        painter.rect_stroke(
+            bg,
+            3.0,
+            Stroke::new(0.5, Color32::from_gray(90)),
+            egui::StrokeKind::Outside,
+        );
+        painter.galley(bg.min + Vec2::splat(3.0), galley, Color32::WHITE);
+    }
+
+    // ── Border ────────────────────────────────────────────────────────────────
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, TAB_STROKE),
+        egui::StrokeKind::Outside,
+    );
+
+    // ── Input: plain scroll = rotate, Ctrl+scroll = zoom ─────────────────────
+    let (ctrl_delta, plain_delta) = ui.input(|i| {
+        if !response.hovered() {
+            return (0.0f32, 0.0f32);
+        }
+        i.events.iter().fold((0.0, 0.0), |(c, p), e| match e {
+            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
+                (c + delta.y, p)
+            }
+            egui::Event::MouseWheel { delta, modifiers, .. } if !modifiers.ctrl => {
+                (c, p + delta.y)
+            }
+            _ => (c, p),
+        })
+    });
+    if plain_delta != 0.0 {
+        viewer.bev_state.mlc_view_rotation_deg += plain_delta * 5.0;
+        ui.ctx().request_repaint();
+    }
+    if ctrl_delta != 0.0 {
+        viewer.bev_state.mlc_view_zoom =
+            (mlc_zoom * (1.0 + ctrl_delta.signum() * 0.1)).clamp(0.1, 20.0);
+        ui.ctx().request_repaint();
     }
 }
 

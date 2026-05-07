@@ -29,6 +29,7 @@ pub(super) enum InfoPaneKind {
     Registration,
     Bev,
     Dvh,
+    MlcView,
 }
 
 #[derive(Default)]
@@ -55,6 +56,8 @@ pub(super) struct BevState {
     pub(super) tex: Option<TextureHandle>,
     pub(super) dirty: bool,
     pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
+    pub(super) mlc_view_rotation_deg: f32,
+    pub(super) mlc_view_zoom: f32,
 }
 
 impl BevState {
@@ -71,6 +74,8 @@ impl BevState {
             tex: None,
             dirty: true,
             pending: None,
+            mlc_view_rotation_deg: 0.0,
+            mlc_view_zoom: 1.0,
         }
     }
 
@@ -90,6 +95,8 @@ impl BevState {
         self.tex = None;
         self.dirty = true;
         self.pending = None;
+        self.mlc_view_rotation_deg = 0.0;
+        self.mlc_view_zoom = 1.0;
     }
 }
 
