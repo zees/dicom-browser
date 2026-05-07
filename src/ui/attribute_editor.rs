@@ -761,7 +761,7 @@ impl AttributeEditorDialog {
                                             // VM column
                                             let vm_str = match &node.value {
                                                 NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
-                                                NodeValue::Sequence { item_count } => format!("{}", item_count),
+                                                NodeValue::Sequence { item_count, .. } => format!("{}", item_count),
                                                 NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                                                 NodeValue::Other { .. } => "—".to_owned(),
                                             };
@@ -800,7 +800,8 @@ impl AttributeEditorDialog {
                                                         display.clone()
                                                     }
                                                 }
-                                                NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => String::new(),
+                                                NodeValue::Sequence { display, .. } => truncate_preview(display, VALUE_PREVIEW_MAX_CHARS),
+                                                NodeValue::SequenceItem { .. } => String::new(),
                                                 NodeValue::Other { .. } => "<binary>".to_owned(),
                                             };
                                             row.col(|ui| {

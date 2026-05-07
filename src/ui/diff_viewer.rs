@@ -268,10 +268,14 @@ fn attr_value_from_node(node: &AttrNode) -> AttrValue {
             multiplicity,
             display,
         } => (vr.clone(), multiplicity.to_string(), display.clone()),
-        NodeValue::Sequence { item_count } => (
+        NodeValue::Sequence { item_count, display } => (
             "SQ".to_owned(),
             "1".to_owned(),
-            format!("<Sequence: {item_count}>")
+            if display.is_empty() {
+                format!("<Sequence: {item_count}>")
+            } else {
+                display.clone()
+            }
         ),
         NodeValue::SequenceItem { index } => (
             "SQ".to_owned(),
