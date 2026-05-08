@@ -222,6 +222,7 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 // ── Shared aperture painting primitive ───────────────────────────────────────
 // Draws jaws, MLC leaf gradient meshes, and isocenter crosshair.
 // Returns a tooltip (screen position, text) when a leaf is hovered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mlc_aperture(
     painter: &egui::Painter,
     rect: egui::Rect,

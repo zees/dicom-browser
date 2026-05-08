@@ -88,7 +88,7 @@ impl DicomBrowserApp {
                         label: tab_label,
                         content: TabContent::Mpr {
                             series_uid: series_uid.clone(),
-                            viewer: mpr_viewer,
+                            viewer: Box::new(mpr_viewer),
                             loading: true,
                             total_frames: 0,
                             retrieved_instances: 0,
@@ -427,7 +427,7 @@ impl DicomBrowserApp {
                             path: std::path::PathBuf::new(),
                             diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                             specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
-                            viewer: AttributeEditorDialog::default(),
+                            viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
                         },
                     });
@@ -681,7 +681,7 @@ impl DicomBrowserApp {
             label: "RTSTRUCT".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
-                viewer,
+                viewer: Box::new(viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,
@@ -739,7 +739,7 @@ impl DicomBrowserApp {
             label: "RTDOSE".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
-                viewer,
+                viewer: Box::new(viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,
@@ -893,7 +893,7 @@ impl DicomBrowserApp {
                     path: std::path::PathBuf::new(),
                     diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                     specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
-                    viewer: AttributeEditorDialog::default(),
+                    viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
             });
@@ -1022,7 +1022,7 @@ impl DicomBrowserApp {
             label: "REG".to_owned(),
             content: TabContent::Mpr {
                 series_uid: series_uid.clone(),
-                viewer: mpr_viewer,
+                viewer: Box::new(mpr_viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,

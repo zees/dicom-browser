@@ -537,7 +537,8 @@ fn render_markers(
             ui.end_row();
         });
 
-    let marker_data: Vec<(f32, f32, f32, f32, Option<f32>, String, bool)> = viewer
+    type MarkerRow = (f32, f32, f32, f32, Option<f32>, String, bool);
+    let marker_data: Vec<MarkerRow> = viewer
         .markers
         .iter()
         .map(|m| {

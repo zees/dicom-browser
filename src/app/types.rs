@@ -247,13 +247,13 @@ pub(super) enum TabContent {
         path: std::path::PathBuf,
         diff_source: DiffSource,
         specialized_view: Option<SpecializedViewAction>,
-        viewer: AttributeEditorDialog,
+        viewer: Box<AttributeEditorDialog>,
         loading: bool,
     },
     Mpr {
         /// Series Instance UID - used for deduplication.
         series_uid: String,
-        viewer: MprViewer,
+        viewer: Box<MprViewer>,
         /// Still fetching/decoding frames.
         loading: bool,
         /// Total expected frame count (0 = unknown).

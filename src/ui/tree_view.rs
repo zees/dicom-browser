@@ -602,13 +602,11 @@ pub fn show_tree(
                                                 });
                                                 ui.close();
                                             }
-                                            if has_ref_backend {
-                                                if ui.button("Create FileLocator").clicked() {
-                                                    actions.push(TreeAction::CreateFileLocator {
-                                                        pi, si, ri, ii,
-                                                    });
-                                                    ui.close();
-                                                }
+                                            if has_ref_backend && ui.button("Create FileLocator").clicked() {
+                                                actions.push(TreeAction::CreateFileLocator {
+                                                    pi, si, ri, ii,
+                                                });
+                                                ui.close();
                                             }
                                         });
                                         if resp.clicked() {
