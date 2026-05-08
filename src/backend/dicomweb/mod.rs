@@ -1,24 +1,25 @@
 //! DICOMweb backend using QIDO-RS for queries and WADO-RS for retrieval.
 
+mod http;
+mod json;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dicom_core::{DataDictionary, Tag};
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
 use log::{debug, error, info, warn};
 
-use crate::dicomhelper::private_attributes::lookup_private_name;
-
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
     StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
 };
 use crate::config::DicomWebConfig;
-use crate::backend::tls;
+use http::{build_http_client, reqwest_error_chain, https_mismatch_hint};
+use json::{get_tag_str, collect_attributes, extract_first_multipart_body};
 
 // ---------------------------------------------------------------------------
 // OPTIONS / Capabilities (PS3.18 §8.9 / Annex H)
@@ -181,62 +182,6 @@ pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult,
         .map(str::to_owned);
     let body = resp.json::<CapabilitiesBody>().ok();
     Ok(CapabilitiesResult { allow_header, body, status })
-}
-
-fn reqwest_error_chain(e: &reqwest::Error) -> String {
-    use std::error::Error as StdError;
-    let mut msg = format!("{e}");
-    let mut source: Option<&dyn StdError> = e.source();
-    while let Some(s) = source {
-        msg.push_str(&format!(" -> {s}"));
-        source = s.source();
-    }
-    msg
-}
-
-/// Returns a hint when a plain-HTTP URL receives a transport-level failure,
-/// which is a common symptom of sending HTTP to an HTTPS port.
-fn https_mismatch_hint(url: &str, e: &reqwest::Error) -> &'static str {
-    let is_http = url.trim_start().to_ascii_lowercase().starts_with("http://");
-    let is_transport_error = !e.is_status() && !e.is_timeout() && !e.is_redirect() && !e.is_decode();
-    if is_http && is_transport_error {
-        " — server may require HTTPS (try changing http:// to https://)"
-    } else {
-        ""
-    }
-}
-
-fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
-    let mut builder = Client::builder().timeout(timeout);
-
-    if let Some(token) = jwt_token.filter(|t| !t.is_empty()) {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-        }
-        builder = builder.default_headers(headers);
-    }
-
-    match tls::load_reqwest_root_certificates() {
-        Ok(extra_roots) => {
-            let count = extra_roots.len();
-            if count > 0 {
-                builder = builder.tls_certs_merge(extra_roots);
-                debug!("DICOMweb HTTP client: loaded {count} local TLS cert(s)");
-            }
-        }
-        Err(e) => {
-            warn!("DICOMweb HTTP client: failed to load local TLS certs: {e}");
-        }
-    }
-
-    match builder.build() {
-        Ok(client) => client,
-        Err(e) => {
-            error!("DICOMweb HTTP client build failed, falling back to defaults: {e:?}");
-            Client::builder().timeout(timeout).build().unwrap_or_else(|_| Client::new())
-        }
-    }
 }
 
 impl DicomBackend for DicomwebBackend {
@@ -518,7 +463,7 @@ impl DicomBackend for DicomwebBackend {
 }
 
 impl DicomwebBackend {
-    fn stow_rs_bytes(&self, file_bytes: Vec<u8>) -> Result<(), super::BackendError> {
+    fn stow_rs_bytes(&self, file_bytes: Vec<u8>) -> Result<(), BackendError> {
         let boundary = format!("dicom_{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 128);
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -539,14 +484,14 @@ impl DicomwebBackend {
             .send()
             .map_err(|e| {
                 error!("STOW-RS request failed for {url}: {e}");
-                super::BackendError(format!("STOW-RS request failed for {url}: {e}"))
+                BackendError(format!("STOW-RS request failed for {url}: {e}"))
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().unwrap_or_default();
             error!("STOW-RS HTTP {status} for {url}: {body_text}");
-            return Err(super::BackendError(format!(
+            return Err(BackendError(format!(
                 "STOW-RS failed for {url}: HTTP {status} {body_text}"
             )));
         }
@@ -598,111 +543,4 @@ impl DicomwebBackend {
             Ok(bytes)
         }
     }
-}
-
-fn get_tag_str(dataset: &Value, tag_hex: &str) -> String {
-    dataset
-        .as_object()
-        .and_then(|obj| obj.get(tag_hex))
-        .and_then(tag_value_to_string)
-        .unwrap_or_default()
-}
-
-fn tag_value_to_string(tag_obj: &Value) -> Option<String> {
-    let values = tag_obj.get("Value")?.as_array()?;
-    let first = values.first()?;
-
-    if let Some(s) = first.as_str() {
-        return Some(s.to_owned());
-    }
-
-    if let Some(obj) = first.as_object() {
-        // Person Name values are represented as nested objects.
-        for key in ["Alphabetic", "Ideographic", "Phonetic"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                if !s.is_empty() {
-                    return Some(s.to_owned());
-                }
-            }
-        }
-        return Some(first.to_string());
-    }
-
-    if first.is_number() || first.is_boolean() {
-        return Some(first.to_string());
-    }
-
-    None
-}
-
-fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
-    let mut attrs = Vec::new();
-
-    let Some(map) = dataset.as_object() else {
-        return attrs;
-    };
-
-    let mut keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
-    keys.sort_unstable();
-
-    for key in keys {
-        if key.len() != 8 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
-            continue;
-        }
-
-        let group = u16::from_str_radix(&key[0..4], 16).ok();
-        let element = u16::from_str_radix(&key[4..8], 16).ok();
-        let (group, element) = match (group, element) {
-            (Some(g), Some(e)) => (g, e),
-            _ => continue,
-        };
-
-        let tag = Tag(group, element);
-        let tag_str = format!("({group:04X},{element:04X})");
-        let name = dicom_dictionary_std::StandardDataDictionary
-            .by_tag(tag)
-            .map(|entry| entry.alias.to_owned())
-            .or_else(|| lookup_private_name(tag))
-            .unwrap_or_else(|| tag_str.clone());
-
-        let value = map
-            .get(key)
-            .and_then(tag_value_to_string)
-            .unwrap_or_default();
-
-        attrs.push(DicomAttribute::new(&tag_str, &name, &value));
-    }
-
-    attrs
-}
-
-/// Extract the body of the first part from a multipart/related response.
-/// The boundary is read from the first line of the body (e.g. `--DICOMwebBrokerBoundary`).
-/// Returns `None` if parsing fails (caller should fall back to raw bytes).
-fn extract_first_multipart_body(bytes: &[u8]) -> Option<Vec<u8>> {
-    // First line is the boundary delimiter, e.g. "--DICOMwebBrokerBoundary\r\n"
-    let first_crlf = bytes.windows(2).position(|w| w == b"\r\n")?;
-    let delim_bytes = &bytes[..first_crlf]; // includes the leading "--"
-
-    // Find the first boundary
-    let start = bytes.windows(delim_bytes.len())
-        .position(|w| w == delim_bytes)?;
-
-    // Skip past it and the following \r\n
-    let after_delim = start + delim_bytes.len();
-    let rest = bytes.get(after_delim..)?;
-
-    // Skip the part headers (ends with \r\n\r\n)
-    let header_end = rest.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let body_start = after_delim + header_end + 4;
-
-    // Find the next boundary to determine body end (\r\n + same delimiter)
-    let body = bytes.get(body_start..)?;
-    let next_delim: Vec<u8> = [b"\r\n", delim_bytes].concat();
-    let body_len = body
-        .windows(next_delim.len())
-        .position(|w| w == next_delim.as_slice())
-        .unwrap_or(body.len());
-
-    Some(bytes[body_start..body_start + body_len].to_vec())
 }
