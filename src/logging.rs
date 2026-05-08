@@ -28,7 +28,10 @@ pub fn init(level: LogLevel) -> Option<std::path::PathBuf> {
         }
     };
 
-    let file_cfg = ConfigBuilder::new().set_time_format_rfc3339().build();
+    let file_cfg = ConfigBuilder::new()
+        .set_time_format_rfc3339()
+        .add_filter_allow_str("dicom_browser")
+        .build();
     let mut loggers: Vec<Box<dyn SharedLogger>> =
         vec![WriteLogger::new(level.to_level_filter(), file_cfg, file)];
 
