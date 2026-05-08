@@ -47,11 +47,20 @@ const STORAGE_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.1",    // Computed Radiography Image Storage
     "1.2.840.10008.5.1.4.1.1.1.1",  // Digital X-Ray Image Storage
     "1.2.840.10008.5.1.4.1.1.7",    // Secondary Capture Image Storage
+    "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
     "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose Storage
     "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
     "1.2.840.10008.5.1.4.1.1.66",   // Raw Data Storage
     "1.2.840.10008.5.1.4.1.1.88.33", // Comprehensive SR Storage
     "1.2.840.10008.5.1.4.1.1.104.1", // Encapsulated PDF Storage
+];
+
+/// RT SOP classes that must only negotiate Implicit VR Little Endian.
+/// Many clinical RT systems do not support Explicit VR for these objects.
+const RT_IMPLICIT_ONLY: &[&str] = &[
+    "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
+    "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose Storage
+    "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
 ];
 
 // ── DIMSE command field codes ────────────────────────────────────────────────
@@ -684,10 +693,18 @@ impl DimseBackend {
         );
 
         for &sc in STORAGE_CLASSES {
-            opts = opts.with_abstract_syntax(sc);
+            opts = if RT_IMPLICIT_ONLY.contains(&sc) {
+                opts.with_presentation_context(sc, vec![IMPLICIT_VR_LE])
+            } else {
+                opts.with_abstract_syntax(sc)
+            };
         }
         if !STORAGE_CLASSES.contains(&sop_class_uid) {
-            opts = opts.with_abstract_syntax(sop_class_uid);
+            opts = if RT_IMPLICIT_ONLY.contains(&sop_class_uid) {
+                opts.with_presentation_context(sop_class_uid, vec![IMPLICIT_VR_LE])
+            } else {
+                opts.with_abstract_syntax(sop_class_uid)
+            };
         }
 
         let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET")?;
@@ -753,6 +770,11 @@ impl DimseBackend {
                                     get_str(&cmd_obj, tags::AFFECTED_SOP_INSTANCE_UID);
                                 let msg_id = get_u16(&cmd_obj, tags::MESSAGE_ID);
 
+                                debug!(
+                                    "C-GET sub-op C-STORE-RQ: sop_class={store_sop_class} \
+                                     sop_instance={store_sop_instance} pc_id={cmd_pc_id}"
+                                );
+
                                 // Receive the dataset.
                                 let store_data = match data_pdv {
                                     Some((_, d, true)) => d,
@@ -761,12 +783,29 @@ impl DimseBackend {
                                     None => Vec::new(),
                                 };
 
+                                debug!("C-GET sub-op dataset: {} bytes", store_data.len());
+
                                 // Find the storage PC's transfer syntax.
-                                let store_ts = find_pc_ts(
+                                let ts_from_pc = find_pc_ts(
                                     assoc.presentation_contexts(),
                                     cmd_pc_id,
-                                )
-                                .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
+                                );
+                                let store_ts = ts_from_pc
+                                    .as_deref()
+                                    .unwrap_or_else(|| {
+                                        warn!(
+                                            "C-GET sub-op: no negotiated TS for pc_id={cmd_pc_id}, \
+                                             falling back to Implicit VR LE"
+                                        );
+                                        IMPLICIT_VR_LE
+                                    })
+                                    .to_owned();
+
+                                debug!(
+                                    "C-GET sub-op transfer syntax: {store_ts} \
+                                     (leading bytes: {:02X?})",
+                                    store_data.get(..store_data.len().min(8)).unwrap_or(&[])
+                                );
 
                                 // Parse only the first received instance into memory.
                                 if result.is_none() {
@@ -778,9 +817,28 @@ impl DimseBackend {
                                     ) {
                                         Ok(obj) => result = Some(obj),
                                         Err(e) => {
-                                            warn!("C-GET parse error: {e}");
+                                            let tail_offset = store_data.len().saturating_sub(32);
+                                            warn!(
+                                                "C-GET parse error: {e}\n  \
+                                                 sop_class={store_sop_class}\n  \
+                                                 sop_instance={store_sop_instance}\n  \
+                                                 ts={store_ts}\n  \
+                                                 total_bytes={}\n  \
+                                                 leading={:02X?}\n  \
+                                                 trailing (last 32)={:02X?}",
+                                                store_data.len(),
+                                                store_data.get(..store_data.len().min(32)).unwrap_or(&[]),
+                                                store_data.get(tail_offset..).unwrap_or(&[]),
+                                            );
+                                            debug!("C-GET parse error — streaming element dump:");
+                                            log_dataset_elements_until_error(&store_data, &store_ts);
                                         }
                                     }
+                                } else {
+                                    debug!(
+                                        "C-GET sub-op: ignoring duplicate C-STORE for \
+                                         sop_instance={store_sop_instance} (result already set)"
+                                    );
                                 }
 
                                 // Respond with C-STORE-RSP success.
@@ -802,8 +860,11 @@ impl DimseBackend {
                             }
                             _cf_c_get_rsp => {
                                 match status {
-                                    0x0000 => break 'recv, // C-GET complete
-                                    0xFF00 => {}           // pending, continue
+                                    0x0000 => {
+                                        debug!("C-GET complete (status 0x0000)");
+                                        break 'recv;
+                                    }
+                                    0xFF00 => {} // pending, continue
                                     s => {
                                         if s & 0xF000 != 0 {
                                             error!("C-GET error status: 0x{s:04X}");
@@ -821,10 +882,17 @@ impl DimseBackend {
                     // Server initiated A-RELEASE simultaneously after the final
                     // C-GET-RSP. Respond so it can free the association slot.
                     let _ = assoc.send(&Pdu::ReleaseRP);
+                    debug!("C-GET: server released association (ReleaseRQ)");
                     break 'recv;
                 }
-                Pdu::ReleaseRP | Pdu::AbortRQ { .. } => break 'recv,
-                _ => break 'recv,
+                Pdu::ReleaseRP | Pdu::AbortRQ { .. } => {
+                    debug!("C-GET: association closed by peer");
+                    break 'recv;
+                }
+                pdu => {
+                    warn!("C-GET: unexpected PDU type, breaking: {:?}", std::mem::discriminant(&pdu));
+                    break 'recv;
+                }
             }
         }
 
@@ -859,7 +927,11 @@ impl DimseBackend {
         );
 
         for &sc in STORAGE_CLASSES {
-            opts = opts.with_abstract_syntax(sc);
+            opts = if RT_IMPLICIT_ONLY.contains(&sc) {
+                opts.with_presentation_context(sc, vec![IMPLICIT_VR_LE])
+            } else {
+                opts.with_abstract_syntax(sc)
+            };
         }
 
         let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET series")?;
@@ -1778,7 +1850,7 @@ fn decode_dataset(bytes: &[u8], ts_uid: &str) -> Result<InMemDicomObject, Backen
         .get(ts_uid)
         .ok_or_else(|| BackendError(format!("Unknown transfer syntax: {ts_uid}")))?;
     InMemDicomObject::read_dataset_with_ts(Cursor::new(bytes), ts)
-        .map_err(|e| BackendError(format!("Decode dataset: {e}")))
+        .map_err(|e| BackendError(format!("Decode dataset: {}", error_chain(&e))))
 }
 
 fn decode_implicit_le(bytes: &[u8]) -> Result<InMemDicomObject, BackendError> {
@@ -1833,16 +1905,113 @@ fn collect_data_pdus(assoc: &mut DimseClientAssociation, initial: Vec<u8>) -> Re
             .map_err(|e| BackendError(format!("Receive data PDU: {e}")))?
         {
             Pdu::PData { data } => {
+                let mut done = false;
                 for pdv in data {
                     if pdv.value_type == PDataValueType::Data {
                         all.extend_from_slice(&pdv.data);
                         if pdv.is_last {
-                            return Ok(all);
+                            done = true;
                         }
                     }
                 }
+                if done {
+                    return Ok(all);
+                }
             }
             _ => return Err(BackendError("Expected P-DATA for dataset fragment".to_owned())),
+        }
+    }
+}
+
+// ── Error helpers ─────────────────────────────────────────────────────────────
+
+/// Walk the full `std::error::Error` source chain and return all messages
+/// joined by " → " so that inner errors with byte-position info are visible.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut src = e.source();
+    while let Some(s) = src {
+        parts.push(s.to_string());
+        src = s.source();
+    }
+    parts.join(" → ")
+}
+
+/// Stream through a raw dataset byte buffer and log every parsed element until
+/// the parser fails. Used to diagnose which attribute precedes a parse error.
+fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
+    use std::io::BufReader;
+    use dicom_encoding::text::SpecificCharacterSet;
+    use dicom_encoding::transfer_syntax::Codec;
+    use dicom_parser::DataSetReader;
+    use dicom_parser::dataset::DataToken;
+    use dicom_parser::dataset::read::Error as ReadError;
+
+    let ts = match TransferSyntaxRegistry.get(ts_uid) {
+        Some(t) => t,
+        None => {
+            warn!("log_dataset_elements: unknown TS {ts_uid}");
+            return;
+        }
+    };
+
+    fn drain<I: Iterator<Item = Result<DataToken, ReadError>>>(iter: I) {
+        let mut depth: usize = 0;
+        for token_result in iter {
+            match token_result {
+                Ok(DataToken::ElementHeader(hdr)) => {
+                    debug!(
+                        "{}({:04X},{:04X}) {:?} len={:?}",
+                        "  ".repeat(depth), hdr.tag.0, hdr.tag.1, hdr.vr, hdr.len
+                    );
+                }
+                Ok(DataToken::SequenceStart { tag, len }) => {
+                    debug!(
+                        "{}({:04X},{:04X}) SQ len={:?} {{",
+                        "  ".repeat(depth), tag.0, tag.1, len
+                    );
+                    depth += 1;
+                }
+                Ok(DataToken::SequenceEnd) => {
+                    depth = depth.saturating_sub(1);
+                    debug!("{}}}", "  ".repeat(depth));
+                }
+                Ok(DataToken::ItemStart { len }) => {
+                    debug!("{}Item len={:?} {{", "  ".repeat(depth), len);
+                    depth += 1;
+                }
+                Ok(DataToken::ItemEnd) => {
+                    depth = depth.saturating_sub(1);
+                    debug!("{}}} // ItemEnd", "  ".repeat(depth));
+                }
+                Ok(DataToken::PixelSequenceStart) => {
+                    debug!("{}(7FE0,0010) PixelSequenceStart — stopping", "  ".repeat(depth));
+                    break;
+                }
+                Ok(_) => {} // PrimitiveValue, ItemValue, OffsetTable — skip
+                Err(e) => {
+                    warn!("log_dataset_elements: parse stopped: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    match ts.codec() {
+        Codec::Dataset(Some(adp)) => {
+            let adapted = adp.adapt_reader(Box::new(BufReader::new(Cursor::new(bytes))));
+            match DataSetReader::new_with_ts_cs(adapted, ts, SpecificCharacterSet::default()) {
+                Ok(r) => drain(r),
+                Err(e) => warn!("log_dataset_elements: could not create parser: {e}"),
+            }
+        }
+        Codec::None | Codec::EncapsulatedPixelData(..) | Codec::Dataset(None) => {
+            match DataSetReader::new_with_ts_cs(
+                BufReader::new(Cursor::new(bytes)), ts, SpecificCharacterSet::default(),
+            ) {
+                Ok(r) => drain(r),
+                Err(e) => warn!("log_dataset_elements: could not create parser: {e}"),
+            }
         }
     }
 }
@@ -1930,13 +2099,17 @@ fn collect_scp_data_pdus(
     loop {
         match assoc.receive().map_err(|e| BackendError(format!("SCP receive data PDU: {e}")))? {
             Pdu::PData { data } => {
+                let mut done = false;
                 for pdv in data {
                     if pdv.value_type == PDataValueType::Data {
                         all.extend_from_slice(&pdv.data);
                         if pdv.is_last {
-                            return Ok(all);
+                            done = true;
                         }
                     }
+                }
+                if done {
+                    return Ok(all);
                 }
             }
             _ => return Err(BackendError("SCP: expected P-DATA for dataset fragment".to_owned())),
