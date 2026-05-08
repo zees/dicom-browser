@@ -1,3 +1,4 @@
+use log::{debug, error, warn};
 use std::sync::{Arc, mpsc::{self, Receiver}};
 
 use eframe::CreationContext;
@@ -175,7 +176,7 @@ impl DicomBrowserApp {
         let (recent_items, recent_items_error) = match RecentItemsStore::open_default() {
             Ok(store) => (Some(store), None),
             Err(error) => {
-                eprintln!("[APP] recent-items DB unavailable: {error}");
+                warn!("[APP] recent-items DB unavailable: {error}");
                 (None, Some(error))
             }
         };
@@ -334,12 +335,12 @@ impl DicomBrowserApp {
                 TabAction::OpenTransMove(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
                         self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
-                        eprintln!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
+                        warn!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
                         continue;
                     };
                     match source {
                         DiffSource::Remote(selection) => {
-                            eprintln!(
+                            debug!(
                                 "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
                                 selection.study_uid,
                                 selection.series_uid,
@@ -365,7 +366,7 @@ impl DicomBrowserApp {
                                     "Could not resolve the tab instance for Trans-Move: {}",
                                     selection.label,
                                 );
-                                eprintln!(
+                                warn!(
                                     "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
                                     selection.study_uid,
                                     selection.series_uid,
@@ -385,14 +386,14 @@ impl DicomBrowserApp {
                                         source,
                                         first_addr.as_deref(),
                                     );
-                                    eprintln!(
+                                    debug!(
                                         "[TAB] Send requested for local file: {}",
                                         path.display(),
                                     );
                                 }
                                 Err(error) => {
                                     self.status = error.clone();
-                                    eprintln!(
+                                    error!(
                                         "[TAB] Send setup failed for local file {}: {}",
                                         path.display(),
                                         error,
@@ -412,7 +413,7 @@ impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
         if let Some(backend) = self.backend.as_ref() {
             if let Err(e) = backend.shutdown() {
-                eprintln!("[APP] backend shutdown failed: {e}");
+                error!("[APP] backend shutdown failed: {e}");
             }
         }
     }
