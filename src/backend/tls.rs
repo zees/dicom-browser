@@ -1,3 +1,4 @@
+use log::warn;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -118,7 +119,7 @@ pub fn load_reqwest_root_certificates() -> Result<Vec<reqwest::Certificate>, Str
         match reqwest::Certificate::from_der(cert.as_ref()) {
             Ok(root) => roots.push(root),
             Err(e) => {
-                eprintln!("[TLS] skipped invalid local certificate while loading reqwest roots: {e}");
+                warn!("[TLS] skipped invalid local certificate while loading reqwest roots: {e}");
             }
         }
     }

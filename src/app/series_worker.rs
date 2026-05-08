@@ -1,3 +1,4 @@
+use log::error;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self};
 
@@ -251,7 +252,7 @@ pub(super) fn decode_series_frames(
                     let _ = obj_tx.send(obj);
                 })
             {
-                eprintln!("Series retrieval error: {e}");
+                error!("Series retrieval error: {e}");
             }
         });
     }

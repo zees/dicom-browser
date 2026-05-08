@@ -4,6 +4,7 @@ mod app;
 mod backend;
 pub mod config;
 pub mod dicomhelper;
+mod logging;
 mod single_instance;
 mod ui;
 pub mod model;
@@ -90,9 +91,11 @@ fn main() -> eframe::Result<()> {
                 single_instance::show_handoff_error(&message);
                 return Ok(());
             }
-            eprintln!("[APP] single-instance setup unavailable: {message}");
+            log::warn!("[APP] single-instance setup unavailable: {message}");
         }
     }
+    let _log_file = logging::init(config::AppSettings::load_or_default().log_level);
+
     let _single_instance_guard = single_instance_guard;
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon/dicom_browser_logo.png"))

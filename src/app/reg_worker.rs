@@ -1,3 +1,4 @@
+use log::error;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::{mpsc, Mutex};
@@ -190,7 +191,7 @@ fn decode_reg_series(
             if let Err(e) = backend_r.get_series_objects(&study, &series, &mut |obj| {
                 let _ = obj_tx.send(obj);
             }) {
-                eprintln!("REG series retrieval error: {e}");
+                error!("REG series retrieval error: {e}");
             }
         });
     }

@@ -1,3 +1,4 @@
+use log::{debug, error, warn};
 use std::sync::{Arc, mpsc::{self, Receiver}};
 
 use eframe::CreationContext;
@@ -23,10 +24,11 @@ mod types;
 
 use crate::backend::{DicomBackend, Patient};
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
-use crate::config::Config;
+use crate::config::{AppSettings, Config};
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
+    settings_dialog::SettingsDialog,
     structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
     tree_view::{self, SearchMarks, TreeSelection, TreeViewState},
@@ -101,6 +103,9 @@ pub struct DicomBrowserApp {
     // About window visibility.
     show_about_dialog: bool,
 
+    // Settings dialog.
+    settings_dialog: SettingsDialog,
+
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
 
@@ -171,7 +176,7 @@ impl DicomBrowserApp {
         let (recent_items, recent_items_error) = match RecentItemsStore::open_default() {
             Ok(store) => (Some(store), None),
             Err(error) => {
-                eprintln!("[APP] recent-items DB unavailable: {error}");
+                warn!("[APP] recent-items DB unavailable: {error}");
                 (None, Some(error))
             }
         };
@@ -205,6 +210,7 @@ impl DicomBrowserApp {
             tls_cert_prompt: None,
             diff_base: None,
             show_about_dialog: false,
+            settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
@@ -329,12 +335,12 @@ impl DicomBrowserApp {
                 TabAction::OpenTransMove(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
                         self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
-                        eprintln!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
+                        warn!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
                         continue;
                     };
                     match source {
                         DiffSource::Remote(selection) => {
-                            eprintln!(
+                            debug!(
                                 "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
                                 selection.study_uid,
                                 selection.series_uid,
@@ -360,7 +366,7 @@ impl DicomBrowserApp {
                                     "Could not resolve the tab instance for Trans-Move: {}",
                                     selection.label,
                                 );
-                                eprintln!(
+                                warn!(
                                     "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
                                     selection.study_uid,
                                     selection.series_uid,
@@ -380,14 +386,14 @@ impl DicomBrowserApp {
                                         source,
                                         first_addr.as_deref(),
                                     );
-                                    eprintln!(
+                                    debug!(
                                         "[TAB] Send requested for local file: {}",
                                         path.display(),
                                     );
                                 }
                                 Err(error) => {
                                     self.status = error.clone();
-                                    eprintln!(
+                                    error!(
                                         "[TAB] Send setup failed for local file {}: {}",
                                         path.display(),
                                         error,
@@ -407,7 +413,7 @@ impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
         if let Some(backend) = self.backend.as_ref() {
             if let Err(e) = backend.shutdown() {
-                eprintln!("[APP] backend shutdown failed: {e}");
+                error!("[APP] backend shutdown failed: {e}");
             }
         }
     }
@@ -439,6 +445,10 @@ impl eframe::App for DicomBrowserApp {
                             if let Some(path) = FileDialog::new().pick_folder() {
                                 self.process_local_paths(vec![path]);
                             }
+                            ui.close();
+                        }
+                        if ui.button("Settings...").clicked() {
+                            self.settings_dialog.open_with_settings(&AppSettings::load_or_default());
                             ui.close();
                         }
                         ui.separator();
@@ -490,6 +500,22 @@ impl eframe::App for DicomBrowserApp {
                     ui.label("NOTE: This is not a medical device. Do not use for clinical diagnosis or treatment decisions.");
                 });
             self.show_about_dialog = about_open;
+        }
+
+        if self.settings_dialog.open
+            && self.settings_dialog.show(ui.ctx())
+        {
+            let mut s = AppSettings::load_or_default();
+            s.log_level = self.settings_dialog.applied_log_level();
+            if let Err(e) = s.save() {
+                self.status = format!("Failed to save settings: {e}");
+            } else {
+                self.status = format!(
+                    "Log level set to {}. Takes effect on next startup.",
+                    s.log_level.label()
+                );
+                log::info!("Log level changed to {:?} (next startup)", s.log_level);
+            }
         }
 
         if self.show_recent_items_dialog {

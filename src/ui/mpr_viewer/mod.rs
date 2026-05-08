@@ -1,3 +1,4 @@
+use log::debug;
 use egui::{
     Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
     TextureOptions, Vec2,
@@ -308,8 +309,8 @@ impl MprViewer {
         self.structures = structures;
         for (i, s) in self.structures.iter().enumerate() {
             let (z_min, z_max) = structure_z_range_mm(s).unwrap_or((0.0, 0.0));
-            eprintln!(
-                "RTSTRUCT DBG: ROI[{i}] '{}' contours={} z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
+            debug!(
+                "RTSTRUCT ROI[{i}] '{}' contours={} z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
                 s.name,
                 s.contours.len(),
                 s.sampling_geometry.as_ref().and_then(|sp| sp.image_orientation),

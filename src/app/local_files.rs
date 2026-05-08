@@ -1,3 +1,4 @@
+use log::warn;
 use dicom_object::open_file as dicom_open_file;
 
 use crate::ui::attribute_editor::AttributeEditorDialog;
@@ -187,7 +188,7 @@ impl DicomBrowserApp {
         };
         if let Err(error) = store.record_local_file(path, metadata) {
             self.recent_items_error = Some(error.clone());
-            eprintln!("[APP] recent-item recording failed: {error}");
+            warn!("[APP] recent-item recording failed: {error}");
         }
     }
 

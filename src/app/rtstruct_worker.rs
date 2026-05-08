@@ -1,3 +1,4 @@
+use log::warn;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -512,15 +513,11 @@ fn parse_structures(
             .or_else(|| fallback_sampling_geometry.clone());
 
         let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
-            eprintln!(
-                "RTSTRUCT: skipping {roi_label}: missing ContourSequence (3006,0040)"
-            );
+            warn!("RTSTRUCT: skipping {roi_label}: missing ContourSequence (3006,0040)");
             continue;
         };
         let DicomValue::Sequence(contour_seq) = contour_elem.value() else {
-            eprintln!(
-                "RTSTRUCT: skipping {roi_label}: ContourSequence is not a sequence"
-            );
+            warn!("RTSTRUCT: skipping {roi_label}: ContourSequence is not a sequence");
             continue;
         };
 
@@ -566,7 +563,7 @@ fn parse_structures(
             });
         } else {
             let total = contour_seq.items().len();
-            eprintln!(
+            warn!(
                 "RTSTRUCT: dropping {roi_label}: no usable contours (total={total}, missing_ref={skipped_missing_ref}, too_short={skipped_too_short})"
             );
         }
@@ -773,7 +770,7 @@ fn materialize_structures(
                 contour_sampling,
             });
         } else {
-            eprintln!(
+            warn!(
                 "RTSTRUCT: dropping {structure_label}: all contours were filtered out (unresolved_ref={skipped_unresolved_ref}, has_sampling_geometry={has_sampling_geometry})"
             );
         }

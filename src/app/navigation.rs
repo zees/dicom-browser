@@ -1,3 +1,4 @@
+use log::error;
 use std::sync::Arc;
 
 use crate::backend::{
@@ -45,7 +46,7 @@ impl DicomBrowserApp {
 
         if let Some(old_backend) = self.backend.take() {
             if let Err(e) = old_backend.shutdown() {
-                eprintln!("[APP] backend shutdown during switch failed: {e}");
+                error!("[APP] backend shutdown during switch failed: {e}");
             }
         }
 

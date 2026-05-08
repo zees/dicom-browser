@@ -5,6 +5,7 @@
 // and the egui drawing bridge (draw_structure_overlays).
 // ---------------------------------------------------------------------------
 
+use log::{debug, trace};
 use std::sync::{mpsc, Arc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -858,7 +859,7 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
             .and_then(|meta| meta.plane_offset_mm)
             .or_else(|| compute_contour_plane_offset_mm(points_mm, &geometry))
         else {
-            eprintln!(
+            debug!(
                 "RTSTRUCT: contour resolution skipped for '{}' contour={} due to incomplete sampling geometry",
                 structure.name,
                 contour_index,
@@ -868,7 +869,7 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
 
         if let Some(normal_span_mm) = contour_normal_span_mm(points_mm, &geometry) {
             if normal_span_mm > 0.5 {
-                eprintln!(
+                debug!(
                     "RTSTRUCT: contour plane residual for '{}' contour={} is {:.6} mm",
                     structure.name,
                     contour_index,
@@ -997,8 +998,8 @@ fn rasterize_resolved_contour_into_target_mask(
         let first = resolved.points_mm[0];
         let mid = resolved.points_mm[resolved.points_mm.len() / 2];
         let (min_offset, max_offset) = contour_offset_range(&resolved.points_mm, frame.ipp, frame.normal);
-        eprintln!(
-            "RTSTRUCT DEBUG oblique contour plane: label={} contour={} points={} ipp=[{:.4}, {:.4}, {:.4}] normal=[{:.6}, {:.6}, {:.6}] offset_mm[min={:.6}, avg={:.6}, max={:.6}] sample0=[{:.4}, {:.4}, {:.4}] sample_mid=[{:.4}, {:.4}, {:.4}]",
+        debug!(
+            "RTSTRUCT oblique contour plane: label={} contour={} points={} ipp=[{:.4}, {:.4}, {:.4}] normal=[{:.6}, {:.6}, {:.6}] offset_mm[min={:.6}, avg={:.6}, max={:.6}] sample0=[{:.4}, {:.4}, {:.4}] sample_mid=[{:.4}, {:.4}, {:.4}]",
             structure_label,
             resolved.contour_index,
             resolved.points_mm.len(),
@@ -1067,8 +1068,8 @@ fn rasterize_resolved_contour_into_target_mask(
                 ],
                 frame.normal,
             );
-            eprintln!(
-                "RTSTRUCT DEBUG oblique raster sample: label={} contour={} original=[{:.4}, {:.4}, {:.4}] original_offset_mm={:.6} reconstructed=[{:.4}, {:.4}, {:.4}] reconstructed_offset_mm={:.6}",
+            trace!(
+                "RTSTRUCT oblique raster sample: label={} contour={} original=[{:.4}, {:.4}, {:.4}] original_offset_mm={:.6} reconstructed=[{:.4}, {:.4}, {:.4}] reconstructed_offset_mm={:.6}",
                 structure_label,
                 resolved.contour_index,
                 original[0],
@@ -1081,8 +1082,8 @@ fn rasterize_resolved_contour_into_target_mask(
                 reconstructed_offset,
             );
         } else {
-            eprintln!(
-                "RTSTRUCT DEBUG oblique raster sample: label={} contour={} original=[{:.4}, {:.4}, {:.4}] original_offset_mm={:.6} reconstructed=<none>",
+            trace!(
+                "RTSTRUCT oblique raster sample: label={} contour={} original=[{:.4}, {:.4}, {:.4}] original_offset_mm={:.6} reconstructed=<none>",
                 structure_label,
                 resolved.contour_index,
                 original[0],

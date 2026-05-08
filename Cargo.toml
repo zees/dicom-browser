@@ -15,6 +15,7 @@ egui_extras = { version = "0.34" }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1.23.1", features = ["v4"] }
 dicom-object = "0.9"
+dicom-parser = "0.9"
 dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
 dicom-core = "0.9"
 dicom-ul = { version = "0.9", features = ["sync-tls"] }
@@ -31,6 +32,8 @@ image = "=0.25.6"
 ndarray = { version = "0.17.2", features = ["rayon"] }
 rayon = "=1.10.0"
 chrono = "0.4.44"
+log = "0.4"
+simplelog = "0.12"
 rustls = "0.23"
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"

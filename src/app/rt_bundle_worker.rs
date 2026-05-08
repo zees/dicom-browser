@@ -1,3 +1,4 @@
+use log::{error, warn};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
@@ -100,7 +101,7 @@ fn populate_lookup_from_series(
                 }
             }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] query_instances failed for series {}: {e}", series.series_instance_uid);
+                warn!("[rt_bundle_worker] query_instances failed for series {}: {e}", series.series_instance_uid);
             }
         }
     }
@@ -142,7 +143,7 @@ fn fetch_rtstruct(
             })
         }
         Err(e) => {
-            eprintln!("[rt_bundle_worker] get_instance_object RTSTRUCT {sop_uid} failed: {e}");
+            error!("[rt_bundle_worker] get_instance_object RTSTRUCT {sop_uid} failed: {e}");
             None
         }
     }
@@ -169,7 +170,7 @@ pub(super) fn run_rt_bundle_worker(
         match backend.query_series(study_uid) {
             Ok(series) => { series_by_study.insert(study_uid.clone(), series); }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] query_series failed for study {study_uid}: {e}");
+                warn!("[rt_bundle_worker] query_series failed for study {study_uid}: {e}");
                 // Continue with other studies; partial results are fine.
             }
         }
@@ -226,7 +227,7 @@ pub(super) fn run_rt_bundle_worker(
                 });
             }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] get_instance_object RTPLAN {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] get_instance_object RTPLAN {sop_uid} failed: {e}");
             }
         }
     }
@@ -393,7 +394,7 @@ pub(super) fn run_rt_bundle_worker(
                 }
             }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] get_instance_object RTDOSE {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] get_instance_object RTDOSE {sop_uid} failed: {e}");
             }
         }
     }
