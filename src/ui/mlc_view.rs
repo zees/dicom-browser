@@ -222,7 +222,6 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 // ── Shared aperture painting primitive ───────────────────────────────────────
 // Draws jaws, MLC leaf gradient meshes, and isocenter crosshair.
 // Returns a tooltip (screen position, text) when a leaf is hovered.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mlc_aperture(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -275,7 +274,12 @@ pub(crate) fn paint_mlc_aperture(
         let leaf_fill           = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
         let leaf_fill_hovered   = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
         let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
-        let grad_len = 25.0_f32;
+        let max_opening = (0..pairs)
+            .filter(|&i| i + pairs < positions.len())
+            .map(|i| positions[i + pairs] - positions[i])
+            .fold(0.0_f32, f32::max)
+            .max(0.0);
+        let grad_len = (max_opening * 0.25).clamp(15.0, 60.0);
 
         for leaf_idx in 0..pairs {
             let bank_b_idx = leaf_idx + pairs;
