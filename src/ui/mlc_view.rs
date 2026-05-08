@@ -279,7 +279,7 @@ pub(crate) fn paint_mlc_aperture(
             .map(|i| positions[i + pairs] - positions[i])
             .fold(0.0_f32, f32::max)
             .max(0.0);
-        let grad_len = (max_opening * 0.25).clamp(15.0, 60.0);
+        let grad_len = (max_opening * 0.5).clamp(15.0, 80.0);
 
         for leaf_idx in 0..pairs {
             let bank_b_idx = leaf_idx + pairs;
