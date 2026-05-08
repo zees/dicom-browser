@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use log::{error, info, warn};
 use rusqlite::{params, Connection};
 
 use crate::backend::BackendError;
@@ -33,7 +34,7 @@ pub(super) fn recover_db_after_unclean_shutdown(db_path: &Path) -> Result<(), Ba
         return Ok(());
     }
 
-    eprintln!(
+    warn!(
         "[FS] recovery: detected leftover SQLite sidecar(s) wal={}, shm={} for {:?}",
         wal_exists, shm_exists, db_path
     );
@@ -52,7 +53,7 @@ pub(super) fn recover_db_after_unclean_shutdown(db_path: &Path) -> Result<(), Ba
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB for recovery: {e}")))?;
     finalize_db_connection(conn)?;
-    eprintln!("[FS] recovery: completed checkpoint+close for {:?}", db_path);
+    info!("[FS] recovery: completed checkpoint+close for {:?}", db_path);
     Ok(())
 }
 
@@ -63,7 +64,6 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     }
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
-    //eprintln!("[FS] open_db: {:?}", db_path);
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
         .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
     conn.execute_batch(
@@ -127,7 +127,6 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             Ok(_) | Err(_) => {}
         }
     }
-    //eprintln!("[FS] open_db: done");
     // Migrate: normalize path separators stored in the DB to the OS-native
     // separator so that LIKE queries and exact-match lookups are consistent.
     // On Windows this replaces every '/' in file_path with '\'.
@@ -137,21 +136,21 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             "UPDATE instances SET file_path = REPLACE(file_path, '/', '\\') WHERE file_path LIKE '%/%'",
             [],
         ) {
-            Ok(n) if n > 0 => eprintln!("[FS] migration: normalized {n} path separator(s) in instances"),
+            Ok(n) if n > 0 => info!("[FS] migration: normalized {n} path separator(s) in instances"),
             Ok(_) => {}
-            Err(e) => eprintln!("[FS] migration: path separator normalization failed (non-fatal): {e}"),
+            Err(e) => warn!("[FS] migration: path separator normalization failed (non-fatal): {e}"),
         }
     }
     // Update query-planner statistics so index scans are chosen correctly.
     if let Err(e) = conn.execute_batch("ANALYZE") {
-        eprintln!("[FS] ANALYZE failed (non-fatal): {e}");
+        warn!("[FS] ANALYZE failed (non-fatal): {e}");
     }
     Ok(conn)
 }
 
 pub(super) fn finalize_db_connection(conn: Connection) -> Result<(), BackendError> {
     if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-        eprintln!("[FS] finalize: wal_checkpoint(TRUNCATE) failed (non-fatal): {e}");
+        warn!("[FS] finalize: wal_checkpoint(TRUNCATE) failed (non-fatal): {e}");
     }
 
     match conn.close() {
@@ -301,7 +300,7 @@ pub(super) fn store_references(
          WHERE from_sop_instance_uid = ?1 AND sequence_tag = ?2",
         params![from_uid, seq_tag],
     ) {
-        eprintln!("[FS] reference DELETE failed: {e}");
+        error!("[FS] reference DELETE failed: {e}");
     }
     for (to_uid, to_class, to_study, to_series) in refs {
         if let Err(e) = conn.execute(
@@ -312,7 +311,7 @@ pub(super) fn store_references(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![from_uid, to_uid, to_class, to_study, to_series, seq_tag, seq_name],
         ) {
-            eprintln!("[FS] reference INSERT failed: {e}");
+            error!("[FS] reference INSERT failed: {e}");
         }
     }
 }
@@ -363,6 +362,6 @@ pub(super) fn insert_instance(conn: &Connection, rec: &InstanceRecord, mtime: i6
         ],
     );
     if let Err(e) = result {
-        eprintln!("[FS] INSERT failed for {}: {e}", rec.file_path);
+        error!("[FS] INSERT failed for {}: {e}", rec.file_path);
     }
 }

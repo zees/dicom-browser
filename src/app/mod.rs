@@ -23,10 +23,11 @@ mod types;
 
 use crate::backend::{DicomBackend, Patient};
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
-use crate::config::Config;
+use crate::config::{AppSettings, Config};
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
+    settings_dialog::SettingsDialog,
     structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
     tree_view::{self, SearchMarks, TreeSelection, TreeViewState},
@@ -100,6 +101,9 @@ pub struct DicomBrowserApp {
 
     // About window visibility.
     show_about_dialog: bool,
+
+    // Settings dialog.
+    settings_dialog: SettingsDialog,
 
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
@@ -205,6 +209,7 @@ impl DicomBrowserApp {
             tls_cert_prompt: None,
             diff_base: None,
             show_about_dialog: false,
+            settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
@@ -441,6 +446,10 @@ impl eframe::App for DicomBrowserApp {
                             }
                             ui.close();
                         }
+                        if ui.button("Settings...").clicked() {
+                            self.settings_dialog.open_with_settings(&AppSettings::load_or_default());
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Exit").clicked() {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -490,6 +499,22 @@ impl eframe::App for DicomBrowserApp {
                     ui.label("NOTE: This is not a medical device. Do not use for clinical diagnosis or treatment decisions.");
                 });
             self.show_about_dialog = about_open;
+        }
+
+        if self.settings_dialog.open
+            && self.settings_dialog.show(ui.ctx())
+        {
+            let mut s = AppSettings::load_or_default();
+            s.log_level = self.settings_dialog.applied_log_level();
+            if let Err(e) = s.save() {
+                self.status = format!("Failed to save settings: {e}");
+            } else {
+                self.status = format!(
+                    "Log level set to {}. Takes effect on next startup.",
+                    s.log_level.label()
+                );
+                log::info!("Log level changed to {:?} (next startup)", s.log_level);
+            }
         }
 
         if self.show_recent_items_dialog {

@@ -1,0 +1,127 @@
+use egui::{ComboBox, Grid};
+
+use crate::config::{AppSettings, LogLevel};
+
+pub struct SettingsDialog {
+    pub open: bool,
+    log_level: LogLevel,
+    log_dir: std::path::PathBuf,
+    dirty: bool,
+}
+
+impl Default for SettingsDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            log_level: LogLevel::Info,
+            log_dir: crate::config::log_dir(),
+            dirty: false,
+        }
+    }
+}
+
+impl SettingsDialog {
+    pub fn open_with_settings(&mut self, s: &AppSettings) {
+        self.log_level = s.log_level;
+        self.log_dir = crate::config::log_dir();
+        self.dirty = false;
+        self.open = true;
+    }
+
+    /// Draw the dialog. Returns `true` when the user clicks Apply.
+    /// Caller must then read `applied_log_level()` and persist `AppSettings`.
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open {
+            return false;
+        }
+        let mut applied = false;
+        let mut open = self.open;
+
+        egui::Window::new("Settings")
+            .id(egui::Id::new("settings_dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_size([380.0, 200.0])
+            .show(ctx, |ui| {
+                ui.heading("Logging");
+                ui.add_space(4.0);
+
+                Grid::new("settings_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Log level:");
+                        let before = self.log_level;
+                        ComboBox::from_id_salt("log_level_combo")
+                            .selected_text(self.log_level.label())
+                            .show_ui(ui, |ui| {
+                                for lvl in [
+                                    LogLevel::Error,
+                                    LogLevel::Warn,
+                                    LogLevel::Info,
+                                    LogLevel::Debug,
+                                    LogLevel::Trace,
+                                ] {
+                                    ui.selectable_value(&mut self.log_level, lvl, lvl.label());
+                                }
+                            });
+                        if self.log_level != before {
+                            self.dirty = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Log folder:");
+                        ui.label(
+                            egui::RichText::new(self.log_dir.to_string_lossy())
+                                .monospace()
+                                .small(),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                if ui.button("Open Logs Folder").clicked() {
+                    let _ = std::fs::create_dir_all(&self.log_dir);
+                    #[cfg(target_os = "linux")]
+                    let _ = std::process::Command::new("xdg-open").arg(&self.log_dir).spawn();
+                    #[cfg(target_os = "windows")]
+                    let _ = std::process::Command::new("explorer").arg(&self.log_dir).spawn();
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("open").arg(&self.log_dir).spawn();
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.dirty, egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        applied = true;
+                        self.dirty = false;
+                        self.open = false;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.open = false;
+                    }
+                });
+                if self.dirty {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Changes take effect on next startup.")
+                            .small()
+                            .italics(),
+                    );
+                }
+            });
+
+        self.open = open;
+        applied
+    }
+
+    pub fn applied_log_level(&self) -> LogLevel {
+        self.log_level
+    }
+}

@@ -96,6 +96,40 @@ pub enum RetrieveMode {
     ParallelInstanceGet,
 }
 
+/// Application-level log verbosity stored in settings.toml.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::Error => "Error",
+            LogLevel::Warn  => "Warn",
+            LogLevel::Info  => "Info",
+            LogLevel::Debug => "Debug",
+            LogLevel::Trace => "Trace",
+        }
+    }
+
+    pub fn to_level_filter(self) -> log::LevelFilter {
+        match self {
+            LogLevel::Error => log::LevelFilter::Error,
+            LogLevel::Warn  => log::LevelFilter::Warn,
+            LogLevel::Info  => log::LevelFilter::Info,
+            LogLevel::Debug => log::LevelFilter::Debug,
+            LogLevel::Trace => log::LevelFilter::Trace,
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -297,7 +331,7 @@ impl Connection {
 }
 
 // ---------------------------------------------------------------------------
-// Top-level Config
+// Top-level Config (connection history → connections.toml)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,10 +344,14 @@ pub struct Config {
     pub last_connection_idx: Option<usize>,
 }
 
-
 impl Config {
     pub fn load_or_default() -> Self {
-        let path = config_path();
+        let path = connections_path();
+        // Migrate from the old config.toml name on first run after update.
+        let old_path = config_dir().join("config.toml");
+        if old_path.exists() && !path.exists() {
+            let _ = std::fs::rename(&old_path, &path);
+        }
         if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(s) => toml::from_str(&s).unwrap_or_default(),
@@ -332,7 +370,7 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
+        let path = connections_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -346,6 +384,40 @@ impl Config {
         self.last_connection_idx
             .and_then(|i| self.connections.get(i))
             .map(|c| c.address())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppSettings (app-wide settings → settings.toml)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub log_level: LogLevel,
+}
+
+impl AppSettings {
+    pub fn load_or_default() -> Self {
+        let path = settings_path();
+        if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(s) => toml::from_str(&s).unwrap_or_default(),
+                Err(_) => AppSettings::default(),
+            }
+        } else {
+            AppSettings::default()
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = settings_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, text)
     }
 }
 
@@ -373,6 +445,14 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-fn config_path() -> PathBuf {
-    config_dir().join("config.toml")
+fn connections_path() -> PathBuf {
+    config_dir().join("connections.toml")
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.toml")
+}
+
+pub fn log_dir() -> PathBuf {
+    config_dir().join("logs")
 }

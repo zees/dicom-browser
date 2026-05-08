@@ -4,6 +4,7 @@ mod app;
 mod backend;
 pub mod config;
 pub mod dicomhelper;
+mod logging;
 mod single_instance;
 mod ui;
 pub mod model;
@@ -94,6 +95,8 @@ fn main() -> eframe::Result<()> {
         }
     }
     let _single_instance_guard = single_instance_guard;
+
+    let _log_file = logging::init(config::AppSettings::load_or_default().log_level);
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon/dicom_browser_logo.png"))
         .expect("Failed to load application icon");

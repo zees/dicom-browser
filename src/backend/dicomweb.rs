@@ -9,6 +9,8 @@ use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
+use log::{debug, error, info, warn};
+
 use crate::dicomhelper::private_attributes::lookup_private_name;
 
 use super::{
@@ -86,23 +88,31 @@ impl DicomwebBackend {
                 query.append_pair(key, value);
             }
         }
+        debug!("QIDO-RS GET {request_url}");
         let resp = self
             .client
-            .get(request_url)
+            .get(request_url.clone())
             .send()
-            .map_err(|e| BackendError(format!("DICOMweb request failed for {url}: {e}{}", https_mismatch_hint(&url, &e))))?;
+            .map_err(|e| {
+                error!("QIDO-RS request failed for {request_url}: {e}");
+                BackendError(format!("DICOMweb request failed for {url}: {e}{}", https_mismatch_hint(&url, &e)))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
+            error!("QIDO-RS HTTP {status} for {request_url}: {body}");
             return Err(BackendError(format!(
                 "DICOMweb request failed for {url}: HTTP {status} {body}"
             )));
         }
 
-        resp.json::<Vec<Value>>().map_err(|e| {
+        let results = resp.json::<Vec<Value>>().map_err(|e| {
+            error!("QIDO-RS invalid JSON from {request_url}: {e}");
             BackendError(format!("Invalid DICOMweb JSON response for {url}: {e}"))
-        })
+        })?;
+        debug!("QIDO-RS {request_url} → {} results", results.len());
+        Ok(results)
     }
 }
 
@@ -144,7 +154,7 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
         Err(e) => {
             let detail = reqwest_error_chain(&e);
             let hint = https_mismatch_hint(base, &e);
-            eprintln!("[DICOMWEB] echo failed for {base}: {detail}");
+            warn!("DICOMweb echo failed for {base}: {detail}");
             Err(format!("Connection failed: {detail}{hint}"))
         }
     }
@@ -212,18 +222,18 @@ fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
             let count = extra_roots.len();
             if count > 0 {
                 builder = builder.tls_certs_merge(extra_roots);
-                eprintln!("[DICOMWEB] HTTP client built with {count} local TLS cert(s)");
+                debug!("DICOMweb HTTP client: loaded {count} local TLS cert(s)");
             }
         }
         Err(e) => {
-            eprintln!("[DICOMWEB] failed to load local TLS certs for HTTP client: {e}");
+            warn!("DICOMweb HTTP client: failed to load local TLS certs: {e}");
         }
     }
 
     match builder.build() {
         Ok(client) => client,
         Err(e) => {
-            eprintln!("[DICOMWEB] HTTP client build failed, falling back to defaults: {e:?}");
+            error!("DICOMweb HTTP client build failed, falling back to defaults: {e:?}");
             Client::builder().timeout(timeout).build().unwrap_or_else(|_| Client::new())
         }
     }
@@ -235,6 +245,7 @@ impl DicomBackend for DicomwebBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        debug!("QIDO-RS query_studies: {}", self.base_url);
         let mut common_params: Vec<(String, String)> = Vec::new();
         if let Some(v) = query.date_range() {
             common_params.push(("StudyDate".to_owned(), v));
@@ -338,12 +349,16 @@ impl DicomBackend for DicomwebBackend {
                 });
         }
 
-        Ok(grouped.into_values().collect())
+        let patients: Vec<Patient> = grouped.into_values().collect();
+        info!("QIDO-RS query_studies: {} patient(s) found", patients.len());
+        Ok(patients)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
+        debug!("QIDO-RS query_series: study={study_instance_uid}");
         let suffix = format!("studies/{study_instance_uid}/series");
         let datasets = self.send_json_query(&suffix, &[])?;
+        info!("QIDO-RS query_series: {} series found for study={study_instance_uid}", datasets.len());
         Ok(datasets
             .into_iter()
             .map(|ds| Series {
@@ -364,6 +379,7 @@ impl DicomBackend for DicomwebBackend {
         series_instance_uid: &str,
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
+        debug!("QIDO-RS query_instances: study={study_instance_uid} series={series_instance_uid} modality={modality}");
         let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
         let mut fields: Vec<(&str, &str)> = Vec::new();
         if is_rtstruct(modality) {
@@ -406,6 +422,7 @@ impl DicomBackend for DicomwebBackend {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let datasets = self.send_json_query(&suffix, &params)?;
+        info!("QIDO-RS query_instances: {} instances found for series={series_instance_uid}", datasets.len());
         Ok(datasets
             .into_iter()
             .map(|ds| Instance {
@@ -424,6 +441,7 @@ impl DicomBackend for DicomwebBackend {
         sop_instance_uid: &str,
         _sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
+        debug!("WADO-RS get_instance: sop={sop_instance_uid}");
         let bytes = self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
         OpenFileOptions::new()
             .read_preamble(ReadPreamble::Auto)
@@ -437,6 +455,7 @@ impl DicomBackend for DicomwebBackend {
         series_instance_uid: &str,
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
+        debug!("WADO-RS get_series_objects: series={series_instance_uid}");
         let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
 
         // Fetch all instances in parallel, one thread per instance.
@@ -465,23 +484,32 @@ impl DicomBackend for DicomwebBackend {
             })
             .collect();
 
+        let total = handles.len();
+        let mut received = 0usize;
         for handle in handles {
             match handle.join() {
-                Ok(Ok(obj)) => on_instance(obj),
-                Ok(Err(e)) => return Err(e),
+                Ok(Ok(obj)) => { received += 1; on_instance(obj); }
+                Ok(Err(e)) => {
+                    error!("WADO-RS instance fetch failed for series={series_instance_uid}: {e}");
+                    return Err(e);
+                }
                 Err(_) => return Err(BackendError("WADO-RS fetch thread panicked".to_owned())),
             }
         }
+        info!("WADO-RS get_series_objects: {received}/{total} instances fetched for series={series_instance_uid}");
         Ok(())
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
+        info!("STOW-RS store_instance: {}", file_path.display());
         let file_bytes = std::fs::read(file_path)
             .map_err(|e| BackendError(format!("STOW-RS: read file: {e}")))?;
         self.stow_rs_bytes(file_bytes)
     }
 
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
+        let sop = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
+        info!("STOW-RS store_instance_object: sop={sop}");
         let mut file_bytes: Vec<u8> = Vec::new();
         obj.write_all(&mut file_bytes)
             .map_err(|e| BackendError(format!("STOW-RS: serialize object: {e}")))?;
@@ -502,21 +530,27 @@ impl DicomwebBackend {
             "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
         );
         let url = self.endpoint("studies");
+        debug!("STOW-RS POST {} ({} bytes payload)", url, file_bytes.len());
         let resp = self
             .client
             .post(&url)
             .header("Content-Type", content_type)
             .body(body)
             .send()
-            .map_err(|e| super::BackendError(format!("STOW-RS request failed for {url}: {e}")))?;
+            .map_err(|e| {
+                error!("STOW-RS request failed for {url}: {e}");
+                super::BackendError(format!("STOW-RS request failed for {url}: {e}"))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().unwrap_or_default();
+            error!("STOW-RS HTTP {status} for {url}: {body_text}");
             return Err(super::BackendError(format!(
                 "STOW-RS failed for {url}: HTTP {status} {body_text}"
             )));
         }
+        info!("STOW-RS complete: HTTP {} for {url}", resp.status().as_u16());
         Ok(())
     }
 
@@ -531,17 +565,22 @@ impl DicomwebBackend {
             "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
         );
         let url = self.endpoint(&suffix);
+        debug!("WADO-RS GET {url}");
 
         let resp = self
             .client
             .get(url.clone())
             .header("Accept", "application/dicom")
             .send()
-            .map_err(|e| BackendError(format!("WADO-RS request failed for {url}: {e}")))?;
+            .map_err(|e| {
+                error!("WADO-RS request failed for {url}: {e}");
+                BackendError(format!("WADO-RS request failed for {url}: {e}"))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
+            error!("WADO-RS HTTP {status} for {url}: {body}");
             return Err(BackendError(format!(
                 "WADO-RS request failed for {url}: HTTP {status} {body}"
             )));
@@ -552,6 +591,7 @@ impl DicomwebBackend {
             .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?
             .to_vec();
 
+        debug!("WADO-RS received {} bytes for sop={sop_instance_uid}", bytes.len());
         if bytes.starts_with(b"--") {
             Ok(extract_first_multipart_body(&bytes).unwrap_or(bytes))
         } else {
