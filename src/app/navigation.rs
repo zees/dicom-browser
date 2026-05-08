@@ -324,7 +324,7 @@ impl DicomBrowserApp {
                         label: format!("{} #{}", series.modality, instance.instance_number),
                     }),
                     specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
-                    viewer: AttributeEditorDialog::default(),
+                    viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
             });

@@ -73,7 +73,7 @@ impl DicomBrowserApp {
                         .into_owned(),
                 },
                 specialized_view,
-                viewer,
+                viewer: Box::new(viewer),
                 loading: false,
             },
         });

@@ -631,8 +631,9 @@ impl DimseBackend {
                             0xFF00 | 0xFF01 => {
                                 // Pending — the identifier follows.
                                 let id_data = match data_pdv {
-                                    Some((_, d)) => d,
-                                    None if has_dataset => collect_data_pdus(&mut assoc)?,
+                                    Some((_, d, true)) => d,
+                                    Some((_, initial, false)) => collect_data_pdus(&mut assoc, initial)?,
+                                    None if has_dataset => collect_data_pdus(&mut assoc, Vec::new())?,
                                     None => continue 'recv,
                                 };
                                 match decode_dataset(&id_data, &pc.transfer_syntax) {
@@ -750,8 +751,9 @@ impl DimseBackend {
 
                                 // Receive the dataset.
                                 let store_data = match data_pdv {
-                                    Some((_, d)) => d,
-                                    None if has_dataset => collect_data_pdus(&mut assoc)?,
+                                    Some((_, d, true)) => d,
+                                    Some((_, initial, false)) => collect_data_pdus(&mut assoc, initial)?,
+                                    None if has_dataset => collect_data_pdus(&mut assoc, Vec::new())?,
                                     None => Vec::new(),
                                 };
 
@@ -919,8 +921,9 @@ impl DimseBackend {
                                 let msg_id = get_u16(&cmd_obj, tags::MESSAGE_ID);
 
                                 let store_data = match data_pdv {
-                                    Some((_, d)) => d,
-                                    None if has_dataset => collect_data_pdus(&mut assoc)?,
+                                    Some((_, d, true)) => d,
+                                    Some((_, initial, false)) => collect_data_pdus(&mut assoc, initial)?,
+                                    None if has_dataset => collect_data_pdus(&mut assoc, Vec::new())?,
                                     None => Vec::new(),
                                 };
 
@@ -1312,8 +1315,8 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("C-STORE: send command: {e}")))?;
 
         // Send dataset in chunks respecting max PDU size.
-        // Reserve ~32 bytes for PDU/PDV framing overhead per chunk.
-        let chunk_size = (self.config.max_pdu_length as usize).saturating_sub(32).max(512);
+        // max_pdu_length excludes the 6-byte PDU header; subtract only the 6-byte PDV header.
+        let chunk_size = (self.config.max_pdu_length as usize).saturating_sub(6).max(512);
         let data = &dataset_buf;
         if data.is_empty() {
             assoc
@@ -1761,24 +1764,25 @@ fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool), BackendE
 
 // ── P-DATA helpers ───────────────────────────────────────────────────────────
 
-type PDataParts = (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>)>);
+type PDataParts = (Option<(u8, Vec<u8>)>, Option<(u8, Vec<u8>, bool)>);
 
 /// Separate a list of `PDataValue`s into (command_bytes, data_bytes).
 fn split_command_data(pdvs: Vec<PDataValue>) -> PDataParts {
     let mut cmd: Option<(u8, Vec<u8>)> = None;
-    let mut dat: Option<(u8, Vec<u8>)> = None;
+    let mut dat: Option<(u8, Vec<u8>, bool)> = None;
     for pdv in pdvs {
         match pdv.value_type {
             PDataValueType::Command => cmd = Some((pdv.presentation_context_id, pdv.data)),
-            PDataValueType::Data => dat = Some((pdv.presentation_context_id, pdv.data)),
+            PDataValueType::Data => dat = Some((pdv.presentation_context_id, pdv.data, pdv.is_last)),
         }
     }
     (cmd, dat)
 }
 
 /// Receive P-DATA PDUs and accumulate data bytes until `is_last = true`.
-fn collect_data_pdus(assoc: &mut DimseClientAssociation) -> Result<Vec<u8>, BackendError> {
-    let mut all: Vec<u8> = Vec::new();
+/// `initial` holds bytes already extracted from the first PDU (non-final Data PDV).
+fn collect_data_pdus(assoc: &mut DimseClientAssociation, initial: Vec<u8>) -> Result<Vec<u8>, BackendError> {
+    let mut all: Vec<u8> = initial;
     loop {
         match assoc
             .receive()
@@ -1873,10 +1877,12 @@ fn parse_as_dcm_object(
 }
 
 /// Receive data PDVs from a `ServerAssociation` until `is_last = true`.
+/// `initial` holds bytes already extracted from the first PDU (non-final Data PDV).
 fn collect_scp_data_pdus(
     assoc: &mut ServerAssociation<std::net::TcpStream>,
+    initial: Vec<u8>,
 ) -> Result<Vec<u8>, BackendError> {
-    let mut all: Vec<u8> = Vec::new();
+    let mut all: Vec<u8> = initial;
     loop {
         match assoc.receive().map_err(|e| BackendError(format!("SCP receive data PDU: {e}")))? {
             Pdu::PData { data } => {
@@ -1991,9 +1997,18 @@ fn handle_cmove_scp_connection(
                     .unwrap_or(NO_DATASET) != NO_DATASET;
 
                 let store_data = match data_pdv {
-                    Some((_, d)) => d,
+                    Some((_, d, true)) => d,
+                    Some((_, initial, false)) => {
+                        match collect_scp_data_pdus(&mut scp_assoc, initial) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                eprintln!("[C-MOVE SCP] data collect error: {e}");
+                                continue 'conn;
+                            }
+                        }
+                    }
                     None if has_dataset => {
-                        match collect_scp_data_pdus(&mut scp_assoc) {
+                        match collect_scp_data_pdus(&mut scp_assoc, Vec::new()) {
                             Ok(d) => d,
                             Err(e) => {
                                 eprintln!("[C-MOVE SCP] data collect error: {e}");
