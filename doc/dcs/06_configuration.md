@@ -1,0 +1,65 @@
+# 6 Configuration
+
+## 6.1 General Configuration Parameters
+
+The browser stores connection history in `connections.toml` and application settings in `settings.toml` in the platform configuration directory (`~/.config/dicom_browser/` on Linux, `%APPDATA%\dicom_browser\` on Windows). Configuration is managed through the graphical user interface.
+
+| Parameter | Config Key | Type | Default | Description |
+|-----------|------------|------|---------|-------------|
+| Log level | `log_level` | string | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"` (in `settings.toml`) |
+
+## 6.2 Configuration of DIMSE Services
+
+DIMSE connections are stored as entries in the `connections` array in `connections.toml` with `type = "dimse"`.
+
+### 6.2.1 Verification Service Configuration
+
+Uses the same association parameters as all DIMSE services (see 6.2.7).
+
+### 6.2.5 Storage Service Configuration
+
+Uses the same association parameters as all DIMSE services (see 6.2.7). No separate storage-specific settings.
+
+### 6.2.7 Query/Retrieve Service Configuration
+
+| Parameter | Config Key | Type | Default | Description |
+|-----------|------------|------|---------|-------------|
+| Remote address | `address` | string | — | `AET@host:port` or `dimses://AET@host:port` |
+| Connection name | `name` | string | — | Optional human-readable label |
+| Calling AE title | `calling_ae_title` | string | `"DICOM_BROWSER"` | AE title used for outbound associations |
+| Retrieve method | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
+| Retrieve mode | `retrieve_mode` | string | `"series_get"` | `"series_get"` or `"parallel_instance_get"` |
+| C-MOVE AE title | `move_aet` | string | (calling AET) | Local AE title advertised to SCP as C-MOVE destination |
+| C-MOVE port | `move_port` | integer | (derived from AET) | Local TCP port for the transient C-MOVE SCP listener |
+| Connection timeout | `connection_timeout_secs` | integer | `10` | TCP connect and association establishment timeout |
+| Response timeout | `response_timeout_secs` | integer | `0` | Read timeout for DIMSE responses (0 = no timeout) |
+| Max PDU length | `max_pdu_length` | integer | `65536` | Maximum PDU receive size in bytes |
+| Transfer PDU length | `transfer_pdu_length` | integer | `0` | Max PDU size for retrieval associations (0 = use `max_pdu_length`) |
+| Max associations | `max_associations` | integer | `10` | Max concurrent outbound associations (default 100 per UI display, stored as 10) |
+| JWT token | `jwt_token` | string | — | Bearer token for User Identity Negotiation |
+| Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations |
+| TLS server name | `tls_server_name` | string | — | SNI hostname for DICOM-TLS (derived from address host when absent) |
+
+## 6.3 Configuration of DICOM Web Services
+
+DICOMWeb connections are stored as entries in the `connections` array in `connections.toml` with `type = "dicom_web"`.
+
+| Parameter | Config Key | Type | Default | Description |
+|-----------|------------|------|---------|-------------|
+| Base URL | `address` | string | — | Base URL of the DICOMWeb server (e.g. `https://pacs.example.org/wado`) |
+| Connection name | `name` | string | — | Optional human-readable label |
+| JWT token | `jwt_token` | string | — | Bearer token for `Authorization: Bearer` header |
+
+TLS configuration (certificate trust) is managed globally via the in-application certificate trust workflow, which stores trusted PEM certificates in `~/.config/dicom_browser/trusted_certs.pem`.
+
+## 6.4 Configuration of Media Storage Service
+
+Not implemented.
+
+## 6.5 Configuration of Real-Time Video Service
+
+Not implemented.
+
+## 6.6 Configuration of Audit Trail – Syslog
+
+Not implemented. Logging is performed to a file in `~/.config/dicom_browser/logs/` and to stdout via the `simplelog` / `log` framework. Log entries include timestamps, log level, operation name, peer address, and relevant UIDs.
