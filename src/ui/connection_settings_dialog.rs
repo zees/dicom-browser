@@ -281,7 +281,7 @@ impl Default for ConnectionSettingsDialog {
 }
 
 impl ConnectionSettingsDialog {
-    pub fn show(&mut self, ctx: &egui::Context, entries: &mut Vec<Connection>) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, entries: &mut Vec<Connection>, send_destinations: &mut Vec<crate::config::SendDestination>) -> bool {
         // Drain completed echo results.
         while let Ok((idx, state)) = self.echo_rx.try_recv() {
             match state {
@@ -320,7 +320,7 @@ impl ConnectionSettingsDialog {
             .resizable(true)
             .min_width(520.0)
             .show(ctx, |ui| {
-                changed = self.show_contents(ui, entries);
+                changed = self.show_contents(ui, entries, send_destinations);
             });
         self.open = open;
         let cert_changed = self.show_cert_prompt(ctx, entries);
@@ -328,7 +328,7 @@ impl ConnectionSettingsDialog {
         changed || cert_changed
     }
 
-    fn show_contents(&mut self, ui: &mut Ui, entries: &mut Vec<Connection>) -> bool {
+    fn show_contents(&mut self, ui: &mut Ui, entries: &mut Vec<Connection>, send_destinations: &mut Vec<crate::config::SendDestination>) -> bool {
         let mut changed = false;
         let mut to_delete: Option<usize> = None;
         let mut to_edit: Option<usize> = None;
@@ -722,6 +722,18 @@ impl ConnectionSettingsDialog {
             }
         });
 
+        // ── Send Destinations ─────────────────────────────────────────────
+        ui.add_space(8.0);
+        ui.separator();
+        if CollapsingHeader::new("Send Destinations")
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= show_send_destinations(ui, send_destinations);
+            })
+            .header_response
+            .clicked()
+        {}
+
         changed
     }
 
@@ -914,4 +926,76 @@ impl ConnectionSettingsDialog {
             false
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Send Destinations editor (free function, called from show_contents)
+// ---------------------------------------------------------------------------
+
+fn show_send_destinations(ui: &mut egui::Ui, destinations: &mut Vec<crate::config::SendDestination>) -> bool {
+    use crate::config::SendDestination;
+
+    let mut changed = false;
+    let mut to_delete: Option<usize> = None;
+
+    ui.label(
+        egui::RichText::new("Named destinations for Send push modes (DIMSE AETs and DICOMweb URLs).")
+            .small()
+            .color(egui::Color32::from_gray(160)),
+    );
+    ui.add_space(4.0);
+
+    // Editable list — one row per destination.
+    for (i, dest) in destinations.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            match dest {
+                SendDestination::Dimse { ae_title, name } => {
+                    ui.label(egui::RichText::new("AET").small().monospace()
+                        .color(egui::Color32::from_rgb(0x18, 0x5f, 0xa5)));
+                    if ui.add(egui::TextEdit::singleline(ae_title).desired_width(120.0)
+                        .hint_text("AE Title")).changed() { changed = true; }
+                    let mut n = name.clone().unwrap_or_default();
+                    if ui.add(egui::TextEdit::singleline(&mut n).desired_width(120.0)
+                        .hint_text("optional name")).changed() {
+                        *name = if n.trim().is_empty() { None } else { Some(n.trim().to_owned()) };
+                        changed = true;
+                    }
+                }
+                SendDestination::DicomWeb { url, name } => {
+                    ui.label(egui::RichText::new("URL").small().monospace()
+                        .color(egui::Color32::from_rgb(0x0f, 0x6e, 0x56)));
+                    if ui.add(egui::TextEdit::singleline(url).desired_width(200.0)
+                        .hint_text("http://...")).changed() { changed = true; }
+                    let mut n = name.clone().unwrap_or_default();
+                    if ui.add(egui::TextEdit::singleline(&mut n).desired_width(120.0)
+                        .hint_text("optional name")).changed() {
+                        *name = if n.trim().is_empty() { None } else { Some(n.trim().to_owned()) };
+                        changed = true;
+                    }
+                }
+            }
+            if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                to_delete = Some(i);
+            }
+        });
+    }
+
+    if let Some(idx) = to_delete {
+        destinations.remove(idx);
+        changed = true;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.small_button("+ AE Title").clicked() {
+            destinations.push(SendDestination::Dimse { name: None, ae_title: String::new() });
+            changed = true;
+        }
+        if ui.small_button("+ DICOMweb URL").clicked() {
+            destinations.push(SendDestination::DicomWeb { name: None, url: "http://".to_owned() });
+            changed = true;
+        }
+    });
+
+    changed
 }

@@ -386,4 +386,8 @@ impl DicomBackend for DimseBackend {
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
         self.do_cstore_object(obj)
     }
+
+    fn as_cmove_push_capable(&self) -> Option<&dyn crate::backend::CMovePushCapable> {
+        Some(self)
+    }
 }
