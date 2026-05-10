@@ -126,6 +126,9 @@ pub struct DicomBrowserApp {
     show_recent_items_dialog: bool,
     recent_items_search: String,
     recent_items_selected: Option<String>,
+
+    // Named DICOM destinations for Send push modes.
+    pub(super) send_destinations: Vec<crate::config::SendDestination>,
 }
 
 impl DicomBrowserApp {
@@ -145,6 +148,7 @@ impl DicomBrowserApp {
     ) -> Self {
         let cfg = Config::load_or_default();
         let last_address = cfg.last_address().unwrap_or("").to_owned();
+        let send_destinations = cfg.send_destinations.clone();
         let mut address_bar = AddressBar::from_history(cfg.connections, last_address);
 
         if let Some(input) = startup_input {
@@ -221,6 +225,7 @@ impl DicomBrowserApp {
             show_recent_items_dialog: false,
             recent_items_search: String::new(),
             recent_items_selected: None,
+            send_destinations,
         };
 
         if let Some(path) = preload_file {
@@ -474,7 +479,7 @@ impl eframe::App for DicomBrowserApp {
                     ui.horizontal(|ui| {
                         ui.heading("🏥");
                         ui.add_space(4.0);
-                        if self.address_bar.show(ui) {
+                        if self.address_bar.show(ui, &mut self.send_destinations) {
                             self.connect_to_address();
                         }
                         if self.address_bar.settings_changed {
@@ -753,7 +758,9 @@ impl eframe::App for DicomBrowserApp {
                 &ctx,
                 ui,
                 &mut self.address_bar.history,
+                &mut self.send_destinations,
             ) {
+                self.persist_address_history();
                 self.start_trans_move(req, &ctx);
             }
         }

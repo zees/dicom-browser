@@ -121,6 +121,7 @@ impl DicomBrowserApp {
         cfg.last_connection_idx = self.address_bar.history
             .iter()
             .position(|c| c.address() == self.address_bar.current);
+        cfg.send_destinations = self.send_destinations.clone();
         let _ = cfg.save();
     }
 

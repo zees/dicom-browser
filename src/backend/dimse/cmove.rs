@@ -12,6 +12,7 @@ use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{error, info, warn};
 use super::DimseBackend;
 use super::BackendError;
+use crate::backend::{CMovePushCapable, CMovePushProgress, CMovePushScope};
 use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
 use super::pdu::{
     build_cmove_rq, build_cstore_rsp, encode_dataset,
@@ -175,6 +176,157 @@ impl DimseBackend {
             }
         }
         scu_result
+    }
+}
+
+impl DimseBackend {
+    /// C-MOVE Push: issue C-MOVE-RQ to the source SCP with `destination_aet` as the
+    /// Move Destination. The source SCP delivers instances directly to that AET.
+    /// The browser does NOT open a local SCP listener — it only reads RSP counters.
+    pub(super) fn do_cmove_push(
+        &self,
+        scope: &CMovePushScope,
+        destination_aet: &str,
+        on_progress: &mut dyn FnMut(CMovePushProgress),
+    ) -> Result<(), BackendError> {
+        let msg_id = self.move_msg_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _permit = self.acquire_assoc_permit();
+
+        let mut assoc = establish_dimse_assoc(
+            with_read_timeout(
+                base_assoc_opts(&self.config)
+                    .max_pdu_length(self.config.max_pdu_length)
+                    .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
+                    .with_abstract_syntax(STUDY_ROOT_MOVE),
+                self.config.response_timeout_secs,
+            ),
+            &self.config,
+            "C-MOVE Push",
+        )?;
+
+        let move_pc = assoc
+            .presentation_contexts()
+            .first()
+            .cloned()
+            .ok_or_else(|| BackendError("C-MOVE Push: no presentation context accepted".to_owned()))?;
+
+        // Build identifier dataset based on scope.
+        let level = if scope.sop_uid.is_some() {
+            "IMAGE"
+        } else if scope.series_uid.is_some() {
+            "SERIES"
+        } else {
+            "STUDY"
+        };
+        let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
+            DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, level),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, scope.study_uid.as_str()),
+        ];
+        if let Some(series) = &scope.series_uid {
+            elems.push(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series.as_str()));
+        }
+        if let Some(sop) = &scope.sop_uid {
+            elems.push(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop.as_str()));
+        }
+        let id_obj = InMemDicomObject::from_element_iter(elems);
+        let id_bytes = encode_dataset(&id_obj, &move_pc.transfer_syntax)?;
+
+        assoc
+            .send(&Pdu::PData {
+                data: vec![
+                    PDataValue {
+                        presentation_context_id: move_pc.id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        // Use destination_aet, not self.move_aet.
+                        data: build_cmove_rq(STUDY_ROOT_MOVE, destination_aet, msg_id),
+                    },
+                    PDataValue {
+                        presentation_context_id: move_pc.id,
+                        value_type: PDataValueType::Data,
+                        is_last: true,
+                        data: id_bytes,
+                    },
+                ],
+            })
+            .map_err(|e| BackendError(format!("C-MOVE Push: send RQ: {e}")))?;
+
+        info!("C-MOVE Push: sent RQ → {destination_aet} for study={}", scope.study_uid);
+
+        // Read C-MOVE-RSP PDUs until terminal status, emitting progress on each pending.
+        let mut final_status = 0u16;
+        'recv: loop {
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    let (cmd_pdv, _) = split_command_data(data);
+                    if let Some((_, cmd_bytes)) = cmd_pdv {
+                        let (_, status, _) = parse_command_field_status(&cmd_bytes)?;
+
+                        // Extract sub-operation counters from the command dataset.
+                        let cmd_obj = match decode_implicit_le(&cmd_bytes) {
+                            Ok(o) => o,
+                            Err(_) => { final_status = status; break 'recv; }
+                        };
+                        let progress = CMovePushProgress {
+                            remaining: get_u16(&cmd_obj, tags::NUMBER_OF_REMAINING_SUBOPERATIONS),
+                            completed: get_u16(&cmd_obj, tags::NUMBER_OF_COMPLETED_SUBOPERATIONS),
+                            failed:    get_u16(&cmd_obj, tags::NUMBER_OF_FAILED_SUBOPERATIONS),
+                            warning:   get_u16(&cmd_obj, tags::NUMBER_OF_WARNING_SUBOPERATIONS),
+                            status,
+                        };
+
+                        match status {
+                            0xFF00 | 0xFF01 => {
+                                on_progress(progress);
+                            }
+                            0x0000 => {
+                                on_progress(progress);
+                                final_status = status;
+                                break 'recv;
+                            }
+                            0xB000 | 0xB006 | 0xB007 => {
+                                on_progress(progress);
+                                final_status = status;
+                                break 'recv;
+                            }
+                            s => {
+                                warn!("C-MOVE Push error status: 0x{s:04X}");
+                                on_progress(progress);
+                                final_status = s;
+                                break 'recv;
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => {
+                    let _ = assoc.send(&Pdu::ReleaseRP);
+                    break 'recv;
+                }
+                Ok(Pdu::ReleaseRP) | Ok(Pdu::AbortRQ { .. }) | Err(_) => break 'recv,
+                Ok(_) => {}
+            }
+        }
+        let _ = assoc.release();
+
+        if final_status == 0x0000 || final_status == 0xB000 || final_status == 0xB006 {
+            Ok(())
+        } else if final_status == 0 {
+            // Association closed before terminal RSP.
+            Ok(())
+        } else {
+            Err(BackendError(format!("C-MOVE Push failed: status 0x{final_status:04X}")))
+        }
+    }
+}
+
+impl CMovePushCapable for super::DimseBackend {
+    fn cmove_push(
+        &self,
+        scope: &CMovePushScope,
+        destination_aet: &str,
+        on_progress: &mut dyn FnMut(CMovePushProgress),
+    ) -> Result<(), BackendError> {
+        self.do_cmove_push(scope, destination_aet, on_progress)
     }
 }
 

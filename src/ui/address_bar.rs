@@ -3,7 +3,7 @@ use std::path::Path;
 use egui::{ComboBox, RichText, Ui};
 
 use crate::backend::{AddressKind, classify_address, default_connection_for_address};
-use crate::config::Connection;
+use crate::config::{Connection, SendDestination};
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 
 #[derive(Default)]
@@ -56,7 +56,7 @@ impl AddressBar {
     }
 
     /// Returns `true` when the user confirms a connection.
-    pub fn show(&mut self, ui: &mut Ui) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, send_destinations: &mut Vec<SendDestination>) -> bool {
         self.settings_changed = false;
         let mut confirmed = false;
         let tls_state = self.current_tls_state();
@@ -158,7 +158,7 @@ impl AddressBar {
             self.current = self.editing.clone();
         }
 
-        if self.settings_dialog.show(ui.ctx(), &mut self.history) {
+        if self.settings_dialog.show(ui.ctx(), &mut self.history, send_destinations) {
             self.settings_changed = true;
         }
 
