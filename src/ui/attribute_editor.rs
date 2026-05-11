@@ -654,6 +654,7 @@ impl AttributeEditorDialog {
             // (tag, keyword, vr, multiplicity, raw_value) captured on double-click
             let mut detail_request: Option<(Tag, String, String, u32, String)> = None;
 
+                    let instance_sop_class_uid = prim_val(tree_ref, 0x0008, 0x0016);
                     let rows = collect_visible_rows(tree_ref, 0);
                     let row_count = rows.len();
 
@@ -755,7 +756,9 @@ impl AttributeEditorDialog {
                                                 }
                                                 resp.context_menu(|ui| row_context_menu(
                                                     ui, &tag_str, &node.keyword, &vm_str, &vr_str,
-                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                    &val_str, val_for_search.as_deref(),
+                                                    instance_sop_class_uid.as_deref(),
+                                                    &rows, row_idx,
                                                 ));
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(indent);
@@ -784,7 +787,9 @@ impl AttributeEditorDialog {
                                                 }
                                                 resp.context_menu(|ui| row_context_menu(
                                                     ui, &tag_str, &node.keyword, &vm_str, &vr_str,
-                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                    &val_str, val_for_search.as_deref(),
+                                                    instance_sop_class_uid.as_deref(),
+                                                    &rows, row_idx,
                                                 ));
                                                 ui.label(
                                                     RichText::new(&node.keyword)
@@ -802,7 +807,9 @@ impl AttributeEditorDialog {
                                                 }
                                                 resp.context_menu(|ui| row_context_menu(
                                                     ui, &tag_str, &node.keyword, &vm_str, &vr_str,
-                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                    &val_str, val_for_search.as_deref(),
+                                                    instance_sop_class_uid.as_deref(),
+                                                    &rows, row_idx,
                                                 ));
                                                 ui.label(RichText::new(&vm_str).small().monospace());
                                             });
@@ -816,7 +823,9 @@ impl AttributeEditorDialog {
                                                 }
                                                 resp.context_menu(|ui| row_context_menu(
                                                     ui, &tag_str, &node.keyword, &vm_str, &vr_str,
-                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                    &val_str, val_for_search.as_deref(),
+                                                    instance_sop_class_uid.as_deref(),
+                                                    &rows, row_idx,
                                                 ));
                                                 ui.label(RichText::new(&vr_str).small().monospace());
                                             });
@@ -830,7 +839,9 @@ impl AttributeEditorDialog {
                                                 }
                                                 resp.context_menu(|ui| row_context_menu(
                                                     ui, &tag_str, &node.keyword, &vm_str, &vr_str,
-                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                    &val_str, val_for_search.as_deref(),
+                                                    instance_sop_class_uid.as_deref(),
+                                                    &rows, row_idx,
                                                 ));
                                                 ui.label(RichText::new(&val_str).small().monospace());
                                             });
@@ -1745,6 +1756,7 @@ fn row_context_menu(
     vr_str: &str,
     val_str: &str,
     val_for_search: Option<&str>,
+    instance_sop_class_uid: Option<&str>,
     rows: &[(&AttrNode, usize)],
     row_idx: usize,
 ) {
@@ -1773,6 +1785,19 @@ fn row_context_menu(
     });
 
     ui.separator();
+
+    if let Some(uid) = instance_sop_class_uid {
+        let url = crate::dicomhelper::sop_class_lookup::sop_class_part3_url(uid)
+            .unwrap_or_else(|| {
+                "https://dicom.nema.org/medical/dicom/current/output/chtml/part06/chapter_a.html"
+                    .to_owned()
+            });
+        if ui.button("Lookup SOP Class").clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            ui.close();
+        }
+        ui.separator();
+    }
 
     ui.menu_button("Search", |ui| {
         if ui.button("Search Standard for Attribute").clicked() {
