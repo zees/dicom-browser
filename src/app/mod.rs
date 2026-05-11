@@ -28,6 +28,7 @@ use crate::config::{AppSettings, Config};
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
+    attribute_lookup_dialog::AttributeLookupDialog,
     settings_dialog::SettingsDialog,
     structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
@@ -129,6 +130,9 @@ pub struct DicomBrowserApp {
 
     // Named DICOM destinations for Send push modes.
     pub(super) send_destinations: Vec<crate::config::SendDestination>,
+
+    // Lookup Attribute dialog.
+    attribute_lookup_dialog: AttributeLookupDialog,
 }
 
 impl DicomBrowserApp {
@@ -226,6 +230,7 @@ impl DicomBrowserApp {
             recent_items_search: String::new(),
             recent_items_selected: None,
             send_destinations,
+            attribute_lookup_dialog: AttributeLookupDialog::default(),
         };
 
         if let Some(path) = preload_file {
@@ -467,6 +472,12 @@ impl eframe::App for DicomBrowserApp {
                         ui.checkbox(&mut self.show_structure_view, "Structure View");
                         ui.checkbox(&mut self.show_viewer, "Viewer");
                     });
+                    ui.menu_button("Tools", |ui| {
+                        if ui.button("Lookup Attribute...").clicked() {
+                            self.attribute_lookup_dialog.open();
+                            ui.close();
+                        }
+                    });
                     ui.menu_button("Help", |ui| {
                         if ui.button("About").clicked() {
                             self.show_about_dialog = true;
@@ -534,6 +545,7 @@ impl eframe::App for DicomBrowserApp {
             }
         }
 
+        self.attribute_lookup_dialog.show(ui.ctx());
         self.show_tls_cert_prompt(ui.ctx());
 
         // ----------------------------------------------------------------
