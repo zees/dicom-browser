@@ -650,7 +650,7 @@ impl AttributeEditorDialog {
 
         {
             let mut toggle_row_idx: Option<usize> = None;
-            let select_and_edit: Option<usize> = None;
+            let mut select_and_edit: Option<usize> = None;
             // (tag, keyword, vr, multiplicity, raw_value) captured on double-click
             let mut detail_request: Option<(Tag, String, String, u32, String)> = None;
 
@@ -705,87 +705,28 @@ impl AttributeEditorDialog {
                                             // full cell rect so any column detects double-click.
                                             let mut row_double_clicked = false;
                                             let row_id = egui::Id::new("attr_row_dbl").with(row_idx);
+                                            row.set_selected(_is_selected);
 
-                                            // Tag column
-                                            row.col(|ui| {
-                                                row_double_clicked |= ui
-                                                    .interact(ui.max_rect(), row_id.with(0u8), egui::Sense::click())
-                                                    .double_clicked();
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(indent);
-                                                    let has_children = !node.children.is_empty();
-                                                    if has_children {
-                                                        let arrow = if node.expanded { "▾" } else { "▸" };
-                                                        if ui.small_button(arrow).clicked() {
-                                                            toggle_row_idx = Some(row_idx);
-                                                        }
-                                                    } else {
-                                                        ui.add_space(18.0);
-                                                    }
-                                                    let tag_str = format!(
-                                                        "({:04X},{:04X})",
-                                                        tag.group(),
-                                                        tag.element()
-                                                    );
-                                                    let tag_label = RichText::new(&tag_str)
-                                                        .small()
-                                                        .monospace();
-                                                    {
-                                                        ui.label(tag_label);
-                                                    }
-                                                    /*
-                                                    if ui
-                                                        .selectable_label(is_selected, tag_label)
-                                                        .clicked()
-                                                    {
-                                                        if !matches!(node.value, NodeValue::SequenceItem { .. }) {
-                                                            select_and_edit = Some(row_idx);
-                                                        }
-                                                    }*/
-
-                                                });
-                                            });
-
-                                            // Keyword column
-                                            row.col(|ui| {
-                                                row_double_clicked |= ui
-                                                    .interact(ui.max_rect(), row_id.with(1u8), egui::Sense::click())
-                                                    .double_clicked();
-                                                ui.label(
-                                                    RichText::new(&node.keyword)
-                                                        .small()
-                                                        .monospace(),
-                                                );
-                                            });
-
-                                            // VM column
+                                            let tag_str = format!(
+                                                "({:04X},{:04X})",
+                                                tag.group(),
+                                                tag.element()
+                                            );
+                                            let val_for_search: Option<String> = match &node.value {
+                                                NodeValue::Primitive { display, .. } => Some(display.clone()),
+                                                _ => None,
+                                            };
                                             let vm_str = match &node.value {
                                                 NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
                                                 NodeValue::Sequence { item_count, .. } => format!("{}", item_count),
                                                 NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                                                 NodeValue::Other { .. } => "—".to_owned(),
                                             };
-                                            row.col(|ui| {
-                                                row_double_clicked |= ui
-                                                    .interact(ui.max_rect(), row_id.with(2u8), egui::Sense::click())
-                                                    .double_clicked();
-                                                ui.label(RichText::new(&vm_str).small().monospace());
-                                            });
-
-                                            // VR column
                                             let vr_str = match &node.value {
                                                 NodeValue::Primitive { vr, .. } => vr.clone(),
                                                 NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
                                                 NodeValue::Other { vr } => vr.clone(),
                                             };
-                                            row.col(|ui| {
-                                                row_double_clicked |= ui
-                                                    .interact(ui.max_rect(), row_id.with(3u8), egui::Sense::click())
-                                                    .double_clicked();
-                                                ui.label(RichText::new(&vr_str).small().monospace());
-                                            });
-
-                                            // Value column
                                             let val_str = match &node.value {
                                                 NodeValue::Primitive { vr, display, multiplicity } => {
                                                     if *multiplicity > 1 {
@@ -804,10 +745,93 @@ impl AttributeEditorDialog {
                                                 NodeValue::SequenceItem { .. } => String::new(),
                                                 NodeValue::Other { .. } => "<binary>".to_owned(),
                                             };
+
+                                            // Tag column
                                             row.col(|ui| {
-                                                row_double_clicked |= ui
-                                                    .interact(ui.max_rect(), row_id.with(4u8), egui::Sense::click())
-                                                    .double_clicked();
+                                                let resp = ui.interact(ui.max_rect(), row_id.with(0u8), egui::Sense::click());
+                                                row_double_clicked |= resp.double_clicked();
+                                                if resp.clicked() && !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                                                    select_and_edit = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| row_context_menu(
+                                                    ui, &tag_str, &node.keyword, &vm_str, &vr_str,
+                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                ));
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(indent);
+                                                    let has_children = !node.children.is_empty();
+                                                    if has_children {
+                                                        let arrow = if node.expanded { "▾" } else { "▸" };
+                                                        if ui.small_button(arrow).clicked() {
+                                                            toggle_row_idx = Some(row_idx);
+                                                        }
+                                                    } else {
+                                                        ui.add_space(18.0);
+                                                    }
+                                                    let tag_label = RichText::new(&tag_str)
+                                                        .small()
+                                                        .monospace();
+                                                    ui.label(tag_label);
+                                                });
+                                            });
+
+                                            // Keyword column
+                                            row.col(|ui| {
+                                                let resp = ui.interact(ui.max_rect(), row_id.with(1u8), egui::Sense::click());
+                                                row_double_clicked |= resp.double_clicked();
+                                                if resp.clicked() && !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                                                    select_and_edit = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| row_context_menu(
+                                                    ui, &tag_str, &node.keyword, &vm_str, &vr_str,
+                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                ));
+                                                ui.label(
+                                                    RichText::new(&node.keyword)
+                                                        .small()
+                                                        .monospace(),
+                                                );
+                                            });
+
+                                            // VM column
+                                            row.col(|ui| {
+                                                let resp = ui.interact(ui.max_rect(), row_id.with(2u8), egui::Sense::click());
+                                                row_double_clicked |= resp.double_clicked();
+                                                if resp.clicked() && !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                                                    select_and_edit = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| row_context_menu(
+                                                    ui, &tag_str, &node.keyword, &vm_str, &vr_str,
+                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                ));
+                                                ui.label(RichText::new(&vm_str).small().monospace());
+                                            });
+
+                                            // VR column
+                                            row.col(|ui| {
+                                                let resp = ui.interact(ui.max_rect(), row_id.with(3u8), egui::Sense::click());
+                                                row_double_clicked |= resp.double_clicked();
+                                                if resp.clicked() && !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                                                    select_and_edit = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| row_context_menu(
+                                                    ui, &tag_str, &node.keyword, &vm_str, &vr_str,
+                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                ));
+                                                ui.label(RichText::new(&vr_str).small().monospace());
+                                            });
+
+                                            // Value column
+                                            row.col(|ui| {
+                                                let resp = ui.interact(ui.max_rect(), row_id.with(4u8), egui::Sense::click());
+                                                row_double_clicked |= resp.double_clicked();
+                                                if resp.clicked() && !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                                                    select_and_edit = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| row_context_menu(
+                                                    ui, &tag_str, &node.keyword, &vm_str, &vr_str,
+                                                    &val_str, val_for_search.as_deref(), &rows, row_idx,
+                                                ));
                                                 ui.label(RichText::new(&val_str).small().monospace());
                                             });
 
@@ -1711,6 +1735,97 @@ fn toggle_expanded_by_visible_row(nodes: &mut Vec<AttrNode>, target_row: usize) 
 
     let mut idx = 0usize;
     let _ = visit(nodes.as_mut_slice(), target_row, &mut idx);
+}
+
+fn row_context_menu(
+    ui: &mut egui::Ui,
+    tag_str: &str,
+    keyword: &str,
+    vm_str: &str,
+    vr_str: &str,
+    val_str: &str,
+    val_for_search: Option<&str>,
+    rows: &[(&AttrNode, usize)],
+    row_idx: usize,
+) {
+    ui.add_enabled_ui(val_for_search.is_some(), |ui| {
+        if ui.button("Copy Value").clicked() {
+            ui.ctx().copy_text(val_for_search.unwrap_or("").to_owned());
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Copy Special", |ui| {
+        if ui.button("Entire Attribute").clicked() {
+            ui.ctx().copy_text(format!(
+                "{}\t{}\t{}\t{}\t{}", tag_str, keyword, vm_str, vr_str, val_str
+            ));
+            ui.close();
+        }
+        if ui.button("Attribute Tag").clicked() {
+            ui.ctx().copy_text(tag_str.to_owned());
+            ui.close();
+        }
+        if ui.button("Sequence Tag Path").clicked() {
+            ui.ctx().copy_text(compute_sequence_tag_path(rows, row_idx));
+            ui.close();
+        }
+    });
+
+    ui.separator();
+
+    ui.menu_button("Search", |ui| {
+        if ui.button("Search Standard for Attribute").clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                format!("https://dicom.nema.org/search/?q=%22{}%22", tag_str)
+            ));
+            ui.close();
+        }
+        ui.add_enabled_ui(val_for_search.is_some(), |ui| {
+            if ui.button("Search Standard for Value").clicked() {
+                if let Some(val) = val_for_search {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                        format!("https://dicom.nema.org/search/?q=%22{}%22", val)
+                    ));
+                }
+                ui.close();
+            }
+        });
+    });
+}
+
+fn compute_sequence_tag_path(rows: &[(&AttrNode, usize)], target_row: usize) -> String {
+    let (target_node, target_depth) = rows[target_row];
+
+    let mut path: Vec<String> = Vec::new();
+    if !matches!(target_node.value, NodeValue::SequenceItem { .. }) {
+        path.push(format!(
+            "({:04X},{:04X})",
+            target_node.tag.group(),
+            target_node.tag.element()
+        ));
+    }
+
+    let mut seek_depth = target_depth;
+    for i in (0..target_row).rev() {
+        let (node, depth) = rows[i];
+        if depth < seek_depth {
+            seek_depth = depth;
+            if !matches!(node.value, NodeValue::SequenceItem { .. }) {
+                path.push(format!(
+                    "({:04X},{:04X})",
+                    node.tag.group(),
+                    node.tag.element()
+                ));
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+
+    path.reverse();
+    path.join("->")
 }
 
 /// Parse "(GGGG,EEEE)" hex tag string.
