@@ -3,6 +3,7 @@
 mod app;
 mod backend;
 pub mod config;
+pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
 mod logging;
 mod single_instance;
