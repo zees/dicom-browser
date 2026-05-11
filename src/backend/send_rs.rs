@@ -27,6 +27,7 @@ pub struct SendRsResult {
     pub completed:   u16,
     pub failed:      u16,
     pub warning:     u16,
+    #[allow(dead_code)]
     pub failed_uids: Vec<String>,
     /// Raw HTTP status (200 = terminal, 202 = pending).
     #[allow(dead_code)]
