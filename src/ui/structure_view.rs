@@ -99,20 +99,33 @@ fn show_query_attributes(
     let patient = &patients[pi];
 
     // Build sections to display (accumulated top-down)
-    let mut sections: Vec<(&str, &Vec<DicomAttribute>)> = vec![
+    let mut sections_raw: Vec<(&str, &Vec<DicomAttribute>)> = vec![
         ("Patient Level", &patient.attributes),
     ];
     if let Some(si) = selection.study_idx {
         let study = &patient.studies[si];
-        sections.push(("Study Level", &study.attributes));
+        sections_raw.push(("Study Level", &study.attributes));
         if let Some(ri) = selection.series_idx {
             let series = &study.series[ri];
-            sections.push(("Series Level", &series.attributes));
+            sections_raw.push(("Series Level", &series.attributes));
             if let Some(ii) = selection.instance_idx {
-                sections.push(("Instance Level", &series.instances[ii].attributes));
+                sections_raw.push(("Instance Level", &series.instances[ii].attributes));
             }
         }
     }
+
+    // Deduplicate: skip attributes whose tag already appeared in a higher-level section
+    let mut seen_tags: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let sections: Vec<(&str, Vec<&DicomAttribute>)> = sections_raw
+        .into_iter()
+        .filter_map(|(title, attrs)| {
+            let unique: Vec<&DicomAttribute> = attrs
+                .iter()
+                .filter(|a| seen_tags.insert(a.tag.as_str()))
+                .collect();
+            if unique.is_empty() { None } else { Some((title, unique)) }
+        })
+        .collect();
 
     // Header row
     let level_str = match level {
@@ -218,7 +231,7 @@ fn show_query_attributes(
                         h.col(|ui| { ui.strong("Value"); });
                     })
                     .body(|mut body: egui_extras::TableBody<'_>| {
-                        for attr in *attrs {
+                        for attr in attrs.iter().copied() {
                             let is_hit = !needle.is_empty() && (
                                 attr.tag.to_lowercase().contains(&needle)
                                     || attr.name.to_lowercase().contains(&needle)
