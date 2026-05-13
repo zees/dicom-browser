@@ -29,6 +29,7 @@ use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_lookup_dialog::AttributeLookupDialog,
+    get_updates_dialog::GetUpdatesDialog,
     settings_dialog::SettingsDialog,
     structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
@@ -133,6 +134,9 @@ pub struct DicomBrowserApp {
 
     // Lookup Attribute dialog.
     attribute_lookup_dialog: AttributeLookupDialog,
+
+    // Get Updates (FHIR subscription) dialog.
+    get_updates_dialog: GetUpdatesDialog,
 }
 
 impl DicomBrowserApp {
@@ -231,6 +235,7 @@ impl DicomBrowserApp {
             recent_items_selected: None,
             send_destinations,
             attribute_lookup_dialog: AttributeLookupDialog::default(),
+            get_updates_dialog: GetUpdatesDialog::default(),
         };
 
         if let Some(path) = preload_file {
@@ -477,6 +482,10 @@ impl eframe::App for DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
+                        if ui.button("Get Updates...").clicked() {
+                            self.get_updates_dialog.open();
+                            ui.close();
+                        }
                     });
                     ui.menu_button("Help", |ui| {
                         if ui.button("About").clicked() {
@@ -546,6 +555,7 @@ impl eframe::App for DicomBrowserApp {
         }
 
         self.attribute_lookup_dialog.show(ui.ctx());
+        self.get_updates_dialog.show(ui.ctx(), &self.address_bar.history);
         self.show_tls_cert_prompt(ui.ctx());
 
         // ----------------------------------------------------------------
@@ -794,6 +804,10 @@ impl DicomBrowserApp {
                 let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
                 is_https || likely_cert_problem || likely_tls_problem
             }
+            crate::config::Connection::Fhir(cfg) => {
+                let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+                is_https || likely_cert_problem || likely_tls_problem
+            }
             crate::config::Connection::Dimse(cfg) => {
                 let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
                 if dimse_tls_enabled {
@@ -810,6 +824,9 @@ impl DicomBrowserApp {
 
         let diagnostics = match resolved.connection {
             crate::config::Connection::DicomWeb(cfg) => {
+                crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
+            }
+            crate::config::Connection::Fhir(cfg) => {
                 crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
             }
             crate::config::Connection::Dimse(cfg) => {

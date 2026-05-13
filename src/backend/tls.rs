@@ -327,6 +327,15 @@ pub fn apply_cert_trust(conn: config::Connection, diagnostics: &CertDiagnostics)
             cfg.address = rewritten;
             address_rewritten = true;
         }
+    } else if let config::Connection::Fhir(cfg) = &mut updated {
+        if let Ok(Some(rewritten)) = apply_dicomweb_dns_san_fallback(
+            &cfg.address,
+            &diagnostics.host,
+            &diagnostics.info.sans,
+        ) {
+            cfg.address = rewritten;
+            address_rewritten = true;
+        }
     }
 
     CertTrustResult {
@@ -344,6 +353,17 @@ pub fn diagnose_connection_certificate(
 ) -> Option<CertDiagnostics> {
     match conn {
         config::Connection::DicomWeb(cfg) => {
+            let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+            if is_https
+                || looks_like_certificate_error(error)
+                || looks_like_tls_handshake_error(error)
+            {
+                diagnose_https_certificate(&cfg.address).ok()
+            } else {
+                None
+            }
+        }
+        config::Connection::Fhir(cfg) => {
             let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
             if is_https
                 || looks_like_certificate_error(error)

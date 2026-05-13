@@ -1,5 +1,6 @@
 pub mod dimse;
 pub mod dicomweb;
+pub mod fhir;
 pub mod filesystem;
 pub mod references;
 pub mod send_rs;

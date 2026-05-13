@@ -602,6 +602,9 @@ impl DicomBrowserApp {
             Some(Connection::DicomWeb(cfg)) => {
                 format!("{}{}", cfg.address.trim_end_matches('/'), nav_path)
             }
+            Some(Connection::Fhir(cfg)) => {
+                format!("{}{}", cfg.address.trim_end_matches('/'), nav_path)
+            }
             Some(Connection::FileSystem(cfg)) => {
                 format!("dicomfile://{}{}", cfg.address.trim_end_matches('/'), nav_path)
             }

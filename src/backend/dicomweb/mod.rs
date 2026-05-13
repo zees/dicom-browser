@@ -1,6 +1,6 @@
 //! DICOMweb backend using QIDO-RS for queries and WADO-RS for retrieval.
 
-mod http;
+pub(crate) mod http;
 mod json;
 
 use std::collections::{BTreeMap, HashSet};

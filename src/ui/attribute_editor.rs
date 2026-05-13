@@ -1748,6 +1748,7 @@ fn toggle_expanded_by_visible_row(nodes: &mut Vec<AttrNode>, target_row: usize) 
     let _ = visit(nodes.as_mut_slice(), target_row, &mut idx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_context_menu(
     ui: &mut egui::Ui,
     tag_str: &str,

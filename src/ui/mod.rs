@@ -1,4 +1,5 @@
 pub mod address_bar;
+pub mod get_updates_dialog;
 pub mod attribute_lookup_dialog;
 pub mod mlc_view;
 pub mod attribute_renderers;

@@ -5,13 +5,22 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
 ## Features
 
 - **Query**:
+  - **Multiple Backends**
+    - Query
+      - DIMSE
+      - DICOMweb
+      - file system
+      - FHIR
   - **Tree View** – Query Patient → Study → Series → Instance
-  - **Multiple Backends** – Query DIMSE / DICOMWeb / file system DICOM nodes
   - **Sidebar** – show Query details for all levels
   - **Instance Level Query** – Support instance level query for common attributes of common (RT) modalities
   - **Search Query Information** – Search through all query responses (automatic fetching of missing responses)
 - **Retrieve**:
-  - **Multiple Backends** – Retrieve from DIMSE / DICOMWeb / file system DICOM nodes
+  - **Multiple Backends**
+    - Retrieve from
+      - DIMSE
+      - DICOMWeb
+      - file system
   - **Multiple Associations** – handle multiple parallel associations (default: 10)
 - **Attribute Viewer** – View DICOM attributes
   - **ROI Overview** – show ROI details for RT Structure Sets

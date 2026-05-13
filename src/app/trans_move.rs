@@ -4,6 +4,7 @@ use dicom_object::open_file as dicom_open_file;
 use crate::backend::{resolve_address, DicomBackend};
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::config::Connection;
 use crate::ui::trans_move_dialog::{
@@ -243,6 +244,7 @@ impl DicomBrowserApp {
                 let backend: Arc<dyn DicomBackend> = match resolved.connection {
                     Connection::Dimse(cfg) => Arc::new(DimseBackend::new(cfg)),
                     Connection::DicomWeb(cfg) => Arc::new(DicomwebBackend::new(cfg)),
+                    Connection::Fhir(cfg) => Arc::new(FhirBackend::new(cfg)),
                     Connection::FileSystem(cfg) => {
                         let db = crate::config::config_dir().join("filesystem_cache.db");
                         Arc::new(FilesystemBackend::new(cfg, db))
