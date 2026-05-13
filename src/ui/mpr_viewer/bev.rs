@@ -40,13 +40,7 @@ pub(super) fn compute_bev_projection(
         control_point.gantry_angle_deg,
         control_point.patient_support_angle_deg,
     );
-    let base_up = if beam_dir[2].abs() < 0.95 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let right_beam = normalize3(cross3(base_up, beam_dir));
-    let up_beam = normalize3(cross3(beam_dir, right_beam));
+    let (right_beam, up_beam) = beam_frame_axes(beam_dir);
 
     let collimator_rad = control_point.collimator_angle_deg.to_radians();
     let right = rotate_about_axis(right_beam, beam_dir, collimator_rad);
@@ -238,6 +232,20 @@ fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
     ])
 }
 
+fn beam_frame_axes(beam_dir: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let base_up = if beam_dir[2].abs() < 0.95 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+
+    // Treat the BEV as a camera looking from the source toward isocenter.
+    // Using forward × up keeps the image handedness consistent with that view.
+    let right_beam = normalize3(cross3(beam_dir, base_up));
+    let up_beam = normalize3(cross3(right_beam, beam_dir));
+    (right_beam, up_beam)
+}
+
 fn rotate_about_axis(v: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [f32; 3] {
     let axis = normalize3(axis);
     let cos = angle_rad.cos();
@@ -346,4 +354,46 @@ fn sample_trilinear(vol: &ImageVolume, zf: f32, yf: f32, xf: f32) -> f32 {
     let c0 = c00 * (1.0 - ty) + c01 * ty;
     let c1 = c10 * (1.0 - ty) + c11 * ty;
     c0 * (1.0 - tz) + c1 * tz
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{beam_direction, beam_frame_axes};
+
+    fn assert_vec3_close(actual: [f32; 3], expected: [f32; 3]) {
+        for (actual_component, expected_component) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual_component - expected_component).abs() <= 1e-4,
+                "expected {expected_component}, got {actual_component}",
+            );
+        }
+    }
+
+    #[test]
+    fn gantry_zero_uses_source_view_handedness() {
+        let beam_dir = beam_direction(0.0, 0.0);
+        let (right, up) = beam_frame_axes(beam_dir);
+
+        assert_vec3_close(beam_dir, [0.0, 1.0, 0.0]);
+        assert_vec3_close(right, [1.0, 0.0, 0.0]);
+        assert_vec3_close(up, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn beam_frame_axes_stay_orthonormal_for_cardinal_angles() {
+        for (gantry_deg, couch_deg) in [(0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0), (0.0, 90.0)] {
+            let beam_dir = beam_direction(gantry_deg, couch_deg);
+            let (right, up) = beam_frame_axes(beam_dir);
+
+            let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let norm = |v: [f32; 3]| dot(v, v).sqrt();
+
+            assert!(dot(beam_dir, right).abs() <= 1e-4);
+            assert!(dot(beam_dir, up).abs() <= 1e-4);
+            assert!(dot(right, up).abs() <= 1e-4);
+            assert!((norm(beam_dir) - 1.0).abs() <= 1e-4);
+            assert!((norm(right) - 1.0).abs() <= 1e-4);
+            assert!((norm(up) - 1.0).abs() <= 1e-4);
+        }
+    }
 }

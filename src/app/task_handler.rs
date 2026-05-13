@@ -8,6 +8,10 @@ use super::DicomBrowserApp;
 use super::series_worker::decode_series_frames;
 use super::types::{TabContent, TaskResult};
 
+fn patient_sort_key(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
 impl DicomBrowserApp {
     /// Drain the background task channel, release buffered frames, and finalize
     /// completed series/MPR tabs.  Call once per frame at the start of `ui()`.
@@ -41,7 +45,15 @@ impl DicomBrowserApp {
                     self.loading_patients = false;
                     self.patients_load_progress = None;
                     match result {
-                        Ok(patients) => {
+                        Ok(mut patients) => {
+                            patients.sort_by(|left, right| {
+                                patient_sort_key(&left.patient_name)
+                                    .cmp(&patient_sort_key(&right.patient_name))
+                                    .then_with(|| {
+                                        patient_sort_key(&left.patient_id)
+                                            .cmp(&patient_sort_key(&right.patient_id))
+                                    })
+                            });
                             self.patients = patients;
                             self.tree_state = crate::ui::tree_view::TreeViewState::from_patients(&self.patients);
                             self.selection = crate::ui::tree_view::TreeSelection::default();
