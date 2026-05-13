@@ -7,6 +7,7 @@ use crate::backend::{
 };
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::backend::references::ReferenceQueryable;
 use crate::config::{self, Config, Connection};
@@ -53,12 +54,15 @@ impl DicomBrowserApp {
         self.reference_backend = None;
         self.instance_refs.clear();
         let recent_kind = match &resolved.connection {
-            Connection::Dimse(_) | Connection::DicomWeb(_) => RecentItemKind::ServerAddress,
+            Connection::Dimse(_) | Connection::DicomWeb(_) | Connection::Fhir(_) => {
+                RecentItemKind::ServerAddress
+            }
             Connection::FileSystem(_) => RecentItemKind::LocalFolder,
         };
         self.backend = match resolved.connection {
             Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
             Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
+            Connection::Fhir(cfg) => Some(Arc::new(FhirBackend::new(cfg))),
             Connection::FileSystem(cfg) => {
                 let db_path = config::config_dir().join("filesystem_cache.db");
                 let fs = Arc::new(FilesystemBackend::new(cfg, db_path));

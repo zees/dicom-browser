@@ -173,6 +173,7 @@ impl AddressBar {
             match conn {
                 Connection::Dimse(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
                 Connection::DicomWeb(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
+                Connection::Fhir(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
                 _ => None,
             }
         }).unwrap_or(false)
@@ -203,6 +204,15 @@ impl AddressBar {
                         Some((true, "DICOMweb"))
                     } else if cfg.address.starts_with("http://") {
                         Some((false, "DICOMweb"))
+                    } else {
+                        None
+                    }
+                }
+                Connection::Fhir(cfg) => {
+                    if cfg.address.starts_with("https://") {
+                        Some((true, "FHIR"))
+                    } else if cfg.address.starts_with("http://") {
+                        Some((false, "FHIR"))
                     } else {
                         None
                     }

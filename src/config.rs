@@ -173,6 +173,36 @@ impl DicomConnection for DicomWebConfig {
 }
 
 // ---------------------------------------------------------------------------
+// FHIR connection
+// ---------------------------------------------------------------------------
+
+/// FHIR R4/R5 backend pointed at a FHIR base URL.
+///
+/// Queries use Patient and ImagingStudy resources; retrieval is delegated to a
+/// DICOMweb endpoint discovered through `ImagingStudy.endpoint`. The JWT token
+/// (if any) is sent as `Authorization: Bearer ...` to both the FHIR endpoint
+/// and the discovered DICOMweb endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FhirConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+}
+
+impl FhirConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self { name: None, address: address.into(), jwt_token: None }
+    }
+}
+
+impl DicomConnection for FhirConfig {
+    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn address(&self) -> &str { &self.address }
+}
+
+// ---------------------------------------------------------------------------
 // FileSystem connection
 // ---------------------------------------------------------------------------
 
@@ -285,6 +315,7 @@ impl DicomConnection for DimseConfig {
 pub enum Connection {
     Dimse(DimseConfig),
     DicomWeb(DicomWebConfig),
+    Fhir(FhirConfig),
     FileSystem(FileSystemConfig),
 }
 
@@ -293,6 +324,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => c.address(),
             Connection::DicomWeb(c) => c.address(),
+            Connection::Fhir(c) => c.address(),
             Connection::FileSystem(c) => c.address(),
         }
     }
@@ -301,6 +333,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => c.name(),
             Connection::DicomWeb(c) => c.name(),
+            Connection::Fhir(c) => c.name(),
             Connection::FileSystem(c) => c.name(),
         }
     }
@@ -309,6 +342,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => c.display_label(),
             Connection::DicomWeb(c) => c.display_label(),
+            Connection::Fhir(c) => c.display_label(),
             Connection::FileSystem(c) => c.display_label(),
         }
     }
@@ -317,6 +351,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => &mut c.address,
             Connection::DicomWeb(c) => &mut c.address,
+            Connection::Fhir(c) => &mut c.address,
             Connection::FileSystem(c) => &mut c.address,
         }
     }
@@ -325,6 +360,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => &mut c.name,
             Connection::DicomWeb(c) => &mut c.name,
+            Connection::Fhir(c) => &mut c.name,
             Connection::FileSystem(c) => &mut c.name,
         }
     }

@@ -3,7 +3,7 @@ use reqwest::blocking::Client;
 use log::{debug, error, warn};
 use crate::backend::tls;
 
-pub(super) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
+pub(crate) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
     let mut builder = Client::builder().timeout(timeout);
 
     if let Some(token) = jwt_token.filter(|t| !t.is_empty()) {
@@ -36,7 +36,7 @@ pub(super) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> C
     }
 }
 
-pub(super) fn reqwest_error_chain(e: &reqwest::Error) -> String {
+pub(crate) fn reqwest_error_chain(e: &reqwest::Error) -> String {
     use std::error::Error as StdError;
     let mut msg = format!("{e}");
     let mut source: Option<&dyn StdError> = e.source();
@@ -47,7 +47,7 @@ pub(super) fn reqwest_error_chain(e: &reqwest::Error) -> String {
     msg
 }
 
-pub(super) fn https_mismatch_hint(url: &str, e: &reqwest::Error) -> &'static str {
+pub(crate) fn https_mismatch_hint(url: &str, e: &reqwest::Error) -> &'static str {
     let is_http = url.trim_start().to_ascii_lowercase().starts_with("http://");
     let is_transport_error = !e.is_status() && !e.is_timeout() && !e.is_redirect() && !e.is_decode();
     if is_http && is_transport_error {

@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
-use crate::config::{Connection, DicomWebConfig, DimseConfig, FileSystemConfig, RetrieveMethod, RetrieveMode};
+use crate::config::{Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod, RetrieveMode};
 
 // ---------------------------------------------------------------------------
 // Echo state
@@ -63,6 +63,7 @@ struct PendingCertDecision {
 enum ConnectionKind {
     Dimse,
     DicomWeb,
+    Fhir,
     FileSystem,
 }
 
@@ -71,6 +72,7 @@ impl ConnectionKind {
         match self {
             ConnectionKind::Dimse => "DIMSE",
             ConnectionKind::DicomWeb => "DICOMWeb",
+            ConnectionKind::Fhir => "FHIR",
             ConnectionKind::FileSystem => "File System",
         }
     }
@@ -79,6 +81,7 @@ impl ConnectionKind {
         match c {
             Connection::Dimse(_) => ConnectionKind::Dimse,
             Connection::DicomWeb(_) => ConnectionKind::DicomWeb,
+            Connection::Fhir(_) => ConnectionKind::Fhir,
             Connection::FileSystem(_) => ConnectionKind::FileSystem,
         }
     }
@@ -143,6 +146,9 @@ impl EntryEditBuffer {
         if let Connection::DicomWeb(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
         }
+        if let Connection::Fhir(d) = c {
+            buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
+        }
         if let Connection::Dimse(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
             buf.retrieve_method = d.retrieve_method.clone();
@@ -181,6 +187,7 @@ impl EntryEditBuffer {
         };
         match self.kind {
             ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig { name, address, jwt_token }),
+            ConnectionKind::Fhir => Connection::Fhir(FhirConfig { name, address, jwt_token }),
             ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig { name, address }),
             ConnectionKind::Dimse => Connection::Dimse(DimseConfig {
                 name,
@@ -359,6 +366,7 @@ impl ConnectionSettingsDialog {
                                         RetrieveMethod::CMove => "DIMSE C-MOVE",
                                     },
                                     Connection::DicomWeb(_) => "DICOMWeb",
+                                    Connection::Fhir(_) => "FHIR",
                                     Connection::FileSystem(_) => "File System",
                                 });
 
@@ -484,6 +492,7 @@ impl ConnectionSettingsDialog {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.buffer.kind, ConnectionKind::Dimse, "DIMSE");
                             ui.selectable_value(&mut self.buffer.kind, ConnectionKind::DicomWeb, "DICOMWeb");
+                            ui.selectable_value(&mut self.buffer.kind, ConnectionKind::Fhir, "FHIR");
                             ui.selectable_value(&mut self.buffer.kind, ConnectionKind::FileSystem, "File System");
                         });
                     ui.end_row();
@@ -748,6 +757,9 @@ impl ConnectionSettingsDialog {
                 }
                 Connection::DicomWeb(cfg) => {
                     crate::backend::dicomweb::echo(cfg)
+                }
+                Connection::Fhir(cfg) => {
+                    crate::backend::fhir::echo(cfg)
                 }
                 Connection::FileSystem(cfg) => {
                     crate::backend::filesystem::echo(cfg)

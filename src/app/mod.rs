@@ -794,6 +794,10 @@ impl DicomBrowserApp {
                 let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
                 is_https || likely_cert_problem || likely_tls_problem
             }
+            crate::config::Connection::Fhir(cfg) => {
+                let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+                is_https || likely_cert_problem || likely_tls_problem
+            }
             crate::config::Connection::Dimse(cfg) => {
                 let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
                 if dimse_tls_enabled {
@@ -810,6 +814,9 @@ impl DicomBrowserApp {
 
         let diagnostics = match resolved.connection {
             crate::config::Connection::DicomWeb(cfg) => {
+                crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
+            }
+            crate::config::Connection::Fhir(cfg) => {
                 crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
             }
             crate::config::Connection::Dimse(cfg) => {
