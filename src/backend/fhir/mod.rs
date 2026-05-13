@@ -37,6 +37,9 @@ pub struct FhirBackend {
     studies_cache: Mutex<HashMap<String, Value>>,
     /// Resolved DICOMweb base URL per StudyInstanceUID.
     endpoint_cache: Mutex<HashMap<String, String>>,
+    /// Whether the server advertises `ImagingStudy:subject` in searchInclude.
+    /// Probed lazily from /metadata on the first query.
+    include_supported: Mutex<Option<bool>>,
 }
 
 impl FhirBackend {
@@ -48,6 +51,7 @@ impl FhirBackend {
             client,
             studies_cache: Mutex::new(HashMap::new()),
             endpoint_cache: Mutex::new(HashMap::new()),
+            include_supported: Mutex::new(None),
         }
     }
 
@@ -102,6 +106,88 @@ impl FhirBackend {
             error!("FHIR invalid JSON from {request_url}: {e}");
             BackendError(format!("Invalid FHIR JSON for {url}: {e}"))
         })
+    }
+
+    /// Issue a GET against an absolute URL, returning the parsed JSON body.
+    fn get_json_url(&self, url: &str) -> Result<Value, BackendError> {
+        debug!("FHIR GET {url}");
+        let resp = self
+            .client
+            .get(url)
+            .header("Accept", "application/fhir+json")
+            .send()
+            .map_err(|e| {
+                BackendError(format!(
+                    "FHIR request failed for {url}: {e}{}",
+                    https_mismatch_hint(url, &e)
+                ))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(BackendError(format!(
+                "FHIR request failed for {url}: HTTP {status} {body}"
+            )));
+        }
+        resp.json::<Value>()
+            .map_err(|e| BackendError(format!("Invalid FHIR JSON for {url}: {e}")))
+    }
+
+    /// Check the CapabilityStatement to see whether the server advertises
+    /// `ImagingStudy:subject` (or `ImagingStudy:*`) in `searchInclude`.
+    /// Falls back to `true` if /metadata is unreachable or the field is absent,
+    /// so we attempt `_include` optimistically.
+    fn probe_include_support(&self) -> bool {
+        match self.get_json("metadata", &[]) {
+            Ok(cap) => {
+                let supported = cap
+                    .get("rest")
+                    .and_then(Value::as_array)
+                    .map(|rest| {
+                        rest.iter().any(|r| {
+                            r.get("resource")
+                                .and_then(Value::as_array)
+                                .map(|resources| {
+                                    resources.iter().any(|res| {
+                                        res.get("type").and_then(Value::as_str)
+                                            == Some("ImagingStudy")
+                                            && res
+                                                .get("searchInclude")
+                                                .and_then(Value::as_array)
+                                                .map(|si| {
+                                                    si.iter().any(|s| {
+                                                        matches!(
+                                                            s.as_str(),
+                                                            Some("ImagingStudy:subject")
+                                                                | Some("ImagingStudy:*")
+                                                        )
+                                                    })
+                                                })
+                                                .unwrap_or(false)
+                                    })
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                info!("FHIR capability: ImagingStudy _include supported={supported}");
+                supported
+            }
+            Err(e) => {
+                warn!("FHIR: could not read CapabilityStatement: {e}; assuming _include is supported");
+                true
+            }
+        }
+    }
+
+    fn supports_include(&self) -> bool {
+        let cached = *self.include_supported.lock().expect("include_supported poisoned");
+        if let Some(v) = cached {
+            return v;
+        }
+        let result = self.probe_include_support();
+        *self.include_supported.lock().expect("include_supported poisoned") = Some(result);
+        result
     }
 
     /// Walk a Bundle and return ImagingStudy resources, a Reference→Patient
@@ -345,14 +431,11 @@ impl DicomBackend for FhirBackend {
         if let Some(v) = &query.accession_number {
             common_params.push(("identifier".to_owned(), v.clone()));
         }
-        common_params.push((
-            "_include".to_owned(),
-            "ImagingStudy:subject".to_owned(),
-        ));
-        common_params.push((
-            "_include".to_owned(),
-            "ImagingStudy:endpoint".to_owned(),
-        ));
+        let use_include = self.supports_include();
+        if use_include {
+            common_params.push(("_include".to_owned(), "ImagingStudy:subject".to_owned()));
+            common_params.push(("_include".to_owned(), "ImagingStudy:endpoint".to_owned()));
+        }
 
         let name_term = query
             .patient_name
@@ -422,6 +505,39 @@ impl DicomBackend for FhirBackend {
                     &mut endpoints_collected,
                     &mut seen_study_uids,
                 );
+            }
+        }
+
+        // When _include is not supported, fetch each unique Patient reference directly.
+        if !use_include {
+            let unique_refs: Vec<String> = studies_collected
+                .iter()
+                .filter_map(|s| {
+                    s.get("subject")
+                        .and_then(|sub| sub.get("reference"))
+                        .and_then(Value::as_str)
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            for reference in unique_refs {
+                let url = if reference.starts_with("http://") || reference.starts_with("https://") {
+                    reference.clone()
+                } else {
+                    self.endpoint(&reference)
+                };
+                match self.get_json_url(&url) {
+                    Ok(patient) => {
+                        let id = patient.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                        if !id.is_empty() {
+                            patients_collected.insert(format!("Patient/{id}"), patient.clone());
+                        }
+                        patients_collected.insert(reference, patient);
+                    }
+                    Err(e) => warn!("FHIR: could not fetch patient {url}: {e}"),
+                }
             }
         }
 
