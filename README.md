@@ -12,7 +12,6 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
       - file system
       - FHIR
   - **Tree View** – Query Patient → Study → Series → Instance
-  - **Multiple Backends** – Query DIMSE / DICOMWeb / file system DICOM nodes
   - **Sidebar** – show Query details for all levels
   - **Instance Level Query** – Support instance level query for common attributes of common (RT) modalities
   - **Search Query Information** – Search through all query responses (automatic fetching of missing responses)

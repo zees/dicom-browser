@@ -29,6 +29,7 @@ use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_lookup_dialog::AttributeLookupDialog,
+    get_updates_dialog::GetUpdatesDialog,
     settings_dialog::SettingsDialog,
     structure_view::{self, QueryAttributesSearch, StructureViewContent},
     trans_move_dialog::TransMoveDialog,
@@ -133,6 +134,9 @@ pub struct DicomBrowserApp {
 
     // Lookup Attribute dialog.
     attribute_lookup_dialog: AttributeLookupDialog,
+
+    // Get Updates (FHIR subscription) dialog.
+    get_updates_dialog: GetUpdatesDialog,
 }
 
 impl DicomBrowserApp {
@@ -231,6 +235,7 @@ impl DicomBrowserApp {
             recent_items_selected: None,
             send_destinations,
             attribute_lookup_dialog: AttributeLookupDialog::default(),
+            get_updates_dialog: GetUpdatesDialog::default(),
         };
 
         if let Some(path) = preload_file {
@@ -477,6 +482,10 @@ impl eframe::App for DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
+                        if ui.button("Get Updates...").clicked() {
+                            self.get_updates_dialog.open();
+                            ui.close();
+                        }
                     });
                     ui.menu_button("Help", |ui| {
                         if ui.button("About").clicked() {
@@ -546,6 +555,7 @@ impl eframe::App for DicomBrowserApp {
         }
 
         self.attribute_lookup_dialog.show(ui.ctx());
+        self.get_updates_dialog.show(ui.ctx(), &self.address_bar.history);
         self.show_tls_cert_prompt(ui.ctx());
 
         // ----------------------------------------------------------------

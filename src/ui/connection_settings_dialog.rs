@@ -734,14 +734,13 @@ impl ConnectionSettingsDialog {
         // ── Send Destinations ─────────────────────────────────────────────
         ui.add_space(8.0);
         ui.separator();
-        if CollapsingHeader::new("Send Destinations")
+        CollapsingHeader::new("Send Destinations")
             .default_open(false)
             .show(ui, |ui| {
                 changed |= show_send_destinations(ui, send_destinations);
             })
             .header_response
-            .clicked()
-        {}
+            .clicked();
 
         changed
     }

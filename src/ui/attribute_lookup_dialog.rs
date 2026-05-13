@@ -2,20 +2,11 @@ use egui::{Grid, ScrollArea, TextEdit};
 
 use crate::dicom_attribute_lookup::global_lookup;
 
+#[derive(Default)]
 pub struct AttributeLookupDialog {
     pub open: bool,
     query: String,
     results: Vec<(String, String, String)>, // (name, tag, vr)
-}
-
-impl Default for AttributeLookupDialog {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            results: Vec::new(),
-        }
-    }
 }
 
 /// DICOM PS3.5 definitions for all standard VRs, plus context-dependent forms.
