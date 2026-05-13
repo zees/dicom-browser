@@ -251,6 +251,14 @@ impl FhirBackend {
         let mut http_fallback: Option<String> = None;
         for r in refs {
             let Some(reference) = r.get("reference").and_then(Value::as_str) else { continue };
+            // Some servers put the DICOMweb URL directly in the reference field
+            // instead of referencing an Endpoint resource.
+            if reference.starts_with("http://") || reference.starts_with("https://") {
+                if http_fallback.is_none() {
+                    http_fallback = Some(reference.to_owned());
+                }
+                continue;
+            }
             let Some(endpoint) = endpoints.get(reference) else { continue };
             let address = endpoint
                 .get("address")
@@ -295,7 +303,17 @@ impl FhirBackend {
         };
         let url = match url {
             Some(u) => u,
-            None => self.refresh_study_cache(study_instance_uid)?.1,
+            None => {
+                self.refresh_study_cache(study_instance_uid)?;
+                self.endpoint_cache
+                    .lock()
+                    .expect("endpoint cache poisoned")
+                    .get(study_instance_uid)
+                    .cloned()
+                    .ok_or_else(|| BackendError(format!(
+                        "FHIR: ImagingStudy {study_instance_uid} has no usable DICOMweb endpoint"
+                    )))?
+            }
         };
         Ok(DicomwebBackend::new(DicomWebConfig {
             name: None,
@@ -305,17 +323,16 @@ impl FhirBackend {
     }
 
     /// Fetch (or re-fetch) the ImagingStudy resource for the given DICOM UID,
-    /// store it in `studies_cache`, resolve its DICOMweb endpoint URL, store
-    /// it in `endpoint_cache`, and return both.
+    /// store it in `studies_cache` and (if resolvable) in `endpoint_cache`.
     fn refresh_study_cache(
         &self,
         study_instance_uid: &str,
-    ) -> Result<(Value, String), BackendError> {
+    ) -> Result<Value, BackendError> {
         let identifier = format!("{DICOM_UID_SYSTEM}|{study_instance_uid}");
-        let params = vec![
-            ("identifier".to_owned(), identifier),
-            ("_include".to_owned(), "ImagingStudy:endpoint".to_owned()),
-        ];
+        let mut params = vec![("identifier".to_owned(), identifier)];
+        if self.supports_include() {
+            params.push(("_include".to_owned(), "ImagingStudy:endpoint".to_owned()));
+        }
         let bundle = self.get_json("ImagingStudy", &params)?;
         let parts = Self::split_bundle(&bundle);
         let imaging_study = parts
@@ -327,21 +344,19 @@ impl FhirBackend {
                     "FHIR: ImagingStudy with StudyInstanceUID {study_instance_uid} not found"
                 ))
             })?;
-        let endpoint_url = Self::resolve_dicomweb_endpoint(&imaging_study, &parts.endpoints)
-            .ok_or_else(|| {
-                BackendError(format!(
-                    "FHIR: ImagingStudy {study_instance_uid} has no usable DICOMweb endpoint"
-                ))
-            })?;
         self.studies_cache
             .lock()
             .expect("studies cache poisoned")
             .insert(study_instance_uid.to_owned(), imaging_study.clone());
-        self.endpoint_cache
-            .lock()
-            .expect("endpoint cache poisoned")
-            .insert(study_instance_uid.to_owned(), endpoint_url.clone());
-        Ok((imaging_study, endpoint_url))
+        if let Some(endpoint_url) =
+            Self::resolve_dicomweb_endpoint(&imaging_study, &parts.endpoints)
+        {
+            self.endpoint_cache
+                .lock()
+                .expect("endpoint cache poisoned")
+                .insert(study_instance_uid.to_owned(), endpoint_url);
+        }
+        Ok(imaging_study)
     }
 
     fn cached_imaging_study(&self, study_instance_uid: &str) -> Option<Value> {
@@ -431,10 +446,12 @@ impl DicomBackend for FhirBackend {
         if let Some(v) = &query.accession_number {
             common_params.push(("identifier".to_owned(), v.clone()));
         }
+        // Only include the subject (Patient); endpoints are resolved lazily
+        // via refresh_study_cache to avoid sending duplicate _include params,
+        // which some servers reject with 400.
         let use_include = self.supports_include();
         if use_include {
             common_params.push(("_include".to_owned(), "ImagingStudy:subject".to_owned()));
-            common_params.push(("_include".to_owned(), "ImagingStudy:endpoint".to_owned()));
         }
 
         let name_term = query
@@ -619,7 +636,7 @@ impl DicomBackend for FhirBackend {
         debug!("FHIR query_series: study={study_instance_uid}");
         let imaging_study = match self.cached_imaging_study(study_instance_uid) {
             Some(v) => v,
-            None => self.refresh_study_cache(study_instance_uid)?.0,
+            None => self.refresh_study_cache(study_instance_uid)?,
         };
         let series_array = imaging_study
             .get("series")
@@ -667,21 +684,47 @@ impl DicomBackend for FhirBackend {
         );
         let imaging_study = match self.cached_imaging_study(study_instance_uid) {
             Some(v) => v,
-            None => self.refresh_study_cache(study_instance_uid)?.0,
+            None => self.refresh_study_cache(study_instance_uid)?,
         };
-        let series_array = imaging_study
-            .get("series")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let series_value = series_array
-            .into_iter()
-            .find(|s| s.get("uid").and_then(Value::as_str) == Some(series_instance_uid))
-            .ok_or_else(|| {
-                BackendError(format!(
-                    "FHIR: series {series_instance_uid} not found in study {study_instance_uid}"
-                ))
-            })?;
+
+        let find_series = |imaging_study: &Value| -> Option<Value> {
+            imaging_study
+                .get("series")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|s| s.get("uid").and_then(Value::as_str) == Some(series_instance_uid))
+                        .cloned()
+                })
+        };
+
+        let series_value = match find_series(&imaging_study) {
+            Some(s) if s.get("instance").and_then(Value::as_array).is_some() => s,
+            // Instance list absent in the cached (summary) resource.
+            // Do a direct read by FHIR resource ID — search endpoints return
+            // summaries, but a direct GET /ImagingStudy/{id} returns the full resource.
+            _ => {
+                let fhir_id = imaging_study
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BackendError(format!(
+                        "FHIR: ImagingStudy {study_instance_uid} has no resource id for direct read"
+                    )))?;
+                debug!("FHIR query_instances: fetching full resource ImagingStudy/{fhir_id}");
+                let url = self.endpoint(&format!("ImagingStudy/{fhir_id}"));
+                let full = self.get_json_url(&url)?;
+                self.studies_cache
+                    .lock()
+                    .expect("studies cache poisoned")
+                    .insert(study_instance_uid.to_owned(), full.clone());
+                find_series(&full).ok_or_else(|| {
+                    BackendError(format!(
+                        "FHIR: series {series_instance_uid} not found in study {study_instance_uid}"
+                    ))
+                })?
+            }
+        };
+
         let instances_array = series_value
             .get("instance")
             .and_then(Value::as_array)
