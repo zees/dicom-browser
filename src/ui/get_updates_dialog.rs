@@ -9,7 +9,7 @@ use egui::{Button, ComboBox, Grid, RadioButton, ScrollArea, TextEdit, Ui};
 use log::{error, info};
 use serde_json::Value;
 
-use crate::backend::dicomweb::http::build_http_client;
+use crate::backend::dicomweb::http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
 use crate::config::{Connection, FhirConfig};
 
 // ---------------------------------------------------------------------------
@@ -75,11 +75,21 @@ pub struct GetUpdatesDialog {
     fhir_address: String,
     jwt_token: Option<String>,
 
-    webhook_shutdown: Option<Arc<AtomicBool>>,
+    /// Webhook listener resources. Lives independently of the subscription
+    /// lifecycle — Subscribe/Unsubscribe only manage the FHIR-server-side
+    /// record, never the local TCP socket. This avoids the Windows race where
+    /// tiny_http's async socket release collides with a rapid re-bind.
+    webhook_server: Option<WebhookServer>,
     update_rx: Option<mpsc::Receiver<UpdateEntry>>,
 
     updates: Vec<UpdateEntry>,
     status: String,
+}
+
+struct WebhookServer {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
 }
 
 impl Default for GetUpdatesDialog {
@@ -94,7 +104,7 @@ impl Default for GetUpdatesDialog {
             subscription_url: None,
             fhir_address: String::new(),
             jwt_token: None,
-            webhook_shutdown: None,
+            webhook_server: None,
             update_rx: None,
             updates: Vec::new(),
             status: String::new(),
@@ -105,6 +115,7 @@ impl Default for GetUpdatesDialog {
 impl Drop for GetUpdatesDialog {
     fn drop(&mut self) {
         self.cancel_subscription();
+        self.stop_webhook_listener();
     }
 }
 
@@ -150,6 +161,7 @@ impl GetUpdatesDialog {
 
         if !open {
             self.cancel_subscription();
+            self.stop_webhook_listener();
             self.open = false;
         }
     }
@@ -165,18 +177,27 @@ impl GetUpdatesDialog {
                 if fhir_connections.is_empty() {
                     ui.label("No FHIR connections configured.");
                 } else {
-                    let selected_label = fhir_connections
-                        .get(self.selected_fhir_idx)
-                        .map(|(_, l, _)| l.as_str())
-                        .unwrap_or("");
-                    ComboBox::from_id_salt("fhir_server_combo")
-                        .selected_text(selected_label)
-                        .width(360.0)
-                        .show_ui(ui, |ui| {
-                            for (i, (_, label, _)) in fhir_connections.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_fhir_idx, i, label);
+                    ui.horizontal(|ui| {
+                        let selected_label = fhir_connections
+                            .get(self.selected_fhir_idx)
+                            .map(|(_, l, _)| l.as_str())
+                            .unwrap_or("");
+                        ComboBox::from_id_salt("fhir_server_combo")
+                            .selected_text(selected_label)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for (i, (_, label, _)) in fhir_connections.iter().enumerate() {
+                                    ui.selectable_value(&mut self.selected_fhir_idx, i, label);
+                                }
+                            });
+                        if ui.button("Check").clicked() {
+                            if let Some((_, _, cfg)) =
+                                fhir_connections.get(self.selected_fhir_idx).cloned()
+                            {
+                                self.check_capability(&cfg);
                             }
-                        });
+                        }
+                    });
                 }
                 ui.end_row();
 
@@ -253,8 +274,13 @@ impl GetUpdatesDialog {
                         self.start_subscription(&cfg);
                     }
                 }
-            } else if ui.button("Unsubscribe").clicked() {
-                self.cancel_subscription();
+            } else {
+                if ui.button("Unsubscribe").clicked() {
+                    self.cancel_subscription();
+                }
+                if ui.button("Refresh status").clicked() {
+                    self.refresh_status();
+                }
             }
 
             if !self.status.is_empty() {
@@ -309,6 +335,11 @@ impl GetUpdatesDialog {
             }
         };
 
+        if let Err(msg) = self.ensure_webhook_listener(port) {
+            self.status = msg;
+            return;
+        }
+
         let criteria = self.criteria_kind.build_criteria(&self.patient_id);
         let webhook_url = self.webhook_url.trim().to_owned();
         let base = cfg.address.trim_end_matches('/').to_owned();
@@ -350,14 +381,6 @@ impl GetUpdatesDialog {
                 self.subscription_url = Some(location);
                 self.fhir_address = base;
                 self.jwt_token = cfg.jwt_token.clone();
-
-                let (tx, rx) = mpsc::channel();
-                let shutdown = Arc::new(AtomicBool::new(false));
-                let sd = Arc::clone(&shutdown);
-                thread::spawn(move || run_webhook_server(port, tx, sd));
-
-                self.webhook_shutdown = Some(shutdown);
-                self.update_rx = Some(rx);
                 self.status = format!("Subscribed ({criteria})");
                 info!("FHIR subscription created, criteria={criteria}");
             }
@@ -367,17 +390,74 @@ impl GetUpdatesDialog {
                 self.status = format!("Subscribe failed: HTTP {status} — {text}");
             }
             Err(e) => {
-                self.status = format!("Subscribe failed: {e}");
+                let hint = https_mismatch_hint(&post_url, &e);
+                self.status = format!("Subscribe failed: {}{}", reqwest_error_chain(&e), hint);
             }
         }
     }
 
-    fn cancel_subscription(&mut self) {
-        if let Some(sd) = self.webhook_shutdown.take() {
-            sd.store(true, Ordering::Relaxed);
+    /// Ensures the webhook listener is bound on `port`. If a listener is
+    /// already running on the same port, reuses it (no socket churn). If on a
+    /// different port, stops the old one and binds the new one. Retries the
+    /// bind briefly to cover tiny_http's async socket release on Windows in
+    /// the cases where we *do* have to rebind.
+    fn ensure_webhook_listener(&mut self, port: u16) -> Result<(), String> {
+        if let Some(ws) = &self.webhook_server {
+            if ws.port == port {
+                return Ok(());
+            }
+            self.stop_webhook_listener();
+        }
+
+        let addr = format!("0.0.0.0:{port}");
+        let mut bound: Option<tiny_http::Server> = None;
+        let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        for attempt in 0..5 {
+            match tiny_http::Server::http(&addr) {
+                Ok(s) => {
+                    bound = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+        let server = match bound {
+            Some(s) => s,
+            None => {
+                let err = last_err.expect("bind retry loop must produce an error on failure");
+                error!("Failed to start webhook listener on port {port}: {err}");
+                return Err(format!("Cannot bind webhook listener on port {port}: {err}"));
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || run_webhook_server(server, port, tx, sd));
+
+        self.webhook_server = Some(WebhookServer {
+            port,
+            shutdown,
+            thread: handle,
+        });
+        self.update_rx = Some(rx);
+        Ok(())
+    }
+
+    fn stop_webhook_listener(&mut self) {
+        if let Some(ws) = self.webhook_server.take() {
+            ws.shutdown.store(true, Ordering::Relaxed);
+            let _ = ws.thread.join();
         }
         self.update_rx = None;
+    }
 
+    fn cancel_subscription(&mut self) {
         if let Some(url) = self.subscription_url.take() {
             let client = build_http_client(Duration::from_secs(10), self.jwt_token.as_deref());
             if let Err(e) = client.delete(&url).send() {
@@ -389,20 +469,182 @@ impl GetUpdatesDialog {
 
         self.status = String::new();
     }
+
+    /// GET the subscription resource and surface its current `status`,
+    /// `error`, and the `channel.endpoint` the server has on record. This is
+    /// the main diagnostic for "no updates arriving" — it distinguishes
+    /// `requested` (server hasn't activated yet), `active` (delivering),
+    /// `error` (server tried and failed — usually webhook unreachable), and
+    /// `off`.
+    fn refresh_status(&mut self) {
+        let Some(url) = self.subscription_url.clone() else {
+            self.status = "No active subscription.".to_owned();
+            return;
+        };
+
+        let client = build_http_client(Duration::from_secs(10), self.jwt_token.as_deref());
+        let resp = match client.get(&url).send() {
+            Ok(r) => r,
+            Err(e) => {
+                let hint = https_mismatch_hint(&url, &e);
+                self.status =
+                    format!("Status refresh failed: {}{}", reqwest_error_chain(&e), hint);
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().unwrap_or_default();
+            self.status = format!("Status refresh: HTTP {code} — {text}");
+            return;
+        }
+
+        let body: Value = match resp.json() {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = format!("Status refresh: invalid JSON ({e})");
+                return;
+            }
+        };
+
+        let sub_status = body
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let sub_error = body.get("error").and_then(Value::as_str);
+        let endpoint = body
+            .get("channel")
+            .and_then(|c| c.get("endpoint"))
+            .and_then(Value::as_str)
+            .unwrap_or("(none)");
+
+        let mut line = match sub_status {
+            "active" => format!("Active — endpoint: {endpoint}"),
+            "requested" => {
+                format!("Requested (server has not activated yet) — endpoint: {endpoint}")
+            }
+            "error" => match sub_error {
+                Some(e) if !e.is_empty() => format!("Error: {e} — endpoint: {endpoint}"),
+                _ => format!("Error (no detail) — endpoint: {endpoint}"),
+            },
+            "off" => format!("Off — endpoint: {endpoint}"),
+            other => format!("Status: {other} — endpoint: {endpoint}"),
+        };
+
+        // Surface HAPI's matching-strategy tag if present — tells you whether
+        // the server is doing in-memory or database matching.
+        if let Some(tags) = body.pointer("/meta/tag").and_then(Value::as_array) {
+            for tag in tags {
+                if tag.get("system").and_then(Value::as_str)
+                    == Some("https://hapifhir.io/fhir/CodeSystem/subscription-matching-strategy")
+                {
+                    if let Some(code) = tag.get("code").and_then(Value::as_str) {
+                        line.push_str(&format!(" — match: {code}"));
+                    }
+                }
+            }
+        }
+
+        self.status = line;
+    }
+
+    /// GET the server's CapabilityStatement and check whether subscribing is
+    /// possible. This is a pre-flight diagnostic: it rules out "server doesn't
+    /// expose Subscription at all" but cannot rule out "subscription engine
+    /// disabled" — HAPI in particular lists Subscription in /metadata even
+    /// when rest-hook delivery is turned off, since CRUD on the resource is
+    /// independent of the dispatcher.
+    fn check_capability(&mut self, cfg: &FhirConfig) {
+        let base = cfg.address.trim_end_matches('/');
+        let url = format!("{base}/metadata");
+
+        let client = build_http_client(Duration::from_secs(10), cfg.jwt_token.as_deref());
+        let resp = match client.get(&url).send() {
+            Ok(r) => r,
+            Err(e) => {
+                let hint = https_mismatch_hint(&url, &e);
+                self.status =
+                    format!("Capability check failed: {}{}", reqwest_error_chain(&e), hint);
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().unwrap_or_default();
+            self.status = format!("Capability check: HTTP {code} — {text}");
+            return;
+        }
+
+        let body: Value = match resp.json() {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = format!("Capability check: invalid JSON ({e})");
+                return;
+            }
+        };
+
+        let fhir_version = body
+            .get("fhirVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+
+        let mut found_subscription = false;
+        let mut interactions: Vec<String> = Vec::new();
+        if let Some(rests) = body.get("rest").and_then(Value::as_array) {
+            for r in rests {
+                if let Some(resources) = r.get("resource").and_then(Value::as_array) {
+                    for res in resources {
+                        if res.get("type").and_then(Value::as_str) == Some("Subscription") {
+                            found_subscription = true;
+                            if let Some(inters) = res.get("interaction").and_then(Value::as_array)
+                            {
+                                for i in inters {
+                                    if let Some(code) = i.get("code").and_then(Value::as_str) {
+                                        interactions.push(code.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !found_subscription {
+            self.status = format!(
+                "Cannot subscribe: server (FHIR {fhir_version}) does not advertise the Subscription resource in /metadata."
+            );
+            return;
+        }
+
+        let can_create = interactions.iter().any(|s| s == "create");
+        if !can_create {
+            self.status = format!(
+                "Cannot subscribe: Subscription resource is listed but 'create' is not in interactions [{}].",
+                interactions.join(", ")
+            );
+            return;
+        }
+
+        self.status = format!(
+            "Subscribing should be possible — FHIR {fhir_version}, Subscription interactions: [{}]. Note: /metadata cannot confirm whether the rest-hook delivery engine is enabled; if subscriptions stay at 'requested' after creation, that engine is off on the server.",
+            interactions.join(", ")
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Webhook listener thread
 // ---------------------------------------------------------------------------
 
-fn run_webhook_server(port: u16, tx: mpsc::Sender<UpdateEntry>, shutdown: Arc<AtomicBool>) {
-    let server = match tiny_http::Server::http(format!("0.0.0.0:{port}")) {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to start webhook listener on port {port}: {e}");
-            return;
-        }
-    };
+fn run_webhook_server(
+    server: tiny_http::Server,
+    port: u16,
+    tx: mpsc::Sender<UpdateEntry>,
+    shutdown: Arc<AtomicBool>,
+) {
     info!("FHIR webhook listener started on port {port}");
 
     loop {
