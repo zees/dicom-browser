@@ -38,9 +38,9 @@ impl CriteriaKind {
 
     fn build_criteria(self, patient_id: &str) -> String {
         match self {
-            CriteriaKind::AllPatients => "Patient".to_owned(),
+            CriteriaKind::AllPatients => "Patient?".to_owned(),
             CriteriaKind::PatientById => format!("Patient?_id={}", patient_id.trim()),
-            CriteriaKind::AllStudies => "ImagingStudy".to_owned(),
+            CriteriaKind::AllStudies => "ImagingStudy?".to_owned(),
         }
     }
 }

@@ -1,6 +1,7 @@
 use std::time::Duration;
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions, TlsStream};
 use dicom_ul::pdu::{PresentationContextNegotiated, Pdu};
+use log::{debug, error};
 use crate::config::DimseConfig;
 use crate::backend::tls;
 use super::BackendError;
@@ -99,22 +100,42 @@ pub(super) fn establish_dimse_assoc(
     let connect_address = normalize_dimse_connect_address(&config.address);
     if is_dimse_tls_enabled(config) {
         let server_name = dimse_server_name(config, &connect_address)
-            .ok_or_else(|| BackendError(format!("{operation}: missing TLS server name")))?;
+            .ok_or_else(|| {
+                error!("{operation}: missing TLS server name for {connect_address}");
+                BackendError(format!("{operation}: missing TLS server name"))
+            })?;
+        debug!(
+            "{operation}: establishing TLS association to {connect_address} (server_name={server_name})"
+        );
         let tls_config = tls::build_rustls_client_config()
-            .map_err(|e| BackendError(format!("{operation}: build TLS config: {e}")))?;
+            .map_err(|e| {
+                error!("{operation}: build TLS config failed: {e}");
+                BackendError(format!("{operation}: build TLS config: {e}"))
+            })?;
         let assoc = opts
             .tls_config(tls_config)
             .server_name(&server_name)
             .establish_with_tls(&connect_address)
-            .map_err(|e| BackendError(format!("{operation} association failed: {e}")))?;
+            .map_err(|e| {
+                error!(
+                    "{operation}: TLS association to {connect_address} (server_name={server_name}) failed: {e}"
+                );
+                BackendError(format!("{operation} association failed: {e}"))
+            })?;
+        debug!("{operation}: TLS association established to {connect_address}");
         Ok(DimseClientAssociation::Tls(Box::new(assoc)))
     } else {
+        debug!("{operation}: establishing plain DIMSE association to {connect_address}");
         let assoc = opts
             .establish_with(&connect_address)
             .map_err(|e| {
                 let hint = dimse_tls_mismatch_hint(&e.to_string());
+                error!(
+                    "{operation}: plain association to {connect_address} failed: {e}{hint}"
+                );
                 BackendError(format!("{operation} association failed: {e}{hint}"))
             })?;
+        debug!("{operation}: plain association established to {connect_address}");
         Ok(DimseClientAssociation::Plain(assoc))
     }
 }
