@@ -1,6 +1,6 @@
 use std::time::Duration;
 use reqwest::blocking::Client;
-use log::{debug, error, warn};
+use log::{error, warn};
 use crate::backend::tls;
 
 pub(crate) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
@@ -14,23 +14,22 @@ pub(crate) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> C
         builder = builder.default_headers(headers);
     }
 
-    match tls::load_reqwest_root_certificates() {
-        Ok(extra_roots) => {
-            let count = extra_roots.len();
-            if count > 0 {
-                builder = builder.tls_certs_merge(extra_roots);
-                debug!("DICOMweb HTTP client: loaded {count} local TLS cert(s)");
-            }
+    // Use a rustls ClientConfig that pins user-trusted certificates by
+    // SHA-256 fingerprint and falls back to the system root store for
+    // everything else. See `tls::build_rustls_client_config_owned`.
+    match tls::build_rustls_client_config_owned() {
+        Ok(tls_config) => {
+            builder = builder.use_preconfigured_tls(tls_config);
         }
         Err(e) => {
-            warn!("DICOMweb HTTP client: failed to load local TLS certs: {e}");
+            warn!("HTTP client: failed to build pinned rustls config: {e}");
         }
     }
 
     match builder.build() {
         Ok(client) => client,
         Err(e) => {
-            error!("DICOMweb HTTP client build failed, falling back to defaults: {e:?}");
+            error!("HTTP client build failed, falling back to defaults: {e:?}");
             Client::builder().timeout(timeout).build().unwrap_or_else(|_| Client::new())
         }
     }
