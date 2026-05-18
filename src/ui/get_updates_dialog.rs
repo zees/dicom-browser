@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -56,6 +57,20 @@ pub struct UpdateEntry {
     pub resource_id: String,
     pub method: String,
     pub summary: String,
+    /// Full FHIR resource as delivered in the notification Bundle. Drives the
+    /// details panel (series listing, study identifiers, patient demographics)
+    /// without re-querying the server.
+    pub resource: Option<Value>,
+    /// Resolved `Patient/{id}` reference if the resource carries one
+    /// (ImagingStudy.subject, or Patient.id self-reference).
+    pub patient_ref: Option<String>,
+}
+
+#[derive(Clone)]
+enum PatientFetchState {
+    Loading,
+    Loaded(Value),
+    Failed(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +99,15 @@ pub struct GetUpdatesDialog {
 
     updates: Vec<UpdateEntry>,
     status: String,
+
+    /// Index into `updates` for the row whose details panel is shown.
+    selected_index: Option<usize>,
+    /// Patient resources fetched on demand for the details panel, keyed by
+    /// the `Patient/{id}` reference. Survives Unsubscribe so previously
+    /// resolved patients remain visible.
+    patient_cache: HashMap<String, PatientFetchState>,
+    patient_tx: mpsc::Sender<(String, PatientFetchState)>,
+    patient_rx: mpsc::Receiver<(String, PatientFetchState)>,
 }
 
 struct WebhookServer {
@@ -94,6 +118,7 @@ struct WebhookServer {
 
 impl Default for GetUpdatesDialog {
     fn default() -> Self {
+        let (patient_tx, patient_rx) = mpsc::channel();
         Self {
             open: false,
             selected_fhir_idx: 0,
@@ -108,6 +133,10 @@ impl Default for GetUpdatesDialog {
             update_rx: None,
             updates: Vec::new(),
             status: String::new(),
+            selected_index: None,
+            patient_cache: HashMap::new(),
+            patient_tx,
+            patient_rx,
         }
     }
 }
@@ -147,6 +176,11 @@ impl GetUpdatesDialog {
                 self.updates.push(entry);
                 ctx.request_repaint();
             }
+        }
+
+        while let Ok((reference, state)) = self.patient_rx.try_recv() {
+            self.patient_cache.insert(reference, state);
+            ctx.request_repaint();
         }
 
         let mut open = self.open;
@@ -295,9 +329,10 @@ impl GetUpdatesDialog {
         ui.label(format!("Updates received: {}", self.updates.len()));
         ui.add_space(4.0);
 
+        let mut clicked_row: Option<usize> = None;
         ScrollArea::vertical()
             .id_salt("updates_scroll")
-            .max_height(320.0)
+            .max_height(200.0)
             .show(ui, |ui| {
                 if self.updates.is_empty() {
                     ui.label("No updates yet.");
@@ -313,17 +348,233 @@ impl GetUpdatesDialog {
                             ui.strong("ID");
                             ui.strong("Details");
                             ui.end_row();
-                            for entry in &self.updates {
-                                ui.label(&entry.timestamp);
-                                ui.label(&entry.method);
-                                ui.label(&entry.resource_type);
-                                ui.label(&entry.resource_id);
-                                ui.label(&entry.summary);
+                            for (i, entry) in self.updates.iter().enumerate() {
+                                let selected = self.selected_index == Some(i);
+                                let mut row_clicked = false;
+                                // selectable_label on every cell so a click
+                                // anywhere on the row selects it, and the
+                                // shared `selected` flag paints the whole row
+                                // with the selection background.
+                                row_clicked |= ui
+                                    .selectable_label(selected, &entry.timestamp)
+                                    .clicked();
+                                row_clicked |= ui
+                                    .selectable_label(selected, &entry.method)
+                                    .clicked();
+                                row_clicked |= ui
+                                    .selectable_label(selected, &entry.resource_type)
+                                    .clicked();
+                                row_clicked |= ui
+                                    .selectable_label(selected, &entry.resource_id)
+                                    .clicked();
+                                row_clicked |= ui
+                                    .selectable_label(selected, &entry.summary)
+                                    .clicked();
                                 ui.end_row();
+                                if row_clicked {
+                                    clicked_row = Some(i);
+                                }
                             }
                         });
                 }
             });
+
+        if let Some(i) = clicked_row {
+            self.selected_index = Some(i);
+            self.ensure_patient_for_selection();
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        self.show_details_panel(ui);
+    }
+
+    fn show_details_panel(&self, ui: &mut Ui) {
+        let Some(i) = self.selected_index else {
+            ui.label("Select an update to see details.");
+            return;
+        };
+        let Some(entry) = self.updates.get(i) else {
+            ui.label("Select an update to see details.");
+            return;
+        };
+
+        ScrollArea::vertical()
+            .id_salt("details_scroll")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                ui.strong(format!(
+                    "{} {} — {}",
+                    entry.method, entry.resource_type, entry.resource_id
+                ));
+                ui.add_space(4.0);
+
+                match entry.resource_type.as_str() {
+                    "ImagingStudy" => self.show_imaging_study_details(ui, entry),
+                    "Patient" => {
+                        if let Some(resource) = entry.resource.as_ref() {
+                            render_patient_details(ui, resource);
+                        } else {
+                            ui.label("No resource body in notification.");
+                        }
+                    }
+                    _ => {
+                        if entry.summary.is_empty() {
+                            ui.label("No additional details.");
+                        } else {
+                            ui.label(&entry.summary);
+                        }
+                    }
+                }
+            });
+    }
+
+    fn show_imaging_study_details(&self, ui: &mut Ui, entry: &UpdateEntry) {
+        let Some(resource) = entry.resource.as_ref() else {
+            ui.label("No resource body in notification.");
+            return;
+        };
+
+        if let Some(uid) = imaging_study_uid(resource) {
+            ui.label(format!("Study Instance UID: {uid}"));
+        }
+        if let Some(started) = resource.get("started").and_then(Value::as_str) {
+            ui.label(format!("Started: {started}"));
+        }
+        if let Some(desc) = resource
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            ui.label(format!("Description: {desc}"));
+        }
+        let num_series = resource
+            .get("numberOfSeries")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                resource
+                    .get("series")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+            });
+        let num_instances = resource.get("numberOfInstances").and_then(Value::as_u64);
+        if let Some(ns) = num_series {
+            let line = match num_instances {
+                Some(ni) => format!("Series: {ns} — Instances: {ni}"),
+                None => format!("Series: {ns}"),
+            };
+            ui.label(line);
+        }
+
+        ui.add_space(6.0);
+        ui.strong("Series");
+        let series_array = resource
+            .get("series")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if series_array.is_empty() {
+            ui.label("(no series listed in notification)");
+        } else {
+            Grid::new("update_series_grid")
+                .num_columns(5)
+                .striped(true)
+                .spacing([8.0, 2.0])
+                .show(ui, |ui| {
+                    ui.strong("#");
+                    ui.strong("Modality");
+                    ui.strong("Description");
+                    ui.strong("Instances");
+                    ui.strong("Series UID");
+                    ui.end_row();
+                    for s in &series_array {
+                        let number = s
+                            .get("number")
+                            .map(|n| match n {
+                                Value::Number(n) => n.to_string(),
+                                Value::String(s) => s.clone(),
+                                _ => String::new(),
+                            })
+                            .unwrap_or_default();
+                        let modality = series_modality(s);
+                        let description = s
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let instances = s
+                            .get("numberOfInstances")
+                            .and_then(Value::as_u64)
+                            .map(|n| n.to_string())
+                            .or_else(|| {
+                                s.get("instance")
+                                    .and_then(Value::as_array)
+                                    .map(|a| a.len().to_string())
+                            })
+                            .unwrap_or_default();
+                        let uid = s
+                            .get("uid")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        ui.label(number);
+                        ui.label(modality);
+                        ui.label(description);
+                        ui.label(instances);
+                        ui.label(uid);
+                        ui.end_row();
+                    }
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.strong("Patient");
+        match entry.patient_ref.as_deref() {
+            None => {
+                ui.label("(no patient reference on resource)");
+            }
+            Some(reference) => match self.patient_cache.get(reference) {
+                Some(PatientFetchState::Loading) => {
+                    ui.label(format!("Loading {reference}…"));
+                }
+                Some(PatientFetchState::Loaded(p)) => {
+                    render_patient_details(ui, p);
+                }
+                Some(PatientFetchState::Failed(msg)) => {
+                    ui.label(format!("Patient lookup failed: {msg}"));
+                }
+                None => {
+                    ui.label(format!("{reference} (not fetched)"));
+                }
+            },
+        }
+    }
+
+    /// If the currently selected row needs a patient resource we don't yet
+    /// have, spawn a one-shot fetch and mark it Loading. Reuses the FHIR base
+    /// URL + token captured at Subscribe time; never re-fetches a hit.
+    fn ensure_patient_for_selection(&mut self) {
+        let Some(i) = self.selected_index else { return };
+        let Some(entry) = self.updates.get(i) else { return };
+        let Some(reference) = entry.patient_ref.clone() else { return };
+        if self.patient_cache.contains_key(&reference) {
+            return;
+        }
+        if self.fhir_address.is_empty() {
+            return;
+        }
+        self.patient_cache
+            .insert(reference.clone(), PatientFetchState::Loading);
+
+        let base = self.fhir_address.clone();
+        let token = self.jwt_token.clone();
+        let tx = self.patient_tx.clone();
+        let ref_for_thread = reference.clone();
+        thread::spawn(move || {
+            let result = fetch_patient_blocking(&base, token.as_deref(), &ref_for_thread);
+            let _ = tx.send((ref_for_thread, result));
+        });
     }
 
     fn start_subscription(&mut self, cfg: &FhirConfig) {
@@ -682,12 +933,15 @@ fn run_webhook_server(
                             .unwrap_or("")
                             .to_owned();
                         let summary = make_summary(resource, &resource_type);
+                        let patient_ref = extract_patient_ref(resource, &resource_type);
                         let _ = tx.send(UpdateEntry {
                             timestamp: now.clone(),
                             resource_type,
                             resource_id,
                             method,
                             summary,
+                            resource: resource.cloned(),
+                            patient_ref,
                         });
                     }
                 }
@@ -703,6 +957,180 @@ fn run_webhook_server(
     }
 
     info!("FHIR webhook listener stopped");
+}
+
+/// Normalize the patient reference for an incoming notification to the form
+/// `Patient/{id}` so the details cache can be keyed consistently regardless of
+/// whether the server delivered a relative reference, an absolute URL, or a
+/// Patient resource itself.
+fn extract_patient_ref(resource: Option<&Value>, resource_type: &str) -> Option<String> {
+    let resource = resource?;
+    match resource_type {
+        "Patient" => {
+            let id = resource.get("id").and_then(Value::as_str)?;
+            Some(format!("Patient/{id}"))
+        }
+        "ImagingStudy" => {
+            let raw = resource
+                .get("subject")
+                .and_then(|s| s.get("reference"))
+                .and_then(Value::as_str)?;
+            // Strip any absolute URL prefix so cache keys collapse across
+            // `Patient/X` and `https://srv/fhir/Patient/X` representations.
+            let trimmed = raw.trim();
+            if let Some(idx) = trimmed.rfind("Patient/") {
+                Some(trimmed[idx..].to_owned())
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fetch_patient_blocking(
+    base: &str,
+    token: Option<&str>,
+    reference: &str,
+) -> PatientFetchState {
+    let url = if reference.starts_with("http://") || reference.starts_with("https://") {
+        reference.to_owned()
+    } else {
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            reference.trim_start_matches('/')
+        )
+    };
+
+    let client = build_http_client(Duration::from_secs(10), token);
+    let resp = match client
+        .get(&url)
+        .header("Accept", "application/fhir+json")
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let hint = https_mismatch_hint(&url, &e);
+            return PatientFetchState::Failed(format!(
+                "{}{}",
+                reqwest_error_chain(&e),
+                hint
+            ));
+        }
+    };
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().unwrap_or_default();
+        return PatientFetchState::Failed(format!("HTTP {code} — {body}"));
+    }
+
+    match resp.json::<Value>() {
+        Ok(v) => PatientFetchState::Loaded(v),
+        Err(e) => PatientFetchState::Failed(format!("invalid JSON ({e})")),
+    }
+}
+
+fn render_patient_details(ui: &mut Ui, patient: &Value) {
+    let name = patient
+        .get("name")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .map(format_human_name)
+        .unwrap_or_default();
+    if !name.is_empty() {
+        ui.label(format!("Name: {name}"));
+    }
+    if let Some(id) = patient.get("id").and_then(Value::as_str) {
+        ui.label(format!("FHIR ID: {id}"));
+    }
+    if let Some(gender) = patient.get("gender").and_then(Value::as_str) {
+        ui.label(format!("Gender: {gender}"));
+    }
+    if let Some(bd) = patient.get("birthDate").and_then(Value::as_str) {
+        ui.label(format!("Birth date: {bd}"));
+    }
+    if let Some(identifiers) = patient.get("identifier").and_then(Value::as_array) {
+        for ident in identifiers {
+            let system = ident
+                .get("system")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let value = ident.get("value").and_then(Value::as_str).unwrap_or("");
+            if value.is_empty() {
+                continue;
+            }
+            if system.is_empty() {
+                ui.label(format!("Identifier: {value}"));
+            } else {
+                ui.label(format!("Identifier: {value} ({system})"));
+            }
+        }
+    }
+}
+
+fn format_human_name(name: &Value) -> String {
+    let family = name.get("family").and_then(Value::as_str).unwrap_or("");
+    let given = name
+        .get("given")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<&str>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if family.is_empty() && given.is_empty() {
+        name.get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    } else if given.is_empty() {
+        family.to_owned()
+    } else {
+        format!("{family}, {given}")
+    }
+}
+
+fn imaging_study_uid(study: &Value) -> Option<String> {
+    let identifiers = study.get("identifier").and_then(Value::as_array)?;
+    for ident in identifiers {
+        let system = ident.get("system").and_then(Value::as_str).unwrap_or("");
+        if system.eq_ignore_ascii_case("urn:dicom:uid") {
+            let value = ident.get("value").and_then(Value::as_str)?;
+            return Some(strip_uid_prefix(value));
+        }
+    }
+    identifiers
+        .first()
+        .and_then(|i| i.get("value").and_then(Value::as_str))
+        .map(strip_uid_prefix)
+}
+
+fn strip_uid_prefix(s: &str) -> String {
+    s.strip_prefix("urn:oid:")
+        .or_else(|| s.strip_prefix("urn:dicom:uid:"))
+        .unwrap_or(s)
+        .to_owned()
+}
+
+fn series_modality(series: &Value) -> String {
+    let modality = series.get("modality");
+    if let Some(code) = modality.and_then(|m| m.get("code")).and_then(Value::as_str) {
+        return code.to_owned();
+    }
+    if let Some(code) = modality
+        .and_then(|m| m.get("coding"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("code"))
+        .and_then(Value::as_str)
+    {
+        return code.to_owned();
+    }
+    String::new()
 }
 
 fn make_summary(resource: Option<&Value>, resource_type: &str) -> String {
