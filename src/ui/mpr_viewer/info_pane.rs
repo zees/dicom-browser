@@ -5,6 +5,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::{format_dicom_date, format_patient_name, MprViewer};
 use super::types::{InfoPaneKind, PaneDirtyFlags};
 use super::structure_cache;
+use super::dvh;
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -45,7 +46,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::Dvh,
         label: "DVH",
         is_visible: |viewer| !viewer.structures.is_empty() && !viewer.overlays.is_empty(),
-        render: render_dvh_placeholder,
+        render: render_dvh,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Markers,
@@ -73,19 +74,222 @@ const INFO_PANES: &[InfoPanePlugin] = &[
     },
 ];
 
-fn render_dvh_placeholder(
-    _viewer: &mut MprViewer,
+fn render_dvh(
+    viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
     _spacing: (f32, f32, f32),
     _dirty: &mut PaneDirtyFlags,
 ) {
+    // Refresh the cache lazily. The dose overlay is the first visible layer;
+    // when there's no visible overlay we show a hint and bail.
+    let dose_idx = viewer.overlays.iter().position(|o| o.visible);
+    let Some(dose_idx) = dose_idx else {
+        ui.label(
+            RichText::new("Make a dose overlay visible to see the DVH.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
+
+    // Lazily compute DVH for visible structures that have a mesh ready.
+    viewer.ensure_dvh_cache(dose_idx);
+
+    // Collect the (structure_idx, dvh) entries to draw.
+    let entries: Vec<(usize, &dvh::Dvh)> = (0..viewer.structures.len())
+        .filter_map(|si| {
+            if !viewer.structures[si].visible {
+                return None;
+            }
+            viewer.dvh_cache.get(si).and_then(|c| c.as_ref()).map(|d| (si, d))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        let some_visible = viewer.structures.iter().any(|s| s.visible);
+        let msg = if some_visible {
+            "Computing DVH curves…"
+        } else {
+            "Make at least one structure visible to see its DVH."
+        };
+        ui.label(
+            RichText::new(msg)
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        // Force a repaint so the cache fill completes promptly on subsequent
+        // frames if a mesh is still being built.
+        ui.ctx().request_repaint();
+        return;
+    }
+
+    // X-axis maximum: the largest max-dose across visible curves, so all
+    // structures share the same dose scale. Y-axis is volume fraction.
+    let global_max_dose = entries
+        .iter()
+        .map(|(_, d)| d.max_dose_gy)
+        .fold(0.0_f32, f32::max)
+        .max(1e-6);
+
+    // Layout: caption row, plot area, legend below.
     ui.label(
-        RichText::new("DVH content will be added later.")
-            .small()
-            .italics()
-            .color(TEXT_SECONDARY),
+        RichText::new(format!(
+            "Cumulative DVH — 100 % dose = {:.2} Gy",
+            global_max_dose
+        ))
+        .color(TEXT_MUTED)
+        .small(),
     );
+
+    let avail = ui.available_size();
+    let plot_height = (avail.y - 90.0).max(160.0);
+    let (rect, _resp) = ui.allocate_exact_size(
+        Vec2::new(avail.x, plot_height),
+        Sense::hover(),
+    );
+    draw_dvh_plot(ui, rect, &entries, global_max_dose, viewer);
+
+    ui.add_space(6.0);
+    draw_dvh_legend(ui, &entries, viewer);
+}
+
+fn draw_dvh_plot(
+    ui: &Ui,
+    rect: Rect,
+    entries: &[(usize, &dvh::Dvh)],
+    global_max_dose: f32,
+    viewer: &MprViewer,
+) {
+    let painter = ui.painter_at(rect);
+
+    // Plot area: leave room for axis labels.
+    let margin_left = 36.0;
+    let margin_right = 8.0;
+    let margin_top = 8.0;
+    let margin_bottom = 26.0;
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + margin_left, rect.top() + margin_top),
+        Pos2::new(rect.right() - margin_right, rect.bottom() - margin_bottom),
+    );
+
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 20, 20));
+
+    // Grid + ticks every 10 %.
+    let grid_stroke = Stroke::new(0.5, Color32::from_rgb(48, 48, 48));
+    let axis_stroke = Stroke::new(1.0, Color32::from_rgb(140, 140, 140));
+    for t in 0..=10 {
+        let frac = t as f32 / 10.0;
+        // Vertical gridline (constant dose)
+        let x = plot.left() + frac * plot.width();
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            grid_stroke,
+        );
+        // Horizontal gridline (constant volume)
+        let y = plot.bottom() - frac * plot.height();
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            grid_stroke,
+        );
+    }
+
+    // Axes.
+    painter.line_segment(
+        [Pos2::new(plot.left(), plot.top()), Pos2::new(plot.left(), plot.bottom())],
+        axis_stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(plot.left(), plot.bottom()), Pos2::new(plot.right(), plot.bottom())],
+        axis_stroke,
+    );
+
+    // Tick labels (0/20/40/60/80/100).
+    let tick_font = FontId::proportional(10.0);
+    for t in (0..=10).step_by(2) {
+        let frac = t as f32 / 10.0;
+        let x = plot.left() + frac * plot.width();
+        painter.text(
+            Pos2::new(x, plot.bottom() + 2.0),
+            Align2::CENTER_TOP,
+            format!("{}", t * 10),
+            tick_font.clone(),
+            TEXT_MUTED,
+        );
+        let y = plot.bottom() - frac * plot.height();
+        painter.text(
+            Pos2::new(plot.left() - 4.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{}", t * 10),
+            tick_font.clone(),
+            TEXT_MUTED,
+        );
+    }
+
+    // Axis titles.
+    painter.text(
+        Pos2::new(plot.center().x, rect.bottom() - 2.0),
+        Align2::CENTER_BOTTOM,
+        "Dose (% of max)",
+        FontId::proportional(10.0),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 2.0, plot.center().y),
+        Align2::LEFT_CENTER,
+        "Vol %",
+        FontId::proportional(10.0),
+        TEXT_SECONDARY,
+    );
+
+    // Curves.
+    for (si, d) in entries {
+        if d.points.len() < 2 || d.max_dose_gy <= 0.0 {
+            continue;
+        }
+        let color = viewer.structures[*si].color;
+        let stroke = Stroke::new(1.5, color);
+        let mut prev: Option<Pos2> = None;
+        for (dose_gy, frac) in &d.points {
+            let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
+            let x = plot.left() + dose_pct * plot.width();
+            let y = plot.bottom() - frac.clamp(0.0, 1.0) * plot.height();
+            let p = Pos2::new(x, y);
+            if let Some(pp) = prev {
+                painter.line_segment([pp, p], stroke);
+            }
+            prev = Some(p);
+        }
+    }
+}
+
+fn draw_dvh_legend(ui: &mut Ui, entries: &[(usize, &dvh::Dvh)], viewer: &MprViewer) {
+    ui.horizontal_wrapped(|ui| {
+        for (si, d) in entries {
+            let s = &viewer.structures[*si];
+            let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 10.0), Sense::hover());
+            ui.painter().rect_filled(sw_rect, 1.0, s.color);
+            ui.painter().rect_stroke(
+                sw_rect,
+                1.0,
+                Stroke::new(0.5, TAB_STROKE),
+                egui::StrokeKind::Outside,
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{}  ({:.1} cm³, max {:.2} Gy)",
+                    s.name,
+                    d.total_volume_mm3 / 1000.0,
+                    d.max_dose_gy,
+                ))
+                .small()
+                .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+        }
+    });
 }
 pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
     if (plugin_for(viewer.active_info_pane).is_visible)(viewer) {

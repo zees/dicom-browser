@@ -782,6 +782,99 @@ pub(super) fn intersect_mesh_with_oblique_plane(
     segments
 }
 
+/// Test whether `point` lies inside the closed mesh by casting a +x ray and
+/// counting BVH-accelerated triangle crossings.
+pub(super) fn point_in_mesh(mesh: &StructureMesh, point: [f32; 3]) -> bool {
+    if mesh.triangles.is_empty() || mesh.bvh.nodes.is_empty() {
+        return false;
+    }
+    if point[0] < mesh.aabb_min[0] || point[0] > mesh.aabb_max[0]
+        || point[1] < mesh.aabb_min[1] || point[1] > mesh.aabb_max[1]
+        || point[2] < mesh.aabb_min[2] || point[2] > mesh.aabb_max[2]
+    {
+        return false;
+    }
+
+    let dir = [1.0_f32, 0.0, 0.0];
+    let mut hits = 0_u32;
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    stack.push(0);
+    while let Some(idx) = stack.pop() {
+        let node = mesh.bvh.nodes[idx];
+        if !ray_aabb_hit_forward(point, dir, node.aabb_min, node.aabb_max) {
+            continue;
+        }
+        if node.left < 0 {
+            let start = (!node.left) as usize;
+            let end = (!node.right) as usize;
+            for &tri_idx in &mesh.bvh.tri_indices[start..end] {
+                let tri = mesh.triangles[tri_idx as usize];
+                let a = mesh.vertices[tri[0] as usize];
+                let b = mesh.vertices[tri[1] as usize];
+                let c = mesh.vertices[tri[2] as usize];
+                if let Some(t) = moller_trumbore(point, dir, a, b, c) {
+                    if t > 0.0 {
+                        hits += 1;
+                    }
+                }
+            }
+        } else {
+            stack.push(node.left as usize);
+            stack.push(node.right as usize);
+        }
+    }
+    hits & 1 == 1
+}
+
+fn ray_aabb_hit_forward(o: [f32; 3], d: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
+    let mut tmin: f32 = f32::NEG_INFINITY;
+    let mut tmax: f32 = f32::INFINITY;
+    for ax in 0..3 {
+        if d[ax].abs() < 1e-8 {
+            if o[ax] < min[ax] || o[ax] > max[ax] {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d[ax];
+            let mut t1 = (min[ax] - o[ax]) * inv;
+            let mut t2 = (max[ax] - o[ax]) * inv;
+            if t1 > t2 { std::mem::swap(&mut t1, &mut t2); }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax { return false; }
+        }
+    }
+    tmax >= 0.0
+}
+
+fn moller_trumbore(
+    o: [f32; 3],
+    d: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> Option<f32> {
+    let edge1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let edge2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let h = cross3(d, edge2);
+    let det = dot3(edge1, h);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let s = [o[0] - a[0], o[1] - a[1], o[2] - a[2]];
+    let u = inv_det * dot3(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross3(s, edge1);
+    let v = inv_det * dot3(d, q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    Some(inv_det * dot3(edge2, q))
+}
+
 /// Walk the triangles owned by a leaf BVH node and invoke `f` for each.
 fn iterate_leaf_triangles(
     mesh: &StructureMesh,

@@ -12,6 +12,7 @@ use crate::model::{
 };
 
 mod bev;
+mod dvh;
 mod geometry;
 mod info_pane;
 mod types;
@@ -161,6 +162,10 @@ pub struct MprViewer {
     structure_deferred_large: Vec<bool>,
     structure_volume_mm3: Vec<Option<f32>>,
     structure_auto_activate_pending: Vec<bool>,
+    /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
+    dvh_cache: Vec<Option<dvh::Dvh>>,
+    /// Set when the DVH cache should be discarded (structures or dose changed).
+    dvh_dirty: bool,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -218,6 +223,8 @@ impl MprViewer {
             structure_deferred_large: Vec::new(),
             structure_volume_mm3: Vec::new(),
             structure_auto_activate_pending: Vec::new(),
+            dvh_cache: Vec::new(),
+            dvh_dirty: true,
             markers:     Vec::new(),
             patient_name: String::new(),
             patient_id:   String::new(),
@@ -445,6 +452,47 @@ impl MprViewer {
     pub fn push_overlay(&mut self, overlay: OverlayLayer) {
         self.overlays.push(overlay);
         self.refresh_isocenter_markers();
+        self.invalidate_dvh_cache();
+    }
+
+    fn invalidate_dvh_cache(&mut self) {
+        self.dvh_cache.clear();
+        self.dvh_dirty = true;
+    }
+
+    /// Lazily fill `dvh_cache` for every visible structure whose mesh is ready,
+    /// using the dose overlay at `dose_idx`. Idempotent and cheap when nothing
+    /// has changed.
+    pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) {
+        let n = self.structures.len();
+        if self.dvh_dirty {
+            self.dvh_cache.clear();
+            self.dvh_cache.resize_with(n, || None);
+            self.dvh_dirty = false;
+        } else if self.dvh_cache.len() != n {
+            self.dvh_cache.resize_with(n, || None);
+        }
+
+        let Some(overlay) = self.overlays.get(dose_idx) else { return; };
+        let Some(cache) = self.structure_masks.as_ref() else { return; };
+        let dose_volume = Arc::clone(&overlay.volume);
+        let dose_iop = overlay.iop;
+        // RT structure contours are stored relative to the CT volume origin
+        // (see `rtstruct_worker::materialize_structures`). Pass the CT origin
+        // so DVH dose voxel positions land in the same frame as the mesh.
+        let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+
+        for si in 0..n {
+            if !self.structures[si].visible {
+                continue;
+            }
+            if self.dvh_cache[si].is_some() {
+                continue;
+            }
+            let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else { continue; };
+            let d = dvh::compute_dvh(mesh, &dose_volume, dose_iop, mesh_frame_origin);
+            self.dvh_cache[si] = Some(d);
+        }
     }
 
     fn refresh_isocenter_markers(&mut self) {
@@ -618,6 +666,7 @@ impl MprViewer {
     fn invalidate_structure_cache(&mut self) {
         self.structure_masks = None;
         self.request_structure_cache_rebuild();
+        self.invalidate_dvh_cache();
     }
 
     fn request_structure_cache_rebuild(&mut self) {
