@@ -313,8 +313,8 @@ pub(super) fn extract_boundary_segments_from_plane_mask(
             if plane_mask[row * width + col] == 0 {
                 continue;
             }
-            let um = u_origin + col as f32 * u_step + u_step * 0.5;
-            let vm = v_origin + row as f32 * v_step + v_step * 0.5;
+            let um = u_origin + col as f32 * u_step;
+            let vm = v_origin + row as f32 * v_step;
             let row_i = row as isize;
             let col_i = col as isize;
             let u0 = um - u_step * 0.5;

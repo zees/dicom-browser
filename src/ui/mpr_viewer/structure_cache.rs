@@ -733,7 +733,7 @@ fn rasterize_structure_to_native_occupancy(
 
         for vv in v0..=v1 {
             for uu in u0..=u1 {
-                if point_in_polygon(uu as f32 + 0.5, vv as f32 + 0.5, &poly_uv) {
+                if point_in_polygon(uu as f32, vv as f32, &poly_uv) {
                     let row_local = (vv - shape.row_start) as usize;
                     let col_local = (uu - shape.col_start) as usize;
                     for slice_index in slice_start..=slice_end {
@@ -1027,7 +1027,7 @@ fn rasterize_resolved_contour_into_target_mask(
 
     for vv in v0..=v1 {
         for uu in u0..=u1 {
-            if !point_in_polygon(uu as f32 + 0.5, vv as f32 + 0.5, &poly_uv) {
+            if !point_in_polygon(uu as f32, vv as f32, &poly_uv) {
                 continue;
             }
             // Patient-XYZ mm for this SPPC pixel centre:
@@ -1155,8 +1155,8 @@ fn polygon_bounds_i32(poly_uv: &[(f32, f32)]) -> ((i32, i32), (i32, i32)) {
 }
 
 fn plane_uv_to_patient_mm(uu: i32, vv: i32, frame: ContourPlaneFrame) -> [f32; 3] {
-    let u = (uu as f32 + 0.5) * frame.ps_col;
-    let v = (vv as f32 + 0.5) * frame.ps_row;
+    let u = uu as f32 * frame.ps_col;
+    let v = vv as f32 * frame.ps_row;
     [
         frame.ipp[0] + frame.col_dir[0] * u + frame.row_dir[0] * v + frame.normal[0] * frame.contour_offset_mm,
         frame.ipp[1] + frame.col_dir[1] * u + frame.row_dir[1] * v + frame.normal[1] * frame.contour_offset_mm,
@@ -1269,7 +1269,15 @@ pub(super) fn beam_plane_boundary_segments(
         }
     }
 
-    extract_boundary_segments_from_plane_mask(&plane_mask, n, n, step, step, -half, -half)
+    extract_boundary_segments_from_plane_mask(
+        &plane_mask,
+        n,
+        n,
+        step,
+        step,
+        -half + step * 0.5,
+        -half + step * 0.5,
+    )
 }
 
 fn sample_occupancy_at_patient_mm(occupancy: &StructureOccupancy, p: [f32; 3]) -> bool {
