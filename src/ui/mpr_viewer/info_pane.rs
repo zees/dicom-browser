@@ -762,15 +762,16 @@ fn render_mlc_view(
         if !structure.visible {
             continue;
         }
-        let Some(occupancy) = viewer.structure_masks
+        let Some(mesh) = viewer.structure_masks
             .as_ref()
             .and_then(|m| m.per_structure.get(si))
             .and_then(|o| o.as_ref())
         else {
             continue;
         };
+        let _ = view_extent;
         for (a, b) in structure_cache::beam_plane_boundary_segments(
-            occupancy, iso, right_beam, up_beam, 3.0, view_extent,
+            mesh, iso, right_beam, up_beam,
         ) {
             painter.line_segment(
                 [to_screen(a[0], a[1]), to_screen(b[0], b[1])],

@@ -161,70 +161,23 @@ impl ViewportState {
 
 // ── Structure cache types ────────────────────────────────────────────────────
 
+use super::structure_mesh::StructureMesh;
+
 pub(super) struct StructureMaskCache {
     pub(super) dims: (usize, usize, usize), // (nz, ny, nx)
     pub(super) spacing: (f32, f32, f32),    // (dz, dy, dx)
-    pub(super) per_structure: Vec<Option<StructureOccupancy>>,
+    pub(super) per_structure: Vec<Option<StructureMesh>>,
 }
 
 #[derive(Clone)]
 pub(super) struct ResolvedContourSampling {
+    #[allow(dead_code)]
     pub(super) contour_index: usize,
     pub(super) points_mm: Vec<[f32; 3]>,
+    #[allow(dead_code)]
     pub(super) geometry: SamplingGeometry,
+    #[allow(dead_code)]
     pub(super) plane_offset_mm: f32,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct StructureNativeLattice {
-    pub(super) image_orientation: [f32; 6],
-    pub(super) image_position: [f32; 3],
-    pub(super) pixel_spacing: (f32, f32),
-    pub(super) slice_spacing: f32,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) struct TargetCacheLattice {
-    pub(super) dims: (usize, usize, usize),
-    pub(super) spacing: (f32, f32, f32),
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) struct NativeOccupancyShape {
-    pub(super) slice_start: i32,
-    pub(super) row_start: i32,
-    pub(super) col_start: i32,
-    pub(super) slices: usize,
-    pub(super) rows: usize,
-    pub(super) cols: usize,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) enum OccupancyLattice {
-    Native(StructureNativeLattice, NativeOccupancyShape),
-    Target(TargetCacheLattice),
-}
-
-#[derive(Clone)]
-pub(super) struct StructureOccupancy {
-    pub(super) lattice: OccupancyLattice,
-    pub(super) filled_cells: Vec<u8>,
-    pub(super) voxel_mm3: f32,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ContourPlaneFrame {
-    pub(super) iop: [f32; 6],
-    pub(super) ipp: [f32; 3],
-    pub(super) row_dir: [f32; 3],
-    pub(super) col_dir: [f32; 3],
-    pub(super) normal: [f32; 3],
-    pub(super) ps_row: f32,
-    pub(super) ps_col: f32,
-    pub(super) contour_offset_mm: f32,
 }
 
 pub(super) const DEFER_LARGE_ROI_VOXEL_THRESHOLD: usize = 2_000_000;
@@ -238,7 +191,7 @@ pub(super) enum StructureBuildMsg {
     RoiReady {
         generation: u64,
         index: usize,
-        occupancy: StructureOccupancy,
+        mesh: StructureMesh,
     },
     Done {
         generation: u64,

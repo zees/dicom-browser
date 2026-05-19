@@ -130,6 +130,24 @@ impl LogLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageInterpolation {
+    /// Bilinear filtering — smoother appearance at non-1:1 zoom (default).
+    #[default]
+    Linear,
+    /// Nearest-neighbor — shows the actual pixel grid without blurring.
+    Nearest,
+}
+
+impl ImageInterpolation {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageInterpolation::Linear  => "Linear",
+            ImageInterpolation::Nearest => "Nearest (no interpolation)",
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -491,6 +509,8 @@ impl Config {
 pub struct AppSettings {
     #[serde(default)]
     pub log_level: LogLevel,
+    #[serde(default)]
+    pub image_interpolation: ImageInterpolation,
 }
 
 impl AppSettings {

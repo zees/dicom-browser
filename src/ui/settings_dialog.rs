@@ -1,12 +1,14 @@
 use egui::{ComboBox, Grid};
 
-use crate::config::{AppSettings, LogLevel};
+use crate::config::{AppSettings, ImageInterpolation, LogLevel};
 
 pub struct SettingsDialog {
     pub open: bool,
     log_level: LogLevel,
+    image_interpolation: ImageInterpolation,
     log_dir: std::path::PathBuf,
     dirty: bool,
+    image_interpolation_changed: bool,
 }
 
 impl Default for SettingsDialog {
@@ -14,8 +16,10 @@ impl Default for SettingsDialog {
         Self {
             open: false,
             log_level: LogLevel::Info,
+            image_interpolation: ImageInterpolation::Linear,
             log_dir: crate::config::log_dir(),
             dirty: false,
+            image_interpolation_changed: false,
         }
     }
 }
@@ -23,8 +27,10 @@ impl Default for SettingsDialog {
 impl SettingsDialog {
     pub fn open_with_settings(&mut self, s: &AppSettings) {
         self.log_level = s.log_level;
+        self.image_interpolation = s.image_interpolation;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
+        self.image_interpolation_changed = false;
         self.open = true;
     }
 
@@ -80,6 +86,33 @@ impl SettingsDialog {
                         ui.end_row();
                     });
 
+                ui.add_space(8.0);
+                ui.heading("Display");
+                ui.add_space(4.0);
+
+                Grid::new("display_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Image interpolation:");
+                        let before = self.image_interpolation;
+                        ComboBox::from_id_salt("image_interpolation_combo")
+                            .selected_text(self.image_interpolation.label())
+                            .show_ui(ui, |ui| {
+                                for v in [
+                                    ImageInterpolation::Linear,
+                                    ImageInterpolation::Nearest,
+                                ] {
+                                    ui.selectable_value(&mut self.image_interpolation, v, v.label());
+                                }
+                            });
+                        if self.image_interpolation != before {
+                            self.dirty = true;
+                            self.image_interpolation_changed = true;
+                        }
+                        ui.end_row();
+                    });
+
                 ui.add_space(4.0);
                 if ui.button("Open Logs Folder").clicked() {
                     let _ = std::fs::create_dir_all(&self.log_dir);
@@ -110,7 +143,7 @@ impl SettingsDialog {
                 if self.dirty {
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new("Changes take effect on next startup.")
+                        egui::RichText::new("Log level changes take effect on next startup.")
                             .small()
                             .italics(),
                     );
@@ -123,5 +156,15 @@ impl SettingsDialog {
 
     pub fn applied_log_level(&self) -> LogLevel {
         self.log_level
+    }
+
+    pub fn applied_image_interpolation(&self) -> ImageInterpolation {
+        self.image_interpolation
+    }
+
+    /// `true` if image interpolation changed since the dialog was opened — used by
+    /// the caller to decide whether to propagate the change to active viewers.
+    pub fn image_interpolation_changed(&self) -> bool {
+        self.image_interpolation_changed
     }
 }

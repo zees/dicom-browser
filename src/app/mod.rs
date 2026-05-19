@@ -532,6 +532,8 @@ impl eframe::App for DicomBrowserApp {
         {
             let mut s = AppSettings::load_or_default();
             s.log_level = self.settings_dialog.applied_log_level();
+            s.image_interpolation = self.settings_dialog.applied_image_interpolation();
+            let image_interp_changed = self.settings_dialog.image_interpolation_changed();
             if let Err(e) = s.save() {
                 self.status = format!("Failed to save settings: {e}");
             } else {
@@ -540,6 +542,14 @@ impl eframe::App for DicomBrowserApp {
                     s.log_level.label()
                 );
                 log::info!("Log level changed to {:?} (next startup)", s.log_level);
+            }
+            if image_interp_changed {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_image_interpolation(s.image_interpolation);
+                    }
+                }
+                log::info!("Image interpolation set to {:?}", s.image_interpolation);
             }
         }
 

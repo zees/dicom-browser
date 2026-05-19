@@ -4,7 +4,8 @@
       "Bash(cargo clippy *)",
       "Bash(Select-String -Pattern \"RtStructure|structure|contour\")",
       "Bash(xargs grep -l \"paint\\\\|stroke\\\\|polyline\\\\|draw.*contour\")",
-      "Bash(cargo check *)"
+      "Bash(cargo check *)",
+      "Bash(cargo test *)"
     ]
   }
 }

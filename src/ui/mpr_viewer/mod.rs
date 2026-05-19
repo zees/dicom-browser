@@ -6,6 +6,7 @@ use egui::{
 
 use std::sync::{mpsc, Arc};
 
+use crate::config::ImageInterpolation;
 use crate::model::{
     frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure,
 };
@@ -16,6 +17,7 @@ mod info_pane;
 mod types;
 mod slice_extraction;
 mod structure_cache;
+mod structure_mesh;
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use types::{
@@ -178,6 +180,9 @@ pub struct MprViewer {
     pub reg_show_secondary: bool,
     pub reg_secondary_wc:   f64,
     pub reg_secondary_ww:   f64,
+
+    /// Texture filter for displayed slice imagery. Controlled via File→Settings.
+    pub image_interpolation: ImageInterpolation,
 }
 
 impl MprViewer {
@@ -230,6 +235,31 @@ impl MprViewer {
             reg_show_secondary: true,
             reg_secondary_wc:   128.0,
             reg_secondary_ww:   256.0,
+            image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
+        }
+    }
+
+    /// Change the texture filter used for slice imagery and force a re-upload of
+    /// every cached texture so the new filter takes effect on the next frame.
+    pub fn set_image_interpolation(&mut self, mode: ImageInterpolation) {
+        if self.image_interpolation == mode {
+            return;
+        }
+        self.image_interpolation = mode;
+        self.placeholder_tex = None;
+        self.bev_state.tex = None;
+        self.bev_state.beam_plane_tex = None;
+        self.bev_state.invalidate();
+        for vp in &mut self.viewports {
+            vp.tex = None;
+            vp.invalidate();
+        }
+    }
+
+    fn slice_texture_options(&self) -> TextureOptions {
+        match self.image_interpolation {
+            ImageInterpolation::Linear  => TextureOptions::LINEAR,
+            ImageInterpolation::Nearest => TextureOptions::NEAREST,
         }
     }
 
@@ -484,7 +514,7 @@ impl MprViewer {
     pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
         if let Some(rx) = &self.bev_state.pending {
             if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
-                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, TextureOptions::default()));
+                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
                 self.bev_state.extent_mm = extent_mm;
                 self.bev_state.pending = None;
             }
@@ -544,7 +574,7 @@ impl MprViewer {
         if let Some(rx) = &self.bev_state.beam_plane_pending {
             if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
                 self.bev_state.beam_plane_tex = Some(
-                    ctx.load_texture("mpr_beam_plane", image, TextureOptions::default()),
+                    ctx.load_texture("mpr_beam_plane", image, self.slice_texture_options()),
                 );
                 self.bev_state.beam_plane_extent_mm = extent_mm;
                 self.bev_state.beam_plane_pending = None;
@@ -646,7 +676,7 @@ impl MprViewer {
                 let mid = self.frames.len() / 2;
                 let img = frame_to_color_image(&self.frames[mid], self.window_center, self.window_width);
                 self.placeholder_tex = Some(
-                    ui.ctx().load_texture("mpr_placeholder", img, TextureOptions::default()),
+                    ui.ctx().load_texture("mpr_placeholder", img, self.slice_texture_options()),
                 );
             }
 
@@ -840,11 +870,12 @@ impl MprViewer {
             let zoom = self.zoom;
 
             let mut any_pending = false;
+            let slice_tex_opts = self.slice_texture_options();
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
                 if let Some(rx) = &vp.pending {
                     if let Ok(img) = rx.try_recv() {
-                        vp.tex     = Some(ctx.load_texture(NAMES[i], img, TextureOptions::default()));
+                        vp.tex     = Some(ctx.load_texture(NAMES[i], img, slice_tex_opts));
                         vp.pending = None;
                     }
                 }
@@ -1259,16 +1290,16 @@ impl MprViewer {
                     {
                         self.structure_build_progress = Some((done, total));
                     }
-                    StructureBuildMsg::RoiReady { generation, index, occupancy: cache }
+                    StructureBuildMsg::RoiReady { generation, index, mesh }
                         if generation == self.structure_build_generation =>
                     {
                         if self.structure_volume_mm3.len() <= index {
                             self.structure_volume_mm3.resize(index + 1, None);
                         }
                         if let Some(global_cache) = self.structure_masks.as_mut() {
-                            self.structure_volume_mm3[index] = Some(cache.voxel_mm3);
+                            self.structure_volume_mm3[index] = Some(mesh.voxel_mm3);
                             if index < global_cache.per_structure.len() {
-                                global_cache.per_structure[index] = Some(cache);
+                                global_cache.per_structure[index] = Some(mesh);
                             }
                         }
                         if self.structure_auto_activate_pending.get(index).copied().unwrap_or(false)
