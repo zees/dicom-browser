@@ -162,15 +162,22 @@ pub(super) fn draw_structure_overlays(
     }
 
     // ── 4. Raw-mode vertex dots + per-vertex tooltip ───────────────────────
-    if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
-        draw_raw_vertex_dots_and_tooltip(
-            painter, structures, plane, plane_mm, (dz, dy, dx),
-            origin, scale, v_flip, phys_h, ct_origin,
-        );
-    }
+    // The raw-vertex routine draws a *combined* tooltip (color + name +
+    // volume + mm coordinates) when the cursor is on a vertex dot, so we
+    // must suppress the separate ROI tooltip below for the same structure.
+    let vertex_tooltip_drawn_for: Option<usize> =
+        if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
+            draw_raw_vertex_dots_and_tooltip(
+                painter, structures, plane, plane_mm, (dz, dy, dx),
+                origin, scale, v_flip, phys_h, ct_origin,
+                structure_volume_mm3,
+            )
+        } else {
+            None
+        };
 
     // ── 5. ROI hover tooltip (only in the viewport with the cursor) ────────
-    if cursor_in_viewport {
+    if cursor_in_viewport && vertex_tooltip_drawn_for.is_none() {
         if let (Some(idx), Some(hp)) = (detected, hover_pos) {
             if let Some(structure) = structures.get(idx) {
                 let volume_mm3 = structure_volume_mm3.get(idx).copied().flatten();
@@ -306,15 +313,17 @@ fn draw_raw_vertex_dots_and_tooltip(
     v_flip: bool,
     phys_h: f32,
     ct_origin: [f32; 3],
-) {
+    structure_volume_mm3: &[Option<f32>],
+) -> Option<usize> {
     const DOT_RADIUS: f32 = 2.5;
     const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
 
     let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
 
-    let mut best_hit: Option<(f32, [f32; 3], Color32, String)> = None;
+    // (squared_distance, vertex_mm, structure_index)
+    let mut best_hit: Option<(f32, [f32; 3], usize)> = None;
 
-    for structure in structures.iter() {
+    for (si, structure) in structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
@@ -330,55 +339,77 @@ fn draw_raw_vertex_dots_and_tooltip(
                 let dy = hp.y - screen.y;
                 let d2 = dx * dx + dy * dy;
                 if d2 < HIT_RADIUS_SQ
-                    && best_hit.as_ref().is_none_or(|(prev, _, _, _)| d2 < *prev)
+                    && best_hit.as_ref().is_none_or(|(prev, _, _)| d2 < *prev)
                 {
-                    best_hit = Some((d2, vertex, structure.color, structure.name.clone()));
+                    best_hit = Some((d2, vertex, si));
                 }
             }
         }
     }
 
-    if let Some((_, vertex, color, name)) = best_hit {
-        // Highlight the hovered vertex.
-        let in_plane = project_3d_to_view_plane(vertex, plane);
-        let dot_screen = map_plane_mm_to_screen(
-            in_plane[0], in_plane[1], origin, scale, v_flip, phys_h,
-        );
-        painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, color));
+    let (_, vertex, si) = best_hit?;
+    let structure = structures.get(si)?;
+    let hp = hover_pos?;
 
-        // Tooltip with absolute patient-mm coordinates (contour data is stored
-        // relative to the CT origin — see rtstruct_worker — so add it back).
-        let abs = [
-            vertex[0] + ct_origin[0],
-            vertex[1] + ct_origin[1],
-            vertex[2] + ct_origin[2],
-        ];
-        if let Some(hp) = hover_pos {
-            draw_vertex_tooltip(painter, hp, &name, abs);
-        }
-    }
+    // Highlight the hovered vertex.
+    let in_plane = project_3d_to_view_plane(vertex, plane);
+    let dot_screen = map_plane_mm_to_screen(
+        in_plane[0], in_plane[1], origin, scale, v_flip, phys_h,
+    );
+    painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, structure.color));
+
+    // Combined tooltip: ROI swatch + name + volume + absolute patient-mm
+    // coordinates. Contour data is stored relative to the CT origin (see
+    // rtstruct_worker), so add it back for display.
+    let abs = [
+        vertex[0] + ct_origin[0],
+        vertex[1] + ct_origin[1],
+        vertex[2] + ct_origin[2],
+    ];
+    let volume_mm3 = structure_volume_mm3.get(si).copied().flatten();
+    draw_vertex_with_roi_tooltip(painter, hp, &structure.name, structure.color, volume_mm3, abs);
+    Some(si)
 }
 
-fn draw_vertex_tooltip(painter: &egui::Painter, anchor: Pos2, name: &str, mm: [f32; 3]) {
+/// Combined ROI + raw-vertex tooltip: color swatch + name + volume + absolute
+/// patient-mm coordinates of the hovered contour vertex.
+fn draw_vertex_with_roi_tooltip(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    name: &str,
+    color: Color32,
+    volume_mm3: Option<f32>,
+    mm: [f32; 3],
+) {
     const PAD: f32 = 6.0;
     const LINE_GAP: f32 = 2.0;
+    const SWATCH: f32 = 10.0;
     const BG: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 230);
     const FG: Color32 = Color32::from_rgb(240, 240, 240);
-    const STROKE: Color32 = Color32::from_gray(90);
+    const STROKE_COL: Color32 = Color32::from_gray(90);
 
     let title_font = FontId::proportional(11.0);
     let body_font  = FontId::monospace(10.0);
 
-    let lines = [
-        painter.layout_no_wrap(name.to_owned(), title_font, FG),
+    let name_galley = painter.layout_no_wrap(name.to_owned(), title_font, FG);
+    let volume_text = match volume_mm3 {
+        Some(v) if v >= 1_000.0 => format!("{:.2} cm³", v / 1_000.0),
+        Some(v)                 => format!("{:.1} mm³", v),
+        None                    => "volume: pending…".to_owned(),
+    };
+    let body_galleys = [
+        painter.layout_no_wrap(volume_text, body_font.clone(), FG),
         painter.layout_no_wrap(format!("x = {:>9.3} mm", mm[0]), body_font.clone(), FG),
         painter.layout_no_wrap(format!("y = {:>9.3} mm", mm[1]), body_font.clone(), FG),
         painter.layout_no_wrap(format!("z = {:>9.3} mm", mm[2]), body_font, FG),
     ];
 
-    let content_w = lines.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
-    let content_h = lines.iter().map(|g| g.size().y).sum::<f32>()
-        + LINE_GAP * (lines.len() as f32 - 1.0);
+    let header_h = name_galley.size().y.max(SWATCH);
+    let body_w = body_galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
+    let content_w = (SWATCH + 6.0 + name_galley.size().x).max(body_w);
+    let body_h: f32 = body_galleys.iter().map(|g| g.size().y).sum::<f32>()
+        + LINE_GAP * (body_galleys.len() as f32 - 1.0);
+    let content_h = header_h + LINE_GAP + body_h;
     let size = Vec2::new(content_w + PAD * 2.0, content_h + PAD * 2.0);
 
     let clip = painter.clip_rect();
@@ -390,10 +421,22 @@ fn draw_vertex_tooltip(painter: &egui::Painter, anchor: Pos2, name: &str, mm: [f
 
     let bg = Rect::from_min_size(tl, size);
     painter.rect_filled(bg, 3.0, BG);
-    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE), egui::StrokeKind::Outside);
+    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
 
-    let mut y = tl.y + PAD;
-    for galley in lines {
+    // Header row: swatch + ROI name.
+    let row_y = tl.y + PAD;
+    let swatch_rect = Rect::from_min_size(
+        Pos2::new(tl.x + PAD, row_y + (header_h - SWATCH) * 0.5),
+        Vec2::splat(SWATCH),
+    );
+    painter.rect_filled(swatch_rect, 1.0, color);
+    painter.rect_stroke(swatch_rect, 1.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+    let name_y = row_y + (header_h - name_galley.size().y) * 0.5;
+    painter.galley(Pos2::new(swatch_rect.right() + 6.0, name_y), name_galley, FG);
+
+    // Body lines (volume + x/y/z).
+    let mut y = row_y + header_h + LINE_GAP;
+    for galley in body_galleys {
         let h = galley.size().y;
         painter.galley(Pos2::new(tl.x + PAD, y), galley, FG);
         y += h + LINE_GAP;

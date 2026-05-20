@@ -252,13 +252,11 @@ fn draw_dvh_plot(
         TEXT_SECONDARY,
     );
 
-    // Curves.
-    for (si, d) in entries {
-        if d.points.len() < 2 || d.max_dose_gy <= 0.0 {
-            continue;
-        }
-        let color = viewer.structures[*si].color;
-        let stroke = Stroke::new(1.5, color);
+    // Curves. Draw the hovered structure's curve last (and thicker) so it
+    // sits on top of its neighbours — mirrors the same highlight behaviour
+    // the MPR viewports apply to contour outlines.
+    let hovered = viewer.hovered_structure;
+    let draw_curve = |painter: &egui::Painter, si: usize, d: &dvh::Dvh, stroke: Stroke| {
         let mut prev: Option<Pos2> = None;
         for (dose_gy, frac) in &d.points {
             let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
@@ -269,6 +267,25 @@ fn draw_dvh_plot(
                 painter.line_segment([pp, p], stroke);
             }
             prev = Some(p);
+        }
+        let _ = si;
+    };
+    for (si, d) in entries {
+        if d.points.len() < 2 || d.max_dose_gy <= 0.0 {
+            continue;
+        }
+        if hovered == Some(*si) {
+            continue; // drawn after the loop, on top
+        }
+        let color = viewer.structures[*si].color;
+        draw_curve(&painter, *si, d, Stroke::new(1.5, color));
+    }
+    if let Some(h) = hovered {
+        if let Some((si, d)) = entries.iter().find(|(si, _)| *si == h) {
+            if d.points.len() >= 2 && d.max_dose_gy > 0.0 {
+                let color = viewer.structures[*si].color;
+                draw_curve(&painter, *si, d, Stroke::new(3.0, color));
+            }
         }
     }
 
@@ -1671,8 +1688,10 @@ fn render_three_d(
     let structures_signature = structure_signature(&structure_uploads);
     if structures_signature != viewer.three_d_state.last_structures_signature {
         viewer.three_d_state.last_structures_signature = structures_signature;
-        viewer.three_d_state.generation =
-            viewer.three_d_state.generation.wrapping_add(1);
+        // Pull a fresh globally-unique id so the shared GPU cache definitely
+        // sees a change. A simple +=1 could end up matching a *different*
+        // viewer's existing cached_generation and silently skip the re-upload.
+        viewer.three_d_state.generation = three_d::fresh_generation();
     }
     let upload = three_d::MeshUpload {
         skin: viewer.three_d_state.skin.clone(),

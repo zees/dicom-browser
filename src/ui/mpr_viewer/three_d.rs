@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui_wgpu::{self, CallbackTrait};
 use eframe::wgpu;
@@ -20,6 +21,18 @@ use log::{debug, info, warn};
 use crate::model::ImageVolume;
 
 use super::structure_mesh::StructureMesh;
+
+/// Monotonic, process-wide source of generation IDs. Used so every
+/// `MprViewer` (and every successive build inside one) gets a value that's
+/// distinct from every other one, ensuring the shared GPU cache always
+/// detects a real change. Per-viewer counters collide when two tabs both
+/// reach `generation == 1` and the cache then assumes its data is current.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate the next globally-unique generation ID.
+pub(super) fn fresh_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 // ── Public state owned by MprViewer ──────────────────────────────────────────
 
@@ -61,7 +74,7 @@ impl ThreeDState {
             pending: None,
             build_started: false,
             build_failed: false,
-            generation: 0,
+            generation: fresh_generation(),
             last_structures_signature: 0,
         }
     }
@@ -73,7 +86,11 @@ impl ThreeDState {
         self.pending = None;
         self.build_started = false;
         self.build_failed = false;
-        self.generation = self.generation.wrapping_add(1);
+        // Pull a fresh globally-unique generation — wrapping the previous
+        // value is not enough because multiple `MprViewer` instances share
+        // the same GPU cache, and two of them could end up with the same
+        // counter (e.g. both at 1 after their first build).
+        self.generation = fresh_generation();
         self.last_structures_signature = 0;
     }
 }

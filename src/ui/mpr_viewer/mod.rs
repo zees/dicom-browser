@@ -220,10 +220,10 @@ pub struct MprViewer {
     pub iso_smoothing: IsoSurfaceSmoothing,
 
     /// Index into `structures` of the contour currently under the cursor in
-    /// any of the three MPR viewports. Drives cross-viewport highlight + the
-    /// ROI tooltip. Updated each frame from the hit-test inside
-    /// `draw_structure_overlays`.
-    hovered_structure: Option<usize>,
+    /// any of the three MPR viewports. Drives cross-viewport highlight, the
+    /// ROI tooltip, and the matching DVH curve highlight. Updated each frame
+    /// from the hit-test inside `draw_structure_overlays`.
+    pub(super) hovered_structure: Option<usize>,
 
     /// Which quadrant — axial / coronal / sagittal viewport or info pane — is
     /// currently maximized to cover the whole 2×2 grid. `None` (the default)
