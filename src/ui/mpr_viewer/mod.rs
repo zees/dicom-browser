@@ -162,6 +162,14 @@ pub struct MprViewer {
     structure_deferred_large: Vec<bool>,
     structure_volume_mm3: Vec<Option<f32>>,
     structure_auto_activate_pending: Vec<bool>,
+    /// Per-structure "include in DVH" flag, independent of MPR visibility so
+    /// the DVH pane can show a curated subset (e.g. targets + OARs) without
+    /// also forcing them all to be drawn over the slice images.
+    pub structure_dvh_selected: Vec<bool>,
+    /// `false` until the first `ensure_structure_masks` pass populates
+    /// `structure_dvh_selected` by mirroring the post-deferral visibility.
+    /// Subsequent passes leave the user's choices alone.
+    structure_dvh_selection_initialized: bool,
     /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
     dvh_cache: Vec<Option<dvh::Dvh>>,
     /// Set when the DVH cache should be discarded (structures or dose changed).
@@ -238,6 +246,8 @@ impl MprViewer {
             structure_deferred_large: Vec::new(),
             structure_volume_mm3: Vec::new(),
             structure_auto_activate_pending: Vec::new(),
+            structure_dvh_selected: Vec::new(),
+            structure_dvh_selection_initialized: false,
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             markers:     Vec::new(),
@@ -387,6 +397,11 @@ impl MprViewer {
         self.structure_deferred_large = vec![false; self.structures.len()];
         self.structure_volume_mm3 = vec![None; self.structures.len()];
         self.structure_auto_activate_pending = vec![false; self.structures.len()];
+        // DVH selection: start empty, will be filled from the post-deferral
+        // visibility on the first `ensure_structure_masks` call (which needs
+        // the CT spacing to decide which structures are auto-deferred).
+        self.structure_dvh_selected = vec![false; self.structures.len()];
+        self.structure_dvh_selection_initialized = false;
         self.invalidate_structure_cache();
     }
 
@@ -512,7 +527,7 @@ impl MprViewer {
         let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
 
         for si in 0..n {
-            if !self.structures[si].visible {
+            if !self.structure_dvh_selected.get(si).copied().unwrap_or(false) {
                 continue;
             }
             if self.dvh_cache[si].is_some() {
@@ -1467,6 +1482,9 @@ impl MprViewer {
         if self.structure_volume_mm3.len() != self.structures.len() {
             self.structure_volume_mm3 = vec![None; self.structures.len()];
         }
+        if self.structure_dvh_selected.len() != self.structures.len() {
+            self.structure_dvh_selected = vec![false; self.structures.len()];
+        }
 
         if let Some(cache) = self.structure_masks.as_ref() {
             if cache.dims != dims || cache.spacing != spacing {
@@ -1500,6 +1518,19 @@ impl MprViewer {
         }
         if auto_changed {
             self.structure_masks_dirty = true;
+        }
+
+        // One-time default: mirror the post-deferral visibility into the DVH
+        // selection so freshly-loaded ROIs that are drawn on the MPR are also
+        // pre-ticked in the DVH plot. Subsequent passes keep the user's
+        // choices.
+        if !self.structure_dvh_selection_initialized {
+            for i in 0..self.structures.len() {
+                if let Some(sel) = self.structure_dvh_selected.get_mut(i) {
+                    *sel = self.structures[i].visible;
+                }
+            }
+            self.structure_dvh_selection_initialized = true;
         }
 
         let has_any_cached = self

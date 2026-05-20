@@ -97,22 +97,23 @@ fn render_dvh(
     // Lazily compute DVH for visible structures that have a mesh ready.
     viewer.ensure_dvh_cache(dose_idx);
 
-    // Collect the (structure_idx, dvh) entries to draw.
+    // Collect the (structure_idx, dvh) entries to draw, filtered by the DVH
+    // selection set in the ROI table.
     let entries: Vec<(usize, &dvh::Dvh)> = (0..viewer.structures.len())
         .filter_map(|si| {
-            if !viewer.structures[si].visible {
+            if !viewer.structure_dvh_selected.get(si).copied().unwrap_or(false) {
                 return None;
             }
             viewer.dvh_cache.get(si).and_then(|c| c.as_ref()).map(|d| (si, d))
         })
         .collect();
 
+    let any_selected = viewer.structure_dvh_selected.iter().any(|s| *s);
     if entries.is_empty() {
-        let some_visible = viewer.structures.iter().any(|s| s.visible);
-        let msg = if some_visible {
+        let msg = if any_selected {
             "Computing DVH curves…"
         } else {
-            "Make at least one structure visible to see its DVH."
+            "Tick the DVH column in the ROI panel to include structures here."
         };
         ui.label(
             RichText::new(msg)
@@ -120,9 +121,9 @@ fn render_dvh(
                 .italics()
                 .color(TEXT_SECONDARY),
         );
-        // Force a repaint so the cache fill completes promptly on subsequent
-        // frames if a mesh is still being built.
-        ui.ctx().request_repaint();
+        if any_selected {
+            ui.ctx().request_repaint();
+        }
         return;
     }
 
@@ -634,14 +635,20 @@ fn render_roi_table(
         return;
     }
 
+    if viewer.structure_dvh_selected.len() != viewer.structures.len() {
+        viewer.structure_dvh_selected
+            .resize(viewer.structures.len(), false);
+    }
+
     let mut any_changed = false;
     egui::Grid::new("roi_rows")
-        .num_columns(5)
+        .num_columns(6)
         .spacing([6.0, 2.0])
         .striped(true)
         .show(ui, |ui| {
             ui.label(RichText::new(" ").small().color(TEXT_SECONDARY));
             ui.label(RichText::new(" ").small().color(TEXT_SECONDARY));
+            ui.label(RichText::new("DVH").small().color(TEXT_SECONDARY));
             ui.label(RichText::new("Name").small().color(TEXT_SECONDARY));
             ui.label(RichText::new("Type").small().color(TEXT_SECONDARY));
             ui.label(RichText::new("Volume (cm^3)").small().color(TEXT_SECONDARY));
@@ -658,6 +665,13 @@ fn render_roi_table(
                         *touched = true;
                     }
                     any_changed = true;
+                }
+
+                if let Some(sel) = viewer.structure_dvh_selected.get_mut(i) {
+                    ui.checkbox(sel, "")
+                        .on_hover_text("Include this ROI in the DVH plot");
+                } else {
+                    ui.label("");
                 }
 
                 ui.label(RichText::new(&roi.name).small().color(TEXT_PRIMARY));
