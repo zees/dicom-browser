@@ -9,9 +9,10 @@ license = "AGPL"
 repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
 [dependencies]
-eframe = { version = "0.34", features = ["persistence"] }
+eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"] }
 egui = "0.34"
 egui_extras = { version = "0.34" }
+bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1.23.1", features = ["v4"] }
 dicom-object = "0.9"

@@ -154,6 +154,13 @@ impl DicomBrowserApp {
         preload_file: Option<&str>,
         startup_input: Option<&str>,
     ) -> Self {
+        // Register the GPU resources used by the 3D info pane. Needs the wgpu
+        // render state, which is only present because we asked eframe for the
+        // wgpu renderer in main.rs.
+        if let Some(render_state) = cc.wgpu_render_state.as_ref() {
+            crate::ui::mpr_viewer::three_d_ensure_renderer(render_state);
+        }
+
         let cfg = Config::load_or_default();
         let last_address = cfg.last_address().unwrap_or("").to_owned();
         let send_destinations = cfg.send_destinations.clone();
@@ -535,6 +542,7 @@ impl eframe::App for DicomBrowserApp {
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
+            s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
             let image_interp_changed = self.settings_dialog.image_interpolation_changed();
             if let Err(e) = s.save() {
                 self.status = format!("Failed to save settings: {e}");
@@ -568,6 +576,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Show contour vertices set to {}", s.show_contour_vertices);
+            }
+            if self.settings_dialog.iso_smoothing_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_iso_smoothing(s.iso_smoothing);
+                    }
+                }
+                log::info!("3D iso-surface smoothing set to {:?}", s.iso_smoothing);
             }
         }
 

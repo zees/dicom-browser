@@ -3,9 +3,10 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::{format_dicom_date, format_patient_name, MprViewer};
-use super::types::{InfoPaneKind, PaneDirtyFlags};
+use super::types::{InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags};
 use super::structure_cache;
 use super::dvh;
+use super::three_d;
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -31,6 +32,24 @@ struct InfoPanePlugin {
 
 const INFO_PANES: &[InfoPanePlugin] = &[
     InfoPanePlugin {
+        kind: InfoPaneKind::ThreeD,
+        label: "3D",
+        is_visible: |viewer| viewer.volume.is_some(),
+        render: render_three_d,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::MlcView,
+        label: "MLC",
+        is_visible: |viewer| viewer.rt_plan.is_some(),
+        render: render_mlc_view,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::Dvh,
+        label: "DVH",
+        is_visible: |viewer| !viewer.structures.is_empty() && !viewer.overlays.is_empty(),
+        render: render_dvh,
+    },
+    InfoPanePlugin {
         kind: InfoPaneKind::RoiTable,
         label: "ROIs",
         is_visible: |viewer| !viewer.structures.is_empty(),
@@ -43,12 +62,6 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         render: render_dose_wash,
     },
     InfoPanePlugin {
-        kind: InfoPaneKind::Dvh,
-        label: "DVH",
-        is_visible: |viewer| !viewer.structures.is_empty() && !viewer.overlays.is_empty(),
-        render: render_dvh,
-    },
-    InfoPanePlugin {
         kind: InfoPaneKind::Markers,
         label: "Markers",
         is_visible: |viewer| !viewer.markers.is_empty(),
@@ -59,12 +72,6 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         label: "Overlay",
         is_visible: |viewer| viewer.reg_secondary.is_some(),
         render: render_registration_overlay,
-    },
-    InfoPanePlugin {
-        kind: InfoPaneKind::MlcView,
-        label: "MLC",
-        is_visible: |viewer| viewer.rt_plan.is_some(),
-        render: render_mlc_view,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Bev,
@@ -486,6 +493,15 @@ pub(super) fn show_info_sidebar(
             let response = ui.add_sized([ui.available_width(), 30.0], button);
             if response.clicked() {
                 viewer.active_info_pane = plugin.kind;
+                // If the info pane is currently maximized and we're switching
+                // to a pane that doesn't have its own maximize toggle, auto-
+                // restore the layout so the user can't get stuck with no way
+                // back. Maximized MPR viewports are unaffected.
+                if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
+                    && !pane_supports_maximize(plugin.kind)
+                {
+                    viewer.maximized_quadrant = None;
+                }
             }
             ui.add_space(4.0);
         }
@@ -504,27 +520,89 @@ pub(super) fn show_info_content(
     ensure_active_info_pane(viewer);
 
     let plugin = plugin_for(viewer.active_info_pane);
+    // Capture the full pane rect before render funcs allocate from it — the
+    // maximize/restore button anchors to this rect's top-right.
+    let outer_rect = ui.available_rect_before_wrap();
 
     // MLC view fills the entire content area — skip the header and scroll wrapper.
-    if viewer.active_info_pane == InfoPaneKind::MlcView {
+    if viewer.active_info_pane == InfoPaneKind::MlcView
+        || viewer.active_info_pane == InfoPaneKind::ThreeD
+    {
         (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+    } else {
+        ui.vertical(|ui| {
+            ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(plugin.label).strong().color(TEXT_PRIMARY));
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt(("mpr_info_content", plugin.label))
+                .show(ui, |ui| {
+                    (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+                });
+            ui.style_mut().visuals.override_text_color = None;
+        });
+    }
+
+    // Draw the maximize/restore button last so it overlays the pane content
+    // (the 3D pane paints a wgpu callback; the button is regular egui shapes
+    // and paints in insertion order, i.e. on top).
+    draw_maximize_button(viewer, ui, outer_rect);
+}
+
+fn pane_supports_maximize(kind: InfoPaneKind) -> bool {
+    matches!(
+        kind,
+        InfoPaneKind::ThreeD | InfoPaneKind::Dvh | InfoPaneKind::MlcView,
+    )
+}
+
+fn draw_maximize_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {
+    let info_maximized = viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane);
+    // Show the button when the active pane supports maximize, or when the
+    // info pane is already maximized (so the user always has a way to restore).
+    if !pane_supports_maximize(viewer.active_info_pane) && !info_maximized {
         return;
     }
 
-    ui.vertical(|ui| {
-        ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(plugin.label).strong().color(TEXT_PRIMARY));
-        });
-        ui.separator();
-
-        egui::ScrollArea::vertical()
-            .id_salt(("mpr_info_content", plugin.label))
-            .show(ui, |ui| {
-                (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
-            });
-        ui.style_mut().visuals.override_text_color = None;
-    });
+    const BTN_SIZE: f32 = 22.0;
+    const BTN_PAD: f32 = 6.0;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(
+            outer_rect.max.x - BTN_SIZE - BTN_PAD,
+            outer_rect.min.y + BTN_PAD,
+        ),
+        Vec2::splat(BTN_SIZE),
+    );
+    let (label, tooltip) = if info_maximized {
+        ("⊟", "Restore the four-quadrant layout")
+    } else {
+        ("⛶", "Maximize this pane to cover all four viewports")
+    };
+    let response = ui.put(
+        btn_rect,
+        egui::Button::new(RichText::new(label).size(14.0).color(TEXT_PRIMARY))
+            .fill(TAB_IDLE_FILL)
+            .stroke(Stroke::new(1.0, TAB_STROKE)),
+    );
+    let clicked = response.clicked();
+    let hovered = response.hovered();
+    if clicked || hovered {
+        log::debug!(
+            "[layout] info-pane button: hovered={hovered} clicked={clicked} active_pane={:?}",
+            viewer.active_info_pane,
+        );
+    }
+    if clicked {
+        viewer.maximized_quadrant = if info_maximized {
+            None
+        } else {
+            Some(MaximizedQuadrant::InfoPane)
+        };
+    }
+    response.on_hover_text(tooltip);
 }
 
 fn plugin_for(kind: InfoPaneKind) -> &'static InfoPanePlugin {
@@ -1430,4 +1508,235 @@ fn draw_bev_overlay(
             painter.rect_stroke(open_rect, 0.0, stroke, egui::StrokeKind::Outside);
         }
     }
+}
+
+fn render_three_d(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    _vol_dims: Option<(usize, usize, usize)>,
+    _spacing: (f32, f32, f32),
+    _dirty: &mut PaneDirtyFlags,
+) {
+    let Some(volume) = viewer.volume.as_ref().map(Arc::clone) else {
+        ui.label(
+            RichText::new("No image volume.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
+
+    // ── Drain any completed iso-surface build ───────────────────────────────
+    let mut just_built = false;
+    if let Some(rx) = viewer.three_d_state.pending.take() {
+        match rx.try_recv() {
+            Ok(result) => {
+                if result.generation == viewer.three_d_state.generation {
+                    let skin_n = result.skin.as_ref().map(|m| m.indices.len() / 3).unwrap_or(0);
+                    let bone_n = result.bone.as_ref().map(|m| m.indices.len() / 3).unwrap_or(0);
+                    viewer.three_d_state.skin = result.skin;
+                    viewer.three_d_state.bone = result.bone;
+                    viewer.three_d_state.target = result.center_mm;
+                    viewer.three_d_state.radius = result.radius_mm * 2.5;
+                    viewer.three_d_state.base_radius = viewer.three_d_state.radius;
+                    log::info!(
+                        "[3D] build delivered to UI: skin_tris={skin_n} bone_tris={bone_n} \
+                         target=({:.1},{:.1},{:.1}) radius={:.1}",
+                        viewer.three_d_state.target[0],
+                        viewer.three_d_state.target[1],
+                        viewer.three_d_state.target[2],
+                        viewer.three_d_state.radius,
+                    );
+                    just_built = true;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                viewer.three_d_state.pending = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("[3D] iso-build channel disconnected (build failed)");
+                viewer.three_d_state.build_failed = true;
+            }
+        }
+    }
+    if just_built {
+        ui.ctx().request_repaint();
+    }
+
+    // ── Kick off a build if we don't have one yet ───────────────────────────
+    if !viewer.three_d_state.build_started
+        && viewer.three_d_state.skin.is_none()
+        && viewer.three_d_state.bone.is_none()
+    {
+        viewer.three_d_state.build_started = true;
+        viewer.three_d_state.pending = Some(three_d::spawn_iso_build(
+            volume.clone(),
+            viewer.three_d_state.generation,
+            viewer.iso_smoothing.blur_passes(),
+        ));
+    }
+
+    // ── Allocate the full pane rect for the 3D viewport ─────────────────────
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    if rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::BLACK);
+
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let viewport_size = (
+        (rect.width() * pixels_per_point).round().max(1.0) as u32,
+        (rect.height() * pixels_per_point).round().max(1.0) as u32,
+    );
+
+    // ── Interaction: drag = orbit, Ctrl+scroll = zoom ───────────────────────
+    if response.dragged_by(egui::PointerButton::Primary) {
+        let delta = ui.input(|i| i.pointer.delta());
+        viewer.three_d_state.azimuth_deg += delta.x * 0.5;
+        viewer.three_d_state.elevation_deg = (viewer.three_d_state.elevation_deg
+            + delta.y * 0.5)
+            .clamp(-85.0, 85.0);
+    }
+    let ctrl_scroll = ui.input(|i| {
+        if !response.hovered() {
+            return 0.0;
+        }
+        i.events.iter().fold(0.0, |acc, e| match e {
+            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => acc + delta.y,
+            _ => acc,
+        })
+    });
+    if ctrl_scroll != 0.0 {
+        let factor = (1.0 - ctrl_scroll.signum() * 0.1).clamp(0.5, 1.5);
+        viewer.three_d_state.radius =
+            (viewer.three_d_state.radius * factor).clamp(20.0, viewer.three_d_state.base_radius * 5.0);
+        ui.ctx().request_repaint();
+    }
+
+    // ── If nothing is ready yet, draw a status hint and stop ────────────────
+    let has_any_mesh = viewer.three_d_state.skin.is_some() || viewer.three_d_state.bone.is_some();
+    if !has_any_mesh {
+        let msg = if viewer.three_d_state.build_failed {
+            "Failed to extract surfaces from the CT volume."
+        } else {
+            "Building 3D surfaces from the CT volume…"
+        };
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(13.0),
+            TEXT_SECONDARY,
+        );
+        if !viewer.three_d_state.build_failed {
+            ui.ctx().request_repaint();
+        }
+        // Border for visual consistency with the MLC pane.
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, TAB_STROKE),
+            egui::StrokeKind::Outside,
+        );
+        return;
+    }
+
+    // ── Camera matrices for this frame ──────────────────────────────────────
+    let aspect = rect.width() / rect.height().max(1.0);
+    let (view_proj, camera_pos) = three_d::build_view_proj(
+        viewer.three_d_state.target,
+        viewer.three_d_state.azimuth_deg,
+        viewer.three_d_state.elevation_deg,
+        viewer.three_d_state.radius,
+        aspect,
+    );
+    // Light along the camera forward direction with a slight offset so surfaces
+    // closer to the viewer are brighter.
+    let light_dir = {
+        let to_target = [
+            viewer.three_d_state.target[0] - camera_pos[0],
+            viewer.three_d_state.target[1] - camera_pos[1],
+            viewer.three_d_state.target[2] - camera_pos[2],
+        ];
+        let len =
+            (to_target[0].powi(2) + to_target[1].powi(2) + to_target[2].powi(2)).sqrt().max(1e-6);
+        [to_target[0] / len, to_target[1] / len, to_target[2] / len]
+    };
+
+    // ── Snapshot meshes + structures for the upload path ────────────────────
+    let structure_uploads = collect_structure_uploads(viewer);
+    let structures_signature = structure_signature(&structure_uploads);
+    if structures_signature != viewer.three_d_state.last_structures_signature {
+        viewer.three_d_state.last_structures_signature = structures_signature;
+        viewer.three_d_state.generation =
+            viewer.three_d_state.generation.wrapping_add(1);
+    }
+    let upload = three_d::MeshUpload {
+        skin: viewer.three_d_state.skin.clone(),
+        bone: viewer.three_d_state.bone.clone(),
+        structures: structure_uploads,
+    };
+    let callback = three_d::ThreeDPaintCallback {
+        view_proj,
+        camera_pos,
+        light_dir,
+        generation: viewer.three_d_state.generation,
+        viewport_size,
+        upload: Some(upload),
+    };
+
+    // `new_paint_callback` already returns an `egui::PaintCallback` with the
+    // wgpu-renderer-recognized inner Arc — do NOT wrap it again, that hides
+    // the callback from egui_wgpu and the pane silently renders nothing.
+    let cb = eframe::egui_wgpu::Callback::new_paint_callback(rect, callback);
+    painter.add(cb);
+
+    // ── Border on top of the 3D viewport ────────────────────────────────────
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, TAB_STROKE),
+        egui::StrokeKind::Outside,
+    );
+}
+
+fn collect_structure_uploads(viewer: &MprViewer) -> Vec<(three_d::SurfaceMesh, Color32)> {
+    let Some(cache) = viewer.structure_masks.as_ref() else {
+        return Vec::new();
+    };
+    // RT contour vertices are stored RELATIVE to the CT origin (the rtstruct
+    // worker subtracts origin_mm from each contour point on import). The
+    // skin/bone iso-surfaces, by contrast, are in absolute patient LPS. Shift
+    // structure vertices back into absolute LPS so they share a frame with
+    // skin/bone in the 3D view.
+    let origin = viewer
+        .volume
+        .as_ref()
+        .map(|v| v.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let mut out = Vec::new();
+    for (i, structure) in viewer.structures.iter().enumerate() {
+        if !structure.visible {
+            continue;
+        }
+        if let Some(Some(mesh)) = cache.per_structure.get(i) {
+            out.push((three_d::structure_to_surface_with_offset(mesh, origin), structure.color));
+        }
+    }
+    out
+}
+
+fn structure_signature(uploads: &[(three_d::SurfaceMesh, Color32)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    uploads.len().hash(&mut hasher);
+    for (mesh, color) in uploads {
+        mesh.indices.len().hash(&mut hasher);
+        mesh.vertices.len().hash(&mut hasher);
+        color.to_array().hash(&mut hasher);
+    }
+    hasher.finish()
 }

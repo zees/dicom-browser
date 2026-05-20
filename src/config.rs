@@ -170,6 +170,39 @@ impl ContourDisplay {
     }
 }
 
+/// How aggressively the 3D pane pre-blurs the CT volume before extracting
+/// skin/bone iso-surfaces. Higher = smoother mesh, slightly less detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoSurfaceSmoothing {
+    /// No pre-blur — bumpiest, most detail.
+    Coarse,
+    /// One pass of a 3×3×3 box blur (default).
+    #[default]
+    Medium,
+    /// Two box-blur passes — smoothest, loses fine surface detail.
+    Smooth,
+}
+
+impl IsoSurfaceSmoothing {
+    pub fn label(self) -> &'static str {
+        match self {
+            IsoSurfaceSmoothing::Coarse => "Coarse (no smoothing)",
+            IsoSurfaceSmoothing::Medium => "Medium",
+            IsoSurfaceSmoothing::Smooth => "Smooth",
+        }
+    }
+
+    /// Number of 3×3×3 box-blur passes to apply to the HU volume.
+    pub fn blur_passes(self) -> u32 {
+        match self {
+            IsoSurfaceSmoothing::Coarse => 0,
+            IsoSurfaceSmoothing::Medium => 1,
+            IsoSurfaceSmoothing::Smooth => 2,
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -540,6 +573,9 @@ pub struct AppSettings {
     /// shows its patient-mm coordinates.
     #[serde(default)]
     pub show_contour_vertices: bool,
+    /// How heavily the 3D pane smooths the skin/bone iso-surfaces.
+    #[serde(default)]
+    pub iso_smoothing: IsoSurfaceSmoothing,
 }
 
 impl AppSettings {

@@ -26,4 +26,4 @@ private_attributes.csv
 #.idea/
 
 .vscode/settings.json
-.claude/
+.claude/settings.local.json
