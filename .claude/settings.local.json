@@ -1,7 +1,13 @@
 {
   "permissions": {
     "allow": [
-      "Bash(cargo clippy *)"
+      "Bash(cargo clippy *)",
+      "Bash(Select-String -Pattern \"RtStructure|structure|contour\")",
+      "Bash(xargs grep -l \"paint\\\\|stroke\\\\|polyline\\\\|draw.*contour\")",
+      "Bash(cargo check *)",
+      "Bash(cargo test *)",
+      "Bash(find ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/eframe-0.34* -type f -name \"*.rs\" 2>/dev/null | head -5)",
+      "Read(//c/Users/christof.schadt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/**)"
     ]
   }
 }

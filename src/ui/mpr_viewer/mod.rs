@@ -6,16 +6,19 @@ use egui::{
 
 use std::sync::{mpsc, Arc};
 
+use crate::config::{ContourDisplay, ImageInterpolation};
 use crate::model::{
     frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure,
 };
 
 mod bev;
+mod dvh;
 mod geometry;
 mod info_pane;
 mod types;
 mod slice_extraction;
 mod structure_cache;
+mod structure_mesh;
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use types::{
@@ -159,6 +162,18 @@ pub struct MprViewer {
     structure_deferred_large: Vec<bool>,
     structure_volume_mm3: Vec<Option<f32>>,
     structure_auto_activate_pending: Vec<bool>,
+    /// Per-structure "include in DVH" flag, independent of MPR visibility so
+    /// the DVH pane can show a curated subset (e.g. targets + OARs) without
+    /// also forcing them all to be drawn over the slice images.
+    pub structure_dvh_selected: Vec<bool>,
+    /// `false` until the first `ensure_structure_masks` pass populates
+    /// `structure_dvh_selected` by mirroring the post-deferral visibility.
+    /// Subsequent passes leave the user's choices alone.
+    structure_dvh_selection_initialized: bool,
+    /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
+    dvh_cache: Vec<Option<dvh::Dvh>>,
+    /// Set when the DVH cache should be discarded (structures or dose changed).
+    dvh_dirty: bool,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -178,6 +193,24 @@ pub struct MprViewer {
     pub reg_show_secondary: bool,
     pub reg_secondary_wc:   f64,
     pub reg_secondary_ww:   f64,
+
+    /// Texture filter for displayed slice imagery. Controlled via File→Settings.
+    pub image_interpolation: ImageInterpolation,
+
+    /// How RT structure contours are drawn. Controlled via File→Settings.
+    /// DVH always uses the smoothed mesh regardless of this setting.
+    pub contour_display: ContourDisplay,
+
+    /// Show small dots at contour vertices (axial) and computed crossings
+    /// (coronal / sagittal) while in raw contour-display mode. Hovering a
+    /// dot shows its patient-mm coordinates.
+    pub show_contour_vertices: bool,
+
+    /// Index into `structures` of the contour currently under the cursor in
+    /// any of the three MPR viewports. Drives cross-viewport highlight + the
+    /// ROI tooltip. Updated each frame from the hit-test inside
+    /// `draw_structure_overlays`.
+    hovered_structure: Option<usize>,
 }
 
 impl MprViewer {
@@ -213,6 +246,10 @@ impl MprViewer {
             structure_deferred_large: Vec::new(),
             structure_volume_mm3: Vec::new(),
             structure_auto_activate_pending: Vec::new(),
+            structure_dvh_selected: Vec::new(),
+            structure_dvh_selection_initialized: false,
+            dvh_cache: Vec::new(),
+            dvh_dirty: true,
             markers:     Vec::new(),
             patient_name: String::new(),
             patient_id:   String::new(),
@@ -230,6 +267,45 @@ impl MprViewer {
             reg_show_secondary: true,
             reg_secondary_wc:   128.0,
             reg_secondary_ww:   256.0,
+            image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
+            contour_display: crate::config::AppSettings::load_or_default().contour_display,
+            show_contour_vertices: crate::config::AppSettings::load_or_default().show_contour_vertices,
+            hovered_structure: None,
+        }
+    }
+
+    /// Switch between smoothed-mesh and raw-contour display. The mesh cache
+    /// stays valid (DVH always uses it); only the overlay drawing path
+    /// changes, so no rebuild is needed.
+    pub fn set_contour_display(&mut self, mode: ContourDisplay) {
+        self.contour_display = mode;
+    }
+
+    pub fn set_show_contour_vertices(&mut self, on: bool) {
+        self.show_contour_vertices = on;
+    }
+
+    /// Change the texture filter used for slice imagery and force a re-upload of
+    /// every cached texture so the new filter takes effect on the next frame.
+    pub fn set_image_interpolation(&mut self, mode: ImageInterpolation) {
+        if self.image_interpolation == mode {
+            return;
+        }
+        self.image_interpolation = mode;
+        self.placeholder_tex = None;
+        self.bev_state.tex = None;
+        self.bev_state.beam_plane_tex = None;
+        self.bev_state.invalidate();
+        for vp in &mut self.viewports {
+            vp.tex = None;
+            vp.invalidate();
+        }
+    }
+
+    fn slice_texture_options(&self) -> TextureOptions {
+        match self.image_interpolation {
+            ImageInterpolation::Linear  => TextureOptions::LINEAR,
+            ImageInterpolation::Nearest => TextureOptions::NEAREST,
         }
     }
 
@@ -321,6 +397,11 @@ impl MprViewer {
         self.structure_deferred_large = vec![false; self.structures.len()];
         self.structure_volume_mm3 = vec![None; self.structures.len()];
         self.structure_auto_activate_pending = vec![false; self.structures.len()];
+        // DVH selection: start empty, will be filled from the post-deferral
+        // visibility on the first `ensure_structure_masks` call (which needs
+        // the CT spacing to decide which structures are auto-deferred).
+        self.structure_dvh_selected = vec![false; self.structures.len()];
+        self.structure_dvh_selection_initialized = false;
         self.invalidate_structure_cache();
     }
 
@@ -415,6 +496,47 @@ impl MprViewer {
     pub fn push_overlay(&mut self, overlay: OverlayLayer) {
         self.overlays.push(overlay);
         self.refresh_isocenter_markers();
+        self.invalidate_dvh_cache();
+    }
+
+    fn invalidate_dvh_cache(&mut self) {
+        self.dvh_cache.clear();
+        self.dvh_dirty = true;
+    }
+
+    /// Lazily fill `dvh_cache` for every visible structure whose mesh is ready,
+    /// using the dose overlay at `dose_idx`. Idempotent and cheap when nothing
+    /// has changed.
+    pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) {
+        let n = self.structures.len();
+        if self.dvh_dirty {
+            self.dvh_cache.clear();
+            self.dvh_cache.resize_with(n, || None);
+            self.dvh_dirty = false;
+        } else if self.dvh_cache.len() != n {
+            self.dvh_cache.resize_with(n, || None);
+        }
+
+        let Some(overlay) = self.overlays.get(dose_idx) else { return; };
+        let Some(cache) = self.structure_masks.as_ref() else { return; };
+        let dose_volume = Arc::clone(&overlay.volume);
+        let dose_iop = overlay.iop;
+        // RT structure contours are stored relative to the CT volume origin
+        // (see `rtstruct_worker::materialize_structures`). Pass the CT origin
+        // so DVH dose voxel positions land in the same frame as the mesh.
+        let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+
+        for si in 0..n {
+            if !self.structure_dvh_selected.get(si).copied().unwrap_or(false) {
+                continue;
+            }
+            if self.dvh_cache[si].is_some() {
+                continue;
+            }
+            let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else { continue; };
+            let d = dvh::compute_dvh(mesh, &dose_volume, dose_iop, mesh_frame_origin);
+            self.dvh_cache[si] = Some(d);
+        }
     }
 
     fn refresh_isocenter_markers(&mut self) {
@@ -484,7 +606,7 @@ impl MprViewer {
     pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
         if let Some(rx) = &self.bev_state.pending {
             if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
-                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, TextureOptions::default()));
+                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
                 self.bev_state.extent_mm = extent_mm;
                 self.bev_state.pending = None;
             }
@@ -544,7 +666,7 @@ impl MprViewer {
         if let Some(rx) = &self.bev_state.beam_plane_pending {
             if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
                 self.bev_state.beam_plane_tex = Some(
-                    ctx.load_texture("mpr_beam_plane", image, TextureOptions::default()),
+                    ctx.load_texture("mpr_beam_plane", image, self.slice_texture_options()),
                 );
                 self.bev_state.beam_plane_extent_mm = extent_mm;
                 self.bev_state.beam_plane_pending = None;
@@ -588,6 +710,7 @@ impl MprViewer {
     fn invalidate_structure_cache(&mut self) {
         self.structure_masks = None;
         self.request_structure_cache_rebuild();
+        self.invalidate_dvh_cache();
     }
 
     fn request_structure_cache_rebuild(&mut self) {
@@ -646,7 +769,7 @@ impl MprViewer {
                 let mid = self.frames.len() / 2;
                 let img = frame_to_color_image(&self.frames[mid], self.window_center, self.window_width);
                 self.placeholder_tex = Some(
-                    ui.ctx().load_texture("mpr_placeholder", img, TextureOptions::default()),
+                    ui.ctx().load_texture("mpr_placeholder", img, self.slice_texture_options()),
                 );
             }
 
@@ -840,11 +963,12 @@ impl MprViewer {
             let zoom = self.zoom;
 
             let mut any_pending = false;
+            let slice_tex_opts = self.slice_texture_options();
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
                 if let Some(rx) = &vp.pending {
                     if let Ok(img) = rx.try_recv() {
-                        vp.tex     = Some(ctx.load_texture(NAMES[i], img, TextureOptions::default()));
+                        vp.tex     = Some(ctx.load_texture(NAMES[i], img, slice_tex_opts));
                         vp.pending = None;
                     }
                 }
@@ -933,6 +1057,8 @@ impl MprViewer {
 
         // ── Per-viewport render + input ───────────────────────────────────────
         let mut dirty = PaneDirtyFlags::default();
+        let mut next_hover: Option<usize> = None;
+        let mut cursor_in_any_viewport = false;
 
         const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
 
@@ -970,7 +1096,7 @@ impl MprViewer {
 
             // RT structures (contours) projected onto the current plane.
             if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
-                draw_structure_overlays(
+                let hover_result = draw_structure_overlays(
                     &painter,
                     &self.structures,
                     self.structure_masks.as_ref(),
@@ -983,7 +1109,16 @@ impl MprViewer {
                     scale,
                     v_flip,
                     phys_h,
+                    self.contour_display,
+                    self.show_contour_vertices,
+                    self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
+                    self.hovered_structure,
+                    &self.structure_volume_mm3,
                 );
+                if let Some(d) = hover_result {
+                    next_hover = d;
+                    cursor_in_any_viewport = true;
+                }
             }
 
             // Crosshair — always at viewport centre.
@@ -1218,6 +1353,11 @@ impl MprViewer {
             }
         }
 
+        // Update cross-viewport hover state. When the cursor isn't over any
+        // viewport at all, clear the highlight; otherwise adopt whatever the
+        // hovering viewport reported (None or Some(idx)).
+        self.hovered_structure = if cursor_in_any_viewport { next_hover } else { None };
+
         // ── Info content pane (bottom-middle) ───────────────────────────────
         {
             let painter = ui.painter().with_clip_rect(info_content_rect);
@@ -1259,16 +1399,16 @@ impl MprViewer {
                     {
                         self.structure_build_progress = Some((done, total));
                     }
-                    StructureBuildMsg::RoiReady { generation, index, occupancy: cache }
+                    StructureBuildMsg::RoiReady { generation, index, mesh }
                         if generation == self.structure_build_generation =>
                     {
                         if self.structure_volume_mm3.len() <= index {
                             self.structure_volume_mm3.resize(index + 1, None);
                         }
                         if let Some(global_cache) = self.structure_masks.as_mut() {
-                            self.structure_volume_mm3[index] = Some(cache.voxel_mm3);
+                            self.structure_volume_mm3[index] = Some(mesh.voxel_mm3);
                             if index < global_cache.per_structure.len() {
-                                global_cache.per_structure[index] = Some(cache);
+                                global_cache.per_structure[index] = Some(mesh);
                             }
                         }
                         if self.structure_auto_activate_pending.get(index).copied().unwrap_or(false)
@@ -1342,6 +1482,9 @@ impl MprViewer {
         if self.structure_volume_mm3.len() != self.structures.len() {
             self.structure_volume_mm3 = vec![None; self.structures.len()];
         }
+        if self.structure_dvh_selected.len() != self.structures.len() {
+            self.structure_dvh_selected = vec![false; self.structures.len()];
+        }
 
         if let Some(cache) = self.structure_masks.as_ref() {
             if cache.dims != dims || cache.spacing != spacing {
@@ -1375,6 +1518,19 @@ impl MprViewer {
         }
         if auto_changed {
             self.structure_masks_dirty = true;
+        }
+
+        // One-time default: mirror the post-deferral visibility into the DVH
+        // selection so freshly-loaded ROIs that are drawn on the MPR are also
+        // pre-ticked in the DVH plot. Subsequent passes keep the user's
+        // choices.
+        if !self.structure_dvh_selection_initialized {
+            for i in 0..self.structures.len() {
+                if let Some(sel) = self.structure_dvh_selected.get_mut(i) {
+                    *sel = self.structures[i].visible;
+                }
+            }
+            self.structure_dvh_selection_initialized = true;
         }
 
         let has_any_cached = self

@@ -130,6 +130,46 @@ impl LogLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageInterpolation {
+    /// Bilinear filtering — smoother appearance at non-1:1 zoom (default).
+    #[default]
+    Linear,
+    /// Nearest-neighbor — shows the actual pixel grid without blurring.
+    Nearest,
+}
+
+impl ImageInterpolation {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageInterpolation::Linear  => "Linear",
+            ImageInterpolation::Nearest => "Nearest (no interpolation)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ContourDisplay {
+    /// SDF + marching tetrahedra mesh; smooth iso-surface re-sliced in all
+    /// three views (default — used for clinical display).
+    #[default]
+    Smoothed,
+    /// Show the RTSS contours as-recorded: polygon edges at the contour plane
+    /// in axial; straight bridges between adjacent contour planes in
+    /// coronal / sagittal. No smoothing or interpolation. DVH always uses
+    /// the smoothed mesh regardless of this setting.
+    Raw,
+}
+
+impl ContourDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContourDisplay::Smoothed => "Smoothed (mesh)",
+            ContourDisplay::Raw      => "Raw (no smoothing)",
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -491,6 +531,15 @@ impl Config {
 pub struct AppSettings {
     #[serde(default)]
     pub log_level: LogLevel,
+    #[serde(default)]
+    pub image_interpolation: ImageInterpolation,
+    #[serde(default)]
+    pub contour_display: ContourDisplay,
+    /// Show small filled dots at contour vertices (axial) / computed crossings
+    /// (coronal / sagittal) when `contour_display == Raw`. Hovering a dot
+    /// shows its patient-mm coordinates.
+    #[serde(default)]
+    pub show_contour_vertices: bool,
 }
 
 impl AppSettings {

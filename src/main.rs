@@ -117,7 +117,9 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            cc.egui_ctx
+                .set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
             if let Some(path) = startup_single_file.as_deref() {
                 Ok(Box::new(app::DicomBrowserApp::new_with_options(
                     cc,

@@ -66,7 +66,7 @@ struct OpenRequest {
 pub fn initialize(startup_paths: Option<&[PathBuf]>) -> Result<StartupMode, String> {
     #[cfg(windows)]
     {
-        return initialize_windows(startup_paths);
+        initialize_windows(startup_paths)
     }
 
     #[cfg(not(windows))]
