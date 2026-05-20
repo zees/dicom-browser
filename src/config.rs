@@ -535,6 +535,11 @@ pub struct AppSettings {
     pub image_interpolation: ImageInterpolation,
     #[serde(default)]
     pub contour_display: ContourDisplay,
+    /// Show small filled dots at contour vertices (axial) / computed crossings
+    /// (coronal / sagittal) when `contour_display == Raw`. Hovering a dot
+    /// shows its patient-mm coordinates.
+    #[serde(default)]
+    pub show_contour_vertices: bool,
 }
 
 impl AppSettings {

@@ -11,7 +11,7 @@ use log::debug;
 use std::sync::{mpsc, Arc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use egui::{Pos2, Stroke};
+use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use rayon::prelude::*;
 
 use crate::config::ContourDisplay;
@@ -61,6 +61,8 @@ pub(super) fn draw_structure_overlays(
     v_flip: bool,
     phys_h: f32,
     contour_display: ContourDisplay,
+    show_contour_vertices: bool,
+    ct_origin: [f32; 3],
 ) {
     if structures.is_empty() {
         return;
@@ -149,6 +151,182 @@ pub(super) fn draw_structure_overlays(
             }
         }
     }
+
+    // ── Raw-mode vertex dots + hover tooltip ───────────────────────────────
+    if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
+        draw_raw_vertex_dots_and_tooltip(
+            painter, structures, plane, plane_mm, (dz, dy, dx),
+            origin, scale, v_flip, phys_h, ct_origin,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_raw_vertex_dots_and_tooltip(
+    painter: &egui::Painter,
+    structures: &[RtStructure],
+    plane: Plane,
+    plane_mm: f32,
+    spacing: (f32, f32, f32),
+    origin: Pos2,
+    scale: f32,
+    v_flip: bool,
+    phys_h: f32,
+    ct_origin: [f32; 3],
+) {
+    const DOT_RADIUS: f32 = 2.5;
+    const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
+
+    let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+
+    let mut best_hit: Option<(f32, [f32; 3], Color32, String)> = None;
+
+    for structure in structures.iter() {
+        if !structure.visible {
+            continue;
+        }
+        for vertex in raw_contour_vertices(structure, plane, plane_mm, spacing) {
+            let in_plane = project_3d_to_view_plane(vertex, plane);
+            let screen = map_plane_mm_to_screen(
+                in_plane[0], in_plane[1], origin, scale, v_flip, phys_h,
+            );
+            painter.circle_filled(screen, DOT_RADIUS, structure.color);
+
+            if let Some(hp) = hover_pos {
+                let dx = hp.x - screen.x;
+                let dy = hp.y - screen.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < HIT_RADIUS_SQ
+                    && best_hit.as_ref().is_none_or(|(prev, _, _, _)| d2 < *prev)
+                {
+                    best_hit = Some((d2, vertex, structure.color, structure.name.clone()));
+                }
+            }
+        }
+    }
+
+    if let Some((_, vertex, color, name)) = best_hit {
+        // Highlight the hovered vertex.
+        let in_plane = project_3d_to_view_plane(vertex, plane);
+        let dot_screen = map_plane_mm_to_screen(
+            in_plane[0], in_plane[1], origin, scale, v_flip, phys_h,
+        );
+        painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, color));
+
+        // Tooltip with absolute patient-mm coordinates (contour data is stored
+        // relative to the CT origin — see rtstruct_worker — so add it back).
+        let abs = [
+            vertex[0] + ct_origin[0],
+            vertex[1] + ct_origin[1],
+            vertex[2] + ct_origin[2],
+        ];
+        if let Some(hp) = hover_pos {
+            draw_vertex_tooltip(painter, hp, &name, abs);
+        }
+    }
+}
+
+fn draw_vertex_tooltip(painter: &egui::Painter, anchor: Pos2, name: &str, mm: [f32; 3]) {
+    const PAD: f32 = 6.0;
+    const LINE_GAP: f32 = 2.0;
+    const BG: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 230);
+    const FG: Color32 = Color32::from_rgb(240, 240, 240);
+    const STROKE: Color32 = Color32::from_gray(90);
+
+    let title_font = FontId::proportional(11.0);
+    let body_font  = FontId::monospace(10.0);
+
+    let lines = [
+        painter.layout_no_wrap(name.to_owned(), title_font, FG),
+        painter.layout_no_wrap(format!("x = {:>9.3} mm", mm[0]), body_font.clone(), FG),
+        painter.layout_no_wrap(format!("y = {:>9.3} mm", mm[1]), body_font.clone(), FG),
+        painter.layout_no_wrap(format!("z = {:>9.3} mm", mm[2]), body_font, FG),
+    ];
+
+    let content_w = lines.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
+    let content_h = lines.iter().map(|g| g.size().y).sum::<f32>()
+        + LINE_GAP * (lines.len() as f32 - 1.0);
+    let size = Vec2::new(content_w + PAD * 2.0, content_h + PAD * 2.0);
+
+    let clip = painter.clip_rect();
+    let mut tl = Pos2::new(anchor.x + 14.0, anchor.y + 14.0);
+    if tl.x + size.x > clip.max.x { tl.x = anchor.x - 14.0 - size.x; }
+    if tl.y + size.y > clip.max.y { tl.y = anchor.y - 14.0 - size.y; }
+    tl.x = tl.x.max(clip.min.x + 2.0);
+    tl.y = tl.y.max(clip.min.y + 2.0);
+
+    let bg = Rect::from_min_size(tl, size);
+    painter.rect_filled(bg, 3.0, BG);
+    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE), egui::StrokeKind::Outside);
+
+    let mut y = tl.y + PAD;
+    for galley in lines {
+        let h = galley.size().y;
+        painter.galley(Pos2::new(tl.x + PAD, y), galley, FG);
+        y += h + LINE_GAP;
+    }
+}
+
+#[inline]
+fn project_3d_to_view_plane(p: [f32; 3], plane: Plane) -> [f32; 2] {
+    match plane {
+        Plane::Axial    => [p[0], p[1]],
+        Plane::Coronal  => [p[0], p[2]],
+        Plane::Sagittal => [p[1], p[2]],
+    }
+}
+
+fn raw_contour_vertices(
+    structure: &RtStructure,
+    plane: Plane,
+    plane_mm: f32,
+    (dz, _dy, _dx): (f32, f32, f32),
+) -> Vec<[f32; 3]> {
+    match plane {
+        Plane::Axial    => raw_axial_vertices(structure, plane_mm, dz),
+        Plane::Coronal  => raw_perpendicular_vertices(structure, plane_mm, 1),
+        Plane::Sagittal => raw_perpendicular_vertices(structure, plane_mm, 0),
+    }
+}
+
+fn raw_axial_vertices(
+    structure: &RtStructure,
+    z_mm: f32,
+    slice_spacing_mm: f32,
+) -> Vec<[f32; 3]> {
+    let tolerance = (slice_spacing_mm * 0.5).max(0.1);
+    let mut best_contour: Option<&Vec<[f32; 3]>> = None;
+    let mut best_dist = f32::INFINITY;
+    for contour in &structure.contours {
+        if contour.len() < 3 {
+            continue;
+        }
+        let z = contour_mean_z(contour);
+        let d = (z - z_mm).abs();
+        if d < best_dist && d <= tolerance {
+            best_dist = d;
+            best_contour = Some(contour);
+        }
+    }
+    match best_contour {
+        Some(c) => c.clone(),
+        None => Vec::new(),
+    }
+}
+
+fn raw_perpendicular_vertices(
+    structure: &RtStructure,
+    plane_mm: f32,
+    fixed_axis: usize,
+) -> Vec<[f32; 3]> {
+    let mut out = Vec::new();
+    for contour in &structure.contours {
+        if contour.len() < 3 {
+            continue;
+        }
+        out.extend(contour_crossings_at(contour, fixed_axis, plane_mm));
+    }
+    out
 }
 
 // ── Raw RTSS contour rendering ───────────────────────────────────────────────

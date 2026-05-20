@@ -7,10 +7,12 @@ pub struct SettingsDialog {
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
     contour_display: ContourDisplay,
+    show_contour_vertices: bool,
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
     contour_display_changed: bool,
+    show_contour_vertices_changed: bool,
 }
 
 impl Default for SettingsDialog {
@@ -20,10 +22,12 @@ impl Default for SettingsDialog {
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
             contour_display: ContourDisplay::Smoothed,
+            show_contour_vertices: false,
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
             contour_display_changed: false,
+            show_contour_vertices_changed: false,
         }
     }
 }
@@ -33,10 +37,12 @@ impl SettingsDialog {
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.contour_display = s.contour_display;
+        self.show_contour_vertices = s.show_contour_vertices;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.image_interpolation_changed = false;
         self.contour_display_changed = false;
+        self.show_contour_vertices_changed = false;
         self.open = true;
     }
 
@@ -135,6 +141,18 @@ impl SettingsDialog {
                             self.contour_display_changed = true;
                         }
                         ui.end_row();
+
+                        ui.label("Contour vertices:");
+                        let before = self.show_contour_vertices;
+                        ui.checkbox(
+                            &mut self.show_contour_vertices,
+                            "Show dots at recorded points (raw mode only)",
+                        );
+                        if self.show_contour_vertices != before {
+                            self.dirty = true;
+                            self.show_contour_vertices_changed = true;
+                        }
+                        ui.end_row();
                     });
 
                 ui.add_space(4.0);
@@ -198,5 +216,13 @@ impl SettingsDialog {
 
     pub fn contour_display_changed(&self) -> bool {
         self.contour_display_changed
+    }
+
+    pub fn applied_show_contour_vertices(&self) -> bool {
+        self.show_contour_vertices
+    }
+
+    pub fn show_contour_vertices_changed(&self) -> bool {
+        self.show_contour_vertices_changed
     }
 }

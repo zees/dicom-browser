@@ -192,6 +192,11 @@ pub struct MprViewer {
     /// How RT structure contours are drawn. Controlled via File→Settings.
     /// DVH always uses the smoothed mesh regardless of this setting.
     pub contour_display: ContourDisplay,
+
+    /// Show small dots at contour vertices (axial) and computed crossings
+    /// (coronal / sagittal) while in raw contour-display mode. Hovering a
+    /// dot shows its patient-mm coordinates.
+    pub show_contour_vertices: bool,
 }
 
 impl MprViewer {
@@ -248,6 +253,7 @@ impl MprViewer {
             reg_secondary_ww:   256.0,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
+            show_contour_vertices: crate::config::AppSettings::load_or_default().show_contour_vertices,
         }
     }
 
@@ -256,6 +262,10 @@ impl MprViewer {
     /// changes, so no rebuild is needed.
     pub fn set_contour_display(&mut self, mode: ContourDisplay) {
         self.contour_display = mode;
+    }
+
+    pub fn set_show_contour_vertices(&mut self, on: bool) {
+        self.show_contour_vertices = on;
     }
 
     /// Change the texture filter used for slice imagery and force a re-upload of
@@ -1076,6 +1086,8 @@ impl MprViewer {
                     v_flip,
                     phys_h,
                     self.contour_display,
+                    self.show_contour_vertices,
+                    self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
                 );
             }
 

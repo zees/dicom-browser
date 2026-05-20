@@ -534,6 +534,7 @@ impl eframe::App for DicomBrowserApp {
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.contour_display = self.settings_dialog.applied_contour_display();
+            s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             let image_interp_changed = self.settings_dialog.image_interpolation_changed();
             if let Err(e) = s.save() {
                 self.status = format!("Failed to save settings: {e}");
@@ -559,6 +560,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Contour display set to {:?}", s.contour_display);
+            }
+            if self.settings_dialog.show_contour_vertices_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_show_contour_vertices(s.show_contour_vertices);
+                    }
+                }
+                log::info!("Show contour vertices set to {}", s.show_contour_vertices);
             }
         }
 
