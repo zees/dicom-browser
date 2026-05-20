@@ -144,9 +144,13 @@ impl SettingsDialog {
 
                         ui.label("Contour vertices:");
                         let before = self.show_contour_vertices;
-                        ui.checkbox(
-                            &mut self.show_contour_vertices,
-                            "Show dots at recorded points (raw mode only)",
+                        let raw_active = matches!(self.contour_display, ContourDisplay::Raw);
+                        ui.add_enabled(
+                            raw_active,
+                            egui::Checkbox::new(
+                                &mut self.show_contour_vertices,
+                                "Show dots at recorded points (raw mode only)",
+                            ),
                         );
                         if self.show_contour_vertices != before {
                             self.dirty = true;

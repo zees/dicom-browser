@@ -46,6 +46,11 @@ fn map_plane_mm_to_screen(
 ///
 /// Falls back to direct geometric contour intersection while the mesh cache
 /// is still building or for structures whose mesh isn't ready.
+/// Returns `Some(detected_hover)` when the cursor lies inside this viewport's
+/// painter clip rect, where the inner option is `Some(structure_index)` for a
+/// hit or `None` if no contour is under the cursor. Returns the outer `None`
+/// when the cursor is not in this viewport at all (the caller should keep its
+/// existing cross-viewport hover state in that case).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_structure_overlays(
     painter: &egui::Painter,
@@ -63,9 +68,11 @@ pub(super) fn draw_structure_overlays(
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     ct_origin: [f32; 3],
-) {
+    prev_hovered: Option<usize>,
+    structure_volume_mm3: &[Option<f32>],
+) -> Option<Option<usize>> {
     if structures.is_empty() {
-        return;
+        return None;
     }
 
     let plane_mm = match plane {
@@ -74,91 +81,217 @@ pub(super) fn draw_structure_overlays(
         Plane::Sagittal => cursor.x * dx,
     };
 
+    let to_screen = |a: [f32; 2]| -> Pos2 {
+        map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h)
+    };
+
+    // ── 1. Collect screen-space segments per visible structure ─────────────
+    //
+    // Pre-collecting is what lets us hit-test the cursor before painting and
+    // then apply the highlight stroke to whichever structure the cursor is
+    // actually closest to. The cost is one extra Vec allocation per visible
+    // structure per frame, which is negligible compared to the mesh slicing.
+    let mut per_structure: Vec<(usize, Color32, Vec<[Pos2; 2]>)> = Vec::new();
     for (si, structure) in structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
 
-        // ── Raw mode: draw straight from RTSS contour data ─────────────────
-        if matches!(contour_display, ContourDisplay::Raw) {
-            let stroke = Stroke::new(1.25, structure.color);
-            for (a, b) in raw_contour_segments(structure, plane, plane_mm, (dz, dy, dx)) {
-                painter.line_segment(
-                    [
-                        map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h),
-                        map_plane_mm_to_screen(b[0], b[1], origin, scale, v_flip, phys_h),
-                    ],
-                    stroke,
-                );
-            }
-            continue;
-        }
-
-        // ── Smoothed mode: prefer the cached mesh slicer ───────────────────
-        if let Some(cache) = structure_masks {
-            if let Some(mesh) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
-                let segments = intersect_mesh_with_axis_plane(mesh, plane, plane_mm);
-                let stroke = Stroke::new(1.25, structure.color);
-                for (a, b) in segments {
-                    painter.line_segment(
-                        [
-                            map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h),
-                            map_plane_mm_to_screen(b[0], b[1], origin, scale, v_flip, phys_h),
-                        ],
-                        stroke,
-                    );
+        let segments_mm: Vec<([f32; 2], [f32; 2])> =
+            if matches!(contour_display, ContourDisplay::Raw) {
+                raw_contour_segments(structure, plane, plane_mm, (dz, dy, dx))
+            } else if let Some(cache) = structure_masks {
+                if let Some(mesh) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
+                    intersect_mesh_with_axis_plane(mesh, plane, plane_mm)
+                } else {
+                    fallback_intersect_segments(structure, plane, cursor, (dz, dy, dx))
                 }
-                continue;
-            }
-        }
+            } else {
+                fallback_intersect_segments(structure, plane, cursor, (dz, dy, dx))
+            };
 
-        // Fallback: direct geometric contour intersection (used while the mesh
-        // cache is still building or for structures that have no cache entry).
-        let (slice_mm, tolerance_mm) = match plane {
-            Plane::Axial    => (cursor.z * dz, dz.max(0.5)),
-            Plane::Coronal  => (cursor.y * dy, dy.max(0.5)),
-            Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
-        };
-
-        let polylines_mm = match plane {
-            Plane::Axial    => structure.intersect_axial(slice_mm, tolerance_mm),
-            Plane::Coronal  => structure.intersect_coronal(slice_mm, tolerance_mm),
-            Plane::Sagittal => structure.intersect_sagittal(slice_mm, tolerance_mm),
-        };
-
-        for poly in polylines_mm {
-            if poly.len() >= 2 {
-                let mut screen_pts = Vec::with_capacity(poly.len() + 1);
-                for [u_mm, v_mm_raw] in &poly {
-                    screen_pts.push(map_plane_mm_to_screen(
-                        *u_mm,
-                        *v_mm_raw,
-                        origin,
-                        scale,
-                        v_flip,
-                        phys_h,
-                    ));
-                }
-                if screen_pts.first() != screen_pts.last() {
-                    if let Some(first) = screen_pts.first().copied() {
-                        screen_pts.push(first);
-                    }
-                }
-                painter.add(egui::Shape::line(
-                    screen_pts,
-                    Stroke::new(1.5, structure.color),
-                ));
-            }
+        let screen_segments: Vec<[Pos2; 2]> = segments_mm
+            .into_iter()
+            .map(|(a, b)| [to_screen(a), to_screen(b)])
+            .collect();
+        if !screen_segments.is_empty() {
+            per_structure.push((si, structure.color, screen_segments));
         }
     }
 
-    // ── Raw-mode vertex dots + hover tooltip ───────────────────────────────
+    // ── 2. Hit-test cursor against pre-collected segments ──────────────────
+    let clip = painter.clip_rect();
+    let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+    let cursor_in_viewport = hover_pos.is_some_and(|p| clip.contains(p));
+
+    let detected: Option<usize> = if cursor_in_viewport {
+        const HIT_RADIUS_PX: f32 = 5.0;
+        let hp = hover_pos.unwrap();
+        let mut best: Option<(f32, usize)> = None;
+        for (si, _, segs) in &per_structure {
+            for seg in segs {
+                let d2 = point_to_segment_dist_sq(hp, seg[0], seg[1]);
+                if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX
+                    && best.is_none_or(|(prev, _)| d2 < prev)
+                {
+                    best = Some((d2, *si));
+                }
+            }
+        }
+        best.map(|(_, si)| si)
+    } else {
+        None
+    };
+
+    // The structure that should be drawn thick: the freshly-detected hit in
+    // this viewport (so the cursor's own viewport gives instant feedback),
+    // OR the previously-hovered index (so the other two viewports show the
+    // same highlight one frame later).
+    let highlight: Option<usize> = detected.or(prev_hovered);
+
+    // ── 3. Paint segments with optional highlight ──────────────────────────
+    for (si, color, segs) in &per_structure {
+        let stroke = if Some(*si) == highlight {
+            Stroke::new(2.5, *color)
+        } else {
+            Stroke::new(1.25, *color)
+        };
+        for seg in segs {
+            painter.line_segment(*seg, stroke);
+        }
+    }
+
+    // ── 4. Raw-mode vertex dots + per-vertex tooltip ───────────────────────
     if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
         draw_raw_vertex_dots_and_tooltip(
             painter, structures, plane, plane_mm, (dz, dy, dx),
             origin, scale, v_flip, phys_h, ct_origin,
         );
     }
+
+    // ── 5. ROI hover tooltip (only in the viewport with the cursor) ────────
+    if cursor_in_viewport {
+        if let (Some(idx), Some(hp)) = (detected, hover_pos) {
+            if let Some(structure) = structures.get(idx) {
+                let volume_mm3 = structure_volume_mm3.get(idx).copied().flatten();
+                draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
+            }
+        }
+    }
+
+    if cursor_in_viewport {
+        Some(detected)
+    } else {
+        None
+    }
+}
+
+fn fallback_intersect_segments(
+    structure: &RtStructure,
+    plane: Plane,
+    cursor: Cursor3D,
+    (dz, dy, dx): (f32, f32, f32),
+) -> Vec<([f32; 2], [f32; 2])> {
+    let (slice_mm, tolerance_mm) = match plane {
+        Plane::Axial    => (cursor.z * dz, dz.max(0.5)),
+        Plane::Coronal  => (cursor.y * dy, dy.max(0.5)),
+        Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
+    };
+    let polylines_mm = match plane {
+        Plane::Axial    => structure.intersect_axial(slice_mm, tolerance_mm),
+        Plane::Coronal  => structure.intersect_coronal(slice_mm, tolerance_mm),
+        Plane::Sagittal => structure.intersect_sagittal(slice_mm, tolerance_mm),
+    };
+    let mut out = Vec::new();
+    for poly in polylines_mm {
+        if poly.len() < 2 { continue; }
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+#[inline]
+fn point_to_segment_dist_sq(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let l2 = abx * abx + aby * aby;
+    let t = if l2 > 1e-6 {
+        ((p.x - a.x) * abx + (p.y - a.y) * aby) / l2
+    } else { 0.0 };
+    let t = t.clamp(0.0, 1.0);
+    let qx = a.x + t * abx;
+    let qy = a.y + t * aby;
+    let dx = p.x - qx;
+    let dy = p.y - qy;
+    dx * dx + dy * dy
+}
+
+fn draw_roi_hover_tooltip(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    name: &str,
+    color: Color32,
+    volume_mm3: Option<f32>,
+) {
+    const PAD: f32 = 6.0;
+    const LINE_GAP: f32 = 2.0;
+    const SWATCH: f32 = 10.0;
+    const BG: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 230);
+    const FG: Color32 = Color32::from_rgb(240, 240, 240);
+    const STROKE_COL: Color32 = Color32::from_gray(90);
+
+    let name_font = FontId::proportional(11.0);
+    let body_font = FontId::monospace(10.0);
+
+    let name_galley = painter.layout_no_wrap(name.to_owned(), name_font, FG);
+    let volume_text = match volume_mm3 {
+        Some(v) if v >= 1_000.0 => format!("{:.2} cm³", v / 1_000.0),
+        Some(v)                 => format!("{:.1} mm³", v),
+        None                    => "volume: pending…".to_owned(),
+    };
+    let vol_galley = painter.layout_no_wrap(volume_text, body_font, FG);
+
+    let header_h = name_galley.size().y.max(SWATCH);
+    let content_w = (SWATCH + 6.0 + name_galley.size().x).max(vol_galley.size().x);
+    let content_h = header_h + LINE_GAP + vol_galley.size().y;
+    let size = Vec2::new(content_w + PAD * 2.0, content_h + PAD * 2.0);
+
+    let clip = painter.clip_rect();
+    let mut tl = Pos2::new(anchor.x + 14.0, anchor.y + 14.0);
+    if tl.x + size.x > clip.max.x { tl.x = anchor.x - 14.0 - size.x; }
+    if tl.y + size.y > clip.max.y { tl.y = anchor.y - 14.0 - size.y; }
+    tl.x = tl.x.max(clip.min.x + 2.0);
+    tl.y = tl.y.max(clip.min.y + 2.0);
+
+    let bg = Rect::from_min_size(tl, size);
+    painter.rect_filled(bg, 3.0, BG);
+    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+
+    // Header row: colored swatch + name.
+    let row_y = tl.y + PAD;
+    let swatch_rect = Rect::from_min_size(
+        Pos2::new(tl.x + PAD, row_y + (header_h - SWATCH) * 0.5),
+        Vec2::splat(SWATCH),
+    );
+    painter.rect_filled(swatch_rect, 1.0, color);
+    painter.rect_stroke(swatch_rect, 1.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+
+    painter.galley(
+        Pos2::new(swatch_rect.right() + 6.0, row_y + (header_h - name_galley.size().y) * 0.5),
+        name_galley,
+        FG,
+    );
+
+    // Volume line.
+    painter.galley(
+        Pos2::new(tl.x + PAD, row_y + header_h + LINE_GAP),
+        vol_galley,
+        FG,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

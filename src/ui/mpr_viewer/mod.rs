@@ -197,6 +197,12 @@ pub struct MprViewer {
     /// (coronal / sagittal) while in raw contour-display mode. Hovering a
     /// dot shows its patient-mm coordinates.
     pub show_contour_vertices: bool,
+
+    /// Index into `structures` of the contour currently under the cursor in
+    /// any of the three MPR viewports. Drives cross-viewport highlight + the
+    /// ROI tooltip. Updated each frame from the hit-test inside
+    /// `draw_structure_overlays`.
+    hovered_structure: Option<usize>,
 }
 
 impl MprViewer {
@@ -254,6 +260,7 @@ impl MprViewer {
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default().show_contour_vertices,
+            hovered_structure: None,
         }
     }
 
@@ -1035,6 +1042,8 @@ impl MprViewer {
 
         // ── Per-viewport render + input ───────────────────────────────────────
         let mut dirty = PaneDirtyFlags::default();
+        let mut next_hover: Option<usize> = None;
+        let mut cursor_in_any_viewport = false;
 
         const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
 
@@ -1072,7 +1081,7 @@ impl MprViewer {
 
             // RT structures (contours) projected onto the current plane.
             if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
-                draw_structure_overlays(
+                let hover_result = draw_structure_overlays(
                     &painter,
                     &self.structures,
                     self.structure_masks.as_ref(),
@@ -1088,7 +1097,13 @@ impl MprViewer {
                     self.contour_display,
                     self.show_contour_vertices,
                     self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
+                    self.hovered_structure,
+                    &self.structure_volume_mm3,
                 );
+                if let Some(d) = hover_result {
+                    next_hover = d;
+                    cursor_in_any_viewport = true;
+                }
             }
 
             // Crosshair — always at viewport centre.
@@ -1322,6 +1337,11 @@ impl MprViewer {
                 }
             }
         }
+
+        // Update cross-viewport hover state. When the cursor isn't over any
+        // viewport at all, clear the highlight; otherwise adopt whatever the
+        // hovering viewport reported (None or Some(idx)).
+        self.hovered_structure = if cursor_in_any_viewport { next_hover } else { None };
 
         // ── Info content pane (bottom-middle) ───────────────────────────────
         {
