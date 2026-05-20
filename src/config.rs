@@ -148,6 +148,28 @@ impl ImageInterpolation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ContourDisplay {
+    /// SDF + marching tetrahedra mesh; smooth iso-surface re-sliced in all
+    /// three views (default — used for clinical display).
+    #[default]
+    Smoothed,
+    /// Show the RTSS contours as-recorded: polygon edges at the contour plane
+    /// in axial; straight bridges between adjacent contour planes in
+    /// coronal / sagittal. No smoothing or interpolation. DVH always uses
+    /// the smoothed mesh regardless of this setting.
+    Raw,
+}
+
+impl ContourDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContourDisplay::Smoothed => "Smoothed (mesh)",
+            ContourDisplay::Raw      => "Raw (no smoothing)",
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -511,6 +533,8 @@ pub struct AppSettings {
     pub log_level: LogLevel,
     #[serde(default)]
     pub image_interpolation: ImageInterpolation,
+    #[serde(default)]
+    pub contour_display: ContourDisplay,
 }
 
 impl AppSettings {

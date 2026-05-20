@@ -1,14 +1,16 @@
 use egui::{ComboBox, Grid};
 
-use crate::config::{AppSettings, ImageInterpolation, LogLevel};
+use crate::config::{AppSettings, ContourDisplay, ImageInterpolation, LogLevel};
 
 pub struct SettingsDialog {
     pub open: bool,
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
+    contour_display: ContourDisplay,
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
+    contour_display_changed: bool,
 }
 
 impl Default for SettingsDialog {
@@ -17,9 +19,11 @@ impl Default for SettingsDialog {
             open: false,
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
+            contour_display: ContourDisplay::Smoothed,
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
+            contour_display_changed: false,
         }
     }
 }
@@ -28,9 +32,11 @@ impl SettingsDialog {
     pub fn open_with_settings(&mut self, s: &AppSettings) {
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
+        self.contour_display = s.contour_display;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.image_interpolation_changed = false;
+        self.contour_display_changed = false;
         self.open = true;
     }
 
@@ -111,6 +117,24 @@ impl SettingsDialog {
                             self.image_interpolation_changed = true;
                         }
                         ui.end_row();
+
+                        ui.label("Contour display:");
+                        let before = self.contour_display;
+                        ComboBox::from_id_salt("contour_display_combo")
+                            .selected_text(self.contour_display.label())
+                            .show_ui(ui, |ui| {
+                                for v in [
+                                    ContourDisplay::Smoothed,
+                                    ContourDisplay::Raw,
+                                ] {
+                                    ui.selectable_value(&mut self.contour_display, v, v.label());
+                                }
+                            });
+                        if self.contour_display != before {
+                            self.dirty = true;
+                            self.contour_display_changed = true;
+                        }
+                        ui.end_row();
                     });
 
                 ui.add_space(4.0);
@@ -166,5 +190,13 @@ impl SettingsDialog {
     /// the caller to decide whether to propagate the change to active viewers.
     pub fn image_interpolation_changed(&self) -> bool {
         self.image_interpolation_changed
+    }
+
+    pub fn applied_contour_display(&self) -> ContourDisplay {
+        self.contour_display
+    }
+
+    pub fn contour_display_changed(&self) -> bool {
+        self.contour_display_changed
     }
 }

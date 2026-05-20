@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui::{Pos2, Stroke};
 use rayon::prelude::*;
 
+use crate::config::ContourDisplay;
 use crate::model::{Cursor3D, RtStructure, SamplingGeometry};
 
 use super::geometry::{cross3, dot3, normalize3};
@@ -59,6 +60,7 @@ pub(super) fn draw_structure_overlays(
     scale: f32,
     v_flip: bool,
     phys_h: f32,
+    contour_display: ContourDisplay,
 ) {
     if structures.is_empty() {
         return;
@@ -75,23 +77,35 @@ pub(super) fn draw_structure_overlays(
             continue;
         }
 
+        // ── Raw mode: draw straight from RTSS contour data ─────────────────
+        if matches!(contour_display, ContourDisplay::Raw) {
+            let stroke = Stroke::new(1.25, structure.color);
+            for (a, b) in raw_contour_segments(structure, plane, plane_mm, (dz, dy, dx)) {
+                painter.line_segment(
+                    [
+                        map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h),
+                        map_plane_mm_to_screen(b[0], b[1], origin, scale, v_flip, phys_h),
+                    ],
+                    stroke,
+                );
+            }
+            continue;
+        }
+
+        // ── Smoothed mode: prefer the cached mesh slicer ───────────────────
         if let Some(cache) = structure_masks {
             if let Some(mesh) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
                 let segments = intersect_mesh_with_axis_plane(mesh, plane, plane_mm);
-                if !segments.is_empty() {
-                    let stroke = Stroke::new(1.25, structure.color);
-                    for (a, b) in segments {
-                        painter.line_segment(
-                            [
-                                map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h),
-                                map_plane_mm_to_screen(b[0], b[1], origin, scale, v_flip, phys_h),
-                            ],
-                            stroke,
-                        );
-                    }
-                    continue;
+                let stroke = Stroke::new(1.25, structure.color);
+                for (a, b) in segments {
+                    painter.line_segment(
+                        [
+                            map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h),
+                            map_plane_mm_to_screen(b[0], b[1], origin, scale, v_flip, phys_h),
+                        ],
+                        stroke,
+                    );
                 }
-                // Mesh exists but doesn't cross this plane — nothing more to draw.
                 continue;
             }
         }
@@ -135,6 +149,151 @@ pub(super) fn draw_structure_overlays(
             }
         }
     }
+}
+
+// ── Raw RTSS contour rendering ───────────────────────────────────────────────
+//
+// Smoothing is bypassed. In axial we snap to the nearest contour z (within ½
+// CT slice spacing) and draw the recorded polygon edges; outside that
+// tolerance we draw nothing. In coronal / sagittal we intersect each contour
+// polygon with the cutting plane and bridge adjacent contour planes with
+// straight line segments, plus a "rib" between paired crossings at each
+// contour plane itself.
+
+fn raw_contour_segments(
+    structure: &RtStructure,
+    plane: Plane,
+    plane_mm: f32,
+    (dz, _dy, _dx): (f32, f32, f32),
+) -> Vec<([f32; 2], [f32; 2])> {
+    match plane {
+        // Axial uses dz to size the snap tolerance. Coronal / sagittal pull
+        // their in-plane coordinates straight from the contour data, so they
+        // don't need dy / dx.
+        Plane::Axial    => raw_axial_segments(structure, plane_mm, dz),
+        Plane::Coronal  => raw_perpendicular_segments(structure, plane_mm, 1),
+        Plane::Sagittal => raw_perpendicular_segments(structure, plane_mm, 0),
+    }
+}
+
+fn raw_axial_segments(
+    structure: &RtStructure,
+    z_mm: f32,
+    slice_spacing_mm: f32,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let tolerance = (slice_spacing_mm * 0.5).max(0.1);
+    let mut best_contour: Option<&Vec<[f32; 3]>> = None;
+    let mut best_dist = f32::INFINITY;
+    for contour in &structure.contours {
+        if contour.len() < 3 {
+            continue;
+        }
+        let z = contour_mean_z(contour);
+        let d = (z - z_mm).abs();
+        if d < best_dist && d <= tolerance {
+            best_dist = d;
+            best_contour = Some(contour);
+        }
+    }
+
+    let Some(contour) = best_contour else { return Vec::new(); };
+    let mut out = Vec::with_capacity(contour.len());
+    let n = contour.len();
+    for i in 0..n {
+        let a = contour[i];
+        let b = contour[(i + 1) % n];
+        out.push(([a[0], a[1]], [b[0], b[1]]));
+    }
+    out
+}
+
+/// For coronal (`fixed_axis = 1`) or sagittal (`fixed_axis = 0`) slices, find
+/// each contour's polygon crossings with the cutting plane, draw a "rib" at
+/// the contour plane between paired crossings, and bridge adjacent contour
+/// planes with straight lines.
+fn raw_perpendicular_segments(
+    structure: &RtStructure,
+    plane_mm: f32,
+    fixed_axis: usize,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let in_plane_axis = if fixed_axis == 0 { 1 } else { 0 };
+
+    // Per contour plane: (z, sorted_in_plane_coords).
+    let mut per_contour: Vec<(f32, Vec<f32>)> = Vec::new();
+    for contour in &structure.contours {
+        if contour.len() < 3 {
+            continue;
+        }
+        let crossings = contour_crossings_at(contour, fixed_axis, plane_mm);
+        if crossings.is_empty() {
+            continue;
+        }
+        let z = contour_mean_z(contour);
+        let mut xs: Vec<f32> = crossings.into_iter().map(|p| p[in_plane_axis]).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        per_contour.push((z, xs));
+    }
+    per_contour.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out = Vec::new();
+
+    // Ribs at each contour plane: pair consecutive crossings (entry/exit).
+    for (z, xs) in &per_contour {
+        for pair in xs.chunks(2) {
+            if pair.len() == 2 {
+                out.push(([pair[0], *z], [pair[1], *z]));
+            }
+        }
+    }
+
+    // Ladders between adjacent contour planes.
+    for i in 0..per_contour.len().saturating_sub(1) {
+        let (z_a, xs_a) = &per_contour[i];
+        let (z_b, xs_b) = &per_contour[i + 1];
+        let n = xs_a.len().min(xs_b.len());
+        for k in 0..n {
+            out.push(([xs_a[k], *z_a], [xs_b[k], *z_b]));
+        }
+    }
+
+    out
+}
+
+fn contour_mean_z(contour: &[[f32; 3]]) -> f32 {
+    let sum: f32 = contour.iter().map(|p| p[2]).sum();
+    sum / contour.len() as f32
+}
+
+/// Edges of `contour` crossing `axis == plane_mm`. For an axial contour each
+/// crossing is a 3D point on the polygon boundary at the slice plane.
+fn contour_crossings_at(
+    contour: &[[f32; 3]],
+    axis: usize,
+    plane_mm: f32,
+) -> Vec<[f32; 3]> {
+    let n = contour.len();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let a = contour[i];
+        let b = contour[(i + 1) % n];
+        let da = a[axis] - plane_mm;
+        let db = b[axis] - plane_mm;
+        // Skip edges that lie fully on the same side or fully on the plane.
+        if da * db > 0.0 {
+            continue;
+        }
+        let denom = a[axis] - b[axis];
+        if denom.abs() < 1e-6 {
+            continue;
+        }
+        let t = da / denom;
+        out.push([
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+        ]);
+    }
+    out
 }
 
 // ── Structure mesh build pipeline ────────────────────────────────────────────

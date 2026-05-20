@@ -6,7 +6,7 @@ use egui::{
 
 use std::sync::{mpsc, Arc};
 
-use crate::config::ImageInterpolation;
+use crate::config::{ContourDisplay, ImageInterpolation};
 use crate::model::{
     frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure,
 };
@@ -188,6 +188,10 @@ pub struct MprViewer {
 
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
+
+    /// How RT structure contours are drawn. Controlled via File→Settings.
+    /// DVH always uses the smoothed mesh regardless of this setting.
+    pub contour_display: ContourDisplay,
 }
 
 impl MprViewer {
@@ -243,7 +247,15 @@ impl MprViewer {
             reg_secondary_wc:   128.0,
             reg_secondary_ww:   256.0,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
+            contour_display: crate::config::AppSettings::load_or_default().contour_display,
         }
+    }
+
+    /// Switch between smoothed-mesh and raw-contour display. The mesh cache
+    /// stays valid (DVH always uses it); only the overlay drawing path
+    /// changes, so no rebuild is needed.
+    pub fn set_contour_display(&mut self, mode: ContourDisplay) {
+        self.contour_display = mode;
     }
 
     /// Change the texture filter used for slice imagery and force a re-upload of
@@ -1063,6 +1075,7 @@ impl MprViewer {
                     scale,
                     v_flip,
                     phys_h,
+                    self.contour_display,
                 );
             }
 

@@ -533,6 +533,7 @@ impl eframe::App for DicomBrowserApp {
             let mut s = AppSettings::load_or_default();
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
+            s.contour_display = self.settings_dialog.applied_contour_display();
             let image_interp_changed = self.settings_dialog.image_interpolation_changed();
             if let Err(e) = s.save() {
                 self.status = format!("Failed to save settings: {e}");
@@ -550,6 +551,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Image interpolation set to {:?}", s.image_interpolation);
+            }
+            if self.settings_dialog.contour_display_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_contour_display(s.contour_display);
+                    }
+                }
+                log::info!("Contour display set to {:?}", s.contour_display);
             }
         }
 
