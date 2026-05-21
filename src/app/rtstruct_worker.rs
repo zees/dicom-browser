@@ -109,6 +109,7 @@ pub(super) fn load_rtstruct_into_mpr(
     let mut wl_sent = false;
     let mut spacing_sent = false;
     let mut iop_sent = false;
+    let mut modality_sent = false;
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
@@ -185,6 +186,15 @@ pub(super) fn load_rtstruct_into_mpr(
                 let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
                 iop_for_origin = Some(iop);
                 iop_sent = true;
+            }
+        }
+        if !modality_sent {
+            if let Some(m) = decoded.modality.clone() {
+                let _ = tx.send(TaskResult::SeriesViewerModality {
+                    tab_idx,
+                    modality: m,
+                });
+                modality_sent = true;
             }
         }
 

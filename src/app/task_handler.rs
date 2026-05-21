@@ -236,21 +236,24 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.spacing_mm = Some(spacing_mm);
+                            viewer.pending.spacing_mm = Some(spacing_mm);
                         }
                     }
                 }
                 TaskResult::SeriesViewerIop { tab_idx, iop } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.iop = Some(iop);
+                            viewer.pending.iop = Some(iop);
                         }
                     }
                 }
                 TaskResult::SeriesViewerModality { tab_idx, modality } => {
+                    // Stage the modality so the streaming-build thread can
+                    // attach it to the finished ImageVolume. The viewer reads
+                    // modality back out of the volume in apply_volume.
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.set_modality(modality);
+                            viewer.pending.modality = Some(modality);
                         }
                     }
                 }
@@ -459,7 +462,7 @@ impl DicomBrowserApp {
                 if let TabContent::Mpr { loading, viewer, .. } = &mut tab.content {
                     // Hand off the heavy build to a background thread so
                     // the UI stays responsive (the spinner keeps animating).
-                    let (frames, order, spacing_mm, iop) = viewer.prepare_for_build();
+                    let (frames, order, spacing_mm, iop, modality) = viewer.prepare_for_build();
                     let tx  = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
@@ -520,6 +523,8 @@ impl DicomBrowserApp {
                             &sorted,
                             spacing_mm,
                             origin,
+                            iop,
+                            modality,
                             move |done| {
                                 if done % step == 0 || done == total {
                                     if let Ok(guard) = tx_prog.lock() {

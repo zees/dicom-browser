@@ -639,10 +639,11 @@ fn pane_button_label(plugin: &InfoPanePlugin, viewer: &MprViewer) -> String {
 
 fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
-    let has_patient_info = !viewer.patient_name.is_empty()
-        || !viewer.patient_id.is_empty()
-        || !viewer.birth_date.is_empty()
-        || !viewer.sex.is_empty();
+    let p = &viewer.patient;
+    let has_patient_info = !p.name.is_empty()
+        || !p.id.is_empty()
+        || !p.birth_date.is_empty()
+        || !p.sex.is_empty();
 
     if !has_patient_info {
         ui.label(RichText::new("No patient metadata loaded.").small().italics().color(TEXT_SECONDARY));
@@ -653,24 +654,24 @@ fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
         .num_columns(2)
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
-            if !viewer.patient_name.is_empty() {
+            if !p.name.is_empty() {
                 ui.label(RichText::new("Name").color(dim).small());
-                ui.label(RichText::new(format_patient_name(&viewer.patient_name)).small().color(TEXT_PRIMARY));
+                ui.label(RichText::new(format_patient_name(&p.name)).small().color(TEXT_PRIMARY));
                 ui.end_row();
             }
-            if !viewer.patient_id.is_empty() {
+            if !p.id.is_empty() {
                 ui.label(RichText::new("ID").color(dim).small());
-                ui.label(RichText::new(&viewer.patient_id).small().color(TEXT_PRIMARY));
+                ui.label(RichText::new(&p.id).small().color(TEXT_PRIMARY));
                 ui.end_row();
             }
-            if !viewer.birth_date.is_empty() {
+            if !p.birth_date.is_empty() {
                 ui.label(RichText::new("DOB").color(dim).small());
-                ui.label(RichText::new(format_dicom_date(&viewer.birth_date)).small().color(TEXT_PRIMARY));
+                ui.label(RichText::new(format_dicom_date(&p.birth_date)).small().color(TEXT_PRIMARY));
                 ui.end_row();
             }
-            if !viewer.sex.is_empty() {
+            if !p.sex.is_empty() {
                 ui.label(RichText::new("Sex").color(dim).small());
-                ui.label(RichText::new(&viewer.sex).small().color(TEXT_PRIMARY));
+                ui.label(RichText::new(&p.sex).small().color(TEXT_PRIMARY));
                 ui.end_row();
             }
         });
@@ -1114,7 +1115,7 @@ fn render_mlc_view(
         return;
     };
 
-    let iop = viewer.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let iop = viewer.iop_or_identity();
     let cp_idx = viewer.bev_state.active_control_point
         .min(beam.control_points.len().saturating_sub(1));
     let cp = beam.control_points[cp_idx].clone();
@@ -1591,7 +1592,8 @@ fn render_three_d(
             volume.clone(),
             viewer.three_d_state.generation,
             viewer.iso_smoothing.blur_passes(),
-            viewer.modality.clone(),
+            // Modality now lives on the volume itself — single source of truth.
+            volume.modality.clone(),
         ));
     }
 
@@ -1686,9 +1688,13 @@ fn render_three_d(
 
     // ── Snapshot meshes + structures for the upload path ────────────────────
     let structure_uploads = collect_structure_uploads(viewer);
-    let structures_signature = structure_signature(&structure_uploads);
-    if structures_signature != viewer.three_d_state.last_structures_signature {
-        viewer.three_d_state.last_structures_signature = structures_signature;
+    // Fold per-frame toggleable flags into the upload signature so a change
+    // (e.g. user disabling the bone surface in settings) bumps the generation
+    // and forces the GPU cache to re-upload with the new mesh selection.
+    let upload_signature =
+        structure_signature(&structure_uploads) ^ (viewer.show_bone_surface as u64);
+    if upload_signature != viewer.three_d_state.last_structures_signature {
+        viewer.three_d_state.last_structures_signature = upload_signature;
         // Pull a fresh globally-unique id so the shared GPU cache definitely
         // sees a change. A simple +=1 could end up matching a *different*
         // viewer's existing cached_generation and silently skip the re-upload.
@@ -1696,7 +1702,12 @@ fn render_three_d(
     }
     let upload = three_d::MeshUpload {
         skin: viewer.three_d_state.skin.clone(),
-        bone: viewer.three_d_state.bone.clone(),
+        // Setting toggle — instant skip without invalidating the cached build.
+        bone: if viewer.show_bone_surface {
+            viewer.three_d_state.bone.clone()
+        } else {
+            None
+        },
         structures: structure_uploads,
     };
     let callback = three_d::ThreeDPaintCallback {

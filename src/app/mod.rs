@@ -543,6 +543,7 @@ impl eframe::App for DicomBrowserApp {
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
+            s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
             let image_interp_changed = self.settings_dialog.image_interpolation_changed();
             if let Err(e) = s.save() {
                 self.status = format!("Failed to save settings: {e}");
@@ -584,6 +585,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("3D iso-surface smoothing set to {:?}", s.iso_smoothing);
+            }
+            if self.settings_dialog.show_bone_surface_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_show_bone_surface(s.show_bone_surface);
+                    }
+                }
+                log::info!("3D bone surface display set to {}", s.show_bone_surface);
             }
         }
 

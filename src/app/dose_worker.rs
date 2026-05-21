@@ -260,6 +260,14 @@ fn decode_dose(
         _ => return Err(format!("Unsupported BitsAllocated for RT Dose: {bits}")),
     }
 
-    let volume = ImageVolume { data, spacing, origin };
+    let volume = ImageVolume {
+        data,
+        spacing,
+        origin,
+        iop: Some(iop),
+        // RTDose volumes self-identify so the 3D pane uses the Otsu strategy
+        // (HU thresholds make no sense for dose values).
+        modality: Some("RTDOSE".to_owned()),
+    };
     Ok((volume, iop, max_dose, label))
 }

@@ -17,6 +17,15 @@ pub struct ImageVolume {
     pub spacing: (f32, f32, f32),
     /// DICOM ImagePositionPatient of the first (z=0) slice in mm.
     pub origin: [f32; 3],
+    /// DICOM ImageOrientationPatient (0020,0037) — six direction cosines
+    /// `[row_x, row_y, row_z, col_x, col_y, col_z]`. Required to map voxel
+    /// indices into patient LPS millimetres.
+    pub iop: Option<[f32; 6]>,
+    /// DICOM Modality (0008,0060), uppercased — e.g. `"CT"`, `"MR"`, `"RTDOSE"`.
+    /// Travels with the volume so downstream consumers (the 3D pane in
+    /// particular) can pick modality-specific behaviour without any
+    /// out-of-band plumbing.
+    pub modality: Option<String>,
 }
 
 impl ImageVolume {
@@ -31,10 +40,14 @@ impl ImageVolume {
     ///
     /// `spacing_mm` — `(slice_thickness, row_spacing, col_spacing)` in mm,
     /// defaulting to `(1.0, 1.0, 1.0)` when the caller has no metadata.
+    /// `iop`/`modality` are the DICOM ImageOrientationPatient and Modality
+    /// values; both travel with the volume.
     pub fn build(
         frames: &[RawFrame],
         spacing_mm: Option<(f32, f32, f32)>,
         origin: Option<[f32; 3]>,
+        iop: Option<[f32; 6]>,
+        modality: Option<String>,
         on_progress: impl Fn(usize) + Send + Sync,
     ) -> Option<Self> {
         if frames.is_empty() {
@@ -87,6 +100,8 @@ impl ImageVolume {
             data,
             spacing: spacing_mm.unwrap_or((1.0, 1.0, 1.0)),
             origin:  origin.unwrap_or([0.0, 0.0, 0.0]),
+            iop,
+            modality,
         })
     }
 

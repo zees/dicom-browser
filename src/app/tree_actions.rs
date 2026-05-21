@@ -4,7 +4,7 @@ use crate::backend::{self, LoadState};
 use crate::backend::references::RefsLoadState;
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::mpr_viewer::{MprViewer, PatientInfo};
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
@@ -17,6 +17,18 @@ use super::series_worker::decode_series_frames;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
 };
+
+/// Bundle the four patient-demographic fields from a `Patient` into the
+/// `PatientInfo` the MPR viewer expects. Used at every MPR tab construction
+/// site so we don't have to repeat four `clone()` lines.
+fn patient_info_of(p: &backend::Patient) -> PatientInfo {
+    PatientInfo {
+        name: p.patient_name.clone(),
+        id: p.patient_id.clone(),
+        birth_date: p.birth_date.clone(),
+        sex: p.sex.clone(),
+    }
+}
 
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
@@ -78,16 +90,13 @@ impl DicomBrowserApp {
                     };
                     let tab_idx = self.instance_tabs.len();
                     let patient = &self.patients[pi];
-                    let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-                    mpr_viewer.patient_name = patient.patient_name.clone();
-                    mpr_viewer.patient_id   = patient.patient_id.clone();
-                    mpr_viewer.birth_date   = patient.birth_date.clone();
-                    mpr_viewer.sex          = patient.sex.clone();
-                    // Seed the modality from series metadata so the 3D pane
-                    // can choose CT-vs-non-CT iso-surface thresholds without
-                    // racing the per-instance Modality message.
+                    let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
+                    // The series-metadata modality is also a fine hint for the
+                    // streaming-build path; the worker will also send a
+                    // SeriesViewerModality message but seeding here avoids the
+                    // race when the build kicks off before the message lands.
                     if !modality.is_empty() {
-                        mpr_viewer.set_modality(modality.clone());
+                        mpr_viewer.pending.modality = Some(modality.clone());
                     }
 
                     self.instance_tabs.push(ViewerTab {
@@ -746,11 +755,7 @@ impl DicomBrowserApp {
         }
 
         let patient = &self.patients[pi];
-        let mut viewer = MprViewer::new(128.0, 256.0);
-        viewer.patient_name = patient.patient_name.clone();
-        viewer.patient_id   = patient.patient_id.clone();
-        viewer.birth_date   = patient.birth_date.clone();
-        viewer.sex          = patient.sex.clone();
+        let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
@@ -804,11 +809,7 @@ impl DicomBrowserApp {
         }
 
         let patient = &self.patients[pi];
-        let mut viewer = MprViewer::new(0.0, 1.0);
-        viewer.patient_name = patient.patient_name.clone();
-        viewer.patient_id   = patient.patient_id.clone();
-        viewer.birth_date   = patient.birth_date.clone();
-        viewer.sex          = patient.sex.clone();
+        let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
@@ -1088,11 +1089,7 @@ impl DicomBrowserApp {
         }
 
         let tab_idx = self.instance_tabs.len();
-        let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-        mpr_viewer.patient_name = patient.patient_name.clone();
-        mpr_viewer.patient_id = patient.patient_id.clone();
-        mpr_viewer.birth_date = patient.birth_date.clone();
-        mpr_viewer.sex = patient.sex.clone();
+        let mpr_viewer = MprViewer::new(patient_info_of(patient));
 
         self.instance_tabs.push(ViewerTab {
             label: "REG".to_owned(),

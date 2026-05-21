@@ -42,7 +42,13 @@ use structure_cache::{
     estimate_structure_voxel_volume, structure_z_range_mm,
 };
 
-type PrepareForBuildResult = (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>, Option<[f32; 6]>);
+type PrepareForBuildResult = (
+    Vec<RawFrame>,
+    Vec<(usize, usize)>,
+    Option<(f32, f32, f32)>,
+    Option<[f32; 6]>,
+    Option<String>,
+);
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -54,6 +60,33 @@ pub enum MarkerKind {
     UserDefined,
     /// 1-based isocenter index (plan may have more than one unique isocenter).
     Isocenter(usize),
+}
+
+/// Patient demographics shown in the MPR info pane. Bundled into one struct
+/// so each new tab can populate them with a single field assignment instead
+/// of four copy-paste lines.
+#[derive(Clone, Debug, Default)]
+pub struct PatientInfo {
+    pub name: String,
+    pub id: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
+}
+
+/// Per-volume metadata staged during the streaming-build phase.
+///
+/// Workers send `SeriesViewerSpacing` / `SeriesViewerIop` / `SeriesViewerModality`
+/// messages as soon as the first instance is decoded — well before the volume
+/// is finished building. Those messages land here. When the build thread runs
+/// (`prepare_for_build` → `ImageVolume::build`), it drains this struct and
+/// attaches the values to the resulting `ImageVolume`, after which the
+/// authoritative source for spacing / iop / modality is the volume itself.
+#[derive(Clone, Debug, Default)]
+pub struct PendingVolumeMeta {
+    pub spacing_mm: Option<(f32, f32, f32)>,
+    pub iop: Option<[f32; 6]>,
+    pub modality: Option<String>,
 }
 
 /// A point marker — either placed by the user via double-click or derived from
@@ -115,30 +148,17 @@ pub struct MprViewer {
     // ── Per-viewport state: [0]=Axial, [1]=Coronal, [2]=Sagittal ────────────
     viewports: [ViewportState; 3],
 
-    /// Physical voxel spacing in mm `(dz, dy, dx)`, set from DICOM metadata
-    /// before `sort_and_build()` is called so the volume is built with correct
-    /// spacing from the start.
-    pub spacing_mm: Option<(f32, f32, f32)>,
-
-    /// ImageOrientationPatient direction cosines — used to derive the slice
-    /// normal for spatial sorting.
-    pub iop: Option<[f32; 6]>,
-
-    /// DICOM Modality (0008,0060), uppercased. Drives the 3D-pane iso-surface
-    /// thresholds (CT uses fixed Hounsfield-Unit thresholds; non-CT uses an
-    /// Otsu-derived body envelope plus a high-percentile "bright features"
-    /// surface in place of bone).
-    pub modality: Option<String>,
+    /// Staging area for spacing/iop/modality between worker messages and the
+    /// background `ImageVolume::build` call. After the volume arrives via
+    /// [`apply_volume`] the authoritative values live on the volume itself
+    /// — use [`MprViewer::iop`] / [`MprViewer::spacing`] helpers to read them.
+    pub pending: PendingVolumeMeta,
 
     /// Progress of the background volume build: `(slices_done, total_slices)`.
     pub build_progress: Option<(usize, usize)>,
 
     // ── Patient demographics (displayed in the info pane) ────────────────────
-    pub patient_name: String,
-    pub patient_id:   String,
-    /// Raw DICOM date string (YYYYMMDD).
-    pub birth_date:   String,
-    pub sex:          String,
+    pub patient: PatientInfo,
     active_info_pane: InfoPaneKind,
     rt_plan: Option<RtPlan>,
     bev_state: BevState,
@@ -225,6 +245,12 @@ pub struct MprViewer {
     /// a fresh iso-surface build.
     pub iso_smoothing: IsoSurfaceSmoothing,
 
+    /// Whether the bone iso-surface is drawn in the 3D pane for CT volumes.
+    /// Controlled via File→Settings; the toggle takes effect immediately
+    /// (no rebuild required — the bone mesh stays cached on the GPU and is
+    /// simply skipped during the paint callback while this is `false`).
+    pub show_bone_surface: bool,
+
     /// Index into `structures` of the contour currently under the cursor in
     /// any of the three MPR viewports. Drives cross-viewport highlight, the
     /// ROI tooltip, and the matching DVH curve highlight. Updated each frame
@@ -238,23 +264,27 @@ pub struct MprViewer {
 }
 
 impl MprViewer {
-    pub fn new(window_center: f64, window_width: f64) -> Self {
+    /// Construct an empty MPR tab for the given patient.
+    ///
+    /// Window/Level defaults to `(0.0, 1.0)`; each worker overwrites this with
+    /// an auto-window computed from the first decoded frame (via the
+    /// `SeriesViewerWl` task result) before anything is painted, so the
+    /// initial value is never seen in practice.
+    pub fn new(patient: PatientInfo) -> Self {
         Self {
             frames:      Vec::new(),
             frame_order: Vec::new(),
             volume:      None,
             cursor:      Cursor3D::new(0.0, 0.0, 0.0),
-            window_center,
-            window_width,
+            window_center: 0.0,
+            window_width:  1.0,
             error:       None,
             viewports: [
                 ViewportState::new(Plane::Axial),
                 ViewportState::new(Plane::Coronal),
                 ViewportState::new(Plane::Sagittal),
             ],
-            spacing_mm:      None,
-            iop:             None,
-            modality:        None,
+            pending:         PendingVolumeMeta::default(),
             build_progress:  None,
             building:        false,
             has_gray_frames: false,
@@ -276,10 +306,7 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             markers:     Vec::new(),
-            patient_name: String::new(),
-            patient_id:   String::new(),
-            birth_date:   String::new(),
-            sex:          String::new(),
+            patient,
             active_info_pane: InfoPaneKind::Bev,
             rt_plan: None,
             bev_state: BevState::new(),
@@ -297,6 +324,7 @@ impl MprViewer {
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default().show_contour_vertices,
             iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
+            show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
             hovered_structure: None,
             maximized_quadrant: None,
         }
@@ -313,17 +341,6 @@ impl MprViewer {
         self.show_contour_vertices = on;
     }
 
-    /// Record the series Modality (e.g. `"CT"`, `"MR"`). Changing it forces a
-    /// rebuild of the 3D iso-surfaces because the threshold scheme switches
-    /// between Hounsfield Units (CT) and an Otsu-derived envelope (non-CT).
-    pub fn set_modality(&mut self, modality: String) {
-        let new = (!modality.is_empty()).then_some(modality);
-        if self.modality == new {
-            return;
-        }
-        self.modality = new;
-        self.three_d_state.invalidate();
-    }
 
     /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh
     /// skin/bone build on next paint.
@@ -333,6 +350,15 @@ impl MprViewer {
         }
         self.iso_smoothing = mode;
         self.three_d_state.invalidate();
+    }
+
+    /// Toggle the 3D-pane bone iso-surface. Doesn't invalidate the iso
+    /// build — the mesh stays available so re-enabling is instant. The
+    /// signature change is picked up by `structure_signature` (via the
+    /// upload payload), which bumps the GPU cache generation so the next
+    /// paint reflects the new visibility.
+    pub fn set_show_bone_surface(&mut self, on: bool) {
+        self.show_bone_surface = on;
     }
 
     /// Change the texture filter used for slice imagery and force a re-upload of
@@ -384,12 +410,40 @@ impl MprViewer {
     /// [`apply_volume`].
     pub fn prepare_for_build(&mut self) -> PrepareForBuildResult {
         self.building = true;
+        let pending = std::mem::take(&mut self.pending);
         (
             std::mem::take(&mut self.frames),
             std::mem::take(&mut self.frame_order),
-            self.spacing_mm,
-            self.iop,
+            pending.spacing_mm,
+            pending.iop,
+            pending.modality,
         )
+    }
+
+    /// Authoritative ImageOrientationPatient for the loaded volume, falling
+    /// back to the pre-volume staging hint and finally to identity for code
+    /// paths that need a usable value before the build completes.
+    pub fn iop(&self) -> Option<[f32; 6]> {
+        self.volume
+            .as_ref()
+            .and_then(|v| v.iop)
+            .or(self.pending.iop)
+    }
+
+    /// Authoritative voxel spacing for the loaded volume; falls back to the
+    /// pre-volume staging hint. Returns `None` when neither is available.
+    #[allow(dead_code)]
+    pub fn spacing(&self) -> Option<(f32, f32, f32)> {
+        self.volume
+            .as_ref()
+            .map(|v| v.spacing)
+            .or(self.pending.spacing_mm)
+    }
+
+    /// Same as [`iop`] but with the identity matrix `[1,0,0,0,1,0]` as the
+    /// ultimate fallback so callers can use it unconditionally.
+    pub fn iop_or_identity(&self) -> [f32; 6] {
+        self.iop().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
     }
 
     /// Apply a completed volume (built off-thread) and re-centre the cursor.
@@ -401,6 +455,10 @@ impl MprViewer {
             volume.rows()     as u32,
             volume.n_slices(),
         );
+        // The volume itself is now the authoritative source for spacing /
+        // iop / modality; downstream reads go through `self.iop()` and
+        // `self.spacing()` which prefer `self.volume` over the staged
+        // `PendingVolumeMeta` hints.
         self.volume = Some(Arc::new(volume));
         self.bev_state.invalidate();
         self.three_d_state.invalidate();
@@ -459,8 +517,16 @@ impl MprViewer {
     pub fn set_rt_plan(&mut self, plan: RtPlan) {
         self.rt_plan = Some(plan);
         self.bev_state.reset();
-        self.bev_state.window_center = self.window_center;
-        self.bev_state.window_width = self.window_width;
+        // Sync the BEV/MLC window/level from the main viewer, BUT only if the
+        // main viewer already has a meaningful value. With the new viewer
+        // constructor defaulting to (0, 1) until auto-window arrives, copying
+        // unconditionally would clobber the bev_state's own CT-friendly
+        // defaults set by `reset()` (40 / 400) and turn the MLC backdrop into
+        // a white rectangle.
+        if self.window_width > 1.0 {
+            self.bev_state.window_center = self.window_center;
+            self.bev_state.window_width = self.window_width;
+        }
         self.active_info_pane = InfoPaneKind::MlcView;
         self.refresh_isocenter_markers();
     }
@@ -469,7 +535,7 @@ impl MprViewer {
         let Some(plan) = &self.rt_plan else { return Vec::new(); };
         let Some(vol)  = &self.volume  else { return Vec::new(); };
 
-        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let iop = self.iop_or_identity();
         let col_dir = [iop[0], iop[1], iop[2]];
         let row_dir = [iop[3], iop[4], iop[5]];
         let normal  = geometry::cross3(col_dir, row_dir);
@@ -679,7 +745,7 @@ impl MprViewer {
             return;
         }
 
-        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let iop = self.iop_or_identity();
         let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
         self.bev_state.base_extent_mm = base_extent_mm;
         let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(5.0);
@@ -744,7 +810,7 @@ impl MprViewer {
             return;
         }
 
-        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let iop = self.iop_or_identity();
         let wc = self.bev_state.window_center;
         let ww = self.bev_state.window_width;
         let (tx, rx) = mpsc::channel::<BevRenderMsg>();
@@ -1011,7 +1077,7 @@ impl MprViewer {
 
             let vol_arc = self.volume.as_ref().map(Arc::clone);
 
-            let primary_iop: [f32; 6] = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let primary_iop: [f32; 6] = self.iop_or_identity();
             let overlay_snapshot: Option<RegOverlayParams> = {
                 match (&self.reg_secondary, self.reg_secondary_iop, self.reg_matrix_inv) {
                     (Some(sec), Some(sec_iop), Some(matrix_inv)) => Some(RegOverlayParams {
@@ -1199,7 +1265,7 @@ impl MprViewer {
                     self.cursor,
                     vol_dims.unwrap_or((0, 0, 0)),
                     spacing,
-                    self.iop,
+                    self.iop(),
                     origin,
                     scale,
                     v_flip,
@@ -1252,7 +1318,7 @@ impl MprViewer {
             // Patient-orientation labels (R/L/A/P/S/I) on each edge, derived
             // from the DICOM ImageOrientationPatient so the markers stay
             // correct for non-standard scan orientations.
-            if let Some(iop) = self.iop {
+            if let Some(iop) = self.iop() {
                 let labels = orientation_labels_for_plane(plane, iop);
                 let orient_font = FontId::proportional(13.0);
                 let orient_color = Color32::from_rgb(255, 220, 0);
@@ -1467,7 +1533,7 @@ impl MprViewer {
                                 // Sample dose at the same patient position, if an overlay is present.
                                 let dose_gy = self.overlays.iter().find(|o| o.visible).and_then(|ov| {
                                     let vol = self.volume.as_ref()?;
-                                    let p_iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+                                    let p_iop = self.iop_or_identity();
                                     let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
                                     let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
                                     let normal  = geometry::cross3(col_dir, row_dir);
