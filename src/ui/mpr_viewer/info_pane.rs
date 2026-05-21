@@ -1725,12 +1725,14 @@ fn render_three_d(
     let cb = eframe::egui_wgpu::Callback::new_paint_callback(rect, callback);
     painter.add(cb);
 
-    // ── Patient-orientation labels (always upright, follow the camera) ──────
+    // ── Patient-orientation labels + axis lines ─────────────────────────────
     // For each of the six DICOM-LPS axes we project the world-space axis
     // through the camera basis to find its 2-D screen direction, then place
     // a label at the corresponding edge of the viewport. Letters are drawn
     // upright (egui text never rotates); only their *position* rotates with
-    // the camera orbit, matching the convention from the MPR views.
+    // the camera orbit, matching the convention from the MPR views. Three
+    // thin axis lines through the patient are drawn at the same time in the
+    // same colour and clipped just short of the labels.
     draw_three_d_orientation_labels(&painter, rect, viewer.three_d_state.target, camera_pos);
 
     // ── Border on top of the 3D viewport ────────────────────────────────────
@@ -1743,8 +1745,11 @@ fn render_three_d(
 }
 
 /// Draws the six anatomical orientation labels (L/R/A/P/S/I) around the edge
-/// of the 3D viewport. Their position reflects the current camera rotation,
-/// but the glyphs themselves are always upright.
+/// of the 3D viewport plus three thin axis lines through the patient on the
+/// same axes. Both labels and lines disappear together once an axis tips
+/// past the hide threshold (~13° from the camera direction). Line endpoints
+/// are anchored to the label positions in screen space, then shortened by
+/// `LABEL_CLEARANCE` so the line never overlaps a letter.
 fn draw_three_d_orientation_labels(
     painter: &egui::Painter,
     rect: Rect,
@@ -1807,6 +1812,43 @@ fn draw_three_d_orientation_labels(
     // collide with the opposite-axis label.
     const EDGE_THRESHOLD: f32 = 0.707; // 45°
     const HIDE_THRESHOLD: f32 = 0.22;  // ~13°
+
+    // ── Thin anatomical axis lines (drawn first so labels render on top) ───
+    // One line per LPS axis (X = L/R, Y = A/P, Z = S/I). Endpoints are
+    // computed in *screen* space using exactly the same formula the labels
+    // use, then shortened by `LABEL_CLEARANCE` so the line never overlaps
+    // the letter. Each line vanishes alongside its label pair (same
+    // HIDE_THRESHOLD check).
+    let line_axes: [[f32; 3]; 3] = [
+        [1.0, 0.0, 0.0], // X — L/R
+        [0.0, 1.0, 0.0], // Y — A/P
+        [0.0, 0.0, 1.0], // Z — S/I
+    ];
+    const LABEL_CLEARANCE: f32 = 12.0; // ≈ font ascent for 13 px text
+    let axis_stroke = Stroke::new(0.75, color);
+    for axis in line_axes {
+        let sx = dot3(s, axis);
+        let sy = -dot3(u, axis);
+        let len = (sx * sx + sy * sy).sqrt();
+        if len < HIDE_THRESHOLD {
+            continue;
+        }
+        let nx = sx / len;
+        let ny = sy / len;
+        let tx = if nx.abs() > 1e-6 { half_w / nx.abs() } else { f32::INFINITY };
+        let ty = if ny.abs() > 1e-6 { half_h / ny.abs() } else { f32::INFINITY };
+        let t_edge = tx.min(ty);
+        let radius_scale = (len / EDGE_THRESHOLD).min(1.0);
+        let t_label = t_edge * radius_scale;
+        let half_line = t_label - LABEL_CLEARANCE;
+        if half_line < 4.0 {
+            // Labels are too close to centre to fit a meaningful line.
+            continue;
+        }
+        let pos = Pos2::new(center.x + nx * half_line, center.y + ny * half_line);
+        let neg = Pos2::new(center.x - nx * half_line, center.y - ny * half_line);
+        painter.line_segment([neg, pos], axis_stroke);
+    }
 
     for (label, axis) in axes {
         // Screen-space direction: x = axis · right, y = -(axis · up)
