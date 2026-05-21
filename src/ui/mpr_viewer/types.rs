@@ -30,6 +30,17 @@ pub(super) enum InfoPaneKind {
     Bev,
     Dvh,
     MlcView,
+    ThreeD,
+}
+
+/// Which of the four MPR-panel quadrants is currently maximized to cover all
+/// four slots. `None` (the default) means the standard 2×2 layout is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MaximizedQuadrant {
+    Axial,
+    Coronal,
+    Sagittal,
+    InfoPane,
 }
 
 #[derive(Default)]

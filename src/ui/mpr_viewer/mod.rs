@@ -6,7 +6,7 @@ use egui::{
 
 use std::sync::{mpsc, Arc};
 
-use crate::config::{ContourDisplay, ImageInterpolation};
+use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
 use crate::model::{
     frame_to_color_image, Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure,
 };
@@ -19,10 +19,17 @@ mod types;
 mod slice_extraction;
 mod structure_cache;
 mod structure_mesh;
+mod three_d;
+
+/// One-time GPU resource setup for the 3D info pane. Call at app start with
+/// `cc.wgpu_render_state`.
+pub fn three_d_ensure_renderer(render_state: &eframe::egui_wgpu::RenderState) {
+    three_d::ensure_renderer(render_state);
+}
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use types::{
-    BevRenderMsg, BevState, InfoPaneKind, PaneDirtyFlags, Plane, ViewportState,
+    BevRenderMsg, BevState, InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags, Plane, ViewportState,
     StructureMaskCache, StructureBuildMsg,
     DEFER_LARGE_ROI_VOXEL_THRESHOLD,
 };
@@ -35,7 +42,13 @@ use structure_cache::{
     estimate_structure_voxel_volume, structure_z_range_mm,
 };
 
-type PrepareForBuildResult = (Vec<RawFrame>, Vec<(usize, usize)>, Option<(f32, f32, f32)>, Option<[f32; 6]>);
+type PrepareForBuildResult = (
+    Vec<RawFrame>,
+    Vec<(usize, usize)>,
+    Option<(f32, f32, f32)>,
+    Option<[f32; 6]>,
+    Option<String>,
+);
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -47,6 +60,33 @@ pub enum MarkerKind {
     UserDefined,
     /// 1-based isocenter index (plan may have more than one unique isocenter).
     Isocenter(usize),
+}
+
+/// Patient demographics shown in the MPR info pane. Bundled into one struct
+/// so each new tab can populate them with a single field assignment instead
+/// of four copy-paste lines.
+#[derive(Clone, Debug, Default)]
+pub struct PatientInfo {
+    pub name: String,
+    pub id: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
+}
+
+/// Per-volume metadata staged during the streaming-build phase.
+///
+/// Workers send `SeriesViewerSpacing` / `SeriesViewerIop` / `SeriesViewerModality`
+/// messages as soon as the first instance is decoded — well before the volume
+/// is finished building. Those messages land here. When the build thread runs
+/// (`prepare_for_build` → `ImageVolume::build`), it drains this struct and
+/// attaches the values to the resulting `ImageVolume`, after which the
+/// authoritative source for spacing / iop / modality is the volume itself.
+#[derive(Clone, Debug, Default)]
+pub struct PendingVolumeMeta {
+    pub spacing_mm: Option<(f32, f32, f32)>,
+    pub iop: Option<[f32; 6]>,
+    pub modality: Option<String>,
 }
 
 /// A point marker — either placed by the user via double-click or derived from
@@ -108,27 +148,21 @@ pub struct MprViewer {
     // ── Per-viewport state: [0]=Axial, [1]=Coronal, [2]=Sagittal ────────────
     viewports: [ViewportState; 3],
 
-    /// Physical voxel spacing in mm `(dz, dy, dx)`, set from DICOM metadata
-    /// before `sort_and_build()` is called so the volume is built with correct
-    /// spacing from the start.
-    pub spacing_mm: Option<(f32, f32, f32)>,
-
-    /// ImageOrientationPatient direction cosines — used to derive the slice
-    /// normal for spatial sorting.
-    pub iop: Option<[f32; 6]>,
+    /// Staging area for spacing/iop/modality between worker messages and the
+    /// background `ImageVolume::build` call. After the volume arrives via
+    /// [`apply_volume`] the authoritative values live on the volume itself
+    /// — use [`MprViewer::iop`] / [`MprViewer::spacing`] helpers to read them.
+    pub pending: PendingVolumeMeta,
 
     /// Progress of the background volume build: `(slices_done, total_slices)`.
     pub build_progress: Option<(usize, usize)>,
 
     // ── Patient demographics (displayed in the info pane) ────────────────────
-    pub patient_name: String,
-    pub patient_id:   String,
-    /// Raw DICOM date string (YYYYMMDD).
-    pub birth_date:   String,
-    pub sex:          String,
+    pub patient: PatientInfo,
     active_info_pane: InfoPaneKind,
     rt_plan: Option<RtPlan>,
     bev_state: BevState,
+    three_d_state: three_d::ThreeDState,
 
     /// Set to `true` once `prepare_for_build()` drains the frames and a
     /// background thread has started building the volume.  Cleared by
@@ -206,30 +240,51 @@ pub struct MprViewer {
     /// dot shows its patient-mm coordinates.
     pub show_contour_vertices: bool,
 
+    /// Pre-blur strength applied to the CT volume when extracting the 3D-pane
+    /// skin/bone iso-surfaces. Controlled via File→Settings; a change forces
+    /// a fresh iso-surface build.
+    pub iso_smoothing: IsoSurfaceSmoothing,
+
+    /// Whether the bone iso-surface is drawn in the 3D pane for CT volumes.
+    /// Controlled via File→Settings; the toggle takes effect immediately
+    /// (no rebuild required — the bone mesh stays cached on the GPU and is
+    /// simply skipped during the paint callback while this is `false`).
+    pub show_bone_surface: bool,
+
     /// Index into `structures` of the contour currently under the cursor in
-    /// any of the three MPR viewports. Drives cross-viewport highlight + the
-    /// ROI tooltip. Updated each frame from the hit-test inside
-    /// `draw_structure_overlays`.
-    hovered_structure: Option<usize>,
+    /// any of the three MPR viewports. Drives cross-viewport highlight, the
+    /// ROI tooltip, and the matching DVH curve highlight. Updated each frame
+    /// from the hit-test inside `draw_structure_overlays`.
+    pub(super) hovered_structure: Option<usize>,
+
+    /// Which quadrant — axial / coronal / sagittal viewport or info pane — is
+    /// currently maximized to cover the whole 2×2 grid. `None` (the default)
+    /// means the standard 2×2 layout is showing.
+    maximized_quadrant: Option<MaximizedQuadrant>,
 }
 
 impl MprViewer {
-    pub fn new(window_center: f64, window_width: f64) -> Self {
+    /// Construct an empty MPR tab for the given patient.
+    ///
+    /// Window/Level defaults to `(0.0, 1.0)`; each worker overwrites this with
+    /// an auto-window computed from the first decoded frame (via the
+    /// `SeriesViewerWl` task result) before anything is painted, so the
+    /// initial value is never seen in practice.
+    pub fn new(patient: PatientInfo) -> Self {
         Self {
             frames:      Vec::new(),
             frame_order: Vec::new(),
             volume:      None,
             cursor:      Cursor3D::new(0.0, 0.0, 0.0),
-            window_center,
-            window_width,
+            window_center: 0.0,
+            window_width:  1.0,
             error:       None,
             viewports: [
                 ViewportState::new(Plane::Axial),
                 ViewportState::new(Plane::Coronal),
                 ViewportState::new(Plane::Sagittal),
             ],
-            spacing_mm:      None,
-            iop:             None,
+            pending:         PendingVolumeMeta::default(),
             build_progress:  None,
             building:        false,
             has_gray_frames: false,
@@ -251,13 +306,11 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             markers:     Vec::new(),
-            patient_name: String::new(),
-            patient_id:   String::new(),
-            birth_date:   String::new(),
-            sex:          String::new(),
+            patient,
             active_info_pane: InfoPaneKind::Bev,
             rt_plan: None,
             bev_state: BevState::new(),
+            three_d_state: three_d::ThreeDState::new(),
             reg_secondary:      None,
             reg_secondary_iop:  None,
             reg_matrix_fwd:     None,
@@ -270,7 +323,10 @@ impl MprViewer {
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default().show_contour_vertices,
+            iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
+            show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
             hovered_structure: None,
+            maximized_quadrant: None,
         }
     }
 
@@ -283,6 +339,26 @@ impl MprViewer {
 
     pub fn set_show_contour_vertices(&mut self, on: bool) {
         self.show_contour_vertices = on;
+    }
+
+
+    /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh
+    /// skin/bone build on next paint.
+    pub fn set_iso_smoothing(&mut self, mode: IsoSurfaceSmoothing) {
+        if self.iso_smoothing == mode {
+            return;
+        }
+        self.iso_smoothing = mode;
+        self.three_d_state.invalidate();
+    }
+
+    /// Toggle the 3D-pane bone iso-surface. Doesn't invalidate the iso
+    /// build — the mesh stays available so re-enabling is instant. The
+    /// signature change is picked up by `structure_signature` (via the
+    /// upload payload), which bumps the GPU cache generation so the next
+    /// paint reflects the new visibility.
+    pub fn set_show_bone_surface(&mut self, on: bool) {
+        self.show_bone_surface = on;
     }
 
     /// Change the texture filter used for slice imagery and force a re-upload of
@@ -334,12 +410,40 @@ impl MprViewer {
     /// [`apply_volume`].
     pub fn prepare_for_build(&mut self) -> PrepareForBuildResult {
         self.building = true;
+        let pending = std::mem::take(&mut self.pending);
         (
             std::mem::take(&mut self.frames),
             std::mem::take(&mut self.frame_order),
-            self.spacing_mm,
-            self.iop,
+            pending.spacing_mm,
+            pending.iop,
+            pending.modality,
         )
+    }
+
+    /// Authoritative ImageOrientationPatient for the loaded volume, falling
+    /// back to the pre-volume staging hint and finally to identity for code
+    /// paths that need a usable value before the build completes.
+    pub fn iop(&self) -> Option<[f32; 6]> {
+        self.volume
+            .as_ref()
+            .and_then(|v| v.iop)
+            .or(self.pending.iop)
+    }
+
+    /// Authoritative voxel spacing for the loaded volume; falls back to the
+    /// pre-volume staging hint. Returns `None` when neither is available.
+    #[allow(dead_code)]
+    pub fn spacing(&self) -> Option<(f32, f32, f32)> {
+        self.volume
+            .as_ref()
+            .map(|v| v.spacing)
+            .or(self.pending.spacing_mm)
+    }
+
+    /// Same as [`iop`] but with the identity matrix `[1,0,0,0,1,0]` as the
+    /// ultimate fallback so callers can use it unconditionally.
+    pub fn iop_or_identity(&self) -> [f32; 6] {
+        self.iop().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
     }
 
     /// Apply a completed volume (built off-thread) and re-centre the cursor.
@@ -351,8 +455,13 @@ impl MprViewer {
             volume.rows()     as u32,
             volume.n_slices(),
         );
+        // The volume itself is now the authoritative source for spacing /
+        // iop / modality; downstream reads go through `self.iop()` and
+        // `self.spacing()` which prefer `self.volume` over the staged
+        // `PendingVolumeMeta` hints.
         self.volume = Some(Arc::new(volume));
         self.bev_state.invalidate();
+        self.three_d_state.invalidate();
         self.invalidate_structure_cache();
         for vp in &mut self.viewports {
             vp.reset();
@@ -408,8 +517,16 @@ impl MprViewer {
     pub fn set_rt_plan(&mut self, plan: RtPlan) {
         self.rt_plan = Some(plan);
         self.bev_state.reset();
-        self.bev_state.window_center = self.window_center;
-        self.bev_state.window_width = self.window_width;
+        // Sync the BEV/MLC window/level from the main viewer, BUT only if the
+        // main viewer already has a meaningful value. With the new viewer
+        // constructor defaulting to (0, 1) until auto-window arrives, copying
+        // unconditionally would clobber the bev_state's own CT-friendly
+        // defaults set by `reset()` (40 / 400) and turn the MLC backdrop into
+        // a white rectangle.
+        if self.window_width > 1.0 {
+            self.bev_state.window_center = self.window_center;
+            self.bev_state.window_width = self.window_width;
+        }
         self.active_info_pane = InfoPaneKind::MlcView;
         self.refresh_isocenter_markers();
     }
@@ -418,7 +535,7 @@ impl MprViewer {
         let Some(plan) = &self.rt_plan else { return Vec::new(); };
         let Some(vol)  = &self.volume  else { return Vec::new(); };
 
-        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let iop = self.iop_or_identity();
         let col_dir = [iop[0], iop[1], iop[2]];
         let row_dir = [iop[3], iop[4], iop[5]];
         let normal  = geometry::cross3(col_dir, row_dir);
@@ -628,7 +745,7 @@ impl MprViewer {
             return;
         }
 
-        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let iop = self.iop_or_identity();
         let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
         self.bev_state.base_extent_mm = base_extent_mm;
         let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(5.0);
@@ -693,7 +810,7 @@ impl MprViewer {
             return;
         }
 
-        let iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let iop = self.iop_or_identity();
         let wc = self.bev_state.window_center;
         let ww = self.bev_state.window_width;
         let (tx, rx) = mpsc::channel::<BevRenderMsg>();
@@ -901,15 +1018,46 @@ impl MprViewer {
         let side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
         let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
 
-        let vp_rects = [
+        // 2×2 layout coordinates; the rect of whichever quadrant is maximized
+        // gets replaced with `full_quad_area` below, and the other three are
+        // skipped at render time.
+        let full_quad_area = Rect::from_min_size(avail.min, Vec2::new(col_w * 2.0, avail.height()));
+        let mut vp_rects = [
             Rect::from_min_size(avail.min, Vec2::new(col_w, half_h)),
             Rect::from_min_size(avail.min + Vec2::new(col_w, 0.0), Vec2::new(col_w, half_h)),
             Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(col_w, half_h)),
         ];
-        let info_content_rect = Rect::from_min_size(
+        let mut info_content_rect = Rect::from_min_size(
             avail.min + Vec2::new(col_w, half_h),
             Vec2::new(col_w, half_h),
         );
+        let mut vp_visible = [true; 3];
+        let mut info_visible = true;
+        match self.maximized_quadrant {
+            Some(MaximizedQuadrant::Axial) => {
+                vp_rects[0] = full_quad_area;
+                vp_visible[1] = false;
+                vp_visible[2] = false;
+                info_visible = false;
+            }
+            Some(MaximizedQuadrant::Coronal) => {
+                vp_rects[1] = full_quad_area;
+                vp_visible[0] = false;
+                vp_visible[2] = false;
+                info_visible = false;
+            }
+            Some(MaximizedQuadrant::Sagittal) => {
+                vp_rects[2] = full_quad_area;
+                vp_visible[0] = false;
+                vp_visible[1] = false;
+                info_visible = false;
+            }
+            Some(MaximizedQuadrant::InfoPane) => {
+                info_content_rect = full_quad_area;
+                vp_visible = [false; 3];
+            }
+            None => {}
+        }
         let info_side_rect = Rect::from_min_size(
             avail.min + Vec2::new(col_w * 2.0, 0.0),
             Vec2::new(side_w, avail.height()),
@@ -929,7 +1077,7 @@ impl MprViewer {
 
             let vol_arc = self.volume.as_ref().map(Arc::clone);
 
-            let primary_iop: [f32; 6] = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let primary_iop: [f32; 6] = self.iop_or_identity();
             let overlay_snapshot: Option<RegOverlayParams> = {
                 match (&self.reg_secondary, self.reg_secondary_iop, self.reg_matrix_inv) {
                     (Some(sec), Some(sec_iop), Some(matrix_inv)) => Some(RegOverlayParams {
@@ -1035,8 +1183,14 @@ impl MprViewer {
             if !avail.contains(hover_pos) {
                 return 0.0;
             }
-            if (self.active_info_pane == InfoPaneKind::Bev
-                || self.active_info_pane == InfoPaneKind::MlcView)
+            // Custom-GPU info panes (BEV / MLC / 3D) handle their own
+            // Ctrl+scroll zoom; don't also drive the MPR zoom when the cursor
+            // is over them. The check covers both normal and maximized layout
+            // because `info_content_rect` already expands when maximized.
+            if info_visible
+                && (self.active_info_pane == InfoPaneKind::Bev
+                    || self.active_info_pane == InfoPaneKind::MlcView
+                    || self.active_info_pane == InfoPaneKind::ThreeD)
                 && info_content_rect.contains(hover_pos)
             {
                 return 0.0;
@@ -1062,7 +1216,14 @@ impl MprViewer {
 
         const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
 
+        // The viewport render+input loop is skipped while the info pane is
+        // maximized — the axial / coronal / sagittal quadrants are hidden in
+        // that mode, and skipping avoids painting them under the maximized
+        // info content.
         for vp_idx in 0..3usize {
+            if !vp_visible[vp_idx] {
+                continue;
+            }
             let rect  = vp_rects[vp_idx];
             let plane = self.viewports[vp_idx].plane;
             let tex_id = self.viewports[vp_idx].tex.as_ref().map(|t| t.id());
@@ -1104,7 +1265,7 @@ impl MprViewer {
                     self.cursor,
                     vol_dims.unwrap_or((0, 0, 0)),
                     spacing,
-                    self.iop,
+                    self.iop(),
                     origin,
                     scale,
                     v_flip,
@@ -1121,24 +1282,27 @@ impl MprViewer {
                 }
             }
 
-            // Crosshair — always at viewport centre.
+            // Crosshair — always at viewport centre.  The arms stop short of
+            // each edge to leave room for the anatomical-orientation labels
+            // (R / L / A / P / S / I) drawn below.
             let center     = rect.center();
             let ch_stroke  = Stroke::new(1.0, Color32::from_rgb(255, 220, 0));
             let gap        = 8.0_f32;
+            let edge_inset = 22.0_f32;
             painter.line_segment(
-                [Pos2::new(rect.min.x, center.y), Pos2::new(center.x - gap, center.y)],
+                [Pos2::new(rect.min.x + edge_inset, center.y), Pos2::new(center.x - gap, center.y)],
                 ch_stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x + gap, center.y), Pos2::new(rect.max.x, center.y)],
+                [Pos2::new(center.x + gap, center.y), Pos2::new(rect.max.x - edge_inset, center.y)],
                 ch_stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x, rect.min.y), Pos2::new(center.x, center.y - gap)],
+                [Pos2::new(center.x, rect.min.y + edge_inset), Pos2::new(center.x, center.y - gap)],
                 ch_stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x, center.y + gap), Pos2::new(center.x, rect.max.y)],
+                [Pos2::new(center.x, center.y + gap), Pos2::new(center.x, rect.max.y - edge_inset)],
                 ch_stroke,
             );
 
@@ -1150,6 +1314,45 @@ impl MprViewer {
                 FontId::proportional(11.0),
                 Color32::from_rgb(255, 220, 0),
             );
+
+            // Patient-orientation labels (R/L/A/P/S/I) on each edge, derived
+            // from the DICOM ImageOrientationPatient so the markers stay
+            // correct for non-standard scan orientations.
+            if let Some(iop) = self.iop() {
+                let labels = orientation_labels_for_plane(plane, iop);
+                let orient_font = FontId::proportional(13.0);
+                let orient_color = Color32::from_rgb(255, 220, 0);
+                let center = rect.center();
+                const EDGE_PAD: f32 = 4.0;
+                painter.text(
+                    Pos2::new(center.x, rect.min.y + EDGE_PAD),
+                    Align2::CENTER_TOP,
+                    labels[0],
+                    orient_font.clone(),
+                    orient_color,
+                );
+                painter.text(
+                    Pos2::new(center.x, rect.max.y - EDGE_PAD),
+                    Align2::CENTER_BOTTOM,
+                    labels[1],
+                    orient_font.clone(),
+                    orient_color,
+                );
+                painter.text(
+                    Pos2::new(rect.min.x + EDGE_PAD, center.y),
+                    Align2::LEFT_CENTER,
+                    labels[2],
+                    orient_font.clone(),
+                    orient_color,
+                );
+                painter.text(
+                    Pos2::new(rect.max.x - EDGE_PAD, center.y),
+                    Align2::RIGHT_CENTER,
+                    labels[3],
+                    orient_font,
+                    orient_color,
+                );
+            }
 
             // Border.
             painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
@@ -1231,6 +1434,25 @@ impl MprViewer {
             // ── Input: drag ───────────────────────────────────────────────────
             let response = ui.interact(rect, ui.id().with(vp_idx), Sense::click_and_drag());
 
+            // Maximize/restore button — added AFTER ui.interact so the button
+            // is the topmost interactive widget at its rect and receives the
+            // click. (egui hit-tests in reverse registration order; if the
+            // button were added first, the viewport-wide interact would
+            // swallow the click.)
+            let this_quadrant = match plane {
+                Plane::Axial => MaximizedQuadrant::Axial,
+                Plane::Coronal => MaximizedQuadrant::Coronal,
+                Plane::Sagittal => MaximizedQuadrant::Sagittal,
+            };
+            if let Some(new_state) = render_viewport_maximize_button(
+                ui,
+                rect,
+                this_quadrant,
+                self.maximized_quadrant,
+            ) {
+                self.maximized_quadrant = new_state;
+            }
+
             // ── Left-drag: pan / navigate ─────────────────────────────────────
             if response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
@@ -1311,7 +1533,7 @@ impl MprViewer {
                                 // Sample dose at the same patient position, if an overlay is present.
                                 let dose_gy = self.overlays.iter().find(|o| o.visible).and_then(|ov| {
                                     let vol = self.volume.as_ref()?;
-                                    let p_iop = self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+                                    let p_iop = self.iop_or_identity();
                                     let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
                                     let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
                                     let normal  = geometry::cross3(col_dir, row_dir);
@@ -1358,8 +1580,8 @@ impl MprViewer {
         // hovering viewport reported (None or Some(idx)).
         self.hovered_structure = if cursor_in_any_viewport { next_hover } else { None };
 
-        // ── Info content pane (bottom-middle) ───────────────────────────────
-        {
+        // ── Info content pane (bottom-middle, or full area if maximized) ────
+        if info_visible {
             let painter = ui.painter().with_clip_rect(info_content_rect);
             painter.rect_filled(info_content_rect, 0.0, Color32::BLACK);
             painter.rect_stroke(info_content_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
@@ -1597,6 +1819,111 @@ impl MprViewer {
 // ---------------------------------------------------------------------------
 // Free helpers (pure functions, no self borrow)
 // ---------------------------------------------------------------------------
+
+/// Pick the anatomical label (R/L/A/P/S/I) for a unit-ish patient-LPS
+/// direction vector by taking the axis with the largest absolute component.
+fn anatomical_label_for_direction(dir: [f32; 3]) -> &'static str {
+    let abs = [dir[0].abs(), dir[1].abs(), dir[2].abs()];
+    let max_axis = if abs[0] >= abs[1] && abs[0] >= abs[2] {
+        0
+    } else if abs[1] >= abs[2] {
+        1
+    } else {
+        2
+    };
+    let positive = dir[max_axis] >= 0.0;
+    match max_axis {
+        0 if positive => "L",     // +X = patient's Left (DICOM LPS)
+        0 => "R",
+        1 if positive => "P",     // +Y = Posterior
+        1 => "A",
+        _ if positive => "S",     // +Z = Superior
+        _ => "I",
+    }
+}
+
+/// Returns the anatomical labels for the four edges of an MPR viewport,
+/// derived from the patient orientation in the DICOM dataset (IOP). Order is
+/// `[top, bottom, left, right]`. The result already accounts for the v-flip
+/// applied to coronal and sagittal viewports so the patient's superior is
+/// always at screen-top in those views.
+fn orientation_labels_for_plane(plane: Plane, iop: [f32; 6]) -> [&'static str; 4] {
+    let col_dir = [iop[0], iop[1], iop[2]];        // image col axis (patient mm)
+    let row_dir = [iop[3], iop[4], iop[5]];        // image row axis (patient mm)
+    let slice_normal = geometry::cross3(col_dir, row_dir); // volume k axis
+
+    let (right_dir, down_dir) = match plane {
+        // Axial: horizontal = col, vertical-down = row (no v-flip).
+        Plane::Axial => (col_dir, row_dir),
+        // Coronal: horizontal = col, vertical-down = -slice_normal (v-flip is
+        // applied so +slice_normal — typically patient superior — is at top).
+        Plane::Coronal => (
+            col_dir,
+            [-slice_normal[0], -slice_normal[1], -slice_normal[2]],
+        ),
+        // Sagittal: horizontal = row, vertical-down = -slice_normal (same v-flip).
+        Plane::Sagittal => (
+            row_dir,
+            [-slice_normal[0], -slice_normal[1], -slice_normal[2]],
+        ),
+    };
+    let left_dir = [-right_dir[0], -right_dir[1], -right_dir[2]];
+    let up_dir = [-down_dir[0], -down_dir[1], -down_dir[2]];
+
+    [
+        anatomical_label_for_direction(up_dir),
+        anatomical_label_for_direction(down_dir),
+        anatomical_label_for_direction(left_dir),
+        anatomical_label_for_direction(right_dir),
+    ]
+}
+
+/// Draw the small maximize/restore button at the top-right of `viewport_rect`
+/// for the axial/coronal/sagittal MPR views. Returns the new value for
+/// `MprViewer::maximized_quadrant` when the button is clicked, or `None` if
+/// nothing changed.
+fn render_viewport_maximize_button(
+    ui: &mut egui::Ui,
+    viewport_rect: Rect,
+    this_quadrant: MaximizedQuadrant,
+    current: Option<MaximizedQuadrant>,
+) -> Option<Option<MaximizedQuadrant>> {
+    const BTN_SIZE: f32 = 22.0;
+    const BTN_PAD: f32 = 6.0;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(
+            viewport_rect.max.x - BTN_SIZE - BTN_PAD,
+            viewport_rect.min.y + BTN_PAD,
+        ),
+        Vec2::splat(BTN_SIZE),
+    );
+    let am_maximized = current == Some(this_quadrant);
+    let (label, tooltip) = if am_maximized {
+        ("⊟", "Restore the four-quadrant layout")
+    } else {
+        ("⛶", "Maximize this view to cover all four viewports")
+    };
+    let button = egui::Button::new(
+        RichText::new(label).size(14.0).color(Color32::from_rgb(240, 240, 240)),
+    )
+    .fill(Color32::from_rgb(36, 36, 36))
+    .stroke(Stroke::new(1.0, Color32::from_gray(96)));
+    let response = ui.put(btn_rect, button);
+    let clicked = response.clicked();
+    let hovered = response.hovered();
+    response.on_hover_text(tooltip);
+    if clicked || hovered {
+        log::debug!(
+            "[layout] viewport button @ {:?}: hovered={hovered} clicked={clicked}",
+            this_quadrant
+        );
+    }
+    if clicked {
+        Some(if am_maximized { None } else { Some(this_quadrant) })
+    } else {
+        None
+    }
+}
 
 /// Format a DICOM DS patient name (e.g. `"SMITH^JOHN^A"`) for display.
 /// Replaces `^` separators with spaces and trims trailing whitespace.

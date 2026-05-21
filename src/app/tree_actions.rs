@@ -4,7 +4,7 @@ use crate::backend::{self, LoadState};
 use crate::backend::references::RefsLoadState;
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::mpr_viewer::{MprViewer, PatientInfo};
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
@@ -17,6 +17,18 @@ use super::series_worker::decode_series_frames;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
 };
+
+/// Bundle the four patient-demographic fields from a `Patient` into the
+/// `PatientInfo` the MPR viewer expects. Used at every MPR tab construction
+/// site so we don't have to repeat four `clone()` lines.
+fn patient_info_of(p: &backend::Patient) -> PatientInfo {
+    PatientInfo {
+        name: p.patient_name.clone(),
+        id: p.patient_id.clone(),
+        birth_date: p.birth_date.clone(),
+        sex: p.sex.clone(),
+    }
+}
 
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
@@ -78,11 +90,14 @@ impl DicomBrowserApp {
                     };
                     let tab_idx = self.instance_tabs.len();
                     let patient = &self.patients[pi];
-                    let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-                    mpr_viewer.patient_name = patient.patient_name.clone();
-                    mpr_viewer.patient_id   = patient.patient_id.clone();
-                    mpr_viewer.birth_date   = patient.birth_date.clone();
-                    mpr_viewer.sex          = patient.sex.clone();
+                    let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
+                    // The series-metadata modality is also a fine hint for the
+                    // streaming-build path; the worker will also send a
+                    // SeriesViewerModality message but seeding here avoids the
+                    // race when the build kicks off before the message lands.
+                    if !modality.is_empty() {
+                        mpr_viewer.pending.modality = Some(modality.clone());
+                    }
 
                     self.instance_tabs.push(ViewerTab {
                         label: tab_label,
@@ -451,6 +466,73 @@ impl DicomBrowserApp {
                         ctx.request_repaint();
                     });
                 }
+                TreeAction::OpenInstanceAttributesByUid {
+                    pi: _pi,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    modality,
+                } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
+                        continue;
+                    }
+
+                    let diff_label = {
+                        let tail_start = sop_uid.len().saturating_sub(8);
+                        format!("{} …{}", modality, &sop_uid[tail_start..])
+                    };
+
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: format!("{} attrs", modality),
+                        content: TabContent::Attribute {
+                            sop_uid: sop_uid.clone(),
+                            path: std::path::PathBuf::new(),
+                            diff_source: DiffSource::Remote(DiffSelection {
+                                study_uid: study_uid.clone(),
+                                series_uid: series_uid.clone(),
+                                sop_uid: sop_uid.clone(),
+                                sop_class_uid: sop_class_uid.clone(),
+                                label: diff_label,
+                            }),
+                            specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                            viewer: Box::new(AttributeEditorDialog::default()),
+                            loading: true,
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
+
+                    let tx      = self.task_tx.clone();
+                    let ctx     = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let series_desc = modality.clone();
+                    std::thread::spawn(move || {
+                        let result = backend.get_instance_object(
+                            &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                        );
+                        let _ = tx.send(TaskResult::InstanceFileReady {
+                            series_desc,
+                            inst_num: String::new(),
+                            tab_idx,
+                            result,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
                 TreeAction::ViewRtData { pi, si } => {
                     let Some(backend) = self.backend.as_ref() else {
                         self.status = "No active backend".to_owned();
@@ -673,11 +755,7 @@ impl DicomBrowserApp {
         }
 
         let patient = &self.patients[pi];
-        let mut viewer = MprViewer::new(128.0, 256.0);
-        viewer.patient_name = patient.patient_name.clone();
-        viewer.patient_id   = patient.patient_id.clone();
-        viewer.birth_date   = patient.birth_date.clone();
-        viewer.sex          = patient.sex.clone();
+        let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
@@ -731,11 +809,7 @@ impl DicomBrowserApp {
         }
 
         let patient = &self.patients[pi];
-        let mut viewer = MprViewer::new(0.0, 1.0);
-        viewer.patient_name = patient.patient_name.clone();
-        viewer.patient_id   = patient.patient_id.clone();
-        viewer.birth_date   = patient.birth_date.clone();
-        viewer.sex          = patient.sex.clone();
+        let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
@@ -1015,11 +1089,7 @@ impl DicomBrowserApp {
         }
 
         let tab_idx = self.instance_tabs.len();
-        let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-        mpr_viewer.patient_name = patient.patient_name.clone();
-        mpr_viewer.patient_id = patient.patient_id.clone();
-        mpr_viewer.birth_date = patient.birth_date.clone();
-        mpr_viewer.sex = patient.sex.clone();
+        let mpr_viewer = MprViewer::new(patient_info_of(patient));
 
         self.instance_tabs.push(ViewerTab {
             label: "REG".to_owned(),

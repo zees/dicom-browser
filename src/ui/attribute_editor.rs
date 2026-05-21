@@ -657,6 +657,7 @@ impl AttributeEditorDialog {
                     let instance_sop_class_uid = prim_val(tree_ref, 0x0008, 0x0016);
                     let rows = collect_visible_rows(tree_ref, 0);
                     let row_count = rows.len();
+                    let search_query = self.search_text.to_lowercase();
 
                     // Cap the scroll area's visible width to the allocated panel width so
                     // its min_rect never exceeds what was given to us — prevents resizable
@@ -771,10 +772,7 @@ impl AttributeEditorDialog {
                                                     } else {
                                                         ui.add_space(18.0);
                                                     }
-                                                    let tag_label = RichText::new(&tag_str)
-                                                        .small()
-                                                        .monospace();
-                                                    ui.label(tag_label);
+                                                    highlighted_label(ui, &tag_str, &search_query);
                                                 });
                                             });
 
@@ -791,11 +789,7 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
-                                                ui.label(
-                                                    RichText::new(&node.keyword)
-                                                        .small()
-                                                        .monospace(),
-                                                );
+                                                highlighted_label(ui, &node.keyword, &search_query);
                                             });
 
                                             // VM column
@@ -811,7 +805,7 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
-                                                ui.label(RichText::new(&vm_str).small().monospace());
+                                                highlighted_label(ui, &vm_str, &search_query);
                                             });
 
                                             // VR column
@@ -827,7 +821,7 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
-                                                ui.label(RichText::new(&vr_str).small().monospace());
+                                                highlighted_label(ui, &vr_str, &search_query);
                                             });
 
                                             // Value column
@@ -843,7 +837,7 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
-                                                ui.label(RichText::new(&val_str).small().monospace());
+                                                highlighted_label(ui, &val_str, &search_query);
                                             });
 
                                             // Open detail dialog after all columns are rendered
@@ -1872,6 +1866,62 @@ fn parse_tag(s: &str) -> Result<dicom_core::Tag, String> {
 // ---------------------------------------------------------------------------
 // Search helpers
 // ---------------------------------------------------------------------------
+
+/// Render a small monospace label, highlighting case-insensitive occurrences
+/// of `query` in `text`. Falls back to a plain label when `query` is empty,
+/// doesn't match, or lowercasing changes byte length (non-ASCII text).
+fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str) {
+    let lower = text.to_lowercase();
+    let can_highlight = !query.is_empty()
+        && lower.len() == text.len()
+        && lower.contains(query);
+    if !can_highlight {
+        ui.label(RichText::new(text).small().monospace());
+        return;
+    }
+
+    let style = ui.style();
+    // Match `RichText::new(...).small().monospace()` used elsewhere in the table:
+    // in egui 0.34 the trailing `.monospace()` overrides the text_style to
+    // `Monospace`, so the effective size is `TextStyle::Monospace`, not `Small`.
+    let font_id = egui::TextStyle::Monospace.resolve(style);
+    let text_color = style.visuals.text_color();
+    let highlight_bg = if style.visuals.dark_mode {
+        Color32::from_rgb(150, 120, 30)
+    } else {
+        Color32::from_rgb(255, 230, 100)
+    };
+
+    let normal_fmt = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: text_color,
+        ..Default::default()
+    };
+    let highlight_fmt = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: Color32::BLACK,
+        background: highlight_bg,
+        ..Default::default()
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    let mut cursor = 0;
+    let qlen = query.len();
+    while let Some(pos) = lower[cursor..].find(query) {
+        let m_start = cursor + pos;
+        let m_end = m_start + qlen;
+        if m_start > cursor {
+            job.append(&text[cursor..m_start], 0.0, normal_fmt.clone());
+        }
+        job.append(&text[m_start..m_end], 0.0, highlight_fmt.clone());
+        cursor = m_end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, normal_fmt.clone());
+    }
+
+    ui.label(job);
+}
 
 /// Collect all rows in the tree regardless of `expanded` state.
 fn collect_all_rows(nodes: &[AttrNode], depth: usize) -> Vec<(&AttrNode, usize)> {

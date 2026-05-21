@@ -154,6 +154,13 @@ impl DicomBrowserApp {
         preload_file: Option<&str>,
         startup_input: Option<&str>,
     ) -> Self {
+        // Register the GPU resources used by the 3D info pane. Needs the wgpu
+        // render state, which is only present because we asked eframe for the
+        // wgpu renderer in main.rs.
+        if let Some(render_state) = cc.wgpu_render_state.as_ref() {
+            crate::ui::mpr_viewer::three_d_ensure_renderer(render_state);
+        }
+
         let cfg = Config::load_or_default();
         let last_address = cfg.last_address().unwrap_or("").to_owned();
         let send_destinations = cfg.send_destinations.clone();
@@ -535,6 +542,8 @@ impl eframe::App for DicomBrowserApp {
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
+            s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
+            s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
             let image_interp_changed = self.settings_dialog.image_interpolation_changed();
             if let Err(e) = s.save() {
                 self.status = format!("Failed to save settings: {e}");
@@ -568,6 +577,22 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Show contour vertices set to {}", s.show_contour_vertices);
+            }
+            if self.settings_dialog.iso_smoothing_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_iso_smoothing(s.iso_smoothing);
+                    }
+                }
+                log::info!("3D iso-surface smoothing set to {:?}", s.iso_smoothing);
+            }
+            if self.settings_dialog.show_bone_surface_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_show_bone_surface(s.show_bone_surface);
+                    }
+                }
+                log::info!("3D bone surface display set to {}", s.show_bone_surface);
             }
         }
 
@@ -942,7 +967,7 @@ impl DicomBrowserApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.recent_items_search)
                             .desired_width(f32::INFINITY)
-                            .hint_text("File name, patient, ID, modality"),
+                            .hint_text("File name, path, patient, ID, modality, UID"),
                     );
                 });
                 ui.add_space(8.0);
@@ -981,15 +1006,24 @@ impl DicomBrowserApp {
                         for item in &items {
                             let selected = self.recent_items_selected.as_deref() == Some(item.locator.as_str());
                             ui.group(|ui| {
-                                let response = ui
-                                    .selectable_label(selected, &item.display_name)
-                                    .on_hover_text(item.details());
-                                if response.clicked() {
-                                    self.recent_items_selected = Some(item.locator.clone());
-                                }
-                                if response.double_clicked() && item.exists() {
-                                    selected_item = Some(item.clone());
-                                }
+                                ui.horizontal(|ui| {
+                                    let response = ui
+                                        .selectable_label(selected, &item.display_name)
+                                        .on_hover_text(item.details());
+                                    if response.clicked() {
+                                        self.recent_items_selected = Some(item.locator.clone());
+                                    }
+                                    if response.double_clicked() && item.exists() {
+                                        selected_item = Some(item.clone());
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(item.opened_at_label())
+                                                .small()
+                                                .color(Color32::from_gray(160)),
+                                        );
+                                    });
+                                });
                                 if !item.subtitle().is_empty() {
                                     ui.label(RichText::new(item.subtitle()).small().color(Color32::from_gray(180)));
                                 }

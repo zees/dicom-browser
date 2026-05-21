@@ -1,6 +1,6 @@
 use egui::{ComboBox, Grid};
 
-use crate::config::{AppSettings, ContourDisplay, ImageInterpolation, LogLevel};
+use crate::config::{AppSettings, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, LogLevel};
 
 pub struct SettingsDialog {
     pub open: bool,
@@ -8,11 +8,15 @@ pub struct SettingsDialog {
     image_interpolation: ImageInterpolation,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
+    iso_smoothing: IsoSurfaceSmoothing,
+    show_bone_surface: bool,
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
     contour_display_changed: bool,
     show_contour_vertices_changed: bool,
+    iso_smoothing_changed: bool,
+    show_bone_surface_changed: bool,
 }
 
 impl Default for SettingsDialog {
@@ -23,11 +27,15 @@ impl Default for SettingsDialog {
             image_interpolation: ImageInterpolation::Linear,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
+            iso_smoothing: IsoSurfaceSmoothing::default(),
+            show_bone_surface: true,
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
             contour_display_changed: false,
             show_contour_vertices_changed: false,
+            iso_smoothing_changed: false,
+            show_bone_surface_changed: false,
         }
     }
 }
@@ -38,11 +46,15 @@ impl SettingsDialog {
         self.image_interpolation = s.image_interpolation;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
+        self.iso_smoothing = s.iso_smoothing;
+        self.show_bone_surface = s.show_bone_surface;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.image_interpolation_changed = false;
         self.contour_display_changed = false;
         self.show_contour_vertices_changed = false;
+        self.iso_smoothing_changed = false;
+        self.show_bone_surface_changed = false;
         self.open = true;
     }
 
@@ -157,6 +169,37 @@ impl SettingsDialog {
                             self.show_contour_vertices_changed = true;
                         }
                         ui.end_row();
+
+                        ui.label("3D surface smoothing:");
+                        let before = self.iso_smoothing;
+                        ComboBox::from_id_salt("iso_smoothing_combo")
+                            .selected_text(self.iso_smoothing.label())
+                            .show_ui(ui, |ui| {
+                                for v in [
+                                    IsoSurfaceSmoothing::Coarse,
+                                    IsoSurfaceSmoothing::Medium,
+                                    IsoSurfaceSmoothing::Smooth,
+                                ] {
+                                    ui.selectable_value(&mut self.iso_smoothing, v, v.label());
+                                }
+                            });
+                        if self.iso_smoothing != before {
+                            self.dirty = true;
+                            self.iso_smoothing_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("3D bone surface:");
+                        let before = self.show_bone_surface;
+                        ui.checkbox(
+                            &mut self.show_bone_surface,
+                            "Show bone iso-surface (CT only)",
+                        );
+                        if self.show_bone_surface != before {
+                            self.dirty = true;
+                            self.show_bone_surface_changed = true;
+                        }
+                        ui.end_row();
                     });
 
                 ui.add_space(4.0);
@@ -228,5 +271,21 @@ impl SettingsDialog {
 
     pub fn show_contour_vertices_changed(&self) -> bool {
         self.show_contour_vertices_changed
+    }
+
+    pub fn applied_iso_smoothing(&self) -> IsoSurfaceSmoothing {
+        self.iso_smoothing
+    }
+
+    pub fn iso_smoothing_changed(&self) -> bool {
+        self.iso_smoothing_changed
+    }
+
+    pub fn applied_show_bone_surface(&self) -> bool {
+        self.show_bone_surface
+    }
+
+    pub fn show_bone_surface_changed(&self) -> bool {
+        self.show_bone_surface_changed
     }
 }

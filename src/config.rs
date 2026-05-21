@@ -170,6 +170,39 @@ impl ContourDisplay {
     }
 }
 
+/// How aggressively the 3D pane pre-blurs the CT volume before extracting
+/// skin/bone iso-surfaces. Higher = smoother mesh, slightly less detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoSurfaceSmoothing {
+    /// No pre-blur — bumpiest, most detail.
+    Coarse,
+    /// One pass of a 3×3×3 box blur (default).
+    #[default]
+    Medium,
+    /// Two box-blur passes — smoothest, loses fine surface detail.
+    Smooth,
+}
+
+impl IsoSurfaceSmoothing {
+    pub fn label(self) -> &'static str {
+        match self {
+            IsoSurfaceSmoothing::Coarse => "Coarse (no smoothing)",
+            IsoSurfaceSmoothing::Medium => "Medium",
+            IsoSurfaceSmoothing::Smooth => "Smooth",
+        }
+    }
+
+    /// Number of 3×3×3 box-blur passes to apply to the HU volume.
+    pub fn blur_passes(self) -> u32 {
+        match self {
+            IsoSurfaceSmoothing::Coarse => 0,
+            IsoSurfaceSmoothing::Medium => 1,
+            IsoSurfaceSmoothing::Smooth => 2,
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -527,7 +560,7 @@ impl Config {
 // AppSettings (app-wide settings → settings.toml)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub log_level: LogLevel,
@@ -540,6 +573,31 @@ pub struct AppSettings {
     /// shows its patient-mm coordinates.
     #[serde(default)]
     pub show_contour_vertices: bool,
+    /// How heavily the 3D pane smooths the skin/bone iso-surfaces.
+    #[serde(default)]
+    pub iso_smoothing: IsoSurfaceSmoothing,
+    /// Whether to draw the bone iso-surface in the 3D pane for CT volumes.
+    /// Defaults to `true`; turning it off shows only the translucent skin
+    /// envelope and is handy for getting an unobstructed view of RT
+    /// structures inside the body. Non-CT volumes never render a bone
+    /// surface, so this toggle is a no-op for them.
+    #[serde(default = "default_show_bone_surface")]
+    pub show_bone_surface: bool,
+}
+
+fn default_show_bone_surface() -> bool { true }
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            log_level: LogLevel::default(),
+            image_interpolation: ImageInterpolation::default(),
+            contour_display: ContourDisplay::default(),
+            show_contour_vertices: false,
+            iso_smoothing: IsoSurfaceSmoothing::default(),
+            show_bone_surface: default_show_bone_surface(),
+        }
+    }
 }
 
 impl AppSettings {
