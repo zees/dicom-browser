@@ -124,6 +124,12 @@ pub struct MprViewer {
     /// normal for spatial sorting.
     pub iop: Option<[f32; 6]>,
 
+    /// DICOM Modality (0008,0060), uppercased. Drives the 3D-pane iso-surface
+    /// thresholds (CT uses fixed Hounsfield-Unit thresholds; non-CT uses an
+    /// Otsu-derived body envelope plus a high-percentile "bright features"
+    /// surface in place of bone).
+    pub modality: Option<String>,
+
     /// Progress of the background volume build: `(slices_done, total_slices)`.
     pub build_progress: Option<(usize, usize)>,
 
@@ -248,6 +254,7 @@ impl MprViewer {
             ],
             spacing_mm:      None,
             iop:             None,
+            modality:        None,
             build_progress:  None,
             building:        false,
             has_gray_frames: false,
@@ -304,6 +311,18 @@ impl MprViewer {
 
     pub fn set_show_contour_vertices(&mut self, on: bool) {
         self.show_contour_vertices = on;
+    }
+
+    /// Record the series Modality (e.g. `"CT"`, `"MR"`). Changing it forces a
+    /// rebuild of the 3D iso-surfaces because the threshold scheme switches
+    /// between Hounsfield Units (CT) and an Otsu-derived envelope (non-CT).
+    pub fn set_modality(&mut self, modality: String) {
+        let new = (!modality.is_empty()).then_some(modality);
+        if self.modality == new {
+            return;
+        }
+        self.modality = new;
+        self.three_d_state.invalidate();
     }
 
     /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh

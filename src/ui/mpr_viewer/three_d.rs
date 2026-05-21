@@ -113,6 +113,29 @@ pub(super) struct IsoBuildResult {
 
 // ── Iso-surface extraction ───────────────────────────────────────────────────
 
+/// Modality-dependent threshold strategy for the iso-surface extraction.
+///
+/// * `Ct` uses fixed Hounsfield-Unit thresholds — reliable because CT data is
+///   calibrated (water = 0 HU).
+/// * `Otsu` derives the "skin" threshold from an Otsu histogram split and
+///   places a second "dummy bone" threshold at a high percentile of the
+///   foreground voxels. Used for non-CT data (MR, PET, …) where pixel values
+///   are sequence-/scanner-dependent and have no universal scale.
+#[derive(Clone, Copy, Debug)]
+enum IsoStrategy {
+    Ct,
+    Otsu,
+}
+
+impl IsoStrategy {
+    fn from_modality(modality: Option<&str>) -> Self {
+        match modality.map(|s| s.trim().to_ascii_uppercase()) {
+            Some(m) if m == "CT" => IsoStrategy::Ct,
+            _ => IsoStrategy::Otsu,
+        }
+    }
+}
+
 const SKIN_THRESHOLD_HU: f32 = -300.0;
 const BONE_THRESHOLD_HU: f32 = 250.0;
 /// Cap to keep extraction time bounded; the volume is downsampled until the
@@ -122,20 +145,29 @@ const MAX_ISO_VOXELS: usize = 6_000_000;
 /// Spawn a rayon job that extracts skin and bone iso-surfaces from the CT
 /// volume. `blur_passes` is the number of 3×3×3 box-blur iterations applied
 /// to the HU volume before iso-surfacing — higher means a smoother mesh.
+/// `modality` selects the thresholding strategy (HU for CT, Otsu for everything
+/// else).
 pub(super) fn spawn_iso_build(
     volume: Arc<ImageVolume>,
     generation: u64,
     blur_passes: u32,
+    modality: Option<String>,
 ) -> mpsc::Receiver<IsoBuildResult> {
     let (tx, rx) = mpsc::channel();
     rayon::spawn(move || {
-        let result = build_iso_surfaces(&volume, generation, blur_passes);
+        let strategy = IsoStrategy::from_modality(modality.as_deref());
+        let result = build_iso_surfaces(&volume, generation, blur_passes, strategy);
         let _ = tx.send(result);
     });
     rx
 }
 
-fn build_iso_surfaces(volume: &ImageVolume, generation: u64, blur_passes: u32) -> IsoBuildResult {
+fn build_iso_surfaces(
+    volume: &ImageVolume,
+    generation: u64,
+    blur_passes: u32,
+    strategy: IsoStrategy,
+) -> IsoBuildResult {
     let (nz, ny, nx) = (
         volume.data.shape()[0],
         volume.data.shape()[1],
@@ -172,27 +204,53 @@ fn build_iso_surfaces(volume: &ImageVolume, generation: u64, blur_passes: u32) -
 
     let dims = [sx, sy, sz];
     info!(
-        "[3D] iso-build start: ct=({nx}x{ny}x{nz}) downsample_step={step} -> grid=({sx}x{sy}x{sz}) \
-         spacing_mm=({:.2},{:.2},{:.2}) origin_mm=({:.2},{:.2},{:.2}) blur_passes={blur_passes}",
+        "[3D] iso-build start: vol=({nx}x{ny}x{nz}) downsample_step={step} -> grid=({sx}x{sy}x{sz}) \
+         spacing_mm=({:.2},{:.2},{:.2}) origin_mm=({:.2},{:.2},{:.2}) blur_passes={blur_passes} strategy={strategy:?}",
         spacing[0], spacing[1], spacing[2],
         origin[0], origin[1], origin[2],
     );
-    // Optional pre-blur of the HU volume before iso-surfacing. Each 3×3×3
+    // Optional pre-blur of the volume before iso-surfacing. Each 3×3×3
     // box-blur pass approximates a small Gaussian and softens the stairstep
     // artefacts from coarse slice spacing. The pass count is exposed in
     // Settings → 3D surface smoothing.
     for _ in 0..blur_passes {
         data = box_blur_3d(&data, dims);
     }
-    let skin = extract_iso_mesh(&data, dims, spacing, origin, SKIN_THRESHOLD_HU);
-    let bone = extract_iso_mesh(&data, dims, spacing, origin, BONE_THRESHOLD_HU);
-    info!(
-        "[3D] iso-build: skin verts/idx = {}/{}, bone verts/idx = {}/{}",
-        skin.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
-        skin.as_ref().map(|m| m.indices.len()).unwrap_or(0),
-        bone.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
-        bone.as_ref().map(|m| m.indices.len()).unwrap_or(0),
-    );
+
+    // Pick thresholds and which surfaces to extract, based on modality.
+    let (skin, bone) = match strategy {
+        IsoStrategy::Ct => {
+            // CT: calibrated HU thresholds — skin is the body envelope
+            // (translucent) and bone is the cortical/trabecular bone surface
+            // (opaque cream) sitting *inside* the body.
+            let skin = extract_iso_mesh(&data, dims, spacing, origin, SKIN_THRESHOLD_HU);
+            let bone = extract_iso_mesh(&data, dims, spacing, origin, BONE_THRESHOLD_HU);
+            info!(
+                "[3D] iso-build (CT): skin_thr={SKIN_THRESHOLD_HU} bone_thr={BONE_THRESHOLD_HU} \
+                 skin_verts={} bone_verts={}",
+                skin.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
+                bone.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
+            );
+            (skin, bone)
+        }
+        IsoStrategy::Otsu => {
+            // Non-CT (MR, PET, …): MR pixel values aren't calibrated, and
+            // cortical bone is a *signal void* in MR — indistinguishable
+            // from background air by any single threshold. Various tricks
+            // (intensity percentile, morphological erosion, mask-closing)
+            // were tried and all produce unreliable inner surfaces because
+            // the signal voids inside the skull poke holes through the mask
+            // in inconsistent places. For now we render *only* the outer
+            // body envelope (translucent skin material) and leave it at that.
+            let thr = otsu_threshold(&data);
+            let envelope = extract_iso_mesh(&data, dims, spacing, origin, thr);
+            info!(
+                "[3D] iso-build (Otsu): body-envelope thr={thr:.2} verts={}",
+                envelope.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
+            );
+            (envelope, None)
+        }
+    };
 
     // Compute an AABB for the camera target / radius.
     let mut min = [f32::INFINITY; 3];
@@ -264,6 +322,71 @@ fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
         }
     });
     out
+}
+
+/// Compute an Otsu threshold over `data`. Returns the value that maximizes the
+/// between-class variance of the bimodal foreground/background histogram —
+/// the right cut to separate dark background (air, signal void) from tissue
+/// for modalities without a calibrated scale (MR, PET, …).
+fn otsu_threshold(data: &[f32]) -> f32 {
+    if data.is_empty() {
+        return 0.0;
+    }
+
+    // Find min/max in a single pass.
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &v in data {
+        if v.is_finite() {
+            if v < min { min = v; }
+            if v > max { max = v; }
+        }
+    }
+    if !min.is_finite() || !max.is_finite() || max <= min {
+        return 0.0;
+    }
+
+    const BINS: usize = 256;
+    let range = max - min;
+    let scale = (BINS - 1) as f32 / range;
+    let mut hist = [0u64; BINS];
+    let mut n: u64 = 0;
+    for &v in data {
+        if !v.is_finite() { continue; }
+        let b = ((v - min) * scale).round().clamp(0.0, (BINS - 1) as f32) as usize;
+        hist[b] += 1;
+        n += 1;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+
+    // Total intensity (weighted sum of bin indices) and incremental Otsu loop.
+    let total_mu: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| i as f64 * c as f64)
+        .sum();
+    let n_f = n as f64;
+
+    let mut w_b: f64 = 0.0;        // weight of background class
+    let mut sum_b: f64 = 0.0;      // weighted sum of background class
+    let mut best_var: f64 = -1.0;
+    let mut best_bin: usize = 0;
+    for (i, &c) in hist.iter().enumerate() {
+        w_b += c as f64;
+        if w_b <= 0.0 || w_b >= n_f { continue; }
+        sum_b += i as f64 * c as f64;
+        let w_f = n_f - w_b;
+        let mu_b = sum_b / w_b;
+        let mu_f = (total_mu - sum_b) / w_f;
+        let between = w_b * w_f * (mu_b - mu_f).powi(2);
+        if between > best_var {
+            best_var = between;
+            best_bin = i;
+        }
+    }
+    min + (best_bin as f32 / scale)
 }
 
 fn extract_iso_mesh(

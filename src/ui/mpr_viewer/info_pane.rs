@@ -1591,6 +1591,7 @@ fn render_three_d(
             volume.clone(),
             viewer.three_d_state.generation,
             viewer.iso_smoothing.blur_passes(),
+            viewer.modality.clone(),
         ));
     }
 
@@ -1713,6 +1714,14 @@ fn render_three_d(
     let cb = eframe::egui_wgpu::Callback::new_paint_callback(rect, callback);
     painter.add(cb);
 
+    // ── Patient-orientation labels (always upright, follow the camera) ──────
+    // For each of the six DICOM-LPS axes we project the world-space axis
+    // through the camera basis to find its 2-D screen direction, then place
+    // a label at the corresponding edge of the viewport. Letters are drawn
+    // upright (egui text never rotates); only their *position* rotates with
+    // the camera orbit, matching the convention from the MPR views.
+    draw_three_d_orientation_labels(&painter, rect, viewer.three_d_state.target, camera_pos);
+
     // ── Border on top of the 3D viewport ────────────────────────────────────
     painter.rect_stroke(
         rect,
@@ -1720,6 +1729,96 @@ fn render_three_d(
         Stroke::new(1.0, TAB_STROKE),
         egui::StrokeKind::Outside,
     );
+}
+
+/// Draws the six anatomical orientation labels (L/R/A/P/S/I) around the edge
+/// of the 3D viewport. Their position reflects the current camera rotation,
+/// but the glyphs themselves are always upright.
+fn draw_three_d_orientation_labels(
+    painter: &egui::Painter,
+    rect: Rect,
+    target: [f32; 3],
+    camera_pos: [f32; 3],
+) {
+    // Camera basis (right=s, up=u, forward=f) — matches `build_view_proj`'s
+    // RH look-at construction, with world-up locked to +Z (patient superior).
+    let f = {
+        let v = [
+            target[0] - camera_pos[0],
+            target[1] - camera_pos[1],
+            target[2] - camera_pos[2],
+        ];
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        [v[0] / len, v[1] / len, v[2] / len]
+    };
+    let up_world = [0.0_f32, 0.0, 1.0];
+    let cross = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let normalize = |v: [f32; 3]| -> [f32; 3] {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        [v[0] / len, v[1] / len, v[2] / len]
+    };
+    let s = normalize(cross(f, up_world));   // screen-right axis (world LPS)
+    let u = cross(s, f);                     // screen-up axis (already unit)
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+    // DICOM LPS: +X = patient Left, +Y = Posterior, +Z = Superior.
+    let axes: [(&str, [f32; 3]); 6] = [
+        ("L", [ 1.0, 0.0, 0.0]),
+        ("R", [-1.0, 0.0, 0.0]),
+        ("P", [ 0.0, 1.0, 0.0]),
+        ("A", [ 0.0,-1.0, 0.0]),
+        ("S", [ 0.0, 0.0, 1.0]),
+        ("I", [ 0.0, 0.0,-1.0]),
+    ];
+
+    const INSET: f32 = 14.0;
+    let center = rect.center();
+    let half_w = (rect.width() * 0.5 - INSET).max(0.0);
+    let half_h = (rect.height() * 0.5 - INSET).max(0.0);
+    let font = FontId::proportional(13.0);
+    let color = Color32::from_rgb(255, 220, 0);
+
+    // ── Edge-stick vs. move-inward thresholds ────────────────────────────
+    // `len` is sin(angle-between-axis-and-camera-forward). When the axis is
+    // mostly in the screen plane (len ≥ EDGE_THRESHOLD), the label sticks
+    // to the corresponding viewport edge. Once the angle drops below 45°
+    // (len < cos 45° ≈ 0.707), the label leaves the edge and moves toward
+    // the centre, reflecting the fact that the axis is foreshortened. When
+    // it gets within ~13° of the camera direction (len < HIDE_THRESHOLD)
+    // it disappears entirely — at that point the four labels still on the
+    // edges already convey the orientation, and a near-centre label would
+    // collide with the opposite-axis label.
+    const EDGE_THRESHOLD: f32 = 0.707; // 45°
+    const HIDE_THRESHOLD: f32 = 0.22;  // ~13°
+
+    for (label, axis) in axes {
+        // Screen-space direction: x = axis · right, y = -(axis · up)
+        // (negate because screen y grows downward but `u` is world-up).
+        let sx = dot3(s, axis);
+        let sy = -dot3(u, axis);
+        let len = (sx * sx + sy * sy).sqrt();
+        if len < HIDE_THRESHOLD {
+            continue;
+        }
+        let nx = sx / len;
+        let ny = sy / len;
+        // Distance from centre to the inset rect edge along (nx, ny).
+        let tx = if nx.abs() > 1e-6 { half_w / nx.abs() } else { f32::INFINITY };
+        let ty = if ny.abs() > 1e-6 { half_h / ny.abs() } else { f32::INFINITY };
+        let t_edge = tx.min(ty);
+        // For shallow angles (len < EDGE_THRESHOLD), shrink the radius so
+        // the label drifts inward proportionally to the in-plane axis length.
+        let radius_scale = (len / EDGE_THRESHOLD).min(1.0);
+        let t = t_edge * radius_scale;
+        let pos = Pos2::new(center.x + nx * t, center.y + ny * t);
+        painter.text(pos, Align2::CENTER_CENTER, label, font.clone(), color);
+    }
 }
 
 fn collect_structure_uploads(viewer: &MprViewer) -> Vec<(three_d::SurfaceMesh, Color32)> {

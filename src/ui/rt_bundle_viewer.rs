@@ -201,6 +201,16 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                             .small()
                             .color(GRAY),
                     );
+                    if ui.small_button("Open").clicked() {
+                        actions.push(TreeAction::OpenInstanceAttributesByUid {
+                            pi,
+                            study_uid: plan.study_uid.clone(),
+                            series_uid: plan.series_uid.clone(),
+                            sop_uid: plan.sop_uid.clone(),
+                            sop_class_uid: plan.sop_class_uid.clone(),
+                            modality: "RTPLAN".to_owned(),
+                        });
+                    }
                 });
             }
 
@@ -220,6 +230,16 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                             .small()
                             .color(GRAY),
                     );
+                    if ui.small_button("Open").clicked() {
+                        actions.push(TreeAction::OpenInstanceAttributesByUid {
+                            pi,
+                            study_uid: ss.study_uid.clone(),
+                            series_uid: ss.series_uid.clone(),
+                            sop_uid: ss.sop_uid.clone(),
+                            sop_class_uid: ss.sop_class_uid.clone(),
+                            modality: "RTSTRUCT".to_owned(),
+                        });
+                    }
                 });
             } else if bundle.plan.as_ref().and_then(|p| p.referenced_rtstruct_uid.as_ref()).is_some() {
                 // Plan references a RTSTRUCT that wasn't found.
@@ -269,6 +289,16 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                             .small()
                             .color(GRAY),
                         );
+                        if ui.small_button("Open").clicked() {
+                            actions.push(TreeAction::OpenInstanceAttributesByUid {
+                                pi,
+                                study_uid: dose.study_uid.clone(),
+                                series_uid: dose.series_uid.clone(),
+                                sop_uid: dose.sop_uid.clone(),
+                                sop_class_uid: dose.sop_class_uid.clone(),
+                                modality: "RTDOSE".to_owned(),
+                            });
+                        }
                     });
                 }
             }

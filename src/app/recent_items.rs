@@ -124,6 +124,10 @@ impl RecentItem {
         parts.join(" | ")
     }
 
+    pub fn opened_at_label(&self) -> String {
+        format_opened_at(self.opened_at)
+    }
+
     pub fn details(&self) -> String {
         let mut lines = vec![format!("Locator: {}", self.locator)];
         lines.push(format!("Opened at: {}", format_opened_at(self.opened_at)));
@@ -229,10 +233,16 @@ impl RecentItemsStore {
                         study_instance_uid, series_instance_uid, frame_of_reference_uid, sop_instance_uid, sop_class_uid
                  FROM recent_items
                  WHERE (?1 = '%%'
+                        OR LOWER(locator) LIKE ?1
                         OR LOWER(display_name) LIKE ?1
                         OR LOWER(patient_name) LIKE ?1
                         OR LOWER(patient_id) LIKE ?1
-                        OR LOWER(modality) LIKE ?1)
+                        OR LOWER(modality) LIKE ?1
+                        OR LOWER(study_instance_uid) LIKE ?1
+                        OR LOWER(series_instance_uid) LIKE ?1
+                        OR LOWER(frame_of_reference_uid) LIKE ?1
+                        OR LOWER(sop_instance_uid) LIKE ?1
+                        OR LOWER(sop_class_uid) LIKE ?1)
                  ORDER BY opened_at DESC
                  LIMIT ?2",
             )

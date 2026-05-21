@@ -21,6 +21,8 @@ pub(super) struct InstanceResult {
     pub spacing_mm: Option<(f32, f32, f32)>,
     /// ImageOrientationPatient (0020,0037): six direction cosines.
     pub iop: Option<[f32; 6]>,
+    /// DICOM Modality (0008,0060), uppercased — `"CT"`, `"MR"`, `"PT"`, etc.
+    pub modality: Option<String>,
 }
 
 /// Decode all frames from an in-memory DICOM object.
@@ -196,7 +198,21 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .map(|v| v as f32)
         .unwrap_or(slice_thickness);
 
-    Ok(InstanceResult { instance_number, frames, window, spacing_mm: Some((dz, row_spacing, col_spacing)), iop })
+    let modality = obj
+        .element_opt(Tag(0x0008, 0x0060))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
+        .filter(|s| !s.is_empty());
+
+    Ok(InstanceResult {
+        instance_number,
+        frames,
+        window,
+        spacing_mm: Some((dz, row_spacing, col_spacing)),
+        iop,
+        modality,
+    })
 }
 
 /// Retrieve and decode all frames of a series using a single C-GET association,
@@ -261,11 +277,12 @@ pub(super) fn decode_series_frames(
     let mut wl_sent = false;
     let mut spacing_sent = false;
     let mut iop_sent = false;
+    let mut modality_sent = false;
     let mut retrieved = 0usize;
 
     for result in result_rx {
         match result {
-            Ok(InstanceResult { instance_number, frames, window, spacing_mm, iop }) => {
+            Ok(InstanceResult { instance_number, frames, window, spacing_mm, iop, modality }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_idx,
@@ -296,6 +313,15 @@ pub(super) fn decode_series_frames(
                             let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop: o });
                         }
                         iop_sent = true;
+                    }
+                    if !modality_sent {
+                        if let Some(m) = modality.clone() {
+                            let _ = tx.send(TaskResult::SeriesViewerModality {
+                                tab_idx,
+                                modality: m,
+                            });
+                        }
+                        modality_sent = true;
                     }
                     let _ = tx.send(TaskResult::SeriesViewerFrame {
                         tab_idx,

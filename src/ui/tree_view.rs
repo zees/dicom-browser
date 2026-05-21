@@ -159,6 +159,18 @@ pub enum TreeAction {
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),
+    /// User clicked "Open" on an RT Bundle item – open the raw AttributeEditor
+    /// for that SOP instance, addressed by UIDs rather than tree indices
+    /// (the instance may not be present in the in-memory patient tree).
+    OpenInstanceAttributesByUid {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        /// Modality string used to label the new tab (e.g. "RTPLAN").
+        modality: String,
+    },
     /// User selected "View RT Data" on a Patient or Study node.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
     ViewRtData { pi: usize, si: Option<usize> },

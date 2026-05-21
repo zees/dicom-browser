@@ -83,6 +83,12 @@ impl DicomBrowserApp {
                     mpr_viewer.patient_id   = patient.patient_id.clone();
                     mpr_viewer.birth_date   = patient.birth_date.clone();
                     mpr_viewer.sex          = patient.sex.clone();
+                    // Seed the modality from series metadata so the 3D pane
+                    // can choose CT-vs-non-CT iso-surface thresholds without
+                    // racing the per-instance Modality message.
+                    if !modality.is_empty() {
+                        mpr_viewer.set_modality(modality.clone());
+                    }
 
                     self.instance_tabs.push(ViewerTab {
                         label: tab_label,
@@ -445,6 +451,73 @@ impl DicomBrowserApp {
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num,
+                            tab_idx,
+                            result,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
+                TreeAction::OpenInstanceAttributesByUid {
+                    pi: _pi,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    modality,
+                } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
+                        continue;
+                    }
+
+                    let diff_label = {
+                        let tail_start = sop_uid.len().saturating_sub(8);
+                        format!("{} …{}", modality, &sop_uid[tail_start..])
+                    };
+
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: format!("{} attrs", modality),
+                        content: TabContent::Attribute {
+                            sop_uid: sop_uid.clone(),
+                            path: std::path::PathBuf::new(),
+                            diff_source: DiffSource::Remote(DiffSelection {
+                                study_uid: study_uid.clone(),
+                                series_uid: series_uid.clone(),
+                                sop_uid: sop_uid.clone(),
+                                sop_class_uid: sop_class_uid.clone(),
+                                label: diff_label,
+                            }),
+                            specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                            viewer: Box::new(AttributeEditorDialog::default()),
+                            loading: true,
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
+
+                    let tx      = self.task_tx.clone();
+                    let ctx     = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let series_desc = modality.clone();
+                    std::thread::spawn(move || {
+                        let result = backend.get_instance_object(
+                            &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                        );
+                        let _ = tx.send(TaskResult::InstanceFileReady {
+                            series_desc,
+                            inst_num: String::new(),
                             tab_idx,
                             result,
                         });

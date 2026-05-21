@@ -247,6 +247,13 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::SeriesViewerModality { tab_idx, modality } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.set_modality(modality);
+                        }
+                    }
+                }
                 TaskResult::MprBuildProgress { tab_idx, done, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {

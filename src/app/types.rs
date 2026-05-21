@@ -95,6 +95,13 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         iop:     [f32; 6],
     },
+    /// DICOM Modality (0008,0060) for the series viewer. Used to pick
+    /// modality-specific iso-surface thresholds for the 3D pane (CT uses
+    /// Hounsfield-Unit thresholds; non-CT data uses an Otsu-derived envelope).
+    SeriesViewerModality {
+        tab_idx:  usize,
+        modality: String,
+    },
     /// Slice-by-slice progress while the MPR volume is being assembled.
     MprBuildProgress {
         tab_idx: usize,

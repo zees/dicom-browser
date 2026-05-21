@@ -958,7 +958,7 @@ impl DicomBrowserApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.recent_items_search)
                             .desired_width(f32::INFINITY)
-                            .hint_text("File name, patient, ID, modality"),
+                            .hint_text("File name, path, patient, ID, modality, UID"),
                     );
                 });
                 ui.add_space(8.0);
@@ -997,15 +997,24 @@ impl DicomBrowserApp {
                         for item in &items {
                             let selected = self.recent_items_selected.as_deref() == Some(item.locator.as_str());
                             ui.group(|ui| {
-                                let response = ui
-                                    .selectable_label(selected, &item.display_name)
-                                    .on_hover_text(item.details());
-                                if response.clicked() {
-                                    self.recent_items_selected = Some(item.locator.clone());
-                                }
-                                if response.double_clicked() && item.exists() {
-                                    selected_item = Some(item.clone());
-                                }
+                                ui.horizontal(|ui| {
+                                    let response = ui
+                                        .selectable_label(selected, &item.display_name)
+                                        .on_hover_text(item.details());
+                                    if response.clicked() {
+                                        self.recent_items_selected = Some(item.locator.clone());
+                                    }
+                                    if response.double_clicked() && item.exists() {
+                                        selected_item = Some(item.clone());
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(item.opened_at_label())
+                                                .small()
+                                                .color(Color32::from_gray(160)),
+                                        );
+                                    });
+                                });
                                 if !item.subtitle().is_empty() {
                                     ui.label(RichText::new(item.subtitle()).small().color(Color32::from_gray(180)));
                                 }
