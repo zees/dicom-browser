@@ -2,8 +2,17 @@ use egui::{ComboBox, Grid};
 
 use crate::config::{AppSettings, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, LogLevel};
 
+#[derive(PartialEq)]
+enum Tab {
+    General,
+    Image,
+    Contour,
+    ThreeD,
+}
+
 pub struct SettingsDialog {
     pub open: bool,
+    active_tab: Tab,
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
     contour_display: ContourDisplay,
@@ -17,12 +26,14 @@ pub struct SettingsDialog {
     show_contour_vertices_changed: bool,
     iso_smoothing_changed: bool,
     show_bone_surface_changed: bool,
+    disable_splash: bool,
 }
 
 impl Default for SettingsDialog {
     fn default() -> Self {
         Self {
             open: false,
+            active_tab: Tab::General,
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
             contour_display: ContourDisplay::Smoothed,
@@ -36,12 +47,14 @@ impl Default for SettingsDialog {
             show_contour_vertices_changed: false,
             iso_smoothing_changed: false,
             show_bone_surface_changed: false,
+            disable_splash: false,
         }
     }
 }
 
 impl SettingsDialog {
     pub fn open_with_settings(&mut self, s: &AppSettings) {
+        self.disable_splash = s.disable_splash;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.contour_display = s.contour_display;
@@ -72,145 +85,22 @@ impl SettingsDialog {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_size([380.0, 200.0])
+            .default_size([400.0, 200.0])
             .show(ctx, |ui| {
-                ui.heading("Logging");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.active_tab, Tab::General, "General");
+                    ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
+                    ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
+                    ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
+                });
+                ui.separator();
                 ui.add_space(4.0);
 
-                Grid::new("settings_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Log level:");
-                        let before = self.log_level;
-                        ComboBox::from_id_salt("log_level_combo")
-                            .selected_text(self.log_level.label())
-                            .show_ui(ui, |ui| {
-                                for lvl in [
-                                    LogLevel::Error,
-                                    LogLevel::Warn,
-                                    LogLevel::Info,
-                                    LogLevel::Debug,
-                                    LogLevel::Trace,
-                                ] {
-                                    ui.selectable_value(&mut self.log_level, lvl, lvl.label());
-                                }
-                            });
-                        if self.log_level != before {
-                            self.dirty = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Log folder:");
-                        ui.label(
-                            egui::RichText::new(self.log_dir.to_string_lossy())
-                                .monospace()
-                                .small(),
-                        );
-                        ui.end_row();
-                    });
-
-                ui.add_space(8.0);
-                ui.heading("Display");
-                ui.add_space(4.0);
-
-                Grid::new("display_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Image interpolation:");
-                        let before = self.image_interpolation;
-                        ComboBox::from_id_salt("image_interpolation_combo")
-                            .selected_text(self.image_interpolation.label())
-                            .show_ui(ui, |ui| {
-                                for v in [
-                                    ImageInterpolation::Linear,
-                                    ImageInterpolation::Nearest,
-                                ] {
-                                    ui.selectable_value(&mut self.image_interpolation, v, v.label());
-                                }
-                            });
-                        if self.image_interpolation != before {
-                            self.dirty = true;
-                            self.image_interpolation_changed = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Contour display:");
-                        let before = self.contour_display;
-                        ComboBox::from_id_salt("contour_display_combo")
-                            .selected_text(self.contour_display.label())
-                            .show_ui(ui, |ui| {
-                                for v in [
-                                    ContourDisplay::Smoothed,
-                                    ContourDisplay::Raw,
-                                ] {
-                                    ui.selectable_value(&mut self.contour_display, v, v.label());
-                                }
-                            });
-                        if self.contour_display != before {
-                            self.dirty = true;
-                            self.contour_display_changed = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Contour vertices:");
-                        let before = self.show_contour_vertices;
-                        let raw_active = matches!(self.contour_display, ContourDisplay::Raw);
-                        ui.add_enabled(
-                            raw_active,
-                            egui::Checkbox::new(
-                                &mut self.show_contour_vertices,
-                                "Show dots at recorded points (raw mode only)",
-                            ),
-                        );
-                        if self.show_contour_vertices != before {
-                            self.dirty = true;
-                            self.show_contour_vertices_changed = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("3D surface smoothing:");
-                        let before = self.iso_smoothing;
-                        ComboBox::from_id_salt("iso_smoothing_combo")
-                            .selected_text(self.iso_smoothing.label())
-                            .show_ui(ui, |ui| {
-                                for v in [
-                                    IsoSurfaceSmoothing::Coarse,
-                                    IsoSurfaceSmoothing::Medium,
-                                    IsoSurfaceSmoothing::Smooth,
-                                ] {
-                                    ui.selectable_value(&mut self.iso_smoothing, v, v.label());
-                                }
-                            });
-                        if self.iso_smoothing != before {
-                            self.dirty = true;
-                            self.iso_smoothing_changed = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("3D bone surface:");
-                        let before = self.show_bone_surface;
-                        ui.checkbox(
-                            &mut self.show_bone_surface,
-                            "Show bone iso-surface (CT only)",
-                        );
-                        if self.show_bone_surface != before {
-                            self.dirty = true;
-                            self.show_bone_surface_changed = true;
-                        }
-                        ui.end_row();
-                    });
-
-                ui.add_space(4.0);
-                if ui.button("Open Logs Folder").clicked() {
-                    let _ = std::fs::create_dir_all(&self.log_dir);
-                    #[cfg(target_os = "linux")]
-                    let _ = std::process::Command::new("xdg-open").arg(&self.log_dir).spawn();
-                    #[cfg(target_os = "windows")]
-                    let _ = std::process::Command::new("explorer").arg(&self.log_dir).spawn();
-                    #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("open").arg(&self.log_dir).spawn();
+                match self.active_tab {
+                    Tab::General => self.show_general_tab(ui),
+                    Tab::Image => self.show_image_tab(ui),
+                    Tab::Contour => self.show_contour_tab(ui),
+                    Tab::ThreeD => self.show_3d_tab(ui),
                 }
 
                 ui.add_space(4.0);
@@ -241,6 +131,157 @@ impl SettingsDialog {
 
         self.open = open;
         applied
+    }
+
+    fn show_general_tab(&mut self, ui: &mut egui::Ui) {
+        let before = self.disable_splash;
+        ui.checkbox(&mut self.disable_splash, "Disable splash screen");
+        if self.disable_splash != before {
+            self.dirty = true;
+        }
+
+        ui.add_space(8.0);
+        Grid::new("settings_logging_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Log level:");
+                let before = self.log_level;
+                ComboBox::from_id_salt("log_level_combo")
+                    .selected_text(self.log_level.label())
+                    .show_ui(ui, |ui| {
+                        for lvl in [
+                            LogLevel::Error,
+                            LogLevel::Warn,
+                            LogLevel::Info,
+                            LogLevel::Debug,
+                            LogLevel::Trace,
+                        ] {
+                            ui.selectable_value(&mut self.log_level, lvl, lvl.label());
+                        }
+                    });
+                if self.log_level != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Log folder:");
+                ui.label(
+                    egui::RichText::new(self.log_dir.to_string_lossy())
+                        .monospace()
+                        .small(),
+                );
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        if ui.button("Open Logs Folder").clicked() {
+            let _ = std::fs::create_dir_all(&self.log_dir);
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open").arg(&self.log_dir).spawn();
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("explorer").arg(&self.log_dir).spawn();
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&self.log_dir).spawn();
+        }
+    }
+
+    fn show_image_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_image_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Image interpolation:");
+                let before = self.image_interpolation;
+                ComboBox::from_id_salt("image_interpolation_combo")
+                    .selected_text(self.image_interpolation.label())
+                    .show_ui(ui, |ui| {
+                        for v in [ImageInterpolation::Linear, ImageInterpolation::Nearest] {
+                            ui.selectable_value(&mut self.image_interpolation, v, v.label());
+                        }
+                    });
+                if self.image_interpolation != before {
+                    self.dirty = true;
+                    self.image_interpolation_changed = true;
+                }
+                ui.end_row();
+            });
+    }
+
+    fn show_contour_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_contour_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Contour display:");
+                let before = self.contour_display;
+                ComboBox::from_id_salt("contour_display_combo")
+                    .selected_text(self.contour_display.label())
+                    .show_ui(ui, |ui| {
+                        for v in [ContourDisplay::Smoothed, ContourDisplay::Raw] {
+                            ui.selectable_value(&mut self.contour_display, v, v.label());
+                        }
+                    });
+                if self.contour_display != before {
+                    self.dirty = true;
+                    self.contour_display_changed = true;
+                }
+                ui.end_row();
+
+                ui.label("Contour vertices:");
+                let before = self.show_contour_vertices;
+                let raw_active = matches!(self.contour_display, ContourDisplay::Raw);
+                ui.add_enabled(
+                    raw_active,
+                    egui::Checkbox::new(
+                        &mut self.show_contour_vertices,
+                        "Show dots at recorded points (raw mode only)",
+                    ),
+                );
+                if self.show_contour_vertices != before {
+                    self.dirty = true;
+                    self.show_contour_vertices_changed = true;
+                }
+                ui.end_row();
+            });
+    }
+
+    fn show_3d_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_3d_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Surface smoothing:");
+                let before = self.iso_smoothing;
+                ComboBox::from_id_salt("iso_smoothing_combo")
+                    .selected_text(self.iso_smoothing.label())
+                    .show_ui(ui, |ui| {
+                        for v in [
+                            IsoSurfaceSmoothing::Coarse,
+                            IsoSurfaceSmoothing::Medium,
+                            IsoSurfaceSmoothing::Smooth,
+                        ] {
+                            ui.selectable_value(&mut self.iso_smoothing, v, v.label());
+                        }
+                    });
+                if self.iso_smoothing != before {
+                    self.dirty = true;
+                    self.iso_smoothing_changed = true;
+                }
+                ui.end_row();
+
+                ui.label("Bone surface:");
+                let before = self.show_bone_surface;
+                ui.checkbox(
+                    &mut self.show_bone_surface,
+                    "Show bone iso-surface (CT only)",
+                );
+                if self.show_bone_surface != before {
+                    self.dirty = true;
+                    self.show_bone_surface_changed = true;
+                }
+                ui.end_row();
+            });
     }
 
     pub fn applied_log_level(&self) -> LogLevel {
@@ -287,5 +328,9 @@ impl SettingsDialog {
 
     pub fn show_bone_surface_changed(&self) -> bool {
         self.show_bone_surface_changed
+    }
+
+    pub fn applied_disable_splash(&self) -> bool {
+        self.disable_splash
     }
 }
