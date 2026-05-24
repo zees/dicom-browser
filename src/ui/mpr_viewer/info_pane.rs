@@ -318,6 +318,18 @@ fn draw_dvh_plot(
                 readings.push((*si, frac));
             }
 
+            if viewer.dvh_sort_alphabetical {
+                readings.sort_by(|(si_a, _), (si_b, _)| {
+                    let a = viewer.structures.get(*si_a).map_or("", |s| s.name.as_str());
+                    let b = viewer.structures.get(*si_b).map_or("", |s| s.name.as_str());
+                    a.cmp(b)
+                });
+            } else {
+                readings.sort_by(|(_, fa), (_, fb)| {
+                    fb.partial_cmp(fa).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+
             draw_dvh_hover_tooltip(
                 &painter,
                 hp,
@@ -566,6 +578,9 @@ pub(super) fn show_info_content(
     // Draw the maximize/restore button last so it overlays the pane content
     // (the 3D pane paints a wgpu callback; the button is regular egui shapes
     // and paints in insertion order, i.e. on top).
+    if viewer.active_info_pane == InfoPaneKind::Dvh {
+        draw_dvh_sort_button(viewer, ui, outer_rect);
+    }
     draw_maximize_button(viewer, ui, outer_rect);
 }
 
@@ -574,6 +589,35 @@ fn pane_supports_maximize(kind: InfoPaneKind) -> bool {
         kind,
         InfoPaneKind::ThreeD | InfoPaneKind::Dvh | InfoPaneKind::MlcView,
     )
+}
+
+fn draw_dvh_sort_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {
+    const BTN_H: f32 = 22.0;
+    const BTN_W: f32 = 36.0;
+    const BTN_PAD: f32 = 6.0;
+    const BTN_GAP: f32 = 4.0;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(
+            outer_rect.max.x - BTN_H - BTN_PAD - BTN_GAP - BTN_W,
+            outer_rect.min.y + BTN_PAD,
+        ),
+        Vec2::new(BTN_W, BTN_H),
+    );
+    let (label, tooltip) = if viewer.dvh_sort_alphabetical {
+        ("Vol", "Sort by volume at cursor (largest first)")
+    } else {
+        ("A-Z", "Sort alphabetically by name")
+    };
+    let response = ui.put(
+        btn_rect,
+        egui::Button::new(RichText::new(label).size(10.0).color(TEXT_PRIMARY))
+            .fill(TAB_IDLE_FILL)
+            .stroke(Stroke::new(1.0, TAB_STROKE)),
+    );
+    if response.clicked() {
+        viewer.dvh_sort_alphabetical = !viewer.dvh_sort_alphabetical;
+    }
+    response.on_hover_text(tooltip);
 }
 
 fn draw_maximize_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {

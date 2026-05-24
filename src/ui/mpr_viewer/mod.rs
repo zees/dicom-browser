@@ -208,6 +208,9 @@ pub struct MprViewer {
     dvh_cache: Vec<Option<dvh::Dvh>>,
     /// Set when the DVH cache should be discarded (structures or dose changed).
     dvh_dirty: bool,
+    /// When `true`, the DVH tooltip sorts entries alphabetically by name.
+    /// When `false` (default), sorts by volume fraction at cursor (largest first).
+    dvh_sort_alphabetical: bool,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -310,6 +313,7 @@ impl MprViewer {
             structure_dvh_selection_initialized: false,
             dvh_cache: Vec::new(),
             dvh_dirty: true,
+            dvh_sort_alphabetical: false,
             markers:     Vec::new(),
             patient,
             active_info_pane: InfoPaneKind::Bev,
