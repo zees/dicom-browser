@@ -137,6 +137,9 @@ pub struct DicomBrowserApp {
 
     // Get Updates (FHIR subscription) dialog.
     get_updates_dialog: GetUpdatesDialog,
+
+    // True while an MPR viewer is covering the full window (no panels, no title bar).
+    mpr_fullscreen: bool,
 }
 
 impl DicomBrowserApp {
@@ -243,6 +246,7 @@ impl DicomBrowserApp {
             send_destinations,
             attribute_lookup_dialog: AttributeLookupDialog::default(),
             get_updates_dialog: GetUpdatesDialog::default(),
+            mpr_fullscreen: false,
         };
 
         if let Some(path) = preload_file {
@@ -446,9 +450,25 @@ impl eframe::App for DicomBrowserApp {
         self.handle_os_drop(ui.ctx());
         self.process_background_results(ui);
 
+        // ── Sync MPR fullscreen state from the active viewer ──────────────────
+        // Read what the viewer decided last frame, then update the OS viewport.
+        let viewer_wants_fullscreen = self.instance_tabs.get(self.active_tab)
+            .and_then(|tab| match &tab.content {
+                TabContent::Mpr { viewer, .. } => Some(viewer.app_fullscreen),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if viewer_wants_fullscreen != self.mpr_fullscreen {
+            self.mpr_fullscreen = viewer_wants_fullscreen;
+            ui.ctx().send_viewport_cmd(
+                egui::ViewportCommand::Fullscreen(self.mpr_fullscreen),
+            );
+        }
+
         // ----------------------------------------------------------------
         // Top bar: View menu + optional address bar (shown when browser is on)
         // ----------------------------------------------------------------
+        if !self.mpr_fullscreen {
         egui::Panel::top("top_panel")
             .show_inside(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
@@ -516,6 +536,7 @@ impl eframe::App for DicomBrowserApp {
                     ui.add_space(4.0);
                 }
             });
+        } // end if !self.mpr_fullscreen (top panel)
 
         if self.show_about_dialog {
             let mut about_open = self.show_about_dialog;
@@ -611,6 +632,7 @@ impl eframe::App for DicomBrowserApp {
         self.get_updates_dialog.show(ui.ctx(), &self.address_bar.history);
         self.show_tls_cert_prompt(ui.ctx());
 
+        if !self.mpr_fullscreen {
         // ----------------------------------------------------------------
         // Status bar (bottom)
         // ----------------------------------------------------------------
@@ -711,13 +733,21 @@ impl eframe::App for DicomBrowserApp {
                     }
                 });
         }
+        } // end if !self.mpr_fullscreen (status bar + side panels)
 
         // ----------------------------------------------------------------
         // Central panel: tree view when browser is on; full-width instance
         // viewer when browser is off; otherwise an empty placeholder.
+        // In fullscreen mode: render only the active MPR viewer.
         // ----------------------------------------------------------------
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            if self.show_browser {
+            if self.mpr_fullscreen {
+                if let Some(tab) = self.instance_tabs.get_mut(self.active_tab) {
+                    if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.show(ui);
+                    }
+                }
+            } else if self.show_browser {
                 ui.horizontal(|ui| {
                     ui.heading("Patients / Studies");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -261,6 +261,11 @@ pub struct MprViewer {
     /// currently maximized to cover the whole 2×2 grid. `None` (the default)
     /// means the standard 2×2 layout is showing.
     maximized_quadrant: Option<MaximizedQuadrant>,
+
+    /// When `true` the app should render this viewer full-screen, hiding all
+    /// other panels and the OS title bar. Toggled by the button in the
+    /// lower-right corner of the viewer.
+    pub app_fullscreen: bool,
 }
 
 impl MprViewer {
@@ -327,6 +332,7 @@ impl MprViewer {
             show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
             hovered_structure: None,
             maximized_quadrant: None,
+            app_fullscreen: false,
         }
     }
 
@@ -1604,6 +1610,33 @@ impl MprViewer {
         if dirty.axial    { self.viewports[0].invalidate(); }
         if dirty.coronal  { self.viewports[1].invalidate(); }
         if dirty.sagittal { self.viewports[2].invalidate(); }
+
+        // ── App-level fullscreen toggle (lower-right of the whole viewer) ─────
+        // Added last so it sits on top of everything else in the hit-test order.
+        {
+            const BTN_SIZE: f32 = 22.0;
+            const BTN_PAD:  f32 = 6.0;
+            let btn_rect = egui::Rect::from_min_size(
+                egui::Pos2::new(
+                    avail.max.x - BTN_SIZE - BTN_PAD,
+                    avail.max.y - BTN_SIZE - BTN_PAD,
+                ),
+                egui::Vec2::splat(BTN_SIZE),
+            );
+            let (label, tooltip) = if self.app_fullscreen {
+                ("⊟", "Exit full screen")
+            } else {
+                ("⛶", "Expand viewer to full screen")
+            };
+            let button = egui::Button::new(
+                RichText::new(label).size(14.0).color(Color32::from_rgb(240, 240, 240)),
+            )
+            .fill(Color32::from_rgb(36, 36, 36))
+            .stroke(Stroke::new(1.0, Color32::from_gray(96)));
+            if ui.put(btn_rect, button).on_hover_text(tooltip).clicked() {
+                self.app_fullscreen = !self.app_fullscreen;
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
