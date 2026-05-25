@@ -315,7 +315,7 @@ pub fn show_tree(
                         && selection.series_idx.is_none();
 
                     let stu_open = state.studies_open[pi][si];
-                    ui.indent(format!("pat{pi}"), |ui| {
+                    ui.indent(format!("pat{pi}stu{si}"), |ui| {
                         ui.horizontal(|ui| {
                             let expand_clicked = ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).on_hover_text("Query Series...").clicked();
                             if search_marks.active && search_marks.studies.contains(&(pi, si)) {
@@ -397,7 +397,7 @@ pub fn show_tree(
                         for ri in 0..series_count {
                             let series = &patient.studies[si].series[ri];
                             let series_label = format!(
-                                "🗂 [{}] {} – {} ({} img)",
+                                "📁 [{}] {} – {} ({} img)",
                                 series.modality, series.series_number,
                                 series.series_description, series.instances.len()
                             );
@@ -407,7 +407,7 @@ pub fn show_tree(
                                 && selection.instance_idx.is_none();
 
                             let ser_open = state.series_open[pi][si][ri];
-                            ui.indent(format!("stu{pi}{si}"), |ui| {
+                            ui.indent(format!("stu{pi}{si}ser{ri}"), |ui| {
                                 ui.horizontal(|ui| {
                                     let expand_clicked = ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).on_hover_text("Query Instances...").clicked();
                                     if search_marks.active && search_marks.series.contains(&(pi, si, ri)) {
@@ -508,7 +508,7 @@ pub fn show_tree(
                                     let inst_open = has_ref_backend
                                         && *state.refs_open.get(&key).unwrap_or(&false);
 
-                                    ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
+                                    ui.indent(format!("ser{pi}{si}{ri}inst{ii}"), |ui| {
                                         let resp = ui.horizontal(|ui| {
                                             if has_ref_backend {
                                                 let arrow = if inst_open { "▾" } else { "▸" };
@@ -516,6 +516,8 @@ pub fn show_tree(
                                                     let open = state.refs_open.entry(key).or_insert(false);
                                                     *open = !*open;
                                                 }
+                                            } else {
+                                                ui.add_space(ui.spacing().interact_size.x);
                                             }
                                             if search_marks.active && search_marks.instances.contains(&(pi, si, ri, ii)) {
                                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
