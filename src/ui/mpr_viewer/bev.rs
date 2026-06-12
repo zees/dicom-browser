@@ -222,7 +222,7 @@ pub(super) fn render_beam_plane_slice(
     }
 }
 
-fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
+pub(super) fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
     let gantry = gantry_deg.to_radians();
     let couch = couch_deg.to_radians();
     normalize3([

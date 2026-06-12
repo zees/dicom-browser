@@ -21,7 +21,7 @@ pub(super) enum Plane {
     Sagittal,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum InfoPaneKind {
     RoiTable,
     DoseWash,
@@ -207,4 +207,47 @@ pub(super) enum StructureBuildMsg {
     Done {
         generation: u64,
     },
+}
+
+// ---------------------------------------------------------------------------
+// Public types used by callers of MprViewer
+// ---------------------------------------------------------------------------
+
+/// Distinguishes user-placed markers from plan-derived isocenter markers.
+#[derive(Clone)]
+pub enum MarkerKind {
+    UserDefined,
+    /// 1-based isocenter index (plan may have more than one unique isocenter).
+    Isocenter(usize),
+}
+
+/// Patient demographics shown in the MPR info pane.
+#[derive(Clone, Debug, Default)]
+pub struct PatientInfo {
+    pub name: String,
+    pub id: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
+}
+
+/// Per-volume metadata staged during the streaming-build phase.
+#[derive(Clone, Debug, Default)]
+pub struct PendingVolumeMeta {
+    pub spacing_mm: Option<(f32, f32, f32)>,
+    pub iop: Option<[f32; 6]>,
+    pub modality: Option<String>,
+}
+
+/// A point marker — either placed by the user via double-click or derived from
+/// an RT plan isocenter. Coordinates are in millimetres in voxel space.
+#[derive(Clone)]
+pub struct PointMarker {
+    pub x_mm:    f32,
+    pub y_mm:    f32,
+    pub z_mm:    f32,
+    pub hu:      f32,
+    /// Dose value sampled from the first visible overlay at click time, if present.
+    pub dose_gy: Option<f32>,
+    pub kind:    MarkerKind,
 }

@@ -131,6 +131,7 @@ fn main() -> eframe::Result<()> {
                     ipc_rx,
                     Some(path),
                     None,
+                    true,
                 )))
             } else if let Some((left, right)) = startup_diff_files.as_ref() {
                 let mut app = app::DicomBrowserApp::new_with_options(
@@ -140,6 +141,7 @@ fn main() -> eframe::Result<()> {
                     ipc_rx,
                     None,
                     None,
+                    true,
                 );
                 app.open_startup_local_diff_files(left.clone().into(), right.clone().into());
                 Ok(Box::new(app))
@@ -151,6 +153,7 @@ fn main() -> eframe::Result<()> {
                     ipc_rx,
                     None,
                     startup_input.as_deref(),
+                    true,
                 )))
             } else {
                 Ok(Box::new(app::DicomBrowserApp::new(cc, ipc_rx)))
