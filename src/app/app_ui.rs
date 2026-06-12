@@ -378,6 +378,16 @@ impl eframe::App for DicomBrowserApp {
         self.get_updates_dialog.show(ui.ctx(), &self.address_bar.history);
         self.show_tls_cert_prompt(ui.ctx());
 
+        if let Some(action) = self.extract_data_dialog.show(ui.ctx()) {
+            use crate::ui::extract_data_dialog::ExtractDialogAction;
+            match action {
+                ExtractDialogAction::Extract { scope, tags, context_label } => {
+                    self.start_extract_data(scope, tags, context_label, ui.ctx());
+                }
+            }
+        }
+        self.extract_data_results.show(ui.ctx());
+
         if !self.mpr_fullscreen {
         // ----------------------------------------------------------------
         // Status bar (bottom)
@@ -615,5 +625,59 @@ impl eframe::App for DicomBrowserApp {
                 self.start_trans_move(req, &ctx);
             }
         }
+    }
+}
+
+impl DicomBrowserApp {
+    fn start_extract_data(
+        &mut self,
+        scope: crate::ui::extract_data_dialog::ExtractionScope,
+        tags: Vec<crate::ui::extract_data_dialog::SelectedTag>,
+        context_label: String,
+        ctx: &egui::Context,
+    ) {
+        use std::sync::Arc;
+        use crate::ui::extract_data_dialog::ExtractionScope;
+        use crate::app::extract_data_worker::{ScopeRequest, parse_tag_string, run_extraction};
+
+        let Some(backend) = self.backend.as_ref() else {
+            self.status = "Extract Data: no active backend.".to_owned();
+            return;
+        };
+
+        let parsed_tags: Vec<Option<dicom_core::Tag>> = tags
+            .iter()
+            .map(|t| parse_tag_string(&t.tag))
+            .collect();
+
+        let scope_req = match scope {
+            ExtractionScope::Study { pi, si } => ScopeRequest::Study {
+                study_uid: self.patients[pi].studies[si].study_instance_uid.clone(),
+            },
+            ExtractionScope::Series { pi, si, ri } => {
+                let study = &self.patients[pi].studies[si];
+                ScopeRequest::Series {
+                    study_uid: study.study_instance_uid.clone(),
+                    series_uid: study.series[ri].series_instance_uid.clone(),
+                }
+            }
+        };
+
+        let tag_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
+        let tag_strings: Vec<String> = tags.iter().map(|t| t.tag.clone()).collect();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.extract_data_results.open_with_receiver(
+            format!("Extracted Data – {context_label}"),
+            tag_names,
+            tag_strings,
+            rx,
+        );
+
+        let backend = Arc::clone(backend);
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            run_extraction(backend, scope_req, parsed_tags, tx, ctx_clone);
+        });
     }
 }

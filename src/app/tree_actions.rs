@@ -644,6 +644,28 @@ impl DicomBrowserApp {
                 TreeAction::CreateFileLocator { pi, si, ri, ii } => {
                     self.create_file_locator(pi, si, ri, ii, ui.ctx());
                 }
+                TreeAction::ExtractDataStudy { pi, si } => {
+                    let study = &self.patients[pi].studies[si];
+                    let label = format!(
+                        "{} – {}",
+                        study.study_date, study.study_description
+                    );
+                    self.extract_data_dialog.open(
+                        crate::ui::extract_data_dialog::ExtractionScope::Study { pi, si },
+                        label,
+                    );
+                }
+                TreeAction::ExtractDataSeries { pi, si, ri } => {
+                    let series = &self.patients[pi].studies[si].series[ri];
+                    let label = format!(
+                        "{} [{}] {}",
+                        series.modality, series.series_number, series.series_description
+                    );
+                    self.extract_data_dialog.open(
+                        crate::ui::extract_data_dialog::ExtractionScope::Series { pi, si, ri },
+                        label,
+                    );
+                }
             }
         }
     }
