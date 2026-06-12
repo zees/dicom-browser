@@ -14,7 +14,8 @@ const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
 const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
 const TAG_BEAM_DESCRIPTION: Tag = Tag(0x300A, 0x00C3);
-const TAG_TREATMENT_MACHINE_NAME: Tag = Tag(0x300A, 0x00B2);
+const TAG_TREATMENT_MACHINE_NAME: Tag   = Tag(0x300A, 0x00B2);
+const TAG_TREATMENT_DELIVERY_TYPE: Tag  = Tag(0x300A, 0x00CE);
 const TAG_SOURCE_AXIS_DISTANCE: Tag = Tag(0x300A, 0x00B4);
 const TAG_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x00B6);
 const TAG_RT_BEAM_LIMITING_DEVICE_TYPE: Tag = Tag(0x300A, 0x00B8);
@@ -25,6 +26,7 @@ const TAG_CONTROL_POINT_INDEX: Tag = Tag(0x300A, 0x0112);
 const TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ: Tag = Tag(0x300A, 0x011A);
 const TAG_LEAF_JAW_POSITIONS: Tag = Tag(0x300A, 0x011C);
 const TAG_GANTRY_ANGLE: Tag = Tag(0x300A, 0x011E);
+const TAG_GANTRY_ROTATION_DIRECTION: Tag = Tag(0x300A, 0x011F);
 const TAG_BEAM_LIMITING_DEVICE_ANGLE: Tag = Tag(0x300A, 0x0120);
 const TAG_PATIENT_SUPPORT_ANGLE: Tag = Tag(0x300A, 0x0122);
 const TAG_ISOCENTER_POSITION: Tag = Tag(0x300A, 0x012C);
@@ -32,6 +34,7 @@ const TAG_ISOCENTER_POSITION: Tag = Tag(0x300A, 0x012C);
 #[derive(Clone, Default)]
 struct ControlPointState {
     gantry_angle_deg: f32,
+    gantry_rotation_direction: String,
     collimator_angle_deg: f32,
     patient_support_angle_deg: f32,
     isocenter_mm: Option<[f32; 3]>,
@@ -139,6 +142,12 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
                     state.gantry_angle_deg = value;
                 }
+                {
+                    let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
+                    if !dir.is_empty() {
+                        state.gantry_rotation_direction = dir;
+                    }
+                }
                 if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
                     state.collimator_angle_deg = value;
                 }
@@ -173,6 +182,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 control_points.push(RtControlPoint {
                     index: item_i32(item, TAG_CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32) as usize,
                     gantry_angle_deg: state.gantry_angle_deg,
+                    gantry_rotation_direction: state.gantry_rotation_direction.clone(),
                     collimator_angle_deg: state.collimator_angle_deg,
                     patient_support_angle_deg: state.patient_support_angle_deg,
                     isocenter_mm: state.isocenter_mm,
@@ -194,6 +204,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
         description: item_str(obj, TAG_BEAM_DESCRIPTION),
         treatment_machine_name: item_str(obj, TAG_TREATMENT_MACHINE_NAME),
         source_axis_distance_mm: item_f32(obj, TAG_SOURCE_AXIS_DISTANCE),
+        treatment_delivery_type: item_str(obj, TAG_TREATMENT_DELIVERY_TYPE),
         mlc: mlc_definition,
         control_points,
     })
