@@ -583,6 +583,9 @@ pub struct AppSettings {
     /// surface, so this toggle is a no-op for them.
     #[serde(default = "default_show_bone_surface")]
     pub show_bone_surface: bool,
+    /// Skip the 3-second splash screen on startup.
+    #[serde(default)]
+    pub disable_splash: bool,
 }
 
 fn default_show_bone_surface() -> bool { true }
@@ -596,6 +599,7 @@ impl Default for AppSettings {
             show_contour_vertices: false,
             iso_smoothing: IsoSurfaceSmoothing::default(),
             show_bone_surface: default_show_bone_surface(),
+            disable_splash: false,
         }
     }
 }
