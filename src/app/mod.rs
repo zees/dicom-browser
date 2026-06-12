@@ -156,7 +156,7 @@ pub struct DicomBrowserApp {
 
 impl DicomBrowserApp {
     pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
-        Self::new_with_options(cc, true, true, ipc_rx, None, None)
+        Self::new_with_options(cc, true, true, ipc_rx, None, None, false)
     }
 
     /// Create the app with explicit panel visibility and an optional file to preload
@@ -168,6 +168,7 @@ impl DicomBrowserApp {
         ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>,
         preload_file: Option<&str>,
         startup_input: Option<&str>,
+        skip_splash: bool,
     ) -> Self {
         // Register the GPU resources used by the 3D info pane. Needs the wgpu
         // render state, which is only present because we asked eframe for the
@@ -261,7 +262,7 @@ impl DicomBrowserApp {
             extract_data_results: ExtractDataResultsWindow::default(),
             get_updates_dialog: GetUpdatesDialog::default(),
             mpr_fullscreen: false,
-            splash_start: if AppSettings::load_or_default().disable_splash { None } else { Some(std::time::Instant::now()) },
+            splash_start: if skip_splash || AppSettings::load_or_default().disable_splash { None } else { Some(std::time::Instant::now()) },
             logo_texture: {
                 let png_bytes = include_bytes!("../../icon/dicom_browser_logo.png");
                 if let Ok(img) = image::load_from_memory(png_bytes) {

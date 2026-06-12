@@ -25,9 +25,19 @@ type RenderFn = fn(
     &mut PaneDirtyFlags,
 );
 
+#[derive(Clone, Copy, PartialEq)]
+enum PaneCategory {
+    /// Renders in the 4th quadrant; mutually exclusive with other View panes.
+    View,
+    /// Renders in the sidebar Meta Information section; mutually exclusive
+    /// with other Meta panes but independent of the active View pane.
+    Meta,
+}
+
 struct InfoPanePlugin {
     kind: InfoPaneKind,
     label: &'static str,
+    category: PaneCategory,
     is_visible: fn(&MprViewer) -> bool,
     render: RenderFn,
 }
@@ -36,48 +46,56 @@ const INFO_PANES: &[InfoPanePlugin] = &[
     InfoPanePlugin {
         kind: InfoPaneKind::ThreeD,
         label: "3D",
+        category: PaneCategory::View,
         is_visible: |viewer| viewer.volume.is_some(),
         render: render_three_d,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::MlcView,
         label: "MLC",
+        category: PaneCategory::View,
         is_visible: |viewer| viewer.rt_plan.is_some(),
         render: render_mlc_view,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Dvh,
         label: "DVH",
+        category: PaneCategory::View,
         is_visible: |viewer| !viewer.structures.is_empty() && !viewer.overlays.is_empty(),
         render: render_dvh,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::RoiTable,
         label: "ROIs",
+        category: PaneCategory::Meta,
         is_visible: |viewer| !viewer.structures.is_empty(),
         render: render_roi_table,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::DoseWash,
         label: "Dose",
+        category: PaneCategory::Meta,
         is_visible: |viewer| !viewer.overlays.is_empty(),
         render: render_dose_wash,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Markers,
         label: "Markers",
+        category: PaneCategory::Meta,
         is_visible: |viewer| !viewer.markers.is_empty(),
         render: render_markers,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Registration,
         label: "Overlay",
+        category: PaneCategory::View,
         is_visible: |viewer| viewer.reg_secondary.is_some(),
         render: render_registration_overlay,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Bev,
         label: "BEV",
+        category: PaneCategory::View,
         is_visible: |_viewer| true,
         render: render_bev_dummy,
     },
@@ -473,12 +491,30 @@ fn draw_dvh_legend(ui: &mut Ui, entries: &[(usize, &dvh::Dvh)], viewer: &MprView
     });
 }
 pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
-    if (plugin_for(viewer.active_info_pane).is_visible)(viewer) {
-        return;
+    // ── View pane: must stay a visible View pane ─────────────────────────────
+    let view_plugin = plugin_for(viewer.active_info_pane);
+    let view_valid = view_plugin.category == PaneCategory::View
+        && (view_plugin.is_visible)(viewer);
+    if !view_valid {
+        if let Some(p) = INFO_PANES
+            .iter()
+            .filter(|p| p.category == PaneCategory::View)
+            .find(|p| (p.is_visible)(viewer))
+        {
+            viewer.active_info_pane = p.kind;
+        }
+        if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
+            && !pane_supports_maximize(viewer.active_info_pane)
+        {
+            viewer.maximized_quadrant = None;
+        }
     }
 
-    if let Some(plugin) = INFO_PANES.iter().find(|plugin| (plugin.is_visible)(viewer)) {
-        viewer.active_info_pane = plugin.kind;
+    // ── Meta pane: deactivate if it is no longer visible ─────────────────────
+    if let Some(meta_kind) = viewer.active_meta_pane {
+        if !(plugin_for(meta_kind).is_visible)(viewer) {
+            viewer.active_meta_pane = None;
+        }
     }
 }
 
@@ -490,11 +526,6 @@ pub(super) fn show_info_sidebar(
     dirty: &mut PaneDirtyFlags,
 ) {
     ensure_active_info_pane(viewer);
-
-    let visible_plugins: Vec<&'static InfoPanePlugin> = INFO_PANES
-        .iter()
-        .filter(|plugin| (plugin.is_visible)(viewer))
-        .collect();
 
     ui.vertical(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
@@ -509,36 +540,292 @@ pub(super) fn show_info_sidebar(
         show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
 
         ui.separator();
-        ui.label(RichText::new("Info Field").strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new("View Panes").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
-        for plugin in visible_plugins {
-            let selected = viewer.active_info_pane == plugin.kind;
-            let label = RichText::new(pane_button_label(plugin, viewer))
-                .size(14.0)
-                .strong()
-                .color(TEXT_PRIMARY);
-            let button = egui::Button::new(label)
-                .min_size(Vec2::new(ui.available_width(), 30.0))
-                .fill(if selected { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
-                .stroke(egui::Stroke::new(1.0, TAB_STROKE));
-            let response = ui.add_sized([ui.available_width(), 30.0], button);
-            if response.clicked() {
-                viewer.active_info_pane = plugin.kind;
-                // If the info pane is currently maximized and we're switching
-                // to a pane that doesn't have its own maximize toggle, auto-
-                // restore the layout so the user can't get stuck with no way
-                // back. Maximized MPR viewports are unaffected.
-                if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
-                    && !pane_supports_maximize(plugin.kind)
-                {
-                    viewer.maximized_quadrant = None;
-                }
-            }
-            ui.add_space(4.0);
-        }
+        show_view_pane_buttons(viewer, ui);
+
+        ui.separator();
+        ui.label(RichText::new("Meta Information").strong().color(TEXT_PRIMARY));
+        ui.add_space(4.0);
+        show_meta_info_section(viewer, ui, vol_dims, spacing, dirty);
 
         ui.style_mut().visuals.override_text_color = None;
     });
+}
+
+fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
+    let visible_view_plugins: Vec<&'static InfoPanePlugin> = INFO_PANES
+        .iter()
+        .filter(|p| p.category == PaneCategory::View && (p.is_visible)(viewer))
+        .collect();
+
+    let btn_w = ((ui.available_width() - 4.0) / 2.0).max(1.0);
+
+    egui::Grid::new("view_pane_buttons")
+        .num_columns(2)
+        .spacing([4.0, 4.0])
+        .show(ui, |ui| {
+            for (i, plugin) in visible_view_plugins.iter().enumerate() {
+                let selected = viewer.active_info_pane == plugin.kind;
+                let label = RichText::new(pane_button_label(plugin, viewer))
+                    .size(12.0)
+                    .color(TEXT_PRIMARY);
+                let button = egui::Button::new(label)
+                    .fill(if selected { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+                    .stroke(egui::Stroke::new(1.0, TAB_STROKE));
+                if ui.add_sized([btn_w, 22.0], button).clicked() {
+                    viewer.active_info_pane = plugin.kind;
+                    if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
+                        && !pane_supports_maximize(plugin.kind)
+                    {
+                        viewer.maximized_quadrant = None;
+                    }
+                }
+                if (i + 1) % 2 == 0 {
+                    ui.end_row();
+                }
+            }
+            if visible_view_plugins.len() % 2 != 0 {
+                ui.label("");
+                ui.end_row();
+            }
+        });
+}
+
+fn show_meta_info_section(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    dirty: &mut PaneDirtyFlags,
+) {
+    // Context-sensitive controls for the active View pane.
+    if viewer.active_info_pane == InfoPaneKind::ThreeD {
+        show_threed_meta_controls(viewer, ui);
+        ui.add_space(6.0);
+    }
+    if viewer.active_info_pane == InfoPaneKind::MlcView {
+        show_mlc_beam_selector(viewer, ui);
+        ui.add_space(6.0);
+    }
+    if viewer.active_info_pane == InfoPaneKind::Bev {
+        show_bev_meta_controls(viewer, ui);
+        ui.add_space(6.0);
+    }
+
+    // Toggle buttons for visible Meta panes — mutually exclusive.
+    let visible_meta: Vec<&'static InfoPanePlugin> = INFO_PANES
+        .iter()
+        .filter(|p| p.category == PaneCategory::Meta && (p.is_visible)(viewer))
+        .collect();
+
+    if visible_meta.is_empty() {
+        if viewer.active_info_pane != InfoPaneKind::ThreeD {
+            ui.label(
+                RichText::new("No meta data available.")
+                    .small()
+                    .italics()
+                    .color(TEXT_MUTED),
+            );
+        }
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        for plugin in &visible_meta {
+            let active = viewer.active_meta_pane == Some(plugin.kind);
+            let label = RichText::new(pane_button_label(plugin, viewer))
+                .size(12.0)
+                .color(TEXT_PRIMARY);
+            let btn = egui::Button::new(label)
+                .fill(if active { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+                .stroke(egui::Stroke::new(1.0, TAB_STROKE));
+            if ui.add(btn).clicked() {
+                viewer.active_meta_pane = if active { None } else { Some(plugin.kind) };
+            }
+        }
+    });
+
+    // Content for the active meta pane.
+    let Some(meta_kind) = viewer.active_meta_pane else {
+        return;
+    };
+    let Some(meta_plugin) = visible_meta.iter().find(|p| p.kind == meta_kind) else {
+        return;
+    };
+
+    ui.add_space(4.0);
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt(("meta_pane_content", meta_plugin.label))
+        .max_height(240.0)
+        .show(ui, |ui| {
+            match meta_kind {
+                InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, dirty),
+                InfoPaneKind::Markers  => render_markers_compact(viewer, ui, vol_dims, spacing, dirty),
+                _                      => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
+            }
+        });
+}
+
+fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
+    ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
+    ui.checkbox(&mut viewer.show_setup_beams,     "Display setup beams");
+    ui.checkbox(&mut viewer.show_bone_surface,    "Show bone iso-surface");
+}
+
+fn show_bev_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
+    let Some(rt_plan) = viewer.rt_plan.as_ref() else {
+        ui.label(
+            RichText::new("No RT Plan attached.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Plan").small().color(TEXT_SECONDARY));
+        ui.label(RichText::new(&rt_plan.label).small().color(TEXT_PRIMARY));
+    });
+    ui.add_space(2.0);
+
+    let beam_choices: Vec<(usize, String)> = rt_plan
+        .beams
+        .iter()
+        .enumerate()
+        .map(|(idx, beam)| {
+            let label = if beam.name.is_empty() {
+                format!("Beam {}", beam.number)
+            } else {
+                format!("{} ({})", beam.name, beam.number)
+            };
+            (idx, label)
+        })
+        .collect();
+
+    if beam_choices.is_empty() {
+        ui.label(
+            RichText::new("No beams in plan.")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        return;
+    }
+
+    let selected = viewer
+        .bev_state
+        .active_beam
+        .min(beam_choices.len().saturating_sub(1));
+    let sel_label = beam_choices
+        .get(selected)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    egui::ComboBox::from_id_salt("bev_beam_sel")
+        .selected_text(sel_label)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (idx, label) in &beam_choices {
+                if ui
+                    .selectable_label(viewer.bev_state.active_beam == *idx, label)
+                    .clicked()
+                {
+                    viewer.set_active_beam(*idx);
+                }
+            }
+        });
+
+    let Some(beam) = viewer.active_beam() else { return; };
+    let cp_idx = viewer
+        .bev_state
+        .active_control_point
+        .min(beam.control_points.len().saturating_sub(1));
+    let cp = &beam.control_points[cp_idx];
+
+    ui.add_space(4.0);
+    egui::Grid::new("bev_meta_grid")
+        .num_columns(2)
+        .spacing([6.0, 2.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new("CP").small().color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(format!("{}/{}", cp_idx + 1, beam.control_points.len()))
+                    .small()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.end_row();
+            ui.label(RichText::new("Gantry").small().color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(format!("{:.1}°", cp.gantry_angle_deg))
+                    .small()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.end_row();
+            ui.label(RichText::new("Collimator").small().color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(format!("{:.1}°", cp.collimator_angle_deg))
+                    .small()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.end_row();
+            ui.label(RichText::new("Table").small().color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(format!("{:.1}°", cp.patient_support_angle_deg))
+                    .small()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.end_row();
+            ui.label(RichText::new("Zoom").small().color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(format!("{:.2}x", viewer.bev_state.zoom))
+                    .small()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.end_row();
+        });
+}
+
+fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
+    let Some(rt_plan) = viewer.rt_plan.as_ref() else { return; };
+    let beam_choices: Vec<(usize, String)> = rt_plan
+        .beams
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let label = if b.name.is_empty() {
+                format!("Beam {}", b.number)
+            } else {
+                format!("{} ({})", b.name, b.number)
+            };
+            (i, label)
+        })
+        .collect();
+    if beam_choices.is_empty() {
+        return;
+    }
+    let selected = viewer
+        .bev_state
+        .active_beam
+        .min(beam_choices.len().saturating_sub(1));
+    let sel_label = beam_choices
+        .get(selected)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    egui::ComboBox::from_id_salt("mlc_beam_sel")
+        .selected_text(sel_label)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (idx, label) in &beam_choices {
+                if ui
+                    .selectable_label(viewer.bev_state.active_beam == *idx, label)
+                    .clicked()
+                {
+                    viewer.set_active_beam(*idx);
+                }
+            }
+        });
 }
 
 pub(super) fn show_info_content(
@@ -555,9 +842,11 @@ pub(super) fn show_info_content(
     // maximize/restore button anchors to this rect's top-right.
     let outer_rect = ui.available_rect_before_wrap();
 
-    // MLC view fills the entire content area — skip the header and scroll wrapper.
+    // Views that manage their own input (scroll/drag) fill the entire content
+    // area — skip the header and scroll wrapper so nothing intercepts their events.
     if viewer.active_info_pane == InfoPaneKind::MlcView
         || viewer.active_info_pane == InfoPaneKind::ThreeD
+        || viewer.active_info_pane == InfoPaneKind::Bev
     {
         (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
     } else {
@@ -907,6 +1196,124 @@ fn render_registration_overlay(
     }
 }
 
+fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirty: &mut PaneDirtyFlags) {
+    if viewer.structures.is_empty() {
+        ui.label(
+            RichText::new("No ROIs loaded.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    }
+
+    if viewer.structure_dvh_selected.len() != viewer.structures.len() {
+        viewer
+            .structure_dvh_selected
+            .resize(viewer.structures.len(), false);
+    }
+
+    // Extract display data up-front so the egui closures below don't need to
+    // borrow `viewer` while it is also borrowed by mutation vecs.
+    struct RowSnapshot {
+        color: egui::Color32,
+        name: String,
+        type_str: String,
+        visible: bool,
+        dvh_sel: bool,
+        vol_text: String,
+    }
+    let snapshots: Vec<RowSnapshot> = viewer
+        .structures
+        .iter()
+        .enumerate()
+        .map(|(i, roi)| {
+            let deferred = viewer
+                .structure_deferred_large
+                .get(i)
+                .copied()
+                .unwrap_or(false);
+            let vol_text = match viewer.structure_volume_mm3.get(i).and_then(|v| *v) {
+                Some(v) => format!("{:.1} cm³", v / 1000.0),
+                None if deferred && !roi.visible => "(deferred)".to_owned(),
+                None => String::new(),
+            };
+            RowSnapshot {
+                color: roi.color,
+                name: roi.name.clone(),
+                type_str: roi.interpreted_type.clone(),
+                visible: roi.visible,
+                dvh_sel: viewer.structure_dvh_selected.get(i).copied().unwrap_or(false),
+                vol_text,
+            }
+        })
+        .collect();
+
+    let n = snapshots.len();
+    let mut vis_changes: Vec<Option<bool>> = vec![None; n];
+    let mut dvh_changes: Vec<Option<bool>> = vec![None; n];
+
+    for (i, snap) in snapshots.iter().enumerate() {
+        let id = ui.make_persistent_id(("roi_compact", i));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            .show_header(ui, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, snap.color);
+                ui.label(RichText::new(&snap.name).small().color(TEXT_PRIMARY));
+                if !snap.type_str.is_empty() {
+                    ui.label(RichText::new(&snap.type_str).small().color(TEXT_MUTED));
+                }
+            })
+            .body(|ui| {
+                ui.horizontal(|ui| {
+                    let mut v = snap.visible;
+                    if ui
+                        .checkbox(&mut v, RichText::new("Visible").small())
+                        .changed()
+                    {
+                        vis_changes[i] = Some(v);
+                    }
+                    let mut d = snap.dvh_sel;
+                    if ui
+                        .checkbox(&mut d, RichText::new("DVH").small())
+                        .changed()
+                    {
+                        dvh_changes[i] = Some(d);
+                    }
+                });
+                if !snap.vol_text.is_empty() {
+                    ui.label(
+                        RichText::new(&snap.vol_text).small().color(TEXT_MUTED),
+                    );
+                }
+            });
+    }
+
+    // Apply mutations after all closures have returned.
+    let mut any_vis = false;
+    for (i, change) in vis_changes.into_iter().enumerate() {
+        if let Some(v) = change {
+            viewer.structures[i].visible = v;
+            if let Some(t) = viewer.structure_visibility_touched.get_mut(i) {
+                *t = true;
+            }
+            any_vis = true;
+        }
+    }
+    for (i, change) in dvh_changes.into_iter().enumerate() {
+        if let Some(v) = change {
+            if let Some(sel) = viewer.structure_dvh_selected.get_mut(i) {
+                *sel = v;
+            }
+        }
+    }
+    if any_vis {
+        viewer.request_structure_cache_rebuild();
+        dirty.mark_all();
+    }
+}
+
 fn render_roi_table(
     viewer: &mut MprViewer,
     ui: &mut Ui,
@@ -1001,6 +1408,95 @@ fn render_roi_table(
                 ui.add(egui::Spinner::new().size(14.0));
                 ui.label(RichText::new("Preparing contour cache…").small().color(TEXT_SECONDARY));
             });
+        }
+    }
+}
+
+fn render_markers_compact(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    dirty: &mut PaneDirtyFlags,
+) {
+    use super::MarkerKind;
+
+    if viewer.markers.is_empty() {
+        ui.label(
+            RichText::new("No markers placed.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    }
+
+    struct MarkerSnap {
+        x: f32, y: f32, z: f32,
+        hu: f32,
+        dose_gy: Option<f32>,
+        desc: String,
+        deletable: bool,
+    }
+    let snaps: Vec<MarkerSnap> = viewer.markers.iter().map(|m| MarkerSnap {
+        x: m.x_mm, y: m.y_mm, z: m.z_mm,
+        hu: m.hu,
+        dose_gy: m.dose_gy,
+        desc: match &m.kind {
+            MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
+            MarkerKind::UserDefined  => "user-defined".to_owned(),
+        },
+        deletable: matches!(m.kind, MarkerKind::UserDefined),
+    }).collect();
+
+    let mut to_jump:   Option<usize> = None;
+    let mut to_delete: Option<usize> = None;
+
+    for (i, snap) in snaps.iter().enumerate() {
+        let id = ui.make_persistent_id(("marker_compact", i));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            .show_header(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("({:.1}, {:.1}, {:.1})", snap.x, snap.y, snap.z))
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(RichText::new(&snap.desc).small().color(TEXT_MUTED));
+                if ui.small_button("View").clicked() {
+                    to_jump = Some(i);
+                }
+            })
+            .body(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("HU: {:.0}", snap.hu)).small().color(TEXT_MUTED));
+                    if let Some(dose) = snap.dose_gy {
+                        ui.label(
+                            RichText::new(format!("{:.3} Gy", dose))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+                if snap.deletable && ui.small_button("×").clicked() {
+                    to_delete = Some(i);
+                }
+            });
+    }
+
+    if let Some(i) = to_delete {
+        viewer.markers.remove(i);
+        dirty.mark_all();
+    }
+    if let Some(i) = to_jump {
+        if let Some((nz, ny, nx)) = vol_dims {
+            let (dz, dy, dx) = spacing;
+            let snap = &snaps[i];
+            if dx > 0.0 && dy > 0.0 && dz > 0.0 {
+                viewer.cursor.x = (snap.x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                viewer.cursor.y = (snap.y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                viewer.cursor.z = (snap.z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
         }
     }
 }
@@ -1123,38 +1619,10 @@ fn render_mlc_view(
         ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
         return;
     };
-    let Some(rt_plan) = viewer.rt_plan.as_ref() else {
+    if viewer.rt_plan.is_none() {
         ui.label(RichText::new("No RT Plan.").small().italics().color(TEXT_SECONDARY));
         return;
     };
-
-    // ── Beam selector ─────────────────────────────────────────────────────────
-    let beam_choices: Vec<(usize, String)> = rt_plan.beams.iter().enumerate()
-        .map(|(i, b)| {
-            let label = if b.name.is_empty() {
-                format!("Beam {}", b.number)
-            } else {
-                format!("{} ({})", b.name, b.number)
-            };
-            (i, label)
-        })
-        .collect();
-    if !beam_choices.is_empty() {
-        let selected = viewer.bev_state.active_beam.min(beam_choices.len().saturating_sub(1));
-        let sel_label = beam_choices.get(selected).map(|(_, l)| l.clone()).unwrap_or_default();
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("mlc_beam_sel")
-                .selected_text(sel_label)
-                .show_ui(ui, |ui| {
-                    for (idx, label) in &beam_choices {
-                        if ui.selectable_label(viewer.bev_state.active_beam == *idx, label).clicked() {
-                            viewer.set_active_beam(*idx);
-                        }
-                    }
-                });
-        });
-        ui.add_space(2.0);
-    }
 
     let Some(beam) = viewer.active_beam().cloned() else {
         ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
@@ -1370,68 +1838,15 @@ fn render_bev_dummy(
         ui.label(RichText::new("No image volume available for BEV rendering.").small().italics().color(TEXT_SECONDARY));
         return;
     }
-    let Some((plan_label, beam_choices)) = viewer.rt_plan.as_ref().map(|plan| {
-        (
-            plan.label.clone(),
-            plan.beams
-                .iter()
-                .enumerate()
-                .map(|(idx, beam)| {
-                    let label = if beam.name.is_empty() {
-                        format!("Beam {}", beam.number)
-                    } else {
-                        format!("{} ({})", beam.name, beam.number)
-                    };
-                    (idx, label)
-                })
-                .collect::<Vec<_>>(),
-        )
-    }) else {
-        ui.label(RichText::new("No RT Plan is attached to this viewer.").small().italics().color(TEXT_SECONDARY));
+    let Some(beam) = viewer.active_beam().cloned() else {
+        ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
         return;
     };
-    if beam_choices.is_empty() {
-        ui.label(RichText::new("The RT Plan does not contain any beam definitions.").small().italics().color(TEXT_SECONDARY));
-        return;
-    }
-
-    let selected_beam = viewer.bev_state.active_beam.min(beam_choices.len().saturating_sub(1));
-    let selected_label = beam_choices
-        .get(selected_beam)
-        .map(|(_, label)| label.clone())
-        .unwrap_or_else(|| "Beam".to_owned());
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Plan").color(TEXT_SECONDARY));
-        ui.label(RichText::new(&plan_label).color(TEXT_PRIMARY));
-    });
-    ui.add_space(4.0);
-    egui::ComboBox::from_label("Beam")
-        .selected_text(selected_label)
-        .show_ui(ui, |ui| {
-            for (idx, label) in &beam_choices {
-                if ui.selectable_label(viewer.bev_state.active_beam == *idx, label).clicked() {
-                    viewer.set_active_beam(*idx);
-                }
-            }
-        });
-
-    let Some(beam) = viewer.active_beam().cloned() else { return; };
     let cp_index = viewer
         .bev_state
         .active_control_point
         .min(beam.control_points.len().saturating_sub(1));
     let cp = beam.control_points[cp_index].clone();
-
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Control point {}/{}", cp_index + 1, beam.control_points.len())).color(TEXT_PRIMARY));
-        ui.label(RichText::new(format!("Gantry {:.1}°", cp.gantry_angle_deg)).color(TEXT_SECONDARY));
-        ui.label(RichText::new(format!("Collimator {:.1}°", cp.collimator_angle_deg)).color(TEXT_SECONDARY));
-        ui.label(RichText::new(format!("Table {:.1}°", cp.patient_support_angle_deg)).color(TEXT_SECONDARY));
-        ui.label(RichText::new(format!("Zoom {:.2}x", viewer.bev_state.zoom)).color(TEXT_SECONDARY));
-    });
-    ui.add_space(8.0);
 
     let bev_side = ui.available_width().clamp(180.0, 420.0);
     viewer.ensure_bev_texture(ui.ctx(), bev_side.round() as usize);
@@ -1782,10 +2197,12 @@ fn render_three_d(
     draw_three_d_orientation_labels(&painter, rect, viewer.three_d_state.target, camera_pos);
 
     // ── RT Plan beam geometry overlay ────────────────────────────────────────
+    if viewer.show_treatment_beams || viewer.show_setup_beams {
     if let Some(plan) = viewer.rt_plan.as_ref() {
         let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|&p| rect.contains(p));
         if let Some((tooltip_pos, tooltip_text)) =
-            draw_beam_overlays_3d(&painter, rect, view_proj, plan, hover_pos)
+            draw_beam_overlays_3d(&painter, rect, view_proj, plan, hover_pos,
+                                  viewer.show_treatment_beams, viewer.show_setup_beams)
         {
             let galley = painter.layout_no_wrap(
                 tooltip_text,
@@ -1807,6 +2224,7 @@ fn render_three_d(
             painter.galley(bg.min + Vec2::splat(3.0), galley, Color32::WHITE);
         }
     }
+    } // end if viewer.show_beams
 
     // ── Border on top of the 3D viewport ────────────────────────────────────
     painter.rect_stroke(
@@ -2091,6 +2509,8 @@ fn draw_beam_overlays_3d(
     view_proj: [[f32; 4]; 4],
     plan: &crate::model::RtPlan,
     hover_pos: Option<Pos2>,
+    show_treatment: bool,
+    show_setup: bool,
 ) -> Option<(Pos2, String)> {
     let hover_color = Color32::WHITE;
     const HOVER_DIST:  f32   = 8.0;
@@ -2102,6 +2522,10 @@ fn draw_beam_overlays_3d(
     let mut tooltip: Option<(Pos2, String)> = None;
 
     for beam in &plan.beams {
+        let is_treatment = beam.treatment_delivery_type.eq_ignore_ascii_case("TREATMENT");
+        if is_treatment && !show_treatment { continue; }
+        if !is_treatment && !show_setup    { continue; }
+
         let sad = beam.source_axis_distance_mm.unwrap_or(1000.0);
 
         let Some(iso) = beam.control_points.iter().find_map(|cp| cp.isocenter_mm) else {
@@ -2120,7 +2544,7 @@ fn draw_beam_overlays_3d(
             add3(iso, scale3(dir, -sad))
         };
 
-        let beam_color = if beam.treatment_delivery_type.eq_ignore_ascii_case("TREATMENT") {
+        let beam_color = if is_treatment {
             Color32::from_rgb(255, 80, 80)
         } else {
             Color32::from_rgb(80, 160, 255)
