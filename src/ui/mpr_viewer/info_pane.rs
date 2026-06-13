@@ -96,7 +96,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::Bev,
         label: "BEV",
         category: PaneCategory::View,
-        is_visible: |_viewer| true,
+        is_visible: |viewer| viewer.rt_plan.is_some(),
         render: render_bev_dummy,
     },
 ];
@@ -670,8 +670,10 @@ fn show_meta_info_section(
 }
 
 fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
-    ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
-    ui.checkbox(&mut viewer.show_setup_beams,     "Display setup beams");
+    if viewer.rt_plan.is_some() {
+        ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
+        ui.checkbox(&mut viewer.show_setup_beams,     "Display setup beams");
+    }
     ui.checkbox(&mut viewer.show_bone_surface,    "Show bone iso-surface");
 }
 
