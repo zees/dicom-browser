@@ -2,11 +2,9 @@ use std::sync::Arc;
 
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
-use dicom_object::{OpenFileOptions};
-use dicom_object::file::ReadPreamble;
 
 use crate::backend::DicomBackend;
-use crate::ui::extract_data_results::ExtractRow;
+use crate::ui::extract_data_tab::ExtractRow;
 
 // ---------------------------------------------------------------------------
 // Scope input for the worker
@@ -70,28 +68,24 @@ pub fn run_extraction(
         };
 
         for instance in &instances {
-            let path = match backend.get_instance(
+            let obj = match backend.get_instance_object(
                 study_uid,
                 series_uid,
                 &instance.sop_instance_uid,
                 &instance.sop_class_uid,
             ) {
-                Ok(p) => p,
+                Ok(o) => o,
                 Err(e) => {
                     log::warn!(
-                        "extract_data: get_instance failed for {}: {e}",
+                        "extract_data: get_instance_object failed for {}: {e}",
                         instance.sop_instance_uid
                     );
                     continue;
                 }
             };
 
-            let filename = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-
-            let values = extract_tags_from_file(&path, &tags);
+            let filename = format!("{}.dcm", instance.sop_instance_uid);
+            let values = extract_tags_from_object(&obj, &tags);
             rows.push(ExtractRow { filename, values });
         }
     }
@@ -104,18 +98,10 @@ pub fn run_extraction(
 // Per-file extraction helpers
 // ---------------------------------------------------------------------------
 
-fn extract_tags_from_file(path: &std::path::Path, tags: &[Option<Tag>]) -> Vec<String> {
-    let obj = match OpenFileOptions::new()
-        .read_preamble(ReadPreamble::Auto)
-        .open_file(path)
-    {
-        Ok(o) => o,
-        Err(_) => return tags.iter().map(|_| String::new()).collect(),
-    };
-
+fn extract_tags_from_object(obj: &dicom_object::DefaultDicomObject, tags: &[Option<Tag>]) -> Vec<String> {
     tags.iter()
         .map(|opt_tag| match opt_tag {
-            Some(tag) => extract_single_tag(&obj, *tag),
+            Some(tag) => extract_single_tag(obj, *tag),
             None => String::new(),
         })
         .collect()
