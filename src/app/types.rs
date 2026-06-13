@@ -6,6 +6,7 @@ use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStru
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     diff_viewer::DicomDiffViewer,
+    extract_data_tab::ExtractDataTab,
     mpr_viewer::MprViewer,
     sr_viewer::SrViewer,
 };
@@ -285,6 +286,9 @@ pub(super) enum TabContent {
         diff_source: DiffSource,
         viewer: SrViewer,
         loading: bool,
+    },
+    ExtractData {
+        viewer: Box<ExtractDataTab>,
     },
 }
 

@@ -1,6 +1,8 @@
 use egui::{Color32, Context, RichText, Window};
 use egui_extras::{Column, TableBuilder};
 
+use super::table_selection::{handle_cell, in_selection, SELECTION_BG};
+
 use dicom_core::Tag;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
@@ -211,6 +213,11 @@ pub struct AttributeEditorDialog {
     // Attribute detail dialog (opened by double-clicking a row)
     detail_dialog: Option<AttributeDetailState>,
     renderer_registry: RendererRegistry,
+
+    // Block selection (row 0 = header; row 1..n = body; col 0-4 = Tag/Keyword/VM/VR/Value)
+    sel_anchor: Option<(usize, usize)>,
+    sel_cursor: Option<(usize, usize)>,
+    sel_drag_active: bool,
 }
 
 
@@ -659,6 +666,34 @@ impl AttributeEditorDialog {
                     let row_count = rows.len();
                     let search_query = self.search_text.to_lowercase();
 
+                    // Block-selection state for this frame
+                    let prev_anchor = self.sel_anchor;
+                    let prev_cursor = self.sel_cursor;
+                    let prev_drag_active = self.sel_drag_active;
+                    let mut new_anchor = prev_anchor;
+                    let mut new_cursor = prev_cursor;
+                    let mut new_drag_active = prev_drag_active;
+
+                    if ui.ctx().input(|i| i.pointer.primary_released()) {
+                        new_drag_active = false;
+                    }
+
+                    // Ctrl+C / Event::Copy — copy selected rectangle as TSV
+                    let should_copy = ui.ctx().input_mut(|i| {
+                        let via_event =
+                            i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+                        if via_event {
+                            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                        }
+                        via_event
+                            || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+                    });
+                    if should_copy {
+                        if let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
+                            ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
+                        }
+                    }
+
                     // Cap the scroll area's visible width to the allocated panel width so
                     // its min_rect never exceeds what was given to us — prevents resizable
                     // parent panels from growing on every spinner repaint.
@@ -689,11 +724,26 @@ impl AttributeEditorDialog {
                                 .column(Column::initial(50.0).at_least(30.0))    // VR
                                 .column(Column::remainder().at_least(80.0))      // Value
                                 .header(22.0, |mut h: egui_extras::TableRow<'_, '_>| {
-                                    h.col(|ui| { ui.strong("Tag"); });
-                                    h.col(|ui| { ui.strong("Keyword"); });
-                                    h.col(|ui| { ui.strong("VM"); });
-                                    h.col(|ui| { ui.strong("VR"); });
-                                    h.col(|ui| { ui.strong("Value"); });
+                                    let hdr_labels = ["Tag", "Keyword", "VM", "VR", "Value"];
+                                    for (col_idx, label) in hdr_labels.iter().enumerate() {
+                                        h.col(|ui| {
+                                            let resp = ui.interact(
+                                                ui.max_rect(),
+                                                egui::Id::new("ah_hdr").with(col_idx),
+                                                egui::Sense::click(),
+                                            );
+                                            if in_selection(prev_anchor, prev_cursor, 0, col_idx) {
+                                                ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                            }
+                                            handle_cell(
+                                                &resp, ui, 0, col_idx,
+                                                prev_drag_active, prev_anchor,
+                                                &mut new_anchor, &mut new_cursor,
+                                                &mut new_drag_active,
+                                            );
+                                            ui.strong(*label);
+                                        });
+                                    }
                                 })
                                 .body(|mut body: egui_extras::TableBody<'_>| {
                                     for (row_idx, (node, depth)) in rows.iter().enumerate() {
@@ -748,6 +798,8 @@ impl AttributeEditorDialog {
                                                 NodeValue::Other { .. } => "<binary>".to_owned(),
                                             };
 
+                                            let row_coord = row_idx + 1;
+
                                             // Tag column
                                             row.col(|ui| {
                                                 let resp = ui.interact(ui.max_rect(), row_id.with(0u8), egui::Sense::click());
@@ -761,6 +813,11 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
+                                                if in_selection(prev_anchor, prev_cursor, row_coord, 0) {
+                                                    ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                                }
+                                                handle_cell(&resp, ui, row_coord, 0, prev_drag_active, prev_anchor,
+                                                    &mut new_anchor, &mut new_cursor, &mut new_drag_active);
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(indent);
                                                     let has_children = !node.children.is_empty();
@@ -789,6 +846,11 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
+                                                if in_selection(prev_anchor, prev_cursor, row_coord, 1) {
+                                                    ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                                }
+                                                handle_cell(&resp, ui, row_coord, 1, prev_drag_active, prev_anchor,
+                                                    &mut new_anchor, &mut new_cursor, &mut new_drag_active);
                                                 highlighted_label(ui, &node.keyword, &search_query);
                                             });
 
@@ -805,6 +867,11 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
+                                                if in_selection(prev_anchor, prev_cursor, row_coord, 2) {
+                                                    ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                                }
+                                                handle_cell(&resp, ui, row_coord, 2, prev_drag_active, prev_anchor,
+                                                    &mut new_anchor, &mut new_cursor, &mut new_drag_active);
                                                 highlighted_label(ui, &vm_str, &search_query);
                                             });
 
@@ -821,6 +888,11 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
+                                                if in_selection(prev_anchor, prev_cursor, row_coord, 3) {
+                                                    ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                                }
+                                                handle_cell(&resp, ui, row_coord, 3, prev_drag_active, prev_anchor,
+                                                    &mut new_anchor, &mut new_cursor, &mut new_drag_active);
                                                 highlighted_label(ui, &vr_str, &search_query);
                                             });
 
@@ -837,6 +909,11 @@ impl AttributeEditorDialog {
                                                     instance_sop_class_uid.as_deref(),
                                                     &rows, row_idx,
                                                 ));
+                                                if in_selection(prev_anchor, prev_cursor, row_coord, 4) {
+                                                    ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                                }
+                                                handle_cell(&resp, ui, row_coord, 4, prev_drag_active, prev_anchor,
+                                                    &mut new_anchor, &mut new_cursor, &mut new_drag_active);
                                                 highlighted_label(ui, &val_str, &search_query);
                                             });
 
@@ -869,6 +946,11 @@ impl AttributeEditorDialog {
                                 });
                         });
                     let _ = row_count; // suppress unused warning if rows is empty
+
+                    // Write back block-selection state
+                    self.sel_anchor = new_anchor;
+                    self.sel_cursor = new_cursor;
+                    self.sel_drag_active = new_drag_active;
 
                     // Apply toggle — mutate the right tree
                     if let Some(row_idx) = toggle_row_idx {
@@ -2228,4 +2310,77 @@ fn node_matches_query(node: &AttrNode, query: &str) -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Block-selection copy
+// ---------------------------------------------------------------------------
+
+/// Build a TSV string for the selected rectangle of the attribute table.
+/// Row 0 is the header ("Tag", "Keyword", "VM", "VR", "Value").
+/// Rows 1..n map to `rows[row-1]`.
+fn copy_attr_selection(
+    rows: &[(&AttrNode, usize)],
+    anchor: (usize, usize),
+    cursor: (usize, usize),
+) -> String {
+    const HEADERS: [&str; 5] = ["Tag", "Keyword", "VM", "VR", "Value"];
+
+    let min_r = anchor.0.min(cursor.0);
+    let max_r = anchor.0.max(cursor.0);
+    let min_c = anchor.1.min(cursor.1);
+    let max_c = anchor.1.max(cursor.1);
+
+    let mut out = String::new();
+    for r in min_r..=max_r {
+        for c in min_c..=max_c {
+            if c > min_c {
+                out.push('\t');
+            }
+            if r == 0 {
+                out.push_str(HEADERS.get(c).copied().unwrap_or(""));
+            } else if let Some((node, _)) = rows.get(r - 1) {
+                let cell = match c {
+                    0 => format!(
+                        "({:04X},{:04X})",
+                        node.tag.group(),
+                        node.tag.element()
+                    ),
+                    1 => node.keyword.clone(),
+                    2 => match &node.value {
+                        NodeValue::Primitive { multiplicity, .. } => {
+                            multiplicity.to_string()
+                        }
+                        NodeValue::Sequence { item_count, .. } => {
+                            item_count.to_string()
+                        }
+                        NodeValue::SequenceItem { index } => {
+                            format!("Item {}", index + 1)
+                        }
+                        NodeValue::Other { .. } => "—".to_owned(),
+                    },
+                    3 => match &node.value {
+                        NodeValue::Primitive { vr, .. } => vr.clone(),
+                        NodeValue::Sequence { .. }
+                        | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
+                        NodeValue::Other { vr } => vr.clone(),
+                    },
+                    4 => match &node.value {
+                        NodeValue::Primitive { display, .. } => {
+                            truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
+                        }
+                        NodeValue::Sequence { display, .. } => {
+                            truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
+                        }
+                        NodeValue::SequenceItem { .. } => String::new(),
+                        NodeValue::Other { .. } => "<binary>".to_owned(),
+                    },
+                    _ => String::new(),
+                };
+                out.push_str(&cell);
+            }
+        }
+        out.push('\n');
+    }
+    out
 }

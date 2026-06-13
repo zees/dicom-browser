@@ -189,9 +189,9 @@ pub enum TreeAction {
         ri: usize,
         ii: usize,
     },
-    /// User chose "Extract Data…" on a study node (filesystem backend only).
+    /// User chose "Extract Data…" on a study node.
     ExtractDataStudy { pi: usize, si: usize },
-    /// User chose "Extract Data…" on a series node (filesystem backend only).
+    /// User chose "Extract Data…" on a series node.
     ExtractDataSeries { pi: usize, si: usize, ri: usize },
 }
 
@@ -372,7 +372,7 @@ pub fn show_tree(
                                     });
                                     ui.close();
                                 }
-                                if has_ref_backend && ui.button("Extract Data…").clicked() {
+                                if ui.button("Extract Data…").clicked() {
                                     actions.push(TreeAction::ExtractDataStudy { pi, si });
                                     ui.close();
                                 }
@@ -468,9 +468,7 @@ pub fn show_tree(
                                             });
                                             ui.close();
                                         }
-                                        if has_ref_backend
-                                            && ui.button("Extract Data…").clicked()
-                                        {
+                                        if ui.button("Extract Data…").clicked() {
                                             actions.push(TreeAction::ExtractDataSeries {
                                                 pi,
                                                 si,

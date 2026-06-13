@@ -650,10 +650,17 @@ impl DicomBrowserApp {
                         "{} – {}",
                         study.study_date, study.study_description
                     );
-                    self.extract_data_dialog.open(
-                        crate::ui::extract_data_dialog::ExtractionScope::Study { pi, si },
-                        label,
+                    let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
+                        crate::ui::extract_data_tab::ExtractionScope::Study { pi, si },
+                        label.clone(),
                     );
+                    self.instance_tabs.push(crate::app::types::ViewerTab {
+                        label,
+                        content: crate::app::types::TabContent::ExtractData {
+                            viewer: Box::new(tab),
+                        },
+                    });
+                    self.active_tab = self.instance_tabs.len() - 1;
                 }
                 TreeAction::ExtractDataSeries { pi, si, ri } => {
                     let series = &self.patients[pi].studies[si].series[ri];
@@ -661,10 +668,17 @@ impl DicomBrowserApp {
                         "{} [{}] {}",
                         series.modality, series.series_number, series.series_description
                     );
-                    self.extract_data_dialog.open(
-                        crate::ui::extract_data_dialog::ExtractionScope::Series { pi, si, ri },
-                        label,
+                    let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
+                        crate::ui::extract_data_tab::ExtractionScope::Series { pi, si, ri },
+                        label.clone(),
                     );
+                    self.instance_tabs.push(crate::app::types::ViewerTab {
+                        label,
+                        content: crate::app::types::TabContent::ExtractData {
+                            viewer: Box::new(tab),
+                        },
+                    });
+                    self.active_tab = self.instance_tabs.len() - 1;
                 }
             }
         }

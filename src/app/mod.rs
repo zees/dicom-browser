@@ -32,8 +32,6 @@ use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_lookup_dialog::AttributeLookupDialog,
-    extract_data_dialog::ExtractDataDialog,
-    extract_data_results::ExtractDataResultsWindow,
     get_updates_dialog::GetUpdatesDialog,
     settings_dialog::SettingsDialog,
     structure_view::StructureViewContent,
@@ -138,10 +136,6 @@ pub struct DicomBrowserApp {
 
     // Lookup Attribute dialog.
     attribute_lookup_dialog: AttributeLookupDialog,
-
-    // Extract Data dialog (tag selection) and results window.
-    extract_data_dialog: ExtractDataDialog,
-    extract_data_results: ExtractDataResultsWindow,
 
     // Get Updates (FHIR subscription) dialog.
     get_updates_dialog: GetUpdatesDialog,
@@ -258,8 +252,6 @@ impl DicomBrowserApp {
             recent_items_selected: None,
             send_destinations,
             attribute_lookup_dialog: AttributeLookupDialog::default(),
-            extract_data_dialog: ExtractDataDialog::default(),
-            extract_data_results: ExtractDataResultsWindow::default(),
             get_updates_dialog: GetUpdatesDialog::default(),
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash { None } else { Some(std::time::Instant::now()) },

@@ -1,5 +1,7 @@
 use egui::{Color32, RichText};
 
+use crate::ui::extract_data_tab::ExtractionRequest;
+
 use super::types::{SpecializedViewAction, TabContent, ViewerTab};
 
 pub(super) enum TabAction {
@@ -12,6 +14,10 @@ pub(super) enum TabAction {
         other_idx: usize,
     },
     OpenTransMove(usize),
+    StartExtraction {
+        tab_idx: usize,
+        request: ExtractionRequest,
+    },
 }
 
 pub(super) fn show_instance_tabs(
@@ -255,6 +261,14 @@ pub(super) fn show_instance_tabs(
                         });
                     }
                 }
+                TabContent::ExtractData { viewer } => {
+                    if let Some(request) = viewer.show_inline(ui) {
+                        actions.push(TabAction::StartExtraction {
+                            tab_idx: *active_tab,
+                            request,
+                        });
+                    }
+                }
             }
         }
     });
@@ -268,6 +282,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Mpr { loading, .. } => *loading,
         TabContent::Diff { loading, .. } => *loading,
         TabContent::StructuredReport { loading, .. } => *loading,
+        TabContent::ExtractData { .. } => false,
     }
 }
 
@@ -285,6 +300,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
             ..
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
+        TabContent::ExtractData { viewer } => viewer.context_label.clone(),
     }
 }
 
