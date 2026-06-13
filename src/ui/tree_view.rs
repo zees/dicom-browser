@@ -683,7 +683,7 @@ pub fn show_tree(
 // ---------------------------------------------------------------------------
 
 const AVAILABLE_COLOR: Color32 = Color32::from_rgb(100, 200, 100);
-const MISSING_COLOR: Color32 = Color32::GRAY;
+const MISSING_COLOR: Color32 = Color32::from_rgb(200, 80, 80);
 
 fn show_instance_references(
     ui: &mut Ui,
