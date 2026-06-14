@@ -277,3 +277,40 @@ pub struct PointMarker {
     pub dose_gy: Option<f32>,
     pub kind:    MarkerKind,
 }
+
+// ── Geometry tools ───────────────────────────────────────────────────────────
+
+/// Which measurement tool is currently active (and how far along its multi-click
+/// placement flow). `None` is the default — double-click places a point marker.
+#[derive(Clone, Default)]
+pub enum GeometryTool {
+    #[default]
+    None,
+    Distance(DistancePhase),
+    Angle(AnglePhase),
+}
+
+#[derive(Clone)]
+pub enum DistancePhase {
+    WaitingFirst,
+    /// First endpoint already placed; awaiting the second click.
+    WaitingSecond([f32; 3]),
+}
+
+#[derive(Clone)]
+pub enum AnglePhase {
+    WaitingFirst,
+    /// First arm point placed; awaiting the vertex click.
+    WaitingSecond([f32; 3]),
+    /// First arm point and vertex placed; awaiting the second arm click.
+    WaitingThird([f32; 3], [f32; 3]),
+}
+
+/// A completed geometry measurement stored on the viewer.
+/// Coordinates are `[x_mm, y_mm, z_mm]` in the same voxel-space convention
+/// as `PointMarker` (i.e. voxel index × per-axis spacing).
+#[derive(Clone)]
+pub enum GeometryItem {
+    Distance { p1: [f32; 3], p2: [f32; 3] },
+    Angle { arm1: [f32; 3], apex: [f32; 3], arm2: [f32; 3] },
+}

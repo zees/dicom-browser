@@ -5,7 +5,10 @@ use super::{
     geometry,
     slice_extraction::{dose_sample_trilinear, fit_scale_phys, in_plane_cursor_mm, plane_phys_size},
     structure_cache::draw_structure_overlays,
-    types::{MarkerKind, MaximizedQuadrant, PaneDirtyFlags, Plane, PointMarker},
+    types::{
+        AnglePhase, DistancePhase, GeometryItem, GeometryTool,
+        MarkerKind, MaximizedQuadrant, PaneDirtyFlags, Plane, PointMarker,
+    },
     MprViewer,
 };
 
@@ -155,6 +158,11 @@ pub(super) fn render_viewport_cells(
     let mut dirty = PaneDirtyFlags::default();
     let mut next_hover: Option<usize> = None;
     let mut cursor_in_any_viewport = false;
+
+    // Cancel active geometry tool on Escape.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        viewer.active_geometry_tool = GeometryTool::None;
+    }
 
     const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
 
@@ -366,6 +374,97 @@ pub(super) fn render_viewport_cells(
             }
         }
 
+        // ── Geometry items (distance, angle) and rubber-band preview ──────────
+        if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
+            let geom_color  = Color32::from_rgb(0, 210, 255);
+            let geom_stroke = Stroke::new(1.5, geom_color);
+
+            // Project a stored 3D point [x_mm, y_mm, z_mm] onto this plane.
+            let project = |p: [f32; 3]| -> Pos2 {
+                let (u, v_raw) = match plane {
+                    Plane::Axial    => (p[0], p[1]),
+                    Plane::Coronal  => (p[0], p[2]),
+                    Plane::Sagittal => (p[1], p[2]),
+                };
+                let v = if v_flip { phys_h - v_raw } else { v_raw };
+                Pos2::new(origin.x + u * scale, origin.y + v * scale)
+            };
+
+            for item in &viewer.geometry_items {
+                match item {
+                    GeometryItem::Distance { p1, p2 } => {
+                        let s1 = project(*p1);
+                        let s2 = project(*p2);
+                        painter.line_segment([s1, s2], geom_stroke);
+                        painter.circle_filled(s1, 3.0, geom_color);
+                        painter.circle_filled(s2, 3.0, geom_color);
+                        let d = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
+                        let dist_mm = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
+                        let mid = Pos2::new((s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5);
+                        painter.text(
+                            mid + Vec2::new(4.0, -8.0),
+                            Align2::LEFT_BOTTOM,
+                            format!("{dist_mm:.1} mm"),
+                            FontId::proportional(11.0),
+                            geom_color,
+                        );
+                    }
+                    GeometryItem::Angle { arm1, apex, arm2 } => {
+                        let sa1   = project(*arm1);
+                        let sapex = project(*apex);
+                        let sa2   = project(*arm2);
+                        painter.line_segment([sa1, sapex], geom_stroke);
+                        painter.line_segment([sa2, sapex], geom_stroke);
+                        painter.circle_filled(sa1,   3.0, geom_color);
+                        painter.circle_filled(sapex,  3.0, geom_color);
+                        painter.circle_filled(sa2,   3.0, geom_color);
+                        let v1 = [arm1[0]-apex[0], arm1[1]-apex[1], arm1[2]-apex[2]];
+                        let v2 = [arm2[0]-apex[0], arm2[1]-apex[1], arm2[2]-apex[2]];
+                        let cos_a = geometry::dot3(geometry::normalize3(v1), geometry::normalize3(v2))
+                            .clamp(-1.0, 1.0);
+                        let angle_deg = cos_a.acos().to_degrees();
+                        painter.text(
+                            sapex + Vec2::new(6.0, -6.0),
+                            Align2::LEFT_BOTTOM,
+                            format!("{angle_deg:.1}°"),
+                            FontId::proportional(11.0),
+                            geom_color,
+                        );
+                    }
+                }
+            }
+
+            // Rubber-band line preview for in-progress tool.
+            let hover_pos = ui.input(|i| i.pointer.hover_pos());
+            if let Some(hover) = hover_pos {
+                if rect.contains(hover) {
+                    let preview_color  = Color32::from_rgba_unmultiplied(0, 210, 255, 160);
+                    let preview_stroke = Stroke::new(1.0, preview_color);
+                    match &viewer.active_geometry_tool {
+                        GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
+                            let s1 = project(*p1);
+                            painter.circle_filled(s1, 3.0, geom_color);
+                            draw_dashed_line(&painter, s1, hover, preview_stroke);
+                        }
+                        GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
+                            let s1 = project(*arm1);
+                            painter.circle_filled(s1, 3.0, geom_color);
+                            draw_dashed_line(&painter, s1, hover, preview_stroke);
+                        }
+                        GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
+                            let sa1   = project(*arm1);
+                            let sapex = project(*apex);
+                            painter.circle_filled(sa1,   3.0, geom_color);
+                            painter.circle_filled(sapex,  3.0, geom_color);
+                            painter.line_segment([sa1, sapex], geom_stroke);
+                            draw_dashed_line(&painter, sapex, hover, preview_stroke);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         // ── Input: drag ────────────────────────────────────────────────────────
         let response = ui.interact(rect, ui.id().with(vp_idx), Sense::click_and_drag());
 
@@ -432,8 +531,8 @@ pub(super) fn render_viewport_cells(
             viewer.invalidate_bev();
         }
 
-        // ── Double-click: place point marker ──────────────────────────────────
-        if response.double_clicked() {
+        // ── Double-click: place point marker (only when no geometry tool active) ─
+        if response.double_clicked() && matches!(viewer.active_geometry_tool, GeometryTool::None) {
             if let (Some(pos), Some((nz, ny, nx))) =
                 (response.interact_pointer_pos(), vol_dims)
             {
@@ -504,6 +603,53 @@ pub(super) fn render_viewport_cells(
                 }
             }
         }
+
+        // ── Single-click: advance active geometry tool ─────────────────────────
+        if response.clicked()
+            && !response.double_clicked()
+            && !matches!(viewer.active_geometry_tool, GeometryTool::None)
+        {
+            if let (Some(pos), Some((_, ny, nx))) =
+                (response.interact_pointer_pos(), vol_dims)
+            {
+                let (dz, dy, dx) = spacing;
+                if dx > 0.0 && dy > 0.0 && dz > 0.0 {
+                    if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
+                        let u_mm     = (pos.x - origin.x) / scale;
+                        let v_mm_raw = (pos.y - origin.y) / scale;
+                        let v_mm     = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
+                        let pt: [f32; 3] = match plane {
+                            Plane::Axial    => [u_mm, v_mm, viewer.cursor.z * dz],
+                            Plane::Coronal  => [u_mm, viewer.cursor.y * dy, v_mm],
+                            Plane::Sagittal => [viewer.cursor.x * dx, u_mm, v_mm],
+                        };
+                        let _ = (nx, ny); // dims validated above via dx/dy/dz checks
+                        let tool = viewer.active_geometry_tool.clone();
+                        let new_tool = match tool {
+                            GeometryTool::Distance(DistancePhase::WaitingFirst) => {
+                                GeometryTool::Distance(DistancePhase::WaitingSecond(pt))
+                            }
+                            GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
+                                viewer.geometry_items.push(GeometryItem::Distance { p1, p2: pt });
+                                GeometryTool::None
+                            }
+                            GeometryTool::Angle(AnglePhase::WaitingFirst) => {
+                                GeometryTool::Angle(AnglePhase::WaitingSecond(pt))
+                            }
+                            GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
+                                GeometryTool::Angle(AnglePhase::WaitingThird(arm1, pt))
+                            }
+                            GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
+                                viewer.geometry_items.push(GeometryItem::Angle { arm1, apex, arm2: pt });
+                                GeometryTool::None
+                            }
+                            other => other,
+                        };
+                        viewer.active_geometry_tool = new_tool;
+                    }
+                }
+            }
+        }
     }
 
     (dirty, next_hover, cursor_in_any_viewport)
@@ -564,6 +710,24 @@ fn orientation_labels_for_plane(plane: Plane, iop: [f32; 6]) -> [&'static str; 4
         anatomical_label_for_direction(left_dir),
         anatomical_label_for_direction(right_dir),
     ]
+}
+
+/// Draw a dashed line between `a` and `b` using fixed dash/gap lengths.
+fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    const DASH: f32 = 5.0;
+    const GAP:  f32 = 3.0;
+    let mut t = 0.0_f32;
+    while t < len {
+        let t1 = (t + DASH).min(len);
+        painter.line_segment([a + dir * t, a + dir * t1], stroke);
+        t += DASH + GAP;
+    }
 }
 
 /// Draw the small maximize/restore button at the top-right of `viewport_rect`.

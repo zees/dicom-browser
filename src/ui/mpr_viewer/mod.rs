@@ -47,7 +47,10 @@ type PrepareForBuildResult = (
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
-pub use types::{LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker, RtBundleDisplayInfo};
+pub use types::{
+    GeometryItem, GeometryTool,
+    LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker, RtBundleDisplayInfo,
+};
 
 // ---------------------------------------------------------------------------
 // MprViewer
@@ -160,6 +163,10 @@ pub struct MprViewer {
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
+    /// Completed geometry measurements (distance, angle) placed via the Geometry tools.
+    pub geometry_items: Vec<GeometryItem>,
+    /// Currently active geometry tool and its in-progress placement state.
+    pub active_geometry_tool: GeometryTool,
 
     /// RT bundle instances that were loaded to build this viewer
     /// (e.g. RTSTRUCT, RTPLAN, RTDOSE). Displayed in the sidebar so the user
@@ -284,7 +291,9 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
-            markers:     Vec::new(),
+            markers:              Vec::new(),
+            geometry_items:       Vec::new(),
+            active_geometry_tool: GeometryTool::None,
             loaded_instances: Vec::new(),
             pending_open_instance: None,
             rt_bundle_info: None,
