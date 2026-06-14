@@ -1021,6 +1021,17 @@ fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     }
 }
 
+/// Format the first four characters of a raw DICOM TM string as `HH:MM`.
+/// Returns an empty string when the value is too short or non-numeric.
+fn format_dicom_time_hhmm(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 4 && s[..4].chars().all(|c| c.is_ascii_digit()) {
+        format!("{}:{}", &s[0..2], &s[2..4])
+    } else {
+        String::new()
+    }
+}
+
 fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
     let p = &viewer.patient;
@@ -1029,7 +1040,7 @@ fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
         || !p.birth_date.is_empty()
         || !p.sex.is_empty();
 
-    if !has_patient_info {
+    if !has_patient_info && viewer.rt_bundle_info.is_none() {
         ui.label(RichText::new("No patient metadata loaded.").small().italics().color(TEXT_SECONDARY));
         return;
     }
@@ -1057,6 +1068,44 @@ fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 ui.label(RichText::new("Sex").color(dim).small());
                 ui.label(RichText::new(&p.sex).small().color(TEXT_PRIMARY));
                 ui.end_row();
+            }
+
+            if let Some(info) = &viewer.rt_bundle_info {
+                if !info.label.is_empty() {
+                    ui.label(RichText::new("Plan").color(dim).small());
+                    ui.label(RichText::new(&info.label).small().color(TEXT_PRIMARY));
+                    ui.end_row();
+                }
+                let date_str = format_dicom_date(&info.date);
+                let time_str = format_dicom_time_hhmm(&info.time);
+                let datetime = match (date_str.is_empty(), time_str.is_empty()) {
+                    (false, false) => format!("{date_str} {time_str}"),
+                    (false, true)  => date_str,
+                    (true,  false) => time_str,
+                    (true,  true)  => String::new(),
+                };
+                if !datetime.is_empty() {
+                    ui.label(RichText::new("Date").color(dim).small());
+                    ui.label(RichText::new(datetime).small().color(TEXT_PRIMARY));
+                    ui.end_row();
+                }
+            } else if let Some(desc) = &viewer.series_description {
+                ui.label(RichText::new("Series").color(dim).small());
+                ui.label(RichText::new(desc).small().color(TEXT_PRIMARY));
+                ui.end_row();
+                let date_str = format_dicom_date(&viewer.series_date);
+                let time_str = format_dicom_time_hhmm(&viewer.series_time);
+                let datetime = match (date_str.is_empty(), time_str.is_empty()) {
+                    (false, false) => format!("{date_str} {time_str}"),
+                    (false, true)  => date_str,
+                    (true,  false) => time_str,
+                    (true,  true)  => String::new(),
+                };
+                if !datetime.is_empty() {
+                    ui.label(RichText::new("Date").color(dim).small());
+                    ui.label(RichText::new(datetime).small().color(TEXT_PRIMARY));
+                    ui.end_row();
+                }
             }
         });
 }

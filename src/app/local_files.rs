@@ -60,7 +60,7 @@ impl DicomBrowserApp {
             None => viewer.open_file(&path),
         }
         self.instance_tabs.push(ViewerTab {
-            label: "FS".to_owned(),
+            label: if modality.is_empty() { "FS".to_owned() } else { modality.clone() },
             content: TabContent::Attribute {
                 sop_uid: sop_uid.clone(),
                 path: path.clone(),

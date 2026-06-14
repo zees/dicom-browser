@@ -231,6 +231,18 @@ pub struct PatientInfo {
     pub sex: String,
 }
 
+/// Summary label and date/time derived from the RT bundle that seeded this viewer.
+/// Displayed in the sidebar below the patient demographics (Plan / Date rows).
+#[derive(Clone, Debug)]
+pub struct RtBundleDisplayInfo {
+    /// Plan label, structure-set label, or dose comment — whichever applies.
+    pub label: String,
+    /// Raw DICOM DA string (YYYYMMDD), empty when not applicable.
+    pub date: String,
+    /// Raw DICOM TM string (HHMMSS…), empty when not applicable.
+    pub time: String,
+}
+
 /// A DICOM instance that was loaded as part of an RT bundle. Shown in the MPR
 /// sidebar so the user can re-open it as an attribute view without going back
 /// to the structure-view panel.

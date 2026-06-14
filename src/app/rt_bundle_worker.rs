@@ -16,10 +16,14 @@ use super::types::TaskResult;
 
 const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
 const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
+const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
+const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_REF_STRUCT_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
 const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002);   // RTDOSE → RTPLAN
 const TAG_STRUCT_SET_LABEL: Tag = Tag(0x3006, 0x0002);
+const TAG_STRUCT_SET_DATE: Tag = Tag(0x3006, 0x0008);
+const TAG_STRUCT_SET_TIME: Tag = Tag(0x3006, 0x0009);
 const TAG_STRUCT_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
 const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
 const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
@@ -132,6 +136,8 @@ fn fetch_rtstruct(
     match backend.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
         Ok(obj) => {
             let ss_label = prim_str(&obj, TAG_STRUCT_SET_LABEL);
+            let ss_date  = prim_str(&obj, TAG_STRUCT_SET_DATE);
+            let ss_time  = prim_str(&obj, TAG_STRUCT_SET_TIME);
             let num_rois = seq_len(&obj, TAG_STRUCT_SET_ROI_SEQ);
             Some(RtStructInfo {
                 sop_uid: sop_uid.to_owned(),
@@ -139,6 +145,8 @@ fn fetch_rtstruct(
                 series_uid: series_uid.clone(),
                 sop_class_uid: sop_class_uid.clone(),
                 ss_label,
+                ss_date,
+                ss_time,
                 num_rois,
             })
         }
@@ -213,6 +221,8 @@ pub(super) fn run_rt_bundle_worker(
             Ok(obj) => {
                 let plan_label = prim_str(&obj, TAG_RT_PLAN_LABEL);
                 let plan_name  = prim_str(&obj, TAG_RT_PLAN_NAME);
+                let plan_date  = prim_str(&obj, TAG_RT_PLAN_DATE);
+                let plan_time  = prim_str(&obj, TAG_RT_PLAN_TIME);
                 let num_beams  = seq_len(&obj, TAG_BEAM_SEQ);
                 let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ);
                 rt_plan_infos.push(RtPlanInfo {
@@ -222,6 +232,8 @@ pub(super) fn run_rt_bundle_worker(
                     sop_class_uid: sop_class_uid.clone(),
                     plan_label,
                     plan_name,
+                    plan_date,
+                    plan_time,
                     num_beams,
                     referenced_rtstruct_uid,
                 });

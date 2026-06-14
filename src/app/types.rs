@@ -118,11 +118,21 @@ pub(super) enum TaskResult {
     RtStructContoursReady {
         tab_idx: usize,
         structures: Vec<RtStructure>,
+        /// StructureSetLabel (3006,0002); empty when absent.
+        ss_label: String,
     },
     /// RT Dose pixel grid decoded and ready to display as a dose-wash overlay.
     DoseOverlayReady {
         tab_idx: usize,
         overlay: Box<OverlayLayer>,
+        /// DoseComment (3004,0006); empty when absent.
+        dose_comment: String,
+    },
+    /// Tab label update for viewers that have no dedicated ready-result
+    /// (e.g. dose-only primary volumes).
+    RtTabLabel {
+        tab_idx: usize,
+        label: String,
     },
     /// Parsed RT Plan beam/control-point data ready to attach to the MPR viewer.
     RtPlanReady {

@@ -273,24 +273,38 @@ impl DicomBrowserApp {
                         }
                     }
                 }
-                TaskResult::RtStructContoursReady { tab_idx, structures } => {
+                TaskResult::RtStructContoursReady { tab_idx, structures, ss_label } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            if !ss_label.is_empty() {
+                                tab.label = ss_label;
+                            }
                             viewer.set_structures(structures);
                         }
                     }
                 }
-                TaskResult::DoseOverlayReady { tab_idx, overlay } => {
+                TaskResult::DoseOverlayReady { tab_idx, overlay, dose_comment } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            if !dose_comment.is_empty() {
+                                tab.label = dose_comment;
+                            }
                             viewer.push_overlay(*overlay);
                         }
                     }
                     self.status = "Dose overlay ready".to_owned();
                 }
+                TaskResult::RtTabLabel { tab_idx, label } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if !label.is_empty() {
+                            tab.label = label;
+                        }
+                    }
+                }
                 TaskResult::RtPlanReady { tab_idx, plan } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            tab.label = plan.label.clone();
                             viewer.set_rt_plan(plan);
                         }
                     }

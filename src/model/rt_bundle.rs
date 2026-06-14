@@ -18,6 +18,10 @@ pub struct RtPlanInfo {
     pub num_beams: usize,
     /// SOP UID from ReferencedStructureSetSequence (300C,0060) item 0 → (0008,1155).
     pub referenced_rtstruct_uid: Option<String>,
+    /// Raw DICOM DA string from RT Plan Date (300A,0006), e.g. "20240115".
+    pub plan_date: String,
+    /// Raw DICOM TM string from RT Plan Time (300A,0007), e.g. "143022.000".
+    pub plan_time: String,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +32,10 @@ pub struct RtStructInfo {
     pub sop_class_uid: String,
     pub ss_label: String,
     pub num_rois: usize,
+    /// Raw DICOM DA string from Structure Set Date (3006,0008).
+    pub ss_date: String,
+    /// Raw DICOM TM string from Structure Set Time (3006,0009).
+    pub ss_time: String,
 }
 
 #[derive(Debug, Clone)]

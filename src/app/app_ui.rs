@@ -188,7 +188,7 @@ impl DicomBrowserApp {
                         format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
                     };
                     self.instance_tabs.push(super::types::ViewerTab {
-                        label: format!("{} attrs", inst.modality),
+                        label: inst.modality.clone(),
                         content: super::types::TabContent::Attribute {
                             sop_uid: inst.sop_uid.clone(),
                             path: std::path::PathBuf::new(),

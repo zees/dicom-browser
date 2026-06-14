@@ -14,6 +14,7 @@ use crate::model::{
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
 
+const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
 const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
 const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
 const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
@@ -63,6 +64,7 @@ struct ParsedStructure {
 struct ParsedRtStruct {
     referenced_images: Vec<ReferencedImage>,
     structures: Vec<ParsedStructure>,
+    ss_label: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,7 +257,7 @@ pub(super) fn load_rtstruct_into_mpr(
         origin_mm,
     );
 
-    let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures });
+    let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures, ss_label: parsed.ss_label });
     let _ = tx.send(TaskResult::SeriesViewerTotal {
         tab_idx,
         total: total_frames,
@@ -277,10 +279,15 @@ fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
         sampling_geometry,
         allow_unreferenced_contours,
     );
+    let ss_label = obj.element_opt(TAG_STRUCTURE_SET_LABEL).ok().flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
 
     ParsedRtStruct {
         referenced_images,
         structures,
+        ss_label,
     }
 }
 
