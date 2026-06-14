@@ -2202,6 +2202,17 @@ fn render_three_d(
         return;
     }
 
+    // ── Sync camera target to cursor so 2D panning moves the 3D scene ──────────
+    {
+        let (dz, dy, dx) = volume.spacing;
+        let o = volume.origin;
+        viewer.three_d_state.target = [
+            o[0] + viewer.cursor.x * dx,
+            o[1] + viewer.cursor.y * dy,
+            o[2] + viewer.cursor.z * dz,
+        ];
+    }
+
     // ── Camera matrices for this frame ──────────────────────────────────────
     let aspect = rect.width() / rect.height().max(1.0);
     let (view_proj, camera_pos) = three_d::build_view_proj(
