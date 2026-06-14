@@ -46,9 +46,14 @@ pub(super) fn show_instance_tabs(
     let diff_targets = collect_diff_targets(tabs);
 
     egui::Panel::left("instance_tab_bar")
-        .resizable(false)
-        .exact_size(100.0)
+        .resizable(true)
+        .default_size(160.0)
+        .min_size(80.0)
         .show_inside(ui, |ui| {
+            // Without this the frame's outer_rect (which egui uses to persist the panel
+            // width in PanelState) would shrink to the tab-label content width, causing
+            // the panel to snap back on every mouse-release after a resize.
+            ui.set_min_width(ui.available_width());
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .id_salt("instance_tab_scroll")
