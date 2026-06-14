@@ -4,7 +4,7 @@ use crate::backend::{self, LoadState};
 use crate::backend::references::RefsLoadState;
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::{MprViewer, PatientInfo};
+use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo};
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
@@ -295,7 +295,16 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
+                    let inst = LoadedInstanceRef {
+                        label: "RTSTRUCT".to_owned(),
+                        modality: "RTSTRUCT".to_owned(),
+                        study_uid: study_uid.clone(),
+                        series_uid: series_uid.clone(),
+                        sop_uid: sop_uid.clone(),
+                        sop_class_uid: sop_class_uid.clone(),
+                    };
+                    let tab_idx = self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
+                    self.set_loaded_instances(tab_idx, vec![inst]);
                 }
                 TreeAction::ViewRtPlan {
                     pi,
@@ -319,6 +328,24 @@ impl DicomBrowserApp {
                         continue;
                     };
 
+                    let instances = vec![
+                        LoadedInstanceRef {
+                            label: "RTSTRUCT".to_owned(),
+                            modality: "RTSTRUCT".to_owned(),
+                            study_uid: ss_study.clone(),
+                            series_uid: ss_series.clone(),
+                            sop_uid: ss_sop.clone(),
+                            sop_class_uid: ss_cls.clone(),
+                        },
+                        LoadedInstanceRef {
+                            label: "RTPLAN".to_owned(),
+                            modality: "RTPLAN".to_owned(),
+                            study_uid: study_uid.clone(),
+                            series_uid: series_uid.clone(),
+                            sop_uid: sop_uid.clone(),
+                            sop_class_uid: sop_class_uid.clone(),
+                        },
+                    ];
                     let tab_idx = self.open_rtstruct_viewer(
                         ui,
                         pi,
@@ -336,6 +363,7 @@ impl DicomBrowserApp {
                         sop_class_uid,
                         tab_idx,
                     );
+                    self.set_loaded_instances(tab_idx, instances);
                 }
                 TreeAction::ViewRtDose {
                     pi,
@@ -358,6 +386,41 @@ impl DicomBrowserApp {
                     }
                     match (rtstruct_study_uid, rtstruct_series_uid, rtstruct_sop_uid, rtstruct_sop_class_uid) {
                         (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) => {
+                            // Build loaded instance list before moving the UIDs into closures.
+                            let mut instances = vec![
+                                LoadedInstanceRef {
+                                    label: "RTSTRUCT".to_owned(),
+                                    modality: "RTSTRUCT".to_owned(),
+                                    study_uid: ss_study.clone(),
+                                    series_uid: ss_series.clone(),
+                                    sop_uid: ss_sop.clone(),
+                                    sop_class_uid: ss_cls.clone(),
+                                },
+                                LoadedInstanceRef {
+                                    label: "RTDOSE".to_owned(),
+                                    modality: "RTDOSE".to_owned(),
+                                    study_uid: study_uid.clone(),
+                                    series_uid: series_uid.clone(),
+                                    sop_uid: sop_uid.clone(),
+                                    sop_class_uid: sop_class_uid.clone(),
+                                },
+                            ];
+                            if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
+                                rtplan_study_uid.as_ref(),
+                                rtplan_series_uid.as_ref(),
+                                rtplan_sop_uid.as_ref(),
+                                rtplan_sop_class_uid.as_ref(),
+                            ) {
+                                instances.push(LoadedInstanceRef {
+                                    label: "RTPLAN".to_owned(),
+                                    modality: "RTPLAN".to_owned(),
+                                    study_uid: ps.clone(),
+                                    series_uid: pr.clone(),
+                                    sop_uid: pp.clone(),
+                                    sop_class_uid: pc.clone(),
+                                });
+                            }
+
                             // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT images.
                             let tab_idx = self.open_rtstruct_viewer(
                                 ui, pi, ss_study, ss_series, ss_sop, ss_cls, false,
@@ -384,9 +447,35 @@ impl DicomBrowserApp {
                                     tab_idx,
                                 );
                             }
+                            self.set_loaded_instances(tab_idx, instances);
                         }
                         _ => {
                             // Dose-only bundle: load dose as the primary MPR volume.
+                            let mut instances = vec![
+                                LoadedInstanceRef {
+                                    label: "RTDOSE".to_owned(),
+                                    modality: "RTDOSE".to_owned(),
+                                    study_uid: study_uid.clone(),
+                                    series_uid: series_uid.clone(),
+                                    sop_uid: sop_uid.clone(),
+                                    sop_class_uid: sop_class_uid.clone(),
+                                },
+                            ];
+                            if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
+                                rtplan_study_uid.as_ref(),
+                                rtplan_series_uid.as_ref(),
+                                rtplan_sop_uid.as_ref(),
+                                rtplan_sop_class_uid.as_ref(),
+                            ) {
+                                instances.push(LoadedInstanceRef {
+                                    label: "RTPLAN".to_owned(),
+                                    modality: "RTPLAN".to_owned(),
+                                    study_uid: ps.clone(),
+                                    series_uid: pr.clone(),
+                                    sop_uid: pp.clone(),
+                                    sop_class_uid: pc.clone(),
+                                });
+                            }
                             let tab_idx = self.open_dose_viewer(
                                 ui, pi, study_uid, series_uid, sop_uid, sop_class_uid,
                             );
@@ -402,6 +491,7 @@ impl DicomBrowserApp {
                                     tab_idx,
                                 );
                             }
+                            self.set_loaded_instances(tab_idx, instances);
                         }
                     }
                 }
@@ -900,6 +990,14 @@ impl DicomBrowserApp {
                 ctx,
             );
         });
+    }
+
+    fn set_loaded_instances(&mut self, tab_idx: usize, instances: Vec<LoadedInstanceRef>) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                viewer.loaded_instances = instances;
+            }
+        }
     }
 
     pub(super) fn find_instance_indices_by_selection(

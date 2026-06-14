@@ -231,6 +231,20 @@ pub struct PatientInfo {
     pub sex: String,
 }
 
+/// A DICOM instance that was loaded as part of an RT bundle. Shown in the MPR
+/// sidebar so the user can re-open it as an attribute view without going back
+/// to the structure-view panel.
+#[derive(Clone, Debug)]
+pub struct LoadedInstanceRef {
+    /// Short display label, e.g. "RTSTRUCT", "RTPLAN", "RTDOSE".
+    pub label: String,
+    pub modality: String,
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+}
+
 /// Per-volume metadata staged during the streaming-build phase.
 #[derive(Clone, Debug, Default)]
 pub struct PendingVolumeMeta {

@@ -169,6 +169,66 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TabAction::OpenInstanceByUid(inst) => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, super::types::TabContent::Attribute { sop_uid: u, .. } if *u == inst.sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_viewer = true;
+                        continue;
+                    }
+                    let tab_idx = self.instance_tabs.len();
+                    let diff_label = {
+                        let tail_start = inst.sop_uid.len().saturating_sub(8);
+                        format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
+                    };
+                    self.instance_tabs.push(super::types::ViewerTab {
+                        label: format!("{} attrs", inst.modality),
+                        content: super::types::TabContent::Attribute {
+                            sop_uid: inst.sop_uid.clone(),
+                            path: std::path::PathBuf::new(),
+                            diff_source: DiffSource::Remote(super::types::DiffSelection {
+                                study_uid:     inst.study_uid.clone(),
+                                series_uid:    inst.series_uid.clone(),
+                                sop_uid:       inst.sop_uid.clone(),
+                                sop_class_uid: inst.sop_class_uid.clone(),
+                                label: diff_label,
+                            }),
+                            specialized_view: super::types::SpecializedViewAction::for_instance(
+                                &inst.modality,
+                                &inst.sop_class_uid,
+                            ),
+                            viewer: Box::new(crate::ui::attribute_editor::AttributeEditorDialog::default()),
+                            loading: true,
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_viewer = true;
+                    let tx  = self.task_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let backend = std::sync::Arc::clone(self.backend.as_ref().unwrap());
+                    let series_desc = inst.modality.clone();
+                    std::thread::spawn(move || {
+                        let result = backend.get_instance_object(
+                            &inst.study_uid,
+                            &inst.series_uid,
+                            &inst.sop_uid,
+                            &inst.sop_class_uid,
+                        );
+                        let _ = tx.send(super::types::TaskResult::InstanceFileReady {
+                            series_desc,
+                            inst_num: String::new(),
+                            tab_idx,
+                            result,
+                        });
+                        ctx2.request_repaint();
+                    });
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use std::sync::Arc;
                     use crate::ui::extract_data_tab::ExtractionScope;
@@ -291,7 +351,7 @@ impl eframe::App for DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
-                        if ui.button("Get Updates...").clicked() {
+                        if ui.button("FHIR Subscriptions...").clicked() {
                             self.get_updates_dialog.open();
                             ui.close();
                         }

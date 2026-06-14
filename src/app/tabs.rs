@@ -1,6 +1,7 @@
 use egui::{Color32, RichText};
 
 use crate::ui::extract_data_tab::ExtractionRequest;
+use crate::ui::mpr_viewer::LoadedInstanceRef;
 
 use super::types::{SpecializedViewAction, TabContent, ViewerTab};
 
@@ -18,6 +19,9 @@ pub(super) enum TabAction {
         tab_idx: usize,
         request: ExtractionRequest,
     },
+    /// Open an attribute-viewer tab for an instance identified by its UIDs.
+    /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
+    OpenInstanceByUid(LoadedInstanceRef),
 }
 
 pub(super) fn show_instance_tabs(
@@ -224,6 +228,9 @@ pub(super) fn show_instance_tabs(
                             ui.ctx().request_repaint();
                         }
                         viewer.show(ui);
+                        if let Some(inst) = viewer.pending_open_instance.take() {
+                            actions.push(TabAction::OpenInstanceByUid(inst));
+                        }
                     }
                 }
                 TabContent::StructuredReport { loading: true, .. } => {

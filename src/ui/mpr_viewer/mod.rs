@@ -47,7 +47,7 @@ type PrepareForBuildResult = (
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
-pub use types::{MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker};
+pub use types::{LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker};
 
 // ---------------------------------------------------------------------------
 // MprViewer
@@ -161,6 +161,13 @@ pub struct MprViewer {
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
 
+    /// RT bundle instances that were loaded to build this viewer
+    /// (e.g. RTSTRUCT, RTPLAN, RTDOSE). Displayed in the sidebar so the user
+    /// can open their attributes without going back to the structure-view panel.
+    pub loaded_instances: Vec<LoadedInstanceRef>,
+    /// Set when a "View" button in the sidebar is clicked — drained by the tab system.
+    pub pending_open_instance: Option<LoadedInstanceRef>,
+
     // ── Registration overlay (optional) ──────────────────────────────────────
     /// Secondary series volume to overlay (resampled into primary space).
     pub reg_secondary:      Option<Arc<ImageVolume>>,
@@ -266,6 +273,8 @@ impl MprViewer {
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
             markers:     Vec::new(),
+            loaded_instances: Vec::new(),
+            pending_open_instance: None,
             patient,
             active_info_pane: InfoPaneKind::Bev,
             active_meta_pane: None,

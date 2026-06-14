@@ -534,6 +534,13 @@ pub(super) fn show_info_sidebar(
         ui.add_space(4.0);
         show_patient_summary(viewer, ui);
 
+        if !viewer.loaded_instances.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Loaded Instances").strong().color(TEXT_PRIMARY));
+            ui.add_space(4.0);
+            show_loaded_instances(viewer, ui);
+        }
+
         ui.separator();
         ui.label(RichText::new("Center").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
@@ -974,6 +981,46 @@ fn pane_button_label(plugin: &InfoPanePlugin, viewer: &MprViewer) -> String {
     }
 }
 
+fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
+    // Snapshot to avoid borrow conflicts when setting pending_open_instance.
+    let instances: Vec<(String, String, String, String, String, String)> = viewer
+        .loaded_instances
+        .iter()
+        .map(|r| (
+            r.label.clone(),
+            r.modality.clone(),
+            r.study_uid.clone(),
+            r.series_uid.clone(),
+            r.sop_uid.clone(),
+            r.sop_class_uid.clone(),
+        ))
+        .collect();
+
+    let mut open_idx: Option<usize> = None;
+    for (i, (label, _modality, _study, _series, sop_uid, _cls)) in instances.iter().enumerate() {
+        let tail = &sop_uid[sop_uid.len().saturating_sub(8)..];
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).small().color(TEXT_PRIMARY));
+            ui.label(RichText::new(format!("…{tail}")).small().monospace().color(TEXT_MUTED));
+            if ui.small_button("View").clicked() {
+                open_idx = Some(i);
+            }
+        });
+    }
+
+    if let Some(i) = open_idx {
+        let (label, modality, study_uid, series_uid, sop_uid, sop_class_uid) = instances[i].clone();
+        viewer.pending_open_instance = Some(super::types::LoadedInstanceRef {
+            label,
+            modality,
+            study_uid,
+            series_uid,
+            sop_uid,
+            sop_class_uid,
+        });
+    }
+}
+
 fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
     let p = &viewer.patient;
@@ -1030,48 +1077,27 @@ fn show_cursor_coordinates(
     let mut x_mm = viewer.cursor.x * dx;
     let mut y_mm = viewer.cursor.y * dy;
     let mut z_mm = viewer.cursor.z * dz;
-    let label_color = TEXT_SECONDARY;
 
-    egui::Grid::new("mpr_cursor_grid")
-        .num_columns(2)
-        .spacing([6.0, 4.0])
-        .show(ui, |ui| {
-            ui.label(RichText::new("X").color(label_color));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                if ui.add(egui::DragValue::new(&mut x_mm).suffix(" mm").speed(dx.max(0.1))).changed()
-                    && dx > 0.0
-                {
-                    viewer.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Y").color(label_color));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                if ui.add(egui::DragValue::new(&mut y_mm).suffix(" mm").speed(dy.max(0.1))).changed()
-                    && dy > 0.0
-                {
-                    viewer.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Z").color(label_color));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                if ui.add(egui::DragValue::new(&mut z_mm).suffix(" mm").speed(dz.max(0.1))).changed()
-                    && dz > 0.0
-                {
-                    viewer.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
-            });
-            ui.end_row();
+    ui.scope(|ui| {
+        ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("X").color(TEXT_SECONDARY).small());
+            if ui.add(egui::DragValue::new(&mut x_mm).speed(dx.max(0.1))).changed() && dx > 0.0 {
+                viewer.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
+            ui.label(RichText::new("Y").color(TEXT_SECONDARY).small());
+            if ui.add(egui::DragValue::new(&mut y_mm).speed(dy.max(0.1))).changed() && dy > 0.0 {
+                viewer.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
+            ui.label(RichText::new("Z").color(TEXT_SECONDARY).small());
+            if ui.add(egui::DragValue::new(&mut z_mm).speed(dz.max(0.1))).changed() && dz > 0.0 {
+                viewer.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
         });
+    });
 }
 
 fn render_dose_wash(

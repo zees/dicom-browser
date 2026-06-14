@@ -137,7 +137,7 @@ pub struct DicomBrowserApp {
     // Lookup Attribute dialog.
     attribute_lookup_dialog: AttributeLookupDialog,
 
-    // Get Updates (FHIR subscription) dialog.
+    // FHIR subscription dialog.
     get_updates_dialog: GetUpdatesDialog,
 
     // True while an MPR viewer is covering the full window (no panels, no title bar).
