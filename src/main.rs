@@ -105,10 +105,11 @@ fn main() -> eframe::Result<()> {
     // Default: full browser
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("DICOM Browser")
+            .with_title("DICOM Browser - NOT for Clinical Use")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_icon(icon),
+            .with_icon(icon)
+            .with_app_id("dicom-browser"),
         // The 3D info pane uses wgpu directly via egui_wgpu paint callbacks
         // (depth-tested mesh rendering); the rest of the app is renderer-agnostic.
         renderer: eframe::Renderer::Wgpu,
