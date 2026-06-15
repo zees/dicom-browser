@@ -522,6 +522,22 @@ pub(super) fn render_viewport_cells(
             if viewer.geometry_drag.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
+
+            // Claim the drag target at button-press time using the hover state
+            // computed above — before any cursor movement can stale the hit.
+            if matches!(viewer.active_geometry_tool, GeometryTool::None)
+                && viewer.geometry_drag.is_none()
+            {
+                let pressed_here = ui.input(|i| {
+                    i.pointer.primary_pressed()
+                        && i.pointer.press_origin().map_or(false, |p| rect.contains(p))
+                });
+                if pressed_here {
+                    if let Some(ep) = hover_endpoint {
+                        viewer.geometry_drag = Some(ep);
+                    }
+                }
+            }
         }
 
         // ── Input: drag ────────────────────────────────────────────────────────
@@ -583,18 +599,7 @@ pub(super) fn render_viewport_cells(
             }
         }
 
-        // ── Left-drag: endpoint grab OR pan ───────────────────────────────────
-        // Detect drag start on a geometry endpoint.
-        // Uses hover_endpoint computed during the rendering pass above so the
-        // hit test always runs against the exact unshifted pointer position.
-        if response.drag_started_by(egui::PointerButton::Primary)
-            && viewer.geometry_drag.is_none()
-        {
-            if let Some(ep) = hover_endpoint {
-                viewer.geometry_drag = Some(ep);
-            }
-        }
-
+        // ── Left-drag: endpoint move OR pan ───────────────────────────────────
         if response.dragged_by(egui::PointerButton::Primary) {
             if let Some((item_idx, ep_idx)) = viewer.geometry_drag {
                 // ── Endpoint drag: update geometry item in-place ───────────────
@@ -666,8 +671,9 @@ pub(super) fn render_viewport_cells(
                     }
                 }
             }
-        } else {
-            // Mouse released — clear any active endpoint drag.
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            // Button fully released — clear any active endpoint drag.
+            // (Keep geometry_drag while the button is held but below drag threshold.)
             viewer.geometry_drag = None;
         }
 
