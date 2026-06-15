@@ -330,19 +330,34 @@ pub(super) fn render_viewport_cells(
         // ── Marker dots ────────────────────────────────────────────────────────
         if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
             let (dz, dy, dx) = spacing;
+            let iop      = viewer.iop_or_identity();
+            let col_dir  = [iop[0], iop[1], iop[2]];
+            let row_dir  = [iop[3], iop[4], iop[5]];
+            let normal   = geometry::cross3(col_dir, row_dir);
+            let vol_orig = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
             for marker in &viewer.markers {
+                // Convert patient LPS marker to voxel-space mm (distance from
+                // volume corner along each image axis) for screen projection.
+                let off = [
+                    marker.x_mm - vol_orig[0],
+                    marker.y_mm - vol_orig[1],
+                    marker.z_mm - vol_orig[2],
+                ];
+                let vx_mm = geometry::dot3(off, col_dir);
+                let vy_mm = geometry::dot3(off, row_dir);
+                let vz_mm = geometry::dot3(off, normal);
                 let (mu_mm, mv_mm_raw, on_slice) = match plane {
                     Plane::Axial => (
-                        marker.x_mm, marker.y_mm,
-                        (marker.z_mm / dz).round() as usize == viewer.cursor.axial_index(),
+                        vx_mm, vy_mm,
+                        (vz_mm / dz).round() as usize == viewer.cursor.axial_index(),
                     ),
                     Plane::Coronal => (
-                        marker.x_mm, marker.z_mm,
-                        (marker.y_mm / dy).round() as usize == viewer.cursor.coronal_index(),
+                        vx_mm, vz_mm,
+                        (vy_mm / dy).round() as usize == viewer.cursor.coronal_index(),
                     ),
                     Plane::Sagittal => (
-                        marker.y_mm, marker.z_mm,
-                        (marker.x_mm / dx).round() as usize == viewer.cursor.sagittal_index(),
+                        vy_mm, vz_mm,
+                        (vx_mm / dx).round() as usize == viewer.cursor.sagittal_index(),
                     ),
                 };
                 let mv_mm = if v_flip { phys_h - mv_mm_raw } else { mv_mm_raw };
@@ -375,6 +390,9 @@ pub(super) fn render_viewport_cells(
         }
 
         // ── Geometry items (distance, angle) and rubber-band preview ──────────
+        // Populated during rendering so drag-start can reuse it without a
+        // second hit-test against a stale pointer position.
+        let mut hover_endpoint: Option<(usize, usize)> = None;
         if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
             let geom_color  = Color32::from_rgb(0, 210, 255);
             let geom_stroke = Stroke::new(1.5, geom_color);
@@ -461,6 +479,63 @@ pub(super) fn render_viewport_cells(
                         }
                         _ => {}
                     }
+
+                    // Endpoint grab highlight — only when no placement tool is active.
+                    // Also records hover_endpoint so drag-start can use it directly.
+                    if matches!(viewer.active_geometry_tool, GeometryTool::None) {
+                        const HIT_RADIUS: f32 = 8.0;
+                        'hit: for (item_idx, item) in viewer.geometry_items.iter().enumerate() {
+                            match item {
+                                GeometryItem::Distance { p1, p2 } => {
+                                    for (ep_idx, pt) in [*p1, *p2].iter().enumerate() {
+                                        let sp = project(*pt);
+                                        if (sp - hover).length() <= HIT_RADIUS {
+                                            hover_endpoint = Some((item_idx, ep_idx));
+                                            painter.circle_stroke(sp, HIT_RADIUS, Stroke::new(1.0, Color32::WHITE));
+                                            if viewer.geometry_drag.is_none() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                                            }
+                                            break 'hit;
+                                        }
+                                    }
+                                }
+                                GeometryItem::Angle { arm1, apex, arm2 } => {
+                                    for (ep_idx, pt) in [*arm1, *apex, *arm2].iter().enumerate() {
+                                        let sp = project(*pt);
+                                        if (sp - hover).length() <= HIT_RADIUS {
+                                            hover_endpoint = Some((item_idx, ep_idx));
+                                            painter.circle_stroke(sp, HIT_RADIUS, Stroke::new(1.0, Color32::WHITE));
+                                            if viewer.geometry_drag.is_none() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                                            }
+                                            break 'hit;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Show grab-in-progress cursor while dragging an endpoint.
+            if viewer.geometry_drag.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+
+            // Claim the drag target at button-press time using the hover state
+            // computed above — before any cursor movement can stale the hit.
+            if matches!(viewer.active_geometry_tool, GeometryTool::None)
+                && viewer.geometry_drag.is_none()
+            {
+                let pressed_here = ui.input(|i| {
+                    i.pointer.primary_pressed()
+                        && i.pointer.press_origin().map_or(false, |p| rect.contains(p))
+                });
+                if pressed_here {
+                    if let Some(ep) = hover_endpoint {
+                        viewer.geometry_drag = Some(ep);
+                    }
                 }
             }
         }
@@ -484,42 +559,122 @@ pub(super) fn render_viewport_cells(
             viewer.maximized_quadrant = new_state;
         }
 
-        // ── Left-drag: pan / navigate ──────────────────────────────────────────
+        // Eye button — only on the Axial (native-plane) viewport.
+        if vp_idx == 0 {
+            if let Some(ref native_ref) = viewer.native_instance_ref.clone() {
+                let slice_sop = viewer.slice_sop_uids
+                    .get(viewer.cursor.axial_index())
+                    .filter(|s| !s.is_empty())
+                    .cloned();
+                if let Some(sop_uid) = slice_sop {
+                    const BTN_SIZE: f32 = 22.0;
+                    const BTN_PAD:  f32 = 6.0;
+                    const BTN_GAP:  f32 = 4.0;
+                    let btn_rect = Rect::from_min_size(
+                        Pos2::new(
+                            rect.max.x - BTN_SIZE * 2.0 - BTN_PAD * 2.0 - BTN_GAP,
+                            rect.min.y + BTN_PAD,
+                        ),
+                        Vec2::splat(BTN_SIZE),
+                    );
+                    let button = egui::Button::new(
+                        RichText::new("👁").size(13.0).color(Color32::from_rgb(240, 240, 240)),
+                    )
+                    .fill(Color32::from_rgb(36, 36, 36))
+                    .stroke(Stroke::new(1.0, Color32::from_gray(96)));
+                    if ui.put(btn_rect, button)
+                        .on_hover_text("Open in Attribute Viewer")
+                        .clicked()
+                    {
+                        viewer.pending_open_instance = Some(super::types::LoadedInstanceRef {
+                            label:         native_ref.modality.clone(),
+                            modality:      native_ref.modality.clone(),
+                            study_uid:     native_ref.study_uid.clone(),
+                            series_uid:    native_ref.series_uid.clone(),
+                            sop_class_uid: native_ref.sop_class_uid.clone(),
+                            sop_uid,
+                        });
+                    }
+                }
+            }
+        }
+
+        // ── Left-drag: endpoint move OR pan ───────────────────────────────────
         if response.dragged_by(egui::PointerButton::Primary) {
-            let delta = response.drag_delta();
-            if let Some((nz, ny, nx)) = vol_dims {
-                let (dz, dy, dx) = spacing;
-                let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
-                let scale = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
-                if scale > 0.0 {
-                    match plane {
-                        Plane::Axial => {
-                            viewer.cursor.x = (viewer.cursor.x - delta.x / (dx * scale))
-                                .clamp(0.0, nx.saturating_sub(1) as f32);
-                            viewer.cursor.y = (viewer.cursor.y - delta.y / (dy * scale))
-                                .clamp(0.0, ny.saturating_sub(1) as f32);
-                            dirty.sagittal = true;
-                            dirty.coronal  = true;
+            if let Some((item_idx, ep_idx)) = viewer.geometry_drag {
+                // ── Endpoint drag: update geometry item in-place ───────────────
+                if let (Some(pos), Some((_, phys_h, scale, v_flip, origin))) =
+                    (response.interact_pointer_pos(), plane_transform)
+                {
+                    let u_mm     = (pos.x - origin.x) / scale;
+                    let v_mm_raw = (pos.y - origin.y) / scale;
+                    let v_mm     = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
+                    if let Some(item) = viewer.geometry_items.get_mut(item_idx) {
+                        match item {
+                            GeometryItem::Distance { p1, p2 } => {
+                                let ep = if ep_idx == 0 { p1 } else { p2 };
+                                *ep = match plane {
+                                    Plane::Axial    => [u_mm, v_mm,   ep[2]],
+                                    Plane::Coronal  => [u_mm, ep[1],  v_mm ],
+                                    Plane::Sagittal => [ep[0], u_mm,  v_mm ],
+                                };
+                            }
+                            GeometryItem::Angle { arm1, apex, arm2 } => {
+                                let ep = match ep_idx {
+                                    0 => arm1,
+                                    1 => apex,
+                                    _ => arm2,
+                                };
+                                *ep = match plane {
+                                    Plane::Axial    => [u_mm, v_mm,   ep[2]],
+                                    Plane::Coronal  => [u_mm, ep[1],  v_mm ],
+                                    Plane::Sagittal => [ep[0], u_mm,  v_mm ],
+                                };
+                            }
                         }
-                        Plane::Coronal => {
-                            viewer.cursor.x = (viewer.cursor.x - delta.x / (dx * scale))
-                                .clamp(0.0, nx.saturating_sub(1) as f32);
-                            viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
-                                .clamp(0.0, nz.saturating_sub(1) as f32);
-                            dirty.sagittal = true;
-                            dirty.axial    = true;
-                        }
-                        Plane::Sagittal => {
-                            viewer.cursor.y = (viewer.cursor.y - delta.x / (dy * scale))
-                                .clamp(0.0, ny.saturating_sub(1) as f32);
-                            viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
-                                .clamp(0.0, nz.saturating_sub(1) as f32);
-                            dirty.coronal = true;
-                            dirty.axial   = true;
+                    }
+                }
+            } else {
+                // ── Pan / navigate ─────────────────────────────────────────────
+                let delta = response.drag_delta();
+                if let Some((nz, ny, nx)) = vol_dims {
+                    let (dz, dy, dx) = spacing;
+                    let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+                    let scale = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
+                    if scale > 0.0 {
+                        match plane {
+                            Plane::Axial => {
+                                viewer.cursor.x = (viewer.cursor.x - delta.x / (dx * scale))
+                                    .clamp(0.0, nx.saturating_sub(1) as f32);
+                                viewer.cursor.y = (viewer.cursor.y - delta.y / (dy * scale))
+                                    .clamp(0.0, ny.saturating_sub(1) as f32);
+                                dirty.sagittal = true;
+                                dirty.coronal  = true;
+                            }
+                            Plane::Coronal => {
+                                viewer.cursor.x = (viewer.cursor.x - delta.x / (dx * scale))
+                                    .clamp(0.0, nx.saturating_sub(1) as f32);
+                                viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
+                                    .clamp(0.0, nz.saturating_sub(1) as f32);
+                                dirty.sagittal = true;
+                                dirty.axial    = true;
+                            }
+                            Plane::Sagittal => {
+                                viewer.cursor.y = (viewer.cursor.y - delta.x / (dy * scale))
+                                    .clamp(0.0, ny.saturating_sub(1) as f32);
+                                viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
+                                    .clamp(0.0, nz.saturating_sub(1) as f32);
+                                dirty.coronal = true;
+                                dirty.axial   = true;
+                            }
                         }
                     }
                 }
             }
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            // Button fully released — clear any active endpoint drag.
+            // (Keep geometry_drag while the button is held but below drag threshold.)
+            viewer.geometry_drag = None;
         }
 
         // ── Right-drag: windowing ──────────────────────────────────────────────
@@ -561,21 +716,22 @@ pub(super) fn render_viewport_cells(
                         };
                         let hu = viewer.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
                         if let Some(hu) = hu {
+                            // Compute patient LPS position for this voxel.
+                            let p_iop   = viewer.iop_or_identity();
+                            let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
+                            let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
+                            let normal  = geometry::cross3(col_dir, row_dir);
+                            let orig    = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+                            let (pdz, pdy, pdx) = spacing;
+                            let px = orig[0] + xi as f32 * pdx * col_dir[0] + yi as f32 * pdy * row_dir[0] + zi as f32 * pdz * normal[0];
+                            let py = orig[1] + xi as f32 * pdx * col_dir[1] + yi as f32 * pdy * row_dir[1] + zi as f32 * pdz * normal[1];
+                            let pz = orig[2] + xi as f32 * pdx * col_dir[2] + yi as f32 * pdy * row_dir[2] + zi as f32 * pdz * normal[2];
+
                             let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
-                                let vol = viewer.volume.as_ref()?;
-                                let p_iop = viewer.iop_or_identity();
-                                let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
-                                let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
-                                let normal  = geometry::cross3(col_dir, row_dir);
-                                let (pdz, pdy, pdx) = vol.spacing;
-                                let orig = vol.origin;
-                                let px = orig[0] + xi as f32 * pdx * col_dir[0] + yi as f32 * pdy * row_dir[0] + zi as f32 * pdz * normal[0];
-                                let py = orig[1] + xi as f32 * pdx * col_dir[1] + yi as f32 * pdy * row_dir[1] + zi as f32 * pdz * normal[1];
-                                let pz = orig[2] + xi as f32 * pdx * col_dir[2] + yi as f32 * pdy * row_dir[2] + zi as f32 * pdz * normal[2];
-                                let d_iop = ov.iop;
-                                let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-                                let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-                                let d_nrm = geometry::cross3(d_col, d_row);
+                                let d_iop  = ov.iop;
+                                let d_col  = [d_iop[0], d_iop[1], d_iop[2]];
+                                let d_row  = [d_iop[3], d_iop[4], d_iop[5]];
+                                let d_nrm  = geometry::cross3(d_col, d_row);
                                 let (d_dz, d_dy, d_dx) = ov.volume.spacing;
                                 let d_orig = ov.volume.origin;
                                 let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
@@ -591,9 +747,9 @@ pub(super) fn render_viewport_cells(
                                 Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
                             });
                             viewer.markers.push(PointMarker {
-                                x_mm: xi as f32 * dx,
-                                y_mm: yi as f32 * dy,
-                                z_mm: zi as f32 * dz,
+                                x_mm: px,
+                                y_mm: py,
+                                z_mm: pz,
                                 hu,
                                 dose_gy,
                                 kind: MarkerKind::UserDefined,

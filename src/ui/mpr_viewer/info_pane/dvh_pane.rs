@@ -1,0 +1,398 @@
+use std::sync::Arc;
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+
+use super::super::MprViewer;
+use super::super::dvh;
+use super::super::types::PaneDirtyFlags;
+use super::{TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, TAB_STROKE};
+
+pub(super) fn render_dvh(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    _vol_dims: Option<(usize, usize, usize)>,
+    _spacing: (f32, f32, f32),
+    _dirty: &mut PaneDirtyFlags,
+) {
+    // Refresh the cache lazily. The dose overlay is the first visible layer;
+    // when there's no visible overlay we show a hint and bail.
+    let dose_idx = viewer.overlays.iter().position(|o| o.visible);
+    let Some(dose_idx) = dose_idx else {
+        ui.label(
+            RichText::new("Make a dose overlay visible to see the DVH.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
+
+    // Lazily compute DVH for visible structures that have a mesh ready.
+    viewer.ensure_dvh_cache(dose_idx);
+
+    // Collect the (structure_idx, dvh) entries to draw, filtered by the DVH
+    // selection set in the ROI table.
+    let entries: Vec<(usize, &dvh::Dvh)> = (0..viewer.structures.len())
+        .filter_map(|si| {
+            if !viewer.structure_dvh_selected.get(si).copied().unwrap_or(false) {
+                return None;
+            }
+            viewer.dvh_cache.get(si).and_then(|c| c.as_ref()).map(|d| (si, d))
+        })
+        .collect();
+
+    let any_selected = viewer.structure_dvh_selected.iter().any(|s| *s);
+    if entries.is_empty() {
+        let msg = if any_selected {
+            "Computing DVH curves…"
+        } else {
+            "Tick the DVH column in the ROI panel to include structures here."
+        };
+        ui.label(
+            RichText::new(msg)
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        if any_selected {
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+
+    // X-axis maximum: the largest max-dose across visible curves, so all
+    // structures share the same dose scale. Y-axis is volume fraction.
+    let global_max_dose = entries
+        .iter()
+        .map(|(_, d)| d.max_dose_gy)
+        .fold(0.0_f32, f32::max)
+        .max(1e-6);
+
+    // Layout: caption row, plot area, legend below.
+    ui.label(
+        RichText::new(format!(
+            "Cumulative DVH — 100 % dose = {:.2} Gy",
+            global_max_dose
+        ))
+        .color(TEXT_MUTED)
+        .small(),
+    );
+
+    let avail = ui.available_size();
+    let plot_height = (avail.y - 90.0).max(160.0);
+    let (rect, _resp) = ui.allocate_exact_size(
+        Vec2::new(avail.x, plot_height),
+        Sense::hover(),
+    );
+    draw_dvh_plot(ui, rect, &entries, global_max_dose, viewer);
+
+    ui.add_space(6.0);
+    draw_dvh_legend(ui, &entries, viewer);
+}
+
+pub(super) fn draw_dvh_plot(
+    ui: &Ui,
+    rect: Rect,
+    entries: &[(usize, &dvh::Dvh)],
+    global_max_dose: f32,
+    viewer: &MprViewer,
+) {
+    let painter = ui.painter_at(rect);
+
+    // Plot area: leave room for axis labels.
+    let margin_left = 36.0;
+    let margin_right = 8.0;
+    let margin_top = 8.0;
+    let margin_bottom = 26.0;
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + margin_left, rect.top() + margin_top),
+        Pos2::new(rect.right() - margin_right, rect.bottom() - margin_bottom),
+    );
+
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 20, 20));
+
+    // Grid + ticks every 10 %.
+    let grid_stroke = Stroke::new(0.5, Color32::from_rgb(48, 48, 48));
+    let axis_stroke = Stroke::new(1.0, Color32::from_rgb(140, 140, 140));
+    for t in 0..=10 {
+        let frac = t as f32 / 10.0;
+        // Vertical gridline (constant dose)
+        let x = plot.left() + frac * plot.width();
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            grid_stroke,
+        );
+        // Horizontal gridline (constant volume)
+        let y = plot.bottom() - frac * plot.height();
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            grid_stroke,
+        );
+    }
+
+    // Axes.
+    painter.line_segment(
+        [Pos2::new(plot.left(), plot.top()), Pos2::new(plot.left(), plot.bottom())],
+        axis_stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(plot.left(), plot.bottom()), Pos2::new(plot.right(), plot.bottom())],
+        axis_stroke,
+    );
+
+    // Tick labels (0/20/40/60/80/100).
+    let tick_font = FontId::proportional(10.0);
+    for t in (0..=10).step_by(2) {
+        let frac = t as f32 / 10.0;
+        let x = plot.left() + frac * plot.width();
+        painter.text(
+            Pos2::new(x, plot.bottom() + 2.0),
+            Align2::CENTER_TOP,
+            format!("{}", t * 10),
+            tick_font.clone(),
+            TEXT_MUTED,
+        );
+        let y = plot.bottom() - frac * plot.height();
+        painter.text(
+            Pos2::new(plot.left() - 4.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{}", t * 10),
+            tick_font.clone(),
+            TEXT_MUTED,
+        );
+    }
+
+    // Axis titles.
+    painter.text(
+        Pos2::new(plot.center().x, rect.bottom() - 2.0),
+        Align2::CENTER_BOTTOM,
+        "Dose (% of max)",
+        FontId::proportional(10.0),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 2.0, plot.center().y),
+        Align2::LEFT_CENTER,
+        "Vol %",
+        FontId::proportional(10.0),
+        TEXT_SECONDARY,
+    );
+
+    // Curves. Draw the hovered structure's curve last (and thicker) so it
+    // sits on top of its neighbours — mirrors the same highlight behaviour
+    // the MPR viewports apply to contour outlines.
+    let hovered = viewer.hovered_structure;
+    let draw_curve = |painter: &egui::Painter, si: usize, d: &dvh::Dvh, stroke: Stroke| {
+        let mut prev: Option<Pos2> = None;
+        for (dose_gy, frac) in &d.points {
+            let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
+            let x = plot.left() + dose_pct * plot.width();
+            let y = plot.bottom() - frac.clamp(0.0, 1.0) * plot.height();
+            let p = Pos2::new(x, y);
+            if let Some(pp) = prev {
+                painter.line_segment([pp, p], stroke);
+            }
+            prev = Some(p);
+        }
+        let _ = si;
+    };
+    for (si, d) in entries {
+        if d.points.len() < 2 || d.max_dose_gy <= 0.0 {
+            continue;
+        }
+        if hovered == Some(*si) {
+            continue; // drawn after the loop, on top
+        }
+        let color = viewer.structures[*si].color;
+        draw_curve(&painter, *si, d, Stroke::new(1.5, color));
+    }
+    if let Some(h) = hovered {
+        if let Some((si, d)) = entries.iter().find(|(si, _)| *si == h) {
+            if d.points.len() >= 2 && d.max_dose_gy > 0.0 {
+                let color = viewer.structures[*si].color;
+                draw_curve(&painter, *si, d, Stroke::new(3.0, color));
+            }
+        }
+    }
+
+    // Hover crosshair + per-curve readout tooltip.
+    if let Some(hp) = ui.input(|i| i.pointer.hover_pos()) {
+        if plot.contains(hp) {
+            let dose_pct_at_cursor = ((hp.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+            let dose_gy_at_cursor = dose_pct_at_cursor * global_max_dose;
+
+            // Vertical guide line at cursor x within the plot.
+            painter.line_segment(
+                [Pos2::new(hp.x, plot.top()), Pos2::new(hp.x, plot.bottom())],
+                Stroke::new(0.5, Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+            );
+
+            // Per-curve sample at the cursor's dose. Paint a small dot and
+            // collect readings for the tooltip.
+            let mut readings: Vec<(usize, f32)> = Vec::with_capacity(entries.len());
+            for (si, d) in entries {
+                if d.points.len() < 2 || d.max_dose_gy <= 0.0 {
+                    continue;
+                }
+                let frac = sample_dvh_at_dose(d, dose_gy_at_cursor).clamp(0.0, 1.0);
+                let y = plot.bottom() - frac * plot.height();
+                painter.circle_filled(
+                    Pos2::new(hp.x, y),
+                    3.0,
+                    viewer.structures[*si].color,
+                );
+                readings.push((*si, frac));
+            }
+
+            if viewer.dvh_sort_alphabetical {
+                readings.sort_by(|(si_a, _), (si_b, _)| {
+                    let a = viewer.structures.get(*si_a).map_or("", |s| s.name.as_str());
+                    let b = viewer.structures.get(*si_b).map_or("", |s| s.name.as_str());
+                    a.cmp(b)
+                });
+            } else {
+                readings.sort_by(|(_, fa), (_, fb)| {
+                    fb.partial_cmp(fa).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+
+            draw_dvh_hover_tooltip(
+                &painter,
+                hp,
+                dose_gy_at_cursor,
+                dose_pct_at_cursor * 100.0,
+                &readings,
+                viewer,
+            );
+        }
+    }
+}
+
+/// Linearly interpolate the cumulative-volume fraction at `dose_gy` from the
+/// stored DVH points (sorted by ascending dose). Outside the recorded range
+/// the curve is clamped to the closest endpoint value, which matches the
+/// physical interpretation: 1.0 at zero dose, ~0 beyond the max.
+pub(super) fn sample_dvh_at_dose(d: &dvh::Dvh, dose_gy: f32) -> f32 {
+    if d.points.is_empty() { return 0.0; }
+    if dose_gy <= d.points[0].0 { return d.points[0].1; }
+    let last = d.points.last().copied().unwrap();
+    if dose_gy >= last.0 { return last.1; }
+    // Binary search for the bracketing pair.
+    let mut lo = 0usize;
+    let mut hi = d.points.len() - 1;
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if d.points[mid].0 <= dose_gy { lo = mid; } else { hi = mid; }
+    }
+    let (xa, ya) = d.points[lo];
+    let (xb, yb) = d.points[hi];
+    let denom = (xb - xa).max(1e-6);
+    let t = ((dose_gy - xa) / denom).clamp(0.0, 1.0);
+    ya + t * (yb - ya)
+}
+
+pub(super) fn draw_dvh_hover_tooltip(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    dose_gy: f32,
+    dose_pct: f32,
+    readings: &[(usize, f32)],
+    viewer: &MprViewer,
+) {
+    const PAD: f32 = 6.0;
+    const LINE_GAP: f32 = 2.0;
+    const SWATCH: f32 = 9.0;
+    const BG: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 230);
+    const FG: Color32 = Color32::from_rgb(240, 240, 240);
+    const STROKE_COL: Color32 = Color32::from_gray(90);
+
+    let header_font = FontId::proportional(11.0);
+    let body_font   = FontId::monospace(10.0);
+
+    let header = painter.layout_no_wrap(
+        format!("Dose: {:.2} Gy  ({:.1}%)", dose_gy, dose_pct),
+        header_font,
+        FG,
+    );
+
+    // One galley per ROI line so we can paint each with its color swatch.
+    let body: Vec<(Color32, Arc<egui::Galley>)> = readings
+        .iter()
+        .filter_map(|(si, frac)| {
+            let s = viewer.structures.get(*si)?;
+            let line = format!("{}: {:>5.1}%", s.name, frac * 100.0);
+            Some((s.color, painter.layout_no_wrap(line, body_font.clone(), FG)))
+        })
+        .collect();
+
+    let body_w = body.iter()
+        .map(|(_, g)| g.size().x)
+        .fold(0.0_f32, f32::max);
+    let body_row_h = body.iter()
+        .map(|(_, g)| g.size().y.max(SWATCH))
+        .fold(0.0_f32, f32::max);
+    let content_w = header.size().x.max(SWATCH + 6.0 + body_w);
+    let content_h = header.size().y
+        + if body.is_empty() { 0.0 } else {
+            LINE_GAP + body.len() as f32 * body_row_h + (body.len() as f32 - 1.0) * LINE_GAP
+        };
+    let size = Vec2::new(content_w + PAD * 2.0, content_h + PAD * 2.0);
+
+    let clip = painter.clip_rect();
+    // Default placement: below and slightly right of the cursor.
+    let mut tl = Pos2::new(anchor.x + 14.0, anchor.y + 14.0);
+    if tl.x + size.x > clip.max.x { tl.x = anchor.x - 14.0 - size.x; }
+    if tl.y + size.y > clip.max.y { tl.y = anchor.y - 14.0 - size.y; }
+    tl.x = tl.x.max(clip.min.x + 2.0);
+    tl.y = tl.y.max(clip.min.y + 2.0);
+
+    let bg = Rect::from_min_size(tl, size);
+    painter.rect_filled(bg, 3.0, BG);
+    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+
+    let header_h = header.size().y;
+    painter.galley(Pos2::new(tl.x + PAD, tl.y + PAD), header, FG);
+
+    let mut y = tl.y + PAD + header_h + LINE_GAP;
+    for (color, galley) in body {
+        let swatch = Rect::from_min_size(
+            Pos2::new(tl.x + PAD, y + (body_row_h - SWATCH) * 0.5),
+            Vec2::splat(SWATCH),
+        );
+        painter.rect_filled(swatch, 1.0, color);
+        painter.rect_stroke(swatch, 1.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+        painter.galley(
+            Pos2::new(swatch.right() + 6.0, y + (body_row_h - galley.size().y) * 0.5),
+            galley,
+            FG,
+        );
+        y += body_row_h + LINE_GAP;
+    }
+}
+
+pub(super) fn draw_dvh_legend(ui: &mut Ui, entries: &[(usize, &dvh::Dvh)], viewer: &MprViewer) {
+    ui.horizontal_wrapped(|ui| {
+        for (si, d) in entries {
+            let s = &viewer.structures[*si];
+            let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 10.0), Sense::hover());
+            ui.painter().rect_filled(sw_rect, 1.0, s.color);
+            ui.painter().rect_stroke(
+                sw_rect,
+                1.0,
+                Stroke::new(0.5, TAB_STROKE),
+                egui::StrokeKind::Outside,
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{}  ({:.1} cm³, max {:.2} Gy)",
+                    s.name,
+                    d.total_volume_mm3 / 1000.0,
+                    d.max_dose_gy,
+                ))
+                .small()
+                .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+        }
+    });
+}
