@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::backend::references::RefsLoadState;
 use crate::model::RtBundlePhase;
 use crate::ui::diff_viewer::DicomDiffViewer;
+use crate::ui::mpr_viewer::LoadedInstanceRef;
 
 use super::DicomBrowserApp;
 use super::series_worker::decode_series_frames;
@@ -212,11 +213,12 @@ impl DicomBrowserApp {
                     instance_order,
                     frame_in_instance,
                     frame,
+                    sop_uid,
                 } => {
                     // Buffer — released in batches below so the progress bar
                     // advances across multiple repaints.
                     self.frame_inbox
-                        .push_back((tab_idx, instance_order, frame_in_instance, frame));
+                        .push_back((tab_idx, instance_order, frame_in_instance, frame, sop_uid));
                 }
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
@@ -257,6 +259,22 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TaskResult::SeriesViewerNativeRef { tab_idx, study_uid, series_uid, sop_uid, sop_class_uid, modality } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            if viewer.native_instance_ref.is_none() {
+                                viewer.native_instance_ref = Some(LoadedInstanceRef {
+                                    label:         modality.clone(),
+                                    modality,
+                                    study_uid,
+                                    series_uid,
+                                    sop_uid,
+                                    sop_class_uid,
+                                });
+                            }
+                        }
+                    }
+                }
                 TaskResult::MprBuildProgress { tab_idx, done, total } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
@@ -270,6 +288,13 @@ impl DicomBrowserApp {
                             viewer.apply_volume(volume);
                             *loading = false;
                             self.status = "MPR volume ready".to_owned();
+                        }
+                    }
+                }
+                TaskResult::MprSliceSopUids { tab_idx, sop_uids } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.slice_sop_uids = sop_uids;
                         }
                     }
                 }
@@ -456,10 +481,10 @@ impl DicomBrowserApp {
         // another repaint.
         const MAX_FRAMES_PER_REPAINT: usize = 4;
         for _ in 0..MAX_FRAMES_PER_REPAINT {
-            let Some((tab_idx, instance_order, frame_in_instance, frame)) = self.frame_inbox.pop_front() else { break };
+            let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) = self.frame_inbox.pop_front() else { break };
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                 if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                    viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                    viewer.add_frame_with_order(frame, instance_order, frame_in_instance, sop_uid);
                 }
             }
         }
@@ -467,7 +492,7 @@ impl DicomBrowserApp {
         // ── Finalize tabs whose Done arrived and whose inbox is now empty ─────
         let finalized: Vec<usize> = self.pending_done
             .iter()
-            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _)| *i != idx))
+            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _, _)| *i != idx))
             .copied()
             .collect();
         for tab_idx in finalized {
@@ -476,7 +501,7 @@ impl DicomBrowserApp {
                 if let TabContent::Mpr { loading, viewer, .. } = &mut tab.content {
                     // Hand off the heavy build to a background thread so
                     // the UI stays responsive (the spinner keeps animating).
-                    let (frames, order, spacing_mm, iop, modality) = viewer.prepare_for_build();
+                    let (frames, order, spacing_mm, iop, modality, sop_uids) = viewer.prepare_for_build();
                     let tx  = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
@@ -497,9 +522,13 @@ impl DicomBrowserApp {
 
                         // Sort by IPP · normal (ascending = inferior → superior).
                         // Falls back to (instance_order, frame_in_instance) when
-                        // IPP is missing.
-                        let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
-                        combined.sort_by(|(fa, oa), (fb, ob)| {
+                        // IPP is missing.  Carry sop_uids through the sort so
+                        // the final Vec aligns with volume Z indices.
+                        let mut combined: Vec<_> = frames.into_iter()
+                            .zip(order)
+                            .zip(sop_uids)
+                            .collect();
+                        combined.sort_by(|((fa, oa), _), ((fb, ob), _)| {
                             use crate::model::RawFrame;
                             let ta = match fa {
                                 RawFrame::Gray { image_position: Some(p), .. } =>
@@ -517,7 +546,9 @@ impl DicomBrowserApp {
                                 _ => oa.cmp(ob),
                             }
                         });
-                        let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
+                        let sorted_sop_uids: Vec<String> =
+                            combined.iter().map(|(_, s)| s.clone()).collect();
+                        let sorted: Vec<_> = combined.into_iter().map(|((f, _), _)| f).collect();
                         let total = sorted.len();
                         // Extract origin IPP from the first spatially-sorted frame so the
                         // primary volume's patient-coordinate math works for the REG overlay.
@@ -550,6 +581,7 @@ impl DicomBrowserApp {
                         );
                         if let Some(volume) = volume {
                             let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                            let _ = tx.send(TaskResult::MprSliceSopUids { tab_idx, sop_uids: sorted_sop_uids });
                             ctx.request_repaint();
                         }
                     });

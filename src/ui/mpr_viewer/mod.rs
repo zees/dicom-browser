@@ -41,6 +41,7 @@ type PrepareForBuildResult = (
     Option<(f32, f32, f32)>,
     Option<[f32; 6]>,
     Option<String>,
+    Vec<String>,   // per-frame SOPInstanceUIDs, same index as frames
 );
 
 // ---------------------------------------------------------------------------
@@ -78,8 +79,9 @@ pub use types::{
 /// architecture.
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
-    frames:      Vec<RawFrame>,
-    frame_order: Vec<(usize, usize)>,
+    frames:          Vec<RawFrame>,
+    frame_order:     Vec<(usize, usize)>,
+    frame_sop_uids:  Vec<String>,
 
     // ── Volume ──────────────────────────────────────────────────────────────
     pub volume: Option<Arc<ImageVolume>>,
@@ -167,6 +169,9 @@ pub struct MprViewer {
     pub geometry_items: Vec<GeometryItem>,
     /// Currently active geometry tool and its in-progress placement state.
     pub active_geometry_tool: GeometryTool,
+    /// Endpoint being dragged: `(geometry_items index, endpoint index)`.
+    /// Distance: 0=p1, 1=p2.  Angle: 0=arm1, 1=apex, 2=arm2.
+    pub(super) geometry_drag: Option<(usize, usize)>,
 
     /// RT bundle instances that were loaded to build this viewer
     /// (e.g. RTSTRUCT, RTPLAN, RTDOSE). Displayed in the sidebar so the user
@@ -174,6 +179,13 @@ pub struct MprViewer {
     pub loaded_instances: Vec<LoadedInstanceRef>,
     /// Set when a "View" button in the sidebar is clicked — drained by the tab system.
     pub pending_open_instance: Option<LoadedInstanceRef>,
+    /// A representative instance from the native (acquired) plane of the series.
+    /// Used by the eye button in the Axial viewport to open the series in an
+    /// Attribute Viewer.
+    pub native_instance_ref: Option<LoadedInstanceRef>,
+    /// SOPInstanceUIDs in Z-slice order (same ordering as the built volume).
+    /// Index `n` holds the SOP UID of axial slice `n`.
+    pub slice_sop_uids: Vec<String>,
 
     /// Summary info derived from the RT bundle (label + date/time). Shown as
     /// "Plan" and "Date" rows below the patient demographics in the sidebar.
@@ -257,9 +269,10 @@ impl MprViewer {
     /// initial value is never seen in practice.
     pub fn new(patient: PatientInfo) -> Self {
         Self {
-            frames:      Vec::new(),
-            frame_order: Vec::new(),
-            volume:      None,
+            frames:         Vec::new(),
+            frame_order:    Vec::new(),
+            frame_sop_uids: Vec::new(),
+            volume:         None,
             cursor:      Cursor3D::new(0.0, 0.0, 0.0),
             window_center: 0.0,
             window_width:  1.0,
@@ -294,8 +307,11 @@ impl MprViewer {
             markers:              Vec::new(),
             geometry_items:       Vec::new(),
             active_geometry_tool: GeometryTool::None,
+            geometry_drag:        None,
             loaded_instances: Vec::new(),
             pending_open_instance: None,
+            native_instance_ref: None,
+            slice_sop_uids: Vec::new(),
             rt_bundle_info: None,
             series_description: None,
             series_date: String::new(),
@@ -393,12 +409,14 @@ impl MprViewer {
         frame: RawFrame,
         instance_order: usize,
         frame_in_instance: usize,
+        sop_uid: String,
     ) {
         if matches!(frame, RawFrame::Gray { .. }) {
             self.has_gray_frames = true;
         }
         self.frames.push(frame);
         self.frame_order.push((instance_order, frame_in_instance));
+        self.frame_sop_uids.push(sop_uid);
     }
 
     /// Drain the accumulated frames and order for off-thread volume construction.
@@ -415,6 +433,7 @@ impl MprViewer {
             pending.spacing_mm,
             pending.iop,
             pending.modality,
+            std::mem::take(&mut self.frame_sop_uids),
         )
     }
 

@@ -82,7 +82,7 @@ pub struct DicomBrowserApp {
 
     // Frames buffered from the worker; released in small batches per repaint
     // so the progress bar advances visibly.
-    frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame)>,
+    frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame, String)>,
     // Tab indices for which SeriesViewerDone arrived but frame_inbox still
     // holds frames; finalized once the inbox drains.
     pending_done: std::collections::HashSet<usize>,

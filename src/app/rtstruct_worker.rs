@@ -112,6 +112,7 @@ pub(super) fn load_rtstruct_into_mpr(
     let mut spacing_sent = false;
     let mut iop_sent = false;
     let mut modality_sent = false;
+    let mut native_ref_sent = false;
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
@@ -200,6 +201,18 @@ pub(super) fn load_rtstruct_into_mpr(
             }
         }
 
+        if !native_ref_sent && !img_ref.sop_instance_uid.is_empty() {
+            let _ = tx.send(TaskResult::SeriesViewerNativeRef {
+                tab_idx,
+                study_uid:     study_uid.to_owned(),
+                series_uid:    img_ref.series_instance_uid.clone(),
+                sop_uid:       img_ref.sop_instance_uid.clone(),
+                sop_class_uid: img_ref.sop_class_uid.clone(),
+                modality:      decoded.modality.clone().unwrap_or_default(),
+            });
+            native_ref_sent = true;
+        }
+
         if let Some(pos) = first_gray_image_position(&decoded.frames) {
             ref_image_positions.insert(img_ref.sop_instance_uid.clone(), pos);
         }
@@ -221,6 +234,7 @@ pub(super) fn load_rtstruct_into_mpr(
             fallback_order
         };
 
+        let frame_sop_uid = img_ref.sop_instance_uid.clone();
         for (frame_in_instance, frame) in decoded.frames.into_iter().enumerate() {
             total_frames += 1;
             let _ = tx.send(TaskResult::SeriesViewerFrame {
@@ -228,6 +242,7 @@ pub(super) fn load_rtstruct_into_mpr(
                 instance_order,
                 frame_in_instance,
                 frame,
+                sop_uid: frame_sop_uid.clone(),
             });
         }
 

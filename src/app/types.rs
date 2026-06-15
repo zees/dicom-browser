@@ -63,6 +63,8 @@ pub(super) enum TaskResult {
         instance_order: usize,
         frame_in_instance: usize,
         frame: RawFrame,
+        /// SOPInstanceUID of the instance this frame belongs to.
+        sop_uid: String,
     },
     /// Pixel data absent or decode failed.
     SeriesViewerError {
@@ -103,6 +105,17 @@ pub(super) enum TaskResult {
         tab_idx:  usize,
         modality: String,
     },
+    /// A representative instance from the native (acquired) plane of the series.
+    /// Used to populate the eye-button shortcut in the Axial viewport so the
+    /// user can jump straight to the DICOM attributes of the current series.
+    SeriesViewerNativeRef {
+        tab_idx:      usize,
+        study_uid:    String,
+        series_uid:   String,
+        sop_uid:      String,
+        sop_class_uid: String,
+        modality:     String,
+    },
     /// Slice-by-slice progress while the MPR volume is being assembled.
     MprBuildProgress {
         tab_idx: usize,
@@ -113,6 +126,12 @@ pub(super) enum TaskResult {
     MprVolumeReady {
         tab_idx: usize,
         volume:  ImageVolume,
+    },
+    /// SOPInstanceUIDs in the same order as the volume's Z slices (sorted by IPP·normal).
+    /// Sent immediately after `MprVolumeReady` from the same build thread.
+    MprSliceSopUids {
+        tab_idx:  usize,
+        sop_uids: Vec<String>,
     },
     /// Parsed RTSTRUCT contours, converted into MPR-local millimetres.
     RtStructContoursReady {

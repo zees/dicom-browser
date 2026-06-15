@@ -1651,12 +1651,13 @@ fn render_geometry_compact(
     }
     if let Some(i) = to_jump {
         if let Some((nz, ny, nx)) = vol_dims {
-            let (dz, dy, dx) = spacing;
-            let snap = &snaps[i];
-            if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                viewer.cursor.x = (snap.x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                viewer.cursor.y = (snap.y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                viewer.cursor.z = (snap.z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+            let snap   = &snaps[i];
+            let iop    = viewer.iop_or_identity();
+            let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+            if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [snap.x, snap.y, snap.z]) {
+                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
                 dirty.mark_all();
             }
         }
