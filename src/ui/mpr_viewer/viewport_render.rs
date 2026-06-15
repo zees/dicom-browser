@@ -561,21 +561,22 @@ pub(super) fn render_viewport_cells(
                         };
                         let hu = viewer.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
                         if let Some(hu) = hu {
+                            // Compute patient LPS position for this voxel.
+                            let p_iop   = viewer.iop_or_identity();
+                            let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
+                            let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
+                            let normal  = geometry::cross3(col_dir, row_dir);
+                            let orig    = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+                            let (pdz, pdy, pdx) = spacing;
+                            let px = orig[0] + xi as f32 * pdx * col_dir[0] + yi as f32 * pdy * row_dir[0] + zi as f32 * pdz * normal[0];
+                            let py = orig[1] + xi as f32 * pdx * col_dir[1] + yi as f32 * pdy * row_dir[1] + zi as f32 * pdz * normal[1];
+                            let pz = orig[2] + xi as f32 * pdx * col_dir[2] + yi as f32 * pdy * row_dir[2] + zi as f32 * pdz * normal[2];
+
                             let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
-                                let vol = viewer.volume.as_ref()?;
-                                let p_iop = viewer.iop_or_identity();
-                                let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
-                                let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
-                                let normal  = geometry::cross3(col_dir, row_dir);
-                                let (pdz, pdy, pdx) = vol.spacing;
-                                let orig = vol.origin;
-                                let px = orig[0] + xi as f32 * pdx * col_dir[0] + yi as f32 * pdy * row_dir[0] + zi as f32 * pdz * normal[0];
-                                let py = orig[1] + xi as f32 * pdx * col_dir[1] + yi as f32 * pdy * row_dir[1] + zi as f32 * pdz * normal[1];
-                                let pz = orig[2] + xi as f32 * pdx * col_dir[2] + yi as f32 * pdy * row_dir[2] + zi as f32 * pdz * normal[2];
-                                let d_iop = ov.iop;
-                                let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-                                let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-                                let d_nrm = geometry::cross3(d_col, d_row);
+                                let d_iop  = ov.iop;
+                                let d_col  = [d_iop[0], d_iop[1], d_iop[2]];
+                                let d_row  = [d_iop[3], d_iop[4], d_iop[5]];
+                                let d_nrm  = geometry::cross3(d_col, d_row);
                                 let (d_dz, d_dy, d_dx) = ov.volume.spacing;
                                 let d_orig = ov.volume.origin;
                                 let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
@@ -591,9 +592,9 @@ pub(super) fn render_viewport_cells(
                                 Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
                             });
                             viewer.markers.push(PointMarker {
-                                x_mm: xi as f32 * dx,
-                                y_mm: yi as f32 * dy,
-                                z_mm: zi as f32 * dz,
+                                x_mm: px,
+                                y_mm: py,
+                                z_mm: pz,
                                 hu,
                                 dose_gy,
                                 kind: MarkerKind::UserDefined,

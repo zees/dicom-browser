@@ -566,13 +566,10 @@ impl MprViewer {
                     iso[1] - vol.origin[1],
                     iso[2] - vol.origin[2],
                 ];
-                let x_mm = geometry::dot3(off, col_dir);
-                let y_mm = geometry::dot3(off, row_dir);
-                let z_mm = geometry::dot3(off, normal);
 
-                let xi = (x_mm / dx).round() as isize;
-                let yi = (y_mm / dy).round() as isize;
-                let zi = (z_mm / dz).round() as isize;
+                let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
+                let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
+                let zi = (geometry::dot3(off, normal)  / dz).round() as isize;
                 let nx = vol.cols()     as isize;
                 let ny = vol.rows()     as isize;
                 let nz = vol.n_slices() as isize;
@@ -603,7 +600,7 @@ impl MprViewer {
                     Some(slice_extraction::dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
                 });
 
-                PointMarker { x_mm, y_mm, z_mm, hu, dose_gy, kind: MarkerKind::Isocenter(i + 1) }
+                PointMarker { x_mm: iso[0], y_mm: iso[1], z_mm: iso[2], hu, dose_gy, kind: MarkerKind::Isocenter(i + 1) }
             })
             .collect()
     }

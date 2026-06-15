@@ -8,7 +8,7 @@ use super::structure_cache;
 use super::dvh;
 use super::three_d;
 use super::bev as bev_mod;
-use super::geometry::{scale3, add3, cross3, dot3, normalize3};
+use super::geometry::{scale3, add3, cross3, dot3, normalize3, voxel_to_patient, patient_to_voxel_unclamped};
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -1126,27 +1126,43 @@ fn show_cursor_coordinates(
     };
 
     let (dz, dy, dx) = spacing;
-    let mut x_mm = viewer.cursor.x * dx;
-    let mut y_mm = viewer.cursor.y * dy;
-    let mut z_mm = viewer.cursor.z * dz;
+    let iop    = viewer.iop_or_identity();
+    let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+    let lps = voxel_to_patient(iop, origin, spacing, viewer.cursor.x, viewer.cursor.y, viewer.cursor.z);
+    let mut x_mm = lps[0];
+    let mut y_mm = lps[1];
+    let mut z_mm = lps[2];
 
+    let step = dx.min(dy).min(dz).max(0.1);
     ui.scope(|ui| {
         ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
         ui.horizontal(|ui| {
             ui.label(RichText::new("X").color(TEXT_SECONDARY).small());
-            if ui.add(egui::DragValue::new(&mut x_mm).speed(dx.max(0.1))).changed() && dx > 0.0 {
-                viewer.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                dirty.mark_all();
+            if ui.add(egui::DragValue::new(&mut x_mm).speed(step)).changed() {
+                if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm]) {
+                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                    dirty.mark_all();
+                }
             }
             ui.label(RichText::new("Y").color(TEXT_SECONDARY).small());
-            if ui.add(egui::DragValue::new(&mut y_mm).speed(dy.max(0.1))).changed() && dy > 0.0 {
-                viewer.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                dirty.mark_all();
+            if ui.add(egui::DragValue::new(&mut y_mm).speed(step)).changed() {
+                if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm]) {
+                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                    dirty.mark_all();
+                }
             }
             ui.label(RichText::new("Z").color(TEXT_SECONDARY).small());
-            if ui.add(egui::DragValue::new(&mut z_mm).speed(dz.max(0.1))).changed() && dz > 0.0 {
-                viewer.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                dirty.mark_all();
+            if ui.add(egui::DragValue::new(&mut z_mm).speed(step)).changed() {
+                if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm]) {
+                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                    dirty.mark_all();
+                }
             }
         });
     });
@@ -1778,12 +1794,13 @@ fn render_geometry(
         }
         if let Some(i) = to_jump {
             if let Some((nz, ny, nx)) = vol_dims {
-                let (dz, dy, dx) = spacing;
                 let (x, y, z, _, _, _, _) = marker_data[i];
-                if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                    viewer.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                    viewer.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                    viewer.cursor.z = (z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                let iop    = viewer.iop_or_identity();
+                let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+                if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x, y, z]) {
+                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
                     dirty.mark_all();
                 }
             }

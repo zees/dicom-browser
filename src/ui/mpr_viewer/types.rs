@@ -266,7 +266,7 @@ pub struct PendingVolumeMeta {
 }
 
 /// A point marker — either placed by the user via double-click or derived from
-/// an RT plan isocenter. Coordinates are in millimetres in voxel space.
+/// an RT plan isocenter. Coordinates are in DICOM patient LPS millimetres.
 #[derive(Clone)]
 pub struct PointMarker {
     pub x_mm:    f32,
