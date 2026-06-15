@@ -1,5 +1,8 @@
 use egui::{Color32, RichText};
 
+use crate::ui::extract_data_tab::ExtractionRequest;
+use crate::ui::mpr_viewer::LoadedInstanceRef;
+
 use super::types::{SpecializedViewAction, TabContent, ViewerTab};
 
 pub(super) enum TabAction {
@@ -12,6 +15,13 @@ pub(super) enum TabAction {
         other_idx: usize,
     },
     OpenTransMove(usize),
+    StartExtraction {
+        tab_idx: usize,
+        request: ExtractionRequest,
+    },
+    /// Open an attribute-viewer tab for an instance identified by its UIDs.
+    /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
+    OpenInstanceByUid(LoadedInstanceRef),
 }
 
 pub(super) fn show_instance_tabs(
@@ -36,9 +46,14 @@ pub(super) fn show_instance_tabs(
     let diff_targets = collect_diff_targets(tabs);
 
     egui::Panel::left("instance_tab_bar")
-        .resizable(false)
-        .exact_size(100.0)
+        .resizable(true)
+        .default_size(160.0)
+        .min_size(80.0)
         .show_inside(ui, |ui| {
+            // Without this the frame's outer_rect (which egui uses to persist the panel
+            // width in PanelState) would shrink to the tab-label content width, causing
+            // the panel to snap back on every mouse-release after a resize.
+            ui.set_min_width(ui.available_width());
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .id_salt("instance_tab_scroll")
@@ -218,6 +233,9 @@ pub(super) fn show_instance_tabs(
                             ui.ctx().request_repaint();
                         }
                         viewer.show(ui);
+                        if let Some(inst) = viewer.pending_open_instance.take() {
+                            actions.push(TabAction::OpenInstanceByUid(inst));
+                        }
                     }
                 }
                 TabContent::StructuredReport { loading: true, .. } => {
@@ -255,6 +273,14 @@ pub(super) fn show_instance_tabs(
                         });
                     }
                 }
+                TabContent::ExtractData { viewer } => {
+                    if let Some(request) = viewer.show_inline(ui) {
+                        actions.push(TabAction::StartExtraction {
+                            tab_idx: *active_tab,
+                            request,
+                        });
+                    }
+                }
             }
         }
     });
@@ -268,6 +294,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Mpr { loading, .. } => *loading,
         TabContent::Diff { loading, .. } => *loading,
         TabContent::StructuredReport { loading, .. } => *loading,
+        TabContent::ExtractData { .. } => false,
     }
 }
 
@@ -285,6 +312,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
             ..
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
+        TabContent::ExtractData { viewer } => viewer.context_label.clone(),
     }
 }
 

@@ -51,6 +51,30 @@ pub struct SrDocument {
     pub nodes: Vec<SrNode>,
 }
 
+impl SrDocument {
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        if !self.title.is_empty() {
+            out.push_str(&format!("# {}\n\n", self.title));
+        }
+        let mut meta = Vec::new();
+        if !self.completion_flag.is_empty() {
+            meta.push(format!("Completion: {}", self.completion_flag));
+        }
+        if !self.verification_flag.is_empty() {
+            meta.push(format!("Verification: {}", self.verification_flag));
+        }
+        if !meta.is_empty() {
+            out.push_str(&format!("*{}*\n\n", meta.join(" | ")));
+        }
+        out.push_str("---\n\n");
+        for node in &self.nodes {
+            node_to_markdown(node, 0, 0, &mut out);
+        }
+        out
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Viewer
 // ---------------------------------------------------------------------------
@@ -98,6 +122,13 @@ impl SrViewer {
             });
             return;
         };
+
+        ui.horizontal(|ui| {
+            if ui.button("Save as Markdown").clicked() {
+                save_as_markdown(doc);
+            }
+        });
+        ui.separator();
 
         ScrollArea::vertical()
             .id_salt("sr_viewer_scroll")
@@ -233,6 +264,67 @@ fn show_node(ui: &mut egui::Ui, node: &SrNode, depth: usize, sibling_idx: usize)
             }
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown export
+// ---------------------------------------------------------------------------
+
+fn node_to_markdown(node: &SrNode, container_depth: usize, bullet_indent: usize, out: &mut String) {
+    let label = if node.concept_name.is_empty() {
+        node.value_type.as_str()
+    } else {
+        node.concept_name.as_str()
+    };
+    let indent = "  ".repeat(bullet_indent);
+
+    match node.value_type.as_str() {
+        "CONTAINER" => {
+            let hashes = "#".repeat((container_depth + 2).min(6));
+            out.push_str(&format!("{} {}\n\n", hashes, label));
+            for child in &node.children {
+                node_to_markdown(child, container_depth + 1, 0, out);
+            }
+        }
+        "IMAGE" | "COMPOSITE" | "WAVEFORM" | "UIDREF" => {
+            if !node.value.is_empty() {
+                out.push_str(&format!("{}- **{}**: `{}`\n", indent, label, node.value));
+            } else {
+                out.push_str(&format!("{}- **{}**\n", indent, label));
+            }
+        }
+        "TEXT" if node.value.contains('\n') || node.value.len() > 120 => {
+            out.push_str(&format!("{}- **{}**:\n\n", indent, label));
+            for line in node.value.lines() {
+                out.push_str(&format!("{}  > {}\n", indent, line));
+            }
+            out.push('\n');
+        }
+        _ => {
+            if !node.value.is_empty() {
+                out.push_str(&format!("{}- **{}**: {}\n", indent, label, node.value));
+            } else {
+                out.push_str(&format!("{}- **{}**\n", indent, label));
+            }
+        }
+    }
+
+    if node.value_type != "CONTAINER" && !node.children.is_empty() {
+        for child in &node.children {
+            node_to_markdown(child, container_depth, bullet_indent + 1, out);
+        }
+    }
+}
+
+fn save_as_markdown(doc: &SrDocument) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name("sr_report.md")
+        .add_filter("Markdown", &["md"])
+        .save_file()
+    else {
+        return;
+    };
+    let _ = std::fs::write(path, doc.to_markdown());
 }
 
 // ---------------------------------------------------------------------------

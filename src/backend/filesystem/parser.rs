@@ -827,6 +827,8 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
                 series_number: rec.series_number.clone(),
                 modality: rec.modality.clone(),
                 series_description: rec.series_description.clone(),
+                series_date: rec.content_date.clone(),
+                series_time: rec.content_time.clone(),
                 instances: Vec::new(),
                 attributes: vec![
                     DicomAttribute::new("(0020,000E)", "SeriesInstanceUID", &rec.series_instance_uid),

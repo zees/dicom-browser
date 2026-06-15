@@ -235,6 +235,8 @@ impl DicomBackend for DimseBackend {
             DataElement::new(tags::SERIES_NUMBER, VR::IS, ""),
             DataElement::new(tags::MODALITY, VR::CS, ""),
             DataElement::new(tags::SERIES_DESCRIPTION, VR::LO, ""),
+            DataElement::new(tags::SERIES_DATE, VR::DA, ""),
+            DataElement::new(tags::SERIES_TIME, VR::TM, ""),
             DataElement::new(tags::NUMBER_OF_SERIES_RELATED_INSTANCES, VR::IS, ""),
         ]);
 
@@ -244,6 +246,8 @@ impl DicomBackend for DimseBackend {
                 series_number: get_str(&ds, tags::SERIES_NUMBER),
                 modality: get_str(&ds, tags::MODALITY),
                 series_description: get_str(&ds, tags::SERIES_DESCRIPTION),
+                series_date: get_str(&ds, tags::SERIES_DATE),
+                series_time: get_str(&ds, tags::SERIES_TIME),
                 instances: Vec::new(),
                 attributes: collect_attributes(&ds),
                 load_state: LoadState::NotLoaded,

@@ -189,9 +189,9 @@ pub enum TreeAction {
         ri: usize,
         ii: usize,
     },
-    /// User chose "Extract Data…" on a study node (filesystem backend only).
+    /// User chose "Extract Data…" on a study node.
     ExtractDataStudy { pi: usize, si: usize },
-    /// User chose "Extract Data…" on a series node (filesystem backend only).
+    /// User chose "Extract Data…" on a series node.
     ExtractDataSeries { pi: usize, si: usize, ri: usize },
 }
 
@@ -372,7 +372,7 @@ pub fn show_tree(
                                     });
                                     ui.close();
                                 }
-                                if has_ref_backend && ui.button("Extract Data…").clicked() {
+                                if ui.button("Extract Data…").clicked() {
                                     actions.push(TreeAction::ExtractDataStudy { pi, si });
                                     ui.close();
                                 }
@@ -468,9 +468,7 @@ pub fn show_tree(
                                             });
                                             ui.close();
                                         }
-                                        if has_ref_backend
-                                            && ui.button("Extract Data…").clicked()
-                                        {
+                                        if ui.button("Extract Data…").clicked() {
                                             actions.push(TreeAction::ExtractDataSeries {
                                                 pi,
                                                 si,
@@ -685,7 +683,7 @@ pub fn show_tree(
 // ---------------------------------------------------------------------------
 
 const AVAILABLE_COLOR: Color32 = Color32::from_rgb(100, 200, 100);
-const MISSING_COLOR: Color32 = Color32::GRAY;
+const MISSING_COLOR: Color32 = Color32::from_rgb(200, 80, 80);
 
 fn show_instance_references(
     ui: &mut Ui,

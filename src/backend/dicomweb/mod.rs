@@ -312,6 +312,8 @@ impl DicomBackend for DicomwebBackend {
                 series_number: get_tag_str(&ds, "00200011"),
                 modality: get_tag_str(&ds, "00080060"),
                 series_description: get_tag_str(&ds, "0008103E"),
+                series_date: get_tag_str(&ds, "00080021"),
+                series_time: get_tag_str(&ds, "00080031"),
                 instances: Vec::new(),
                 attributes: collect_attributes(&ds),
                 load_state: LoadState::NotLoaded,

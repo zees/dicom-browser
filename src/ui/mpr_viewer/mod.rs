@@ -47,7 +47,10 @@ type PrepareForBuildResult = (
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
-pub use types::{MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker};
+pub use types::{
+    GeometryItem, GeometryTool,
+    LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker, RtBundleDisplayInfo,
+};
 
 // ---------------------------------------------------------------------------
 // MprViewer
@@ -160,6 +163,29 @@ pub struct MprViewer {
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
+    /// Completed geometry measurements (distance, angle) placed via the Geometry tools.
+    pub geometry_items: Vec<GeometryItem>,
+    /// Currently active geometry tool and its in-progress placement state.
+    pub active_geometry_tool: GeometryTool,
+
+    /// RT bundle instances that were loaded to build this viewer
+    /// (e.g. RTSTRUCT, RTPLAN, RTDOSE). Displayed in the sidebar so the user
+    /// can open their attributes without going back to the structure-view panel.
+    pub loaded_instances: Vec<LoadedInstanceRef>,
+    /// Set when a "View" button in the sidebar is clicked — drained by the tab system.
+    pub pending_open_instance: Option<LoadedInstanceRef>,
+
+    /// Summary info derived from the RT bundle (label + date/time). Shown as
+    /// "Plan" and "Date" rows below the patient demographics in the sidebar.
+    pub rt_bundle_info: Option<RtBundleDisplayInfo>,
+
+    /// Series Description of the loaded image series. Shown as a "Series" row
+    /// in the sidebar when no RT bundle info is present.
+    pub series_description: Option<String>,
+    /// Raw DICOM DA (0008,0021) for the series, empty when not available.
+    pub series_date: String,
+    /// Raw DICOM TM (0008,0031) for the series, empty when not available.
+    pub series_time: String,
 
     // ── Registration overlay (optional) ──────────────────────────────────────
     /// Secondary series volume to overlay (resampled into primary space).
@@ -265,7 +291,15 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
-            markers:     Vec::new(),
+            markers:              Vec::new(),
+            geometry_items:       Vec::new(),
+            active_geometry_tool: GeometryTool::None,
+            loaded_instances: Vec::new(),
+            pending_open_instance: None,
+            rt_bundle_info: None,
+            series_description: None,
+            series_date: String::new(),
+            series_time: String::new(),
             patient,
             active_info_pane: InfoPaneKind::Bev,
             active_meta_pane: None,

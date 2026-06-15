@@ -284,7 +284,8 @@ impl DicomBackend for FilesystemBackend {
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
         self.with_db_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT series_instance_uid, series_number, modality, series_description
+                "SELECT series_instance_uid, series_number, modality, series_description,
+                        MIN(content_date), MIN(content_time)
                  FROM instances WHERE study_instance_uid = ?1
                  GROUP BY series_instance_uid",
             ).map_err(|e| BackendError(e.to_string()))?;
@@ -296,15 +297,19 @@ impl DicomBackend for FilesystemBackend {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4).unwrap_or_default(),
+                        row.get::<_, String>(5).unwrap_or_default(),
                     ))
                 })
                 .map_err(|e| BackendError(e.to_string()))?
                 .filter_map(|r| r.ok())
-                .map(|(uid, num, modality, desc)| Series {
+                .map(|(uid, num, modality, desc, s_date, s_time)| Series {
                     series_instance_uid: uid.clone(),
                     series_number: num.clone(),
                     modality: modality.clone(),
                     series_description: desc.clone(),
+                    series_date: s_date,
+                    series_time: s_time,
                     instances: Vec::new(),
                     attributes: vec![
                         DicomAttribute::new("(0020,000E)", "SeriesInstanceUID", &uid),

@@ -184,7 +184,7 @@ impl GetUpdatesDialog {
         }
 
         let mut open = self.open;
-        egui::Window::new("Get Updates")
+        egui::Window::new("FHIR Subscriptions")
             .open(&mut open)
             .default_width(620.0)
             .min_height(320.0)

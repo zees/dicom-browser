@@ -65,6 +65,10 @@ pub struct Series {
     pub series_number: String,
     pub modality: String,
     pub series_description: String,
+    /// Raw DICOM DA string (0008,0021), empty when not available.
+    pub series_date: String,
+    /// Raw DICOM TM string (0008,0031), empty when not available.
+    pub series_time: String,
     pub instances: Vec<Instance>,
     pub attributes: Vec<DicomAttribute>,
     /// Whether instance-level data has been fetched.

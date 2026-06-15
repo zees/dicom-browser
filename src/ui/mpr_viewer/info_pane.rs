@@ -80,10 +80,10 @@ const INFO_PANES: &[InfoPanePlugin] = &[
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Markers,
-        label: "Markers",
+        label: "Geometry",
         category: PaneCategory::Meta,
-        is_visible: |viewer| !viewer.markers.is_empty(),
-        render: render_markers,
+        is_visible: |_viewer| true,
+        render: render_geometry,
     },
     InfoPanePlugin {
         kind: InfoPaneKind::Registration,
@@ -96,7 +96,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::Bev,
         label: "BEV",
         category: PaneCategory::View,
-        is_visible: |_viewer| true,
+        is_visible: |viewer| viewer.rt_plan.is_some(),
         render: render_bev_dummy,
     },
 ];
@@ -534,6 +534,13 @@ pub(super) fn show_info_sidebar(
         ui.add_space(4.0);
         show_patient_summary(viewer, ui);
 
+        if !viewer.loaded_instances.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Loaded Instances").strong().color(TEXT_PRIMARY));
+            ui.add_space(4.0);
+            show_loaded_instances(viewer, ui);
+        }
+
         ui.separator();
         ui.label(RichText::new("Center").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
@@ -663,15 +670,17 @@ fn show_meta_info_section(
         .show(ui, |ui| {
             match meta_kind {
                 InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, dirty),
-                InfoPaneKind::Markers  => render_markers_compact(viewer, ui, vol_dims, spacing, dirty),
+                InfoPaneKind::Markers  => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
                 _                      => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
             }
         });
 }
 
 fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
-    ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
-    ui.checkbox(&mut viewer.show_setup_beams,     "Display setup beams");
+    if viewer.rt_plan.is_some() {
+        ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
+        ui.checkbox(&mut viewer.show_setup_beams,     "Display setup beams");
+    }
     ui.checkbox(&mut viewer.show_bone_surface,    "Show bone iso-surface");
 }
 
@@ -967,8 +976,62 @@ fn plugin_for(kind: InfoPaneKind) -> &'static InfoPanePlugin {
 fn pane_button_label(plugin: &InfoPanePlugin, viewer: &MprViewer) -> String {
     match plugin.kind {
         InfoPaneKind::RoiTable => format!("{} ({})", plugin.label, viewer.structures.len()),
-        InfoPaneKind::Markers => format!("{} ({})", plugin.label, viewer.markers.len()),
+        InfoPaneKind::Markers => {
+            let n = viewer.markers.len() + viewer.geometry_items.len();
+            if n > 0 { format!("{} ({n})", plugin.label) } else { plugin.label.to_owned() }
+        }
         _ => plugin.label.to_owned(),
+    }
+}
+
+fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
+    // Snapshot to avoid borrow conflicts when setting pending_open_instance.
+    let instances: Vec<(String, String, String, String, String, String)> = viewer
+        .loaded_instances
+        .iter()
+        .map(|r| (
+            r.label.clone(),
+            r.modality.clone(),
+            r.study_uid.clone(),
+            r.series_uid.clone(),
+            r.sop_uid.clone(),
+            r.sop_class_uid.clone(),
+        ))
+        .collect();
+
+    let mut open_idx: Option<usize> = None;
+    for (i, (label, _modality, _study, _series, sop_uid, _cls)) in instances.iter().enumerate() {
+        let tail = &sop_uid[sop_uid.len().saturating_sub(8)..];
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).small().color(TEXT_PRIMARY));
+            ui.label(RichText::new(format!("…{tail}")).small().monospace().color(TEXT_MUTED));
+            if ui.small_button("View").clicked() {
+                open_idx = Some(i);
+            }
+        });
+    }
+
+    if let Some(i) = open_idx {
+        let (label, modality, study_uid, series_uid, sop_uid, sop_class_uid) = instances[i].clone();
+        viewer.pending_open_instance = Some(super::types::LoadedInstanceRef {
+            label,
+            modality,
+            study_uid,
+            series_uid,
+            sop_uid,
+            sop_class_uid,
+        });
+    }
+}
+
+/// Format the first four characters of a raw DICOM TM string as `HH:MM`.
+/// Returns an empty string when the value is too short or non-numeric.
+fn format_dicom_time_hhmm(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 4 && s[..4].chars().all(|c| c.is_ascii_digit()) {
+        format!("{}:{}", &s[0..2], &s[2..4])
+    } else {
+        String::new()
     }
 }
 
@@ -980,7 +1043,7 @@ fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
         || !p.birth_date.is_empty()
         || !p.sex.is_empty();
 
-    if !has_patient_info {
+    if !has_patient_info && viewer.rt_bundle_info.is_none() {
         ui.label(RichText::new("No patient metadata loaded.").small().italics().color(TEXT_SECONDARY));
         return;
     }
@@ -1009,6 +1072,44 @@ fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 ui.label(RichText::new(&p.sex).small().color(TEXT_PRIMARY));
                 ui.end_row();
             }
+
+            if let Some(info) = &viewer.rt_bundle_info {
+                if !info.label.is_empty() {
+                    ui.label(RichText::new("Plan").color(dim).small());
+                    ui.label(RichText::new(&info.label).small().color(TEXT_PRIMARY));
+                    ui.end_row();
+                }
+                let date_str = format_dicom_date(&info.date);
+                let time_str = format_dicom_time_hhmm(&info.time);
+                let datetime = match (date_str.is_empty(), time_str.is_empty()) {
+                    (false, false) => format!("{date_str} {time_str}"),
+                    (false, true)  => date_str,
+                    (true,  false) => time_str,
+                    (true,  true)  => String::new(),
+                };
+                if !datetime.is_empty() {
+                    ui.label(RichText::new("Date").color(dim).small());
+                    ui.label(RichText::new(datetime).small().color(TEXT_PRIMARY));
+                    ui.end_row();
+                }
+            } else if let Some(desc) = &viewer.series_description {
+                ui.label(RichText::new("Series").color(dim).small());
+                ui.label(RichText::new(desc).small().color(TEXT_PRIMARY));
+                ui.end_row();
+                let date_str = format_dicom_date(&viewer.series_date);
+                let time_str = format_dicom_time_hhmm(&viewer.series_time);
+                let datetime = match (date_str.is_empty(), time_str.is_empty()) {
+                    (false, false) => format!("{date_str} {time_str}"),
+                    (false, true)  => date_str,
+                    (true,  false) => time_str,
+                    (true,  true)  => String::new(),
+                };
+                if !datetime.is_empty() {
+                    ui.label(RichText::new("Date").color(dim).small());
+                    ui.label(RichText::new(datetime).small().color(TEXT_PRIMARY));
+                    ui.end_row();
+                }
+            }
         });
 }
 
@@ -1028,48 +1129,27 @@ fn show_cursor_coordinates(
     let mut x_mm = viewer.cursor.x * dx;
     let mut y_mm = viewer.cursor.y * dy;
     let mut z_mm = viewer.cursor.z * dz;
-    let label_color = TEXT_SECONDARY;
 
-    egui::Grid::new("mpr_cursor_grid")
-        .num_columns(2)
-        .spacing([6.0, 4.0])
-        .show(ui, |ui| {
-            ui.label(RichText::new("X").color(label_color));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                if ui.add(egui::DragValue::new(&mut x_mm).suffix(" mm").speed(dx.max(0.1))).changed()
-                    && dx > 0.0
-                {
-                    viewer.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Y").color(label_color));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                if ui.add(egui::DragValue::new(&mut y_mm).suffix(" mm").speed(dy.max(0.1))).changed()
-                    && dy > 0.0
-                {
-                    viewer.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Z").color(label_color));
-            ui.scope(|ui| {
-                ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                if ui.add(egui::DragValue::new(&mut z_mm).suffix(" mm").speed(dz.max(0.1))).changed()
-                    && dz > 0.0
-                {
-                    viewer.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
-            });
-            ui.end_row();
+    ui.scope(|ui| {
+        ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("X").color(TEXT_SECONDARY).small());
+            if ui.add(egui::DragValue::new(&mut x_mm).speed(dx.max(0.1))).changed() && dx > 0.0 {
+                viewer.cursor.x = (x_mm / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
+            ui.label(RichText::new("Y").color(TEXT_SECONDARY).small());
+            if ui.add(egui::DragValue::new(&mut y_mm).speed(dy.max(0.1))).changed() && dy > 0.0 {
+                viewer.cursor.y = (y_mm / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
+            ui.label(RichText::new("Z").color(TEXT_SECONDARY).small());
+            if ui.add(egui::DragValue::new(&mut z_mm).speed(dz.max(0.1))).changed() && dz > 0.0 {
+                viewer.cursor.z = (z_mm / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
         });
+    });
 }
 
 fn render_dose_wash(
@@ -1412,18 +1492,83 @@ fn render_roi_table(
     }
 }
 
-fn render_markers_compact(
+/// Renders the [Point] / [Distance] / [Angle] tool-selector buttons and an
+/// optional in-progress hint line. Shared between compact and full geometry panels.
+fn render_geometry_tool_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
+    use super::types::{AnglePhase, DistancePhase, GeometryTool};
+
+    let is_distance = matches!(viewer.active_geometry_tool, GeometryTool::Distance(_));
+    let is_angle    = matches!(viewer.active_geometry_tool, GeometryTool::Angle(_));
+    let is_none     = matches!(viewer.active_geometry_tool, GeometryTool::None);
+
+    ui.horizontal(|ui| {
+        let make_btn = |label: &str, active: bool| {
+            egui::Button::new(
+                RichText::new(label).size(11.0).color(TEXT_PRIMARY),
+            )
+            .fill(if active { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+            .stroke(egui::Stroke::new(1.0, TAB_STROKE))
+        };
+
+        if ui.add(make_btn("Point", is_none))
+            .on_hover_text("Double-click in a viewport to place a point marker")
+            .clicked()
+        {
+            viewer.active_geometry_tool = GeometryTool::None;
+        }
+
+        if ui.add(make_btn("Distance", is_distance))
+            .on_hover_text("Click two points in a viewport to measure distance")
+            .clicked()
+        {
+            viewer.active_geometry_tool = if is_distance {
+                GeometryTool::None
+            } else {
+                GeometryTool::Distance(DistancePhase::WaitingFirst)
+            };
+        }
+
+        if ui.add(make_btn("Angle", is_angle))
+            .on_hover_text("Click three points in a viewport to measure an angle")
+            .clicked()
+        {
+            viewer.active_geometry_tool = if is_angle {
+                GeometryTool::None
+            } else {
+                GeometryTool::Angle(AnglePhase::WaitingFirst)
+            };
+        }
+    });
+
+    let hint = match &viewer.active_geometry_tool {
+        GeometryTool::Distance(DistancePhase::WaitingFirst)      => Some("Click first point"),
+        GeometryTool::Distance(DistancePhase::WaitingSecond(_))  => Some("Click second point"),
+        GeometryTool::Angle(AnglePhase::WaitingFirst)            => Some("Click first arm point"),
+        GeometryTool::Angle(AnglePhase::WaitingSecond(_))        => Some("Click vertex"),
+        GeometryTool::Angle(AnglePhase::WaitingThird(_, _))      => Some("Click second arm point"),
+        _                                                         => None,
+    };
+    if let Some(hint) = hint {
+        ui.label(RichText::new(hint).small().italics().color(TEXT_MUTED));
+    }
+}
+
+fn render_geometry_compact(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
     spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
+    use super::types::GeometryItem;
     use super::MarkerKind;
 
-    if viewer.markers.is_empty() {
+    render_geometry_tool_buttons(viewer, ui);
+    ui.add_space(4.0);
+
+    if viewer.markers.is_empty() && viewer.geometry_items.is_empty() {
         ui.label(
-            RichText::new("No markers placed.")
+            RichText::new("No measurements placed.")
                 .small()
                 .italics()
                 .color(TEXT_SECONDARY),
@@ -1431,6 +1576,7 @@ fn render_markers_compact(
         return;
     }
 
+    // ── Point markers ─────────────────────────────────────────────────────────
     struct MarkerSnap {
         x: f32, y: f32, z: f32,
         hu: f32,
@@ -1449,8 +1595,8 @@ fn render_markers_compact(
         deletable: matches!(m.kind, MarkerKind::UserDefined),
     }).collect();
 
-    let mut to_jump:   Option<usize> = None;
-    let mut to_delete: Option<usize> = None;
+    let mut to_jump:          Option<usize> = None;
+    let mut to_delete_marker: Option<usize> = None;
 
     for (i, snap) in snaps.iter().enumerate() {
         let id = ui.make_persistent_id(("marker_compact", i));
@@ -1478,12 +1624,12 @@ fn render_markers_compact(
                     }
                 });
                 if snap.deletable && ui.small_button("×").clicked() {
-                    to_delete = Some(i);
+                    to_delete_marker = Some(i);
                 }
             });
     }
 
-    if let Some(i) = to_delete {
+    if let Some(i) = to_delete_marker {
         viewer.markers.remove(i);
         dirty.mark_all();
     }
@@ -1499,109 +1645,202 @@ fn render_markers_compact(
             }
         }
     }
+
+    // ── Distance / Angle items ────────────────────────────────────────────────
+    let mut to_delete_geom: Option<usize> = None;
+    for (i, item) in viewer.geometry_items.iter().enumerate() {
+        ui.horizontal(|ui| {
+            match item {
+                GeometryItem::Distance { p1, p2 } => {
+                    let d = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
+                    let dist = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
+                    ui.label(
+                        RichText::new(format!("Distance: {dist:.1} mm"))
+                            .small()
+                            .color(Color32::from_rgb(0, 210, 255)),
+                    );
+                }
+                GeometryItem::Angle { arm1, apex, arm2 } => {
+                    let v1 = [arm1[0]-apex[0], arm1[1]-apex[1], arm1[2]-apex[2]];
+                    let v2 = [arm2[0]-apex[0], arm2[1]-apex[1], arm2[2]-apex[2]];
+                    let n1 = super::geometry::normalize3(v1);
+                    let n2 = super::geometry::normalize3(v2);
+                    let angle = super::geometry::dot3(n1, n2).clamp(-1.0, 1.0).acos().to_degrees();
+                    ui.label(
+                        RichText::new(format!("Angle: {angle:.1}°"))
+                            .small()
+                            .color(Color32::from_rgb(0, 210, 255)),
+                    );
+                }
+            }
+            if ui.small_button("×").clicked() {
+                to_delete_geom = Some(i);
+            }
+        });
+    }
+    if let Some(i) = to_delete_geom {
+        viewer.geometry_items.remove(i);
+        dirty.mark_all();
+    }
 }
 
-fn render_markers(
+fn render_geometry(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
     spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
+    use super::types::GeometryItem;
     use super::MarkerKind;
 
-    if viewer.markers.is_empty() {
-        ui.label(RichText::new("No markers placed.").small().italics().color(TEXT_SECONDARY));
+    render_geometry_tool_buttons(viewer, ui);
+    ui.add_space(4.0);
+
+    if viewer.markers.is_empty() && viewer.geometry_items.is_empty() {
+        ui.label(RichText::new("No measurements placed.").small().italics().color(TEXT_SECONDARY));
         return;
     }
 
-    let show_dose_col = viewer.markers.iter().any(|marker| marker.dose_gy.is_some());
-    // cols: X mm | Y mm | Z mm | HU | [Gy] | Description | View | ×
-    let ncols = if show_dose_col { 8 } else { 7 };
+    // ── Point markers table ───────────────────────────────────────────────────
+    if !viewer.markers.is_empty() {
+        let show_dose_col = viewer.markers.iter().any(|m| m.dose_gy.is_some());
+        let ncols = if show_dose_col { 8 } else { 7 };
 
-    egui::Grid::new("marker_header")
-        .num_columns(ncols)
-        .spacing([4.0, 2.0])
-        .show(ui, |ui| {
-            for header in ["X mm", "Y mm", "Z mm", "HU"] {
-                ui.label(RichText::new(header).color(TEXT_SECONDARY).small());
-            }
-            if show_dose_col {
-                ui.label(RichText::new("Gy").color(TEXT_SECONDARY).small());
-            }
-            ui.label(RichText::new("Description").color(TEXT_SECONDARY).small());
-            ui.label(RichText::new("").small()); // View
-            ui.label(RichText::new("").small()); // ×
-            ui.end_row();
-        });
+        egui::Grid::new("marker_header")
+            .num_columns(ncols)
+            .spacing([4.0, 2.0])
+            .show(ui, |ui| {
+                for header in ["X mm", "Y mm", "Z mm", "HU"] {
+                    ui.label(RichText::new(header).color(TEXT_SECONDARY).small());
+                }
+                if show_dose_col {
+                    ui.label(RichText::new("Gy").color(TEXT_SECONDARY).small());
+                }
+                ui.label(RichText::new("Description").color(TEXT_SECONDARY).small());
+                ui.label(RichText::new("").small());
+                ui.label(RichText::new("").small());
+                ui.end_row();
+            });
 
-    type MarkerRow = (f32, f32, f32, f32, Option<f32>, String, bool);
-    let marker_data: Vec<MarkerRow> = viewer
-        .markers
-        .iter()
-        .map(|m| {
+        type MarkerRow = (f32, f32, f32, f32, Option<f32>, String, bool);
+        let marker_data: Vec<MarkerRow> = viewer.markers.iter().map(|m| {
             let desc = match &m.kind {
                 MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
                 MarkerKind::UserDefined  => "user-defined".to_owned(),
             };
             let deletable = matches!(m.kind, MarkerKind::UserDefined);
             (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
-        })
-        .collect();
+        }).collect();
 
-    let mut to_delete: Option<usize> = None;
-    let mut to_jump: Option<usize> = None;
-    egui::Grid::new("marker_rows")
-        .num_columns(ncols)
-        .spacing([4.0, 2.0])
-        .striped(true)
-        .show(ui, |ui| {
-            for (i, (x, y, z, hu, dose, desc, deletable)) in marker_data.iter().enumerate() {
-                let responses = [
-                    ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
-                    ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
-                    ui.add(egui::Label::new(RichText::new(format!("{z:.1}")).small()).sense(Sense::click())),
-                    ui.add(egui::Label::new(RichText::new(format!("{hu:.0}")).small()).sense(Sense::click())),
-                ];
-                if show_dose_col {
-                    let dose_text = match dose {
-                        Some(value) => format!("{value:.3}"),
-                        None => "—".to_owned(),
-                    };
-                    ui.label(RichText::new(dose_text).small());
-                }
-                ui.label(RichText::new(desc.as_str()).small().color(TEXT_MUTED));
-                if ui.small_button("View").clicked() {
-                    to_jump = Some(i);
-                }
-                if *deletable {
-                    if ui.small_button("×").clicked() {
-                        to_delete = Some(i);
+        let mut to_delete: Option<usize> = None;
+        let mut to_jump:   Option<usize> = None;
+        egui::Grid::new("marker_rows")
+            .num_columns(ncols)
+            .spacing([4.0, 2.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for (i, (x, y, z, hu, dose, desc, deletable)) in marker_data.iter().enumerate() {
+                    let responses = [
+                        ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
+                        ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
+                        ui.add(egui::Label::new(RichText::new(format!("{z:.1}")).small()).sense(Sense::click())),
+                        ui.add(egui::Label::new(RichText::new(format!("{hu:.0}")).small()).sense(Sense::click())),
+                    ];
+                    if show_dose_col {
+                        let dose_text = match dose {
+                            Some(v) => format!("{v:.3}"),
+                            None    => "—".to_owned(),
+                        };
+                        ui.label(RichText::new(dose_text).small());
                     }
-                } else {
-                    ui.label(RichText::new("").small());
+                    ui.label(RichText::new(desc.as_str()).small().color(TEXT_MUTED));
+                    if ui.small_button("View").clicked() {
+                        to_jump = Some(i);
+                    }
+                    if *deletable {
+                        if ui.small_button("×").clicked() {
+                            to_delete = Some(i);
+                        }
+                    } else {
+                        ui.label(RichText::new("").small());
+                    }
+                    if responses.iter().any(|r| r.double_clicked()) {
+                        to_jump = Some(i);
+                    }
+                    ui.end_row();
                 }
-                if responses.iter().any(|response| response.double_clicked()) {
-                    to_jump = Some(i);
-                }
-                ui.end_row();
-            }
-        });
+            });
 
-    if let Some(i) = to_delete {
-        viewer.markers.remove(i);
-        dirty.mark_all();
-    }
-    if let Some(i) = to_jump {
-        if let Some((nz, ny, nx)) = vol_dims {
-            let (dz, dy, dx) = spacing;
-            let (x, y, z, _, _, _, _) = marker_data[i];
-            if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                viewer.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
-                viewer.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
-                viewer.cursor.z = (z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
-                dirty.mark_all();
+        if let Some(i) = to_delete {
+            viewer.markers.remove(i);
+            dirty.mark_all();
+        }
+        if let Some(i) = to_jump {
+            if let Some((nz, ny, nx)) = vol_dims {
+                let (dz, dy, dx) = spacing;
+                let (x, y, z, _, _, _, _) = marker_data[i];
+                if dx > 0.0 && dy > 0.0 && dz > 0.0 {
+                    viewer.cursor.x = (x / dx).clamp(0.0, nx.saturating_sub(1) as f32);
+                    viewer.cursor.y = (y / dy).clamp(0.0, ny.saturating_sub(1) as f32);
+                    viewer.cursor.z = (z / dz).clamp(0.0, nz.saturating_sub(1) as f32);
+                    dirty.mark_all();
+                }
             }
+        }
+    }
+
+    // ── Distance / Angle items ────────────────────────────────────────────────
+    if !viewer.geometry_items.is_empty() {
+        if !viewer.markers.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+        }
+
+        let geom_color = Color32::from_rgb(0, 210, 255);
+        let mut to_delete_geom: Option<usize> = None;
+
+        egui::Grid::new("geom_rows")
+            .num_columns(3)
+            .spacing([4.0, 2.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for (i, item) in viewer.geometry_items.iter().enumerate() {
+                    match item {
+                        GeometryItem::Distance { p1, p2 } => {
+                            let d = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
+                            let dist = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
+                            ui.label(RichText::new("Distance").small().color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(format!("{dist:.1} mm"))
+                                    .small()
+                                    .color(geom_color),
+                            );
+                        }
+                        GeometryItem::Angle { arm1, apex, arm2 } => {
+                            let v1 = [arm1[0]-apex[0], arm1[1]-apex[1], arm1[2]-apex[2]];
+                            let v2 = [arm2[0]-apex[0], arm2[1]-apex[1], arm2[2]-apex[2]];
+                            let n1 = super::geometry::normalize3(v1);
+                            let n2 = super::geometry::normalize3(v2);
+                            let angle = super::geometry::dot3(n1, n2).clamp(-1.0, 1.0).acos().to_degrees();
+                            ui.label(RichText::new("Angle").small().color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(format!("{angle:.1}°"))
+                                    .small()
+                                    .color(geom_color),
+                            );
+                        }
+                    }
+                    if ui.small_button("×").clicked() {
+                        to_delete_geom = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+
+        if let Some(i) = to_delete_geom {
+            viewer.geometry_items.remove(i);
+            dirty.mark_all();
         }
     }
 }
@@ -2123,6 +2362,17 @@ fn render_three_d(
             egui::StrokeKind::Outside,
         );
         return;
+    }
+
+    // ── Sync camera target to cursor so 2D panning moves the 3D scene ──────────
+    {
+        let (dz, dy, dx) = volume.spacing;
+        let o = volume.origin;
+        viewer.three_d_state.target = [
+            o[0] + viewer.cursor.x * dx,
+            o[1] + viewer.cursor.y * dy,
+            o[2] + viewer.cursor.z * dz,
+        ];
     }
 
     // ── Camera matrices for this frame ──────────────────────────────────────

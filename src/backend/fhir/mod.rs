@@ -661,6 +661,8 @@ impl DicomBackend for FhirBackend {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
+                series_date: String::new(),
+                series_time: String::new(),
                 instances: Vec::new(),
                 attributes: series_attributes(&s),
                 load_state: LoadState::NotLoaded,

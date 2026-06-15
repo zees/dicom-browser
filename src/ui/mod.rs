@@ -1,9 +1,9 @@
 pub mod address_bar;
 pub mod get_updates_dialog;
 pub mod attribute_lookup_dialog;
-pub mod extract_data_dialog;
-pub mod extract_data_results;
+pub mod extract_data_tab;
 pub mod mlc_view;
+pub mod table_selection;
 pub mod attribute_renderers;
 pub mod connection_settings_dialog;
 pub mod attribute_editor;
