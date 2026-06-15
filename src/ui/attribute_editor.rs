@@ -1488,7 +1488,7 @@ impl AttributeEditorDialog {
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::initial(40.0).at_least(30.0))   // #
                 .column(Column::initial(120.0).at_least(60.0))  // Name
-                .column(Column::initial(150.0).at_least(80.0))  // Description
+                .column(Column::initial(150.0).at_least(80.0))  // Delivery Type
                 .column(Column::initial(130.0).at_least(80.0))  // Machine
                 .column(Column::initial(80.0).at_least(50.0))   // Type
                 .column(Column::initial(80.0).at_least(50.0))   // Gantry start
@@ -1498,7 +1498,7 @@ impl AttributeEditorDialog {
                 .header(22.0, |mut h| {
                     h.col(|ui| { ui.strong("#"); });
                     h.col(|ui| { ui.strong("Beam Name"); });
-                    h.col(|ui| { ui.strong("Description"); });
+                    h.col(|ui| { ui.strong("Delivery Type"); });
                     h.col(|ui| { ui.strong("Machine"); });
                     h.col(|ui| { ui.strong("Beam Type"); });
                     h.col(|ui| { ui.strong("Gantry Start°"); });
@@ -1511,7 +1511,7 @@ impl AttributeEditorDialog {
                         body.row(20.0, |mut r| {
                             r.col(|ui| { ui.label(RichText::new(&b.beam_number).small()); });
                             r.col(|ui| { ui.label(RichText::new(&b.beam_name).small()); });
-                            r.col(|ui| { ui.label(RichText::new(&b.beam_description).small()); });
+                            r.col(|ui| { ui.label(RichText::new(&b.treatment_delivery_type).small()); });
                             r.col(|ui| { ui.label(RichText::new(&b.machine_name).small()); });
                             r.col(|ui| { ui.label(RichText::new(&b.beam_type).small()); });
                             r.col(|ui| { ui.label(RichText::new(&b.gantry_start).small()); });
@@ -2119,7 +2119,7 @@ struct RoiRow {
 struct BeamRow {
     beam_number:          String,
     beam_name:            String,
-    beam_description:     String,
+    treatment_delivery_type: String,
     machine_name:         String,
     beam_type:            String,
     gantry_start:         String,
@@ -2245,7 +2245,7 @@ fn build_rtplan_rows(tree: &[AttrNode]) -> Vec<BeamRow> {
         let mut b = BeamRow::default();
         b.beam_number       = prim_val(attrs, 0x300a, 0x00c0).unwrap_or_default();
         b.beam_name         = prim_val(attrs, 0x300a, 0x00c2).unwrap_or_default();
-        b.beam_description  = prim_val(attrs, 0x300a, 0x00c3).unwrap_or_default();
+        b.treatment_delivery_type = prim_val(attrs, 0x300a, 0x00ce).unwrap_or_default();
         b.machine_name      = prim_val(attrs, 0x300a, 0x00b2).unwrap_or_default();
         b.beam_type         = prim_val(attrs, 0x300a, 0x00c4).unwrap_or_default();
         let cp_nodes = seq_item_refs(attrs, 0x300a, 0x0111);
