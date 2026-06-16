@@ -269,6 +269,7 @@ impl DiffSource {
 pub(super) enum SpecializedViewAction {
     Registration,
     StructuredReport,
+    RtPlan,
 }
 
 impl SpecializedViewAction {
@@ -281,6 +282,8 @@ impl SpecializedViewAction {
             || sop_class_uid.starts_with("1.2.840.10008.5.1.4.1.1.88.")
         {
             Some(Self::StructuredReport)
+        } else if crate::backend::is_rtplan(modality) {
+            Some(Self::RtPlan)
         } else {
             None
         }
