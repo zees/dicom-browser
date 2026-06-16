@@ -4,6 +4,7 @@ use crate::backend::{self, LoadState};
 use crate::backend::references::RefsLoadState;
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
+use crate::ui::create_zip_tab::{CreateZipTab, TempDirGuard, ZipMsg};
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::structure_view::StructureViewContent;
@@ -800,8 +801,198 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = self.instance_tabs.len() - 1;
                 }
+                TreeAction::CreateZip { pi, si, ri, ii } => {
+                    self.handle_create_zip(pi, si, ri, ii, ui);
+                }
             }
         }
+    }
+
+    /// Open a "Create Zip file…" tab for the selected scope and spawn the
+    /// background query + retrieval worker.
+    fn handle_create_zip(
+        &mut self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+        ui: &mut egui::Ui,
+    ) {
+        use super::create_zip_worker::{run_zip_worker, ZipWorkerScope};
+
+        let Some(_backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let patient = &self.patients[pi];
+        let patient_name = patient.patient_name.clone();
+        let patient_id = patient.patient_id.clone();
+
+        // Per-tab temporary folder for retrieved instances. Wrapped in a
+        // shared guard so it is removed only once both the tab and the worker
+        // have released it. `cancel` lets the tab stop the worker on close.
+        let temp_dir = std::env::temp_dir()
+            .join(format!("dicom-browser-zip-{}", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::create_dir_all(&temp_dir) {
+            self.status = format!("Failed to create temp folder: {e}");
+            return;
+        }
+        let temp_guard = Arc::new(TempDirGuard { path: temp_dir });
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Tab strip label + hover label for the chosen scope.
+        let (tab_label, context_label) = match (si, ri, ii) {
+            (Some(si), Some(ri), Some(ii)) => {
+                let series = &patient.studies[si].series[ri];
+                let inst = &series.instances[ii];
+                (
+                    format!("Zip: #{}", inst.instance_number),
+                    format!(
+                        "Instance #{} of [{}] {}",
+                        inst.instance_number, series.modality, series.series_description
+                    ),
+                )
+            }
+            (Some(si), Some(ri), None) => {
+                let series = &patient.studies[si].series[ri];
+                (
+                    format!("Zip: [{}] {}", series.modality, series.series_description),
+                    format!(
+                        "Series [{}] {} ({} img)",
+                        series.modality,
+                        series.series_description,
+                        series.instances.len()
+                    ),
+                )
+            }
+            (Some(si), _, _) => {
+                let study = &patient.studies[si];
+                (
+                    format!("Zip: {}", study.study_description),
+                    format!("Study {} – {}", study.study_date, study.study_description),
+                )
+            }
+            _ => (
+                format!("Zip: {}", patient_name),
+                format!("Patient {} [{}]", patient_name, patient_id),
+            ),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<ZipMsg>();
+        let mut tab = CreateZipTab::new(
+            context_label,
+            patient_name,
+            patient_id,
+            Arc::clone(&temp_guard),
+            Arc::clone(&cancel),
+            rx,
+        );
+
+        // Seed the initial tree from the in-memory model and build the worker scope.
+        let scope = match (si, ri, ii) {
+            // Patient scope: every study of the patient.
+            (None, _, _) => {
+                let mut uids = Vec::new();
+                for study in &patient.studies {
+                    tab.seed_study(
+                        study.study_instance_uid.clone(),
+                        study.study_date.clone(),
+                        study.study_description.clone(),
+                        true,
+                        true,
+                    );
+                    uids.push(study.study_instance_uid.clone());
+                }
+                ZipWorkerScope::Studies(uids)
+            }
+            // Study scope.
+            (Some(si), None, _) => {
+                let study = &patient.studies[si];
+                tab.seed_study(
+                    study.study_instance_uid.clone(),
+                    study.study_date.clone(),
+                    study.study_description.clone(),
+                    true,
+                    true,
+                );
+                ZipWorkerScope::Studies(vec![study.study_instance_uid.clone()])
+            }
+            // Series scope.
+            (Some(si), Some(ri), None) => {
+                let study = &patient.studies[si];
+                let series = &study.series[ri];
+                tab.seed_study(
+                    study.study_instance_uid.clone(),
+                    study.study_date.clone(),
+                    study.study_description.clone(),
+                    false,
+                    true,
+                );
+                tab.seed_series(
+                    &study.study_instance_uid,
+                    series.series_instance_uid.clone(),
+                    series.modality.clone(),
+                    series.series_description.clone(),
+                    true,
+                    true,
+                );
+                ZipWorkerScope::Series(vec![(
+                    study.study_instance_uid.clone(),
+                    series.series_instance_uid.clone(),
+                    series.modality.clone(),
+                )])
+            }
+            // Instance scope.
+            (Some(si), Some(ri), Some(ii)) => {
+                let study = &patient.studies[si];
+                let series = &study.series[ri];
+                let inst = &series.instances[ii];
+                tab.seed_study(
+                    study.study_instance_uid.clone(),
+                    study.study_date.clone(),
+                    study.study_description.clone(),
+                    false,
+                    true,
+                );
+                tab.seed_series(
+                    &study.study_instance_uid,
+                    series.series_instance_uid.clone(),
+                    series.modality.clone(),
+                    series.series_description.clone(),
+                    false,
+                    true,
+                );
+                tab.seed_instance(
+                    &study.study_instance_uid,
+                    &series.series_instance_uid,
+                    inst.sop_instance_uid.clone(),
+                    inst.sop_class_uid.clone(),
+                    inst.instance_number.clone(),
+                );
+                ZipWorkerScope::Instances(vec![(
+                    study.study_instance_uid.clone(),
+                    series.series_instance_uid.clone(),
+                    inst.sop_instance_uid.clone(),
+                    inst.sop_class_uid.clone(),
+                )])
+            }
+        };
+
+        self.instance_tabs.push(ViewerTab {
+            label: tab_label,
+            content: TabContent::CreateZip {
+                viewer: Box::new(tab),
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            run_zip_worker(backend, scope, temp_guard, cancel, tx, ctx);
+        });
     }
 
     fn create_dicom_locator(

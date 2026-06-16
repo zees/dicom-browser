@@ -1,6 +1,7 @@
 pub mod address_bar;
 pub mod get_updates_dialog;
 pub mod attribute_lookup_dialog;
+pub mod create_zip_tab;
 pub mod extract_data_tab;
 pub mod mlc_view;
 pub mod table_selection;

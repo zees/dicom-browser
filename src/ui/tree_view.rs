@@ -193,6 +193,14 @@ pub enum TreeAction {
     ExtractDataStudy { pi: usize, si: usize },
     /// User chose "Extract Data…" on a series node.
     ExtractDataSeries { pi: usize, si: usize, ri: usize },
+    /// User chose "Create Zip file…" on any hierarchy level.
+    /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
+    CreateZip {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +307,15 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
+                        if ui.button("Create Zip file…").clicked() {
+                            actions.push(TreeAction::CreateZip {
+                                pi,
+                                si: None,
+                                ri: None,
+                                ii: None,
+                            });
+                            ui.close();
+                        }
                     });
                 });
 
@@ -374,6 +391,15 @@ pub fn show_tree(
                                 }
                                 if ui.button("Extract Data…").clicked() {
                                     actions.push(TreeAction::ExtractDataStudy { pi, si });
+                                    ui.close();
+                                }
+                                if ui.button("Create Zip file…").clicked() {
+                                    actions.push(TreeAction::CreateZip {
+                                        pi,
+                                        si: Some(si),
+                                        ri: None,
+                                        ii: None,
+                                    });
                                     ui.close();
                                 }
                             });
@@ -473,6 +499,15 @@ pub fn show_tree(
                                                 pi,
                                                 si,
                                                 ri,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("Create Zip file…").clicked() {
+                                            actions.push(TreeAction::CreateZip {
+                                                pi,
+                                                si: Some(si),
+                                                ri: Some(ri),
+                                                ii: None,
                                             });
                                             ui.close();
                                         }
@@ -635,6 +670,16 @@ pub fn show_tree(
                                             if has_ref_backend && ui.button("Create FileLocator").clicked() {
                                                 actions.push(TreeAction::CreateFileLocator {
                                                     pi, si, ri, ii,
+                                                });
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Create Zip file…").clicked() {
+                                                actions.push(TreeAction::CreateZip {
+                                                    pi,
+                                                    si: Some(si),
+                                                    ri: Some(ri),
+                                                    ii: Some(ii),
                                                 });
                                                 ui.close();
                                             }

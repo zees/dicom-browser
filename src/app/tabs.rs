@@ -281,6 +281,9 @@ pub(super) fn show_instance_tabs(
                         });
                     }
                 }
+                TabContent::CreateZip { viewer } => {
+                    viewer.show_inline(ui);
+                }
             }
         }
     });
@@ -295,6 +298,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Diff { loading, .. } => *loading,
         TabContent::StructuredReport { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
+        TabContent::CreateZip { .. } => false,
     }
 }
 
@@ -313,6 +317,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
+        TabContent::CreateZip { viewer } => viewer.context_label.clone(),
     }
 }
 
