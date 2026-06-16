@@ -307,32 +307,6 @@ pub trait DicomBackend: Send + Sync {
             .map_err(|e| BackendError(e.to_string()))
     }
 
-    /// Retrieve all instances in a series, calling `on_instance` for each
-    /// received temp file path as it arrives.
-    ///
-    /// The default implementation falls back to `query_instances` + `get_instance`
-    /// (one association per instance). Backends that support series-level retrieval
-    /// (e.g. DIMSE C-GET at SERIES level) should override this for efficiency.
-    #[allow(dead_code)]
-    fn get_series(
-        &self,
-        study_instance_uid: &str,
-        series_instance_uid: &str,
-        on_instance: &mut dyn FnMut(std::path::PathBuf),
-    ) -> Result<(), BackendError> {
-        let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
-        for inst in &instances {
-            let path = self.get_instance(
-                study_instance_uid,
-                series_instance_uid,
-                &inst.sop_instance_uid,
-                &inst.sop_class_uid,
-            )?;
-            on_instance(path);
-        }
-        Ok(())
-    }
-
     /// Retrieve all instances in a series as parsed DICOM objects.
     /// The default implementation calls `get_instance_object` per instance.
     /// Backends with series-level retrieval (DIMSE) override `get_series_objects` directly.

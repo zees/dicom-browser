@@ -9,7 +9,6 @@ mod cstore;
 mod echo;
 mod pdu;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::AtomicU16;
 use dicom_core::{DataElement, Tag, VR};
@@ -336,31 +335,6 @@ impl DicomBackend for DimseBackend {
             RetrieveMethod::CMove => {
                 self.do_cmove_instance(study_instance_uid, series_instance_uid, sop_instance_uid)
             }
-        }
-    }
-
-    fn get_series(
-        &self,
-        study_instance_uid: &str,
-        series_instance_uid: &str,
-        on_instance: &mut dyn FnMut(PathBuf),
-    ) -> Result<(), BackendError> {
-        let write_temp = |obj: DefaultDicomObject| -> Option<PathBuf> {
-            let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
-            obj.write_to_file(&path)
-                .map_err(|e| warn!("C-GET write_temp error: {e}"))
-                .ok()?;
-            Some(path)
-        };
-        match self.config.retrieve_mode {
-            RetrieveMode::SeriesGet =>
-                self.do_cget_series(study_instance_uid, series_instance_uid, &mut |obj| {
-                    if let Some(p) = write_temp(obj) { on_instance(p); }
-                }),
-            RetrieveMode::ParallelInstanceGet =>
-                self.do_cget_parallel_instances(study_instance_uid, series_instance_uid, &mut |obj| {
-                    if let Some(p) = write_temp(obj) { on_instance(p); }
-                }),
         }
     }
 
