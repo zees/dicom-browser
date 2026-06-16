@@ -220,7 +220,7 @@ impl DicomBrowserApp {
         ctx.request_repaint();
     }
 
-    fn start_zip_extraction(&mut self, zip_path: std::path::PathBuf) {
+    pub(super) fn start_zip_extraction(&mut self, zip_path: std::path::PathBuf) {
         self.status = format!("Extracting {}…", zip_path.display());
         let tx = self.task_tx.clone();
         let zip_name = zip_path

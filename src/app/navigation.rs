@@ -113,7 +113,11 @@ impl DicomBrowserApp {
                 });
             }
             NavigationTarget::LocalInstance { path } => {
-                self.open_local_instance_file(path);
+                if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                    self.start_zip_extraction(path);
+                } else {
+                    self.open_local_instance_file(path);
+                }
             }
         }
 
