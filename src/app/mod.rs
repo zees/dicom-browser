@@ -4,6 +4,7 @@ use std::sync::{Arc, mpsc::{self, Receiver}};
 use eframe::CreationContext;
 
 mod app_ui;
+mod create_zip_worker;
 mod diff;
 mod dose_worker;
 mod extract_data_worker;

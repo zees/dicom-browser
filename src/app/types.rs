@@ -5,6 +5,7 @@ use crate::backend::references::InstanceReference;
 use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
+    create_zip_tab::CreateZipTab,
     diff_viewer::DicomDiffViewer,
     extract_data_tab::ExtractDataTab,
     mpr_viewer::MprViewer,
@@ -318,6 +319,9 @@ pub(super) enum TabContent {
     },
     ExtractData {
         viewer: Box<ExtractDataTab>,
+    },
+    CreateZip {
+        viewer: Box<CreateZipTab>,
     },
 }
 
