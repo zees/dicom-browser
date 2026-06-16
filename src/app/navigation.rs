@@ -50,6 +50,9 @@ impl DicomBrowserApp {
                 error!("[APP] backend shutdown during switch failed: {e}");
             }
         }
+        // Drop zip temp dir after backend shutdown so any in-flight SQLite
+        // operations finish before the directory is removed.
+        self.backend_zip_guard = None;
 
         self.reference_backend = None;
         self.instance_refs.clear();
@@ -110,7 +113,11 @@ impl DicomBrowserApp {
                 });
             }
             NavigationTarget::LocalInstance { path } => {
-                self.open_local_instance_file(path);
+                if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                    self.start_zip_extraction(path);
+                } else {
+                    self.open_local_instance_file(path);
+                }
             }
         }
 

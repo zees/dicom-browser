@@ -6,7 +6,7 @@ use crate::ui::sr_viewer::SrViewer;
 
 use super::DicomBrowserApp;
 use super::recent_items::RecentItemMetadata;
-use super::types::{DiffSource, SpecializedViewAction, TabContent, ViewerTab};
+use super::types::{DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
@@ -165,6 +165,10 @@ impl DicomBrowserApp {
         }
 
         if path.is_file() {
+            if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                self.start_zip_extraction(path);
+                return;
+            }
             self.open_local_instance_file(path.clone());
             self.status = format!("Opened file: {}", path.display());
             return;
@@ -214,6 +218,29 @@ impl DicomBrowserApp {
         }
         self.process_local_paths(dropped_paths);
         ctx.request_repaint();
+    }
+
+    pub(super) fn start_zip_extraction(&mut self, zip_path: std::path::PathBuf) {
+        self.status = format!("Extracting {}…", zip_path.display());
+        let tx = self.task_tx.clone();
+        let zip_name = zip_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        std::thread::spawn(move || {
+            match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
+                Ok(guard) => {
+                    let _ = tx.send(TaskResult::ZipExtracted {
+                        temp_guard: std::sync::Arc::new(guard),
+                        zip_name,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskResult::ZipExtractFailed { error: e });
+                }
+            }
+        });
     }
 
     pub(super) fn request_foreground(&self, ctx: &egui::Context) {

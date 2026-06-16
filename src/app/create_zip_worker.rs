@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::backend::DicomBackend;
-use crate::ui::create_zip_tab::{InstanceSeed, SeriesSeed, TempDirGuard, ZipMsg};
+use crate::ui::create_zip_tab::{InstanceSeed, SeriesSeed, ZipMsg};
+use crate::app::TempDirGuard;
 
 /// What to query / retrieve.
 pub enum ZipWorkerScope {

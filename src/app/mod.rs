@@ -21,10 +21,14 @@ mod series_worker;
 mod splash;
 mod tabs;
 mod task_handler;
+pub(crate) mod temp_dir;
 mod tls_prompt;
 mod trans_move;
 mod tree_actions;
 mod types;
+mod zip_extract;
+
+pub(crate) use temp_dir::TempDirGuard;
 
 use crate::backend::{DicomBackend, Patient};
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
@@ -58,6 +62,8 @@ pub struct DicomBrowserApp {
     backend: Option<Arc<dyn DicomBackend>>,
     /// Only populated when the active backend is a FilesystemBackend.
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
+    /// Holds the extracted temp dir alive while a zip-backed backend is active.
+    backend_zip_guard: Option<Arc<TempDirGuard>>,
     /// Cached reference data keyed by SOP Instance UID. Only populated for filesystem backend.
     instance_refs: std::collections::HashMap<String, InstanceReferences>,
     patients: Vec<Patient>,
@@ -215,6 +221,7 @@ impl DicomBrowserApp {
             address_bar,
             backend: None,
             reference_backend: None,
+            backend_zip_guard: None,
             instance_refs: std::collections::HashMap::new(),
             patients,
             tree_state,

@@ -21,6 +21,8 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use egui::{Color32, RichText, Ui};
 
+use crate::app::TempDirGuard;
+
 // ---------------------------------------------------------------------------
 // Messages from the background worker (see app::create_zip_worker)
 // ---------------------------------------------------------------------------
@@ -321,26 +323,6 @@ fn sanitize_or(label: &str, fallback: &str) -> String {
 
 const AVAILABLE_COLOR: Color32 = Color32::from_rgb(232, 232, 236);
 const MISSING_COLOR: Color32 = Color32::from_rgb(120, 120, 128);
-
-/// Owns the per-tab temporary folder and removes it on drop.
-///
-/// Both the tab and the background worker (and any in-flight zip-writer thread)
-/// hold an `Arc` to the same guard, so the folder is deleted only once the
-/// *last* holder is gone — whichever finishes last. This avoids racing the
-/// worker that is still copying files in when the tab is closed early.
-pub struct TempDirGuard {
-    pub path: PathBuf,
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if self.path.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&self.path) {
-                log::warn!("create_zip: temp folder cleanup failed ({}): {e}", self.path.display());
-            }
-        }
-    }
-}
 
 pub struct CreateZipTab {
     /// Long label shown on tab hover.

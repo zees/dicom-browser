@@ -22,6 +22,7 @@ pub(super) enum TabAction {
     /// Open an attribute-viewer tab for an instance identified by its UIDs.
     /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
     OpenInstanceByUid(LoadedInstanceRef),
+    ViewMlcLeaves(usize),
 }
 
 pub(super) fn show_instance_tabs(
@@ -92,6 +93,12 @@ pub(super) fn show_instance_tabs(
                                                 SpecializedViewAction::StructuredReport => {
                                                     if ui.button("View Structured Report").clicked() {
                                                         actions.push(TabAction::ViewStructuredReport(i));
+                                                        ui.close();
+                                                    }
+                                                }
+                                                SpecializedViewAction::RtPlan => {
+                                                    if ui.button("View MLC Leaves").clicked() {
+                                                        actions.push(TabAction::ViewMlcLeaves(i));
                                                         ui.close();
                                                     }
                                                 }

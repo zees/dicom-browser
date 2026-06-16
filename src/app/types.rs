@@ -218,6 +218,16 @@ pub(super) enum TaskResult {
     RtBundlesError {
         message: String,
     },
+    /// A ZIP file was successfully extracted to a temp directory; ready to open
+    /// as a filesystem backend.
+    ZipExtracted {
+        temp_guard: std::sync::Arc<crate::app::TempDirGuard>,
+        zip_name: String,
+    },
+    /// ZIP extraction failed.
+    ZipExtractFailed {
+        error: String,
+    },
 }
 
 #[derive(Clone)]
@@ -259,6 +269,7 @@ impl DiffSource {
 pub(super) enum SpecializedViewAction {
     Registration,
     StructuredReport,
+    RtPlan,
 }
 
 impl SpecializedViewAction {
@@ -271,6 +282,8 @@ impl SpecializedViewAction {
             || sop_class_uid.starts_with("1.2.840.10008.5.1.4.1.1.88.")
         {
             Some(Self::StructuredReport)
+        } else if crate::backend::is_rtplan(modality) {
+            Some(Self::RtPlan)
         } else {
             None
         }

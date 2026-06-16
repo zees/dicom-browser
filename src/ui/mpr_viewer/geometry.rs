@@ -10,13 +10,11 @@ pub(super) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 #[inline]
-#[allow(dead_code)]
 pub(super) fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-#[allow(dead_code)]
 pub(super) fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
     [v[0] * s, v[1] * s, v[2] * s]
 }
@@ -83,15 +81,4 @@ pub(super) fn patient_to_voxel_unclamped(
     ))
 }
 
-// ── IOP helpers ──────────────────────────────────────────────────────────────
 
-#[allow(dead_code)]
-pub(super) fn is_identity_axial_iop(iop: [f32; 6]) -> bool {
-    const EPS: f32 = 1e-4;
-    (iop[0] - 1.0).abs() <= EPS
-        && iop[1].abs() <= EPS
-        && iop[2].abs() <= EPS
-        && iop[3].abs() <= EPS
-        && (iop[4] - 1.0).abs() <= EPS
-        && iop[5].abs() <= EPS
-}

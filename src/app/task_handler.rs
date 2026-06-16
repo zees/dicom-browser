@@ -468,6 +468,20 @@ impl DicomBrowserApp {
                     }
                     self.status = format!("RT data error: {message}");
                 }
+                TaskResult::ZipExtracted { temp_guard, zip_name } => {
+                    let dir_path = temp_guard.path.to_string_lossy().into_owned();
+                    self.address_bar.current = dir_path.clone();
+                    self.address_bar.editing = dir_path;
+                    self.address_bar.search.clear();
+                    self.status = format!("Extracted: {} — scanning…", zip_name);
+                    // connect_to_address() drops any previous zip guard; set the
+                    // new one afterwards so it outlives the background scan.
+                    self.connect_to_address();
+                    self.backend_zip_guard = Some(temp_guard);
+                }
+                TaskResult::ZipExtractFailed { error } => {
+                    self.status = format!("ZIP extraction failed: {error}");
+                }
             }
         }
         // Avoid rendering all streamed updates in one frame when producers are

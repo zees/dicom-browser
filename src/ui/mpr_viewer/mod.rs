@@ -447,16 +447,6 @@ impl MprViewer {
             .or(self.pending.iop)
     }
 
-    /// Authoritative voxel spacing for the loaded volume; falls back to the
-    /// pre-volume staging hint. Returns `None` when neither is available.
-    #[allow(dead_code)]
-    pub fn spacing(&self) -> Option<(f32, f32, f32)> {
-        self.volume
-            .as_ref()
-            .map(|v| v.spacing)
-            .or(self.pending.spacing_mm)
-    }
-
     /// Same as [`iop`] but with the identity matrix `[1,0,0,0,1,0]` as the
     /// ultimate fallback so callers can use it unconditionally.
     pub fn iop_or_identity(&self) -> [f32; 6] {
