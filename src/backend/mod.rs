@@ -91,9 +91,7 @@ pub struct Study {
 pub struct Patient {
     pub patient_id: String,
     pub patient_name: String,
-    #[allow(dead_code)]
     pub birth_date: String,
-    #[allow(dead_code)]
     pub sex: String,
     pub studies: Vec<Study>,
     pub attributes: Vec<DicomAttribute>,

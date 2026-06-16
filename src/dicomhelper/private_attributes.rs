@@ -75,6 +75,22 @@ fn parse_private_attr_row(line: &str) -> Option<PrivateAttribute> {
     })
 }
 
+#[allow(dead_code)]
+pub fn lookup_private_metadata(
+    tag: Tag,
+) -> Option<(String, String, String, String, String, String)> {
+    dictionary().by_tag(tag).map(|a| {
+        (
+            a.name.clone(),
+            a.keyword.clone(),
+            a.vr.clone(),
+            a.vm.clone(),
+            a.retired.clone(),
+            a.private_creator_code.clone(),
+        )
+    })
+}
+
 fn parse_tag(input: &str) -> Option<Tag> {
     let s = input.trim().trim_start_matches('(').trim_end_matches(')');
     let (group_hex, elem_spec) = s.split_once(',')?;
@@ -129,18 +145,3 @@ pub fn lookup_private_keyword(tag: Tag) -> Option<String> {
     })
 }
 
-#[allow(dead_code)]
-pub fn lookup_private_metadata(
-    tag: Tag,
-) -> Option<(String, String, String, String, String, String)> {
-    dictionary().by_tag(tag).map(|a| {
-        (
-            a.name.clone(),
-            a.keyword.clone(),
-            a.vr.clone(),
-            a.vm.clone(),
-            a.retired.clone(),
-            a.private_creator_code.clone(),
-        )
-    })
-}

@@ -15,7 +15,7 @@ use dicom_core::{DataElement, Tag, VR};
 use dicom_core::value::PrimitiveValue;
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
-use log::{error, warn};
+use log::error;
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,

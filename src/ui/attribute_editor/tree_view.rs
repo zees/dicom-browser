@@ -3,7 +3,6 @@ use dicom_core::Tag;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
 use crate::ui::table_selection::{handle_cell, in_selection, SELECTION_BG};
 use super::AttributeEditorDialog;
-use super::edit_state::EditState;
 use super::detail_dialog::{AttributeDetailState, ViewMode};
 use super::helpers::{
     collect_visible_rows, copy_attr_selection, highlighted_label, prim_val, row_context_menu,
@@ -478,14 +477,6 @@ impl AttributeEditorDialog {
                 let rows2 = collect_visible_rows(&tree_for_sel, 0);
                 if let Some((node, _)) = rows2.get(row_idx) {
                     self.selected_tag = Some(node.tag);
-                    if !self.read_only {
-                        if matches!(node.value, NodeValue::Primitive { .. }) {
-                            self.adding = false;
-                            self.editing = Some(EditState::from_node(node));
-                        } else {
-                            self.editing = None;
-                        }
-                    }
                 }
             }
 

@@ -125,7 +125,6 @@ pub enum TreeAction {
         sop_class_uid: String,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Plan.
-    #[allow(dead_code)]
     ViewRtPlan {
         pi: usize,
         study_uid: String,
