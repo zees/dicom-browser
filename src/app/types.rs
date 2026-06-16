@@ -218,6 +218,16 @@ pub(super) enum TaskResult {
     RtBundlesError {
         message: String,
     },
+    /// A ZIP file was successfully extracted to a temp directory; ready to open
+    /// as a filesystem backend.
+    ZipExtracted {
+        temp_guard: std::sync::Arc<crate::app::TempDirGuard>,
+        zip_name: String,
+    },
+    /// ZIP extraction failed.
+    ZipExtractFailed {
+        error: String,
+    },
 }
 
 #[derive(Clone)]

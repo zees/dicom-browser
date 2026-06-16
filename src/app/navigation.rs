@@ -50,6 +50,9 @@ impl DicomBrowserApp {
                 error!("[APP] backend shutdown during switch failed: {e}");
             }
         }
+        // Drop zip temp dir after backend shutdown so any in-flight SQLite
+        // operations finish before the directory is removed.
+        self.backend_zip_guard = None;
 
         self.reference_backend = None;
         self.instance_refs.clear();

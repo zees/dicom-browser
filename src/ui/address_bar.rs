@@ -229,5 +229,19 @@ fn should_persist_in_server_history(address: &str) -> bool {
     }
 
     let path = Path::new(address);
-    !path.is_file()
+    if path.is_file() {
+        return false;
+    }
+
+    // Skip ephemeral temp dirs created by zip extraction.
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("dicom-browser-zip-"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    true
 }
