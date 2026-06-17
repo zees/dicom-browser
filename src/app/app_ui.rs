@@ -269,6 +269,39 @@ impl DicomBrowserApp {
                     });
                     self.status = "Loading MLC leaves…".to_owned();
                 }
+                TabAction::ViewDoseReferences(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else { continue; };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+                    let (study_uid, series_uid, sop_uid, sop_class_uid) = match source {
+                        DiffSource::Remote(sel) => (sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid),
+                        DiffSource::Local { sop_uid, .. } => {
+                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
+                                let patient = &self.patients[pi];
+                                let study   = &patient.studies[si];
+                                let series  = &study.series[ri];
+                                let inst    = &series.instances[ii];
+                                (
+                                    study.study_instance_uid.clone(),
+                                    series.series_instance_uid.clone(),
+                                    inst.sop_instance_uid.clone(),
+                                    inst.sop_class_uid.clone(),
+                                )
+                            } else {
+                                self.status = "View Dose References requires the instance to be available in the active backend.".to_owned();
+                                continue;
+                            }
+                        }
+                    };
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    self.open_dose_ref_viewer(ctx, study_uid, series_uid, sop_uid, sop_class_uid);
+                    self.status = "Loading dose references…".to_owned();
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use std::sync::Arc;
                     use crate::ui::extract_data_tab::ExtractionScope;
