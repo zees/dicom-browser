@@ -23,6 +23,7 @@ pub(super) enum TabAction {
     /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
     OpenInstanceByUid(LoadedInstanceRef),
     ViewMlcLeaves(usize),
+    ViewDoseReferences(usize),
 }
 
 pub(super) fn show_instance_tabs(
@@ -99,6 +100,10 @@ pub(super) fn show_instance_tabs(
                                                 SpecializedViewAction::RtPlan => {
                                                     if ui.button("View MLC Leaves").clicked() {
                                                         actions.push(TabAction::ViewMlcLeaves(i));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("View Dose References").clicked() {
+                                                        actions.push(TabAction::ViewDoseReferences(i));
                                                         ui.close();
                                                     }
                                                 }
@@ -291,6 +296,12 @@ pub(super) fn show_instance_tabs(
                 TabContent::CreateZip { viewer } => {
                     viewer.show_inline(ui);
                 }
+                TabContent::DoseReference { loading: true, .. } => {
+                    show_loading_spinner(ui, "Loading dose references...");
+                }
+                TabContent::DoseReference { viewer, .. } => {
+                    viewer.show(ui);
+                }
             }
         }
     });
@@ -306,6 +317,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::StructuredReport { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
+        TabContent::DoseReference { loading, .. } => *loading,
     }
 }
 
@@ -325,6 +337,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
+        TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
     }
 }
 

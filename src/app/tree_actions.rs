@@ -276,6 +276,24 @@ impl DicomBrowserApp {
                     });
                     self.status = "Loading MLC leaves…".to_owned();
                 }
+                TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient  = &self.patients[pi];
+                    let study    = &patient.studies[si];
+                    let series   = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
+                        study.study_instance_uid.clone(),
+                        series.series_instance_uid.clone(),
+                        instance.sop_instance_uid.clone(),
+                        instance.sop_class_uid.clone(),
+                    );
+                    self.open_dose_ref_viewer(ui.ctx(), study_uid, series_uid, sop_uid, sop_class_uid);
+                    self.status = "Loading dose references…".to_owned();
+                }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
                     if self.backend.is_none() {
                         self.status = "No active backend".to_owned();
@@ -1181,6 +1199,51 @@ impl DicomBrowserApp {
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
             load_dose_as_primary(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
+    /// Open (or focus) an in-pane DoseReference Viewer tab for an RT Plan and
+    /// spawn the background parse. Returns the tab index.
+    pub(super) fn open_dose_ref_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "Dose Ref".to_owned(),
+            content: TabContent::DoseReference {
+                sop_uid: sop_uid.clone(),
+                viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            super::rtplan_worker::load_dose_ref_overview(
+                backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx,
+            );
         });
 
         tab_idx

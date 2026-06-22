@@ -341,6 +341,18 @@ impl DicomBrowserApp {
                     );
                     self.status = "MLC viewer ready".to_owned();
                 }
+                TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::DoseReference { viewer, loading, .. } = &mut tab.content {
+                            if !overview.plan_label.is_empty() {
+                                tab.label = overview.plan_label.clone();
+                            }
+                            viewer.overview = Some(overview);
+                            *loading = false;
+                        }
+                    }
+                    self.status = "Dose references ready".to_owned();
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)

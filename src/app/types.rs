@@ -2,11 +2,14 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure};
+use crate::model::{
+    DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure,
+};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
     create_zip_tab::CreateZipTab,
     diff_viewer::DicomDiffViewer,
+    dose_ref_viewer::DoseRefViewer,
     extract_data_tab::ExtractDataTab,
     mpr_viewer::MprViewer,
     sr_viewer::SrViewer,
@@ -162,6 +165,11 @@ pub(super) enum TaskResult {
     /// Parsed RT Plan for the standalone MLC viewer dialog (no tab needed).
     RtPlanForMlcDialog {
         plan: RtPlan,
+    },
+    /// Parsed dose-reference overview ready for the in-pane DoseReference Viewer tab.
+    DoseRefOverviewReady {
+        tab_idx: usize,
+        overview: DoseReferenceOverview,
     },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {
@@ -335,6 +343,12 @@ pub(super) enum TabContent {
     },
     CreateZip {
         viewer: Box<CreateZipTab>,
+    },
+    DoseReference {
+        /// SOP Instance UID of the RT Plan – used for deduplication.
+        sop_uid: String,
+        viewer: Box<DoseRefViewer>,
+        loading: bool,
     },
 }
 

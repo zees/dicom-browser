@@ -9,6 +9,7 @@ pub mod attribute_renderers;
 pub mod connection_settings_dialog;
 pub mod attribute_editor;
 pub mod diff_viewer;
+pub mod dose_ref_viewer;
 pub mod mpr_viewer;
 pub mod rt_bundle_viewer;
 pub mod structure_view;
