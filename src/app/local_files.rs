@@ -130,6 +130,47 @@ impl DicomBrowserApp {
         self.show_structure_view = false;
     }
 
+    /// Open the DoseReference viewer for an RT Plan loaded from disk. Mirrors
+    /// [`Self::open_dose_ref_viewer`] but loads the plan directly by path
+    /// instead of re-fetching it through a backend (which a local file lacks).
+    pub(super) fn open_local_dose_ref_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        sop_uid: String,
+        path: std::path::PathBuf,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "Dose Ref".to_owned(),
+            content: TabContent::DoseReference {
+                sop_uid,
+                viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
     pub(super) fn process_local_paths(&mut self, local_paths: Vec<std::path::PathBuf>) {
         if local_paths.is_empty() {
             self.status = "Input ignored: no local filesystem path provided".to_owned();

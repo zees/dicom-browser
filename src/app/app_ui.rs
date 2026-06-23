@@ -37,7 +37,7 @@ impl DicomBrowserApp {
                             if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
                                 self.open_remote_registration_view(pi, si, ri, ii, ctx);
                             } else {
-                                self.status = "View Registration requires the instance to be available in the active backend.".to_owned();
+                                self.status = "View Registration needs the referenced image series loaded from a backend; it can't be shown from a standalone file.".to_owned();
                             }
                         }
                     }
@@ -235,38 +235,31 @@ impl DicomBrowserApp {
                         TabContent::Attribute { diff_source, .. } => diff_source.clone(),
                         _ => continue,
                     };
-                    let (study_uid, series_uid, sop_uid, sop_class_uid) = match source {
-                        DiffSource::Remote(sel) => (sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid),
-                        DiffSource::Local { sop_uid, .. } => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
-                                let patient = &self.patients[pi];
-                                let study   = &patient.studies[si];
-                                let series  = &study.series[ri];
-                                let inst    = &series.instances[ii];
-                                (
-                                    study.study_instance_uid.clone(),
-                                    series.series_instance_uid.clone(),
-                                    inst.sop_instance_uid.clone(),
-                                    inst.sop_class_uid.clone(),
-                                )
-                            } else {
-                                self.status = "View MLC Leaves requires the instance to be available in the active backend.".to_owned();
+                    match source {
+                        DiffSource::Remote(sel) => {
+                            let Some(backend) = self.backend.as_ref() else {
+                                self.status = "No active backend".to_owned();
                                 continue;
-                            }
+                            };
+                            let backend = std::sync::Arc::clone(backend);
+                            let tx  = self.task_tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                super::rtplan_worker::load_rtplan_for_mlc_dialog(
+                                    backend, sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid, tx, ctx2,
+                                );
+                            });
                         }
-                    };
-                    let Some(backend) = self.backend.as_ref() else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    let backend = std::sync::Arc::clone(backend);
-                    let tx  = self.task_tx.clone();
-                    let ctx2 = ctx.clone();
-                    std::thread::spawn(move || {
-                        super::rtplan_worker::load_rtplan_for_mlc_dialog(
-                            backend, study_uid, series_uid, sop_uid, sop_class_uid, tx, ctx2,
-                        );
-                    });
+                        // Plans loaded from disk aren't in any backend — open the
+                        // file directly by path instead.
+                        DiffSource::Local { path, .. } => {
+                            let tx  = self.task_tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                super::rtplan_worker::load_rtplan_for_mlc_dialog_from_path(path, tx, ctx2);
+                            });
+                        }
+                    }
                     self.status = "Loading MLC leaves…".to_owned();
                 }
                 TabAction::ViewDoseReferences(tab_idx) => {
@@ -275,31 +268,22 @@ impl DicomBrowserApp {
                         TabContent::Attribute { diff_source, .. } => diff_source.clone(),
                         _ => continue,
                     };
-                    let (study_uid, series_uid, sop_uid, sop_class_uid) = match source {
-                        DiffSource::Remote(sel) => (sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid),
-                        DiffSource::Local { sop_uid, .. } => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
-                                let patient = &self.patients[pi];
-                                let study   = &patient.studies[si];
-                                let series  = &study.series[ri];
-                                let inst    = &series.instances[ii];
-                                (
-                                    study.study_instance_uid.clone(),
-                                    series.series_instance_uid.clone(),
-                                    inst.sop_instance_uid.clone(),
-                                    inst.sop_class_uid.clone(),
-                                )
-                            } else {
-                                self.status = "View Dose References requires the instance to be available in the active backend.".to_owned();
+                    match source {
+                        DiffSource::Remote(sel) => {
+                            if self.backend.is_none() {
+                                self.status = "No active backend".to_owned();
                                 continue;
                             }
+                            self.open_dose_ref_viewer(
+                                ctx, sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid,
+                            );
                         }
-                    };
-                    if self.backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
+                        // Plans loaded from disk aren't in any backend — open the
+                        // file directly by path instead.
+                        DiffSource::Local { sop_uid, path, .. } => {
+                            self.open_local_dose_ref_viewer(ctx, sop_uid, path);
+                        }
                     }
-                    self.open_dose_ref_viewer(ctx, study_uid, series_uid, sop_uid, sop_class_uid);
                     self.status = "Loading dose references…".to_owned();
                 }
                 TabAction::StartExtraction { tab_idx, request } => {
