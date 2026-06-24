@@ -167,6 +167,19 @@ fn beam_display_name(beam: &RtPlanBeam) -> String {
     }
 }
 
+/// The farthest any MLC leaf tip sits from the central axis, across every control
+/// point of the beam (BLD mm). Drives both the view framing and the drawn
+/// leaf-body length in the standalone viewer, so a leaf that has crossed past the
+/// midline still frames and renders as a full leaf. Independent of the jaws, so
+/// it works for partial-jaw plans (e.g. ASYMY with an X MLC).
+fn max_leaf_travel(beam: &RtPlanBeam) -> f32 {
+    beam.control_points
+        .iter()
+        .filter_map(|cp| cp.mlc_leaf_positions_mm.as_deref())
+        .flatten()
+        .fold(0.0_f32, |m, &v| m.max(v.abs()))
+}
+
 // ── Left pane: beam overview table ───────────────────────────────────────────
 
 fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
@@ -517,8 +530,16 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
     .flatten()
     .cloned()
     .fold(0.0f32, f32::max);
-    let base_extent = mlc_max.max(jaw_max).max(50.0) * 1.15;
+    // Farthest a leaf tip reaches, used to frame the view and to size the drawn
+    // leaf bodies. Including it keeps the tips on-screen even when no jaw bounds
+    // the leaf-travel axis (e.g. ASYMY plans with an X MLC).
+    let leaf_travel = max_leaf_travel(beam);
+    let base_extent = mlc_max.max(jaw_max).max(leaf_travel).max(50.0) * 1.15;
     let view_extent = (base_extent / state.zoom.max(0.01)).max(5.0);
+    // Draw each leaf body back twice its farthest travel, so a leaf that has
+    // crossed the midline still spans the whole field. Floored so a fully-closed
+    // beam still renders visible leaves.
+    let outline_leaf_len = (leaf_travel * 2.0).max(20.0);
 
     // Collimator angle derived directly from the control point — no volume needed.
     // When the user unchecks the collimator box, the aperture is drawn upright
@@ -554,6 +575,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         mlc_def, mlc_positions,
         cos_c, sin_c, scale,
         LeafStyle::Outline,
+        outline_leaf_len,
     );
 
     // Beam / control-point details are shown above the canvas in this standalone
@@ -628,11 +650,15 @@ pub(crate) enum LeafStyle {
     /// Each leaf fades from opaque at the aperture tip to transparent at its far
     /// end. Used in the MPR overlay so the leaves don't obscure the image behind.
     Gradient,
-    /// Each leaf is drawn as a hard rectangle outline. Used in the standalone
-    /// viewer where precise leaf borders matter more than seeing through them.
+    /// Each leaf is drawn as a hard outline. Used in the standalone viewer where
+    /// precise leaf borders matter more than seeing through them.
     Outline,
 }
 
+/// `outline_leaf_len` is the length each leaf body is drawn back from its tip in
+/// the `Outline` style (BLD mm); it is ignored by `Gradient`. Callers size it
+/// from the beam's leaf travel (see `max_leaf_travel`) so a leaf that has crossed
+/// the midline still spans the field.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mlc_aperture(
     painter: &egui::Painter,
@@ -646,6 +672,7 @@ pub(crate) fn paint_mlc_aperture(
     sin_c: f32,
     scale: f32,
     style: LeafStyle,
+    outline_leaf_len: f32,
 ) -> Option<(egui::Pos2, String)> {
     let cx = rect.center().x;
     let cy = rect.center().y;
@@ -665,16 +692,25 @@ pub(crate) fn paint_mlc_aperture(
     ));
 
     // ── Jaws ─────────────────────────────────────────────────────────────────
-    if let (Some(jx), Some(jy)) = (jaws_x, jaws_y) {
-        painter.add(egui::epaint::PathShape::closed_line(
-            vec![
-                to_screen_bld(jx[0], jy[0]),
-                to_screen_bld(jx[1], jy[0]),
-                to_screen_bld(jx[1], jy[1]),
-                to_screen_bld(jx[0], jy[1]),
-            ],
-            Stroke::new(2.0, Color32::from_rgb(255, 200, 80)),
-        ));
+    // Each jaw pair is drawn as the two field edges it defines, so plans that
+    // carry only one jaw axis (e.g. ASYMY: Y jaws only) still show their field
+    // boundary. When both pairs are present the four edges meet as a rectangle.
+    {
+        let jaw_stroke = Stroke::new(2.0, Color32::from_rgb(255, 200, 80));
+        // Span guaranteed to cross the whole visible canvas; overshoot is clipped.
+        let span = rect.size().length() / scale;
+        if let Some(jx) = jaws_x {
+            let (v0, v1) = jaws_y.map_or((-span, span), |jy| (jy[0], jy[1]));
+            for x in jx {
+                painter.line_segment([to_screen_bld(x, v0), to_screen_bld(x, v1)], jaw_stroke);
+            }
+        }
+        if let Some(jy) = jaws_y {
+            let (u0, u1) = jaws_x.map_or((-span, span), |jx| (jx[0], jx[1]));
+            for y in jy {
+                painter.line_segment([to_screen_bld(u0, y), to_screen_bld(u1, y)], jaw_stroke);
+            }
+        }
     }
 
     // ── MLC leaves ────────────────────────────────────────────────────────────
@@ -687,27 +723,18 @@ pub(crate) fn paint_mlc_aperture(
         let leaf_fill           = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
         let leaf_fill_hovered   = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
         let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
-        // Hard-outline colors for the precision view.
+        // Hard-outline colors for the precision view: a light green shade behind
+        // a brighter green border.
         let outline_stroke         = Stroke::new(1.0, Color32::from_rgb(60, 190, 60));
         let outline_stroke_hovered = Stroke::new(1.75, Color32::from_rgb(140, 240, 140));
+        let outline_fill           = Color32::from_rgba_unmultiplied(130, 230, 130, 40);
+        let outline_fill_hovered   = Color32::from_rgba_unmultiplied(150, 240, 150, 70);
         let max_opening = (0..pairs)
             .filter(|&i| i + pairs < positions.len())
             .map(|i| positions[i + pairs] - positions[i])
             .fold(0.0_f32, f32::max)
             .max(0.0);
         let grad_len = (max_opening * 0.5).clamp(15.0, 80.0);
-        // Outline leaves are drawn long — 1.5× the jaw opening along the
-        // leaf-travel axis — so a leaf that has crossed past midline still reads
-        // as a full leaf. Falls back to the gradient length when jaws are absent.
-        let jaw_travel = if is_mlcy {
-            jaws_y.map(|j| (j[1] - j[0]).abs())
-        } else {
-            jaws_x.map(|j| (j[1] - j[0]).abs())
-        };
-        let outline_depth = jaw_travel
-            .map(|o| o * 1.5)
-            .filter(|d| *d > 1.0)
-            .unwrap_or(grad_len);
 
         for leaf_idx in 0..pairs {
             let bank_b_idx = leaf_idx + pairs;
@@ -763,10 +790,11 @@ pub(crate) fn paint_mlc_aperture(
                         );
                     }
                 }
-                // Hard outline open at the far end: side, tip edge, side.
+                // Light green shade with a border, open at the far end.
                 LeafStyle::Outline => {
                     let stroke = if hovered_a { outline_stroke_hovered } else { outline_stroke };
-                    let (tip, far) = (pos_a, pos_a - outline_depth);
+                    let fill = if hovered_a { outline_fill_hovered } else { outline_fill };
+                    let (tip, far) = (pos_a, pos_a - outline_leaf_len);
                     let pts = if is_mlcy {
                         vec![to_screen_bld(b0, far), to_screen_bld(b0, tip),
                              to_screen_bld(b1, tip), to_screen_bld(b1, far)]
@@ -774,6 +802,7 @@ pub(crate) fn paint_mlc_aperture(
                         vec![to_screen_bld(far, b0), to_screen_bld(tip, b0),
                              to_screen_bld(tip, b1), to_screen_bld(far, b1)]
                     };
+                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
                     painter.add(egui::epaint::PathShape::line(pts, stroke));
                 }
             }
@@ -806,10 +835,11 @@ pub(crate) fn paint_mlc_aperture(
                         );
                     }
                 }
-                // Hard outline open at the far end: side, tip edge, side.
+                // Light green shade with a border, open at the far end.
                 LeafStyle::Outline => {
                     let stroke = if hovered_b { outline_stroke_hovered } else { outline_stroke };
-                    let (tip, far) = (pos_b, pos_b + outline_depth);
+                    let fill = if hovered_b { outline_fill_hovered } else { outline_fill };
+                    let (tip, far) = (pos_b, pos_b + outline_leaf_len);
                     let pts = if is_mlcy {
                         vec![to_screen_bld(b0, far), to_screen_bld(b0, tip),
                              to_screen_bld(b1, tip), to_screen_bld(b1, far)]
@@ -817,6 +847,7 @@ pub(crate) fn paint_mlc_aperture(
                         vec![to_screen_bld(far, b0), to_screen_bld(tip, b0),
                              to_screen_bld(tip, b1), to_screen_bld(far, b1)]
                     };
+                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
                     painter.add(egui::epaint::PathShape::line(pts, stroke));
                 }
             }
