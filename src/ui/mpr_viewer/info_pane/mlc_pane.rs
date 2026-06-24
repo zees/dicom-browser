@@ -197,6 +197,7 @@ pub(super) fn render_mlc_view(
         jaws_x, jaws_y,
         mlc_def.as_ref(), mlc_positions.as_deref(),
         cos_c, sin_c, scale,
+        crate::ui::mlc_view::LeafStyle::Gradient,
     );
 
     // ── Info overlay (top-left) ───────────────────────────────────────────────
