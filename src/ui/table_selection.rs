@@ -42,12 +42,19 @@ pub fn handle_cell(
     new_drag_active: &mut bool,
 ) {
     let ctx = ui.ctx();
-    let is_over = ctx
-        .pointer_latest_pos()
-        .map(|p| resp.rect.contains(p))
+    let pointer = ctx.pointer_latest_pos();
+    let is_over = pointer.map(|p| resp.rect.contains(p)).unwrap_or(false);
+
+    // Ignore the pointer when another layer (e.g. a dialog window opened on top
+    // of this table) covers the cell at the pointer position. Without this the
+    // raw-pointer hit test below would let clicks inside an overlapping window
+    // bleed through and select the cells underneath it.
+    let on_top = pointer
+        .and_then(|p| ctx.layer_id_at(p))
+        .map(|layer| layer == ui.layer_id())
         .unwrap_or(false);
 
-    if !is_over {
+    if !is_over || !on_top {
         return;
     }
 

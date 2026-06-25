@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
+use std::path::PathBuf;
+
 use dicom_core::{Tag, value::Value as DicomValue};
-use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
+use dicom_object::{DefaultDicomObject, mem::InMemDicomObject, open_file};
 
 use crate::backend::DicomBackend;
 use crate::model::{
@@ -121,6 +123,29 @@ pub(super) fn load_rtplan_for_mlc_dialog(
     ctx.request_repaint();
 }
 
+/// Open a local RT Plan file directly (no backend) and parse it for the
+/// standalone MLC viewer dialog. Used when the plan was loaded from disk (e.g.
+/// double-clicked / passed on the command line) and is therefore not available
+/// through any active backend.
+pub(super) fn load_rtplan_for_mlc_dialog_from_path(
+    path: PathBuf,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let Ok(obj) = open_file(&path) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let Some(plan) = parse_rtplan(&obj) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let _ = tx.send(TaskResult::RtPlanForMlcDialog { plan });
+    ctx.request_repaint();
+}
+
 /// Load an RT Plan and parse its dose-reference overview for the in-pane
 /// DoseReference Viewer tab. Always emits a result (with an empty overview on
 /// failure) so the tab's loading spinner is cleared.
@@ -137,6 +162,28 @@ pub(super) fn load_dose_ref_overview(
 ) {
     let overview = backend
         .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+        .ok()
+        .and_then(|obj| parse_dose_reference_overview(&obj))
+        .unwrap_or_else(|| DoseReferenceOverview {
+            plan_label: "RT Plan".to_owned(),
+            references: Vec::new(),
+        });
+
+    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_idx, overview });
+    ctx.request_repaint();
+}
+
+/// Open a local RT Plan file directly (no backend) and parse its dose-reference
+/// overview for the in-pane DoseReference Viewer tab. Mirrors
+/// [`load_dose_ref_overview`] for plans loaded from disk. Always emits a result
+/// (with an empty overview on failure) so the tab's loading spinner is cleared.
+pub(super) fn load_dose_ref_overview_from_path(
+    path: PathBuf,
+    tab_idx: usize,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let overview = open_file(&path)
         .ok()
         .and_then(|obj| parse_dose_reference_overview(&obj))
         .unwrap_or_else(|| DoseReferenceOverview {
