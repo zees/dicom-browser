@@ -8,7 +8,7 @@ use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 use dicom_object::file::ReadPreamble;
 use dicom_object::mem::InMemElement;
-use crate::dicomhelper::private_attributes::lookup_private_keyword;
+use crate::dicomhelper::private_attributes::{lookup_private_keyword, private_creator_tag};
 
 // ---------------------------------------------------------------------------
 // Tree node model
@@ -28,6 +28,11 @@ pub enum NodeValue {
     SequenceItem { index: usize },
     /// Pixel data / other non-text value.
     Other { vr: String },
+    /// A node decoded from XML embedded in an attribute value. The XML element
+    /// or attribute name is carried by [`AttrNode::keyword`] (attributes are
+    /// `@`-prefixed); `value` is the element's text content or the attribute
+    /// value. `is_attribute` distinguishes XML attributes from elements.
+    Xml { value: String, is_attribute: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -48,12 +53,22 @@ pub struct AttrNode {
 // Build tree from a loaded DICOM object
 // ---------------------------------------------------------------------------
 
-fn node_from_element(elem: &InMemElement) -> AttrNode {
+/// Read the Private Creator code that owns `tag`'s block from its containing
+/// object (empty if there is no such element — e.g. for standard tags).
+fn private_creator_of(obj: &InMemDicomObject, tag: Tag) -> String {
+    obj.element(private_creator_tag(tag))
+        .ok()
+        .and_then(|e| e.value().to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
     let tag = elem.tag();
     let keyword = StandardDataDictionary
         .by_tag(tag)
         .map(|e| e.alias.to_owned())
-        .or_else(|| lookup_private_keyword(tag))
+        .or_else(|| lookup_private_keyword(tag, &private_creator_of(obj, tag)))
         .unwrap_or_default();
 
     match elem.value() {
@@ -64,7 +79,7 @@ fn node_from_element(elem: &InMemElement) -> AttrNode {
                 .enumerate()
                 .map(|(i, item_obj)| {
                     let item_children: Vec<AttrNode> =
-                        item_obj.iter().map(node_from_element).collect();
+                        item_obj.iter().map(|e| node_from_element(item_obj, e)).collect();
                     AttrNode {
                         tag,
                         keyword: format!("Item {}", i + 1),
@@ -94,12 +109,23 @@ fn node_from_element(elem: &InMemElement) -> AttrNode {
         DicomValue::Primitive(pv) => {
             let vr = format!("{}", elem.vr());
             let multiplicity = pv.multiplicity();
-            let display = pv.to_str().into_owned();
+            let mut display = pv.to_str().into_owned();
+            // Some attributes carry an XML document as their value (directly in a
+            // text VR, or as bytes in OB/OW/UN). When one is detected, expose the
+            // decoded XML tree as children so it can be unfolded like a sequence.
+            let children =
+                match crate::dicomhelper::xml_decode::decode_embedded_xml(elem, &vr, multiplicity, &display) {
+                    Some(xml) => {
+                        display = xml.preview;
+                        xml.nodes
+                    }
+                    None => vec![],
+                };
             AttrNode {
                 tag,
                 keyword,
                 value: NodeValue::Primitive { vr, multiplicity, display },
-                children: vec![],
+                children,
                 expanded: false,
             }
         }
@@ -138,7 +164,7 @@ fn extract_code_from_item_children(children: &[AttrNode]) -> Option<String> {
 }
 
 pub fn build_tree(obj: &InMemDicomObject) -> Vec<AttrNode> {
-    let mut nodes: Vec<AttrNode> = obj.iter().map(node_from_element).collect();
+    let mut nodes: Vec<AttrNode> = obj.iter().map(|e| node_from_element(obj, e)).collect();
     nodes.sort_by_key(|n| n.tag);
     nodes
 }
@@ -206,5 +232,62 @@ impl DicomFileState {
 
     pub fn refresh_tree(&mut self) {
         self.tree = build_tree(&self.obj);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::value::PrimitiveValue;
+
+    fn node(tree: &[AttrNode], tag: Tag) -> &AttrNode {
+        tree.iter().find(|n| n.tag == tag).expect("tag present")
+    }
+
+    #[test]
+    fn text_vr_xml_value_is_decoded_into_children() {
+        let tag = Tag(0x0071, 0x1001);
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(
+            tag,
+            VR::UT,
+            "<Report><Title>Hi</Title></Report>",
+        ));
+
+        let tree = build_tree(&obj);
+        let n = node(&tree, tag);
+        // Parent keeps its real VR but becomes expandable with the XML root.
+        assert!(matches!(&n.value, NodeValue::Primitive { vr, .. } if vr == "UT"));
+        assert_eq!(n.children.len(), 1);
+        assert_eq!(n.children[0].keyword, "<Report>");
+        assert!(matches!(n.children[0].value, NodeValue::Xml { .. }));
+    }
+
+    #[test]
+    fn ob_bytes_xml_value_is_decoded_into_children() {
+        let tag = Tag(0x0071, 0x1002);
+        let xml = b"<Doc><Item>1</Item></Doc>".to_vec();
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(tag, VR::OB, PrimitiveValue::U8(xml.into())));
+
+        let tree = build_tree(&obj);
+        let n = node(&tree, tag);
+        assert!(matches!(&n.value, NodeValue::Primitive { vr, .. } if vr == "OB"));
+        assert_eq!(n.children.len(), 1);
+        assert_eq!(n.children[0].keyword, "<Doc>");
+        // The value preview is the decoded XML text, not the raw byte rendering.
+        if let NodeValue::Primitive { display, .. } = &n.value {
+            assert!(display.starts_with("<Doc>"));
+        }
+    }
+
+    #[test]
+    fn non_xml_text_value_has_no_children() {
+        let tag = Tag(0x0071, 0x1003);
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(tag, VR::LO, "Just a plain label"));
+
+        let tree = build_tree(&obj);
+        assert!(node(&tree, tag).children.is_empty());
     }
 }

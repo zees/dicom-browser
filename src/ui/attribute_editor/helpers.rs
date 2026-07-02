@@ -242,18 +242,33 @@ fn compute_sequence_tag_path(rows: &[(&AttrNode, usize)], target_row: usize) -> 
     path.join("->")
 }
 
+/// Text colour used for cells that fall inside the selection rectangle. The
+/// selection highlight (`SELECTION_BG`) blends to a bright blue, so the normal
+/// light text loses contrast; a near-black colour keeps it readable.
+pub(super) const SELECTED_TEXT_COLOR: Color32 = Color32::from_rgb(20, 20, 20);
+
 /// Render a small monospace label, highlighting case-insensitive occurrences of `query` in `text`.
-pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str) {
+/// When `selected` is set the text is drawn dark so it stays readable on top of
+/// the selection highlight.
+pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, selected: bool) {
     let lower = text.to_lowercase();
     let can_highlight = !query.is_empty() && lower.len() == text.len() && lower.contains(query);
     if !can_highlight {
-        ui.label(RichText::new(text).small().monospace());
+        let mut rt = RichText::new(text).small().monospace();
+        if selected {
+            rt = rt.color(SELECTED_TEXT_COLOR);
+        }
+        ui.label(rt);
         return;
     }
 
     let style = ui.style();
     let font_id = egui::TextStyle::Monospace.resolve(style);
-    let text_color = style.visuals.text_color();
+    let text_color = if selected {
+        SELECTED_TEXT_COLOR
+    } else {
+        style.visuals.text_color()
+    };
     let highlight_bg = if style.visuals.dark_mode {
         Color32::from_rgb(150, 120, 30)
     } else {
@@ -293,9 +308,12 @@ pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str) {
 
 /// Returns `true` if any searchable text in `node` contains `query` (lower-cased).
 pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
-    let tag_str = format!("({:04x},{:04x})", node.tag.group(), node.tag.element());
-    if tag_str.contains(query) {
-        return true;
+    // XML nodes have no real DICOM tag, so skip the tag match for them.
+    if !matches!(node.value, NodeValue::Xml { .. }) {
+        let tag_str = format!("({:04x},{:04x})", node.tag.group(), node.tag.element());
+        if tag_str.contains(query) {
+            return true;
+        }
     }
     if node.keyword.to_lowercase().contains(query) {
         return true;
@@ -327,6 +345,11 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
                 return true;
             }
         }
+        NodeValue::Xml { value, .. } => {
+            if value.to_lowercase().contains(query) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -355,13 +378,20 @@ pub(super) fn copy_attr_selection(
                 out.push_str(HEADERS.get(c).copied().unwrap_or(""));
             } else if let Some((node, _)) = rows.get(r - 1) {
                 let cell = match c {
-                    0 => format!("({:04X},{:04X})", node.tag.group(), node.tag.element()),
+                    0 => {
+                        if matches!(node.value, NodeValue::Xml { .. }) {
+                            String::new()
+                        } else {
+                            format!("({:04X},{:04X})", node.tag.group(), node.tag.element())
+                        }
+                    }
                     1 => node.keyword.clone(),
                     2 => match &node.value {
                         NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
                         NodeValue::Sequence { item_count, .. } => item_count.to_string(),
                         NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                         NodeValue::Other { .. } => "—".to_owned(),
+                        NodeValue::Xml { .. } => "—".to_owned(),
                     },
                     3 => match &node.value {
                         NodeValue::Primitive { vr, .. } => vr.clone(),
@@ -369,6 +399,7 @@ pub(super) fn copy_attr_selection(
                             "SQ".to_owned()
                         }
                         NodeValue::Other { vr } => vr.clone(),
+                        NodeValue::Xml { .. } => "XML".to_owned(),
                     },
                     4 => match &node.value {
                         NodeValue::Primitive { display, .. } => {
@@ -379,6 +410,9 @@ pub(super) fn copy_attr_selection(
                         }
                         NodeValue::SequenceItem { .. } => String::new(),
                         NodeValue::Other { .. } => "<binary>".to_owned(),
+                        NodeValue::Xml { value, .. } => {
+                            truncate_preview(value, VALUE_PREVIEW_MAX_CHARS)
+                        }
                     },
                     _ => String::new(),
                 };

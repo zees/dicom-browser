@@ -6,7 +6,7 @@ use dicom_object::InMemDicomObject;
 use dicom_ul::pdu::PresentationContextNegotiated;
 use log::{debug, warn};
 use crate::backend::DicomAttribute;
-use crate::dicomhelper::private_attributes::lookup_private_name;
+use crate::dicomhelper::private_attributes::{lookup_private_name, private_creator_tag};
 
 pub(super) fn get_str(obj: &InMemDicomObject, tag: Tag) -> String {
     obj.element(tag)
@@ -32,7 +32,7 @@ pub(super) fn collect_attributes(obj: &InMemDicomObject) -> Vec<DicomAttribute> 
             let name = dicom_dictionary_std::StandardDataDictionary
                 .by_tag(tag)
                 .map(|e| e.alias.to_owned())
-                .or_else(|| lookup_private_name(tag))
+                .or_else(|| lookup_private_name(tag, &get_str(obj, private_creator_tag(tag))))
                 .unwrap_or_else(|| tag_str.clone());
             let value = elem
                 .value()
