@@ -1,6 +1,6 @@
 # Menus
 
-The menu bar appears at the very top of the main window and contains three menus.
+The menu bar appears at the very top of the main window and contains four menus: **File**, **View**, **Tools**, and **Help**.
 
 ---
 
@@ -27,6 +27,15 @@ The View menu controls which of the three main panels are visible. Each item is 
 | **Viewer** | Right panel — the tabbed attribute, MPR, SR, and diff viewers |
 
 Hiding a panel gives more horizontal space to the remaining ones. Hiding the Browser also hides the address bar.
+
+---
+
+## Tools Menu
+
+| Item | Action |
+|---|---|
+| **Lookup Attribute…** | Opens the [Attribute Lookup dialog](tools.md#attribute-lookup) to search the registered DICOM attribute dictionary by name or tag fragment. Works offline; no connection required. |
+| **FHIR Subscriptions…** | Opens the [FHIR Subscriptions dialog](tools.md#fhir-subscriptions) to subscribe to Patient / ImagingStudy resources on a FHIR server and retrieve updates. |
 
 ---
 

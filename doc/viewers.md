@@ -1,0 +1,54 @@
+# Viewers
+
+Specialised viewers for particular object types. The [MPR Viewer](mpr_viewer.md) (image series, RT structures/dose/registration, 3D, BEV) is documented separately.
+
+---
+
+## Structured Report Viewer
+
+Opens automatically when you open a **Structured Report (SR)** instance — by double-clicking it in the tree, opening an SR file locally, or via **View Structured Report** from the tab menu. It presents the SR content as a readable, textual report rather than a raw attribute tree.
+
+**What it shows:**
+
+- The report **title** (from the root concept name).
+- Status flags — **Completion** and **Verification**.
+- A hierarchical, collapsible view of the report content:
+  - CONTAINER nodes become sections you can expand/collapse.
+  - TEXT nodes render as paragraphs.
+  - CODE / NUM / DATE / TIME / UIDREF nodes render as labelled values.
+  - IMAGE / COMPOSITE / WAVEFORM nodes show their referenced SOP UIDs.
+  - Concept modifiers are shown indented.
+
+**Export — Save as Markdown:** the **Save as Markdown** button writes the report to a `.md` file (default name `sr_report.md`), preserving the heading hierarchy, status flags, and nested content as Markdown headings, lists, and block quotes.
+
+> To inspect the underlying DICOM attributes of an SR instead of the rendered report, use **View DICOM attributes** from the instance context menu.
+
+---
+
+## Dose Reference Viewer
+
+Opened from **View Dose References** — available on an **RT Plan** instance's context menu, or from the tab menu of an open RT Plan. It opens a **Dose Ref** tab summarising the plan's dose reference objects.
+
+**What it shows:**
+
+- The plan label and the number of dose references found.
+- For each dose reference:
+  - A heading *"Dose Reference {number} — {description}"*.
+  - Metadata tags: reference type, structure type, dose value purpose, and dose value interpretation.
+  - The referenced ROI number and/or reference point coordinates, when present.
+  - Prescription information (target prescription / minimum / maximum dose, delivery maximum, calculated dose) where available.
+  - A breakdown of **per-beam dose contributions** — beam number and name, fraction group, number of fractions, beam dose per fraction, and total dose — so you can see how each beam contributes to the reference dose.
+
+---
+
+## MLC Viewer
+
+Opened from **View MLC Leaves** — available on an **RT Plan** instance's context menu, or from the tab menu of an open RT Plan. Unlike the in-viewer [MLC pane](mpr_viewer.md#mlc-pane), this is a dedicated, standalone window for inspecting multi-leaf-collimator apertures in detail.
+
+**Layout (three panes):**
+
+- **Left** — a beam overview table; click a beam to select it.
+- **Centre** — the selected control point's header details and an MLC aperture canvas (jaws + leaf pairs).
+- **Right** — leaf-position tables for Bank A and Bank B, above the jaw-position table.
+
+**Controls:** select the beam and step through its control points; a zoom control enlarges the aperture, and a collimator-rotation option applies the collimator angle to the drawing.
