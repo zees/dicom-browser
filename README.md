@@ -26,6 +26,8 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
   - **ROI Overview** – show ROI details for RT Structure Sets
   - **Beam Overview** – show Beam summary for RT Plans
   - **MLC View** - show MLC leaves
+  - **Dose Reference Viewer** - show all Dose References in an RT Plan and the beam contributions
+  - **XML View** - show embedded XML data
 - **Attribute Differ** – View differences between DICOM messages
 - **Image Series Viewer** – View image series in a multi-planar reconstruction (axial, sagittal, coronal)
 - **RT Viewer** - View RT Structure Set ROIs, RT Dose volumes and MLC positions as overlays on the MPR views/reconstructed views
@@ -34,6 +36,10 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
   - View contours from RT Structure Sets (including "HDSS" contours)
 - **Trans-Move** – Move data from any backend (DIMSE / DICOMWeb / file system) to any other backend
 - **Resolve References** - For File System-based queries, resolve references to other instances
+- **Zip files**:
+  - Zip DICOM files (on Patient/Study/Series level)
+  - Drop a zip file including DICOM files on the application to view the archive
+- **FHIR Subscriptions** - subscribe to Patient or ImagingStudy resources on a FHIR server and retrieve updates.
 
 ### Screenshots
 
