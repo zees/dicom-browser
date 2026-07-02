@@ -7,7 +7,7 @@ use std::time::Duration;
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
-use dicom_ul::association::server::{AcceptAny, ServerAssociation, ServerAssociationOptions};
+use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{error, info, warn};
 use super::DimseBackend;
@@ -407,8 +407,7 @@ fn handle_cmove_scp_connection(
     max_pdu: u32,
     scp: Arc<SharedCmoveScp>,
 ) {
-    let mut scp_opts: ServerAssociationOptions<AcceptAny> =
-        ServerAssociationOptions::new()
+    let mut scp_opts = ServerAssociationOptions::new()
             .ae_title(move_aet.as_str())
             .accept_any()
             .promiscuous(true)
