@@ -131,7 +131,7 @@ impl FilesystemBackend {
         // Compute diff
         let to_process: Vec<String> = disk_files
             .iter()
-            .filter(|&(ref path, &mtime)| db_files.get(*path).copied() != Some(mtime))
+            .filter(|&(path, &mtime)| db_files.get(path).copied() != Some(mtime))
             .map(|(path, _)| path.clone())
             .collect();
         let to_remove: Vec<String> = db_files

@@ -109,8 +109,8 @@ impl DicomBrowserApp {
                                 self.status = format!("Loaded {n} instances");
                                 self.try_progress_pending_navigation(ui.ctx());
                             }
-                            if let Some(generation) = search_gen {
-                                if generation == self.search.generation && self.search.running {
+                            if let Some(generation) = search_gen
+                                && generation == self.search.generation && self.search.running {
                                     self.search.pending = self.search.pending.saturating_sub(1);
                                     if self.search.pending == 0 {
                                         self.search.running = false;
@@ -121,7 +121,6 @@ impl DicomBrowserApp {
                                         }
                                     }
                                 }
-                            }
                         }
                         Err(e) => {
                             if let Some(generation) = search_gen {
@@ -186,27 +185,24 @@ impl DicomBrowserApp {
                     }
                 }
                 TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.window_center = wc;
                             viewer.window_width  = ww;
                         }
-                    }
                 }
                 TaskResult::SeriesViewerTotal { tab_idx, total } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { total_frames, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { total_frames, .. } = &mut tab.content {
                             *total_frames = total;
                         }
-                    }
                 }
                 TaskResult::SeriesViewerRetrieveProgress { tab_idx, retrieved, total } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { retrieved_instances, total_instances, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { retrieved_instances, total_instances, .. } = &mut tab.content {
                             *retrieved_instances = retrieved;
                             *total_instances     = total;
                         }
-                    }
                 }
                 TaskResult::SeriesViewerFrame {
                     tab_idx,
@@ -236,33 +232,30 @@ impl DicomBrowserApp {
                     self.pending_done.insert(tab_idx);
                 }
                 TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.pending.spacing_mm = Some(spacing_mm);
                         }
-                    }
                 }
                 TaskResult::SeriesViewerIop { tab_idx, iop } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.pending.iop = Some(iop);
                         }
-                    }
                 }
                 TaskResult::SeriesViewerModality { tab_idx, modality } => {
                     // Stage the modality so the streaming-build thread can
                     // attach it to the finished ImageVolume. The viewer reads
                     // modality back out of the volume in apply_volume.
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.pending.modality = Some(modality);
                         }
-                    }
                 }
                 TaskResult::SeriesViewerNativeRef { tab_idx, study_uid, series_uid, sop_uid, sop_class_uid, modality } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            if viewer.native_instance_ref.is_none() {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
+                            && viewer.native_instance_ref.is_none() {
                                 viewer.native_instance_ref = Some(LoadedInstanceRef {
                                     label:         modality.clone(),
                                     modality,
@@ -272,67 +265,58 @@ impl DicomBrowserApp {
                                     sop_class_uid,
                                 });
                             }
-                        }
-                    }
                 }
                 TaskResult::MprBuildProgress { tab_idx, done, total } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.build_progress = Some((done, total));
                         }
-                    }
                 }
                 TaskResult::MprVolumeReady { tab_idx, volume } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, loading, .. } = &mut tab.content {
                             viewer.apply_volume(volume);
                             *loading = false;
                             self.status = "MPR volume ready".to_owned();
                         }
-                    }
                 }
                 TaskResult::MprSliceSopUids { tab_idx, sop_uids } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.slice_sop_uids = sop_uids;
                         }
-                    }
                 }
                 TaskResult::RtStructContoursReady { tab_idx, structures, ss_label } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             if !ss_label.is_empty() {
                                 tab.label = ss_label;
                             }
                             viewer.set_structures(structures);
                         }
-                    }
                 }
                 TaskResult::DoseOverlayReady { tab_idx, overlay, dose_comment } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             if !dose_comment.is_empty() {
                                 tab.label = dose_comment;
                             }
                             viewer.push_overlay(*overlay);
                         }
-                    }
                     self.status = "Dose overlay ready".to_owned();
                 }
                 TaskResult::RtTabLabel { tab_idx, label } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if !label.is_empty() {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && !label.is_empty() {
                             tab.label = label;
                         }
-                    }
                 }
                 TaskResult::RtPlanReady { tab_idx, plan } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             tab.label = plan.label.clone();
                             viewer.set_rt_plan(plan);
                         }
-                    }
                     self.status = "RT plan ready".to_owned();
                 }
                 TaskResult::RtPlanForMlcDialog { plan } => {
@@ -342,15 +326,14 @@ impl DicomBrowserApp {
                     self.status = "MLC viewer ready".to_owned();
                 }
                 TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::DoseReference { viewer, loading, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::DoseReference { viewer, loading, .. } = &mut tab.content {
                             if !overview.plan_label.is_empty() {
                                 tab.label = overview.plan_label.clone();
                             }
                             viewer.overview = Some(overview);
                             *loading = false;
                         }
-                    }
                     self.status = "Dose references ready".to_owned();
                 }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
@@ -377,12 +360,11 @@ impl DicomBrowserApp {
                 } => {
                     // Store the matrix in the MPR viewer so it's available when the
                     // secondary volume arrives later.
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.reg_matrix_fwd = Some(reg_matrix);
                             viewer.reg_matrix_inv = Some(reg_matrix_inv);
                         }
-                    }
                     // Kick off primary series loading through the normal MPR pipeline.
                     if let Some(backend) = self.backend.as_ref().map(Arc::clone) {
                         let tx  = self.task_tx.clone();
@@ -401,11 +383,10 @@ impl DicomBrowserApp {
                     self.status = "REG parsed — loading primary series…".to_owned();
                 }
                 TaskResult::RegSecondaryVolumeReady { tab_idx, volume, iop, reg_matrix, reg_matrix_inv, wc, ww } => {
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                             viewer.apply_reg_overlay(volume, iop, reg_matrix, reg_matrix_inv, wc, ww);
                         }
-                    }
                     self.status = "Registration overlay ready".to_owned();
                 }
                 TaskResult::RegViewerError { tab_idx, error } => {
@@ -424,8 +405,8 @@ impl DicomBrowserApp {
                 }
                 TaskResult::DiffViewerReady { tab_idx, result: boxed_result } => {
                     let result = *boxed_result;
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                        if let TabContent::Diff {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Diff {
                             viewer,
                             loading,
                             error,
@@ -458,7 +439,6 @@ impl DicomBrowserApp {
                                 }
                             }
                         }
-                    }
                 }
                 TaskResult::RtBundlesPhase1 { bundles } => {
                     if let Some(state) = self.rt_bundle_state.as_mut() {
@@ -508,11 +488,10 @@ impl DicomBrowserApp {
         const MAX_FRAMES_PER_REPAINT: usize = 4;
         for _ in 0..MAX_FRAMES_PER_REPAINT {
             let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) = self.frame_inbox.pop_front() else { break };
-            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                     viewer.add_frame_with_order(frame, instance_order, frame_in_instance, sop_uid);
                 }
-            }
         }
 
         // ── Finalize tabs whose Done arrived and whose inbox is now empty ─────
@@ -523,8 +502,8 @@ impl DicomBrowserApp {
             .collect();
         for tab_idx in finalized {
             self.pending_done.remove(&tab_idx);
-            if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                if let TabContent::Mpr { loading, viewer, .. } = &mut tab.content {
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                && let TabContent::Mpr { loading, viewer, .. } = &mut tab.content {
                     // Hand off the heavy build to a background thread so
                     // the UI stays responsive (the spinner keeps animating).
                     let (frames, order, spacing_mm, iop, modality, sop_uids) = viewer.prepare_for_build();
@@ -614,7 +593,6 @@ impl DicomBrowserApp {
                     *loading = true; // stays loading until MprVolumeReady arrives
                     self.status = "Building MPR volume…".to_owned();
                 }
-            }
         }
 
         if !self.frame_inbox.is_empty() || !self.pending_done.is_empty() {

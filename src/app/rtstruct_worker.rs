@@ -172,34 +172,30 @@ pub(super) fn load_rtstruct_into_mpr(
             }
         };
 
-        if !wl_sent {
-            if let Some((wc, ww)) = decoded.window {
+        if !wl_sent
+            && let Some((wc, ww)) = decoded.window {
                 let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
                 wl_sent = true;
             }
-        }
-        if !spacing_sent {
-            if let Some(spacing_mm) = decoded.spacing_mm {
+        if !spacing_sent
+            && let Some(spacing_mm) = decoded.spacing_mm {
                 let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm });
                 spacing_sent = true;
             }
-        }
-        if !iop_sent {
-            if let Some(iop) = decoded.iop {
+        if !iop_sent
+            && let Some(iop) = decoded.iop {
                 let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
                 iop_for_origin = Some(iop);
                 iop_sent = true;
             }
-        }
-        if !modality_sent {
-            if let Some(m) = decoded.modality.clone() {
+        if !modality_sent
+            && let Some(m) = decoded.modality.clone() {
                 let _ = tx.send(TaskResult::SeriesViewerModality {
                     tab_idx,
                     modality: m,
                 });
                 modality_sent = true;
             }
-        }
 
         if !native_ref_sent && !img_ref.sop_instance_uid.is_empty() {
             let _ = tx.send(TaskResult::SeriesViewerNativeRef {

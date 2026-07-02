@@ -725,13 +725,12 @@ impl MprViewer {
     }
 
     pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
-        if let Some(rx) = &self.bev_state.pending {
-            if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
+        if let Some(rx) = &self.bev_state.pending
+            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
                 self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
                 self.bev_state.extent_mm = extent_mm;
                 self.bev_state.pending = None;
             }
-        }
 
         let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
     let Some(beam) = self.active_beam().cloned() else { return; };
@@ -784,15 +783,14 @@ impl MprViewer {
         size_px: usize,
         view_extent: f32,
     ) {
-        if let Some(rx) = &self.bev_state.beam_plane_pending {
-            if let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
+        if let Some(rx) = &self.bev_state.beam_plane_pending
+            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
                 self.bev_state.beam_plane_tex = Some(
                     ctx.load_texture("mpr_beam_plane", image, self.slice_texture_options()),
                 );
                 self.bev_state.beam_plane_extent_mm = extent_mm;
                 self.bev_state.beam_plane_pending = None;
             }
-        }
 
         let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
         let Some(beam) = self.active_beam().cloned() else { return; };
@@ -970,16 +968,15 @@ impl MprViewer {
             let slice_tex_opts = self.slice_texture_options();
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
-                if let Some(rx) = &vp.pending {
-                    if let Ok(img) = rx.try_recv() {
+                if let Some(rx) = &vp.pending
+                    && let Ok(img) = rx.try_recv() {
                         vp.tex     = Some(ctx.load_texture(NAMES[i], img, slice_tex_opts));
                         vp.pending = None;
                     }
-                }
 
                 // 2. Schedule: if dirty and no task is running, launch one.
-                if vp.dirty && vp.pending.is_none() {
-                    if let Some(vol) = vol_arc.as_ref().map(Arc::clone) {
+                if vp.dirty && vp.pending.is_none()
+                    && let Some(vol) = vol_arc.as_ref().map(Arc::clone) {
                         let (tx, rx)   = mpsc::channel();
                         vp.pending     = Some(rx);
                         vp.dirty       = false;
@@ -1003,7 +1000,6 @@ impl MprViewer {
                             ctx2.request_repaint();
                         });
                     }
-                }
 
                 if vp.pending.is_some() {
                     any_pending = true;

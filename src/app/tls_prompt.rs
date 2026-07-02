@@ -93,14 +93,12 @@ impl DicomBrowserApp {
             if let Some(entry) = self.address_bar.history.iter_mut().find(|c| c.address() == self.address_bar.current) {
                 *entry = result.connection.clone();
             }
-            if result.address_rewritten {
-                if let crate::config::Connection::DicomWeb(cfg) = &result.connection {
-                    if self.address_bar.current.starts_with("https://") {
+            if result.address_rewritten
+                && let crate::config::Connection::DicomWeb(cfg) = &result.connection
+                    && self.address_bar.current.starts_with("https://") {
                         self.address_bar.current = cfg.address.clone();
                         self.address_bar.editing = cfg.address.clone();
                     }
-                }
-            }
 
             self.persist_address_history();
             self.status = result.status_message("Reconnecting...");

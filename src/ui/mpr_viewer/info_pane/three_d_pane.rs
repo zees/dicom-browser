@@ -236,8 +236,8 @@ pub(super) fn render_three_d(
     draw_three_d_orientation_labels(&painter, rect, viewer.three_d_state.target, camera_pos);
 
     // ── RT Plan beam geometry overlay ────────────────────────────────────────
-    if viewer.show_treatment_beams || viewer.show_setup_beams {
-    if let Some(plan) = viewer.rt_plan.as_ref() {
+    if (viewer.show_treatment_beams || viewer.show_setup_beams)
+    && let Some(plan) = viewer.rt_plan.as_ref() {
         let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|&p| rect.contains(p));
         if let Some((tooltip_pos, tooltip_text)) =
             draw_beam_overlays_3d(&painter, rect, view_proj, plan, hover_pos,
@@ -262,7 +262,6 @@ pub(super) fn render_three_d(
             );
             painter.galley(bg.min + Vec2::splat(3.0), galley, Color32::WHITE);
         }
-    }
     } // end if viewer.show_beams
 
     // ── Border on top of the 3D viewport ────────────────────────────────────

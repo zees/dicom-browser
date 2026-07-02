@@ -89,13 +89,11 @@ impl MprViewer {
         spacing: (f32, f32, f32),
         ctx: &egui::Context,
     ) {
-        if !self.structure_masks_dirty {
-            if let Some(cache) = self.structure_masks.as_ref() {
-                if cache.dims == dims && cache.spacing == spacing {
+        if !self.structure_masks_dirty
+            && let Some(cache) = self.structure_masks.as_ref()
+                && cache.dims == dims && cache.spacing == spacing {
                     return;
                 }
-            }
-        }
 
         if self.structure_masks_pending.is_some() {
             return;
@@ -128,12 +126,11 @@ impl MprViewer {
             self.structure_dvh_selected = vec![false; self.structures.len()];
         }
 
-        if let Some(cache) = self.structure_masks.as_ref() {
-            if cache.dims != dims || cache.spacing != spacing {
+        if let Some(cache) = self.structure_masks.as_ref()
+            && (cache.dims != dims || cache.spacing != spacing) {
                 self.structure_masks = None;
                 self.structure_volume_mm3 = vec![None; self.structures.len()];
             }
-        }
 
         if self.structure_masks.is_none() {
             self.structure_masks = Some(StructureMaskCache {

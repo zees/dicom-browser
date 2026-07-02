@@ -253,15 +253,15 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
     let mut beam_names: HashMap<i32, String> = HashMap::new();
     let mut beam_coeffs: HashMap<i32, HashMap<i32, f32>> = HashMap::new();
 
-    if let Ok(elem) = obj.element(TAG_BEAM_SEQ) {
-        if let DicomValue::Sequence(seq) = elem.value() {
+    if let Ok(elem) = obj.element(TAG_BEAM_SEQ)
+        && let DicomValue::Sequence(seq) = elem.value() {
             for beam in seq.items() {
                 let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else { continue };
                 beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
 
                 let mut coeffs: HashMap<i32, f32> = HashMap::new();
-                if let Ok(cp_elem) = beam.element(TAG_CONTROL_POINT_SEQ) {
-                    if let DicomValue::Sequence(cp_seq) = cp_elem.value() {
+                if let Ok(cp_elem) = beam.element(TAG_CONTROL_POINT_SEQ)
+                    && let DicomValue::Sequence(cp_seq) = cp_elem.value() {
                         for cp in cp_seq.items() {
                             let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else { continue };
                             let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else { continue };
@@ -281,15 +281,13 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
                             }
                         }
                     }
-                }
                 beam_coeffs.insert(beam_number, coeffs);
             }
         }
-    }
 
     // 3 + 4. Fraction Group Sequence → resolve coeff(b, d) and push contributions.
-    if let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ) {
-        if let DicomValue::Sequence(seq) = elem.value() {
+    if let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ)
+        && let DicomValue::Sequence(seq) = elem.value() {
             for fg in seq.items() {
                 let fg_number = item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default();
                 let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED).unwrap_or(0);
@@ -349,7 +347,6 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
                 }
             }
         }
-    }
 
     // Finalize: stable ordering + totals.
     for entry in &mut references {
@@ -413,8 +410,8 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
 
 fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
     let mut mlc_definition: Option<RtMlcDefinition> = None;
-    if let Ok(elem) = obj.element(TAG_BEAM_LIMITING_DEVICE_SEQ) {
-        if let DicomValue::Sequence(seq) = elem.value() {
+    if let Ok(elem) = obj.element(TAG_BEAM_LIMITING_DEVICE_SEQ)
+        && let DicomValue::Sequence(seq) = elem.value() {
             for item in seq.items() {
                 let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
                 let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
@@ -428,13 +425,12 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 }
             }
         }
-    }
 
     let mut state = ControlPointState::default();
     let mut control_points = Vec::new();
 
-    if let Ok(elem) = obj.element(TAG_CONTROL_POINT_SEQ) {
-        if let DicomValue::Sequence(seq) = elem.value() {
+    if let Ok(elem) = obj.element(TAG_CONTROL_POINT_SEQ)
+        && let DicomValue::Sequence(seq) = elem.value() {
             for item in seq.items() {
                 if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
                     state.gantry_angle_deg = value;
@@ -455,8 +451,8 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                     state.isocenter_mm = Some(value);
                 }
 
-                if let Ok(device_pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ) {
-                    if let DicomValue::Sequence(seq) = device_pos_elem.value() {
+                if let Ok(device_pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ)
+                    && let DicomValue::Sequence(seq) = device_pos_elem.value() {
                         for pos_item in seq.items() {
                             let device_type = item_str(pos_item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
                             let positions = item_float_values(pos_item, TAG_LEAF_JAW_POSITIONS);
@@ -474,7 +470,6 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                             }
                         }
                     }
-                }
 
                 control_points.push(RtControlPoint {
                     index: item_i32(item, TAG_CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32) as usize,
@@ -489,7 +484,6 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 });
             }
         }
-    }
 
     if control_points.is_empty() {
         return None;

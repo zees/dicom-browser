@@ -484,11 +484,10 @@ fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
         .find(|c| c.address() == base)
         .cloned()
         .map(|mut c| {
-            if use_tls {
-                if let Connection::Dimse(cfg) = &mut c {
+            if use_tls
+                && let Connection::Dimse(cfg) = &mut c {
                     cfg.use_tls = true;
                 }
-            }
             c
         })
         .unwrap_or_else(|| {

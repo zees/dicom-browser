@@ -53,11 +53,10 @@ impl AttributeEditorDialog {
                 }
                 via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
             });
-            if should_copy {
-                if let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
+            if should_copy
+                && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
                     ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
                 }
-            }
 
             let scroll_width = ui.available_width();
             let scroll_height = max_height;

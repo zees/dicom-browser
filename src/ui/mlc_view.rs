@@ -269,12 +269,11 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 });
         });
 
-    if let Some(i) = clicked {
-        if i != state.selected_beam {
+    if let Some(i) = clicked
+        && i != state.selected_beam {
             state.selected_beam = i;
             state.selected_cp = 0;
         }
-    }
 }
 
 // ── Center pane: detail header + canvas ──────────────────────────────────────
@@ -859,14 +858,13 @@ pub(crate) fn paint_mlc_aperture(
                         format!("Leaf {} Bank A: {:.1} mm", leaf_idx + 1, pos_a),
                     ));
                 }
-            } else if hovered_b && hovered_tooltip.is_none() {
-                if let Some(pos) = hover_pos {
+            } else if hovered_b && hovered_tooltip.is_none()
+                && let Some(pos) = hover_pos {
                     hovered_tooltip = Some((
                         pos,
                         format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
                     ));
                 }
-            }
         }
     }
 

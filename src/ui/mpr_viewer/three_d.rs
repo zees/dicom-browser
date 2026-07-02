@@ -181,9 +181,9 @@ fn build_iso_surfaces(
     while (nx / step).max(1) * (ny / step).max(1) * (nz / step).max(1) > MAX_ISO_VOXELS {
         step *= 2;
     }
-    let sx = (nx + step - 1) / step;
-    let sy = (ny + step - 1) / step;
-    let sz = (nz + step - 1) / step;
+    let sx = nx.div_ceil(step);
+    let sy = ny.div_ceil(step);
+    let sz = nz.div_ceil(step);
     let spacing = [dx * step as f32, dy * step as f32, dz * step as f32];
 
     // Re-pack the (possibly downsampled) volume into a flat row-major buffer
@@ -1053,8 +1053,8 @@ impl CallbackTrait for ThreeDPaintCallback {
         };
 
         // Upload fresh meshes if the generation moved on.
-        if let Some(upload) = &self.upload {
-            if renderer.cached_generation != self.generation {
+        if let Some(upload) = &self.upload
+            && renderer.cached_generation != self.generation {
                 info!(
                     "[3D] gpu upload gen {} -> {}: skin_v={} bone_v={} structures={}",
                     renderer.cached_generation, self.generation,
@@ -1113,7 +1113,6 @@ impl CallbackTrait for ThreeDPaintCallback {
                 renderer.cached = Some(GpuMeshes { skin, bone, structures });
                 renderer.cached_generation = self.generation;
             }
-        }
 
         // (Re)allocate offscreen targets to match the viewport.
         // Access the egui_wgpu renderer to register/free our color view as a

@@ -224,13 +224,12 @@ impl GetUpdatesDialog {
                                     ui.selectable_value(&mut self.selected_fhir_idx, i, label);
                                 }
                             });
-                        if ui.button("Check").clicked() {
-                            if let Some((_, _, cfg)) =
+                        if ui.button("Check").clicked()
+                            && let Some((_, _, cfg)) =
                                 fhir_connections.get(self.selected_fhir_idx).cloned()
                             {
                                 self.check_capability(&cfg);
                             }
-                        }
                     });
                 }
                 ui.end_row();
@@ -279,13 +278,11 @@ impl GetUpdatesDialog {
                     !subscribed,
                     TextEdit::singleline(&mut self.webhook_port).desired_width(80.0),
                 );
-                if port_resp.changed() {
-                    if let Ok(port) = self.webhook_port.trim().parse::<u16>() {
-                        if self.webhook_url.starts_with("http://localhost:") {
+                if port_resp.changed()
+                    && let Ok(port) = self.webhook_port.trim().parse::<u16>()
+                        && self.webhook_url.starts_with("http://localhost:") {
                             self.webhook_url = format!("http://localhost:{port}/webhook/fhir");
                         }
-                    }
-                }
                 ui.end_row();
             });
 
@@ -301,13 +298,11 @@ impl GetUpdatesDialog {
                 if ui
                     .add_enabled(can_subscribe, Button::new("Subscribe"))
                     .clicked()
-                {
-                    if let Some((_, _, cfg)) =
+                    && let Some((_, _, cfg)) =
                         fhir_connections.get(self.selected_fhir_idx).cloned()
                     {
                         self.start_subscription(&cfg);
                     }
-                }
             } else {
                 if ui.button("Unsubscribe").clicked() {
                     self.cancel_subscription();
@@ -789,11 +784,9 @@ impl GetUpdatesDialog {
             for tag in tags {
                 if tag.get("system").and_then(Value::as_str)
                     == Some("https://hapifhir.io/fhir/CodeSystem/subscription-matching-strategy")
-                {
-                    if let Some(code) = tag.get("code").and_then(Value::as_str) {
+                    && let Some(code) = tag.get("code").and_then(Value::as_str) {
                         line.push_str(&format!(" — match: {code}"));
                     }
-                }
             }
         }
 

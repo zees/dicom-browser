@@ -206,18 +206,16 @@ pub(super) fn draw_dvh_plot(
         let color = viewer.structures[*si].color;
         draw_curve(&painter, *si, d, Stroke::new(1.5, color));
     }
-    if let Some(h) = hovered {
-        if let Some((si, d)) = entries.iter().find(|(si, _)| *si == h) {
-            if d.points.len() >= 2 && d.max_dose_gy > 0.0 {
+    if let Some(h) = hovered
+        && let Some((si, d)) = entries.iter().find(|(si, _)| *si == h)
+            && d.points.len() >= 2 && d.max_dose_gy > 0.0 {
                 let color = viewer.structures[*si].color;
                 draw_curve(&painter, *si, d, Stroke::new(3.0, color));
             }
-        }
-    }
 
     // Hover crosshair + per-curve readout tooltip.
-    if let Some(hp) = ui.input(|i| i.pointer.hover_pos()) {
-        if plot.contains(hp) {
+    if let Some(hp) = ui.input(|i| i.pointer.hover_pos())
+        && plot.contains(hp) {
             let dose_pct_at_cursor = ((hp.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
             let dose_gy_at_cursor = dose_pct_at_cursor * global_max_dose;
 
@@ -265,7 +263,6 @@ pub(super) fn draw_dvh_plot(
                 viewer,
             );
         }
-    }
 }
 
 /// Linearly interpolate the cumulative-volume fraction at `dose_gy` from the

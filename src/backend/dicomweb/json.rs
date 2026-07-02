@@ -22,11 +22,10 @@ pub(super) fn tag_value_to_string(tag_obj: &Value) -> Option<String> {
     if let Some(obj) = first.as_object() {
         // Person Name values are represented as nested objects.
         for key in ["Alphabetic", "Ideographic", "Phonetic"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                if !s.is_empty() {
+            if let Some(s) = obj.get(key).and_then(Value::as_str)
+                && !s.is_empty() {
                     return Some(s.to_owned());
                 }
-            }
         }
         return Some(first.to_string());
     }

@@ -312,10 +312,9 @@ impl DicomBrowserApp {
 
 impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
-        if let Some(backend) = self.backend.as_ref() {
-            if let Err(e) = backend.shutdown() {
+        if let Some(backend) = self.backend.as_ref()
+            && let Err(e) = backend.shutdown() {
                 error!("[APP] backend shutdown failed: {e}");
             }
-        }
     }
 }

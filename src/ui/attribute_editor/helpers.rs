@@ -125,11 +125,10 @@ fn count_all_flat(nodes: &[AttrNode], counter: &mut usize) {
 pub(super) fn prim_val(nodes: &[AttrNode], group: u16, element: u16) -> Option<String> {
     let tag = dicom_core::Tag(group, element);
     nodes.iter().find_map(|n| {
-        if n.tag == tag {
-            if let NodeValue::Primitive { display, .. } = &n.value {
+        if n.tag == tag
+            && let NodeValue::Primitive { display, .. } = &n.value {
                 return Some(display.clone());
             }
-        }
         None
     })
 }
@@ -326,13 +325,11 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
             if display.to_lowercase().contains(query) {
                 return true;
             }
-            if vr == "UI" {
-                if let Some(name) = crate::config::resolve_uid_manufacturer(display) {
-                    if name.to_lowercase().contains(query) {
+            if vr == "UI"
+                && let Some(name) = crate::config::resolve_uid_manufacturer(display)
+                    && name.to_lowercase().contains(query) {
                         return true;
                     }
-                }
-            }
         }
         NodeValue::Sequence { .. } => {}
         NodeValue::SequenceItem { index } => {

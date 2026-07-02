@@ -224,13 +224,12 @@ impl DicomBrowserApp {
                     let sop_uid = self.patients[pi].studies[si].series[ri]
                         .instances[ii].sop_instance_uid.clone();
                     // Skip if already loading or loaded.
-                    if let Some(cached) = self.instance_refs.get(&sop_uid) {
-                        if cached.load_state == RefsLoadState::Loading
-                            || cached.load_state == RefsLoadState::Loaded
+                    if let Some(cached) = self.instance_refs.get(&sop_uid)
+                        && (cached.load_state == RefsLoadState::Loading
+                            || cached.load_state == RefsLoadState::Loaded)
                         {
                             continue;
                         }
-                    }
                     self.instance_refs
                         .entry(sop_uid.clone())
                         .or_default()
@@ -1278,11 +1277,10 @@ impl DicomBrowserApp {
     }
 
     fn set_loaded_instances(&mut self, tab_idx: usize, instances: Vec<LoadedInstanceRef>) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                 viewer.loaded_instances = instances;
             }
-        }
     }
 
     /// Derive the plan/date display info from the RT bundle that contains the
@@ -1297,9 +1295,9 @@ impl DicomBrowserApp {
         let Some(state) = self.rt_bundle_state.as_ref() else { return; };
 
         let bundle = state.bundles.iter().find(|b| {
-            plan_sop_uid .map_or(false, |u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
-            || dose_sop_uid.map_or(false, |u| b.doses.iter().any(|d| d.sop_uid == u))
-            || ss_sop_uid  .map_or(false, |u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
+            plan_sop_uid .is_some_and(|u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
+            || dose_sop_uid.is_some_and(|u| b.doses.iter().any(|d| d.sop_uid == u))
+            || ss_sop_uid  .is_some_and(|u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
         });
         let Some(bundle) = bundle else { return; };
 
@@ -1325,11 +1323,10 @@ impl DicomBrowserApp {
             return;
         };
 
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                 viewer.rt_bundle_info = Some(info);
             }
-        }
     }
 
     pub(super) fn find_instance_indices_by_selection(

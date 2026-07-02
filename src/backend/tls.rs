@@ -96,11 +96,10 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
         .open(&bundle_path)
         .map_err(|e| format!("Open {}: {e}", bundle_path.display()))?;
 
-    if let Ok(meta) = file.metadata() {
-        if meta.len() > 0 {
+    if let Ok(meta) = file.metadata()
+        && meta.len() > 0 {
             file.write_all(b"\n").map_err(|e| e.to_string())?;
         }
-    }
 
     for block in &blocks_to_append {
         file.write_all(block.as_bytes())
@@ -425,12 +424,11 @@ pub fn apply_cert_trust(conn: config::Connection, diagnostics: &CertDiagnostics)
             .map(|s| s.is_empty())
             .unwrap_or(true);
         let host_is_ip = diagnostics.host.parse::<std::net::IpAddr>().is_ok();
-        if tls_name_empty && host_is_ip {
-            if let Some(dns) = first_dns_san(&diagnostics.info.sans) {
+        if tls_name_empty && host_is_ip
+            && let Some(dns) = first_dns_san(&diagnostics.info.sans) {
                 cfg.tls_server_name = Some(dns.to_owned());
                 tls_server_name_updated = true;
             }
-        }
     } else if let config::Connection::DicomWeb(cfg) = &mut updated {
         if let Ok(Some(rewritten)) = apply_dicomweb_dns_san_fallback(
             &cfg.address,
@@ -440,8 +438,8 @@ pub fn apply_cert_trust(conn: config::Connection, diagnostics: &CertDiagnostics)
             cfg.address = rewritten;
             address_rewritten = true;
         }
-    } else if let config::Connection::Fhir(cfg) = &mut updated {
-        if let Ok(Some(rewritten)) = apply_dicomweb_dns_san_fallback(
+    } else if let config::Connection::Fhir(cfg) = &mut updated
+        && let Ok(Some(rewritten)) = apply_dicomweb_dns_san_fallback(
             &cfg.address,
             &diagnostics.host,
             &diagnostics.info.sans,
@@ -449,7 +447,6 @@ pub fn apply_cert_trust(conn: config::Connection, diagnostics: &CertDiagnostics)
             cfg.address = rewritten;
             address_rewritten = true;
         }
-    }
 
     CertTrustResult {
         imported,

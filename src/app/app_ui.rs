@@ -646,11 +646,10 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         egui::CentralPanel::default().show(ui, |ui| {
             if self.mpr_fullscreen {
-                if let Some(tab) = self.instance_tabs.get_mut(self.active_tab) {
-                    if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                if let Some(tab) = self.instance_tabs.get_mut(self.active_tab)
+                    && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                         viewer.show(ui);
                     }
-                }
             } else if self.show_browser {
                 ui.horizontal(|ui| {
                     ui.heading("Patients / Studies");

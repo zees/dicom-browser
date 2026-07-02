@@ -812,11 +812,10 @@ pub(super) fn point_in_mesh(mesh: &StructureMesh, point: [f32; 3]) -> bool {
                 let a = mesh.vertices[tri[0] as usize];
                 let b = mesh.vertices[tri[1] as usize];
                 let c = mesh.vertices[tri[2] as usize];
-                if let Some(t) = moller_trumbore(point, dir, a, b, c) {
-                    if t > 0.0 {
+                if let Some(t) = moller_trumbore(point, dir, a, b, c)
+                    && t > 0.0 {
                         hits += 1;
                     }
-                }
             }
         } else {
             stack.push(node.left as usize);

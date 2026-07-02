@@ -94,8 +94,8 @@ impl DicomBrowserApp {
                         }
                     });
 
-                if let Some(locator) = self.recent_items_selected.as_deref() {
-                    if let Some(item) = items.iter().find(|item| item.locator == locator) {
+                if let Some(locator) = self.recent_items_selected.as_deref()
+                    && let Some(item) = items.iter().find(|item| item.locator == locator) {
                         ui.separator();
                         let can_open = item.exists();
                         if ui
@@ -105,7 +105,6 @@ impl DicomBrowserApp {
                             selected_item = Some(item.clone());
                         }
                     }
-                }
             });
         self.show_recent_items_dialog = open;
 

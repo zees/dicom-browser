@@ -301,16 +301,16 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
     }
 
     // 1. StudiesContainingOtherReferencedInstancesSequence (0008,1200)
-    if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ) {
-        if let DicomValue::Sequence(studies_seq) = studies_elem.value() {
+    if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ)
+        && let DicomValue::Sequence(studies_seq) = studies_elem.value() {
             for study_item in studies_seq.items() {
                 let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID_TAG);
-                if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ) {
-                    if let DicomValue::Sequence(series_seq) = series_elem.value() {
+                if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ)
+                    && let DicomValue::Sequence(series_seq) = series_elem.value() {
                         for series_item in series_seq.items() {
                             let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ) {
-                                if let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+                            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                                && let DicomValue::Sequence(inst_seq) = inst_elem.value() {
                                     for inst_item in inst_seq.items() {
                                         let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
                                         if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
@@ -320,24 +320,21 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
                                         result.push((sop_uid, class_uid, study_uid.clone(), series_uid.clone()));
                                     }
                                 }
-                            }
                         }
                     }
-                }
             }
         }
-    }
     if !result.is_empty() {
         return result;
     }
 
     // 2. ReferencedSeriesSequence (0008,1115) at top level — no study UID available
-    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ) {
-        if let DicomValue::Sequence(series_seq) = series_elem.value() {
+    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ)
+        && let DicomValue::Sequence(series_seq) = series_elem.value() {
             for series_item in series_seq.items() {
                 let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ) {
-                    if let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+                if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                    && let DicomValue::Sequence(inst_seq) = inst_elem.value() {
                         for inst_item in inst_seq.items() {
                             let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
                             if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
@@ -347,10 +344,8 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
                             result.push((sop_uid, class_uid, String::new(), series_uid.clone()));
                         }
                     }
-                }
             }
         }
-    }
     if !result.is_empty() {
         return result;
     }
@@ -857,41 +852,34 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
 // ---------------------------------------------------------------------------
 
 pub(super) fn record_matches_query(rec: &InstanceRecord, query: &StudyQuery) -> bool {
-    if let Some(pn) = &query.patient_name {
-        if !pn.is_empty() && !matches_wildcard(pn, &rec.patient_name) {
+    if let Some(pn) = &query.patient_name
+        && !pn.is_empty() && !matches_wildcard(pn, &rec.patient_name) {
             return false;
         }
-    }
-    if let Some(pid) = &query.patient_id {
-        if !pid.is_empty() && !matches_wildcard(pid, &rec.patient_id) {
+    if let Some(pid) = &query.patient_id
+        && !pid.is_empty() && !matches_wildcard(pid, &rec.patient_id) {
             return false;
         }
-    }
-    if let Some(modality) = &query.modality {
-        if !modality.is_empty() && !rec.modality.eq_ignore_ascii_case(modality) {
+    if let Some(modality) = &query.modality
+        && !modality.is_empty() && !rec.modality.eq_ignore_ascii_case(modality) {
             return false;
         }
-    }
-    if let Some(acc) = &query.accession_number {
-        if !acc.is_empty() && !matches_wildcard(acc, &rec.accession_number) {
+    if let Some(acc) = &query.accession_number
+        && !acc.is_empty() && !matches_wildcard(acc, &rec.accession_number) {
             return false;
         }
-    }
-    if let Some(desc) = &query.study_description {
-        if !desc.is_empty() && !matches_wildcard(desc, &rec.study_description) {
+    if let Some(desc) = &query.study_description
+        && !desc.is_empty() && !matches_wildcard(desc, &rec.study_description) {
             return false;
         }
-    }
-    if let Some(from) = &query.date_from {
-        if !from.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() < from.as_str() {
+    if let Some(from) = &query.date_from
+        && !from.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() < from.as_str() {
             return false;
         }
-    }
-    if let Some(to) = &query.date_to {
-        if !to.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() > to.as_str() {
+    if let Some(to) = &query.date_to
+        && !to.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() > to.as_str() {
             return false;
         }
-    }
     true
 }
 

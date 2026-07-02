@@ -11,10 +11,9 @@ pub struct TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        if self.path.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&self.path) {
+        if self.path.exists()
+            && let Err(e) = std::fs::remove_dir_all(&self.path) {
                 log::warn!("TempDirGuard: cleanup failed ({}): {e}", self.path.display());
             }
-        }
     }
 }
