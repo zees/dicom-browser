@@ -8,7 +8,7 @@ use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 use dicom_object::file::ReadPreamble;
 use dicom_object::mem::InMemElement;
-use crate::dicomhelper::private_attributes::lookup_private_keyword;
+use crate::dicomhelper::private_attributes::{lookup_private_keyword, private_creator_tag};
 
 // ---------------------------------------------------------------------------
 // Tree node model
@@ -48,12 +48,22 @@ pub struct AttrNode {
 // Build tree from a loaded DICOM object
 // ---------------------------------------------------------------------------
 
-fn node_from_element(elem: &InMemElement) -> AttrNode {
+/// Read the Private Creator code that owns `tag`'s block from its containing
+/// object (empty if there is no such element — e.g. for standard tags).
+fn private_creator_of(obj: &InMemDicomObject, tag: Tag) -> String {
+    obj.element(private_creator_tag(tag))
+        .ok()
+        .and_then(|e| e.value().to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
     let tag = elem.tag();
     let keyword = StandardDataDictionary
         .by_tag(tag)
         .map(|e| e.alias.to_owned())
-        .or_else(|| lookup_private_keyword(tag))
+        .or_else(|| lookup_private_keyword(tag, &private_creator_of(obj, tag)))
         .unwrap_or_default();
 
     match elem.value() {
@@ -64,7 +74,7 @@ fn node_from_element(elem: &InMemElement) -> AttrNode {
                 .enumerate()
                 .map(|(i, item_obj)| {
                     let item_children: Vec<AttrNode> =
-                        item_obj.iter().map(node_from_element).collect();
+                        item_obj.iter().map(|e| node_from_element(item_obj, e)).collect();
                     AttrNode {
                         tag,
                         keyword: format!("Item {}", i + 1),
@@ -138,7 +148,7 @@ fn extract_code_from_item_children(children: &[AttrNode]) -> Option<String> {
 }
 
 pub fn build_tree(obj: &InMemDicomObject) -> Vec<AttrNode> {
-    let mut nodes: Vec<AttrNode> = obj.iter().map(node_from_element).collect();
+    let mut nodes: Vec<AttrNode> = obj.iter().map(|e| node_from_element(obj, e)).collect();
     nodes.sort_by_key(|n| n.tag);
     nodes
 }

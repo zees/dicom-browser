@@ -65,7 +65,11 @@ pub(super) fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
         let name = dicom_dictionary_std::StandardDataDictionary
             .by_tag(tag)
             .map(|entry| entry.alias.to_owned())
-            .or_else(|| lookup_private_name(tag))
+            .or_else(|| {
+                // Private Creator element for this block lives at (group, 00bb).
+                let creator_key = format!("{group:04X}{:04X}", element >> 8);
+                lookup_private_name(tag, &get_tag_str(dataset, &creator_key))
+            })
             .unwrap_or_else(|| tag_str.clone());
 
         let value = map
