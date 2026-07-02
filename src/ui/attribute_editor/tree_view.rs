@@ -119,7 +119,10 @@ impl AttributeEditorDialog {
                         for (row_idx, (node, depth)) in rows.iter().enumerate() {
                             let tag = node.tag;
                             let _is_selected = self.selected_tag == Some(tag)
-                                && !matches!(node.value, NodeValue::SequenceItem { .. });
+                                && !matches!(
+                                    node.value,
+                                    NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                );
                             let indent = *depth as f32 * 16.0;
 
                             body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
@@ -127,11 +130,13 @@ impl AttributeEditorDialog {
                                 let row_id = egui::Id::new("attr_row_dbl").with(row_idx);
                                 row.set_selected(_is_selected);
 
-                                let tag_str = format!(
-                                    "({:04X},{:04X})",
-                                    tag.group(),
-                                    tag.element()
-                                );
+                                let tag_str = if matches!(node.value, NodeValue::Xml { .. }) {
+                                    // XML nodes have no DICOM tag; the Keyword and
+                                    // Value columns carry the XML key/value.
+                                    String::new()
+                                } else {
+                                    format!("({:04X},{:04X})", tag.group(), tag.element())
+                                };
                                 let val_for_search: Option<String> = match &node.value {
                                     NodeValue::Primitive { display, .. } => {
                                         Some(display.clone())
@@ -149,16 +154,18 @@ impl AttributeEditorDialog {
                                         format!("Item {}", index + 1)
                                     }
                                     NodeValue::Other { .. } => "—".to_owned(),
+                                    NodeValue::Xml { .. } => "—".to_owned(),
                                 };
                                 let vr_str = match &node.value {
                                     NodeValue::Primitive { vr, .. } => vr.clone(),
                                     NodeValue::Sequence { .. }
                                     | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
                                     NodeValue::Other { vr } => vr.clone(),
+                                    NodeValue::Xml { .. } => "XML".to_owned(),
                                 };
                                 let val_str = match &node.value {
                                     NodeValue::Primitive { vr, display, multiplicity } => {
-                                        if *multiplicity > 1 {
+                                        if *multiplicity > 1 || !node.children.is_empty() {
                                             truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
                                         } else if vr == "UI" {
                                             if let Some(name) =
@@ -177,6 +184,9 @@ impl AttributeEditorDialog {
                                     }
                                     NodeValue::SequenceItem { .. } => String::new(),
                                     NodeValue::Other { .. } => "<binary>".to_owned(),
+                                    NodeValue::Xml { value, .. } => {
+                                        truncate_preview(value, VALUE_PREVIEW_MAX_CHARS)
+                                    }
                                 };
 
                                 let row_coord = row_idx + 1;
@@ -192,7 +202,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -253,7 +263,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -301,7 +311,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -349,7 +359,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -397,7 +407,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);

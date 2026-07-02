@@ -308,9 +308,12 @@ pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, sele
 
 /// Returns `true` if any searchable text in `node` contains `query` (lower-cased).
 pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
-    let tag_str = format!("({:04x},{:04x})", node.tag.group(), node.tag.element());
-    if tag_str.contains(query) {
-        return true;
+    // XML nodes have no real DICOM tag, so skip the tag match for them.
+    if !matches!(node.value, NodeValue::Xml { .. }) {
+        let tag_str = format!("({:04x},{:04x})", node.tag.group(), node.tag.element());
+        if tag_str.contains(query) {
+            return true;
+        }
     }
     if node.keyword.to_lowercase().contains(query) {
         return true;
@@ -342,6 +345,11 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
                 return true;
             }
         }
+        NodeValue::Xml { value, .. } => {
+            if value.to_lowercase().contains(query) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -370,13 +378,20 @@ pub(super) fn copy_attr_selection(
                 out.push_str(HEADERS.get(c).copied().unwrap_or(""));
             } else if let Some((node, _)) = rows.get(r - 1) {
                 let cell = match c {
-                    0 => format!("({:04X},{:04X})", node.tag.group(), node.tag.element()),
+                    0 => {
+                        if matches!(node.value, NodeValue::Xml { .. }) {
+                            String::new()
+                        } else {
+                            format!("({:04X},{:04X})", node.tag.group(), node.tag.element())
+                        }
+                    }
                     1 => node.keyword.clone(),
                     2 => match &node.value {
                         NodeValue::Primitive { multiplicity, .. } => multiplicity.to_string(),
                         NodeValue::Sequence { item_count, .. } => item_count.to_string(),
                         NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                         NodeValue::Other { .. } => "—".to_owned(),
+                        NodeValue::Xml { .. } => "—".to_owned(),
                     },
                     3 => match &node.value {
                         NodeValue::Primitive { vr, .. } => vr.clone(),
@@ -384,6 +399,7 @@ pub(super) fn copy_attr_selection(
                             "SQ".to_owned()
                         }
                         NodeValue::Other { vr } => vr.clone(),
+                        NodeValue::Xml { .. } => "XML".to_owned(),
                     },
                     4 => match &node.value {
                         NodeValue::Primitive { display, .. } => {
@@ -394,6 +410,9 @@ pub(super) fn copy_attr_selection(
                         }
                         NodeValue::SequenceItem { .. } => String::new(),
                         NodeValue::Other { .. } => "<binary>".to_owned(),
+                        NodeValue::Xml { value, .. } => {
+                            truncate_preview(value, VALUE_PREVIEW_MAX_CHARS)
+                        }
                     },
                     _ => String::new(),
                 };
