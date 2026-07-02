@@ -369,7 +369,7 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         if !self.mpr_fullscreen {
         egui::Panel::top("top_panel")
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("Open File...").clicked() {
@@ -542,7 +542,7 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         egui::Panel::bottom("status_bar")
             .min_size(24.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&self.status)
@@ -572,7 +572,7 @@ impl eframe::App for DicomBrowserApp {
                 .default_size(two_third_screen)
                 .min_size(400.0)
                 .max_size(five_sixth_screen)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let actions = show_instance_tabs(
                         &mut self.instance_tabs,
                         &mut self.active_tab,
@@ -592,7 +592,7 @@ impl eframe::App for DicomBrowserApp {
                 .default_size(420.0)
                 .min_size(280.0)
                 .max_size(half_screen)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let mut search_ctx = QueryAttributesSearch {
                         active: self.search.active,
                         text: &mut self.search.text,
@@ -644,7 +644,7 @@ impl eframe::App for DicomBrowserApp {
         // viewer when browser is off; otherwise an empty placeholder.
         // In fullscreen mode: render only the active MPR viewer.
         // ----------------------------------------------------------------
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             if self.mpr_fullscreen {
                 if let Some(tab) = self.instance_tabs.get_mut(self.active_tab) {
                     if let TabContent::Mpr { viewer, .. } = &mut tab.content {

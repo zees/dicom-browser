@@ -136,7 +136,7 @@ impl AttributeEditorDialog {
                 .resizable(true)
                 .min_size(80.0)
                 .default_size(220.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     self.show_rt_panel(ui);
                 });
         }

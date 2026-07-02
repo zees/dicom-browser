@@ -51,7 +51,7 @@ pub(super) fn show_instance_tabs(
         .resizable(true)
         .default_size(160.0)
         .min_size(80.0)
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             // Without this the frame's outer_rect (which egui uses to persist the panel
             // width in PanelState) would shrink to the tab-label content width, causing
             // the panel to snap back on every mouse-release after a resize.
@@ -149,7 +149,7 @@ pub(super) fn show_instance_tabs(
                 });
         });
 
-    egui::CentralPanel::default().show_inside(ui, |ui| {
+    egui::CentralPanel::default().show(ui, |ui| {
         if let Some(idx) = close_idx {
             tabs.remove(idx);
             if !tabs.is_empty() && *active_tab >= tabs.len() {
