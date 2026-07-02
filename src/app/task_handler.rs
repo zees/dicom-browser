@@ -109,8 +109,8 @@ impl DicomBrowserApp {
                                 self.status = format!("Loaded {n} instances");
                                 self.try_progress_pending_navigation(ui.ctx());
                             }
-                            if let Some(gen) = search_gen {
-                                if gen == self.search.gen && self.search.running {
+                            if let Some(generation) = search_gen {
+                                if generation == self.search.generation && self.search.running {
                                     self.search.pending = self.search.pending.saturating_sub(1);
                                     if self.search.pending == 0 {
                                         self.search.running = false;
@@ -124,9 +124,9 @@ impl DicomBrowserApp {
                             }
                         }
                         Err(e) => {
-                            if let Some(gen) = search_gen {
+                            if let Some(generation) = search_gen {
                                 // C-FIND error during search — decrement pending and continue
-                                if gen == self.search.gen && self.search.running {
+                                if generation == self.search.generation && self.search.running {
                                     self.search.pending = self.search.pending.saturating_sub(1);
                                     if self.search.pending == 0 {
                                         self.search.running = false;

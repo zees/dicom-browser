@@ -331,7 +331,7 @@ const HWND_TOPMOST: HwndInsertAfter = -1;
 const HWND_NOTOPMOST: HwndInsertAfter = -2;
 
 #[cfg(windows)]
-unsafe fn windows_raise_current_window() {
+unsafe fn windows_raise_current_window() { unsafe {
     let mut hwnd: Hwnd = 0;
     let hwnd_ptr = &mut hwnd as *mut Hwnd;
     EnumWindows(Some(enum_windows_proc), hwnd_ptr as Lparam);
@@ -366,10 +366,10 @@ unsafe fn windows_raise_current_window() {
     if foreground_thread != 0 && foreground_thread != current_thread {
         let _ = AttachThreadInput(foreground_thread, current_thread, 0);
     }
-}
+}}
 
 #[cfg(windows)]
-unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
+unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool { unsafe {
     if IsWindowVisible(hwnd) == 0 {
         return 1;
     }
@@ -385,7 +385,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool 
         *slot = hwnd;
     }
     0
-}
+}}
 
 #[cfg(windows)]
 #[link(name = "user32")]

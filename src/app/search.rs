@@ -19,7 +19,7 @@ pub(super) struct SearchUiState {
     /// True while background C-FIND queries are in flight.
     pub(super) running: bool,
     /// Generation counter – incremented on each new search to ignore stale results.
-    pub(super) gen: u64,
+    pub(super) generation: u64,
     /// Number of pending C-FIND queries.
     pub(super) pending: usize,
     /// Total C-FIND queries launched for the current search (for progress display).
@@ -35,12 +35,12 @@ impl DicomBrowserApp {
         let Some(_backend) = self.backend.as_ref() else { return };
 
         self.search.running = true;
-        self.search.gen += 1;
+        self.search.generation += 1;
         self.search.pending = 0;
         self.search.total = 0;
         self.search_marks.clear();
 
-        let gen = self.search.gen;
+        let generation = self.search.generation;
         let pi = self.search.scope_pi;
         let scope_si = self.search.scope_si;
         let scope_ri = self.search.scope_ri;
@@ -97,7 +97,7 @@ impl DicomBrowserApp {
             let backend = Arc::clone(self.backend.as_ref().unwrap());
             std::thread::spawn(move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: Some(gen), result });
+                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: Some(generation), result });
                 ctx_clone.request_repaint();
             });
         }
