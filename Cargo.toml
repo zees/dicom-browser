@@ -42,7 +42,7 @@ x509-parser = "0.18"
 sha2 = "0.11"
 hex = "0.4"
 tiny_http = "0.12"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "8", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 
 [target.'cfg(windows)'.build-dependencies]
