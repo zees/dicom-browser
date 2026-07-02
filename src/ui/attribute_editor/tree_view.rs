@@ -6,7 +6,7 @@ use super::AttributeEditorDialog;
 use super::detail_dialog::{AttributeDetailState, ViewMode};
 use super::helpers::{
     collect_visible_rows, copy_attr_selection, highlighted_label, prim_val, row_context_menu,
-    toggle_expanded_by_visible_row, truncate_preview, VALUE_PREVIEW_MAX_CHARS,
+    toggle_expanded_by_visible_row, truncate_preview, SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS,
 };
 
 impl AttributeEditorDialog {
@@ -92,7 +92,8 @@ impl AttributeEditorDialog {
                                     egui::Id::new("ah_hdr").with(col_idx),
                                     egui::Sense::click(),
                                 );
-                                if in_selection(prev_anchor, prev_cursor, 0, col_idx) {
+                                let sel = in_selection(prev_anchor, prev_cursor, 0, col_idx);
+                                if sel {
                                     ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
                                 }
                                 handle_cell(
@@ -106,7 +107,11 @@ impl AttributeEditorDialog {
                                     &mut new_cursor,
                                     &mut new_drag_active,
                                 );
-                                ui.strong(*label);
+                                let mut label_rt = egui::RichText::new(*label).strong();
+                                if sel {
+                                    label_rt = label_rt.color(SELECTED_TEXT_COLOR);
+                                }
+                                ui.label(label_rt);
                             });
                         }
                     })
@@ -206,7 +211,8 @@ impl AttributeEditorDialog {
                                             row_idx,
                                         )
                                     });
-                                    if in_selection(prev_anchor, prev_cursor, row_coord, 0) {
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 0);
+                                    if sel {
                                         ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
                                     }
                                     handle_cell(
@@ -232,7 +238,7 @@ impl AttributeEditorDialog {
                                         } else {
                                             ui.add_space(18.0);
                                         }
-                                        highlighted_label(ui, &tag_str, &search_query);
+                                        highlighted_label(ui, &tag_str, &search_query, sel);
                                     });
                                 });
 
@@ -266,7 +272,8 @@ impl AttributeEditorDialog {
                                             row_idx,
                                         )
                                     });
-                                    if in_selection(prev_anchor, prev_cursor, row_coord, 1) {
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 1);
+                                    if sel {
                                         ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
                                     }
                                     handle_cell(
@@ -280,7 +287,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &node.keyword, &search_query);
+                                    highlighted_label(ui, &node.keyword, &search_query, sel);
                                 });
 
                                 // VM column
@@ -313,7 +320,8 @@ impl AttributeEditorDialog {
                                             row_idx,
                                         )
                                     });
-                                    if in_selection(prev_anchor, prev_cursor, row_coord, 2) {
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 2);
+                                    if sel {
                                         ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
                                     }
                                     handle_cell(
@@ -327,7 +335,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vm_str, &search_query);
+                                    highlighted_label(ui, &vm_str, &search_query, sel);
                                 });
 
                                 // VR column
@@ -360,7 +368,8 @@ impl AttributeEditorDialog {
                                             row_idx,
                                         )
                                     });
-                                    if in_selection(prev_anchor, prev_cursor, row_coord, 3) {
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 3);
+                                    if sel {
                                         ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
                                     }
                                     handle_cell(
@@ -374,7 +383,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vr_str, &search_query);
+                                    highlighted_label(ui, &vr_str, &search_query, sel);
                                 });
 
                                 // Value column
@@ -407,7 +416,8 @@ impl AttributeEditorDialog {
                                             row_idx,
                                         )
                                     });
-                                    if in_selection(prev_anchor, prev_cursor, row_coord, 4) {
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 4);
+                                    if sel {
                                         ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
                                     }
                                     handle_cell(
@@ -421,7 +431,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &val_str, &search_query);
+                                    highlighted_label(ui, &val_str, &search_query, sel);
                                 });
 
                                 if row_double_clicked {

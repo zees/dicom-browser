@@ -242,18 +242,33 @@ fn compute_sequence_tag_path(rows: &[(&AttrNode, usize)], target_row: usize) -> 
     path.join("->")
 }
 
+/// Text colour used for cells that fall inside the selection rectangle. The
+/// selection highlight (`SELECTION_BG`) blends to a bright blue, so the normal
+/// light text loses contrast; a near-black colour keeps it readable.
+pub(super) const SELECTED_TEXT_COLOR: Color32 = Color32::from_rgb(20, 20, 20);
+
 /// Render a small monospace label, highlighting case-insensitive occurrences of `query` in `text`.
-pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str) {
+/// When `selected` is set the text is drawn dark so it stays readable on top of
+/// the selection highlight.
+pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, selected: bool) {
     let lower = text.to_lowercase();
     let can_highlight = !query.is_empty() && lower.len() == text.len() && lower.contains(query);
     if !can_highlight {
-        ui.label(RichText::new(text).small().monospace());
+        let mut rt = RichText::new(text).small().monospace();
+        if selected {
+            rt = rt.color(SELECTED_TEXT_COLOR);
+        }
+        ui.label(rt);
         return;
     }
 
     let style = ui.style();
     let font_id = egui::TextStyle::Monospace.resolve(style);
-    let text_color = style.visuals.text_color();
+    let text_color = if selected {
+        SELECTED_TEXT_COLOR
+    } else {
+        style.visuals.text_color()
+    };
     let highlight_bg = if style.visuals.dark_mode {
         Color32::from_rgb(150, 120, 30)
     } else {
