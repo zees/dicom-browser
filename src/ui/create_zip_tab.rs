@@ -852,9 +852,12 @@ impl CreateZipTab {
 
     /// Render the checkbox tree. Free function over the fields it needs so the
     /// egui closures borrow disjoint data rather than all of `self`.
+    // Index-based iteration is deliberate: `si`/`ri`/`ii` feed egui's per-row ID
+    // salts and index parallel nested Vecs, so `enumerate()` would not simplify it.
+    #[allow(clippy::needless_range_loop)]
     fn show_tree(
         ui: &mut Ui,
-        studies: &mut Vec<StudyNode>,
+        studies: &mut [StudyNode],
         patient_name: &str,
         patient_id: &str,
     ) {
