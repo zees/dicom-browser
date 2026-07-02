@@ -1,104 +1,70 @@
-# TLS Handling in DICOM Browser
 
-This document summarizes the TLS model used by this application and the implementation status.
+# TLS Certificate Handling for DIMSE and DICOMWeb
 
-## Scope
+This application implements a unified, app-local trust model and diagnostics flow for both DICOMWeb (HTTPS) and DIMSE (TLS) connections. The same approach is suitable for DICOM brokers or any application with multiple client/server backends.
 
-The browser supports two remote transport stacks:
+## 1. Trust Store
 
-- DICOMWeb over HTTPS via reqwest.
-- DIMSE over TLS via dicom-ul + rustls.
+- **Location:** `<config_dir>/trusted_certs.pem`
+- **Format:** PEM bundle (multiple certificates, append-only)
+- **Purpose:** Stores user-trusted server certificates (leaf or chain) for both DIMSE and DICOMWeb.
+- **Deduplication:** Not enforced by default (optional improvement: deduplicate by fingerprint).
 
-Both stacks now share one app-local trust model and one diagnostics approach for certificate issues.
+## 2. Certificate Retrieval and Diagnostics
 
-## Trust Model
+- On connection failure due to certificate issues (unknown issuer, self-signed, etc.), the app:
+  - Initiates a diagnostics flow using a custom `rustls` verifier to collect the presented server certificate chain without enforcing trust.
+  - Extracts and displays certificate metadata:
+    - Subject, Issuer, Validity (NotBefore/NotAfter)
+    - Subject Alternative Names (SANs: DNS/IP/URI/EMAIL)
+    - SHA-256 fingerprint
+    - Self-signed status
 
-### Sources of trust
+## 3. User Trust Flow
 
-At runtime, TLS trust roots are built from:
+- The user is prompted with a dialog showing certificate details and can:
+  - **Trust & reconnect:** The certificate is appended to `trusted_certs.pem` and the connection is retried.
+  - **Cancel:** No changes are made.
 
-1. Native system certificates (via rustls-native-certs).
-2. App-local extra certificates from trusted_certs.pem in the app config directory.
+## 4. Certificate Usage
 
-This keeps behavior portable and avoids requiring system-level certificate installation.
+- **DIMSE (TLS):**
+  - Uses `dicom-ul` with `rustls` for TLS.
+  - Builds a `rustls` client config with roots from both the system and `trusted_certs.pem`.
+  - Performs server name (hostname) verification.
+  - Optionally supports client certificate authentication (mutual TLS) if configured.
 
-### Persistent storage
+- **DICOMWeb (HTTPS):**
+  - Uses `reqwest` HTTP client.
+  - Injects extra root certificates from `trusted_certs.pem` into the HTTP client.
+  - Handles certificate errors and triggers the same diagnostics/trust flow as DIMSE.
 
-- File: trusted_certs.pem
-- Location: <config_dir>/trusted_certs.pem
-- Multiple PEM certificates can be appended.
+## 5. Implementation Highlights
 
-## Runtime TLS Integration
+- All trust and certificate logic is centralized in `src/backend/tls.rs`.
+- Both DIMSE and DICOMWeb backends call shared helpers for:
+  - Loading/saving trusted certificates
+  - Building TLS client configs
+  - Running diagnostics and parsing certificate info
+- The UI trust dialog and retry logic are shared across both protocols.
 
-### DICOMWeb (HTTPS)
+## 6. Mutual TLS (Client Certificate Authentication)
 
-- HTTP clients are created with timeout + app-local additional root certs.
-- If a server chain is not trusted, request errors are surfaced as normal backend errors.
+- The client can be configured to present a certificate and private key during the TLS handshake.
+- The server must be set up to request and validate client certificates for mutual TLS.
 
-### DIMSE (TLS)
+## 7. Reuse in DICOM Broker/Other Backends
 
-- DIMSE uses dicom-ul with sync-tls feature enabled.
-- Association setup chooses plain or TLS depending on config/address.
-- TLS path uses rustls client config built from system + app-local roots.
+- The same trust store, diagnostics, and trust flow can be reused for any client or server backend.
+- For a DICOM broker, both inbound (server) and outbound (client) connections should use the same certificate management and diagnostics logic.
 
-## Certificate Diagnostics Flow
+---
 
-A dedicated diagnostics flow is available for certificate verification failures.
+**References:**
 
-### Trigger
+- Trust/certificate logic: `src/backend/tls.rs`  
+- DIMSE backend: `src/backend/dimse.rs`  
+- DICOMWeb backend: `src/backend/dicomweb.rs`  
+- UI/UX: `src/ui/connection_settings_dialog.rs`
 
-When an error looks certificate-related (e.g. unknown issuer/self-signed/invalid peer certificate), diagnostics are attempted.
-
-### Diagnostic collection
-
-For diagnostics only, a temporary rustls verifier collects server certificates without enforcing verification.
-
-Important: this mode is used only to inspect server certificates and present decision data to the user.
-
-### Extracted metadata
-
-From the collected leaf certificate, the app extracts:
-
-- Subject
-- Issuer
-- NotBefore / NotAfter
-- SAN values (DNS/IP/URI/EMAIL where available)
-- SHA-256 fingerprint
-- Self-signed indication (Subject == Issuer)
-
-### User decision
-
-The UI presents a certificate trust dialog with warning text and certificate details.
-
-Actions:
-
-- Trust & reconnect: leaf certificate is appended to trusted_certs.pem and connection is retried.
-- Cancel: no trust is persisted.
-
-## What Was Implemented So Far
-
-1. Shared TLS utilities moved into backend module:
-   - src/backend/tls.rs
-2. Unified trust-store helpers:
-   - count, import PEM, import DER, clear
-3. Unified certificate diagnostics helpers:
-   - detect likely certificate errors
-   - collect certificate from HTTPS endpoint
-   - collect certificate from DIMSE endpoint
-   - parse certificate info and fingerprint
-4. DICOMWeb wired to shared trust roots.
-5. DIMSE wired to TLS associations with shared trust roots.
-6. Connection settings Echo flow wired to diagnostics + trust-and-retry.
-7. App-wide backend error handling wired so normal connect/query failures can open the same trust dialog.
-
-## Operational Notes
-
-- The trust store currently appends certificates and does not deduplicate by fingerprint.
-- The current trust action stores the collected leaf certificate.
-- This implementation is designed for portability and hackathon usability, not for enterprise PKI lifecycle management.
-
-## Next Improvements (Optional)
-
-- Deduplicate trusted_certs.pem by fingerprint.
-- Offer chain element selection (leaf vs intermediate) in dialog.
-- Add per-connection trust pinning policy if needed.
+---
