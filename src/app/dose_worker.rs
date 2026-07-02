@@ -30,6 +30,7 @@ const TAG_DOSE_COMMENT:          Tag = Tag(0x3004, 0x0006);
 ///
 /// Runs entirely on the calling thread; meant to be spawned with
 /// `std::thread::spawn` in parallel with the RTSTRUCT loading thread.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_overlay(
     backend:      Arc<dyn DicomBackend>,
     study_uid:    String,
@@ -41,7 +42,7 @@ pub(super) fn load_dose_overlay(
     ctx:          egui::Context,
 ) {
     match decode_dose(&backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid) {
-        Ok((volume, iop, max_dose, label)) => {
+        Ok((volume, iop, max_dose, label, dose_comment)) => {
             let max = max_dose.max(1.0);
             let display_range = (0.1 * max, max);
             let dose_stops = default_dose_stops(max);
@@ -55,7 +56,7 @@ pub(super) fn load_dose_overlay(
                 visible:       true,
                 dose_stops,
             });
-            let _ = tx.send(TaskResult::DoseOverlayReady { tab_idx, overlay });
+            let _ = tx.send(TaskResult::DoseOverlayReady { tab_idx, overlay, dose_comment });
         }
         Err(e) => {
             let _ = tx.send(TaskResult::SeriesViewerError {
@@ -71,6 +72,7 @@ pub(super) fn load_dose_overlay(
 /// no referenced RTSTRUCT available).  Sends the standard
 /// `SeriesViewerSpacing` / `SeriesViewerIop` / `MprVolumeReady` results so
 /// the existing MPR pipeline handles it without special-casing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_as_primary(
     backend:      Arc<dyn DicomBackend>,
     study_uid:    String,
@@ -82,7 +84,7 @@ pub(super) fn load_dose_as_primary(
     ctx:          egui::Context,
 ) {
     match decode_dose(&backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid) {
-        Ok((volume, iop, max_dose, _label)) => {
+        Ok((volume, iop, max_dose, _label, dose_comment)) => {
             let spacing = volume.spacing;
             let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm: spacing });
             let _ = tx.send(TaskResult::SeriesViewerIop    { tab_idx, iop });
@@ -90,6 +92,9 @@ pub(super) fn load_dose_as_primary(
             let ww = max_dose.max(1.0) as f64;
             let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
             let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+            if !dose_comment.is_empty() {
+                let _ = tx.send(TaskResult::RtTabLabel { tab_idx, label: dose_comment });
+            }
         }
         Err(e) => {
             let _ = tx.send(TaskResult::SeriesViewerError {
@@ -128,7 +133,7 @@ fn decode_dose(
     series_uid:   &str,
     sop_uid:      &str,
     sop_class_uid: &str,
-) -> Result<(ImageVolume, [f32; 6], f32, String), String> {
+) -> Result<(ImageVolume, [f32; 6], f32, String, String), String> {
     let obj = backend
         .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
         .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
@@ -203,10 +208,11 @@ fn decode_dose(
         .and_then(|e| e.to_float64().ok())
         .unwrap_or(1.0) as f32;
 
-    let label = obj.element_opt(TAG_DOSE_COMMENT).ok().flatten()
+    let dose_comment = obj.element_opt(TAG_DOSE_COMMENT).ok().flatten()
         .and_then(|e| e.to_str().ok())
         .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|| "RT Dose".to_owned());
+        .unwrap_or_default();
+    let label = if dose_comment.is_empty() { "RT Dose".to_owned() } else { dose_comment.clone() };
 
     // ── Pixel data ────────────────────────────────────────────────────────────
     let px_bytes = obj.element_opt(TAG_PIXEL_DATA).ok().flatten()
@@ -258,6 +264,14 @@ fn decode_dose(
         _ => return Err(format!("Unsupported BitsAllocated for RT Dose: {bits}")),
     }
 
-    let volume = ImageVolume { data, spacing, origin };
-    Ok((volume, iop, max_dose, label))
+    let volume = ImageVolume {
+        data,
+        spacing,
+        origin,
+        iop: Some(iop),
+        // RTDose volumes self-identify so the 3D pane uses the Otsu strategy
+        // (HU thresholds make no sense for dose values).
+        modality: Some("RTDOSE".to_owned()),
+    };
+    Ok((volume, iop, max_dose, label, dose_comment))
 }

@@ -2,10 +2,15 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
-use crate::model::{ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure};
+use crate::model::{
+    DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure,
+};
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
+    create_zip_tab::CreateZipTab,
     diff_viewer::DicomDiffViewer,
+    dose_ref_viewer::DoseRefViewer,
+    extract_data_tab::ExtractDataTab,
     mpr_viewer::MprViewer,
     sr_viewer::SrViewer,
 };
@@ -62,6 +67,8 @@ pub(super) enum TaskResult {
         instance_order: usize,
         frame_in_instance: usize,
         frame: RawFrame,
+        /// SOPInstanceUID of the instance this frame belongs to.
+        sop_uid: String,
     },
     /// Pixel data absent or decode failed.
     SeriesViewerError {
@@ -95,6 +102,24 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         iop:     [f32; 6],
     },
+    /// DICOM Modality (0008,0060) for the series viewer. Used to pick
+    /// modality-specific iso-surface thresholds for the 3D pane (CT uses
+    /// Hounsfield-Unit thresholds; non-CT data uses an Otsu-derived envelope).
+    SeriesViewerModality {
+        tab_idx:  usize,
+        modality: String,
+    },
+    /// A representative instance from the native (acquired) plane of the series.
+    /// Used to populate the eye-button shortcut in the Axial viewport so the
+    /// user can jump straight to the DICOM attributes of the current series.
+    SeriesViewerNativeRef {
+        tab_idx:      usize,
+        study_uid:    String,
+        series_uid:   String,
+        sop_uid:      String,
+        sop_class_uid: String,
+        modality:     String,
+    },
     /// Slice-by-slice progress while the MPR volume is being assembled.
     MprBuildProgress {
         tab_idx: usize,
@@ -106,20 +131,45 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         volume:  ImageVolume,
     },
+    /// SOPInstanceUIDs in the same order as the volume's Z slices (sorted by IPP·normal).
+    /// Sent immediately after `MprVolumeReady` from the same build thread.
+    MprSliceSopUids {
+        tab_idx:  usize,
+        sop_uids: Vec<String>,
+    },
     /// Parsed RTSTRUCT contours, converted into MPR-local millimetres.
     RtStructContoursReady {
         tab_idx: usize,
         structures: Vec<RtStructure>,
+        /// StructureSetLabel (3006,0002); empty when absent.
+        ss_label: String,
     },
     /// RT Dose pixel grid decoded and ready to display as a dose-wash overlay.
     DoseOverlayReady {
         tab_idx: usize,
         overlay: Box<OverlayLayer>,
+        /// DoseComment (3004,0006); empty when absent.
+        dose_comment: String,
+    },
+    /// Tab label update for viewers that have no dedicated ready-result
+    /// (e.g. dose-only primary volumes).
+    RtTabLabel {
+        tab_idx: usize,
+        label: String,
     },
     /// Parsed RT Plan beam/control-point data ready to attach to the MPR viewer.
     RtPlanReady {
         tab_idx: usize,
         plan: RtPlan,
+    },
+    /// Parsed RT Plan for the standalone MLC viewer dialog (no tab needed).
+    RtPlanForMlcDialog {
+        plan: RtPlan,
+    },
+    /// Parsed dose-reference overview ready for the in-pane DoseReference Viewer tab.
+    DoseRefOverviewReady {
+        tab_idx: usize,
+        overview: DoseReferenceOverview,
     },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {
@@ -129,7 +179,7 @@ pub(super) enum TaskResult {
     /// Two DICOM objects are ready to load into the diff viewer.
     DiffViewerReady {
         tab_idx: usize,
-        result: Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>,
+        result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
     },
     /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
     /// The primary series is loaded via the standard MPR pipeline; the secondary
@@ -176,6 +226,16 @@ pub(super) enum TaskResult {
     RtBundlesError {
         message: String,
     },
+    /// A ZIP file was successfully extracted to a temp directory; ready to open
+    /// as a filesystem backend.
+    ZipExtracted {
+        temp_guard: std::sync::Arc<crate::app::TempDirGuard>,
+        zip_name: String,
+    },
+    /// ZIP extraction failed.
+    ZipExtractFailed {
+        error: String,
+    },
 }
 
 #[derive(Clone)]
@@ -217,6 +277,7 @@ impl DiffSource {
 pub(super) enum SpecializedViewAction {
     Registration,
     StructuredReport,
+    RtPlan,
 }
 
 impl SpecializedViewAction {
@@ -229,6 +290,8 @@ impl SpecializedViewAction {
             || sop_class_uid.starts_with("1.2.840.10008.5.1.4.1.1.88.")
         {
             Some(Self::StructuredReport)
+        } else if crate::backend::is_rtplan(modality) {
+            Some(Self::RtPlan)
         } else {
             None
         }
@@ -243,13 +306,13 @@ pub(super) enum TabContent {
         path: std::path::PathBuf,
         diff_source: DiffSource,
         specialized_view: Option<SpecializedViewAction>,
-        viewer: AttributeEditorDialog,
+        viewer: Box<AttributeEditorDialog>,
         loading: bool,
     },
     Mpr {
         /// Series Instance UID - used for deduplication.
         series_uid: String,
-        viewer: MprViewer,
+        viewer: Box<MprViewer>,
         /// Still fetching/decoding frames.
         loading: bool,
         /// Total expected frame count (0 = unknown).
@@ -273,6 +336,18 @@ pub(super) enum TabContent {
         sop_uid: String,
         diff_source: DiffSource,
         viewer: SrViewer,
+        loading: bool,
+    },
+    ExtractData {
+        viewer: Box<ExtractDataTab>,
+    },
+    CreateZip {
+        viewer: Box<CreateZipTab>,
+    },
+    DoseReference {
+        /// SOP Instance UID of the RT Plan – used for deduplication.
+        sop_uid: String,
+        viewer: Box<DoseRefViewer>,
         loading: bool,
     },
 }

@@ -1,3 +1,4 @@
+use log::error;
 use std::sync::Arc;
 
 use crate::backend::{
@@ -6,6 +7,7 @@ use crate::backend::{
 };
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::backend::references::ReferenceQueryable;
 use crate::config::{self, Config, Connection};
@@ -13,6 +15,7 @@ use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{TreeSelection, TreeViewState};
 
 use super::DicomBrowserApp;
+use super::recent_items::RecentItemKind;
 use super::types::{
     DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
     TaskResult, ViewerTab,
@@ -44,15 +47,25 @@ impl DicomBrowserApp {
 
         if let Some(old_backend) = self.backend.take() {
             if let Err(e) = old_backend.shutdown() {
-                eprintln!("[APP] backend shutdown during switch failed: {e}");
+                error!("[APP] backend shutdown during switch failed: {e}");
             }
         }
+        // Drop zip temp dir after backend shutdown so any in-flight SQLite
+        // operations finish before the directory is removed.
+        self.backend_zip_guard = None;
 
         self.reference_backend = None;
         self.instance_refs.clear();
+        let recent_kind = match &resolved.connection {
+            Connection::Dimse(_) | Connection::DicomWeb(_) | Connection::Fhir(_) => {
+                RecentItemKind::ServerAddress
+            }
+            Connection::FileSystem(_) => RecentItemKind::LocalFolder,
+        };
         self.backend = match resolved.connection {
             Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
             Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
+            Connection::Fhir(cfg) => Some(Arc::new(FhirBackend::new(cfg))),
             Connection::FileSystem(cfg) => {
                 let db_path = config::config_dir().join("filesystem_cache.db");
                 let fs = Arc::new(FilesystemBackend::new(cfg, db_path));
@@ -60,6 +73,12 @@ impl DicomBrowserApp {
                 Some(fs as Arc<dyn DicomBackend>)
             }
         };
+        if let Some(store) = self.recent_items.as_mut() {
+            let _ = match recent_kind {
+                RecentItemKind::LocalFolder => store.record_local_folder(std::path::Path::new(&addr)),
+                _ => store.record_server_address(&addr),
+            };
+        }
 
         match resolved.target {
             NavigationTarget::BrowseRoot | NavigationTarget::LocalBrowse { .. } => {}
@@ -94,7 +113,11 @@ impl DicomBrowserApp {
                 });
             }
             NavigationTarget::LocalInstance { path } => {
-                self.open_local_instance_file(path);
+                if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                    self.start_zip_extraction(path);
+                } else {
+                    self.open_local_instance_file(path);
+                }
             }
         }
 
@@ -109,6 +132,7 @@ impl DicomBrowserApp {
         cfg.last_connection_idx = self.address_bar.history
             .iter()
             .position(|c| c.address() == self.address_bar.current);
+        cfg.send_destinations = self.send_destinations.clone();
         let _ = cfg.save();
     }
 
@@ -146,8 +170,7 @@ impl DicomBrowserApp {
         // The spinner in the tree area calls request_repaint() every frame, so
         // the channel will be drained promptly once the query result arrives.
         std::thread::spawn(move || {
-            let mut query = StudyQuery::default();
-            query.patient_name = search_value;
+            let query = StudyQuery { patient_name: search_value, ..StudyQuery::default() };
             let tx_progress = tx.clone();
             let result = backend.query_studies_with_progress(&query, &mut |processed, total, parsed| {
                 let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
@@ -278,6 +301,8 @@ impl DicomBrowserApp {
         };
 
         self.selection.instance_idx = Some(ii);
+        self.tree_state.scroll_to_selection = true;
+        self.tree_state.refs_open.insert((pi, si, ri, ii), true);
 
         let study = &self.patients[pi].studies[si];
         let series = &study.series[ri];
@@ -312,7 +337,7 @@ impl DicomBrowserApp {
                         label: format!("{} #{}", series.modality, instance.instance_number),
                     }),
                     specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
-                    viewer: AttributeEditorDialog::default(),
+                    viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
             });

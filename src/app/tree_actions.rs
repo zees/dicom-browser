@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use crate::backend::{self, LoadState};
-use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::backend::references::RefsLoadState;
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::create_zip_tab::{CreateZipTab, ZipMsg};
+use crate::app::TempDirGuard;
+use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
@@ -17,6 +19,18 @@ use super::series_worker::decode_series_frames;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
 };
+
+/// Bundle the four patient-demographic fields from a `Patient` into the
+/// `PatientInfo` the MPR viewer expects. Used at every MPR tab construction
+/// site so we don't have to repeat four `clone()` lines.
+fn patient_info_of(p: &backend::Patient) -> PatientInfo {
+    PatientInfo {
+        name: p.patient_name.clone(),
+        id: p.patient_id.clone(),
+        birth_date: p.birth_date.clone(),
+        sex: p.sex.clone(),
+    }
+}
 
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
@@ -58,6 +72,8 @@ impl DicomBrowserApp {
                     let series = &study.series[ri];
                     let series_uid = series.series_instance_uid.clone();
                     let series_desc = series.series_description.clone();
+                    let series_date = series.series_date.clone();
+                    let series_time = series.series_time.clone();
                     let modality = series.modality.clone();
 
                     // Deduplicate by series UID
@@ -78,17 +94,25 @@ impl DicomBrowserApp {
                     };
                     let tab_idx = self.instance_tabs.len();
                     let patient = &self.patients[pi];
-                    let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-                    mpr_viewer.patient_name = patient.patient_name.clone();
-                    mpr_viewer.patient_id   = patient.patient_id.clone();
-                    mpr_viewer.birth_date   = patient.birth_date.clone();
-                    mpr_viewer.sex          = patient.sex.clone();
+                    let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
+                    // The series-metadata modality is also a fine hint for the
+                    // streaming-build path; the worker will also send a
+                    // SeriesViewerModality message but seeding here avoids the
+                    // race when the build kicks off before the message lands.
+                    if !modality.is_empty() {
+                        mpr_viewer.pending.modality = Some(modality.clone());
+                    }
+                    if !series_desc.is_empty() {
+                        mpr_viewer.series_description = Some(series_desc.clone());
+                    }
+                    mpr_viewer.series_date = series_date;
+                    mpr_viewer.series_time = series_time;
 
                     self.instance_tabs.push(ViewerTab {
                         label: tab_label,
                         content: TabContent::Mpr {
                             series_uid: series_uid.clone(),
-                            viewer: mpr_viewer,
+                            viewer: Box::new(mpr_viewer),
                             loading: true,
                             total_frames: 0,
                             retrieved_instances: 0,
@@ -209,7 +233,7 @@ impl DicomBrowserApp {
                     }
                     self.instance_refs
                         .entry(sop_uid.clone())
-                        .or_insert_with(InstanceReferences::default)
+                        .or_default()
                         .load_state = RefsLoadState::Loading;
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
@@ -226,6 +250,49 @@ impl DicomBrowserApp {
                 }
                 TreeAction::ViewRegistration(pi, si, ri, ii) => {
                     self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
+                }
+                TreeAction::ViewMlcLeaves { pi, si, ri, ii } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient  = &self.patients[pi];
+                    let study    = &patient.studies[si];
+                    let series   = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
+                        study.study_instance_uid.clone(),
+                        series.series_instance_uid.clone(),
+                        instance.sop_instance_uid.clone(),
+                        instance.sop_class_uid.clone(),
+                    );
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let tx  = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        super::rtplan_worker::load_rtplan_for_mlc_dialog(
+                            backend, study_uid, series_uid, sop_uid, sop_class_uid, tx, ctx,
+                        );
+                    });
+                    self.status = "Loading MLC leaves…".to_owned();
+                }
+                TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient  = &self.patients[pi];
+                    let study    = &patient.studies[si];
+                    let series   = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
+                        study.study_instance_uid.clone(),
+                        series.series_instance_uid.clone(),
+                        instance.sop_instance_uid.clone(),
+                        instance.sop_class_uid.clone(),
+                    );
+                    self.open_dose_ref_viewer(ui.ctx(), study_uid, series_uid, sop_uid, sop_class_uid);
+                    self.status = "Loading dose references…".to_owned();
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
                     if self.backend.is_none() {
@@ -255,7 +322,18 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
+                    let inst = LoadedInstanceRef {
+                        label: "RTSTRUCT".to_owned(),
+                        modality: "RTSTRUCT".to_owned(),
+                        study_uid: study_uid.clone(),
+                        series_uid: series_uid.clone(),
+                        sop_uid: sop_uid.clone(),
+                        sop_class_uid: sop_class_uid.clone(),
+                    };
+                    let ss_sop = sop_uid.clone();
+                    let tab_idx = self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
+                    self.set_loaded_instances(tab_idx, vec![inst]);
+                    self.set_rt_bundle_display_info(tab_idx, None, None, Some(&ss_sop));
                 }
                 TreeAction::ViewRtPlan {
                     pi,
@@ -279,6 +357,25 @@ impl DicomBrowserApp {
                         continue;
                     };
 
+                    let instances = vec![
+                        LoadedInstanceRef {
+                            label: "RTSTRUCT".to_owned(),
+                            modality: "RTSTRUCT".to_owned(),
+                            study_uid: ss_study.clone(),
+                            series_uid: ss_series.clone(),
+                            sop_uid: ss_sop.clone(),
+                            sop_class_uid: ss_cls.clone(),
+                        },
+                        LoadedInstanceRef {
+                            label: "RTPLAN".to_owned(),
+                            modality: "RTPLAN".to_owned(),
+                            study_uid: study_uid.clone(),
+                            series_uid: series_uid.clone(),
+                            sop_uid: sop_uid.clone(),
+                            sop_class_uid: sop_class_uid.clone(),
+                        },
+                    ];
+                    let plan_sop = sop_uid.clone();
                     let tab_idx = self.open_rtstruct_viewer(
                         ui,
                         pi,
@@ -296,6 +393,8 @@ impl DicomBrowserApp {
                         sop_class_uid,
                         tab_idx,
                     );
+                    self.set_loaded_instances(tab_idx, instances);
+                    self.set_rt_bundle_display_info(tab_idx, Some(&plan_sop), None, None);
                 }
                 TreeAction::ViewRtDose {
                     pi,
@@ -318,6 +417,45 @@ impl DicomBrowserApp {
                     }
                     match (rtstruct_study_uid, rtstruct_series_uid, rtstruct_sop_uid, rtstruct_sop_class_uid) {
                         (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) => {
+                            // Build loaded instance list before moving the UIDs into closures.
+                            let mut instances = vec![
+                                LoadedInstanceRef {
+                                    label: "RTSTRUCT".to_owned(),
+                                    modality: "RTSTRUCT".to_owned(),
+                                    study_uid: ss_study.clone(),
+                                    series_uid: ss_series.clone(),
+                                    sop_uid: ss_sop.clone(),
+                                    sop_class_uid: ss_cls.clone(),
+                                },
+                                LoadedInstanceRef {
+                                    label: "RTDOSE".to_owned(),
+                                    modality: "RTDOSE".to_owned(),
+                                    study_uid: study_uid.clone(),
+                                    series_uid: series_uid.clone(),
+                                    sop_uid: sop_uid.clone(),
+                                    sop_class_uid: sop_class_uid.clone(),
+                                },
+                            ];
+                            if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
+                                rtplan_study_uid.as_ref(),
+                                rtplan_series_uid.as_ref(),
+                                rtplan_sop_uid.as_ref(),
+                                rtplan_sop_class_uid.as_ref(),
+                            ) {
+                                instances.push(LoadedInstanceRef {
+                                    label: "RTPLAN".to_owned(),
+                                    modality: "RTPLAN".to_owned(),
+                                    study_uid: ps.clone(),
+                                    series_uid: pr.clone(),
+                                    sop_uid: pp.clone(),
+                                    sop_class_uid: pc.clone(),
+                                });
+                            }
+
+                            // Capture UIDs for bundle lookup before moves.
+                            let dose_sop_for_lookup = sop_uid.clone();
+                            let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
+
                             // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT images.
                             let tab_idx = self.open_rtstruct_viewer(
                                 ui, pi, ss_study, ss_series, ss_sop, ss_cls, false,
@@ -344,9 +482,44 @@ impl DicomBrowserApp {
                                     tab_idx,
                                 );
                             }
+                            self.set_loaded_instances(tab_idx, instances);
+                            self.set_rt_bundle_display_info(
+                                tab_idx,
+                                plan_sop_for_lookup.as_deref(),
+                                Some(&dose_sop_for_lookup),
+                                None,
+                            );
                         }
                         _ => {
                             // Dose-only bundle: load dose as the primary MPR volume.
+                            let mut instances = vec![
+                                LoadedInstanceRef {
+                                    label: "RTDOSE".to_owned(),
+                                    modality: "RTDOSE".to_owned(),
+                                    study_uid: study_uid.clone(),
+                                    series_uid: series_uid.clone(),
+                                    sop_uid: sop_uid.clone(),
+                                    sop_class_uid: sop_class_uid.clone(),
+                                },
+                            ];
+                            if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
+                                rtplan_study_uid.as_ref(),
+                                rtplan_series_uid.as_ref(),
+                                rtplan_sop_uid.as_ref(),
+                                rtplan_sop_class_uid.as_ref(),
+                            ) {
+                                instances.push(LoadedInstanceRef {
+                                    label: "RTPLAN".to_owned(),
+                                    modality: "RTPLAN".to_owned(),
+                                    study_uid: ps.clone(),
+                                    series_uid: pr.clone(),
+                                    sop_uid: pp.clone(),
+                                    sop_class_uid: pc.clone(),
+                                });
+                            }
+                            let dose_sop_for_lookup = sop_uid.clone();
+                            let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
+
                             let tab_idx = self.open_dose_viewer(
                                 ui, pi, study_uid, series_uid, sop_uid, sop_class_uid,
                             );
@@ -362,6 +535,13 @@ impl DicomBrowserApp {
                                     tab_idx,
                                 );
                             }
+                            self.set_loaded_instances(tab_idx, instances);
+                            self.set_rt_bundle_display_info(
+                                tab_idx,
+                                plan_sop_for_lookup.as_deref(),
+                                Some(&dose_sop_for_lookup),
+                                None,
+                            );
                         }
                     }
                 }
@@ -396,13 +576,13 @@ impl DicomBrowserApp {
 
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
-                        label: format!("{} attrs", modality),
+                        label: modality.clone(),
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
                             diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                             specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
-                            viewer: AttributeEditorDialog::default(),
+                            viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
                         },
                     });
@@ -420,6 +600,73 @@ impl DicomBrowserApp {
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num,
+                            tab_idx,
+                            result,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
+                TreeAction::OpenInstanceAttributesByUid {
+                    pi: _pi,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    modality,
+                } => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_viewer = true;
+                        self.show_structure_view = false;
+                        continue;
+                    }
+
+                    let diff_label = {
+                        let tail_start = sop_uid.len().saturating_sub(8);
+                        format!("{} …{}", modality, &sop_uid[tail_start..])
+                    };
+
+                    let tab_idx = self.instance_tabs.len();
+                    self.instance_tabs.push(ViewerTab {
+                        label: modality.clone(),
+                        content: TabContent::Attribute {
+                            sop_uid: sop_uid.clone(),
+                            path: std::path::PathBuf::new(),
+                            diff_source: DiffSource::Remote(DiffSelection {
+                                study_uid: study_uid.clone(),
+                                series_uid: series_uid.clone(),
+                                sop_uid: sop_uid.clone(),
+                                sop_class_uid: sop_class_uid.clone(),
+                                label: diff_label,
+                            }),
+                            specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                            viewer: Box::new(AttributeEditorDialog::default()),
+                            loading: true,
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
+
+                    let tx      = self.task_tx.clone();
+                    let ctx     = ui.ctx().clone();
+                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let series_desc = modality.clone();
+                    std::thread::spawn(move || {
+                        let result = backend.get_instance_object(
+                            &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                        );
+                        let _ = tx.send(TaskResult::InstanceFileReady {
+                            series_desc,
+                            inst_num: String::new(),
                             tab_idx,
                             result,
                         });
@@ -494,6 +741,8 @@ impl DicomBrowserApp {
                                         self.tree_state.patients_open[pi] = true;
                                         self.tree_state.studies_open[pi][si] = true;
                                         self.tree_state.series_open[pi][si][ri] = true;
+                                        self.tree_state.scroll_to_selection = true;
+                                        self.tree_state.refs_open.insert((pi, si, ri, ii), true);
                                         found = true;
                                         break 'outer;
                                     }
@@ -529,12 +778,325 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TreeAction::CreateDicomLocator { pi, si, ri, ii } => {
+                    self.create_dicom_locator(pi, si, ri, ii, ui.ctx());
+                }
+                TreeAction::CreateFileLocator { pi, si, ri, ii } => {
+                    self.create_file_locator(pi, si, ri, ii, ui.ctx());
+                }
+                TreeAction::ExtractDataStudy { pi, si } => {
+                    let study = &self.patients[pi].studies[si];
+                    let label = format!(
+                        "{} – {}",
+                        study.study_date, study.study_description
+                    );
+                    let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
+                        crate::ui::extract_data_tab::ExtractionScope::Study { pi, si },
+                        label.clone(),
+                    );
+                    self.instance_tabs.push(crate::app::types::ViewerTab {
+                        label,
+                        content: crate::app::types::TabContent::ExtractData {
+                            viewer: Box::new(tab),
+                        },
+                    });
+                    self.active_tab = self.instance_tabs.len() - 1;
+                }
+                TreeAction::ExtractDataSeries { pi, si, ri } => {
+                    let series = &self.patients[pi].studies[si].series[ri];
+                    let label = format!(
+                        "{} [{}] {}",
+                        series.modality, series.series_number, series.series_description
+                    );
+                    let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
+                        crate::ui::extract_data_tab::ExtractionScope::Series { pi, si, ri },
+                        label.clone(),
+                    );
+                    self.instance_tabs.push(crate::app::types::ViewerTab {
+                        label,
+                        content: crate::app::types::TabContent::ExtractData {
+                            viewer: Box::new(tab),
+                        },
+                    });
+                    self.active_tab = self.instance_tabs.len() - 1;
+                }
+                TreeAction::CreateZip { pi, si, ri, ii } => {
+                    self.handle_create_zip(pi, si, ri, ii, ui);
+                }
+            }
+        }
+    }
+
+    /// Open a "Create Zip file…" tab for the selected scope and spawn the
+    /// background query + retrieval worker.
+    fn handle_create_zip(
+        &mut self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+        ui: &mut egui::Ui,
+    ) {
+        use super::create_zip_worker::{run_zip_worker, ZipWorkerScope};
+
+        let Some(_backend) = self.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let patient = &self.patients[pi];
+        let patient_name = patient.patient_name.clone();
+        let patient_id = patient.patient_id.clone();
+
+        // Per-tab temporary folder for retrieved instances. Wrapped in a
+        // shared guard so it is removed only once both the tab and the worker
+        // have released it. `cancel` lets the tab stop the worker on close.
+        let temp_dir = std::env::temp_dir()
+            .join(format!("dicom-browser-zip-{}", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::create_dir_all(&temp_dir) {
+            self.status = format!("Failed to create temp folder: {e}");
+            return;
+        }
+        let temp_guard = Arc::new(TempDirGuard { path: temp_dir });
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Tab strip label + hover label for the chosen scope.
+        let (tab_label, context_label) = match (si, ri, ii) {
+            (Some(si), Some(ri), Some(ii)) => {
+                let series = &patient.studies[si].series[ri];
+                let inst = &series.instances[ii];
+                (
+                    format!("Zip: #{}", inst.instance_number),
+                    format!(
+                        "Instance #{} of [{}] {}",
+                        inst.instance_number, series.modality, series.series_description
+                    ),
+                )
+            }
+            (Some(si), Some(ri), None) => {
+                let series = &patient.studies[si].series[ri];
+                (
+                    format!("Zip: [{}] {}", series.modality, series.series_description),
+                    format!(
+                        "Series [{}] {} ({} img)",
+                        series.modality,
+                        series.series_description,
+                        series.instances.len()
+                    ),
+                )
+            }
+            (Some(si), _, _) => {
+                let study = &patient.studies[si];
+                (
+                    format!("Zip: {}", study.study_description),
+                    format!("Study {} – {}", study.study_date, study.study_description),
+                )
+            }
+            _ => (
+                format!("Zip: {}", patient_name),
+                format!("Patient {} [{}]", patient_name, patient_id),
+            ),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<ZipMsg>();
+        let mut tab = CreateZipTab::new(
+            context_label,
+            patient_name,
+            patient_id,
+            Arc::clone(&temp_guard),
+            Arc::clone(&cancel),
+            rx,
+        );
+
+        // Seed the initial tree from the in-memory model and build the worker scope.
+        let scope = match (si, ri, ii) {
+            // Patient scope: every study of the patient.
+            (None, _, _) => {
+                let mut uids = Vec::new();
+                for study in &patient.studies {
+                    tab.seed_study(
+                        study.study_instance_uid.clone(),
+                        study.study_date.clone(),
+                        study.study_description.clone(),
+                        true,
+                        true,
+                    );
+                    uids.push(study.study_instance_uid.clone());
+                }
+                ZipWorkerScope::Studies(uids)
+            }
+            // Study scope.
+            (Some(si), None, _) => {
+                let study = &patient.studies[si];
+                tab.seed_study(
+                    study.study_instance_uid.clone(),
+                    study.study_date.clone(),
+                    study.study_description.clone(),
+                    true,
+                    true,
+                );
+                ZipWorkerScope::Studies(vec![study.study_instance_uid.clone()])
+            }
+            // Series scope.
+            (Some(si), Some(ri), None) => {
+                let study = &patient.studies[si];
+                let series = &study.series[ri];
+                tab.seed_study(
+                    study.study_instance_uid.clone(),
+                    study.study_date.clone(),
+                    study.study_description.clone(),
+                    false,
+                    true,
+                );
+                tab.seed_series(
+                    &study.study_instance_uid,
+                    series.series_instance_uid.clone(),
+                    series.modality.clone(),
+                    series.series_description.clone(),
+                    true,
+                    true,
+                );
+                ZipWorkerScope::Series(vec![(
+                    study.study_instance_uid.clone(),
+                    series.series_instance_uid.clone(),
+                    series.modality.clone(),
+                )])
+            }
+            // Instance scope.
+            (Some(si), Some(ri), Some(ii)) => {
+                let study = &patient.studies[si];
+                let series = &study.series[ri];
+                let inst = &series.instances[ii];
+                tab.seed_study(
+                    study.study_instance_uid.clone(),
+                    study.study_date.clone(),
+                    study.study_description.clone(),
+                    false,
+                    true,
+                );
+                tab.seed_series(
+                    &study.study_instance_uid,
+                    series.series_instance_uid.clone(),
+                    series.modality.clone(),
+                    series.series_description.clone(),
+                    false,
+                    true,
+                );
+                tab.seed_instance(
+                    &study.study_instance_uid,
+                    &series.series_instance_uid,
+                    inst.sop_instance_uid.clone(),
+                    inst.sop_class_uid.clone(),
+                    inst.instance_number.clone(),
+                );
+                ZipWorkerScope::Instances(vec![(
+                    study.study_instance_uid.clone(),
+                    series.series_instance_uid.clone(),
+                    inst.sop_instance_uid.clone(),
+                    inst.sop_class_uid.clone(),
+                )])
+            }
+        };
+
+        self.instance_tabs.push(ViewerTab {
+            label: tab_label,
+            content: TabContent::CreateZip {
+                viewer: Box::new(tab),
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            run_zip_worker(backend, scope, temp_guard, cancel, tx, ctx);
+        });
+    }
+
+    fn create_dicom_locator(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: Option<usize>,
+        ii: Option<usize>,
+        ctx: &egui::Context,
+    ) {
+        use crate::config::Connection;
+
+        let study = &self.patients[pi].studies[si];
+        let study_uid = study.study_instance_uid.clone();
+
+        let nav_path = match (ri, ii) {
+            (Some(ri), Some(ii)) => {
+                let series = &study.series[ri];
+                let sop_uid = &series.instances[ii].sop_instance_uid;
+                format!("/study/{}/series/{}/instance/{}", study_uid, series.series_instance_uid, sop_uid)
+            }
+            (Some(ri), None) => {
+                format!("/study/{}/series/{}", study_uid, study.series[ri].series_instance_uid)
+            }
+            _ => format!("/study/{}", study_uid),
+        };
+
+        let current = self.address_bar.current.clone();
+        let conn = self.address_bar.history.iter().find(|c| c.address() == current.as_str());
+
+        let locator = match conn {
+            Some(Connection::Dimse(cfg)) => {
+                let scheme = if cfg.use_tls { "dimses" } else { "dimse" };
+                format!("{}://{}{}", scheme, cfg.address, nav_path)
+            }
+            Some(Connection::DicomWeb(cfg)) => {
+                format!("{}{}", cfg.address.trim_end_matches('/'), nav_path)
+            }
+            Some(Connection::Fhir(cfg)) => {
+                format!("{}{}", cfg.address.trim_end_matches('/'), nav_path)
+            }
+            Some(Connection::FileSystem(cfg)) => {
+                format!("dicomfile://{}{}", cfg.address.trim_end_matches('/'), nav_path)
+            }
+            None => format!("{}{}", current.trim_end_matches('/'), nav_path),
+        };
+
+        ctx.copy_text(locator.clone());
+        self.status = format!("Copied DicomLocator: {}", locator);
+    }
+
+    fn create_file_locator(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        let study = &self.patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+
+        let Some(backend) = self.backend.as_ref() else { return; };
+
+        match backend.get_instance(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        ) {
+            Ok(path) => {
+                let locator = format!("file://{}", path.display());
+                ctx.copy_text(locator.clone());
+                self.status = format!("Copied FileLocator: {}", locator);
+            }
+            Err(e) => {
+                self.status = format!("Failed to get file path: {e}");
             }
         }
     }
 
     /// Open (or focus) an RTSTRUCT MPR viewer tab, spawn the loading thread,
     /// and return the tab index so callers can attach additional overlays.
+    #[allow(clippy::too_many_arguments)]
     fn open_rtstruct_viewer(
         &mut self,
         ui: &mut egui::Ui,
@@ -559,18 +1121,14 @@ impl DicomBrowserApp {
         }
 
         let patient = &self.patients[pi];
-        let mut viewer = MprViewer::new(128.0, 256.0);
-        viewer.patient_name = patient.patient_name.clone();
-        viewer.patient_id   = patient.patient_id.clone();
-        viewer.birth_date   = patient.birth_date.clone();
-        viewer.sex          = patient.sex.clone();
+        let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "RTSTRUCT".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
-                viewer,
+                viewer: Box::new(viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,
@@ -617,18 +1175,14 @@ impl DicomBrowserApp {
         }
 
         let patient = &self.patients[pi];
-        let mut viewer = MprViewer::new(0.0, 1.0);
-        viewer.patient_name = patient.patient_name.clone();
-        viewer.patient_id   = patient.patient_id.clone();
-        viewer.birth_date   = patient.birth_date.clone();
-        viewer.sex          = patient.sex.clone();
+        let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "RTDOSE".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
-                viewer,
+                viewer: Box::new(viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,
@@ -645,6 +1199,51 @@ impl DicomBrowserApp {
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
             load_dose_as_primary(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
+    /// Open (or focus) an in-pane DoseReference Viewer tab for an RT Plan and
+    /// spawn the background parse. Returns the tab index.
+    pub(super) fn open_dose_ref_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "Dose Ref".to_owned(),
+            content: TabContent::DoseReference {
+                sop_uid: sop_uid.clone(),
+                viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            super::rtplan_worker::load_dose_ref_overview(
+                backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx,
+            );
         });
 
         tab_idx
@@ -676,6 +1275,61 @@ impl DicomBrowserApp {
                 ctx,
             );
         });
+    }
+
+    fn set_loaded_instances(&mut self, tab_idx: usize, instances: Vec<LoadedInstanceRef>) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                viewer.loaded_instances = instances;
+            }
+        }
+    }
+
+    /// Derive the plan/date display info from the RT bundle that contains the
+    /// given plan, dose, or struct SOP UID, and store it on the viewer.
+    fn set_rt_bundle_display_info(
+        &mut self,
+        tab_idx: usize,
+        plan_sop_uid: Option<&str>,
+        dose_sop_uid: Option<&str>,
+        ss_sop_uid: Option<&str>,
+    ) {
+        let Some(state) = self.rt_bundle_state.as_ref() else { return; };
+
+        let bundle = state.bundles.iter().find(|b| {
+            plan_sop_uid .map_or(false, |u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
+            || dose_sop_uid.map_or(false, |u| b.doses.iter().any(|d| d.sop_uid == u))
+            || ss_sop_uid  .map_or(false, |u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
+        });
+        let Some(bundle) = bundle else { return; };
+
+        let info = if let Some(plan) = &bundle.plan {
+            RtBundleDisplayInfo {
+                label: plan.plan_label.clone(),
+                date:  plan.plan_date.clone(),
+                time:  plan.plan_time.clone(),
+            }
+        } else if let Some(ss) = &bundle.structure_set {
+            RtBundleDisplayInfo {
+                label: ss.ss_label.clone(),
+                date:  ss.ss_date.clone(),
+                time:  ss.ss_time.clone(),
+            }
+        } else if let Some(dose) = bundle.doses.first() {
+            RtBundleDisplayInfo {
+                label: dose.dose_comment.clone(),
+                date:  String::new(),
+                time:  String::new(),
+            }
+        } else {
+            return;
+        };
+
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                viewer.rt_bundle_info = Some(info);
+            }
+        }
     }
 
     pub(super) fn find_instance_indices_by_selection(
@@ -782,7 +1436,7 @@ impl DicomBrowserApp {
                     path: std::path::PathBuf::new(),
                     diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
                     specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
-                    viewer: AttributeEditorDialog::default(),
+                    viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
             });
@@ -901,17 +1555,13 @@ impl DicomBrowserApp {
         }
 
         let tab_idx = self.instance_tabs.len();
-        let mut mpr_viewer = MprViewer::new(128.0, 256.0);
-        mpr_viewer.patient_name = patient.patient_name.clone();
-        mpr_viewer.patient_id = patient.patient_id.clone();
-        mpr_viewer.birth_date = patient.birth_date.clone();
-        mpr_viewer.sex = patient.sex.clone();
+        let mpr_viewer = MprViewer::new(patient_info_of(patient));
 
         self.instance_tabs.push(ViewerTab {
             label: "REG".to_owned(),
             content: TabContent::Mpr {
                 series_uid: series_uid.clone(),
-                viewer: mpr_viewer,
+                viewer: Box::new(mpr_viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,

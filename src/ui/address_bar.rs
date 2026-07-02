@@ -3,9 +3,10 @@ use std::path::Path;
 use egui::{ComboBox, RichText, Ui};
 
 use crate::backend::{AddressKind, classify_address, default_connection_for_address};
-use crate::config::Connection;
+use crate::config::{Connection, SendDestination};
 use crate::ui::connection_settings_dialog::ConnectionSettingsDialog;
 
+#[derive(Default)]
 pub struct AddressBar {
     pub current: String,
     pub history: Vec<Connection>,
@@ -16,18 +17,6 @@ pub struct AddressBar {
     settings_dialog: ConnectionSettingsDialog,
 }
 
-impl Default for AddressBar {
-    fn default() -> Self {
-        Self {
-            current: String::new(),
-            history: Vec::new(),
-            editing: String::new(),
-            search: String::new(),
-            settings_changed: false,
-            settings_dialog: ConnectionSettingsDialog::default(),
-        }
-    }
-}
 
 impl AddressBar {
     pub fn from_history(history: Vec<Connection>, last_address: String) -> Self {
@@ -67,10 +56,11 @@ impl AddressBar {
     }
 
     /// Returns `true` when the user confirms a connection.
-    pub fn show(&mut self, ui: &mut Ui) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, send_destinations: &mut Vec<SendDestination>) -> bool {
         self.settings_changed = false;
         let mut confirmed = false;
         let tls_state = self.current_tls_state();
+        let jwt_active = self.current_jwt_state();
 
         ui.horizontal(|ui| {
 
@@ -100,6 +90,10 @@ impl AddressBar {
                 };
                 let hover = format!("{} TLS is {}", label, state_text);
                 ui.label(RichText::new(icon)).on_hover_text(hover);
+            }
+
+            if jwt_active {
+                ui.label(RichText::new("🪪")).on_hover_text("JWT authentication enabled");
             }
 
             // History dropdown
@@ -162,19 +156,27 @@ impl AddressBar {
 
         if confirmed && !self.editing.is_empty() {
             self.current = self.editing.clone();
-            if should_persist_in_server_history(&self.current)
-                && !self.history.iter().any(|c| c.address() == self.current)
-            {
-                self.history.insert(0, default_connection_for_address(&self.current));
-                self.history.truncate(20);
-            }
         }
 
-        if self.settings_dialog.show(ui.ctx(), &mut self.history) {
+        if self.settings_dialog.show(ui.ctx(), &mut self.history, send_destinations) {
             self.settings_changed = true;
         }
 
         confirmed
+    }
+
+    fn current_jwt_state(&self) -> bool {
+        self.history.iter().find_map(|conn| {
+            if conn.address() != self.editing {
+                return None;
+            }
+            match conn {
+                Connection::Dimse(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
+                Connection::DicomWeb(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
+                Connection::Fhir(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
+                _ => None,
+            }
+        }).unwrap_or(false)
     }
 
     fn current_tls_state(&self) -> Option<(bool, &'static str)> {
@@ -206,6 +208,15 @@ impl AddressBar {
                         None
                     }
                 }
+                Connection::Fhir(cfg) => {
+                    if cfg.address.starts_with("https://") {
+                        Some((true, "FHIR"))
+                    } else if cfg.address.starts_with("http://") {
+                        Some((false, "FHIR"))
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             }
         })
@@ -218,5 +229,19 @@ fn should_persist_in_server_history(address: &str) -> bool {
     }
 
     let path = Path::new(address);
-    !path.is_file()
+    if path.is_file() {
+        return false;
+    }
+
+    // Skip ephemeral temp dirs created by zip extraction.
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("dicom-browser-zip-"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    true
 }

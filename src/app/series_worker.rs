@@ -1,3 +1,4 @@
+use log::error;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self};
 
@@ -20,6 +21,12 @@ pub(super) struct InstanceResult {
     pub spacing_mm: Option<(f32, f32, f32)>,
     /// ImageOrientationPatient (0020,0037): six direction cosines.
     pub iop: Option<[f32; 6]>,
+    /// DICOM Modality (0008,0060), uppercased — `"CT"`, `"MR"`, `"PT"`, etc.
+    pub modality: Option<String>,
+    /// SOPInstanceUID (0008,0018).
+    pub sop_uid: String,
+    /// SOPClassUID (0008,0016).
+    pub sop_class_uid: String,
 }
 
 /// Decode all frames from an in-memory DICOM object.
@@ -195,7 +202,37 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .map(|v| v as f32)
         .unwrap_or(slice_thickness);
 
-    Ok(InstanceResult { instance_number, frames, window, spacing_mm: Some((dz, row_spacing, col_spacing)), iop })
+    let modality = obj
+        .element_opt(Tag(0x0008, 0x0060))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
+        .filter(|s| !s.is_empty());
+
+    let sop_uid = obj
+        .element_opt(Tag(0x0008, 0x0018))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+        .unwrap_or_default();
+
+    let sop_class_uid = obj
+        .element_opt(Tag(0x0008, 0x0016))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+        .unwrap_or_default();
+
+    Ok(InstanceResult {
+        instance_number,
+        frames,
+        window,
+        spacing_mm: Some((dz, row_spacing, col_spacing)),
+        iop,
+        modality,
+        sop_uid,
+        sop_class_uid,
+    })
 }
 
 /// Retrieve and decode all frames of a series using a single C-GET association,
@@ -243,6 +280,8 @@ pub(super) fn decode_series_frames(
     drop(result_tx);
 
     // ── Spawn retrieval thread ───────────────────────────────────────────────
+    let study_uid_for_ref  = study_uid.clone();
+    let series_uid_for_ref = series_uid.clone();
     {
         let backend_r = Arc::clone(&backend);
         std::thread::spawn(move || {
@@ -251,7 +290,7 @@ pub(super) fn decode_series_frames(
                     let _ = obj_tx.send(obj);
                 })
             {
-                eprintln!("Series retrieval error: {e}");
+                error!("Series retrieval error: {e}");
             }
         });
     }
@@ -260,11 +299,13 @@ pub(super) fn decode_series_frames(
     let mut wl_sent = false;
     let mut spacing_sent = false;
     let mut iop_sent = false;
+    let mut modality_sent = false;
+    let mut native_ref_sent = false;
     let mut retrieved = 0usize;
 
     for result in result_rx {
         match result {
-            Ok(InstanceResult { instance_number, frames, window, spacing_mm, iop }) => {
+            Ok(InstanceResult { instance_number, frames, window, spacing_mm, iop, modality, sop_uid, sop_class_uid }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_idx,
@@ -274,6 +315,18 @@ pub(super) fn decode_series_frames(
 
                 // Use actual InstanceNumber as the sort key; negatives are treated as 0.
                 let instance_order = instance_number.max(0) as usize;
+
+                if !native_ref_sent && !sop_uid.is_empty() {
+                    let _ = tx.send(TaskResult::SeriesViewerNativeRef {
+                        tab_idx,
+                        study_uid:     study_uid_for_ref.clone(),
+                        series_uid:    series_uid_for_ref.clone(),
+                        sop_uid:       sop_uid.clone(),
+                        sop_class_uid: sop_class_uid.clone(),
+                        modality:      modality.clone().unwrap_or_default(),
+                    });
+                    native_ref_sent = true;
+                }
 
                 for (frame_idx, frame) in frames.into_iter().enumerate() {
                     if !wl_sent {
@@ -296,11 +349,21 @@ pub(super) fn decode_series_frames(
                         }
                         iop_sent = true;
                     }
+                    if !modality_sent {
+                        if let Some(m) = modality.clone() {
+                            let _ = tx.send(TaskResult::SeriesViewerModality {
+                                tab_idx,
+                                modality: m,
+                            });
+                        }
+                        modality_sent = true;
+                    }
                     let _ = tx.send(TaskResult::SeriesViewerFrame {
                         tab_idx,
                         instance_order,
                         frame_in_instance: frame_idx,
                         frame,
+                        sop_uid: sop_uid.clone(),
                     });
                 }
                 ctx.request_repaint();

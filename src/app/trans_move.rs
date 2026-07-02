@@ -4,11 +4,13 @@ use dicom_object::open_file as dicom_open_file;
 use crate::backend::{resolve_address, DicomBackend};
 use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::config::Connection;
 use crate::ui::trans_move_dialog::{
     spawn_trans_move_worker, LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance,
     TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveRequest,
+    TransMoveTransport,
 };
 
 use super::DicomBrowserApp;
@@ -232,19 +234,25 @@ impl DicomBrowserApp {
         ))
     }
 
-    /// Called when the user presses Trans-Move in the dialog.
+    /// Called when the user presses Send in the dialog.
     pub(super) fn start_trans_move(&mut self, req: TransMoveRequest, ctx: &egui::Context) {
-        let resolved = resolve_address(
-            &req.target_address,
-            &self.address_bar.history,
-        );
-        let target: Arc<dyn DicomBackend> = match resolved.connection {
-            Connection::Dimse(cfg) => Arc::new(DimseBackend::new(cfg)),
-            Connection::DicomWeb(cfg) => Arc::new(DicomwebBackend::new(cfg)),
-            Connection::FileSystem(cfg) => {
-                let db = crate::config::config_dir().join("filesystem_cache.db");
-                Arc::new(FilesystemBackend::new(cfg, db))
+        // For Direct mode, resolve and build a target backend.
+        // For push modes, no target backend is needed.
+        let target: Option<Arc<dyn DicomBackend>> = match &req.transport {
+            TransMoveTransport::Direct => {
+                let resolved = resolve_address(&req.target_address, &self.address_bar.history);
+                let backend: Arc<dyn DicomBackend> = match resolved.connection {
+                    Connection::Dimse(cfg) => Arc::new(DimseBackend::new(cfg)),
+                    Connection::DicomWeb(cfg) => Arc::new(DicomwebBackend::new(cfg)),
+                    Connection::Fhir(cfg) => Arc::new(FhirBackend::new(cfg)),
+                    Connection::FileSystem(cfg) => {
+                        let db = crate::config::config_dir().join("filesystem_cache.db");
+                        Arc::new(FilesystemBackend::new(cfg, db))
+                    }
+                };
+                Some(backend)
             }
+            TransMoveTransport::CMovePush { .. } | TransMoveTransport::SendRsPush { .. } => None,
         };
 
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -256,11 +264,12 @@ impl DicomBrowserApp {
             req.source,
             target,
             req.spec,
+            req.transport,
             cancel,
             tx,
             ctx.clone(),
         );
 
-        self.status = "Trans-Move started.".to_owned();
+        self.status = "Transfer started.".to_owned();
     }
 }

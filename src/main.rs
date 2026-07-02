@@ -3,7 +3,9 @@
 mod app;
 mod backend;
 pub mod config;
+pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
+mod logging;
 mod single_instance;
 mod ui;
 pub mod model;
@@ -69,14 +71,18 @@ fn main() -> eframe::Result<()> {
                 .map(|(left, right)| vec![PathBuf::from(left), PathBuf::from(right)])
         });
 
-    let mut ipc_rx = None;
-    let mut single_instance_guard = None;
+    #[allow(unused_mut)]
+    let mut ipc_rx: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>> = None;
+    #[allow(unused_mut)]
+    let mut single_instance_guard: Option<single_instance::SingleInstanceGuard> = None;
     match single_instance::initialize(startup_paths.as_deref()) {
+        #[cfg(windows)]
         Ok(single_instance::StartupMode::Primary(primary)) => {
             let (guard, receiver) = primary.into_parts();
             single_instance_guard = Some(guard);
             ipc_rx = Some(receiver);
         }
+        #[cfg(windows)]
         Ok(single_instance::StartupMode::SecondaryHandled) => {
             return Ok(());
         }
@@ -86,9 +92,11 @@ fn main() -> eframe::Result<()> {
                 single_instance::show_handoff_error(&message);
                 return Ok(());
             }
-            eprintln!("[APP] single-instance setup unavailable: {message}");
+            log::warn!("[APP] single-instance setup unavailable: {message}");
         }
     }
+    let _log_file = logging::init(config::AppSettings::load_or_default().log_level);
+
     let _single_instance_guard = single_instance_guard;
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon/dicom_browser_logo.png"))
@@ -97,10 +105,14 @@ fn main() -> eframe::Result<()> {
     // Default: full browser
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("DICOM Browser")
+            .with_title("DICOM Browser - NOT for Clinical Use")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_icon(icon),
+            .with_icon(icon)
+            .with_app_id("dicom-browser"),
+        // The 3D info pane uses wgpu directly via egui_wgpu paint callbacks
+        // (depth-tested mesh rendering); the rest of the app is renderer-agnostic.
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
 
@@ -109,6 +121,9 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            cc.egui_ctx
+                .set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
             if let Some(path) = startup_single_file.as_deref() {
                 Ok(Box::new(app::DicomBrowserApp::new_with_options(
                     cc,
@@ -117,6 +132,7 @@ fn main() -> eframe::Result<()> {
                     ipc_rx,
                     Some(path),
                     None,
+                    true,
                 )))
             } else if let Some((left, right)) = startup_diff_files.as_ref() {
                 let mut app = app::DicomBrowserApp::new_with_options(
@@ -126,6 +142,7 @@ fn main() -> eframe::Result<()> {
                     ipc_rx,
                     None,
                     None,
+                    true,
                 );
                 app.open_startup_local_diff_files(left.clone().into(), right.clone().into());
                 Ok(Box::new(app))
@@ -137,6 +154,7 @@ fn main() -> eframe::Result<()> {
                     ipc_rx,
                     None,
                     startup_input.as_deref(),
+                    true,
                 )))
             } else {
                 Ok(Box::new(app::DicomBrowserApp::new(cc, ipc_rx)))

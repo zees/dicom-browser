@@ -1,0 +1,451 @@
+use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+
+use super::MprViewer;
+use super::types::{InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags};
+
+// Submodule declarations
+mod patient_info;
+mod dvh_pane;
+mod dose_wash;
+mod registration;
+mod roi_table;
+mod geometry_pane;
+mod mlc_pane;
+mod bev_pane;
+mod three_d_pane;
+
+// Re-export submodule functions used by this mod
+use patient_info::{show_patient_summary, show_loaded_instances, show_cursor_coordinates};
+use dvh_pane::render_dvh;
+use dose_wash::render_dose_wash;
+use registration::render_registration_overlay;
+use roi_table::{render_roi_table, render_roi_table_compact};
+use geometry_pane::{render_geometry, render_geometry_compact};
+use mlc_pane::{show_mlc_beam_selector, render_mlc_view};
+use bev_pane::{show_bev_meta_controls, render_bev_dummy};
+use three_d_pane::{show_threed_meta_controls, render_three_d};
+
+// Color constants — accessible from child modules via super::
+pub(self) const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
+pub(self) const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
+pub(self) const TEXT_MUTED: Color32 = Color32::from_rgb(170, 170, 170);
+pub(self) const TAB_ACTIVE_FILL: Color32 = Color32::from_rgb(54, 92, 138);
+pub(self) const TAB_IDLE_FILL: Color32 = Color32::from_rgb(36, 36, 36);
+pub(self) const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
+
+type RenderFn = fn(
+    &mut MprViewer,
+    &mut Ui,
+    Option<(usize, usize, usize)>,
+    (f32, f32, f32),
+    &mut PaneDirtyFlags,
+);
+
+#[derive(Clone, Copy, PartialEq)]
+enum PaneCategory {
+    /// Renders in the 4th quadrant; mutually exclusive with other View panes.
+    View,
+    /// Renders in the sidebar Meta Information section; mutually exclusive
+    /// with other Meta panes but independent of the active View pane.
+    Meta,
+}
+
+struct InfoPanePlugin {
+    kind: InfoPaneKind,
+    label: &'static str,
+    category: PaneCategory,
+    is_visible: fn(&MprViewer) -> bool,
+    render: RenderFn,
+}
+
+const INFO_PANES: &[InfoPanePlugin] = &[
+    InfoPanePlugin {
+        kind: InfoPaneKind::ThreeD,
+        label: "3D",
+        category: PaneCategory::View,
+        is_visible: |viewer| viewer.volume.is_some(),
+        render: render_three_d,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::MlcView,
+        label: "MLC",
+        category: PaneCategory::View,
+        is_visible: |viewer| viewer.rt_plan.is_some(),
+        render: render_mlc_view,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::Dvh,
+        label: "DVH",
+        category: PaneCategory::View,
+        is_visible: |viewer| !viewer.structures.is_empty() && !viewer.overlays.is_empty(),
+        render: render_dvh,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::RoiTable,
+        label: "ROIs",
+        category: PaneCategory::Meta,
+        is_visible: |viewer| !viewer.structures.is_empty(),
+        render: render_roi_table,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::DoseWash,
+        label: "Dose",
+        category: PaneCategory::Meta,
+        is_visible: |viewer| !viewer.overlays.is_empty(),
+        render: render_dose_wash,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::Markers,
+        label: "Geometry",
+        category: PaneCategory::Meta,
+        is_visible: |_viewer| true,
+        render: render_geometry,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::Registration,
+        label: "Overlay",
+        category: PaneCategory::View,
+        is_visible: |viewer| viewer.reg_secondary.is_some(),
+        render: render_registration_overlay,
+    },
+    InfoPanePlugin {
+        kind: InfoPaneKind::Bev,
+        label: "BEV",
+        category: PaneCategory::View,
+        is_visible: |viewer| viewer.rt_plan.is_some(),
+        render: render_bev_dummy,
+    },
+];
+
+pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
+    // ── View pane: must stay a visible View pane ─────────────────────────────
+    let view_plugin = plugin_for(viewer.active_info_pane);
+    let view_valid = view_plugin.category == PaneCategory::View
+        && (view_plugin.is_visible)(viewer);
+    if !view_valid {
+        if let Some(p) = INFO_PANES
+            .iter()
+            .filter(|p| p.category == PaneCategory::View)
+            .find(|p| (p.is_visible)(viewer))
+        {
+            viewer.active_info_pane = p.kind;
+        }
+        if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
+            && !pane_supports_maximize(viewer.active_info_pane)
+        {
+            viewer.maximized_quadrant = None;
+        }
+    }
+
+    // ── Meta pane: deactivate if it is no longer visible ─────────────────────
+    if let Some(meta_kind) = viewer.active_meta_pane {
+        if !(plugin_for(meta_kind).is_visible)(viewer) {
+            viewer.active_meta_pane = None;
+        }
+    }
+}
+
+pub(super) fn show_info_sidebar(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    dirty: &mut PaneDirtyFlags,
+) {
+    ensure_active_info_pane(viewer);
+
+    ui.vertical(|ui| {
+        ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
+
+        ui.label(RichText::new("Patient").strong().color(TEXT_PRIMARY));
+        ui.add_space(4.0);
+        show_patient_summary(viewer, ui);
+
+        if !viewer.loaded_instances.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Loaded Instances").strong().color(TEXT_PRIMARY));
+            ui.add_space(4.0);
+            show_loaded_instances(viewer, ui);
+        }
+
+        ui.separator();
+        ui.label(RichText::new("Center").strong().color(TEXT_PRIMARY));
+        ui.add_space(4.0);
+        show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
+
+        ui.separator();
+        ui.label(RichText::new("View Panes").strong().color(TEXT_PRIMARY));
+        ui.add_space(4.0);
+        show_view_pane_buttons(viewer, ui);
+
+        ui.separator();
+        ui.label(RichText::new("Meta Information").strong().color(TEXT_PRIMARY));
+        ui.add_space(4.0);
+        show_meta_info_section(viewer, ui, vol_dims, spacing, dirty);
+
+        ui.style_mut().visuals.override_text_color = None;
+    });
+}
+
+fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
+    let visible_view_plugins: Vec<&'static InfoPanePlugin> = INFO_PANES
+        .iter()
+        .filter(|p| p.category == PaneCategory::View && (p.is_visible)(viewer))
+        .collect();
+
+    let btn_w = ((ui.available_width() - 4.0) / 2.0).max(1.0);
+
+    egui::Grid::new("view_pane_buttons")
+        .num_columns(2)
+        .spacing([4.0, 4.0])
+        .show(ui, |ui| {
+            for (i, plugin) in visible_view_plugins.iter().enumerate() {
+                let selected = viewer.active_info_pane == plugin.kind;
+                let label = RichText::new(pane_button_label(plugin, viewer))
+                    .size(12.0)
+                    .color(TEXT_PRIMARY);
+                let button = egui::Button::new(label)
+                    .fill(if selected { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+                    .stroke(egui::Stroke::new(1.0, TAB_STROKE));
+                if ui.add_sized([btn_w, 22.0], button).clicked() {
+                    viewer.active_info_pane = plugin.kind;
+                    if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
+                        && !pane_supports_maximize(plugin.kind)
+                    {
+                        viewer.maximized_quadrant = None;
+                    }
+                }
+                if (i + 1) % 2 == 0 {
+                    ui.end_row();
+                }
+            }
+            if visible_view_plugins.len() % 2 != 0 {
+                ui.label("");
+                ui.end_row();
+            }
+        });
+}
+
+fn show_meta_info_section(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    dirty: &mut PaneDirtyFlags,
+) {
+    // Context-sensitive controls for the active View pane.
+    if viewer.active_info_pane == InfoPaneKind::ThreeD {
+        show_threed_meta_controls(viewer, ui);
+        ui.add_space(6.0);
+    }
+    if viewer.active_info_pane == InfoPaneKind::MlcView {
+        show_mlc_beam_selector(viewer, ui);
+        ui.add_space(6.0);
+    }
+    if viewer.active_info_pane == InfoPaneKind::Bev {
+        show_bev_meta_controls(viewer, ui);
+        ui.add_space(6.0);
+    }
+
+    // Toggle buttons for visible Meta panes — mutually exclusive.
+    let visible_meta: Vec<&'static InfoPanePlugin> = INFO_PANES
+        .iter()
+        .filter(|p| p.category == PaneCategory::Meta && (p.is_visible)(viewer))
+        .collect();
+
+    if visible_meta.is_empty() {
+        if viewer.active_info_pane != InfoPaneKind::ThreeD {
+            ui.label(
+                RichText::new("No meta data available.")
+                    .small()
+                    .italics()
+                    .color(TEXT_MUTED),
+            );
+        }
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        for plugin in &visible_meta {
+            let active = viewer.active_meta_pane == Some(plugin.kind);
+            let label = RichText::new(pane_button_label(plugin, viewer))
+                .size(12.0)
+                .color(TEXT_PRIMARY);
+            let btn = egui::Button::new(label)
+                .fill(if active { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+                .stroke(egui::Stroke::new(1.0, TAB_STROKE));
+            if ui.add(btn).clicked() {
+                viewer.active_meta_pane = if active { None } else { Some(plugin.kind) };
+            }
+        }
+    });
+
+    // Content for the active meta pane.
+    let Some(meta_kind) = viewer.active_meta_pane else {
+        return;
+    };
+    let Some(meta_plugin) = visible_meta.iter().find(|p| p.kind == meta_kind) else {
+        return;
+    };
+
+    ui.add_space(4.0);
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt(("meta_pane_content", meta_plugin.label))
+        .max_height(240.0)
+        .show(ui, |ui| {
+            match meta_kind {
+                InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, dirty),
+                InfoPaneKind::Markers  => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
+                _                      => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
+            }
+        });
+}
+
+pub(super) fn show_info_content(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    dirty: &mut PaneDirtyFlags,
+) {
+    ensure_active_info_pane(viewer);
+
+    let plugin = plugin_for(viewer.active_info_pane);
+    // Capture the full pane rect before render funcs allocate from it — the
+    // maximize/restore button anchors to this rect's top-right.
+    let outer_rect = ui.available_rect_before_wrap();
+
+    // Views that manage their own input (scroll/drag) fill the entire content
+    // area — skip the header and scroll wrapper so nothing intercepts their events.
+    if viewer.active_info_pane == InfoPaneKind::MlcView
+        || viewer.active_info_pane == InfoPaneKind::ThreeD
+        || viewer.active_info_pane == InfoPaneKind::Bev
+    {
+        (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+    } else {
+        ui.vertical(|ui| {
+            ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(plugin.label).strong().color(TEXT_PRIMARY));
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt(("mpr_info_content", plugin.label))
+                .show(ui, |ui| {
+                    (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+                });
+            ui.style_mut().visuals.override_text_color = None;
+        });
+    }
+
+    // Draw the maximize/restore button last so it overlays the pane content
+    // (the 3D pane paints a wgpu callback; the button is regular egui shapes
+    // and paints in insertion order, i.e. on top).
+    if viewer.active_info_pane == InfoPaneKind::Dvh {
+        draw_dvh_sort_button(viewer, ui, outer_rect);
+    }
+    draw_maximize_button(viewer, ui, outer_rect);
+}
+
+fn pane_supports_maximize(kind: InfoPaneKind) -> bool {
+    matches!(
+        kind,
+        InfoPaneKind::ThreeD | InfoPaneKind::Dvh | InfoPaneKind::MlcView,
+    )
+}
+
+fn draw_dvh_sort_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {
+    const BTN_H: f32 = 22.0;
+    const BTN_W: f32 = 36.0;
+    const BTN_PAD: f32 = 6.0;
+    const BTN_GAP: f32 = 4.0;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(
+            outer_rect.max.x - BTN_H - BTN_PAD - BTN_GAP - BTN_W,
+            outer_rect.min.y + BTN_PAD,
+        ),
+        Vec2::new(BTN_W, BTN_H),
+    );
+    let (label, tooltip) = if viewer.dvh_sort_alphabetical {
+        ("Vol", "Sort by volume at cursor (largest first)")
+    } else {
+        ("A-Z", "Sort alphabetically by name")
+    };
+    let response = ui.put(
+        btn_rect,
+        egui::Button::new(RichText::new(label).size(10.0).color(TEXT_PRIMARY))
+            .fill(TAB_IDLE_FILL)
+            .stroke(Stroke::new(1.0, TAB_STROKE)),
+    );
+    if response.clicked() {
+        viewer.dvh_sort_alphabetical = !viewer.dvh_sort_alphabetical;
+    }
+    response.on_hover_text(tooltip);
+}
+
+fn draw_maximize_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {
+    let info_maximized = viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane);
+    // Show the button when the active pane supports maximize, or when the
+    // info pane is already maximized (so the user always has a way to restore).
+    if !pane_supports_maximize(viewer.active_info_pane) && !info_maximized {
+        return;
+    }
+
+    const BTN_SIZE: f32 = 22.0;
+    const BTN_PAD: f32 = 6.0;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(
+            outer_rect.max.x - BTN_SIZE - BTN_PAD,
+            outer_rect.min.y + BTN_PAD,
+        ),
+        Vec2::splat(BTN_SIZE),
+    );
+    let (label, tooltip) = if info_maximized {
+        ("⊟", "Restore the four-quadrant layout")
+    } else {
+        ("⛶", "Maximize this pane to cover all four viewports")
+    };
+    let response = ui.put(
+        btn_rect,
+        egui::Button::new(RichText::new(label).size(14.0).color(TEXT_PRIMARY))
+            .fill(TAB_IDLE_FILL)
+            .stroke(Stroke::new(1.0, TAB_STROKE)),
+    );
+    let clicked = response.clicked();
+    let hovered = response.hovered();
+    if clicked || hovered {
+        log::debug!(
+            "[layout] info-pane button: hovered={hovered} clicked={clicked} active_pane={:?}",
+            viewer.active_info_pane,
+        );
+    }
+    if clicked {
+        viewer.maximized_quadrant = if info_maximized {
+            None
+        } else {
+            Some(MaximizedQuadrant::InfoPane)
+        };
+    }
+    response.on_hover_text(tooltip);
+}
+
+fn plugin_for(kind: InfoPaneKind) -> &'static InfoPanePlugin {
+    INFO_PANES
+        .iter()
+        .find(|plugin| plugin.kind == kind)
+        .unwrap_or(&INFO_PANES[0])
+}
+
+fn pane_button_label(plugin: &InfoPanePlugin, viewer: &MprViewer) -> String {
+    match plugin.kind {
+        InfoPaneKind::RoiTable => format!("{} ({})", plugin.label, viewer.structures.len()),
+        InfoPaneKind::Markers => {
+            let n = viewer.markers.len() + viewer.geometry_items.len();
+            if n > 0 { format!("{} ({n})", plugin.label) } else { plugin.label.to_owned() }
+        }
+        _ => plugin.label.to_owned(),
+    }
+}

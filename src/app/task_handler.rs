@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
-use crate::backend::references::{InstanceReferences, RefsLoadState};
+use crate::backend::references::RefsLoadState;
 use crate::model::RtBundlePhase;
 use crate::ui::diff_viewer::DicomDiffViewer;
+use crate::ui::mpr_viewer::LoadedInstanceRef;
 
 use super::DicomBrowserApp;
 use super::series_worker::decode_series_frames;
 use super::types::{TabContent, TaskResult};
+
+fn patient_sort_key(value: &str) -> String {
+    value.trim().to_lowercase()
+}
 
 impl DicomBrowserApp {
     /// Drain the background task channel, release buffered frames, and finalize
@@ -41,7 +46,15 @@ impl DicomBrowserApp {
                     self.loading_patients = false;
                     self.patients_load_progress = None;
                     match result {
-                        Ok(patients) => {
+                        Ok(mut patients) => {
+                            patients.sort_by(|left, right| {
+                                patient_sort_key(&left.patient_name)
+                                    .cmp(&patient_sort_key(&right.patient_name))
+                                    .then_with(|| {
+                                        patient_sort_key(&left.patient_id)
+                                            .cmp(&patient_sort_key(&right.patient_id))
+                                    })
+                            });
                             self.patients = patients;
                             self.tree_state = crate::ui::tree_view::TreeViewState::from_patients(&self.patients);
                             self.selection = crate::ui::tree_view::TreeSelection::default();
@@ -200,11 +213,12 @@ impl DicomBrowserApp {
                     instance_order,
                     frame_in_instance,
                     frame,
+                    sop_uid,
                 } => {
                     // Buffer — released in batches below so the progress bar
                     // advances across multiple repaints.
                     self.frame_inbox
-                        .push_back((tab_idx, instance_order, frame_in_instance, frame));
+                        .push_back((tab_idx, instance_order, frame_in_instance, frame, sop_uid));
                 }
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
@@ -224,14 +238,40 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.spacing_mm = Some(spacing_mm);
+                            viewer.pending.spacing_mm = Some(spacing_mm);
                         }
                     }
                 }
                 TaskResult::SeriesViewerIop { tab_idx, iop } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.iop = Some(iop);
+                            viewer.pending.iop = Some(iop);
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerModality { tab_idx, modality } => {
+                    // Stage the modality so the streaming-build thread can
+                    // attach it to the finished ImageVolume. The viewer reads
+                    // modality back out of the volume in apply_volume.
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.pending.modality = Some(modality);
+                        }
+                    }
+                }
+                TaskResult::SeriesViewerNativeRef { tab_idx, study_uid, series_uid, sop_uid, sop_class_uid, modality } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            if viewer.native_instance_ref.is_none() {
+                                viewer.native_instance_ref = Some(LoadedInstanceRef {
+                                    label:         modality.clone(),
+                                    modality,
+                                    study_uid,
+                                    series_uid,
+                                    sop_uid,
+                                    sop_class_uid,
+                                });
+                            }
                         }
                     }
                 }
@@ -251,33 +291,72 @@ impl DicomBrowserApp {
                         }
                     }
                 }
-                TaskResult::RtStructContoursReady { tab_idx, structures } => {
+                TaskResult::MprSliceSopUids { tab_idx, sop_uids } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            viewer.slice_sop_uids = sop_uids;
+                        }
+                    }
+                }
+                TaskResult::RtStructContoursReady { tab_idx, structures, ss_label } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            if !ss_label.is_empty() {
+                                tab.label = ss_label;
+                            }
                             viewer.set_structures(structures);
                         }
                     }
                 }
-                TaskResult::DoseOverlayReady { tab_idx, overlay } => {
+                TaskResult::DoseOverlayReady { tab_idx, overlay, dose_comment } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                            viewer.overlays.push(*overlay);
+                            if !dose_comment.is_empty() {
+                                tab.label = dose_comment;
+                            }
+                            viewer.push_overlay(*overlay);
                         }
                     }
                     self.status = "Dose overlay ready".to_owned();
                 }
+                TaskResult::RtTabLabel { tab_idx, label } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if !label.is_empty() {
+                            tab.label = label;
+                        }
+                    }
+                }
                 TaskResult::RtPlanReady { tab_idx, plan } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                            tab.label = plan.label.clone();
                             viewer.set_rt_plan(plan);
                         }
                     }
                     self.status = "RT plan ready".to_owned();
                 }
+                TaskResult::RtPlanForMlcDialog { plan } => {
+                    self.mlc_viewer_dialog = Some(
+                        crate::ui::mlc_view::MlcViewerDialog::new(plan),
+                    );
+                    self.status = "MLC viewer ready".to_owned();
+                }
+                TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                        if let TabContent::DoseReference { viewer, loading, .. } = &mut tab.content {
+                            if !overview.plan_label.is_empty() {
+                                tab.label = overview.plan_label.clone();
+                            }
+                            viewer.overview = Some(overview);
+                            *loading = false;
+                        }
+                    }
+                    self.status = "Dose references ready".to_owned();
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs
                         .entry(sop_uid)
-                        .or_insert_with(InstanceReferences::default);
+                        .or_default();
                     match result {
                         Ok((from, to)) => {
                             entry.from = from;
@@ -343,7 +422,8 @@ impl DicomBrowserApp {
                     self.status = message;
                     let _ = tab_idx;
                 }
-                TaskResult::DiffViewerReady { tab_idx, result } => {
+                TaskResult::DiffViewerReady { tab_idx, result: boxed_result } => {
+                    let result = *boxed_result;
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                         if let TabContent::Diff {
                             viewer,
@@ -400,6 +480,20 @@ impl DicomBrowserApp {
                     }
                     self.status = format!("RT data error: {message}");
                 }
+                TaskResult::ZipExtracted { temp_guard, zip_name } => {
+                    let dir_path = temp_guard.path.to_string_lossy().into_owned();
+                    self.address_bar.current = dir_path.clone();
+                    self.address_bar.editing = dir_path;
+                    self.address_bar.search.clear();
+                    self.status = format!("Extracted: {} — scanning…", zip_name);
+                    // connect_to_address() drops any previous zip guard; set the
+                    // new one afterwards so it outlives the background scan.
+                    self.connect_to_address();
+                    self.backend_zip_guard = Some(temp_guard);
+                }
+                TaskResult::ZipExtractFailed { error } => {
+                    self.status = format!("ZIP extraction failed: {error}");
+                }
             }
         }
         // Avoid rendering all streamed updates in one frame when producers are
@@ -413,10 +507,10 @@ impl DicomBrowserApp {
         // another repaint.
         const MAX_FRAMES_PER_REPAINT: usize = 4;
         for _ in 0..MAX_FRAMES_PER_REPAINT {
-            let Some((tab_idx, instance_order, frame_in_instance, frame)) = self.frame_inbox.pop_front() else { break };
+            let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) = self.frame_inbox.pop_front() else { break };
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
                 if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                    viewer.add_frame_with_order(frame, instance_order, frame_in_instance);
+                    viewer.add_frame_with_order(frame, instance_order, frame_in_instance, sop_uid);
                 }
             }
         }
@@ -424,95 +518,101 @@ impl DicomBrowserApp {
         // ── Finalize tabs whose Done arrived and whose inbox is now empty ─────
         let finalized: Vec<usize> = self.pending_done
             .iter()
-            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _)| *i != idx))
+            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _, _)| *i != idx))
             .copied()
             .collect();
         for tab_idx in finalized {
             self.pending_done.remove(&tab_idx);
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                match &mut tab.content {
-                    TabContent::Mpr { loading, viewer, .. } => {
-                        // Hand off the heavy build to a background thread so
-                        // the UI stays responsive (the spinner keeps animating).
-                        let (frames, order, spacing_mm, iop) = viewer.prepare_for_build();
-                        let tx  = self.task_tx.clone();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || {
-                            // Compute slice normal from IOP via cross product of
-                            // the row and column direction cosines.  Falls back
-                            // to (0,0,1) when IOP is absent.
-                            let normal: [f32; 3] = if let Some(o) = iop {
-                                let r = [o[0], o[1], o[2]];
-                                let c = [o[3], o[4], o[5]];
-                                [
-                                    r[1]*c[2] - r[2]*c[1],
-                                    r[2]*c[0] - r[0]*c[2],
-                                    r[0]*c[1] - r[1]*c[0],
-                                ]
-                            } else {
-                                [0.0, 0.0, 1.0]
-                            };
+                if let TabContent::Mpr { loading, viewer, .. } = &mut tab.content {
+                    // Hand off the heavy build to a background thread so
+                    // the UI stays responsive (the spinner keeps animating).
+                    let (frames, order, spacing_mm, iop, modality, sop_uids) = viewer.prepare_for_build();
+                    let tx  = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        // Compute slice normal from IOP via cross product of
+                        // the row and column direction cosines.  Falls back
+                        // to (0,0,1) when IOP is absent.
+                        let normal: [f32; 3] = if let Some(o) = iop {
+                            let r = [o[0], o[1], o[2]];
+                            let c = [o[3], o[4], o[5]];
+                            [
+                                r[1]*c[2] - r[2]*c[1],
+                                r[2]*c[0] - r[0]*c[2],
+                                r[0]*c[1] - r[1]*c[0],
+                            ]
+                        } else {
+                            [0.0, 0.0, 1.0]
+                        };
 
-                            // Sort by IPP · normal (ascending = inferior → superior).
-                            // Falls back to (instance_order, frame_in_instance) when
-                            // IPP is missing.
-                            let mut combined: Vec<_> = frames.into_iter().zip(order).collect();
-                            combined.sort_by(|(fa, oa), (fb, ob)| {
-                                use crate::model::RawFrame;
-                                let ta = match fa {
-                                    RawFrame::Gray { image_position: Some(p), .. } =>
-                                        Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
-                                    _ => None,
-                                };
-                                let tb = match fb {
-                                    RawFrame::Gray { image_position: Some(p), .. } =>
-                                        Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
-                                    _ => None,
-                                };
-                                match (ta, tb) {
-                                    (Some(a), Some(b)) =>
-                                        a.partial_cmp(&b).unwrap_or_else(|| oa.cmp(ob)),
-                                    _ => oa.cmp(ob),
-                                }
-                            });
-                            let sorted: Vec<_> = combined.into_iter().map(|(f, _)| f).collect();
-                            let total = sorted.len();
-                            // Extract origin IPP from the first spatially-sorted frame so the
-                            // primary volume's patient-coordinate math works for the REG overlay.
-                            let origin = sorted.first().and_then(|f| {
-                                if let crate::model::RawFrame::Gray { image_position: Some(p), .. } = f {
-                                    Some(*p)
-                                } else {
-                                    None
-                                }
-                            });
-                            // Report progress at most ~50 times to avoid flooding the channel.
-                            // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
-                            let step       = (total / 50).max(1);
-                            let tx_prog    = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
-                            let ctx_prog   = ctx.clone();
-                            let volume = crate::model::ImageVolume::build(
-                                &sorted,
-                                spacing_mm,
-                                origin,
-                                move |done| {
-                                    if done % step == 0 || done == total {
-                                        if let Ok(guard) = tx_prog.lock() {
-                                            let _ = guard.send(TaskResult::MprBuildProgress { tab_idx, done, total });
-                                        }
-                                        ctx_prog.request_repaint();
-                                    }
-                                },
-                            );
-                            if let Some(volume) = volume {
-                                let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
-                                ctx.request_repaint();
+                        // Sort by IPP · normal (ascending = inferior → superior).
+                        // Falls back to (instance_order, frame_in_instance) when
+                        // IPP is missing.  Carry sop_uids through the sort so
+                        // the final Vec aligns with volume Z indices.
+                        let mut combined: Vec<_> = frames.into_iter()
+                            .zip(order)
+                            .zip(sop_uids)
+                            .collect();
+                        combined.sort_by(|((fa, oa), _), ((fb, ob), _)| {
+                            use crate::model::RawFrame;
+                            let ta = match fa {
+                                RawFrame::Gray { image_position: Some(p), .. } =>
+                                    Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
+                                _ => None,
+                            };
+                            let tb = match fb {
+                                RawFrame::Gray { image_position: Some(p), .. } =>
+                                    Some(p[0]*normal[0] + p[1]*normal[1] + p[2]*normal[2]),
+                                _ => None,
+                            };
+                            match (ta, tb) {
+                                (Some(a), Some(b)) =>
+                                    a.partial_cmp(&b).unwrap_or_else(|| oa.cmp(ob)),
+                                _ => oa.cmp(ob),
                             }
                         });
-                        *loading = true; // stays loading until MprVolumeReady arrives
-                        self.status = "Building MPR volume…".to_owned();
-                    }
-                    _ => {}
+                        let sorted_sop_uids: Vec<String> =
+                            combined.iter().map(|(_, s)| s.clone()).collect();
+                        let sorted: Vec<_> = combined.into_iter().map(|((f, _), _)| f).collect();
+                        let total = sorted.len();
+                        // Extract origin IPP from the first spatially-sorted frame so the
+                        // primary volume's patient-coordinate math works for the REG overlay.
+                        let origin = sorted.first().and_then(|f| {
+                            if let crate::model::RawFrame::Gray { image_position: Some(p), .. } = f {
+                                Some(*p)
+                            } else {
+                                None
+                            }
+                        });
+                        // Report progress at most ~50 times to avoid flooding the channel.
+                        // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
+                        let step       = (total / 50).max(1);
+                        let tx_prog    = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
+                        let ctx_prog   = ctx.clone();
+                        let volume = crate::model::ImageVolume::build(
+                            &sorted,
+                            spacing_mm,
+                            origin,
+                            iop,
+                            modality,
+                            move |done| {
+                                if done % step == 0 || done == total {
+                                    if let Ok(guard) = tx_prog.lock() {
+                                        let _ = guard.send(TaskResult::MprBuildProgress { tab_idx, done, total });
+                                    }
+                                    ctx_prog.request_repaint();
+                                }
+                            },
+                        );
+                        if let Some(volume) = volume {
+                            let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                            let _ = tx.send(TaskResult::MprSliceSopUids { tab_idx, sop_uids: sorted_sop_uids });
+                            ctx.request_repaint();
+                        }
+                    });
+                    *loading = true; // stays loading until MprVolumeReady arrives
+                    self.status = "Building MPR volume…".to_owned();
                 }
             }
         }

@@ -118,7 +118,7 @@ impl DicomBrowserApp {
                 let (right_label, right_obj) = load_diff_source(&right, backend.as_ref())?;
                 Ok((left_label, left_obj, right_label, right_obj))
             })();
-            let _ = tx.send(TaskResult::DiffViewerReady { tab_idx, result });
+            let _ = tx.send(TaskResult::DiffViewerReady { tab_idx, result: Box::new(result) });
             ctx.request_repaint();
         });
 

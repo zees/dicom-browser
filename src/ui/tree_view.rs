@@ -114,6 +114,10 @@ pub enum TreeAction {
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
+    /// User selected "View MLC Leaves" on an RTPLAN instance.
+    ViewMlcLeaves { pi: usize, si: usize, ri: usize, ii: usize },
+    /// User selected "View Dose References" on an RTPLAN instance.
+    ViewDoseReferences { pi: usize, si: usize, ri: usize, ii: usize },
     /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
     ViewRtStructureSetFromBundle {
         pi: usize,
@@ -123,7 +127,6 @@ pub enum TreeAction {
         sop_class_uid: String,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Plan.
-    #[allow(dead_code)]
     ViewRtPlan {
         pi: usize,
         study_uid: String,
@@ -157,9 +160,48 @@ pub enum TreeAction {
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),
+    /// User clicked "Open" on an RT Bundle item – open the raw AttributeEditor
+    /// for that SOP instance, addressed by UIDs rather than tree indices
+    /// (the instance may not be present in the in-memory patient tree).
+    OpenInstanceAttributesByUid {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        /// Modality string used to label the new tab (e.g. "RTPLAN").
+        modality: String,
+    },
     /// User selected "View RT Data" on a Patient or Study node.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
     ViewRtData { pi: usize, si: Option<usize> },
+    /// User chose "Create DicomLocator" – generate a shareable UID-based URI for this scope.
+    CreateDicomLocator {
+        pi: usize,
+        si: usize,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
+    /// User chose "Create FileLocator" – copy the actual file:// path of this instance.
+    /// Only emitted when the active backend is a filesystem backend.
+    CreateFileLocator {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
+    /// User chose "Extract Data…" on a study node.
+    ExtractDataStudy { pi: usize, si: usize },
+    /// User chose "Extract Data…" on a series node.
+    ExtractDataSeries { pi: usize, si: usize, ri: usize },
+    /// User chose "Create Zip file…" on any hierarchy level.
+    /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
+    CreateZip {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +215,8 @@ pub struct TreeViewState {
     /// Whether the reference children of an instance are expanded.
     /// Key: (pi, si, ri, ii). Only present (and true) when explicitly opened.
     pub refs_open: HashMap<(usize, usize, usize, usize), bool>,
+    /// When true, the next render will call scroll_to_me() on the selected instance row.
+    pub scroll_to_selection: bool,
 }
 
 impl TreeViewState {
@@ -193,6 +237,7 @@ impl TreeViewState {
                 })
                 .collect(),
             refs_open: HashMap::new(),
+            scroll_to_selection: false,
         }
     }
 }
@@ -202,6 +247,7 @@ impl TreeViewState {
 // ---------------------------------------------------------------------------
 
 /// Returns the list of actions the caller should handle (lazy loads + instance activation).
+#[allow(clippy::too_many_arguments)]
 pub fn show_tree(
     ui: &mut Ui,
     patients: &[Patient],
@@ -262,6 +308,15 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
+                        if ui.button("Create Zip file…").clicked() {
+                            actions.push(TreeAction::CreateZip {
+                                pi,
+                                si: None,
+                                ri: None,
+                                ii: None,
+                            });
+                            ui.close();
+                        }
                     });
                 });
 
@@ -282,7 +337,7 @@ pub fn show_tree(
                         && selection.series_idx.is_none();
 
                     let stu_open = state.studies_open[pi][si];
-                    ui.indent(format!("pat{pi}"), |ui| {
+                    ui.indent(format!("pat{pi}stu{si}"), |ui| {
                         ui.horizontal(|ui| {
                             let expand_clicked = ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).on_hover_text("Query Series...").clicked();
                             if search_marks.active && search_marks.studies.contains(&(pi, si)) {
@@ -325,6 +380,29 @@ pub fn show_tree(
                                     });
                                     ui.close();
                                 }
+                                ui.separator();
+                                if ui.button("Create DicomLocator").clicked() {
+                                    actions.push(TreeAction::CreateDicomLocator {
+                                        pi,
+                                        si,
+                                        ri: None,
+                                        ii: None,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("Extract Data…").clicked() {
+                                    actions.push(TreeAction::ExtractDataStudy { pi, si });
+                                    ui.close();
+                                }
+                                if ui.button("Create Zip file…").clicked() {
+                                    actions.push(TreeAction::CreateZip {
+                                        pi,
+                                        si: Some(si),
+                                        ri: None,
+                                        ii: None,
+                                    });
+                                    ui.close();
+                                }
                             });
 
                             let mut will_open = state.studies_open[pi][si];
@@ -354,7 +432,7 @@ pub fn show_tree(
                         for ri in 0..series_count {
                             let series = &patient.studies[si].series[ri];
                             let series_label = format!(
-                                "🗂 [{}] {} – {} ({} img)",
+                                "📁 [{}] {} – {} ({} img)",
                                 series.modality, series.series_number,
                                 series.series_description, series.instances.len()
                             );
@@ -364,7 +442,7 @@ pub fn show_tree(
                                 && selection.instance_idx.is_none();
 
                             let ser_open = state.series_open[pi][si][ri];
-                            ui.indent(format!("stu{pi}{si}"), |ui| {
+                            ui.indent(format!("stu{pi}{si}ser{ri}"), |ui| {
                                 ui.horizontal(|ui| {
                                     let expand_clicked = ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).on_hover_text("Query Instances...").clicked();
                                     if search_marks.active && search_marks.series.contains(&(pi, si, ri)) {
@@ -400,6 +478,33 @@ pub fn show_tree(
                                         ui.separator();
                                         if ui.button("Trans-Move…").clicked() {
                                             actions.push(TreeAction::OpenTransMove {
+                                                pi,
+                                                si: Some(si),
+                                                ri: Some(ri),
+                                                ii: None,
+                                            });
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Create DicomLocator").clicked() {
+                                            actions.push(TreeAction::CreateDicomLocator {
+                                                pi,
+                                                si,
+                                                ri: Some(ri),
+                                                ii: None,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("Extract Data…").clicked() {
+                                            actions.push(TreeAction::ExtractDataSeries {
+                                                pi,
+                                                si,
+                                                ri,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("Create Zip file…").clicked() {
+                                            actions.push(TreeAction::CreateZip {
                                                 pi,
                                                 si: Some(si),
                                                 ri: Some(ri),
@@ -455,7 +560,7 @@ pub fn show_tree(
                                     let inst_open = has_ref_backend
                                         && *state.refs_open.get(&key).unwrap_or(&false);
 
-                                    ui.indent(format!("ser{pi}{si}{ri}"), |ui| {
+                                    ui.indent(format!("ser{pi}{si}{ri}inst{ii}"), |ui| {
                                         let resp = ui.horizontal(|ui| {
                                             if has_ref_backend {
                                                 let arrow = if inst_open { "▾" } else { "▸" };
@@ -463,12 +568,18 @@ pub fn show_tree(
                                                     let open = state.refs_open.entry(key).or_insert(false);
                                                     *open = !*open;
                                                 }
+                                            } else {
+                                                ui.add_space(ui.spacing().interact_size.x);
                                             }
                                             if search_marks.active && search_marks.instances.contains(&(pi, si, ri, ii)) {
                                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                                             }
                                             ui.selectable_label(inst_selected, &inst_label)
                                         }).inner;
+                                        if inst_selected && state.scroll_to_selection {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                            state.scroll_to_selection = false;
+                                        }
                                         resp.context_menu(|ui| {
                                             // "View Registration" only for Spatial Registration Storage.
                                             let sop_class = &instance.sop_class_uid;
@@ -482,6 +593,17 @@ pub fn show_tree(
                                             if crate::backend::is_rtstruct(&series.modality) {
                                                 if ui.button("View RT Structure Set").clicked() {
                                                     actions.push(TreeAction::ViewRtStructureSet(pi, si, ri, ii));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if crate::backend::is_rtplan(&series.modality) {
+                                                if ui.button("View MLC Leaves").clicked() {
+                                                    actions.push(TreeAction::ViewMlcLeaves { pi, si, ri, ii });
+                                                    ui.close();
+                                                }
+                                                if ui.button("View Dose References").clicked() {
+                                                    actions.push(TreeAction::ViewDoseReferences { pi, si, ri, ii });
                                                     ui.close();
                                                 }
                                                 ui.separator();
@@ -540,6 +662,32 @@ pub fn show_tree(
                                                     }
                                                 });
                                             }
+                                            ui.separator();
+                                            if ui.button("Create DicomLocator").clicked() {
+                                                actions.push(TreeAction::CreateDicomLocator {
+                                                    pi,
+                                                    si,
+                                                    ri: Some(ri),
+                                                    ii: Some(ii),
+                                                });
+                                                ui.close();
+                                            }
+                                            if has_ref_backend && ui.button("Create FileLocator").clicked() {
+                                                actions.push(TreeAction::CreateFileLocator {
+                                                    pi, si, ri, ii,
+                                                });
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Create Zip file…").clicked() {
+                                                actions.push(TreeAction::CreateZip {
+                                                    pi,
+                                                    si: Some(si),
+                                                    ri: Some(ri),
+                                                    ii: Some(ii),
+                                                });
+                                                ui.close();
+                                            }
                                         });
                                         if resp.clicked() {
                                             *selection = TreeSelection {
@@ -585,7 +733,7 @@ pub fn show_tree(
 // ---------------------------------------------------------------------------
 
 const AVAILABLE_COLOR: Color32 = Color32::from_rgb(100, 200, 100);
-const MISSING_COLOR: Color32 = Color32::GRAY;
+const MISSING_COLOR: Color32 = Color32::from_rgb(200, 80, 80);
 
 fn show_instance_references(
     ui: &mut Ui,
@@ -612,22 +760,22 @@ fn show_instance_references(
             None | Some(RefsLoadState::NotLoaded) | Some(RefsLoadState::Loading) => {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(RichText::new("Loading references…").small().weak());
+                    ui.label(RichText::new("Loading references…").weak());
                 });
             }
             Some(RefsLoadState::Error(e)) => {
-                ui.label(RichText::new(format!("⚠ {e}")).small().color(Color32::RED));
+                ui.label(RichText::new(format!("⚠ {e}")).color(Color32::RED));
             }
             Some(RefsLoadState::Loaded) => {
                 let r = refs.unwrap();
                 if r.from.is_empty() && r.to.is_empty() {
-                    ui.label(RichText::new("no references").small().weak());
+                    ui.label(RichText::new("no references").weak());
                     return;
                 }
 
                 // ── Referencing ──────────────────────────────────────────
                 if !r.from.is_empty() {
-                    ui.label(RichText::new("↗ Referencing:").small());
+                    ui.label(RichText::new("↗ Referencing:"));
                     for refr in &r.from {
                         let uid_tail = refr.to_sop_instance_uid
                             [refr.to_sop_instance_uid.len().saturating_sub(8)..]
@@ -645,7 +793,7 @@ fn show_instance_references(
                         let study_uid = refr.to_study_instance_uid.clone();
                         let series_uid = refr.to_series_instance_uid.clone();
                         ui.indent(format!("refr{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.add(egui::Label::new(RichText::new(label).small().color(color)).sense(Sense::click()))
+                            let resp = ui.add(egui::Label::new(RichText::new(label).color(color)).sense(Sense::click()))
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
                                 actions.push(TreeAction::NavigateToSop {
@@ -660,12 +808,12 @@ fn show_instance_references(
 
                 // ── Referenced by ─────────────────────────────────────────
                 if !r.to.is_empty() {
-                    ui.label(RichText::new("↙ Referenced by:").small());
+                    ui.label(RichText::new("↙ Referenced by:"));
                     for refr in &r.to {
                         let uid_tail = refr.from_sop_instance_uid
                             [refr.from_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
-                        let label = format!("{} ← …{}", refr.sequence_name, uid_tail);
+                        let label = format!("{} <- …{}", refr.sequence_name, uid_tail);
                         let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
                         let from_uid = refr.from_sop_instance_uid.clone();
                         // to_study/series_instance_uid are repurposed by references_to()
@@ -680,7 +828,7 @@ fn show_instance_references(
                                 refr.from_sop_instance_uid, refr.to_sop_class_uid)
                         };
                         ui.indent(format!("reft{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.add(egui::Label::new(RichText::new(label).small().color(color)).sense(Sense::click()))
+                            let resp = ui.add(egui::Label::new(RichText::new(label).color(color)).sense(Sense::click()))
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
                                 actions.push(TreeAction::NavigateToSop {

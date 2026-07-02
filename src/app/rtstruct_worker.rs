@@ -1,3 +1,4 @@
+use log::warn;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -13,6 +14,7 @@ use crate::model::{
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
 
+const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
 const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
 const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
 const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
@@ -62,8 +64,10 @@ struct ParsedStructure {
 struct ParsedRtStruct {
     referenced_images: Vec<ReferencedImage>,
     structures: Vec<ParsedStructure>,
+    ss_label: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtstruct_into_mpr(
     backend: Arc<dyn DicomBackend>,
     rtstruct_study_uid: String,
@@ -107,10 +111,13 @@ pub(super) fn load_rtstruct_into_mpr(
     let mut wl_sent = false;
     let mut spacing_sent = false;
     let mut iop_sent = false;
+    let mut modality_sent = false;
+    let mut native_ref_sent = false;
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
 
+    #[allow(clippy::explicit_counter_loop)]
     for (fallback_order, img_ref) in parsed.referenced_images.iter().enumerate() {
         let study_uid = if img_ref.study_instance_uid.is_empty() {
             rtstruct_study_uid.as_str()
@@ -184,6 +191,27 @@ pub(super) fn load_rtstruct_into_mpr(
                 iop_sent = true;
             }
         }
+        if !modality_sent {
+            if let Some(m) = decoded.modality.clone() {
+                let _ = tx.send(TaskResult::SeriesViewerModality {
+                    tab_idx,
+                    modality: m,
+                });
+                modality_sent = true;
+            }
+        }
+
+        if !native_ref_sent && !img_ref.sop_instance_uid.is_empty() {
+            let _ = tx.send(TaskResult::SeriesViewerNativeRef {
+                tab_idx,
+                study_uid:     study_uid.to_owned(),
+                series_uid:    img_ref.series_instance_uid.clone(),
+                sop_uid:       img_ref.sop_instance_uid.clone(),
+                sop_class_uid: img_ref.sop_class_uid.clone(),
+                modality:      decoded.modality.clone().unwrap_or_default(),
+            });
+            native_ref_sent = true;
+        }
 
         if let Some(pos) = first_gray_image_position(&decoded.frames) {
             ref_image_positions.insert(img_ref.sop_instance_uid.clone(), pos);
@@ -206,6 +234,7 @@ pub(super) fn load_rtstruct_into_mpr(
             fallback_order
         };
 
+        let frame_sop_uid = img_ref.sop_instance_uid.clone();
         for (frame_in_instance, frame) in decoded.frames.into_iter().enumerate() {
             total_frames += 1;
             let _ = tx.send(TaskResult::SeriesViewerFrame {
@@ -213,6 +242,7 @@ pub(super) fn load_rtstruct_into_mpr(
                 instance_order,
                 frame_in_instance,
                 frame,
+                sop_uid: frame_sop_uid.clone(),
             });
         }
 
@@ -242,7 +272,7 @@ pub(super) fn load_rtstruct_into_mpr(
         origin_mm,
     );
 
-    let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures });
+    let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures, ss_label: parsed.ss_label });
     let _ = tx.send(TaskResult::SeriesViewerTotal {
         tab_idx,
         total: total_frames,
@@ -264,10 +294,15 @@ fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
         sampling_geometry,
         allow_unreferenced_contours,
     );
+    let ss_label = obj.element_opt(TAG_STRUCTURE_SET_LABEL).ok().flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
 
     ParsedRtStruct {
         referenced_images,
         structures,
+        ss_label,
     }
 }
 
@@ -510,15 +545,11 @@ fn parse_structures(
             .or_else(|| fallback_sampling_geometry.clone());
 
         let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
-            eprintln!(
-                "RTSTRUCT: skipping {roi_label}: missing ContourSequence (3006,0040)"
-            );
+            warn!("RTSTRUCT: skipping {roi_label}: missing ContourSequence (3006,0040)");
             continue;
         };
         let DicomValue::Sequence(contour_seq) = contour_elem.value() else {
-            eprintln!(
-                "RTSTRUCT: skipping {roi_label}: ContourSequence is not a sequence"
-            );
+            warn!("RTSTRUCT: skipping {roi_label}: ContourSequence is not a sequence");
             continue;
         };
 
@@ -564,7 +595,7 @@ fn parse_structures(
             });
         } else {
             let total = contour_seq.items().len();
-            eprintln!(
+            warn!(
                 "RTSTRUCT: dropping {roi_label}: no usable contours (total={total}, missing_ref={skipped_missing_ref}, too_short={skipped_too_short})"
             );
         }
@@ -771,7 +802,7 @@ fn materialize_structures(
                 contour_sampling,
             });
         } else {
-            eprintln!(
+            warn!(
                 "RTSTRUCT: dropping {structure_label}: all contours were filtered out (unresolved_ref={skipped_unresolved_ref}, has_sampling_geometry={has_sampling_geometry})"
             );
         }

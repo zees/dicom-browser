@@ -21,7 +21,7 @@ pub(super) enum Plane {
     Sagittal,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum InfoPaneKind {
     RoiTable,
     DoseWash,
@@ -29,6 +29,18 @@ pub(super) enum InfoPaneKind {
     Registration,
     Bev,
     Dvh,
+    MlcView,
+    ThreeD,
+}
+
+/// Which of the four MPR-panel quadrants is currently maximized to cover all
+/// four slots. `None` (the default) means the standard 2×2 layout is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MaximizedQuadrant {
+    Axial,
+    Coronal,
+    Sagittal,
+    InfoPane,
 }
 
 #[derive(Default)]
@@ -55,6 +67,13 @@ pub(super) struct BevState {
     pub(super) tex: Option<TextureHandle>,
     pub(super) dirty: bool,
     pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
+    pub(super) mlc_view_zoom: f32,
+    /// Oblique CT slice at the beam isocenter plane (background for MLC view).
+    pub(super) beam_plane_tex: Option<TextureHandle>,
+    pub(super) beam_plane_pending: Option<mpsc::Receiver<BevRenderMsg>>,
+    pub(super) beam_plane_dirty: bool,
+    pub(super) beam_plane_size_px: usize,
+    pub(super) beam_plane_extent_mm: f32,
 }
 
 impl BevState {
@@ -71,11 +90,18 @@ impl BevState {
             tex: None,
             dirty: true,
             pending: None,
+            mlc_view_zoom: 1.0,
+            beam_plane_tex: None,
+            beam_plane_pending: None,
+            beam_plane_dirty: true,
+            beam_plane_size_px: 0,
+            beam_plane_extent_mm: 0.0,
         }
     }
 
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
+        self.beam_plane_dirty = true;
     }
 
     pub(super) fn reset(&mut self) {
@@ -90,6 +116,12 @@ impl BevState {
         self.tex = None;
         self.dirty = true;
         self.pending = None;
+        self.mlc_view_zoom = 1.0;
+        self.beam_plane_tex = None;
+        self.beam_plane_pending = None;
+        self.beam_plane_dirty = true;
+        self.beam_plane_size_px = 0;
+        self.beam_plane_extent_mm = 0.0;
     }
 }
 
@@ -140,70 +172,23 @@ impl ViewportState {
 
 // ── Structure cache types ────────────────────────────────────────────────────
 
+use super::structure_mesh::StructureMesh;
+
 pub(super) struct StructureMaskCache {
     pub(super) dims: (usize, usize, usize), // (nz, ny, nx)
     pub(super) spacing: (f32, f32, f32),    // (dz, dy, dx)
-    pub(super) per_structure: Vec<Option<StructureOccupancy>>,
+    pub(super) per_structure: Vec<Option<StructureMesh>>,
 }
 
 #[derive(Clone)]
 pub(super) struct ResolvedContourSampling {
+    #[allow(dead_code)]
     pub(super) contour_index: usize,
     pub(super) points_mm: Vec<[f32; 3]>,
+    #[allow(dead_code)]
     pub(super) geometry: SamplingGeometry,
+    #[allow(dead_code)]
     pub(super) plane_offset_mm: f32,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct StructureNativeLattice {
-    pub(super) image_orientation: [f32; 6],
-    pub(super) image_position: [f32; 3],
-    pub(super) pixel_spacing: (f32, f32),
-    pub(super) slice_spacing: f32,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) struct TargetCacheLattice {
-    pub(super) dims: (usize, usize, usize),
-    pub(super) spacing: (f32, f32, f32),
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) struct NativeOccupancyShape {
-    pub(super) slice_start: i32,
-    pub(super) row_start: i32,
-    pub(super) col_start: i32,
-    pub(super) slices: usize,
-    pub(super) rows: usize,
-    pub(super) cols: usize,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) enum OccupancyLattice {
-    Native(StructureNativeLattice, NativeOccupancyShape),
-    Target(TargetCacheLattice),
-}
-
-#[derive(Clone)]
-pub(super) struct StructureOccupancy {
-    pub(super) lattice: OccupancyLattice,
-    pub(super) filled_cells: Vec<u8>,
-    pub(super) voxel_mm3: f32,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ContourPlaneFrame {
-    pub(super) iop: [f32; 6],
-    pub(super) ipp: [f32; 3],
-    pub(super) row_dir: [f32; 3],
-    pub(super) col_dir: [f32; 3],
-    pub(super) normal: [f32; 3],
-    pub(super) ps_row: f32,
-    pub(super) ps_col: f32,
-    pub(super) contour_offset_mm: f32,
 }
 
 pub(super) const DEFER_LARGE_ROI_VOXEL_THRESHOLD: usize = 2_000_000;
@@ -217,9 +202,115 @@ pub(super) enum StructureBuildMsg {
     RoiReady {
         generation: u64,
         index: usize,
-        occupancy: StructureOccupancy,
+        mesh: StructureMesh,
     },
     Done {
         generation: u64,
     },
+}
+
+// ---------------------------------------------------------------------------
+// Public types used by callers of MprViewer
+// ---------------------------------------------------------------------------
+
+/// Distinguishes user-placed markers from plan-derived isocenter markers.
+#[derive(Clone)]
+pub enum MarkerKind {
+    UserDefined,
+    /// 1-based isocenter index (plan may have more than one unique isocenter).
+    Isocenter(usize),
+}
+
+/// Patient demographics shown in the MPR info pane.
+#[derive(Clone, Debug, Default)]
+pub struct PatientInfo {
+    pub name: String,
+    pub id: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
+}
+
+/// Summary label and date/time derived from the RT bundle that seeded this viewer.
+/// Displayed in the sidebar below the patient demographics (Plan / Date rows).
+#[derive(Clone, Debug)]
+pub struct RtBundleDisplayInfo {
+    /// Plan label, structure-set label, or dose comment — whichever applies.
+    pub label: String,
+    /// Raw DICOM DA string (YYYYMMDD), empty when not applicable.
+    pub date: String,
+    /// Raw DICOM TM string (HHMMSS…), empty when not applicable.
+    pub time: String,
+}
+
+/// A DICOM instance that was loaded as part of an RT bundle. Shown in the MPR
+/// sidebar so the user can re-open it as an attribute view without going back
+/// to the structure-view panel.
+#[derive(Clone, Debug)]
+pub struct LoadedInstanceRef {
+    /// Short display label, e.g. "RTSTRUCT", "RTPLAN", "RTDOSE".
+    pub label: String,
+    pub modality: String,
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+}
+
+/// Per-volume metadata staged during the streaming-build phase.
+#[derive(Clone, Debug, Default)]
+pub struct PendingVolumeMeta {
+    pub spacing_mm: Option<(f32, f32, f32)>,
+    pub iop: Option<[f32; 6]>,
+    pub modality: Option<String>,
+}
+
+/// A point marker — either placed by the user via double-click or derived from
+/// an RT plan isocenter. Coordinates are in DICOM patient LPS millimetres.
+#[derive(Clone)]
+pub struct PointMarker {
+    pub x_mm:    f32,
+    pub y_mm:    f32,
+    pub z_mm:    f32,
+    pub hu:      f32,
+    /// Dose value sampled from the first visible overlay at click time, if present.
+    pub dose_gy: Option<f32>,
+    pub kind:    MarkerKind,
+}
+
+// ── Geometry tools ───────────────────────────────────────────────────────────
+
+/// Which measurement tool is currently active (and how far along its multi-click
+/// placement flow). `None` is the default — double-click places a point marker.
+#[derive(Clone, Default)]
+pub enum GeometryTool {
+    #[default]
+    None,
+    Distance(DistancePhase),
+    Angle(AnglePhase),
+}
+
+#[derive(Clone)]
+pub enum DistancePhase {
+    WaitingFirst,
+    /// First endpoint already placed; awaiting the second click.
+    WaitingSecond([f32; 3]),
+}
+
+#[derive(Clone)]
+pub enum AnglePhase {
+    WaitingFirst,
+    /// First arm point placed; awaiting the vertex click.
+    WaitingSecond([f32; 3]),
+    /// First arm point and vertex placed; awaiting the second arm click.
+    WaitingThird([f32; 3], [f32; 3]),
+}
+
+/// A completed geometry measurement stored on the viewer.
+/// Coordinates are `[x_mm, y_mm, z_mm]` in the same voxel-space convention
+/// as `PointMarker` (i.e. voxel index × per-axis spacing).
+#[derive(Clone)]
+pub enum GeometryItem {
+    Distance { p1: [f32; 3], p2: [f32; 3] },
+    Angle { arm1: [f32; 3], apex: [f32; 3], arm2: [f32; 3] },
 }

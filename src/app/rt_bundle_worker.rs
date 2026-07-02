@@ -1,3 +1,4 @@
+use log::{error, warn};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
@@ -15,10 +16,14 @@ use super::types::TaskResult;
 
 const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
 const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
+const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
+const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_REF_STRUCT_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
 const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002);   // RTDOSE → RTPLAN
 const TAG_STRUCT_SET_LABEL: Tag = Tag(0x3006, 0x0002);
+const TAG_STRUCT_SET_DATE: Tag = Tag(0x3006, 0x0008);
+const TAG_STRUCT_SET_TIME: Tag = Tag(0x3006, 0x0009);
 const TAG_STRUCT_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
 const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
 const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
@@ -100,7 +105,7 @@ fn populate_lookup_from_series(
                 }
             }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] query_instances failed for series {}: {e}", series.series_instance_uid);
+                warn!("[rt_bundle_worker] query_instances failed for series {}: {e}", series.series_instance_uid);
             }
         }
     }
@@ -131,6 +136,8 @@ fn fetch_rtstruct(
     match backend.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
         Ok(obj) => {
             let ss_label = prim_str(&obj, TAG_STRUCT_SET_LABEL);
+            let ss_date  = prim_str(&obj, TAG_STRUCT_SET_DATE);
+            let ss_time  = prim_str(&obj, TAG_STRUCT_SET_TIME);
             let num_rois = seq_len(&obj, TAG_STRUCT_SET_ROI_SEQ);
             Some(RtStructInfo {
                 sop_uid: sop_uid.to_owned(),
@@ -138,11 +145,13 @@ fn fetch_rtstruct(
                 series_uid: series_uid.clone(),
                 sop_class_uid: sop_class_uid.clone(),
                 ss_label,
+                ss_date,
+                ss_time,
                 num_rois,
             })
         }
         Err(e) => {
-            eprintln!("[rt_bundle_worker] get_instance_object RTSTRUCT {sop_uid} failed: {e}");
+            error!("[rt_bundle_worker] get_instance_object RTSTRUCT {sop_uid} failed: {e}");
             None
         }
     }
@@ -169,7 +178,7 @@ pub(super) fn run_rt_bundle_worker(
         match backend.query_series(study_uid) {
             Ok(series) => { series_by_study.insert(study_uid.clone(), series); }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] query_series failed for study {study_uid}: {e}");
+                warn!("[rt_bundle_worker] query_series failed for study {study_uid}: {e}");
                 // Continue with other studies; partial results are fine.
             }
         }
@@ -212,6 +221,8 @@ pub(super) fn run_rt_bundle_worker(
             Ok(obj) => {
                 let plan_label = prim_str(&obj, TAG_RT_PLAN_LABEL);
                 let plan_name  = prim_str(&obj, TAG_RT_PLAN_NAME);
+                let plan_date  = prim_str(&obj, TAG_RT_PLAN_DATE);
+                let plan_time  = prim_str(&obj, TAG_RT_PLAN_TIME);
                 let num_beams  = seq_len(&obj, TAG_BEAM_SEQ);
                 let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ);
                 rt_plan_infos.push(RtPlanInfo {
@@ -221,12 +232,14 @@ pub(super) fn run_rt_bundle_worker(
                     sop_class_uid: sop_class_uid.clone(),
                     plan_label,
                     plan_name,
+                    plan_date,
+                    plan_time,
                     num_beams,
                     referenced_rtstruct_uid,
                 });
             }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] get_instance_object RTPLAN {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] get_instance_object RTPLAN {sop_uid} failed: {e}");
             }
         }
     }
@@ -335,7 +348,7 @@ pub(super) fn run_rt_bundle_worker(
                 // Try matching to an existing bundle: plan UID first, then RTSTRUCT UID.
                 let matched = if let Some(plan_uid) = &referenced_plan_uid {
                     if let Some(bundle) = bundles.iter_mut().find(|b| {
-                        b.plan.as_ref().map_or(false, |p| &p.sop_uid == plan_uid)
+                        b.plan.as_ref().is_some_and(|p| &p.sop_uid == plan_uid)
                     }) {
                         bundle.doses.push(dose.clone());
                         bundle.label = compute_label(
@@ -354,7 +367,7 @@ pub(super) fn run_rt_bundle_worker(
                 if !matched {
                     let matched_by_ss = if let Some(ss_uid) = &referenced_rtstruct_uid {
                         if let Some(bundle) = bundles.iter_mut().find(|b| {
-                            b.structure_set.as_ref().map_or(false, |s| &s.sop_uid == ss_uid)
+                            b.structure_set.as_ref().is_some_and(|s| &s.sop_uid == ss_uid)
                         }) {
                             bundle.doses.push(dose.clone());
                             bundle.label = compute_label(
@@ -382,7 +395,7 @@ pub(super) fn run_rt_bundle_worker(
                                     .cloned()
                                     .or_else(|| fetch_rtstruct(backend.as_ref(), uid, &lookup))
                             });
-                        let label = compute_label(None, &[dose.clone()], ss_info.as_ref());
+                        let label = compute_label(None, std::slice::from_ref(&dose), ss_info.as_ref());
                         bundles.push(RtBundle {
                             label,
                             plan: None,
@@ -393,7 +406,7 @@ pub(super) fn run_rt_bundle_worker(
                 }
             }
             Err(e) => {
-                eprintln!("[rt_bundle_worker] get_instance_object RTDOSE {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] get_instance_object RTDOSE {sop_uid} failed: {e}");
             }
         }
     }

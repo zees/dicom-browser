@@ -1,8 +1,15 @@
 pub mod dimse;
 pub mod dicomweb;
+pub mod fhir;
 pub mod filesystem;
 pub mod references;
+pub mod send_rs;
 pub mod tls;
+
+pub use send_rs::{
+    SendRsResult, SendRsScope, SendRsStatus,
+    new_transaction_uid, parse_send_result,
+};
 
 use std::path::PathBuf;
 use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
@@ -58,6 +65,10 @@ pub struct Series {
     pub series_number: String,
     pub modality: String,
     pub series_description: String,
+    /// Raw DICOM DA string (0008,0021), empty when not available.
+    pub series_date: String,
+    /// Raw DICOM TM string (0008,0031), empty when not available.
+    pub series_time: String,
     pub instances: Vec<Instance>,
     pub attributes: Vec<DicomAttribute>,
     /// Whether instance-level data has been fetched.
@@ -80,9 +91,7 @@ pub struct Study {
 pub struct Patient {
     pub patient_id: String,
     pub patient_name: String,
-    #[allow(dead_code)]
     pub birth_date: String,
-    #[allow(dead_code)]
     pub sex: String,
     pub studies: Vec<Study>,
     pub attributes: Vec<DicomAttribute>,
@@ -140,6 +149,57 @@ impl From<String> for BackendError {
 
 impl From<&str> for BackendError {
     fn from(s: &str) -> Self { BackendError(s.to_owned()) }
+}
+
+// ---------------------------------------------------------------------------
+// Push-capable traits
+// ---------------------------------------------------------------------------
+
+/// Implemented by backends that can issue a SEND-RS transaction
+/// (DICOMweb origin server pushes to a destination URL via STOW-RS).
+pub trait SendRsCapable: Send + Sync {
+    fn post_send_request(
+        &self,
+        scope: SendRsScope<'_>,
+        tx_uid: &str,
+        destination_url: &str,
+        extra_params: &[(String, String)],
+    ) -> Result<SendRsResult, BackendError>;
+
+    fn get_send_result(
+        &self,
+        scope: SendRsScope<'_>,
+        tx_uid: &str,
+    ) -> Result<SendRsResult, BackendError>;
+}
+
+/// Progress snapshot delivered on each C-MOVE-RSP Pending.
+pub struct CMovePushProgress {
+    pub remaining: u16,
+    pub completed: u16,
+    pub failed:    u16,
+    pub warning:   u16,
+    /// Raw C-MOVE-RSP status word (0xFF00=Pending, 0x0000=Success, etc.).
+    #[allow(dead_code)]
+    pub status:    u16,
+}
+
+/// Scope for a C-MOVE Push operation (external Move Destination).
+pub struct CMovePushScope {
+    pub study_uid:  String,
+    pub series_uid: Option<String>,
+    pub sop_uid:    Option<String>,
+}
+
+/// Implemented by backends that can issue a C-MOVE-RQ to an external AET
+/// (source SCP delivers data to `destination_aet` directly; browser is orchestrator only).
+pub trait CMovePushCapable: Send + Sync {
+    fn cmove_push(
+        &self,
+        scope: &CMovePushScope,
+        destination_aet: &str,
+        on_progress: &mut dyn FnMut(CMovePushProgress),
+    ) -> Result<(), BackendError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,32 +305,6 @@ pub trait DicomBackend: Send + Sync {
             .map_err(|e| BackendError(e.to_string()))
     }
 
-    /// Retrieve all instances in a series, calling `on_instance` for each
-    /// received temp file path as it arrives.
-    ///
-    /// The default implementation falls back to `query_instances` + `get_instance`
-    /// (one association per instance). Backends that support series-level retrieval
-    /// (e.g. DIMSE C-GET at SERIES level) should override this for efficiency.
-    #[allow(dead_code)]
-    fn get_series(
-        &self,
-        study_instance_uid: &str,
-        series_instance_uid: &str,
-        on_instance: &mut dyn FnMut(std::path::PathBuf),
-    ) -> Result<(), BackendError> {
-        let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
-        for inst in &instances {
-            let path = self.get_instance(
-                study_instance_uid,
-                series_instance_uid,
-                &inst.sop_instance_uid,
-                &inst.sop_class_uid,
-            )?;
-            on_instance(path);
-        }
-        Ok(())
-    }
-
     /// Retrieve all instances in a series as parsed DICOM objects.
     /// The default implementation calls `get_instance_object` per instance.
     /// Backends with series-level retrieval (DIMSE) override `get_series_objects` directly.
@@ -300,6 +334,14 @@ pub trait DicomBackend: Send + Sync {
 
     /// Store a single SOP instance from an in-memory DICOM object (no disk I/O).
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError>;
+
+    /// Returns `Some` when this backend can act as a SEND-RS User Agent.
+    /// Only DICOMweb backends implement this; DIMSE and FileSystem return `None`.
+    fn as_send_rs_capable(&self) -> Option<&dyn SendRsCapable> { None }
+
+    /// Returns `Some` when this backend can issue a C-MOVE to an external AET.
+    /// Only DIMSE backends implement this; DICOMweb and FileSystem return `None`.
+    fn as_cmove_push_capable(&self) -> Option<&dyn CMovePushCapable> { None }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,9 +359,7 @@ pub fn classify_address(addr: &str) -> AddressKind {
     let addr = addr.trim();
     if addr.starts_with("http://") || addr.starts_with("https://") {
         AddressKind::DICOMweb
-    } else if addr.starts_with("dimse://") || addr.starts_with("dimses://") {
-        AddressKind::Dimse
-    } else if addr.contains('@') {
+    } else if addr.starts_with("dimse://") || addr.starts_with("dimses://") || addr.contains('@') {
         AddressKind::Dimse
     } else {
         AddressKind::FileSystem
@@ -417,6 +457,7 @@ pub fn resolve_address(input: &str, saved: &[Connection]) -> ResolvedAddress {
     match classify_address(addr) {
         AddressKind::DICOMweb => resolve_dicomweb(addr, saved),
         AddressKind::Dimse => resolve_dimse(addr, saved),
+        AddressKind::FileSystem if addr.starts_with("dicomfile://") => resolve_dicomfile(addr, saved),
         AddressKind::FileSystem => resolve_filesystem(addr, saved),
     }
 }
@@ -455,6 +496,17 @@ fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
             cfg.use_tls = use_tls;
             Connection::Dimse(cfg)
         });
+    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
+}
+
+fn resolve_dicomfile(addr: &str, saved: &[Connection]) -> ResolvedAddress {
+    let stripped = addr.strip_prefix("dicomfile://").unwrap_or(addr);
+    let (base, nav_path) = split_base_and_navigation(stripped);
+    let connection = saved
+        .iter()
+        .find(|c| c.address() == base)
+        .cloned()
+        .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(base)));
     ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
 }
 

@@ -54,6 +54,7 @@ impl RendererRegistry {
         r.register(Box::new(DaRenderer));
         r.register(Box::new(TmRenderer));
         r.register(Box::new(ImageOrientationPatientRenderer));
+        r.register(Box::new(FrameOfReferenceTransformationMatrixRenderer));
         r.register(Box::new(PixelDataRenderer));
         r.register(Box::new(RawRenderer));
         r
@@ -63,7 +64,7 @@ impl RendererRegistry {
     /// The registry re-sorts by priority after insertion.
     pub fn register(&mut self, renderer: Box<dyn AttributeRenderer>) {
         self.renderers.push(renderer);
-        self.renderers.sort_by(|a, b| b.priority().cmp(&a.priority()));
+        self.renderers.sort_by_key(|b| std::cmp::Reverse(b.priority()));
     }
 
     /// Find the highest-priority renderer that matches the attribute.
@@ -208,7 +209,7 @@ fn render_dt_grid(ui: &mut egui::Ui, v: &str) {
 fn split_dt_timezone(v: &str) -> (&str, &str) {
     if v.len() >= 5 {
         // Search from position 1 to avoid treating a leading '-' as timezone
-        if let Some(pos) = v[1..].rfind(|c| c == '+' || c == '-').map(|p| p + 1) {
+        if let Some(pos) = v[1..].rfind(['+', '-']).map(|p| p + 1) {
             return (&v[..pos], &v[pos..]);
         }
     }
@@ -373,6 +374,115 @@ impl AttributeRenderer for ImageOrientationPatientRenderer {
                     ui.label(egui::RichText::new(format!("{:.2}°", angle_deg(c))).monospace());
                 }
                 ui.end_row();
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FrameOfReferenceTransformationMatrix  (300A,06C6)
+// ---------------------------------------------------------------------------
+// VR = DS, VM = 16: row-major 4×4 homogeneous transformation matrix.
+//
+// Layout:
+//   | R00 R01 R02 Tx |
+//   | R10 R11 R12 Ty |
+//   | R20 R21 R22 Tz |
+//   |  0   0   0   1 |
+//
+// Rotation is extracted as ZYX Euler angles (yaw → pitch → roll).
+
+struct FrameOfReferenceTransformationMatrixRenderer;
+
+impl AttributeRenderer for FrameOfReferenceTransformationMatrixRenderer {
+    fn name(&self) -> &str { "Frame of Reference Transformation Matrix" }
+    fn priority(&self) -> u32 { 30 }
+
+    fn matches(&self, _tag: &Tag, keyword: &str, _vr: &str) -> bool {
+        keyword == "FrameOfReferenceTransformationMatrix"
+    }
+
+    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+        let parts: Vec<f64> = value
+            .split('\\')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+
+        if parts.len() < 16 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Expected 16 values, found {}: {value}",
+                    parts.len()
+                ))
+                .color(egui::Color32::from_rgb(200, 60, 60)),
+            );
+            return;
+        }
+
+        let m = &parts[..16];
+
+        // 4×4 matrix display
+        ui.label(egui::RichText::new("Matrix (row-major)").strong());
+        egui::Grid::new("fortm_matrix")
+            .num_columns(4)
+            .spacing([8.0, 4.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for row in 0..4 {
+                    for col in 0..4 {
+                        let v = m[row * 4 + col];
+                        ui.label(egui::RichText::new(format!("{v:+.6}")).monospace());
+                    }
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(8.0);
+
+        // Translation
+        let tx = m[3];
+        let ty = m[7];
+        let tz = m[11];
+
+        ui.label(egui::RichText::new("Translation").strong());
+        egui::Grid::new("fortm_translation")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                label_row(ui, "X", &format!("{tx:.4}"));
+                label_row(ui, "Y", &format!("{ty:.4}"));
+                label_row(ui, "Z", &format!("{tz:.4}"));
+            });
+
+        ui.add_space(8.0);
+
+        // Euler angles from the upper-left 3×3 rotation submatrix (ZYX convention)
+        // R = | m[0] m[1] m[2] |
+        //     | m[4] m[5] m[6] |
+        //     | m[8] m[9] m[10]|
+        let r20 = m[8];
+        let pitch_rad = (-r20).clamp(-1.0, 1.0).asin();
+        let cos_pitch = pitch_rad.cos();
+
+        let (yaw_rad, roll_rad) = if cos_pitch.abs() > 1e-6 {
+            let yaw = m[4].atan2(m[0]);
+            let roll = m[9].atan2(m[10]);
+            (yaw, roll)
+        } else {
+            // Gimbal lock: pitch ≈ ±90°
+            let yaw = (-m[6]).atan2(m[5]);
+            (yaw, 0.0)
+        };
+
+        let to_deg = |r: f64| r.to_degrees();
+
+        ui.label(egui::RichText::new("Rotation (ZYX Euler angles)").strong());
+        egui::Grid::new("fortm_rotation")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                label_row(ui, "Yaw   (Z)", &format!("{:.4}°", to_deg(yaw_rad)));
+                label_row(ui, "Pitch (Y)", &format!("{:.4}°", to_deg(pitch_rad)));
+                label_row(ui, "Roll  (X)", &format!("{:.4}°", to_deg(roll_rad)));
             });
     }
 }

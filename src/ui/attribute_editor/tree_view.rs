@@ -1,0 +1,527 @@
+use egui_extras::{Column, TableBuilder};
+use dicom_core::Tag;
+use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use crate::ui::table_selection::{handle_cell, in_selection, SELECTION_BG};
+use super::AttributeEditorDialog;
+use super::detail_dialog::{AttributeDetailState, ViewMode};
+use super::helpers::{
+    collect_visible_rows, copy_attr_selection, highlighted_label, prim_val, row_context_menu,
+    toggle_expanded_by_visible_row, truncate_preview, SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS,
+};
+
+impl AttributeEditorDialog {
+    pub(super) fn show_tree(&mut self, ui: &mut egui::Ui, max_height: f32) {
+        let tree_snapshot: Option<Vec<AttrNode>> = if self.file.is_some() {
+            None
+        } else {
+            self.view_tree.clone()
+        };
+
+        let tree_ref: &[AttrNode] = if let Some(ref snap) = tree_snapshot {
+            snap
+        } else if let Some(ref file) = self.file {
+            &file.tree
+        } else {
+            return;
+        };
+
+        {
+            let mut toggle_row_idx: Option<usize> = None;
+            let mut select_and_edit: Option<usize> = None;
+            let mut detail_request: Option<(Tag, String, String, u32, String)> = None;
+
+            let instance_sop_class_uid = prim_val(tree_ref, 0x0008, 0x0016);
+            let rows = collect_visible_rows(tree_ref, 0);
+            let row_count = rows.len();
+            let search_query = self.search_text.to_lowercase();
+
+            let prev_anchor = self.sel_anchor;
+            let prev_cursor = self.sel_cursor;
+            let prev_drag_active = self.sel_drag_active;
+            let mut new_anchor = prev_anchor;
+            let mut new_cursor = prev_cursor;
+            let mut new_drag_active = prev_drag_active;
+
+            if ui.ctx().input(|i| i.pointer.primary_released()) {
+                new_drag_active = false;
+            }
+
+            let should_copy = ui.ctx().input_mut(|i| {
+                let via_event = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+                if via_event {
+                    i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                }
+                via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+            });
+            if should_copy {
+                if let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
+                    ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
+                }
+            }
+
+            let scroll_width = ui.available_width();
+            let scroll_height = max_height;
+            let mut scroll_area = egui::ScrollArea::both()
+                .id_salt("attr_tree_scroll")
+                .min_scrolled_width(0.0)
+                .min_scrolled_height(scroll_height)
+                .max_height(scroll_height)
+                .auto_shrink([false, false]);
+            if let Some(y) = self.search_scroll_to.take() {
+                scroll_area = scroll_area.vertical_scroll_offset(y);
+            }
+            scroll_area.show(ui, |ui| {
+                ui.set_max_width(scroll_width);
+                TableBuilder::new(ui)
+                    .id_salt("attr_tree_table")
+                    .striped(true)
+                    .resizable(true)
+                    .vscroll(false)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::initial(160.0).at_least(120.0))
+                    .column(Column::initial(200.0).at_least(100.0))
+                    .column(Column::initial(50.0).at_least(30.0))
+                    .column(Column::initial(50.0).at_least(30.0))
+                    .column(Column::remainder().at_least(80.0))
+                    .header(22.0, |mut h: egui_extras::TableRow<'_, '_>| {
+                        let hdr_labels = ["Tag", "Keyword", "VM", "VR", "Value"];
+                        for (col_idx, label) in hdr_labels.iter().enumerate() {
+                            h.col(|ui| {
+                                let resp = ui.interact(
+                                    ui.max_rect(),
+                                    egui::Id::new("ah_hdr").with(col_idx),
+                                    egui::Sense::click(),
+                                );
+                                let sel = in_selection(prev_anchor, prev_cursor, 0, col_idx);
+                                if sel {
+                                    ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                }
+                                handle_cell(
+                                    &resp,
+                                    ui,
+                                    0,
+                                    col_idx,
+                                    prev_drag_active,
+                                    prev_anchor,
+                                    &mut new_anchor,
+                                    &mut new_cursor,
+                                    &mut new_drag_active,
+                                );
+                                let mut label_rt = egui::RichText::new(*label).strong();
+                                if sel {
+                                    label_rt = label_rt.color(SELECTED_TEXT_COLOR);
+                                }
+                                ui.label(label_rt);
+                            });
+                        }
+                    })
+                    .body(|mut body: egui_extras::TableBody<'_>| {
+                        for (row_idx, (node, depth)) in rows.iter().enumerate() {
+                            let tag = node.tag;
+                            let _is_selected = self.selected_tag == Some(tag)
+                                && !matches!(
+                                    node.value,
+                                    NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                );
+                            let indent = *depth as f32 * 16.0;
+
+                            body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
+                                let mut row_double_clicked = false;
+                                let row_id = egui::Id::new("attr_row_dbl").with(row_idx);
+                                row.set_selected(_is_selected);
+
+                                let tag_str = if matches!(node.value, NodeValue::Xml { .. }) {
+                                    // XML nodes have no DICOM tag; the Keyword and
+                                    // Value columns carry the XML key/value.
+                                    String::new()
+                                } else {
+                                    format!("({:04X},{:04X})", tag.group(), tag.element())
+                                };
+                                let val_for_search: Option<String> = match &node.value {
+                                    NodeValue::Primitive { display, .. } => {
+                                        Some(display.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let vm_str = match &node.value {
+                                    NodeValue::Primitive { multiplicity, .. } => {
+                                        multiplicity.to_string()
+                                    }
+                                    NodeValue::Sequence { item_count, .. } => {
+                                        format!("{}", item_count)
+                                    }
+                                    NodeValue::SequenceItem { index } => {
+                                        format!("Item {}", index + 1)
+                                    }
+                                    NodeValue::Other { .. } => "—".to_owned(),
+                                    NodeValue::Xml { .. } => "—".to_owned(),
+                                };
+                                let vr_str = match &node.value {
+                                    NodeValue::Primitive { vr, .. } => vr.clone(),
+                                    NodeValue::Sequence { .. }
+                                    | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
+                                    NodeValue::Other { vr } => vr.clone(),
+                                    NodeValue::Xml { .. } => "XML".to_owned(),
+                                };
+                                let val_str = match &node.value {
+                                    NodeValue::Primitive { vr, display, multiplicity } => {
+                                        if *multiplicity > 1 || !node.children.is_empty() {
+                                            truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
+                                        } else if vr == "UI" {
+                                            if let Some(name) =
+                                                crate::config::resolve_uid_label(display)
+                                            {
+                                                format!("{display} ({name})")
+                                            } else {
+                                                display.clone()
+                                            }
+                                        } else {
+                                            display.clone()
+                                        }
+                                    }
+                                    NodeValue::Sequence { display, .. } => {
+                                        truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
+                                    }
+                                    NodeValue::SequenceItem { .. } => String::new(),
+                                    NodeValue::Other { .. } => "<binary>".to_owned(),
+                                    NodeValue::Xml { value, .. } => {
+                                        truncate_preview(value, VALUE_PREVIEW_MAX_CHARS)
+                                    }
+                                };
+
+                                let row_coord = row_idx + 1;
+
+                                // Tag column
+                                row.col(|ui| {
+                                    let resp = ui.interact(
+                                        ui.max_rect(),
+                                        row_id.with(0u8),
+                                        egui::Sense::click(),
+                                    );
+                                    row_double_clicked |= resp.double_clicked();
+                                    if resp.clicked()
+                                        && !matches!(
+                                            node.value,
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                        )
+                                    {
+                                        select_and_edit = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        row_context_menu(
+                                            ui,
+                                            &tag_str,
+                                            &node.keyword,
+                                            &vm_str,
+                                            &vr_str,
+                                            &val_str,
+                                            val_for_search.as_deref(),
+                                            instance_sop_class_uid.as_deref(),
+                                            &rows,
+                                            row_idx,
+                                        )
+                                    });
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 0);
+                                    if sel {
+                                        ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                    }
+                                    handle_cell(
+                                        &resp,
+                                        ui,
+                                        row_coord,
+                                        0,
+                                        prev_drag_active,
+                                        prev_anchor,
+                                        &mut new_anchor,
+                                        &mut new_cursor,
+                                        &mut new_drag_active,
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(indent);
+                                        let has_children = !node.children.is_empty();
+                                        if has_children {
+                                            let arrow =
+                                                if node.expanded { "▾" } else { "▸" };
+                                            if ui.small_button(arrow).clicked() {
+                                                toggle_row_idx = Some(row_idx);
+                                            }
+                                        } else {
+                                            ui.add_space(18.0);
+                                        }
+                                        highlighted_label(ui, &tag_str, &search_query, sel);
+                                    });
+                                });
+
+                                // Keyword column
+                                row.col(|ui| {
+                                    let resp = ui.interact(
+                                        ui.max_rect(),
+                                        row_id.with(1u8),
+                                        egui::Sense::click(),
+                                    );
+                                    row_double_clicked |= resp.double_clicked();
+                                    if resp.clicked()
+                                        && !matches!(
+                                            node.value,
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                        )
+                                    {
+                                        select_and_edit = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        row_context_menu(
+                                            ui,
+                                            &tag_str,
+                                            &node.keyword,
+                                            &vm_str,
+                                            &vr_str,
+                                            &val_str,
+                                            val_for_search.as_deref(),
+                                            instance_sop_class_uid.as_deref(),
+                                            &rows,
+                                            row_idx,
+                                        )
+                                    });
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 1);
+                                    if sel {
+                                        ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                    }
+                                    handle_cell(
+                                        &resp,
+                                        ui,
+                                        row_coord,
+                                        1,
+                                        prev_drag_active,
+                                        prev_anchor,
+                                        &mut new_anchor,
+                                        &mut new_cursor,
+                                        &mut new_drag_active,
+                                    );
+                                    highlighted_label(ui, &node.keyword, &search_query, sel);
+                                });
+
+                                // VM column
+                                row.col(|ui| {
+                                    let resp = ui.interact(
+                                        ui.max_rect(),
+                                        row_id.with(2u8),
+                                        egui::Sense::click(),
+                                    );
+                                    row_double_clicked |= resp.double_clicked();
+                                    if resp.clicked()
+                                        && !matches!(
+                                            node.value,
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                        )
+                                    {
+                                        select_and_edit = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        row_context_menu(
+                                            ui,
+                                            &tag_str,
+                                            &node.keyword,
+                                            &vm_str,
+                                            &vr_str,
+                                            &val_str,
+                                            val_for_search.as_deref(),
+                                            instance_sop_class_uid.as_deref(),
+                                            &rows,
+                                            row_idx,
+                                        )
+                                    });
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 2);
+                                    if sel {
+                                        ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                    }
+                                    handle_cell(
+                                        &resp,
+                                        ui,
+                                        row_coord,
+                                        2,
+                                        prev_drag_active,
+                                        prev_anchor,
+                                        &mut new_anchor,
+                                        &mut new_cursor,
+                                        &mut new_drag_active,
+                                    );
+                                    highlighted_label(ui, &vm_str, &search_query, sel);
+                                });
+
+                                // VR column
+                                row.col(|ui| {
+                                    let resp = ui.interact(
+                                        ui.max_rect(),
+                                        row_id.with(3u8),
+                                        egui::Sense::click(),
+                                    );
+                                    row_double_clicked |= resp.double_clicked();
+                                    if resp.clicked()
+                                        && !matches!(
+                                            node.value,
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                        )
+                                    {
+                                        select_and_edit = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        row_context_menu(
+                                            ui,
+                                            &tag_str,
+                                            &node.keyword,
+                                            &vm_str,
+                                            &vr_str,
+                                            &val_str,
+                                            val_for_search.as_deref(),
+                                            instance_sop_class_uid.as_deref(),
+                                            &rows,
+                                            row_idx,
+                                        )
+                                    });
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 3);
+                                    if sel {
+                                        ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                    }
+                                    handle_cell(
+                                        &resp,
+                                        ui,
+                                        row_coord,
+                                        3,
+                                        prev_drag_active,
+                                        prev_anchor,
+                                        &mut new_anchor,
+                                        &mut new_cursor,
+                                        &mut new_drag_active,
+                                    );
+                                    highlighted_label(ui, &vr_str, &search_query, sel);
+                                });
+
+                                // Value column
+                                row.col(|ui| {
+                                    let resp = ui.interact(
+                                        ui.max_rect(),
+                                        row_id.with(4u8),
+                                        egui::Sense::click(),
+                                    );
+                                    row_double_clicked |= resp.double_clicked();
+                                    if resp.clicked()
+                                        && !matches!(
+                                            node.value,
+                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                        )
+                                    {
+                                        select_and_edit = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        row_context_menu(
+                                            ui,
+                                            &tag_str,
+                                            &node.keyword,
+                                            &vm_str,
+                                            &vr_str,
+                                            &val_str,
+                                            val_for_search.as_deref(),
+                                            instance_sop_class_uid.as_deref(),
+                                            &rows,
+                                            row_idx,
+                                        )
+                                    });
+                                    let sel = in_selection(prev_anchor, prev_cursor, row_coord, 4);
+                                    if sel {
+                                        ui.painter().rect_filled(resp.rect, 0.0, SELECTION_BG);
+                                    }
+                                    handle_cell(
+                                        &resp,
+                                        ui,
+                                        row_coord,
+                                        4,
+                                        prev_drag_active,
+                                        prev_anchor,
+                                        &mut new_anchor,
+                                        &mut new_cursor,
+                                        &mut new_drag_active,
+                                    );
+                                    highlighted_label(ui, &val_str, &search_query, sel);
+                                });
+
+                                if row_double_clicked {
+                                    match &node.value {
+                                        NodeValue::Primitive { vr, multiplicity, display } => {
+                                            detail_request = Some((
+                                                tag,
+                                                node.keyword.clone(),
+                                                vr.clone(),
+                                                *multiplicity,
+                                                display.clone(),
+                                            ));
+                                        }
+                                        NodeValue::Other { vr } => {
+                                            detail_request = Some((
+                                                tag,
+                                                node.keyword.clone(),
+                                                vr.clone(),
+                                                0,
+                                                String::new(),
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+
+            let _ = row_count;
+
+            self.sel_anchor = new_anchor;
+            self.sel_cursor = new_cursor;
+            self.sel_drag_active = new_drag_active;
+
+            if let Some(row_idx) = toggle_row_idx {
+                if let Some(ref mut file) = self.file {
+                    toggle_expanded_by_visible_row(&mut file.tree, row_idx);
+                } else if let Some(ref mut vt) = self.view_tree {
+                    toggle_expanded_by_visible_row(vt, row_idx);
+                }
+            }
+
+            if let Some(row_idx) = select_and_edit {
+                let tree_for_sel: Vec<AttrNode> = if let Some(ref file) = self.file {
+                    file.tree.clone()
+                } else if let Some(ref vt) = self.view_tree {
+                    vt.clone()
+                } else {
+                    vec![]
+                };
+                let rows2 = collect_visible_rows(&tree_for_sel, 0);
+                if let Some((node, _)) = rows2.get(row_idx) {
+                    self.selected_tag = Some(node.tag);
+                }
+            }
+
+            if let Some((tag, keyword, vr, multiplicity, raw_value)) = detail_request {
+                let has_adapted =
+                    self.renderer_registry.has_adapted_renderer(&tag, &keyword, &vr);
+                self.detail_dialog = Some(AttributeDetailState {
+                    tag,
+                    keyword,
+                    vr,
+                    multiplicity,
+                    raw_value,
+                    view_mode: if has_adapted {
+                        ViewMode::Adapted
+                    } else {
+                        ViewMode::Raw
+                    },
+                    pixel_texture: None,
+                    pixel_frame_count: 0,
+                    pixel_frame: 0,
+                    pixel_window: (0.0, 0.0),
+                    pixel_error: None,
+                    pixel_decode_attempted: false,
+                });
+            }
+        }
+    }
+}

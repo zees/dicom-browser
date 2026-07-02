@@ -10,6 +10,8 @@ use walkdir::WalkDir;
 
 use dicom_object::DefaultDicomObject;
 
+use log::{debug, error, info, trace, warn};
+
 use crate::config::FileSystemConfig;
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, StudyQuery,
@@ -69,7 +71,7 @@ impl FilesystemBackend {
     pub fn new(config: FileSystemConfig, db_path: impl Into<PathBuf>) -> Self {
         let db_path = db_path.into();
         if let Err(e) = recover_db_after_unclean_shutdown(&db_path) {
-            eprintln!("[FS] startup recovery failed (non-fatal): {e}");
+            warn!("FS startup recovery failed (non-fatal): {e}");
         }
         Self {
             root_path: PathBuf::from(&config.address),
@@ -89,7 +91,7 @@ impl FilesystemBackend {
             Ok(v) => v,
             Err(e) => {
                 if let Err(close_err) = close_result {
-                    eprintln!("[FS] close after failed DB operation also failed: {close_err}");
+                    warn!("FS close after failed DB operation also failed: {close_err}");
                 }
                 return Err(e);
             }
@@ -105,7 +107,7 @@ impl FilesystemBackend {
         conn: &rusqlite::Connection,
         on_progress: &mut dyn FnMut(FsScanProgress),
     ) -> Result<Vec<InstanceRecord>, BackendError> {
-        eprintln!("[FS] scan_and_sync: root={:?}", self.root_path);
+        info!("FS scan_and_sync: root={:?}", self.root_path);
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
 
         // Collect all files on disk: normalized path → mtime
@@ -138,16 +140,16 @@ impl FilesystemBackend {
             .cloned()
             .collect();
 
-        eprintln!(
-            "[FS] scan_and_sync: disk={}, db={}, to_process={}, to_remove={}",
-            total, db_files.len(), to_process.len(), to_remove.len()
+        debug!(
+            "FS scan_and_sync: disk={total}, db={}, to_process={}, to_remove={}",
+            db_files.len(), to_process.len(), to_remove.len()
         );
 
         // Fast path: nothing changed
         if to_process.is_empty() && to_remove.is_empty() {
             let cached_records = load_all_for_root(conn, &root_path_str)?;
             on_progress(FsScanProgress { processed: total, total, parsed: 0 });
-            eprintln!("[FS] scan_and_sync: fast path hit (no changes)");
+            debug!("FS scan_and_sync: fast path (no changes), {} cached records", cached_records.len());
             return Ok(cached_records);
         }
 
@@ -174,10 +176,10 @@ impl FilesystemBackend {
             let mtime = disk_files[path_str];
             match parse_and_cache(conn, path, path_str, mtime) {
                 Some(rec) => {
-                    eprintln!("[FS] parsed OK: sop={}", rec.sop_instance_uid);
+                    trace!("FS parsed: sop={} path={path_str}", rec.sop_instance_uid);
                     parsed += 1;
                 }
-                None => eprintln!("[FS] skipped (not DICOM or missing UIDs): {path_str}"),
+                None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),
             }
             on_progress(FsScanProgress {
                 processed: idx + 1,
@@ -186,7 +188,7 @@ impl FilesystemBackend {
             });
         }
 
-        eprintln!("[FS] scan_and_sync: {} parsed, {} removed", parsed, to_remove.len());
+        info!("FS scan_and_sync done: parsed={parsed}, removed={}", to_remove.len());
         load_all_for_root(conn, &root_path_str)
     }
 }
@@ -221,19 +223,19 @@ impl DicomBackend for FilesystemBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        eprintln!("[FS] query_studies: start");
+        debug!("FS query_studies: root={:?}", self.root_path);
         self.with_db_connection(|conn| {
             let records = self.scan_and_sync(conn, &mut |_| {})?;
-            eprintln!("[FS] query_studies: {} records after scan", records.len());
+            debug!("FS query_studies: {} records after scan", records.len());
 
             let filtered: Vec<InstanceRecord> = records
                 .into_iter()
                 .filter(|r| record_matches_query(r, query))
                 .collect();
-            eprintln!("[FS] query_studies: {} records after filter", filtered.len());
+            debug!("FS query_studies: {} records after filter", filtered.len());
 
             let mut patients = group_into_patients(filtered);
-            eprintln!("[FS] query_studies: {} patients grouped", patients.len());
+            info!("FS query_studies: {} patient(s) found", patients.len());
 
             // Strip instances — only study-level data is requested here.
             for patient in &mut patients {
@@ -252,21 +254,21 @@ impl DicomBackend for FilesystemBackend {
         query: &StudyQuery,
         on_progress: &mut dyn FnMut(usize, usize, usize),
     ) -> Result<Vec<Patient>, BackendError> {
-        eprintln!("[FS] query_studies_with_progress: start");
+        debug!("FS query_studies_with_progress: root={:?}", self.root_path);
         self.with_db_connection(|conn| {
             let records = self.scan_and_sync(conn, &mut |p| {
                 on_progress(p.processed, p.total, p.parsed);
             })?;
-            eprintln!("[FS] query_studies_with_progress: {} records after scan", records.len());
+            debug!("FS query_studies_with_progress: {} records after scan", records.len());
 
             let filtered: Vec<InstanceRecord> = records
                 .into_iter()
                 .filter(|r| record_matches_query(r, query))
                 .collect();
-            eprintln!("[FS] query_studies_with_progress: {} records after filter", filtered.len());
+            debug!("FS query_studies_with_progress: {} records after filter", filtered.len());
 
             let mut patients = group_into_patients(filtered);
-            eprintln!("[FS] query_studies_with_progress: {} patients grouped", patients.len());
+            info!("FS query_studies_with_progress: {} patient(s) found", patients.len());
 
             for patient in &mut patients {
                 for study in &mut patient.studies {
@@ -282,7 +284,8 @@ impl DicomBackend for FilesystemBackend {
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
         self.with_db_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT series_instance_uid, series_number, modality, series_description
+                "SELECT series_instance_uid, series_number, modality, series_description,
+                        MIN(content_date), MIN(content_time)
                  FROM instances WHERE study_instance_uid = ?1
                  GROUP BY series_instance_uid",
             ).map_err(|e| BackendError(e.to_string()))?;
@@ -294,15 +297,19 @@ impl DicomBackend for FilesystemBackend {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4).unwrap_or_default(),
+                        row.get::<_, String>(5).unwrap_or_default(),
                     ))
                 })
                 .map_err(|e| BackendError(e.to_string()))?
                 .filter_map(|r| r.ok())
-                .map(|(uid, num, modality, desc)| Series {
+                .map(|(uid, num, modality, desc, s_date, s_time)| Series {
                     series_instance_uid: uid.clone(),
                     series_number: num.clone(),
                     modality: modality.clone(),
                     series_description: desc.clone(),
+                    series_date: s_date,
+                    series_time: s_time,
                     instances: Vec::new(),
                     attributes: vec![
                         DicomAttribute::new("(0020,000E)", "SeriesInstanceUID", &uid),
@@ -398,6 +405,7 @@ impl DicomBackend for FilesystemBackend {
         sop_instance_uid: &str,
         _sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
+        debug!("FS get_instance: sop={sop_instance_uid}");
         self.with_db_connection(|conn| {
             let path_str: String = conn
                 .query_row(
@@ -411,6 +419,7 @@ impl DicomBackend for FilesystemBackend {
 
             let path = PathBuf::from(&path_str);
             if !path.exists() {
+                error!("FS get_instance: file no longer exists: {path_str}");
                 return Err(BackendError(format!("File no longer exists: {path_str}")));
             }
 
@@ -419,19 +428,23 @@ impl DicomBackend for FilesystemBackend {
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
+        info!("FS store_instance: {}", file_path.display());
         let dest_name = dicom_object::open_file(file_path)
             .ok()
-            .map(|obj| {
+            .and_then(|obj| {
                 let uid = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
                 if uid.is_empty() { None } else { Some(format!("{uid}.dcm")) }
             })
-            .flatten()
             .or_else(|| file_path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| format!("{}.dcm", Uuid::new_v4()));
 
         let dest = self.root_path.join(&dest_name);
         std::fs::copy(file_path, &dest)
-            .map_err(|e| BackendError(format!("FS store: copy to {}: {e}", dest.display())))?;
+            .map_err(|e| {
+                error!("FS store_instance: copy to {} failed: {e}", dest.display());
+                BackendError(format!("FS store: copy to {}: {e}", dest.display()))
+            })?;
+        info!("FS store_instance: copied to {}", dest.display());
         Ok(())
     }
 
@@ -443,8 +456,12 @@ impl DicomBackend for FilesystemBackend {
             format!("{uid}.dcm")
         };
         let dest = self.root_path.join(&dest_name);
+        info!("FS store_instance_object: sop={uid} → {}", dest.display());
         obj.write_to_file(&dest)
-            .map_err(|e| BackendError(format!("FS store: write to {}: {e}", dest.display())))?;
+            .map_err(|e| {
+                error!("FS store_instance_object: write to {} failed: {e}", dest.display());
+                BackendError(format!("FS store: write to {}: {e}", dest.display()))
+            })?;
         Ok(())
     }
 }

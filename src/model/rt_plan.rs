@@ -11,6 +11,7 @@ pub struct RtPlanBeam {
     pub description: String,
     pub treatment_machine_name: String,
     pub source_axis_distance_mm: Option<f32>,
+    pub treatment_delivery_type: String,
     pub mlc: Option<RtMlcDefinition>,
     pub control_points: Vec<RtControlPoint>,
 }
@@ -19,6 +20,7 @@ pub struct RtPlanBeam {
 pub struct RtControlPoint {
     pub index: usize,
     pub gantry_angle_deg: f32,
+    pub gantry_rotation_direction: String,
     pub collimator_angle_deg: f32,
     pub patient_support_angle_deg: f32,
     pub isocenter_mm: Option<[f32; 3]>,

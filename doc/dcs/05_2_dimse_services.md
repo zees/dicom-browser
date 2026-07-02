@@ -1,0 +1,92 @@
+# 5.2 DIMSE Services
+
+## 5.2.1 Basic Worklist Management Service
+
+Not implemented.
+
+## 5.2.2 Modality Performed Procedure Step Service
+
+Not implemented.
+
+## 5.2.3 Unified Worklist and Procedure Step Service
+
+Not implemented.
+
+## 5.2.4 Instance Availability Notification Service
+
+Not implemented.
+
+## 5.2.5 Storage Service
+
+### 5.2.5.1 SCU of the Storage SOP Classes
+
+The browser acts as Storage SCU in two situations:
+
+1. **C-GET sub-operations:** after a C-GET-RSP (Pending) is received, the remote SCP sends C-STORE-RQ sub-operations back on the same association. The browser accepts these and responds with C-STORE-RSP. No separate association is initiated.
+2. **Trans-Move (direct store):** when copying from any backend to a DIMSE destination, each retrieved instance is sent to the remote PACS via a new C-STORE-RQ association.
+
+**Proposed SOP Classes (for outbound C-STORE associations):** the specific Storage SOP class of the instance being stored. See 9 for the supported SOP class list.
+
+**Transfer Syntaxes Proposed:** Implicit VR Little Endian (1.2.840.10008.1.2), Explicit VR Little Endian (1.2.840.10008.1.2.1). For RT-specific SOP classes (RT Plan, RT Dose, RT Structure Set), only Implicit VR Little Endian is proposed, as many clinical RT systems do not support Explicit VR for these objects.
+
+#### 5.2.5.1.1 Transcoding of Transfer Syntaxes
+
+The browser re-encodes the dataset in the transfer syntax accepted for the negotiated presentation context. Transcoding between Implicit VR Little Endian and Explicit VR Little Endian is supported. Compressed transfer syntaxes are not transcoded; if the dataset's original transfer syntax is not accepted by the remote SCP, the C-STORE operation fails.
+
+### 5.2.5.2 Transient SCP of the Storage SOP Classes (C-MOVE sub-operations)
+
+When `retrieve_method = "c_move"`, a transient SCP listener accepts inbound C-STORE-RQ sub-operations from the remote PACS. The browser:
+
+- Accepts C-STORE-RQ for all Storage SOP classes listed in 9.
+- Demultiplexes sub-operations by `MoveOriginatorMessageID`.
+- Sends C-STORE-RSP (Success) after parsing and buffering the received dataset.
+- Returns the parsed dataset to the requesting C-MOVE operation in the browser.
+
+## 5.2.6 Storage Commitment Service
+
+Not implemented.
+
+## 5.2.7 Query/Retrieve Service Class
+
+### 5.2.7.1 SCU of the Study Root Q/R Information Model – FIND SOP Class
+
+The browser establishes an outbound association, encodes the C-FIND identifier in the negotiated transfer syntax (Implicit VR Little Endian), and collects all C-FIND-RSP (Pending) datasets. The identifier attributes at each query level are listed in 9.
+
+Queries are issued at three levels:
+- **STUDY** level: to populate the patient/study tree.
+- **SERIES** level: after expanding a study node.
+- **IMAGE** level: after expanding a series node; modality-specific attributes are requested for RT and image series.
+
+### 5.2.7.2 SCU of the Patient Root Q/R Information Model – FIND SOP Class
+
+Not implemented. The browser uses only Study Root on outbound associations.
+
+### 5.2.7.3 SCU of the Study Root Q/R Information Model – GET SOP Class
+
+Used when `retrieve_method = "c_get"` (default). The browser sends a C-GET-RQ to the remote SCP and processes the resulting C-STORE-RQ sub-operations on the same association.
+
+Two retrieval modes are available:
+- **Series-level C-GET** (`retrieve_mode = "series_get"`, default): one C-GET-RQ with `QueryRetrieveLevel = SERIES` retrieves all instances in a series.
+- **Parallel instance-level C-GET** (`retrieve_mode = "parallel_instance_get"`): one C-GET-RQ per instance at `QueryRetrieveLevel = IMAGE`, run in parallel up to `max_associations`.
+
+For single-instance retrieval (e.g., opening a DICOM object), an IMAGE-level C-GET is always used.
+
+**Proposed presentation contexts:** Study Root Q/R – Get, plus all Storage SOP classes listed in 9 (to accept the C-STORE sub-operations from the SCP). RT-specific classes are proposed with Implicit VR Little Endian only.
+
+### 5.2.7.4 SCU of the Patient Root Q/R Information Model – GET SOP Class
+
+Not implemented.
+
+### 5.2.7.5 SCU of the Study Root Q/R Information Model – MOVE SOP Class
+
+Used when `retrieve_method = "c_move"`. The browser sends a C-MOVE-RQ to the remote SCP with the local C-MOVE AE title as the move destination. A transient local SCP listener (see 5.2.5.2) receives the resulting C-STORE sub-operations.
+
+QueryRetrieveLevel may be STUDY, SERIES, or IMAGE.
+
+### 5.2.7.6 SCU of the Patient Root Q/R Information Model – MOVE SOP Class
+
+Not implemented.
+
+## 5.2.8 Print Management Service
+
+Not implemented.

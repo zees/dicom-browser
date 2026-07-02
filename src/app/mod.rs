@@ -1,13 +1,16 @@
+use log::{error, warn};
 use std::sync::{Arc, mpsc::{self, Receiver}};
 
 use eframe::CreationContext;
-use egui::{Color32, RichText};
-use rfd::FileDialog;
 
+mod app_ui;
+mod create_zip_worker;
 mod diff;
 mod dose_worker;
+mod extract_data_worker;
 mod local_files;
 mod navigation;
+mod recent_dialog;
 mod recent_items;
 mod reg_worker;
 mod rtplan_worker;
@@ -15,30 +18,38 @@ mod rt_bundle_worker;
 mod rtstruct_worker;
 mod search;
 mod series_worker;
+mod splash;
 mod tabs;
 mod task_handler;
+pub(crate) mod temp_dir;
+mod tls_prompt;
 mod trans_move;
 mod tree_actions;
 mod types;
+mod zip_extract;
+
+pub(crate) use temp_dir::TempDirGuard;
 
 use crate::backend::{DicomBackend, Patient};
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
-use crate::config::Config;
+use crate::config::{AppSettings, Config};
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
-    structure_view::{self, QueryAttributesSearch, StructureViewContent},
+    attribute_lookup_dialog::AttributeLookupDialog,
+    get_updates_dialog::GetUpdatesDialog,
+    settings_dialog::SettingsDialog,
+    structure_view::StructureViewContent,
     trans_move_dialog::TransMoveDialog,
-    tree_view::{self, SearchMarks, TreeSelection, TreeViewState},
+    tree_view::{SearchMarks, TreeSelection, TreeViewState},
 };
 
 use self::search::SearchUiState;
-use self::tabs::{show_instance_tabs, show_loading_spinner, TabAction};
-use self::types::{DiffSource, PendingNavigation, TabContent, TaskResult, ViewerTab};
-use self::recent_items::{RecentItem, RecentItemsStore};
+use self::types::{DiffSource, PendingNavigation, TaskResult, ViewerTab};
+use self::recent_items::RecentItemsStore;
 
 #[derive(Clone)]
-struct TlsCertPromptState {
+pub(super) struct TlsCertPromptState {
     diagnostics: crate::backend::tls::CertDiagnostics,
     error: String,
 }
@@ -51,6 +62,8 @@ pub struct DicomBrowserApp {
     backend: Option<Arc<dyn DicomBackend>>,
     /// Only populated when the active backend is a FilesystemBackend.
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
+    /// Holds the extracted temp dir alive while a zip-backed backend is active.
+    backend_zip_guard: Option<Arc<TempDirGuard>>,
     /// Cached reference data keyed by SOP Instance UID. Only populated for filesystem backend.
     instance_refs: std::collections::HashMap<String, InstanceReferences>,
     patients: Vec<Patient>,
@@ -76,7 +89,7 @@ pub struct DicomBrowserApp {
 
     // Frames buffered from the worker; released in small batches per repaint
     // so the progress bar advances visibly.
-    frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame)>,
+    frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame, String)>,
     // Tab indices for which SeriesViewerDone arrived but frame_inbox still
     // holds frames; finalized once the inbox drains.
     pending_done: std::collections::HashSet<usize>,
@@ -101,6 +114,9 @@ pub struct DicomBrowserApp {
     // About window visibility.
     show_about_dialog: bool,
 
+    // Settings dialog.
+    settings_dialog: SettingsDialog,
+
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
 
@@ -112,17 +128,36 @@ pub struct DicomBrowserApp {
     // RT Bundle viewer state. Populated when the user triggers "View RT Data".
     rt_bundle_state: Option<RtBundleState>,
 
+    // Standalone MLC leaf position viewer dialog.
+    mlc_viewer_dialog: Option<crate::ui::mlc_view::MlcViewerDialog>,
+
     // Recent open items (local files now; URL-backed items later).
     recent_items: Option<RecentItemsStore>,
     recent_items_error: Option<String>,
     show_recent_items_dialog: bool,
     recent_items_search: String,
     recent_items_selected: Option<String>,
+
+    // Named DICOM destinations for Send push modes.
+    pub(super) send_destinations: Vec<crate::config::SendDestination>,
+
+    // Lookup Attribute dialog.
+    attribute_lookup_dialog: AttributeLookupDialog,
+
+    // FHIR subscription dialog.
+    get_updates_dialog: GetUpdatesDialog,
+
+    // True while an MPR viewer is covering the full window (no panels, no title bar).
+    mpr_fullscreen: bool,
+
+    // Splash screen: instant at startup, cleared after 3 seconds.
+    splash_start: Option<std::time::Instant>,
+    logo_texture: Option<egui::TextureHandle>,
 }
 
 impl DicomBrowserApp {
     pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
-        Self::new_with_options(cc, true, true, ipc_rx, None, None)
+        Self::new_with_options(cc, true, true, ipc_rx, None, None, false)
     }
 
     /// Create the app with explicit panel visibility and an optional file to preload
@@ -134,9 +169,18 @@ impl DicomBrowserApp {
         ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>,
         preload_file: Option<&str>,
         startup_input: Option<&str>,
+        skip_splash: bool,
     ) -> Self {
+        // Register the GPU resources used by the 3D info pane. Needs the wgpu
+        // render state, which is only present because we asked eframe for the
+        // wgpu renderer in main.rs.
+        if let Some(render_state) = cc.wgpu_render_state.as_ref() {
+            crate::ui::mpr_viewer::three_d_ensure_renderer(render_state);
+        }
+
         let cfg = Config::load_or_default();
         let last_address = cfg.last_address().unwrap_or("").to_owned();
+        let send_destinations = cfg.send_destinations.clone();
         let mut address_bar = AddressBar::from_history(cfg.connections, last_address);
 
         if let Some(input) = startup_input {
@@ -144,11 +188,6 @@ impl DicomBrowserApp {
             if !input.is_empty() {
                 address_bar.current = input.to_owned();
                 address_bar.editing = input.to_owned();
-                if !address_bar.history.iter().any(|c| c.address() == input) {
-                    let conn = crate::backend::default_connection_for_address(input);
-                    address_bar.history.insert(0, conn);
-                    address_bar.history.truncate(20);
-                }
             }
         }
         let patients = Vec::new();
@@ -173,7 +212,7 @@ impl DicomBrowserApp {
         let (recent_items, recent_items_error) = match RecentItemsStore::open_default() {
             Ok(store) => (Some(store), None),
             Err(error) => {
-                eprintln!("[APP] recent-items DB unavailable: {error}");
+                warn!("[APP] recent-items DB unavailable: {error}");
                 (None, Some(error))
             }
         };
@@ -182,6 +221,7 @@ impl DicomBrowserApp {
             address_bar,
             backend: None,
             reference_backend: None,
+            backend_zip_guard: None,
             instance_refs: std::collections::HashMap::new(),
             patients,
             tree_state,
@@ -207,15 +247,41 @@ impl DicomBrowserApp {
             tls_cert_prompt: None,
             diff_base: None,
             show_about_dialog: false,
+            settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
             rt_bundle_state: None,
+            mlc_viewer_dialog: None,
             recent_items,
             recent_items_error,
             show_recent_items_dialog: false,
             recent_items_search: String::new(),
             recent_items_selected: None,
+            send_destinations,
+            attribute_lookup_dialog: AttributeLookupDialog::default(),
+            get_updates_dialog: GetUpdatesDialog::default(),
+            mpr_fullscreen: false,
+            splash_start: if skip_splash || AppSettings::load_or_default().disable_splash { None } else { Some(std::time::Instant::now()) },
+            logo_texture: {
+                let png_bytes = include_bytes!("../../icon/dicom_browser_logo.png");
+                if let Ok(img) = image::load_from_memory(png_bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let pixels: Vec<egui::Color32> = rgba
+                        .pixels()
+                        .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+                        .collect();
+                    let color_image = egui::ColorImage {
+                        size: [w as usize, h as usize],
+                        pixels,
+                        source_size: egui::epaint::vec2(w as f32, h as f32),
+                    };
+                    Some(cc.egui_ctx.load_texture("splash_logo", color_image, egui::TextureOptions::default()))
+                } else {
+                    None
+                }
+            },
         };
 
         if let Some(path) = preload_file {
@@ -242,765 +308,13 @@ impl DicomBrowserApp {
         self.show_viewer = true;
         self.open_local_diff_files(left_path, right_path);
     }
-
-    fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
-        for action in actions {
-            match action {
-                TabAction::ViewRegistration(tab_idx) => {
-                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
-                        continue;
-                    };
-                    let source = match &tab.content {
-                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
-                        _ => continue,
-                    };
-
-                    match source {
-                        DiffSource::Remote(selection) => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
-                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
-                            } else {
-                                self.status = "Could not resolve the selected registration instance.".to_owned();
-                            }
-                        }
-                        DiffSource::Local { sop_uid, .. } => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
-                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
-                            } else {
-                                self.status = "View Registration requires the instance to be available in the active backend.".to_owned();
-                            }
-                        }
-                    }
-                }
-                TabAction::ViewStructuredReport(tab_idx) => {
-                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
-                        continue;
-                    };
-                    let source = match &tab.content {
-                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
-                        _ => continue,
-                    };
-
-                    match source {
-                        DiffSource::Remote(selection) => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
-                                self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
-                            } else {
-                                self.status = "Could not resolve the selected structured report instance.".to_owned();
-                            }
-                        }
-                        DiffSource::Local { path, .. } => {
-                            self.open_local_structured_report_file(path);
-                        }
-                    }
-                }
-                TabAction::SetDiffBase(tab_idx) => {
-                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
-                        self.status = "The selected tab is not ready for diff yet.".to_owned();
-                        continue;
-                    };
-                    self.status = format!("Diff file A selected: {}", source.label());
-                    self.diff_base = Some(source);
-                }
-                TabAction::CompareWithDiffBase(tab_idx) => {
-                    let Some(base) = self.diff_base.clone() else {
-                        self.status = "No diff file A selected yet.".to_owned();
-                        continue;
-                    };
-                    let Some(right) = self.diff_source_for_tab(tab_idx) else {
-                        self.status = "The selected tab is not ready for diff yet.".to_owned();
-                        continue;
-                    };
-                    self.open_diff_between(base, right, ctx);
-                }
-                TabAction::CompareWithOpenTab {
-                    current_idx,
-                    other_idx,
-                } => {
-                    let Some(current) = self.diff_source_for_tab(current_idx) else {
-                        self.status = "The selected tab is not ready for diff yet.".to_owned();
-                        continue;
-                    };
-                    let Some(other) = self.diff_source_for_tab(other_idx) else {
-                        self.status = "The selected open file is not ready for diff yet.".to_owned();
-                        continue;
-                    };
-                    self.open_diff_between(other, current, ctx);
-                }
-                TabAction::OpenTransMove(tab_idx) => {
-                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
-                        self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
-                        eprintln!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
-                        continue;
-                    };
-                    match source {
-                        DiffSource::Remote(selection) => {
-                            eprintln!(
-                                "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
-                                selection.study_uid,
-                                selection.series_uid,
-                                selection.sop_uid,
-                            );
-                            if let Some(spec) = self.build_trans_move_spec_for_selection(&selection) {
-                                let Some(backend) = self.backend.as_ref() else {
-                                    self.status = "Trans-Move: no active source backend.".to_owned();
-                                    ctx.request_repaint();
-                                    continue;
-                                };
-                                let first_addr = self.address_bar.history.first()
-                                    .map(|c| c.address().to_owned());
-                                self.status = format!("Opening Trans-Move for {}", selection.label);
-                                self.trans_move_dialog.open_for(
-                                    spec,
-                                    crate::ui::trans_move_dialog::TransMoveSource::Backend(std::sync::Arc::clone(backend)),
-                                    first_addr.as_deref(),
-                                );
-                                ctx.request_repaint();
-                            } else {
-                                self.status = format!(
-                                    "Could not resolve the tab instance for Trans-Move: {}",
-                                    selection.label,
-                                );
-                                eprintln!(
-                                    "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
-                                    selection.study_uid,
-                                    selection.series_uid,
-                                    selection.sop_uid,
-                                );
-                                ctx.request_repaint();
-                            }
-                        }
-                        DiffSource::Local { path, label, .. } => {
-                            match self.build_local_send_context(&path, &label) {
-                                Ok((spec, source)) => {
-                                    let first_addr = self.address_bar.history.first()
-                                        .map(|c| c.address().to_owned());
-                                    self.status = format!("Opening Send dialog for {}", label);
-                                    self.trans_move_dialog.open_for(
-                                        spec,
-                                        source,
-                                        first_addr.as_deref(),
-                                    );
-                                    eprintln!(
-                                        "[TAB] Send requested for local file: {}",
-                                        path.display(),
-                                    );
-                                }
-                                Err(error) => {
-                                    self.status = error.clone();
-                                    eprintln!(
-                                        "[TAB] Send setup failed for local file {}: {}",
-                                        path.display(),
-                                        error,
-                                    );
-                                }
-                            }
-                            ctx.request_repaint();
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
         if let Some(backend) = self.backend.as_ref() {
             if let Err(e) = backend.shutdown() {
-                eprintln!("[APP] backend shutdown failed: {e}");
-            }
-        }
-    }
-}
-
-impl eframe::App for DicomBrowserApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.handle_os_drop(ui.ctx());
-        self.process_background_results(ui);
-
-        // ----------------------------------------------------------------
-        // Top bar: View menu + optional address bar (shown when browser is on)
-        // ----------------------------------------------------------------
-        egui::Panel::top("top_panel")
-            .show_inside(ui, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    ui.menu_button("File", |ui| {
-                        if ui.button("Open File...").clicked() {
-                            if let Some(path) = FileDialog::new().pick_file() {
-                                self.process_local_paths(vec![path]);
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Open Recent...").clicked() {
-                            self.show_recent_items_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Open Folder...").clicked() {
-                            if let Some(path) = FileDialog::new().pick_folder() {
-                                self.process_local_paths(vec![path]);
-                            }
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Exit").clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("View", |ui| {
-                        ui.checkbox(&mut self.show_browser, "Browser");
-                        ui.checkbox(&mut self.show_structure_view, "Structure View");
-                        ui.checkbox(&mut self.show_viewer, "Viewer");
-                    });
-                    ui.menu_button("Help", |ui| {
-                        if ui.button("About").clicked() {
-                            self.show_about_dialog = true;
-                            ui.close();
-                        }
-                    });
-                });
-                if self.show_browser {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.heading("🏥");
-                        ui.add_space(4.0);
-                        if self.address_bar.show(ui) {
-                            self.connect_to_address();
-                        }
-                        if self.address_bar.settings_changed {
-                            self.persist_address_history();
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-            });
-
-        if self.show_about_dialog {
-            let mut about_open = self.show_about_dialog;
-            egui::Window::new("About")
-                .open(&mut about_open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.heading("DICOM Browser");
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                    ui.add_space(6.0);
-                    ui.label("Open DICOM files, browse studies/series/instances, and compare instances.");
-                    ui.add_space(6.0);
-                    ui.label("NOTE: This is not a medical device. Do not use for clinical diagnosis or treatment decisions.");
-                });
-            self.show_about_dialog = about_open;
-        }
-
-        if self.show_recent_items_dialog {
-            self.show_recent_items_window(ui.ctx());
-        }
-
-        self.show_tls_cert_prompt(ui.ctx());
-
-        // ----------------------------------------------------------------
-        // Status bar (bottom)
-        // ----------------------------------------------------------------
-        egui::Panel::bottom("status_bar")
-            .min_size(24.0)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&self.status)
-                            .small()
-                            .color(Color32::from_gray(160)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(self.backend.as_ref().map(|b| b.name()).unwrap_or("No backend"))
-                                .small()
-                                .color(Color32::from_gray(120)),
-                        );
-                    });
-                });
-            });
-
-        // ----------------------------------------------------------------
-        // Right panels — added furthest-right first.
-        // Viewer is only a side panel when the browser is also
-        // visible; when the browser is off it fills the central panel.
-        // ----------------------------------------------------------------
-        if self.show_viewer && self.show_browser {
-            let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
-            let five_sixth_screen = ui.ctx().content_rect().width() * 5.0 / 6.0;
-            egui::Panel::right("viewer_panel")
-                .resizable(true)
-                .default_size(two_third_screen)
-                .min_size(400.0)
-                .max_size(five_sixth_screen)
-                .show_inside(ui, |ui| {
-                    let actions = show_instance_tabs(
-                        &mut self.instance_tabs,
-                        &mut self.active_tab,
-                        ui,
-                    );
-                    self.handle_tab_actions(actions, ui.ctx());
-                });
-        }
-
-        if self.show_structure_view {
-            let half_screen = ui.ctx().content_rect().width() / 2.0;
-            egui::Panel::right("structure_view_panel")
-                .resizable(true)
-                .default_size(420.0)
-                .min_size(280.0)
-                .max_size(half_screen)
-                .show_inside(ui, |ui| {
-                    let mut search_ctx = QueryAttributesSearch {
-                        active: self.search.active,
-                        text: &mut self.search.text,
-                        running: self.search.running,
-                        pending: self.search.pending,
-                        total: self.search.total,
-                    };
-                    let mut rt_bundle_actions = Vec::new();
-                    let panel_action = structure_view::show_structure_view(
-                        ui,
-                        &self.structure_view_content,
-                        &self.patients,
-                        &self.selection,
-                        &mut search_ctx,
-                        self.rt_bundle_state.as_ref(),
-                        &mut rt_bundle_actions,
-                    );
-                    match self.structure_view_content {
-                        StructureViewContent::QueryAttributes => {
-                            if panel_action {
-                                if self.search.running {
-                                    // Queue for after current search finishes
-                                    self.search.queued = Some(self.search.text.clone());
-                                } else if self.search.text.is_empty() {
-                                    // "Clear" pressed
-                                    self.search_marks.clear();
-                                } else {
-                                    self.start_search_queries(ui.ctx());
-                                }
-                            }
-                        }
-                        StructureViewContent::RtBundles => {
-                            if panel_action {
-                                // User clicked "← Back": return to query attributes view.
-                                self.structure_view_content = StructureViewContent::QueryAttributes;
-                                self.rt_bundle_state = None;
-                            }
-                        }
-                    }
-                    if !rt_bundle_actions.is_empty() {
-                        self.handle_tree_actions(rt_bundle_actions, ui);
-                    }
-                });
-        }
-
-        // ----------------------------------------------------------------
-        // Central panel: tree view when browser is on; full-width instance
-        // viewer when browser is off; otherwise an empty placeholder.
-        // ----------------------------------------------------------------
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            if self.show_browser {
-                ui.horizontal(|ui| {
-                    ui.heading("Patients / Studies");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
-                            self.refresh_from_backend();
-                        }
-                        if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
-                            for v in &mut self.tree_state.patients_open {
-                                *v = true;
-                            }
-                            for row in &mut self.tree_state.studies_open {
-                                for v in row {
-                                    *v = true;
-                                }
-                            }
-                        }
-                        if ui.small_button(" - ").on_hover_text("Collapse all").clicked() {
-                            for v in &mut self.tree_state.patients_open {
-                                *v = false;
-                            }
-                        }
-                    });
-                });
-                ui.separator();
-
-                if self.loading_patients {
-                    if let Some((processed, total, parsed)) = self.patients_load_progress {
-                        if total > 0 {
-                            let progress = processed as f32 / total as f32;
-                            ui.add(
-                                egui::ProgressBar::new(progress)
-                                    .text(format!(
-                                        "Scanning files: {processed} / {total} (parsed: {parsed})"
-                                    ))
-                                    .animate(true),
-                            );
-                        } else {
-                            show_loading_spinner(ui, "Querying patients…");
-                        }
-                    } else {
-                        show_loading_spinner(ui, "Querying patients…");
-                    }
-                    ui.ctx().request_repaint();
-                }
-                let open_attribute_files: Vec<(String, String)> = self
-                    .instance_tabs
-                    .iter()
-                    .filter_map(|tab| {
-                        if let TabContent::Attribute {
-                            sop_uid,
-                            path,
-                            loading,
-                            ..
-                        } = &tab.content
-                        {
-                            if *loading || path.as_os_str().is_empty() {
-                                return None;
-                            }
-                            let file_name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            let label = if file_name.is_empty() {
-                                tab.label.clone()
-                            } else {
-                                format!("{}: {}", tab.label, file_name)
-                            };
-                            Some((sop_uid.clone(), label))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let actions = tree_view::show_tree(
-                    ui,
-                    &self.patients,
-                    &mut self.tree_state,
-                    &mut self.selection,
-                    &open_attribute_files,
-                    &self.search_marks,
-                    &self.instance_refs,
-                    self.reference_backend.is_some(),
-                );
-                self.handle_tree_actions(actions, ui);
-            } else if self.show_viewer {
-                // Browser is off — viewer fills the full central panel.
-                let actions = show_instance_tabs(
-                    &mut self.instance_tabs,
-                    &mut self.active_tab,
-                    ui,
-                );
-                self.handle_tab_actions(actions, ui.ctx());
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("All panels hidden. Use the View menu to show panels.")
-                            .italics()
-                            .color(Color32::GRAY),
-                    );
-                });
-            }
-        });
-
-        // Trans-Move dialog — show after panel actions so a tab-menu request can
-        // open the dialog in the same frame.
-        if self.trans_move_dialog.open {
-            let ctx = ui.ctx().clone();
-            if let Some(req) = self.trans_move_dialog.show(
-                &ctx,
-                ui,
-                &mut self.address_bar.history,
-            ) {
-                self.start_trans_move(req, &ctx);
-            }
-        }
-    }
-}
-
-impl DicomBrowserApp {
-    pub(super) fn try_open_tls_prompt_for_current_error(&mut self, error: &str) -> bool {
-        if self.tls_cert_prompt.is_some() {
-            return true;
-        }
-
-        let resolved = crate::backend::resolve_address(&self.address_bar.current, &self.address_bar.history);
-        let likely_cert_problem = crate::backend::tls::looks_like_certificate_error(error);
-        let likely_tls_problem = crate::backend::tls::looks_like_tls_handshake_error(error);
-
-        let should_probe = match &resolved.connection {
-            crate::config::Connection::DicomWeb(cfg) => {
-                let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
-                is_https || likely_cert_problem || likely_tls_problem
-            }
-            crate::config::Connection::Dimse(cfg) => {
-                let dimse_tls_enabled = cfg.use_tls || cfg.address.starts_with("dimses://");
-                if dimse_tls_enabled {
-                    true
-                } else {
-                    likely_cert_problem || likely_tls_problem
-                }
-            }
-            crate::config::Connection::FileSystem(_) => false,
-        };
-        if !should_probe {
-            return false;
-        }
-
-        let diagnostics = match resolved.connection {
-            crate::config::Connection::DicomWeb(cfg) => {
-                crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
-            }
-            crate::config::Connection::Dimse(cfg) => {
-                crate::backend::tls::diagnose_dimse_certificate(&cfg.address, cfg.tls_server_name.as_deref()).ok()
-            }
-            crate::config::Connection::FileSystem(_) => None,
-        };
-
-        if let Some(diag) = diagnostics {
-            self.tls_cert_prompt = Some(TlsCertPromptState {
-                diagnostics: diag,
-                error: error.to_owned(),
-            });
-            self.status = "TLS certificate validation failed. Review certificate details before trusting.".to_owned();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn show_tls_cert_prompt(&mut self, ctx: &egui::Context) {
-        let Some(prompt) = self.tls_cert_prompt.clone() else {
-            return;
-        };
-
-        let mut open = true;
-        let action = crate::ui::tls_cert_dialog::show_tls_cert_dialog(
-            ctx,
-            &mut open,
-            &prompt.diagnostics,
-            &prompt.error,
-            crate::ui::tls_cert_dialog::TlsCertDialogTexts {
-                title: "Untrusted TLS Certificate",
-                warning: "Certificate was collected using unverified diagnostics mode.",
-                warning_color: egui::Color32::DARK_RED,
-                trust_label: "Trust & reconnect",
-                cancel_label: "Cancel",
-                min_width: 640.0,
-                id_prefix: "app",
-            },
-        );
-
-        if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust) {
-            let mut imported = 0usize;
-            let mut last_error: Option<String> = None;
-            let mut updated_tls_server_name = false;
-            let mut updated_dicomweb_address = false;
-            for cert in &prompt.diagnostics.cert_chain_der {
-                match crate::backend::tls::import_der_cert(cert) {
-                    Ok(was_imported) => {
-                        if was_imported {
-                            imported += 1;
-                        }
-                    }
-                    Err(e) => last_error = Some(e),
-                }
-            }
-
-            if self.address_bar.current.contains('@') && prompt.diagnostics.host.parse::<std::net::IpAddr>().is_ok() {
-                if let Some(dns) = crate::backend::tls::first_dns_san(&prompt.diagnostics.info.sans) {
-                    if let Some(conn) = self
-                        .address_bar
-                        .history
-                        .iter_mut()
-                        .find(|c| c.address() == self.address_bar.current)
-                    {
-                        if let crate::config::Connection::Dimse(cfg) = conn {
-                            let empty = cfg
-                                .tls_server_name
-                                .as_deref()
-                                .map(str::trim)
-                                .map(|s| s.is_empty())
-                                .unwrap_or(true);
-                            if empty {
-                                cfg.tls_server_name = Some(dns.to_owned());
-                                updated_tls_server_name = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(conn) = self
-                .address_bar
-                .history
-                .iter_mut()
-                .find(|c| c.address() == self.address_bar.current)
-            {
-                if let crate::config::Connection::DicomWeb(cfg) = conn {
-                    if let Ok(Some(rewritten)) = crate::backend::tls::apply_dicomweb_dns_san_fallback(
-                        &cfg.address,
-                        &prompt.diagnostics.host,
-                        &prompt.diagnostics.info.sans,
-                    ) {
-                        cfg.address = rewritten.clone();
-                        if self.address_bar.current.starts_with("https://") {
-                            self.address_bar.current = rewritten.clone();
-                            self.address_bar.editing = rewritten;
-                        }
-                        updated_dicomweb_address = true;
-                    }
-                }
-            }
-
-            self.persist_address_history();
-            let can_reconnect = imported > 0
-                || updated_tls_server_name
-                || updated_dicomweb_address
-                || last_error.is_none();
-            if can_reconnect {
-                self.tls_cert_prompt = None;
-                self.status = if imported > 0 {
-                    format!("Trusted {imported} certificate(s) locally. Reconnecting...")
-                } else if updated_dicomweb_address {
-                    "Applied DICOMWeb hostname fallback from certificate SAN. Reconnecting...".to_owned()
-                } else if updated_tls_server_name {
-                    "Applied TLS server-name fallback. Reconnecting...".to_owned()
-                } else {
-                    "Certificate already trusted. Reconnecting...".to_owned()
-                };
-                self.connect_to_address();
-            } else {
-                self.status = format!(
-                    "Could not trust certificate chain{}",
-                    last_error
-                        .as_deref()
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_default()
-                );
-                self.tls_cert_prompt = None;
-            }
-        } else if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel) {
-            self.tls_cert_prompt = None;
-            self.status = "Certificate trust was cancelled".to_owned();
-        }
-    }
-
-    fn show_recent_items_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_recent_items_dialog;
-        let mut selected_item: Option<RecentItem> = None;
-        egui::Window::new("Open Recent")
-            .open(&mut open)
-            .default_size([720.0, 420.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Search:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.recent_items_search)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("File name, patient, ID, modality"),
-                    );
-                });
-                ui.add_space(8.0);
-
-                let Some(store) = self.recent_items.as_ref() else {
-                    let message = self
-                        .recent_items_error
-                        .as_deref()
-                        .unwrap_or("Recent items are currently unavailable.");
-                    ui.label(RichText::new(message).color(Color32::from_rgb(200, 80, 80)));
-                    return;
-                };
-
-                let items = match store.query(&self.recent_items_search, 100) {
-                    Ok(items) => items,
-                    Err(error) => {
-                        ui.label(RichText::new(error).color(Color32::from_rgb(200, 80, 80)));
-                        return;
-                    }
-                };
-
-                if items.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("No recent items found")
-                                .italics()
-                                .color(Color32::GRAY),
-                        );
-                    });
-                    return;
-                }
-
-                egui::ScrollArea::vertical()
-                    .id_salt("recent_items_scroll")
-                    .show(ui, |ui| {
-                        for item in &items {
-                            let selected = self.recent_items_selected.as_deref() == Some(item.locator.as_str());
-                            ui.group(|ui| {
-                                let response = ui
-                                    .selectable_label(selected, &item.display_name)
-                                    .on_hover_text(item.details());
-                                if response.clicked() {
-                                    self.recent_items_selected = Some(item.locator.clone());
-                                }
-                                if response.double_clicked() && item.exists() {
-                                    selected_item = Some(item.clone());
-                                }
-                                if !item.subtitle().is_empty() {
-                                    ui.label(RichText::new(item.subtitle()).small().color(Color32::from_gray(180)));
-                                }
-                                ui.label(
-                                    RichText::new(&item.locator)
-                                        .small()
-                                        .monospace()
-                                        .color(Color32::from_gray(140)),
-                                );
-                                if !item.exists() {
-                                    ui.label(
-                                        RichText::new("Missing")
-                                            .small()
-                                            .color(Color32::from_rgb(220, 140, 80)),
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-                        }
-                    });
-
-                if let Some(locator) = self.recent_items_selected.as_deref() {
-                    if let Some(item) = items.iter().find(|item| item.locator == locator) {
-                        ui.separator();
-                        let can_open = item.exists();
-                        if ui
-                            .add_enabled(can_open, egui::Button::new("Open Selected"))
-                            .clicked()
-                        {
-                            selected_item = Some(item.clone());
-                        }
-                    }
-                }
-            });
-        self.show_recent_items_dialog = open;
-
-        if let Some(item) = selected_item {
-            self.open_recent_item(item);
-            self.show_recent_items_dialog = false;
-        }
-    }
-
-    fn open_recent_item(&mut self, item: RecentItem) {
-        match item.kind {
-            recent_items::RecentItemKind::LocalFile => {
-                if let Some(path) = item.local_path() {
-                    self.process_local_paths(vec![path]);
-                }
-            }
-            recent_items::RecentItemKind::DicomwebUrl => {
-                self.status = "Reopening DICOMWeb recent items is not implemented yet.".to_owned();
+                error!("[APP] backend shutdown failed: {e}");
             }
         }
     }

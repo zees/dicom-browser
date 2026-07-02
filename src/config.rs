@@ -87,16 +87,122 @@ pub enum RetrieveMethod {
 /// How series pixel data is retrieved via DIMSE.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RetrieveMode {
     /// Single SERIES-level C-GET association.
+    #[default]
     SeriesGet,
     /// One IMAGE-level C-GET association per instance, run in parallel.
     ParallelInstanceGet,
 }
 
-impl Default for RetrieveMode {
-    fn default() -> Self { RetrieveMode::SeriesGet }
+/// Application-level log verbosity stored in settings.toml.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
 }
+
+impl LogLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::Error => "Error",
+            LogLevel::Warn  => "Warn",
+            LogLevel::Info  => "Info",
+            LogLevel::Debug => "Debug",
+            LogLevel::Trace => "Trace",
+        }
+    }
+
+    pub fn to_level_filter(self) -> log::LevelFilter {
+        match self {
+            LogLevel::Error => log::LevelFilter::Error,
+            LogLevel::Warn  => log::LevelFilter::Warn,
+            LogLevel::Info  => log::LevelFilter::Info,
+            LogLevel::Debug => log::LevelFilter::Debug,
+            LogLevel::Trace => log::LevelFilter::Trace,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageInterpolation {
+    /// Bilinear filtering — smoother appearance at non-1:1 zoom (default).
+    #[default]
+    Linear,
+    /// Nearest-neighbor — shows the actual pixel grid without blurring.
+    Nearest,
+}
+
+impl ImageInterpolation {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageInterpolation::Linear  => "Linear",
+            ImageInterpolation::Nearest => "Nearest (no interpolation)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ContourDisplay {
+    /// SDF + marching tetrahedra mesh; smooth iso-surface re-sliced in all
+    /// three views (default — used for clinical display).
+    #[default]
+    Smoothed,
+    /// Show the RTSS contours as-recorded: polygon edges at the contour plane
+    /// in axial; straight bridges between adjacent contour planes in
+    /// coronal / sagittal. No smoothing or interpolation. DVH always uses
+    /// the smoothed mesh regardless of this setting.
+    Raw,
+}
+
+impl ContourDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContourDisplay::Smoothed => "Smoothed (mesh)",
+            ContourDisplay::Raw      => "Raw (no smoothing)",
+        }
+    }
+}
+
+/// How aggressively the 3D pane pre-blurs the CT volume before extracting
+/// skin/bone iso-surfaces. Higher = smoother mesh, slightly less detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoSurfaceSmoothing {
+    /// No pre-blur — bumpiest, most detail.
+    Coarse,
+    /// One pass of a 3×3×3 box blur (default).
+    #[default]
+    Medium,
+    /// Two box-blur passes — smoothest, loses fine surface detail.
+    Smooth,
+}
+
+impl IsoSurfaceSmoothing {
+    pub fn label(self) -> &'static str {
+        match self {
+            IsoSurfaceSmoothing::Coarse => "Coarse (no smoothing)",
+            IsoSurfaceSmoothing::Medium => "Medium",
+            IsoSurfaceSmoothing::Smooth => "Smooth",
+        }
+    }
+
+    /// Number of 3×3×3 box-blur passes to apply to the HU volume.
+    pub fn blur_passes(self) -> u32 {
+        match self {
+            IsoSurfaceSmoothing::Coarse => 0,
+            IsoSurfaceSmoothing::Medium => 1,
+            IsoSurfaceSmoothing::Smooth => 2,
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -123,15 +229,48 @@ pub struct DicomWebConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub address: String,
+    /// JWT token sent as `Authorization: Bearer <token>` on every HTTP request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
 }
 
 impl DicomWebConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        Self { name: None, address: address.into() }
+        Self { name: None, address: address.into(), jwt_token: None }
     }
 }
 
 impl DicomConnection for DicomWebConfig {
+    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn address(&self) -> &str { &self.address }
+}
+
+// ---------------------------------------------------------------------------
+// FHIR connection
+// ---------------------------------------------------------------------------
+
+/// FHIR R4/R5 backend pointed at a FHIR base URL.
+///
+/// Queries use Patient and ImagingStudy resources; retrieval is delegated to a
+/// DICOMweb endpoint discovered through `ImagingStudy.endpoint`. The JWT token
+/// (if any) is sent as `Authorization: Bearer ...` to both the FHIR endpoint
+/// and the discovered DICOMweb endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FhirConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+}
+
+impl FhirConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self { name: None, address: address.into(), jwt_token: None }
+    }
+}
+
+impl DicomConnection for FhirConfig {
     fn name(&self) -> Option<&str> { self.name.as_deref() }
     fn address(&self) -> &str { &self.address }
 }
@@ -178,6 +317,11 @@ pub struct DimseConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_port: Option<u16>,
 
+    // --- Authentication ---
+    /// JWT token sent in the User Identity Negotiation (PS3.7 Annex D.3.3.7, IdentityType 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+
     // --- TLS ---
     #[serde(default)]
     pub use_tls: bool,
@@ -217,6 +361,7 @@ impl Default for DimseConfig {
             retrieve_mode: RetrieveMode::default(),
             move_aet: None,
             move_port: None,
+            jwt_token: None,
             use_tls: false,
             tls_server_name: None,
             calling_ae_title: "DICOM_BROWSER".to_owned(),
@@ -243,6 +388,7 @@ impl DicomConnection for DimseConfig {
 pub enum Connection {
     Dimse(DimseConfig),
     DicomWeb(DicomWebConfig),
+    Fhir(FhirConfig),
     FileSystem(FileSystemConfig),
 }
 
@@ -251,6 +397,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => c.address(),
             Connection::DicomWeb(c) => c.address(),
+            Connection::Fhir(c) => c.address(),
             Connection::FileSystem(c) => c.address(),
         }
     }
@@ -259,6 +406,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => c.name(),
             Connection::DicomWeb(c) => c.name(),
+            Connection::Fhir(c) => c.name(),
             Connection::FileSystem(c) => c.name(),
         }
     }
@@ -267,6 +415,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => c.display_label(),
             Connection::DicomWeb(c) => c.display_label(),
+            Connection::Fhir(c) => c.display_label(),
             Connection::FileSystem(c) => c.display_label(),
         }
     }
@@ -275,6 +424,7 @@ impl Connection {
         match self {
             Connection::Dimse(c) => &mut c.address,
             Connection::DicomWeb(c) => &mut c.address,
+            Connection::Fhir(c) => &mut c.address,
             Connection::FileSystem(c) => &mut c.address,
         }
     }
@@ -283,36 +433,94 @@ impl Connection {
         match self {
             Connection::Dimse(c) => &mut c.name,
             Connection::DicomWeb(c) => &mut c.name,
+            Connection::Fhir(c) => &mut c.name,
             Connection::FileSystem(c) => &mut c.name,
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Top-level Config
+// Send destinations (shared across connections)
+// ---------------------------------------------------------------------------
+
+/// A named destination used by Send dialog push modes.
+/// `Dimse` entries are used for C-MOVE Push; `DicomWeb` entries for SEND-RS Push.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SendDestination {
+    /// DIMSE AE Title — used for C-MOVE Push (source SCP delivers directly to this AET).
+    Dimse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// AE Title as registered on the source SCP, e.g. "WORKSTATION".
+        ae_title: String,
+    },
+    /// DICOMweb base URL — used for SEND-RS Push or Direct STOW-RS.
+    DicomWeb {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        url: String,
+    },
+}
+
+impl SendDestination {
+    pub fn display_label(&self) -> String {
+        match self {
+            SendDestination::Dimse { name, ae_title } => {
+                match name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(n) => format!("{n} ({ae_title})"),
+                    None    => ae_title.clone(),
+                }
+            }
+            SendDestination::DicomWeb { name, url } => {
+                match name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(n) => format!("{n} ({url})"),
+                    None    => url.clone(),
+                }
+            }
+        }
+    }
+
+    pub fn address(&self) -> &str {
+        match self {
+            SendDestination::Dimse   { ae_title, .. } => ae_title,
+            SendDestination::DicomWeb { url, .. }      => url,
+        }
+    }
+
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            SendDestination::Dimse   { name, .. } => name,
+            SendDestination::DicomWeb { name, .. } => name,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Config (connection history → connections.toml)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct Config {
     #[serde(default)]
     pub connections: Vec<Connection>,
     /// Index into `connections` of the last-used connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connection_idx: Option<usize>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            connections: Vec::new(),
-            last_connection_idx: None,
-        }
-    }
+    /// Named DICOM destinations shown in the Send dialog for push modes.
+    #[serde(default)]
+    pub send_destinations: Vec<SendDestination>,
 }
 
 impl Config {
     pub fn load_or_default() -> Self {
-        let path = config_path();
+        let path = connections_path();
+        // Migrate from the old config.toml name on first run after update.
+        let old_path = config_dir().join("config.toml");
+        if old_path.exists() && !path.exists() {
+            let _ = std::fs::rename(&old_path, &path);
+        }
         if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(s) => toml::from_str(&s).unwrap_or_default(),
@@ -331,7 +539,7 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
+        let path = connections_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -345,6 +553,78 @@ impl Config {
         self.last_connection_idx
             .and_then(|i| self.connections.get(i))
             .map(|c| c.address())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppSettings (app-wide settings → settings.toml)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub log_level: LogLevel,
+    #[serde(default)]
+    pub image_interpolation: ImageInterpolation,
+    #[serde(default)]
+    pub contour_display: ContourDisplay,
+    /// Show small filled dots at contour vertices (axial) / computed crossings
+    /// (coronal / sagittal) when `contour_display == Raw`. Hovering a dot
+    /// shows its patient-mm coordinates.
+    #[serde(default)]
+    pub show_contour_vertices: bool,
+    /// How heavily the 3D pane smooths the skin/bone iso-surfaces.
+    #[serde(default)]
+    pub iso_smoothing: IsoSurfaceSmoothing,
+    /// Whether to draw the bone iso-surface in the 3D pane for CT volumes.
+    /// Defaults to `true`; turning it off shows only the translucent skin
+    /// envelope and is handy for getting an unobstructed view of RT
+    /// structures inside the body. Non-CT volumes never render a bone
+    /// surface, so this toggle is a no-op for them.
+    #[serde(default = "default_show_bone_surface")]
+    pub show_bone_surface: bool,
+    /// Skip the 3-second splash screen on startup.
+    #[serde(default)]
+    pub disable_splash: bool,
+}
+
+fn default_show_bone_surface() -> bool { true }
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            log_level: LogLevel::default(),
+            image_interpolation: ImageInterpolation::default(),
+            contour_display: ContourDisplay::default(),
+            show_contour_vertices: false,
+            iso_smoothing: IsoSurfaceSmoothing::default(),
+            show_bone_surface: default_show_bone_surface(),
+            disable_splash: false,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load_or_default() -> Self {
+        let path = settings_path();
+        if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(s) => toml::from_str(&s).unwrap_or_default(),
+                Err(_) => AppSettings::default(),
+            }
+        } else {
+            AppSettings::default()
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = settings_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, text)
     }
 }
 
@@ -372,6 +652,14 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-fn config_path() -> PathBuf {
-    config_dir().join("config.toml")
+fn connections_path() -> PathBuf {
+    config_dir().join("connections.toml")
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.toml")
+}
+
+pub fn log_dir() -> PathBuf {
+    config_dir().join("logs")
 }

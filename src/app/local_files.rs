@@ -1,3 +1,4 @@
+use log::warn;
 use dicom_object::open_file as dicom_open_file;
 
 use crate::ui::attribute_editor::AttributeEditorDialog;
@@ -5,7 +6,7 @@ use crate::ui::sr_viewer::SrViewer;
 
 use super::DicomBrowserApp;
 use super::recent_items::RecentItemMetadata;
-use super::types::{DiffSource, SpecializedViewAction, TabContent, ViewerTab};
+use super::types::{DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
@@ -59,7 +60,7 @@ impl DicomBrowserApp {
             None => viewer.open_file(&path),
         }
         self.instance_tabs.push(ViewerTab {
-            label: "FS".to_owned(),
+            label: if modality.is_empty() { "FS".to_owned() } else { modality.clone() },
             content: TabContent::Attribute {
                 sop_uid: sop_uid.clone(),
                 path: path.clone(),
@@ -73,7 +74,7 @@ impl DicomBrowserApp {
                         .into_owned(),
                 },
                 specialized_view,
-                viewer,
+                viewer: Box::new(viewer),
                 loading: false,
             },
         });
@@ -129,6 +130,47 @@ impl DicomBrowserApp {
         self.show_structure_view = false;
     }
 
+    /// Open the DoseReference viewer for an RT Plan loaded from disk. Mirrors
+    /// [`Self::open_dose_ref_viewer`] but loads the plan directly by path
+    /// instead of re-fetching it through a backend (which a local file lacks).
+    pub(super) fn open_local_dose_ref_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        sop_uid: String,
+        path: std::path::PathBuf,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid)
+        });
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "Dose Ref".to_owned(),
+            content: TabContent::DoseReference {
+                sop_uid,
+                viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
     pub(super) fn process_local_paths(&mut self, local_paths: Vec<std::path::PathBuf>) {
         if local_paths.is_empty() {
             self.status = "Input ignored: no local filesystem path provided".to_owned();
@@ -164,6 +206,10 @@ impl DicomBrowserApp {
         }
 
         if path.is_file() {
+            if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                self.start_zip_extraction(path);
+                return;
+            }
             self.open_local_instance_file(path.clone());
             self.status = format!("Opened file: {}", path.display());
             return;
@@ -173,10 +219,6 @@ impl DicomBrowserApp {
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
         self.address_bar.search.clear();
-        if !self.address_bar.history.iter().any(|c| c.address() == path_text) {
-            self.address_bar.history.insert(0, crate::backend::default_connection_for_address(&path_text));
-            self.address_bar.history.truncate(20);
-        }
 
         self.connect_to_address();
     }
@@ -191,7 +233,7 @@ impl DicomBrowserApp {
         };
         if let Err(error) = store.record_local_file(path, metadata) {
             self.recent_items_error = Some(error.clone());
-            eprintln!("[APP] recent-item recording failed: {error}");
+            warn!("[APP] recent-item recording failed: {error}");
         }
     }
 
@@ -217,6 +259,29 @@ impl DicomBrowserApp {
         }
         self.process_local_paths(dropped_paths);
         ctx.request_repaint();
+    }
+
+    pub(super) fn start_zip_extraction(&mut self, zip_path: std::path::PathBuf) {
+        self.status = format!("Extracting {}…", zip_path.display());
+        let tx = self.task_tx.clone();
+        let zip_name = zip_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        std::thread::spawn(move || {
+            match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
+                Ok(guard) => {
+                    let _ = tx.send(TaskResult::ZipExtracted {
+                        temp_guard: std::sync::Arc::new(guard),
+                        zip_name,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskResult::ZipExtractFailed { error: e });
+                }
+            }
+        });
     }
 
     pub(super) fn request_foreground(&self, ctx: &egui::Context) {

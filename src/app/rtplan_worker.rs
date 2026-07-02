@@ -1,10 +1,16 @@
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
+use std::path::PathBuf;
+
 use dicom_core::{Tag, value::Value as DicomValue};
-use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
+use dicom_object::{DefaultDicomObject, mem::InMemDicomObject, open_file};
 
 use crate::backend::DicomBackend;
-use crate::model::{RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam};
+use crate::model::{
+    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, RtControlPoint,
+    RtMlcDefinition, RtPlan, RtPlanBeam,
+};
 
 use super::types::TaskResult;
 
@@ -14,7 +20,8 @@ const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
 const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
 const TAG_BEAM_DESCRIPTION: Tag = Tag(0x300A, 0x00C3);
-const TAG_TREATMENT_MACHINE_NAME: Tag = Tag(0x300A, 0x00B2);
+const TAG_TREATMENT_MACHINE_NAME: Tag   = Tag(0x300A, 0x00B2);
+const TAG_TREATMENT_DELIVERY_TYPE: Tag  = Tag(0x300A, 0x00CE);
 const TAG_SOURCE_AXIS_DISTANCE: Tag = Tag(0x300A, 0x00B4);
 const TAG_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x00B6);
 const TAG_RT_BEAM_LIMITING_DEVICE_TYPE: Tag = Tag(0x300A, 0x00B8);
@@ -25,13 +32,41 @@ const TAG_CONTROL_POINT_INDEX: Tag = Tag(0x300A, 0x0112);
 const TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ: Tag = Tag(0x300A, 0x011A);
 const TAG_LEAF_JAW_POSITIONS: Tag = Tag(0x300A, 0x011C);
 const TAG_GANTRY_ANGLE: Tag = Tag(0x300A, 0x011E);
+const TAG_GANTRY_ROTATION_DIRECTION: Tag = Tag(0x300A, 0x011F);
 const TAG_BEAM_LIMITING_DEVICE_ANGLE: Tag = Tag(0x300A, 0x0120);
 const TAG_PATIENT_SUPPORT_ANGLE: Tag = Tag(0x300A, 0x0122);
 const TAG_ISOCENTER_POSITION: Tag = Tag(0x300A, 0x012C);
 
+// ── Dose Reference / Fraction Scheme tags (DoseReference Viewer) ──────────────
+const TAG_DOSE_REFERENCE_SEQ: Tag = Tag(0x300A, 0x0010);
+const TAG_DOSE_REFERENCE_NUMBER: Tag = Tag(0x300A, 0x0012);
+const TAG_DOSE_REFERENCE_UID: Tag = Tag(0x300A, 0x0013);
+const TAG_DOSE_REFERENCE_STRUCTURE_TYPE: Tag = Tag(0x300A, 0x0014);
+const TAG_DOSE_REFERENCE_DESCRIPTION: Tag = Tag(0x300A, 0x0016);
+const TAG_DOSE_REFERENCE_POINT_COORDINATES: Tag = Tag(0x300A, 0x0018);
+const TAG_DOSE_REFERENCE_TYPE: Tag = Tag(0x300A, 0x0020);
+const TAG_DELIVERY_MAXIMUM_DOSE: Tag = Tag(0x300A, 0x0023);
+const TAG_TARGET_MINIMUM_DOSE: Tag = Tag(0x300A, 0x0025);
+const TAG_TARGET_PRESCRIPTION_DOSE: Tag = Tag(0x300A, 0x0026);
+const TAG_TARGET_MAXIMUM_DOSE: Tag = Tag(0x300A, 0x0027);
+const TAG_DOSE_VALUE_PURPOSE: Tag = Tag(0x300A, 0x061D);
+const TAG_DOSE_VALUE_INTERPRETATION: Tag = Tag(0x300A, 0x068B);
+const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
+const TAG_FRACTION_GROUP_SEQ: Tag = Tag(0x300A, 0x0070);
+const TAG_FRACTION_GROUP_NUMBER: Tag = Tag(0x300A, 0x0071);
+const TAG_NUMBER_OF_FRACTIONS_PLANNED: Tag = Tag(0x300A, 0x0078);
+const TAG_REFERENCED_BEAM_SEQ: Tag = Tag(0x300C, 0x0004);
+const TAG_REFERENCED_BEAM_NUMBER: Tag = Tag(0x300C, 0x0006);
+const TAG_BEAM_DOSE: Tag = Tag(0x300A, 0x0084);
+const TAG_REFERENCED_DOSE_REFERENCE_UID: Tag = Tag(0x300A, 0x0083);
+const TAG_REFERENCED_DOSE_REFERENCE_SEQ: Tag = Tag(0x300C, 0x0050);
+const TAG_REFERENCED_DOSE_REFERENCE_NUMBER: Tag = Tag(0x300C, 0x0051);
+const TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT: Tag = Tag(0x300A, 0x010C);
+
 #[derive(Clone, Default)]
 struct ControlPointState {
     gantry_angle_deg: f32,
+    gantry_rotation_direction: String,
     collimator_angle_deg: f32,
     patient_support_angle_deg: f32,
     isocenter_mm: Option<[f32; 3]>,
@@ -40,6 +75,7 @@ struct ControlPointState {
     mlc_leaf_positions_mm: Option<Vec<f32>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtplan_into_mpr(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
@@ -64,6 +100,294 @@ pub(super) fn load_rtplan_into_mpr(
     ctx.request_repaint();
 }
 
+pub(super) fn load_rtplan_for_mlc_dialog(
+    backend: Arc<dyn DicomBackend>,
+    study_uid: String,
+    series_uid: String,
+    sop_uid: String,
+    sop_class_uid: String,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let Some(plan) = parse_rtplan(&obj) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let _ = tx.send(TaskResult::RtPlanForMlcDialog { plan });
+    ctx.request_repaint();
+}
+
+/// Open a local RT Plan file directly (no backend) and parse it for the
+/// standalone MLC viewer dialog. Used when the plan was loaded from disk (e.g.
+/// double-clicked / passed on the command line) and is therefore not available
+/// through any active backend.
+pub(super) fn load_rtplan_for_mlc_dialog_from_path(
+    path: PathBuf,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let Ok(obj) = open_file(&path) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let Some(plan) = parse_rtplan(&obj) else {
+        ctx.request_repaint();
+        return;
+    };
+
+    let _ = tx.send(TaskResult::RtPlanForMlcDialog { plan });
+    ctx.request_repaint();
+}
+
+/// Load an RT Plan and parse its dose-reference overview for the in-pane
+/// DoseReference Viewer tab. Always emits a result (with an empty overview on
+/// failure) so the tab's loading spinner is cleared.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_dose_ref_overview(
+    backend: Arc<dyn DicomBackend>,
+    study_uid: String,
+    series_uid: String,
+    sop_uid: String,
+    sop_class_uid: String,
+    tab_idx: usize,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let overview = backend
+        .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+        .ok()
+        .and_then(|obj| parse_dose_reference_overview(&obj))
+        .unwrap_or_else(|| DoseReferenceOverview {
+            plan_label: "RT Plan".to_owned(),
+            references: Vec::new(),
+        });
+
+    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_idx, overview });
+    ctx.request_repaint();
+}
+
+/// Open a local RT Plan file directly (no backend) and parse its dose-reference
+/// overview for the in-pane DoseReference Viewer tab. Mirrors
+/// [`load_dose_ref_overview`] for plans loaded from disk. Always emits a result
+/// (with an empty overview on failure) so the tab's loading spinner is cleared.
+pub(super) fn load_dose_ref_overview_from_path(
+    path: PathBuf,
+    tab_idx: usize,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    let overview = open_file(&path)
+        .ok()
+        .and_then(|obj| parse_dose_reference_overview(&obj))
+        .unwrap_or_else(|| DoseReferenceOverview {
+            plan_label: "RT Plan".to_owned(),
+            references: Vec::new(),
+        });
+
+    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_idx, overview });
+    ctx.request_repaint();
+}
+
+/// Parse the Dose Reference Sequence (300A,0010) and compute, for every dose
+/// reference, the dose contributed by each beam. See the module-level docs on
+/// `crate::model::rt_dose_ref` and the standard sections C.8.8.10 / .13 / .14.
+fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferenceOverview> {
+    let plan_label = {
+        let label = prim_str(obj, TAG_RT_PLAN_LABEL);
+        let name = prim_str(obj, TAG_RT_PLAN_NAME);
+        if !label.is_empty() {
+            label
+        } else if !name.is_empty() {
+            name
+        } else {
+            "RT Plan".to_owned()
+        }
+    };
+
+    // 1. Dose Reference Sequence → entries + lookups.
+    let dr_elem = obj.element(TAG_DOSE_REFERENCE_SEQ).ok()?;
+    let DicomValue::Sequence(dr_seq) = dr_elem.value() else { return None };
+
+    let mut references: Vec<DoseReferenceEntry> = Vec::new();
+    let mut number_to_idx: HashMap<i32, usize> = HashMap::new();
+    let mut uid_to_number: HashMap<String, i32> = HashMap::new();
+
+    for item in dr_seq.items() {
+        let Some(number) = item_i32(item, TAG_DOSE_REFERENCE_NUMBER) else { continue };
+        let uid = item_str(item, TAG_DOSE_REFERENCE_UID);
+        number_to_idx.insert(number, references.len());
+        if !uid.is_empty() {
+            uid_to_number.insert(uid.clone(), number);
+        }
+        references.push(DoseReferenceEntry {
+            number,
+            uid,
+            structure_type: item_str(item, TAG_DOSE_REFERENCE_STRUCTURE_TYPE),
+            description: item_str(item, TAG_DOSE_REFERENCE_DESCRIPTION),
+            referenced_roi_number: item_i32(item, TAG_REFERENCED_ROI_NUMBER),
+            point_coordinates: item_vec3(item, TAG_DOSE_REFERENCE_POINT_COORDINATES),
+            ref_type: item_str(item, TAG_DOSE_REFERENCE_TYPE),
+            target_prescription_dose: item_f32(item, TAG_TARGET_PRESCRIPTION_DOSE),
+            target_min_dose: item_f32(item, TAG_TARGET_MINIMUM_DOSE),
+            target_max_dose: item_f32(item, TAG_TARGET_MAXIMUM_DOSE),
+            delivery_maximum_dose: item_f32(item, TAG_DELIVERY_MAXIMUM_DOSE),
+            dose_value_purpose: item_str(item, TAG_DOSE_VALUE_PURPOSE),
+            dose_value_interpretation: item_str(item, TAG_DOSE_VALUE_INTERPRETATION),
+            calculated_dose: None,
+            contributions: Vec::new(),
+        });
+    }
+
+    if references.is_empty() {
+        return None;
+    }
+
+    // 2. Beam Sequence → beam name + per-dose-reference final CDRC (mechanism b).
+    let mut beam_names: HashMap<i32, String> = HashMap::new();
+    let mut beam_coeffs: HashMap<i32, HashMap<i32, f32>> = HashMap::new();
+
+    if let Ok(elem) = obj.element(TAG_BEAM_SEQ) {
+        if let DicomValue::Sequence(seq) = elem.value() {
+            for beam in seq.items() {
+                let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else { continue };
+                beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
+
+                let mut coeffs: HashMap<i32, f32> = HashMap::new();
+                if let Ok(cp_elem) = beam.element(TAG_CONTROL_POINT_SEQ) {
+                    if let DicomValue::Sequence(cp_seq) = cp_elem.value() {
+                        for cp in cp_seq.items() {
+                            let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else { continue };
+                            let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else { continue };
+                            for rdr in rdr_seq.items() {
+                                let Some(dr_num) =
+                                    item_i32(rdr, TAG_REFERENCED_DOSE_REFERENCE_NUMBER)
+                                else { continue };
+                                if let Some(coeff) =
+                                    item_f32(rdr, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT)
+                                {
+                                    // Keep the largest (i.e. final) coefficient per reference.
+                                    let slot = coeffs.entry(dr_num).or_insert(coeff);
+                                    if coeff > *slot {
+                                        *slot = coeff;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                beam_coeffs.insert(beam_number, coeffs);
+            }
+        }
+    }
+
+    // 3 + 4. Fraction Group Sequence → resolve coeff(b, d) and push contributions.
+    if let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ) {
+        if let DicomValue::Sequence(seq) = elem.value() {
+            for fg in seq.items() {
+                let fg_number = item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default();
+                let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED).unwrap_or(0);
+
+                // Fallback 3: the group references exactly one dose reference.
+                let group_single_dr = fg
+                    .element(TAG_REFERENCED_DOSE_REFERENCE_SEQ)
+                    .ok()
+                    .and_then(|e| match e.value() {
+                        DicomValue::Sequence(s) => {
+                            let nums: Vec<i32> = s
+                                .items()
+                                .iter()
+                                .filter_map(|it| item_i32(it, TAG_REFERENCED_DOSE_REFERENCE_NUMBER))
+                                .collect();
+                            (nums.len() == 1).then(|| nums[0])
+                        }
+                        _ => None,
+                    });
+
+                let Ok(rb_elem) = fg.element(TAG_REFERENCED_BEAM_SEQ) else { continue };
+                let DicomValue::Sequence(rb_seq) = rb_elem.value() else { continue };
+                for rb in rb_seq.items() {
+                    let Some(beam_number) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else { continue };
+                    let Some(beam_dose) = item_f32(rb, TAG_BEAM_DOSE) else { continue };
+                    let beam_name = beam_names.get(&beam_number).cloned().unwrap_or_default();
+
+                    // Priority 1: per-control-point cumulative coefficients (mechanism b).
+                    let coeffs = beam_coeffs.get(&beam_number).filter(|m| !m.is_empty());
+                    if let Some(map) = coeffs {
+                        for (&dr_num, &coeff) in map {
+                            push_contribution(
+                                &mut references, &number_to_idx, dr_num, beam_number,
+                                &beam_name, fg_number, fractions, beam_dose, coeff,
+                            );
+                        }
+                        continue;
+                    }
+
+                    // Priority 2: beam-level Referenced Dose Reference UID.
+                    let ref_dr_uid = item_str(rb, TAG_REFERENCED_DOSE_REFERENCE_UID);
+                    if let Some(&dr_num) = uid_to_number.get(&ref_dr_uid).filter(|_| !ref_dr_uid.is_empty()) {
+                        push_contribution(
+                            &mut references, &number_to_idx, dr_num, beam_number,
+                            &beam_name, fg_number, fractions, beam_dose, 1.0,
+                        );
+                        continue;
+                    }
+
+                    // Priority 3: the fraction group's single dose reference.
+                    if let Some(dr_num) = group_single_dr {
+                        push_contribution(
+                            &mut references, &number_to_idx, dr_num, beam_number,
+                            &beam_name, fg_number, fractions, beam_dose, 1.0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Finalize: stable ordering + totals.
+    for entry in &mut references {
+        entry.contributions.sort_by_key(|c| (c.fraction_group_number, c.beam_number));
+        if !entry.contributions.is_empty() {
+            entry.calculated_dose = Some(entry.contributions.iter().map(|c| c.dose_total).sum());
+        }
+    }
+
+    Some(DoseReferenceOverview { plan_label, references })
+}
+
+/// Append one beam's dose contribution to the dose reference identified by
+/// `dr_number` (no-op if the number is unknown).
+#[allow(clippy::too_many_arguments)]
+fn push_contribution(
+    references: &mut [DoseReferenceEntry],
+    number_to_idx: &HashMap<i32, usize>,
+    dr_number: i32,
+    beam_number: i32,
+    beam_name: &str,
+    fraction_group_number: i32,
+    fractions: i32,
+    beam_dose_per_fraction: f32,
+    coefficient: f32,
+) {
+    let Some(&idx) = number_to_idx.get(&dr_number) else { return };
+    references[idx].contributions.push(BeamDoseContribution {
+        beam_number,
+        beam_name: beam_name.to_owned(),
+        fraction_group_number,
+        fractions,
+        beam_dose_per_fraction,
+        coefficient,
+        dose_total: fractions as f32 * beam_dose_per_fraction * coefficient,
+    });
+}
+
 fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let plan_label = prim_str(obj, TAG_RT_PLAN_LABEL);
     let plan_name = prim_str(obj, TAG_RT_PLAN_NAME);
@@ -81,7 +405,7 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let beams: Vec<RtPlanBeam> = beam_seq
         .items()
         .iter()
-        .filter_map(|item| parse_beam(item))
+        .filter_map(parse_beam)
         .collect();
 
     Some(RtPlan { label, beams })
@@ -95,7 +419,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
                 let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
                 let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
-                if device_type.starts_with("MLC") && !boundaries.is_empty() && boundaries.len() >= pair_count as usize + 1 {
+                if device_type.starts_with("MLC") && !boundaries.is_empty() && boundaries.len() > pair_count as usize {
                     mlc_definition = Some(RtMlcDefinition {
                         device_type,
                         leaf_boundaries_mm: boundaries,
@@ -114,6 +438,12 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
             for item in seq.items() {
                 if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
                     state.gantry_angle_deg = value;
+                }
+                {
+                    let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
+                    if !dir.is_empty() {
+                        state.gantry_rotation_direction = dir;
+                    }
                 }
                 if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
                     state.collimator_angle_deg = value;
@@ -149,6 +479,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 control_points.push(RtControlPoint {
                     index: item_i32(item, TAG_CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32) as usize,
                     gantry_angle_deg: state.gantry_angle_deg,
+                    gantry_rotation_direction: state.gantry_rotation_direction.clone(),
                     collimator_angle_deg: state.collimator_angle_deg,
                     patient_support_angle_deg: state.patient_support_angle_deg,
                     isocenter_mm: state.isocenter_mm,
@@ -170,6 +501,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
         description: item_str(obj, TAG_BEAM_DESCRIPTION),
         treatment_machine_name: item_str(obj, TAG_TREATMENT_MACHINE_NAME),
         source_axis_distance_mm: item_f32(obj, TAG_SOURCE_AXIS_DISTANCE),
+        treatment_delivery_type: item_str(obj, TAG_TREATMENT_DELIVERY_TYPE),
         mlc: mlc_definition,
         control_points,
     })

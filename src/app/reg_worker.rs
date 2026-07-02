@@ -1,3 +1,4 @@
+use log::error;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::{mpsc, Mutex};
@@ -22,6 +23,7 @@ use super::types::TaskResult;
 ///    so the task handler can kick off the primary series loading in parallel.
 /// 2. Loads and spatially sorts the secondary series in this thread.
 /// 3. Sends [`TaskResult::RegSecondaryVolumeReady`] when done.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_registration(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
@@ -59,6 +61,7 @@ struct RegInstanceResult {
     spacing_mm: Option<(f32, f32, f32)>,
     image_position: Option<[f32; 3]>,
     image_orientation: Option<[f32; 6]>,
+    modality: Option<String>,
 }
 
 /// Parsed item from the DICOM Registration Sequence.
@@ -71,6 +74,7 @@ struct RegSeqItem {
 // Main loading logic
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn do_load(
     backend: Arc<dyn DicomBackend>,
     study_uid: &str,
@@ -188,7 +192,7 @@ fn decode_reg_series(
             if let Err(e) = backend_r.get_series_objects(&study, &series, &mut |obj| {
                 let _ = obj_tx.send(obj);
             }) {
-                eprintln!("REG series retrieval error: {e}");
+                error!("REG series retrieval error: {e}");
             }
         });
     }
@@ -324,11 +328,20 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     }
 
     let _ = window; // extracted but not used now that volumes go through the auto-window path
+
+    // DICOM Modality (0008,0060) so the secondary volume self-describes when
+    // it eventually reaches MprViewer::apply_volume.
+    let modality = obj
+        .element_opt(Tag(0x0008, 0x0060)).ok().flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
+        .filter(|s| !s.is_empty());
+
     Ok(RegInstanceResult {
         frames,
         spacing_mm: Some((dz, row_spacing, col_spacing)),
         image_position,
         image_orientation,
+        modality,
     })
 }
 
@@ -410,8 +423,17 @@ fn build_reg_volume_spatial(
 
     let frames: Vec<RawFrame> = frames_with_ipp.into_iter().map(|(f, _)| f).collect();
 
-    let volume = ImageVolume::build(&frames, Some(spacing_mm), Some(origin), |_| {})
-        .ok_or_else(|| format!("Could not build {label} volume: ImageVolume::build failed unexpectedly"))?;
+    let modality = instances.iter().find_map(|r| r.modality.clone());
+
+    let volume = ImageVolume::build(
+        &frames,
+        Some(spacing_mm),
+        Some(origin),
+        Some(iop),
+        modality,
+        |_| {},
+    )
+    .ok_or_else(|| format!("Could not build {label} volume: ImageVolume::build failed unexpectedly"))?;
 
     Ok((volume, iop))
 }
@@ -628,6 +650,7 @@ fn parse_reg_seq_item(
 // Helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::needless_range_loop)]
 fn is_identity(m: &[[f32; 4]; 4]) -> bool {
     let eps = 1e-4f32;
     for i in 0..4 {
