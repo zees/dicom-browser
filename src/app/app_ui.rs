@@ -465,6 +465,8 @@ impl eframe::App for DicomBrowserApp {
             s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
             s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
             s.disable_splash = self.settings_dialog.applied_disable_splash();
+            s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
+            self.tab_bar_position = s.tab_bar_position;
             if s.disable_splash {
                 self.splash_start = None;
             }
@@ -576,6 +578,7 @@ impl eframe::App for DicomBrowserApp {
                     let actions = show_instance_tabs(
                         &mut self.instance_tabs,
                         &mut self.active_tab,
+                        self.tab_bar_position,
                         ui,
                     );
                     self.handle_tab_actions(actions, ui.ctx());
@@ -741,6 +744,7 @@ impl eframe::App for DicomBrowserApp {
                 let actions = show_instance_tabs(
                     &mut self.instance_tabs,
                     &mut self.active_tab,
+                    self.tab_bar_position,
                     ui,
                 );
                 self.handle_tab_actions(actions, ui.ctx());

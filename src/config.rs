@@ -184,6 +184,26 @@ pub enum IsoSurfaceSmoothing {
     Smooth,
 }
 
+/// Where the instance viewer's tab bar is placed relative to the views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabBarPosition {
+    /// Tabs stacked vertically along the left edge of the viewer (default).
+    #[default]
+    Left,
+    /// Tabs laid out horizontally across the top of the viewer.
+    Top,
+}
+
+impl TabBarPosition {
+    pub fn label(self) -> &'static str {
+        match self {
+            TabBarPosition::Left => "Left of the views (stacked)",
+            TabBarPosition::Top  => "On top of the views (horizontal)",
+        }
+    }
+}
+
 impl IsoSurfaceSmoothing {
     pub fn label(self) -> &'static str {
         match self {
@@ -586,6 +606,9 @@ pub struct AppSettings {
     /// Skip the 3-second splash screen on startup.
     #[serde(default)]
     pub disable_splash: bool,
+    /// Where the instance viewer's tab bar is placed relative to the views.
+    #[serde(default)]
+    pub tab_bar_position: TabBarPosition,
 }
 
 fn default_show_bone_surface() -> bool { true }
@@ -600,6 +623,7 @@ impl Default for AppSettings {
             iso_smoothing: IsoSurfaceSmoothing::default(),
             show_bone_surface: default_show_bone_surface(),
             disable_splash: false,
+            tab_bar_position: TabBarPosition::default(),
         }
     }
 }

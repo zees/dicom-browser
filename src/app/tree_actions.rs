@@ -800,6 +800,8 @@ impl DicomBrowserApp {
                         },
                     });
                     self.active_tab = self.instance_tabs.len() - 1;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
                 }
                 TreeAction::ExtractDataSeries { pi, si, ri } => {
                     let series = &self.patients[pi].studies[si].series[ri];
@@ -818,6 +820,8 @@ impl DicomBrowserApp {
                         },
                     });
                     self.active_tab = self.instance_tabs.len() - 1;
+                    self.show_viewer = true;
+                    self.show_structure_view = false;
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
