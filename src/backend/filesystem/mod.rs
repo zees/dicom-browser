@@ -18,8 +18,9 @@ use super::{
 };
 use super::references::{InstanceReference, ReferenceQueryable};
 use db::{
-    finalize_db_connection, insert_instance, load_all_for_root, load_file_mtimes_for_root,
-    open_db, query_references, recover_db_after_unclean_shutdown, store_references,
+    file_path_for_sop_in_root, finalize_db_connection, insert_instance, load_all_for_root,
+    load_file_mtimes_for_root, open_db, query_references, recover_db_after_unclean_shutdown,
+    root_scope_params, store_references,
 };
 use parser::{
     file_mtime, group_into_patients, instance_attributes_from_record, parse_dicom_file,
@@ -331,6 +332,10 @@ impl DicomBackend for FilesystemBackend {
         series_instance_uid: &str,
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
+        // Scope to the active root so stale rows for the same study/series under
+        // a previous location (shared cache DB) don't produce duplicate instances.
+        let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
+        let (root_exact, root_prefix) = root_scope_params(&root_path_str);
         self.with_db_connection(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT sop_instance_uid, sop_class_uid, instance_number,
@@ -340,11 +345,12 @@ impl DicomBackend for FilesystemBackend {
                         content_date, content_time, dose_type, dose_comment, dose_summation_type,
                         image_position_patient, rows, columns
                  FROM instances
-                 WHERE study_instance_uid = ?1 AND series_instance_uid = ?2",
+                 WHERE study_instance_uid = ?1 AND series_instance_uid = ?2
+                   AND (file_path = ?3 OR file_path LIKE ?4)",
             ).map_err(|e| BackendError(e.to_string()))?;
 
             let instances: Vec<Instance> = stmt
-                .query_map(params![study_instance_uid, series_instance_uid], |row| {
+                .query_map(params![study_instance_uid, series_instance_uid, root_exact, root_prefix], |row| {
                     Ok(InstanceRecord {
                         file_path: String::new(),
                         patient_id: String::new(),
@@ -406,14 +412,13 @@ impl DicomBackend for FilesystemBackend {
         _sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
         debug!("FS get_instance: sop={sop_instance_uid}");
+        // Scope the lookup to the active root: the shared cache DB may hold a
+        // stale row for this SOP under a previous location (e.g. after the
+        // dataset was moved), and an unscoped query could return that dead path.
+        let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
         self.with_db_connection(|conn| {
-            let path_str: String = conn
-                .query_row(
-                    "SELECT file_path FROM instances WHERE sop_instance_uid = ?1",
-                    params![sop_instance_uid],
-                    |row| row.get(0),
-                )
-                .map_err(|_| {
+            let path_str = file_path_for_sop_in_root(conn, sop_instance_uid, &root_path_str)?
+                .ok_or_else(|| {
                     BackendError(format!("Instance not found in cache: {sop_instance_uid}"))
                 })?;
 

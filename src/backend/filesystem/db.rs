@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use log::{error, info, warn};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::backend::BackendError;
 use crate::backend::references::InstanceReference;
@@ -208,12 +208,22 @@ fn root_scope_sql() -> &'static str {
     "(file_path = ?1 OR file_path LIKE ?2)"
 }
 
+/// Build the `(exact, like_prefix)` parameter pair used to scope a query to the
+/// root path itself plus everything beneath it. Pairs with [`root_scope_sql`].
+pub(super) fn root_scope_params(root_path_str: &str) -> (String, String) {
+    let root_with_sep = format!(
+        "{}{}",
+        root_path_str.trim_end_matches(['\\', '/']),
+        std::path::MAIN_SEPARATOR
+    );
+    (root_path_str.to_owned(), format!("{root_with_sep}%"))
+}
+
 pub(super) fn load_file_mtimes_for_root(
     conn: &Connection,
     root_path_str: &str,
 ) -> Result<HashMap<String, i64>, BackendError> {
-    let root_with_sep = format!("{}{}", root_path_str.trim_end_matches(['\\', '/']), std::path::MAIN_SEPARATOR);
-    let root_prefix = format!("{}%", root_with_sep);
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT file_path, file_mtime FROM instances WHERE {}",
@@ -221,19 +231,40 @@ pub(super) fn load_file_mtimes_for_root(
         ))
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let map = stmt
-        .query_map(params![root_path_str, root_prefix], |row| {
+        .query_map(params![root_exact, root_prefix], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
         .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
     Ok(map.filter_map(|r| r.ok()).collect())
 }
 
+/// Resolve the on-disk path for a SOP Instance UID, scoped to the given root.
+///
+/// The cache DB is shared across every folder ever opened, so the same
+/// `sop_instance_uid` can appear under multiple roots (e.g. after a dataset is
+/// moved). Scoping the lookup to the active root ensures we return the file the
+/// user is actually browsing rather than a stale row from a previous location.
+pub(super) fn file_path_for_sop_in_root(
+    conn: &Connection,
+    sop_instance_uid: &str,
+    root_path_str: &str,
+) -> Result<Option<String>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    conn.query_row(
+        "SELECT file_path FROM instances \
+         WHERE sop_instance_uid = ?1 AND (file_path = ?2 OR file_path LIKE ?3)",
+        params![sop_instance_uid, root_exact, root_prefix],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| BackendError(format!("DB query failed: {e}")))
+}
+
 pub(super) fn load_all_for_root(
     conn: &Connection,
     root_path_str: &str,
 ) -> Result<Vec<InstanceRecord>, BackendError> {
-    let root_with_sep = format!("{}{}", root_path_str.trim_end_matches(['\\', '/']), std::path::MAIN_SEPARATOR);
-    let root_prefix = format!("{}%", root_with_sep);
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
     let mut stmt = conn
         .prepare(
             &format!(
@@ -254,7 +285,7 @@ pub(super) fn load_all_for_root(
         )
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let rows = stmt
-        .query_map(params![root_path_str, root_prefix], instance_from_row)
+        .query_map(params![root_exact, root_prefix], instance_from_row)
         .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
@@ -363,5 +394,68 @@ pub(super) fn insert_instance(conn: &Connection, rec: &InstanceRecord, mtime: i6
     );
     if let Err(e) = result {
         error!("[FS] INSERT failed for {}: {e}", rec.file_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_db_with_rows(rows: &[(&str, &str)]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE instances (file_path TEXT PRIMARY KEY, sop_instance_uid TEXT NOT NULL);",
+        )
+        .unwrap();
+        for (path, sop) in rows {
+            conn.execute(
+                "INSERT INTO instances (file_path, sop_instance_uid) VALUES (?1, ?2)",
+                params![path, sop],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn file_path_for_sop_prefers_active_root() {
+        // Same SOP cached under two locations (the dataset was moved). The row
+        // for the old location (A) was inserted first, so an unscoped query
+        // would return it. Scoping to root B must return the B path.
+        let sep = std::path::MAIN_SEPARATOR;
+        let old_path = format!("{sep}data{sep}A{sep}img.dcm");
+        let new_path = format!("{sep}data{sep}B{sep}img.dcm");
+        let conn =
+            mem_db_with_rows(&[(old_path.as_str(), "1.2.3"), (new_path.as_str(), "1.2.3")]);
+
+        let root_b = format!("{sep}data{sep}B");
+        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
+        assert_eq!(resolved.as_deref(), Some(new_path.as_str()));
+    }
+
+    #[test]
+    fn file_path_for_sop_missing_in_root_is_none() {
+        // The only cached row lives under a different root: the active root has
+        // no such instance, so the lookup must yield None (not the stale path).
+        let sep = std::path::MAIN_SEPARATOR;
+        let old_path = format!("{sep}data{sep}A{sep}img.dcm");
+        let conn = mem_db_with_rows(&[(old_path.as_str(), "1.2.3")]);
+
+        let root_b = format!("{sep}data{sep}B");
+        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn root_scope_prefix_does_not_leak_into_sibling_dirs() {
+        // A sibling directory sharing a name prefix ("B" vs "B2") must not be
+        // treated as being under root B.
+        let sep = std::path::MAIN_SEPARATOR;
+        let sibling = format!("{sep}data{sep}B2{sep}img.dcm");
+        let conn = mem_db_with_rows(&[(sibling.as_str(), "1.2.3")]);
+
+        let root_b = format!("{sep}data{sep}B");
+        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
+        assert_eq!(resolved, None);
     }
 }
