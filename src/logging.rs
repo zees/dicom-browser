@@ -1,4 +1,6 @@
 use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use simplelog::{
     CombinedLogger, ConfigBuilder, LevelFilter, SharedLogger,
@@ -6,6 +8,12 @@ use simplelog::{
 };
 
 use crate::config::{log_dir, LogLevel};
+
+/// Log files whose mtime is older than this are eligible for deletion.
+const LOG_MAX_AGE_SECS: u64 = 28 * 24 * 60 * 60;
+/// Safety net: always keep at least this many of the newest log files,
+/// regardless of age, so a burst of launches never wipes the history.
+const LOG_MIN_KEEP: usize = 20;
 
 /// Initialise the global logger. Call once before `eframe::run_native`.
 ///
@@ -67,4 +75,114 @@ fn init_stderr_fallback(level: LogLevel) {
     let _ = CombinedLogger::init(vec![
         TermLogger::new(level.to_level_filter(), cfg, TerminalMode::Stderr, ColorChoice::Auto),
     ]);
+}
+
+/// Best-effort cleanup of stale log files. Deletes `.log` files older than
+/// [`LOG_MAX_AGE_SECS`] while always retaining the newest [`LOG_MIN_KEEP`]
+/// files as a safety net. Errors are logged and never propagated; intended to
+/// be called from a detached background thread so it never delays startup.
+pub fn clean_old_logs() {
+    let dir = log_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!("[LOG] cannot read log dir {}: {e}", dir.display());
+            return;
+        }
+    };
+
+    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        match entry.metadata().and_then(|m| m.modified()) {
+            Ok(mtime) => files.push((path, mtime)),
+            Err(e) => log::warn!("[LOG] cannot stat {}: {e}", path.display()),
+        }
+    }
+
+    for path in select_logs_to_delete(&mut files, SystemTime::now(), LOG_MIN_KEEP, LOG_MAX_AGE_SECS) {
+        match fs::remove_file(&path) {
+            Ok(()) => log::info!("[LOG] removed stale log {}", path.display()),
+            Err(e) => log::warn!("[LOG] cannot remove {}: {e}", path.display()),
+        }
+    }
+}
+
+/// Pure selection logic (no filesystem side effects) so it can be unit tested.
+///
+/// Given `files` as `(path, mtime)` pairs, returns the paths that should be
+/// deleted: sorts newest-first, keeps the newest `min_keep`, and from the rest
+/// deletes every file older than `max_age_secs`.
+fn select_logs_to_delete(
+    files: &mut [(PathBuf, SystemTime)],
+    now: SystemTime,
+    min_keep: usize,
+    max_age_secs: u64,
+) -> Vec<PathBuf> {
+    // Newest first.
+    files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+    let max_age = Duration::from_secs(max_age_secs);
+    files
+        .iter()
+        .skip(min_keep)
+        .filter(|(_, mtime)| {
+            now.duration_since(*mtime)
+                .map(|age| age > max_age)
+                .unwrap_or(false)
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ago(now: SystemTime, secs: u64) -> SystemTime {
+        now - Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn keeps_newest_min_keep_regardless_of_age() {
+        let now = SystemTime::now();
+        let very_old = LOG_MAX_AGE_SECS + 1000;
+        // 3 files, all ancient, but min_keep = 5 -> nothing deleted.
+        let mut files: Vec<(PathBuf, SystemTime)> = (0..3)
+            .map(|i| (PathBuf::from(format!("{i}.log")), ago(now, very_old + i)))
+            .collect();
+        let del = select_logs_to_delete(&mut files, now, 5, LOG_MAX_AGE_SECS);
+        assert!(del.is_empty());
+    }
+
+    #[test]
+    fn deletes_old_beyond_min_keep_but_spares_recent() {
+        let now = SystemTime::now();
+        let old = LOG_MAX_AGE_SECS + 1000;
+        let recent = 60; // 1 minute old
+        // newest -> oldest: two recent, then three old. min_keep = 2.
+        let mut files = vec![
+            (PathBuf::from("recent_a.log"), ago(now, recent)),
+            (PathBuf::from("recent_b.log"), ago(now, recent + 1)),
+            (PathBuf::from("old_a.log"), ago(now, old)),
+            (PathBuf::from("old_b.log"), ago(now, old + 1)),
+            (PathBuf::from("old_c.log"), ago(now, old + 2)),
+        ];
+        let del = select_logs_to_delete(&mut files, now, 2, LOG_MAX_AGE_SECS);
+        assert_eq!(del.len(), 3);
+        assert!(del.iter().all(|p| p.to_str().unwrap().starts_with("old_")));
+    }
+
+    #[test]
+    fn spares_recent_files_beyond_min_keep() {
+        let now = SystemTime::now();
+        // 10 recent files, min_keep = 2 -> none deleted because none are old.
+        let mut files: Vec<(PathBuf, SystemTime)> = (0..10)
+            .map(|i| (PathBuf::from(format!("{i}.log")), ago(now, 100 + i)))
+            .collect();
+        let del = select_logs_to_delete(&mut files, now, 2, LOG_MAX_AGE_SECS);
+        assert!(del.is_empty());
+    }
 }
