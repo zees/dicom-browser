@@ -303,20 +303,13 @@ fn show_active_tab_content(
 // Tab-strip rendering
 // ---------------------------------------------------------------------------
 
-/// Background colour of the tab-bar "shelf" — a shade offset from the view so
-/// the active tab (which matches the view) stands out and reads as attached.
-fn strip_fill(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_gray(37)
-    } else {
-        Color32::from_gray(235)
-    }
-}
-
-/// Frame for the tab-bar panel.
+/// Frame for the tab-bar panel. The background matches the view so the strip
+/// blends edge-to-edge with the surrounding panel (no contrasting "shelf" patch
+/// that would leave a darker gutter where the parent panel's padding shows
+/// through); tabs read as tabs via their border and the baseline line instead.
 fn strip_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
-        .fill(strip_fill(ui))
+        .fill(ui.visuals().panel_fill)
         .inner_margin(egui::Margin {
             left: 4,
             right: 0,
@@ -598,6 +591,88 @@ fn paint_tab_shape(
         };
         painter.rect_filled(erase, 0.0, pal.active_fill);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-area title tab
+// ---------------------------------------------------------------------------
+
+/// Draws a tab-styled title header attached to the top of one of the three
+/// main areas (Browser / Structure View / Viewer). It reuses the viewer tab's
+/// shape: a bordered, rounded-top tab that merges into the content below it via
+/// the baseline line, so the area reads as titled by an attached tab. There is
+/// no contrasting "shelf" behind it — a title tab is always the active tab, so
+/// its fill already matches the panel background. The ✕ hides the area (re-shown
+/// via the View menu). Returns `true` when the ✕ is clicked.
+pub(super) fn area_title_tab(ui: &mut egui::Ui, label: &str) -> bool {
+    let pal = tab_palette(ui);
+    let font = FontId::proportional(13.0);
+    let mut close_clicked = false;
+
+    // A little breathing room above the tab.
+    ui.add_space(4.0);
+
+    let natural = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text_active)
+        .size()
+        .x;
+    let w = PAD_LEFT + natural + TEXT_CLOSE_GAP + CLOSE_SIZE + PAD_RIGHT;
+    let size = Vec2::new(w.clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH), TAB_HEIGHT);
+    let (rect, _body) = ui.allocate_exact_size(size, Sense::hover());
+
+    // Close-button hit area, registered so it wins clicks over the body.
+    let close_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - PAD_RIGHT - CLOSE_SIZE / 2.0, rect.center().y),
+        Vec2::splat(CLOSE_SIZE),
+    );
+    let close_resp = ui.interact(
+        close_rect,
+        ui.id().with(("area_close", label)),
+        Sense::click(),
+    );
+
+    // Always the "active" (attached) tab — its area is, by definition, shown.
+    paint_tab_shape(ui, rect, Orientation::Horizontal, true, false, &pal);
+
+    // Label, elided if it does not fit.
+    let content_left = rect.left() + PAD_LEFT;
+    let text_right = close_rect.left() - TEXT_CLOSE_GAP;
+    let text_w = (text_right - content_left).max(0.0);
+    let mut job = LayoutJob::single_section(
+        label.to_owned(),
+        TextFormat::simple(font.clone(), pal.text_active),
+    );
+    job.wrap = TextWrapping::truncate_at_width(text_w);
+    let galley = ui.painter().layout_job(job);
+    let text_pos = Pos2::new(content_left, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text_pos, galley, pal.text_active);
+
+    // Close glyph.
+    if close_resp.hovered() {
+        ui.painter()
+            .rect_filled(close_rect.shrink(1.5), 3.0, pal.close_hover_bg);
+    }
+    let close_col = if close_resp.hovered() {
+        pal.close_hover_fg
+    } else {
+        pal.close_idle
+    };
+    ui.painter().text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        "✕",
+        FontId::proportional(11.0),
+        close_col,
+    );
+    if close_resp.on_hover_text(format!("Hide {label}")).clicked() {
+        close_clicked = true;
+    }
+
+    // Border line across the content-facing edge, broken under the tab.
+    draw_baseline(ui, Orientation::Horizontal, Some(rect), pal.border);
+
+    close_clicked
 }
 
 /// Draw the line at the content-facing edge of the strip, skipping the span
