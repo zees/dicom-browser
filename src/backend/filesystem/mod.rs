@@ -18,12 +18,13 @@ use super::{
 };
 use super::references::{InstanceReference, ReferenceQueryable};
 use db::{
-    file_path_for_sop_in_root, finalize_db_connection, insert_instance, load_all_for_root,
-    load_file_mtimes_for_root, open_db, query_references, recover_db_after_unclean_shutdown,
-    root_scope_params, store_references,
+    evict_stale_roots, file_path_for_sop_in_root, finalize_db_connection, insert_instance,
+    load_all_for_root, load_file_mtimes_for_root, open_db, query_references,
+    recover_db_after_unclean_shutdown, root_scope_params, stamp_root, store_references,
+    ROOT_MAX_AGE_SECS,
 };
 use parser::{
-    file_mtime, group_into_patients, instance_attributes_from_record, parse_dicom_file,
+    file_mtime, group_into_patients, instance_attributes_from_record, now_unix, parse_dicom_file,
     record_matches_query, InstanceRecord,
 };
 
@@ -110,6 +111,13 @@ impl FilesystemBackend {
     ) -> Result<Vec<InstanceRecord>, BackendError> {
         info!("FS scan_and_sync: root={:?}", self.root_path);
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
+
+        // Mark this root as freshly accessed, then evict roots that have not
+        // been opened within the retention window. Stamping first guarantees
+        // the active root is never a candidate for eviction.
+        let now = now_unix();
+        stamp_root(conn, &root_path_str, now);
+        evict_stale_roots(conn, now, ROOT_MAX_AGE_SECS);
 
         // Collect all files on disk: normalized path → mtime
         let mut disk_files: HashMap<String, i64> = HashMap::new();
@@ -368,7 +376,6 @@ impl DicomBackend for FilesystemBackend {
                         sop_instance_uid: row.get(0)?,
                         sop_class_uid: row.get(1)?,
                         instance_number: row.get(2)?,
-                        attributes_json: String::new(),
                         structure_set_label: row.get(3)?,
                         structure_set_name: row.get(4)?,
                         structure_set_date: row.get(5)?,
