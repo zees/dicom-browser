@@ -314,7 +314,16 @@ impl DicomBackend for DicomwebBackend {
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
         debug!("QIDO-RS query_series: study={study_instance_uid}");
         let suffix = format!("studies/{study_instance_uid}/series");
-        let datasets = self.send_json_query(&suffix, &[])?;
+        // SeriesDate/SeriesTime are not QIDO-RS default return attributes, so
+        // request them explicitly or spec-compliant servers omit them.
+        let params: Vec<(String, String)> = [
+            ("includefield", "00080021"), // SeriesDate
+            ("includefield", "00080031"), // SeriesTime
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let datasets = self.send_json_query(&suffix, &params)?;
         info!(
             "QIDO-RS query_series: {} series found for study={study_instance_uid}",
             datasets.len()
