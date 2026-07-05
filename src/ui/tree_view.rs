@@ -301,18 +301,7 @@ fn format_birth_date(raw: &str) -> Option<String> {
     let month: usize = s[4..6].parse().ok()?;
     let day: usize = s[6..8].parse().ok()?;
     const MONTHS: [&str; 12] = [
-        "Jan",
-        "Feb",
-        "Mar",
-        "Apr",
-        "May",
-        "June",
-        "July",
-        "Aug",
-        "Sept",
-        "Oct",
-        "Nov",
-        "Dec",
+        "Jan", "Feb", "Mar", "Apr", "May", "June", "July", "Aug", "Sept", "Oct", "Nov", "Dec",
     ];
     let month_name = MONTHS.get(month.checked_sub(1)?)?;
     Some(format!("{day} {month_name} {year}"))
@@ -356,8 +345,11 @@ pub fn show_tree(
         .show(ui, |ui| {
             for (pi, patient) in patients.iter().enumerate() {
                 // ── Patient row ──────────────────────────────────────────
-                let mut patient_label =
-                    format!("👤 {} [{}]", format_person_name(&patient.patient_name), patient.patient_id);
+                let mut patient_label = format!(
+                    "👤 {} [{}]",
+                    format_person_name(&patient.patient_name),
+                    patient.patient_id
+                );
                 if let Some(extra) = format_sex_birth(&patient.sex, &patient.birth_date) {
                     patient_label.push_str(&extra);
                 }
