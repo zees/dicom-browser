@@ -10,6 +10,8 @@
 //! Authentication: the same JWT bearer token is sent both to the FHIR endpoint
 //! and to the discovered DICOMweb endpoint.
 
+pub mod updates;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;

@@ -665,3 +665,15 @@ pub fn is_image_modality(modality: &str) -> bool {
     )
 }
 
+/// Run a connectivity check (C-ECHO for DIMSE, a probe request for the others)
+/// for any configured connection, returning a human-readable success message or
+/// error. Dispatches to the per-transport `echo` in each backend submodule.
+pub fn echo_connection(conn: &Connection) -> Result<String, String> {
+    match conn {
+        Connection::Dimse(cfg) => dimse::echo(cfg).map(|_| "C-ECHO OK".to_owned()),
+        Connection::DicomWeb(cfg) => dicomweb::echo(cfg),
+        Connection::Fhir(cfg) => fhir::echo(cfg),
+        Connection::FileSystem(cfg) => filesystem::echo(cfg),
+    }
+}
+

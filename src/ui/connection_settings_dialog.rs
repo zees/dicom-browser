@@ -748,21 +748,7 @@ impl ConnectionSettingsDialog {
         self.echo_states.insert(idx, EchoState::Running);
         let tx = self.echo_tx.clone();
         std::thread::spawn(move || {
-            let result = match &conn {
-                Connection::Dimse(cfg) => {
-                    crate::backend::dimse::echo(cfg)
-                        .map(|_| "C-ECHO OK".to_owned())
-                }
-                Connection::DicomWeb(cfg) => {
-                    crate::backend::dicomweb::echo(cfg)
-                }
-                Connection::Fhir(cfg) => {
-                    crate::backend::fhir::echo(cfg)
-                }
-                Connection::FileSystem(cfg) => {
-                    crate::backend::filesystem::echo(cfg)
-                }
-            };
+            let result = crate::backend::echo_connection(&conn);
             let state = match result {
                 Ok(msg) => EchoState::Ok(msg),
                 Err(msg) => {
