@@ -1,6 +1,6 @@
 # DICOM Browser — User Manual
 
-DICOM Browser is a desktop application for navigating, inspecting, and visualising DICOM data from local filesystems, DIMSE servers, and DICOMweb endpoints.
+DICOM Browser is a desktop application for navigating, inspecting, and visualising DICOM data from local filesystems, DIMSE servers, DICOMweb endpoints, and FHIR servers.
 
 > **Disclaimer:** This software is not a medical device and must not be used for clinical decision-making.
 
@@ -10,9 +10,11 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 
 | Document | Description |
 |---|---|
-| [Main Window](main_window.md) | Layout, panels, address bar, status bar |
-| [Menus](menus.md) | File, View, and Help menu entries |
+| [Main Window](main_window.md) | Layout, panels, address bar, tabs, dialogs, status bar |
+| [Menus](menus.md) | File, View, Tools, and Help menu entries |
 | [Context Menus](context_menus.md) | Right-click actions at every tree level |
+| [Tools](tools.md) | Attribute lookup, FHIR subscriptions, data extraction, ZIP archives, XML data |
+| [Viewers](viewers.md) | Structured Report, Dose Reference, and MLC viewers |
 | [MPR Viewer](mpr_viewer.md) | Multi-planar reconstruction viewer in full detail |
 
 ---
@@ -20,7 +22,23 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 ## Quick Start
 
 1. Launch the application.
-2. Type a server address or folder path into the address bar (e.g. `AET@host:port`, `https://server/wado`, or `/path/to/folder`) and press **Enter** or click **Connect**.
+2. Type a server address or folder path into the address bar and press **Enter** or click **🔍 Connect**. Examples:
+   - `AET@host:port` or `dimses://AET@host:port` — DICOM DIMSE (plain / TLS)
+   - `https://server/dicomweb` — DICOMweb (QIDO-RS / WADO-RS / STOW-RS)
+   - `https://server/fhir` — FHIR (Patient / ImagingStudy)
+   - `/path/to/folder` — local filesystem
 3. Expand the tree on the left to navigate patients → studies → series → instances.
 4. Double-click an instance to open its DICOM attributes.
 5. Right-click a series and choose **View Series** to open the MPR viewer.
+
+---
+
+## What You Can Do
+
+- **Query & retrieve** from DIMSE, DICOMweb, FHIR, and the local filesystem, and **Trans-Move / Send** objects between any of them (direct transfer, C-MOVE, or STOW-RS server push).
+- **Inspect attributes** with search, embedded-XML decoding, a DICOM attribute registry lookup, and SOP-class standard lookup.
+- **Compare** two instances side by side in the Diff Viewer.
+- **Visualise** image series in the MPR viewer with RT structure, dose, DVH, registration, 3D, BEV/MLC overlays, and distance/angle measurement tools.
+- **View RT specifics** — Structure Sets, Dose References, and MLC leaf positions — and read Structured Reports (exportable as Markdown).
+- **Package & share** — create ZIP archives from any tree level, drop a ZIP onto the window to browse it, extract selected attributes to CSV, and generate `dicom://` / `file://` locators.
+- **Subscribe** to Patient / ImagingStudy resources on a FHIR server and retrieve updates.

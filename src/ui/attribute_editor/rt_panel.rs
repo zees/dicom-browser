@@ -270,7 +270,7 @@ impl AttributeEditorDialog {
     }
 }
 
-fn seq_item_refs<'a>(nodes: &'a [AttrNode], group: u16, element: u16) -> &'a [AttrNode] {
+fn seq_item_refs(nodes: &[AttrNode], group: u16, element: u16) -> &[AttrNode] {
     let tag = dicom_core::Tag(group, element);
     nodes
         .iter()
@@ -371,12 +371,11 @@ fn build_rtplan_rows(tree: &[AttrNode]) -> Vec<BeamRow> {
                 .map(|s| s.replace('\\', " / "))
                 .unwrap_or_default();
         }
-        if cp_nodes.len() > 1 {
-            if let Some(last_cp) = cp_nodes.last() {
+        if cp_nodes.len() > 1
+            && let Some(last_cp) = cp_nodes.last() {
                 b.gantry_stop =
                     prim_val(&last_cp.children, 0x300a, 0x011e).unwrap_or_default();
             }
-        }
         beams.push(b);
     }
     beams.sort_by(|a, b| {

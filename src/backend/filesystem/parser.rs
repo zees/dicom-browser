@@ -2,10 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use dicom_core::dictionary::DataDictionary;
 use dicom_core::value::Value as DicomValue;
 use dicom_core::Tag;
-use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::{OpenFileOptions, file::ReadPreamble};
 
 use crate::backend::{
@@ -82,56 +80,6 @@ const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);               // BeamSequence
 const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
 const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042);      // ReferencedReferenceImageSequence
 
-/// Top-level tags persisted in `attributes_json`.
-///
-/// Keep this list aligned with tags read by `parse_dicom_file` and reference extractors
-/// so indexing does not retain unrelated attributes.
-const INDEXED_ATTRIBUTE_TAGS: &[Tag] = &[
-    TAG_PATIENT_NAME,
-    TAG_PATIENT_ID,
-    TAG_PATIENT_BIRTH_DATE,
-    TAG_PATIENT_SEX,
-    TAG_STUDY_INSTANCE_UID,
-    TAG_STUDY_DATE,
-    TAG_STUDY_DESCRIPTION,
-    TAG_ACCESSION_NUMBER,
-    TAG_SERIES_INSTANCE_UID,
-    TAG_SERIES_NUMBER,
-    TAG_MODALITY,
-    TAG_SERIES_DESCRIPTION,
-    TAG_SOP_INSTANCE_UID,
-    TAG_SOP_CLASS_UID,
-    TAG_INSTANCE_NUMBER,
-    TAG_STRUCTURE_SET_LABEL,
-    TAG_STRUCTURE_SET_NAME,
-    TAG_STRUCTURE_SET_DATE,
-    TAG_STRUCTURE_SET_TIME,
-    TAG_RT_PLAN_LABEL,
-    TAG_RT_PLAN_NAME,
-    TAG_RT_PLAN_DESCRIPTION,
-    TAG_RT_PLAN_DATE,
-    TAG_RT_PLAN_TIME,
-    TAG_PLAN_INTENT,
-    TAG_TREATMENT_SITE,
-    TAG_CONTENT_DATE,
-    TAG_CONTENT_TIME,
-    TAG_DOSE_TYPE,
-    TAG_DOSE_COMMENT,
-    TAG_DOSE_SUMMATION_TYPE,
-    TAG_IMAGE_POSITION_PATIENT,
-    TAG_ROWS,
-    TAG_COLUMNS,
-    TAG_REF_STRUCTURE_SET_SEQ,
-    TAG_REF_RT_PLAN_SEQ,
-    TAG_REF_FRAME_OF_REF_SEQ,
-    TAG_REF_IMAGE_SEQ,
-    TAG_SOURCE_IMAGE_SEQ,
-    TAG_REGISTRATION_SEQ,
-    TAG_STUDIES_OTHER_REF_SEQ,
-    TAG_REF_SERIES_SEQ,
-    TAG_BEAM_SEQ,
-];
-
 // ---------------------------------------------------------------------------
 // Internal record (maps 1:1 to a DB row)
 // ---------------------------------------------------------------------------
@@ -154,7 +102,6 @@ pub(super) struct InstanceRecord {
     pub sop_instance_uid: String,
     pub sop_class_uid: String,
     pub instance_number: String,
-    pub attributes_json: String,
     // RT Structure Set
     pub structure_set_label: String,
     pub structure_set_name: String,
@@ -206,6 +153,14 @@ pub(super) fn file_mtime(path: &Path) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
+/// Current wall-clock time as unix seconds. Used to stamp/evict cached roots.
+pub(super) fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 // ---------------------------------------------------------------------------
 // DICOM element helpers
 // ---------------------------------------------------------------------------
@@ -218,29 +173,6 @@ fn get_str(obj: &dicom_object::DefaultDicomObject, tag: Tag) -> String {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-fn collect_attributes_json(obj: &dicom_object::DefaultDicomObject) -> String {
-    let mut attrs: Vec<serde_json::Value> = Vec::new();
-    for tag in INDEXED_ATTRIBUTE_TAGS {
-        let Ok(elem) = obj.element(*tag) else { continue };
-        let tag_str = format!("({:04X},{:04X})", tag.0, tag.1);
-        let name = StandardDataDictionary
-            .by_tag(*tag)
-            .map(|e| e.alias.to_owned())
-            .unwrap_or_default();
-        let value = match elem.value() {
-            DicomValue::Primitive(pv) => pv.to_str().trim().to_owned(),
-            DicomValue::Sequence(seq) => format!("[{}]", seq.items().len()),
-            DicomValue::PixelSequence(_) => "[Pixel Data]".to_owned(),
-        };
-        attrs.push(serde_json::json!({
-            "tag": tag_str,
-            "name": name,
-            "value": value,
-        }));
-    }
-    serde_json::to_string(&attrs).unwrap_or_else(|_| "[]".to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -301,16 +233,16 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
     }
 
     // 1. StudiesContainingOtherReferencedInstancesSequence (0008,1200)
-    if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ) {
-        if let DicomValue::Sequence(studies_seq) = studies_elem.value() {
+    if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ)
+        && let DicomValue::Sequence(studies_seq) = studies_elem.value() {
             for study_item in studies_seq.items() {
                 let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID_TAG);
-                if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ) {
-                    if let DicomValue::Sequence(series_seq) = series_elem.value() {
+                if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ)
+                    && let DicomValue::Sequence(series_seq) = series_elem.value() {
                         for series_item in series_seq.items() {
                             let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ) {
-                                if let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+                            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                                && let DicomValue::Sequence(inst_seq) = inst_elem.value() {
                                     for inst_item in inst_seq.items() {
                                         let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
                                         if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
@@ -320,24 +252,21 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
                                         result.push((sop_uid, class_uid, study_uid.clone(), series_uid.clone()));
                                     }
                                 }
-                            }
                         }
                     }
-                }
             }
         }
-    }
     if !result.is_empty() {
         return result;
     }
 
     // 2. ReferencedSeriesSequence (0008,1115) at top level — no study UID available
-    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ) {
-        if let DicomValue::Sequence(series_seq) = series_elem.value() {
+    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ)
+        && let DicomValue::Sequence(series_seq) = series_elem.value() {
             for series_item in series_seq.items() {
                 let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ) {
-                    if let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+                if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                    && let DicomValue::Sequence(inst_seq) = inst_elem.value() {
                         for inst_item in inst_seq.items() {
                             let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
                             if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
@@ -347,10 +276,8 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
                             result.push((sop_uid, class_uid, String::new(), series_uid.clone()));
                         }
                     }
-                }
             }
         }
-    }
     if !result.is_empty() {
         return result;
     }
@@ -624,7 +551,6 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
         sop_instance_uid: get_str(&obj, TAG_SOP_INSTANCE_UID),
         sop_class_uid: get_str(&obj, TAG_SOP_CLASS_UID),
         instance_number: get_str(&obj, TAG_INSTANCE_NUMBER),
-        attributes_json: collect_attributes_json(&obj),
         structure_set_label: get_str(&obj, TAG_STRUCTURE_SET_LABEL),
         structure_set_name: get_str(&obj, TAG_STRUCTURE_SET_NAME),
         structure_set_date: get_str(&obj, TAG_STRUCTURE_SET_DATE),
@@ -857,41 +783,34 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
 // ---------------------------------------------------------------------------
 
 pub(super) fn record_matches_query(rec: &InstanceRecord, query: &StudyQuery) -> bool {
-    if let Some(pn) = &query.patient_name {
-        if !pn.is_empty() && !matches_wildcard(pn, &rec.patient_name) {
+    if let Some(pn) = &query.patient_name
+        && !pn.is_empty() && !matches_wildcard(pn, &rec.patient_name) {
             return false;
         }
-    }
-    if let Some(pid) = &query.patient_id {
-        if !pid.is_empty() && !matches_wildcard(pid, &rec.patient_id) {
+    if let Some(pid) = &query.patient_id
+        && !pid.is_empty() && !matches_wildcard(pid, &rec.patient_id) {
             return false;
         }
-    }
-    if let Some(modality) = &query.modality {
-        if !modality.is_empty() && !rec.modality.eq_ignore_ascii_case(modality) {
+    if let Some(modality) = &query.modality
+        && !modality.is_empty() && !rec.modality.eq_ignore_ascii_case(modality) {
             return false;
         }
-    }
-    if let Some(acc) = &query.accession_number {
-        if !acc.is_empty() && !matches_wildcard(acc, &rec.accession_number) {
+    if let Some(acc) = &query.accession_number
+        && !acc.is_empty() && !matches_wildcard(acc, &rec.accession_number) {
             return false;
         }
-    }
-    if let Some(desc) = &query.study_description {
-        if !desc.is_empty() && !matches_wildcard(desc, &rec.study_description) {
+    if let Some(desc) = &query.study_description
+        && !desc.is_empty() && !matches_wildcard(desc, &rec.study_description) {
             return false;
         }
-    }
-    if let Some(from) = &query.date_from {
-        if !from.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() < from.as_str() {
+    if let Some(from) = &query.date_from
+        && !from.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() < from.as_str() {
             return false;
         }
-    }
-    if let Some(to) = &query.date_to {
-        if !to.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() > to.as_str() {
+    if let Some(to) = &query.date_to
+        && !to.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() > to.as_str() {
             return false;
         }
-    }
     true
 }
 

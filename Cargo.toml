@@ -1,7 +1,7 @@
 [package]
 name = "dicom_browser"
-version = "0.9.0"
-edition = "2021"
+version = "0.9.1"
+edition = "2024"
 build = "build.rs"
 publish = false
 description = "A browser for DICOM messages and files."
@@ -9,26 +9,26 @@ license = "AGPL"
 repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
 [dependencies]
-eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"] }
-egui = "0.34"
-egui_extras = { version = "0.34" }
+eframe = { version = "0.35", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"] }
+egui = "0.35"
+egui_extras = { version = "0.35" }
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1.23.1", features = ["v4"] }
-dicom-object = "0.9"
-dicom-parser = "0.9"
-dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
-dicom-core = "0.9"
-dicom-ul = { version = "0.9", features = ["sync-tls"] }
-dicom-encoding = "0.9"
-dicom-transfer-syntax-registry = "0.9"
+dicom-object = "0.10"
+dicom-parser = "0.10"
+dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
+dicom-core = "0.10"
+dicom-ul = { version = "0.10", features = ["sync-tls"] }
+dicom-encoding = "0.10"
+dicom-transfer-syntax-registry = "0.10"
 rfd = "0.17.2"
 toml = "1.1.0"
 reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls"] }
 serde_json = "1"
-rusqlite = { version = "0.39.0", features = ["bundled"] }
+rusqlite = { version = "0.40.0", features = ["bundled"] }
 walkdir = "2"
-dicom-pixeldata = "0.9.1"
+dicom-pixeldata = "0.10"
 image = "=0.25.6"
 ndarray = { version = "0.17.2", features = ["rayon"] }
 rayon = "=1.10.0"
@@ -38,11 +38,11 @@ simplelog = "0.12"
 rustls = "0.23"
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
-x509-parser = "0.16"
-sha2 = "0.10"
+x509-parser = "0.18"
+sha2 = "0.11"
 hex = "0.4"
 tiny_http = "0.12"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "8", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 
 [target.'cfg(windows)'.build-dependencies]

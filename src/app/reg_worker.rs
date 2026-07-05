@@ -480,19 +480,18 @@ fn build_reference_maps(
     let mut series_to_study: HashMap<String, String> = HashMap::new();
 
     // Same-study references — study UID is the REG object's own study.
-    if let Ok(elem) = obj.element(Tag(0x0008, 0x1115)) {
-        if let DicomValue::Sequence(seq) = elem.value() {
+    if let Ok(elem) = obj.element(Tag(0x0008, 0x1115))
+        && let DicomValue::Sequence(seq) = elem.value() {
             scan_ref_series_seq(seq.items(), Some(reg_study_uid), &mut sop_to_series, &mut series_to_study);
         }
-    }
 
     // Cross-study references — study UID is explicit in each (0008,1200) item.
-    if let Ok(elem) = obj.element(Tag(0x0008, 0x1200)) {
-        if let DicomValue::Sequence(studies_seq) = elem.value() {
+    if let Ok(elem) = obj.element(Tag(0x0008, 0x1200))
+        && let DicomValue::Sequence(studies_seq) = elem.value() {
             for study_item in studies_seq.items() {
                 let study_uid = read_uid(study_item, Tag(0x0020, 0x000D));
-                if let Ok(ref_elem) = study_item.element(Tag(0x0008, 0x1115)) {
-                    if let DicomValue::Sequence(ref_seq) = ref_elem.value() {
+                if let Ok(ref_elem) = study_item.element(Tag(0x0008, 0x1115))
+                    && let DicomValue::Sequence(ref_seq) = ref_elem.value() {
                         scan_ref_series_seq(
                             ref_seq.items(),
                             study_uid.as_deref(),
@@ -500,10 +499,8 @@ fn build_reference_maps(
                             &mut series_to_study,
                         );
                     }
-                }
             }
         }
-    }
 
     (sop_to_series, series_to_study)
 }
@@ -600,13 +597,12 @@ fn parse_reg_seq_item(
                 let s = e.to_str().unwrap_or_default().trim().to_owned();
                 if s.is_empty() { None } else { Some(s) }
             });
-        if let Some(ref t) = matrix_type {
-            if t != "RIGID" {
+        if let Some(ref t) = matrix_type
+            && t != "RIGID" {
                 return Err(format!(
                     "Unsupported Frame of Reference Transformation Matrix Type: {t} (only RIGID is supported)"
                 ));
             }
-        }
 
         let mat_seq_elem = mat_reg_item
             .element(Tag(0x0070, 0x030A))

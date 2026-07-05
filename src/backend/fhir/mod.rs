@@ -430,16 +430,14 @@ impl DicomBackend for FhirBackend {
         }
 
         let mut common_params: Vec<(String, String)> = Vec::new();
-        if let Some(f) = &query.date_from {
-            if let Some(d) = fhir_date(f) {
+        if let Some(f) = &query.date_from
+            && let Some(d) = fhir_date(f) {
                 common_params.push(("started".to_owned(), format!("ge{d}")));
             }
-        }
-        if let Some(t) = &query.date_to {
-            if let Some(d) = fhir_date(t) {
+        if let Some(t) = &query.date_to
+            && let Some(d) = fhir_date(t) {
                 common_params.push(("started".to_owned(), format!("le{d}")));
             }
-        }
         if let Some(v) = &query.modality {
             common_params.push(("modality".to_owned(), v.clone()));
         }

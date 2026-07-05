@@ -96,6 +96,8 @@ fn main() -> eframe::Result<()> {
         }
     }
     let _log_file = logging::init(config::AppSettings::load_or_default().log_level);
+    // Prune stale log files off the hot path so startup is never delayed.
+    std::thread::spawn(logging::clean_old_logs);
 
     let _single_instance_guard = single_instance_guard;
 

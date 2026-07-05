@@ -82,6 +82,8 @@ pub struct DicomBrowserApp {
     // Tabbed viewer (attribute views + series image views)
     instance_tabs: Vec<ViewerTab>,
     active_tab: usize,
+    // Where the tab bar sits relative to the views (from AppSettings).
+    tab_bar_position: crate::config::TabBarPosition,
 
     // Channel for receiving background task results
     task_rx: Receiver<TaskResult>,
@@ -232,6 +234,7 @@ impl DicomBrowserApp {
             structure_view_content: StructureViewContent::default(),
             instance_tabs,
             active_tab: 0,
+            tab_bar_position: AppSettings::load_or_default().tab_bar_position,
             task_rx,
             task_tx,
             frame_inbox: std::collections::VecDeque::new(),
@@ -312,10 +315,9 @@ impl DicomBrowserApp {
 
 impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
-        if let Some(backend) = self.backend.as_ref() {
-            if let Err(e) = backend.shutdown() {
+        if let Some(backend) = self.backend.as_ref()
+            && let Err(e) = backend.shutdown() {
                 error!("[APP] backend shutdown failed: {e}");
             }
-        }
     }
 }

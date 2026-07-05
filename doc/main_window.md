@@ -33,7 +33,7 @@ The address bar is displayed above the three panels whenever the Browser is visi
 | History dropdown | Dropdown listing up to 20 previously used connections; shows the last 40 characters of long addresses |
 | ⚙ button | Opens the **Connection Settings** dialog |
 | Address field | Free-text entry — accepts `AET@host:port`, `dimse://…`, `dimses://…`, `http://…`, `https://…`, or an absolute filesystem path; press **Enter** to confirm |
-| Search field | Optional patient name / patient ID filter applied when connecting |
+| Search field | Optional patient name / patient ID filter applied when connecting (hint: *Search for Patient Name or ID…*) |
 | 🔍 Connect button | Initiates the connection or filesystem scan |
 
 ### Supported Address Formats
@@ -43,9 +43,13 @@ The address bar is displayed above the three panels whenever the Browser is visi
 | DIMSE (plain) | `STORE@pacs.hospital.org:11112` | DICOM DIMSE |
 | DIMSE with scheme | `dimse://STORE@pacs.hospital.org:11112` | DICOM DIMSE |
 | DIMSE with TLS | `dimses://STORE@pacs.hospital.org:11113` | DICOM DIMSE over TLS |
-| DICOMweb | `http://server/wado/rs` | DICOMweb (WADO-RS / QIDO-RS) |
-| DICOMweb TLS | `https://server/wado/rs` | DICOMweb over TLS |
-| Local folder | `/home/user/dcm_files` | Filesystem |
+| DICOMweb | `http://server/dicomweb` | DICOMweb (QIDO-RS / WADO-RS / STOW-RS) |
+| DICOMweb TLS | `https://server/dicomweb` | DICOMweb over TLS |
+| FHIR | `https://server/fhir` | FHIR (Patient / ImagingStudy — see below) |
+| Local folder | `/home/user/dcm_files` or `C:\Users\me\DICOM` | Filesystem |
+| Network share | `\\server\share\dicom` | Filesystem (Windows UNC) |
+
+> **FHIR vs. DICOMweb:** FHIR and DICOMweb both use `http://` / `https://` URLs. The address bar defaults to DICOMweb for HTTP addresses; to browse a FHIR server, add the connection with its **Type** set to *FHIR* in the [Connection Settings dialog](#connection-settings-dialog). A FHIR connection browses **Patient** and **ImagingStudy** resources and automatically follows each study's referenced DICOMweb endpoint to retrieve pixel data.
 
 ---
 
@@ -99,10 +103,12 @@ The centre panel displays structured information about the currently selected no
 
 Shows the DICOM attribute tree for the selected instance or query result:
 
-- A filter field at the top lets you search by tag or keyword.
+- A filter field at the top lets you search by tag or keyword. Matching text is highlighted in the results.
 - Attributes are shown in a scrollable table with Tag, Name, VR, VM, and Value columns.
 - Sequence attributes can be expanded to reveal nested items.
+- **Embedded XML** — attributes that contain well-formed XML (e.g. text VRs such as ST/LT/UT, or binary VRs such as OB/OW) are detected automatically and can be expanded as a nested tree, just like a sequence. See [Tools → XML Data View](tools.md#xml-data-view).
 - Double-click a row to open the **Attribute Detail** dialog with the full, untruncated value. For pixel-data tags this renders the image with window/level controls.
+- Right-click a row for value actions such as copying the value, or **Lookup SOP Class** — which opens the matching Information Object Definition in the DICOM standard for an instance's SOP Class UID. See [Tools → SOP Class Lookup](tools.md#sop-class-lookup).
 
 ### RT Data Mode
 
@@ -124,15 +130,22 @@ The right panel hosts one or more viewer tabs. Tabs are added as instances or se
 |---|---|
 | **Attribute Viewer** | Double-clicking an instance; *View DICOM attributes* context menu |
 | **MPR Viewer** | *View Series* context menu; loading an RT dose/structure set |
-| **Structured Report** | Double-clicking an SR instance |
+| **Structured Report** | Double-clicking an SR instance ([details](viewers.md#structured-report-viewer)) |
+| **Dose Reference** | *View Dose References* on an RT Plan ([details](viewers.md#dose-reference-viewer)) |
 | **Diff Viewer** | *Compare with Diff File A* / *Diff against open file* |
+| **Extract Data** | *Extract Data…* on a study or series ([details](tools.md#data-extraction)) |
+| **Create ZIP** | *Create Zip file…* on any tree node ([details](tools.md#zip-archives)) |
+
+The **MLC viewer** opens as a separate window rather than a tab — see [Viewers → MLC Viewer](viewers.md#mlc-viewer).
 
 ### Tab Menu (…)
 
-Each tab has a small **…** button that reveals per-tab actions relevant to the instance type currently displayed:
+Attribute and Structured Report tabs have a small **…** button that reveals per-tab actions relevant to the instance type currently displayed. Modality-specific entries appear only when applicable:
 
-- View Registration
-- View Structured Report
+- View Registration *(Spatial Registration)*
+- View Structured Report *(SR)*
+- View MLC Leaves *(RT Plan)*
+- View Dose References *(RT Plan)*
 - Set as Diff File A
 - Compare with Diff File A
 - Diff against open file (submenu listing all other open tabs)
@@ -178,19 +191,54 @@ Opened from **File → Settings…**. Controls application-level settings such a
 
 ### Connection Settings Dialog
 
-Opened with the ⚙ button in the address bar. Allows detailed configuration per connection type:
+Opened with the ⚙ button in the address bar. Manages the list of saved connections and global TLS trust, with per-type configuration.
 
-- **DIMSE** — called AE Title, host, port, TLS toggle, JWT token
-- **DICOMweb** — base URL, TLS, JWT token
-- Connection history management (remove entries)
+**Per-connection fields:**
+
+| Field | Applies to | Description |
+|---|---|---|
+| **Type** | all | *DIMSE*, *DICOMWeb*, *FHIR*, or *File System* |
+| **Name (optional)** | all | Custom display label for the connection |
+| **Address** | all | Server address or path (hint text varies by type) |
+| **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
+| **Retrieve method** | DIMSE | *C-GET (default)* or *C-MOVE*. C-MOVE reveals **Local Move AET** and an optional **Local Move port** for the local receiver. |
+| **Retrieve mode** | DIMSE | *Series C-GET (default)* or *Parallel instance C-GET* |
+| **DIMSE over TLS** | DIMSE | Enables TLS; reveals an optional **TLS server name** for certificate validation |
+| **Expert settings** | DIMSE | Collapsible: calling AE title, connect/response timeouts, max PDU length, transfer PDU length, max associations |
+
+**Per-connection actions:** **🔔 Echo** (test connectivity — C-ECHO for DIMSE, capability/metadata fetch for DICOMweb/FHIR, path check for filesystem; result shown as ✓ / ✗ / ⚠), **✏ Edit**, **🗑 Delete**.
+
+**📋 Query Capabilities** *(DICOMweb)* — reports the server's HTTP status, supported services (QIDO-RS / WADO-RS / STOW-RS / SEND-RS), MIME types, and QIDO-RS query parameters.
+
+**Send Destinations** — a collapsible section listing saved push targets used by the Send dialog:
+
+- **AET** entries — a DIMSE AE Title (for C-MOVE server push). Add with **+ AET**.
+- **URL** entries — a DICOMweb URL (for SEND-RS server push). Add with **+ DICOMweb URL**.
+
+**TLS trusted certificates (global)** — shows the trusted-CA bundle location and certificate count, with **Import PEM/CRT** to add certificates and **Clear local trust store** to reset.
 
 ### Recent Items Dialog
 
 Opened from **File → Open Recent…**. Lists recently opened local files with a search filter. Click an entry to reopen it.
 
-### Trans-Move Dialog
+### Send / Trans-Move Dialog
 
-Transfer or move DICOM objects to a destination AE. Operates at the scope from which it was launched (patient, study, series, or instance). Shows a progress indicator during transfer.
+Opened from **Trans-Move…** at any tree level (the window is titled **Send**). Transfers the objects subordinate to the launch scope (patient, study, series, or instance) to a destination. It offers two transport modes:
+
+| Mode | Description |
+|---|---|
+| **Direct** | The browser retrieves each object from the source and stores it to the target. Enter a **Target address** (`AET@host:port`, `http://…`, or a folder path) with history dropdown and a detected-protocol badge. Series- and instance-level progress bars are shown during transfer. |
+| **Server Push** | The source server delivers directly to a saved [Send Destination](#connection-settings-dialog). Pick a **Destination** from the dropdown (or add one inline with **+ AET** / **+ URL**). A DIMSE destination uses **C-MOVE**; a DICOMweb destination uses **SEND-RS (STOW-RS)**. Progress is reported in the log as completed / failed / warning / remaining counters. |
+
+A scrollable, colour-coded log (green = success, red = error) records every operation. **Send** starts the transfer; **Cancel** stops an in-progress one.
+
+### FHIR Subscriptions Dialog
+
+Opened from **Tools → FHIR Subscriptions…**. Subscribe to **Patient** or **ImagingStudy** resources on a FHIR server and retrieve updates when those resources change. See [Tools → FHIR Subscriptions](tools.md#fhir-subscriptions).
+
+### Attribute Lookup Dialog
+
+Opened from **Tools → Lookup Attribute…**. Searches the registered DICOM attribute dictionary by keyword or tag fragment and lists matching Name / Tag / VR entries. See [Tools → Attribute Lookup](tools.md#attribute-lookup).
 
 ### TLS Certificate Trust Prompt
 

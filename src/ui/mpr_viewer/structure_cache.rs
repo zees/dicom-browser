@@ -177,14 +177,12 @@ pub(super) fn draw_structure_overlays(
         };
 
     // ── 5. ROI hover tooltip (only in the viewport with the cursor) ────────
-    if cursor_in_viewport && vertex_tooltip_drawn_for.is_none() {
-        if let (Some(idx), Some(hp)) = (detected, hover_pos) {
-            if let Some(structure) = structures.get(idx) {
+    if cursor_in_viewport && vertex_tooltip_drawn_for.is_none()
+        && let (Some(idx), Some(hp)) = (detected, hover_pos)
+            && let Some(structure) = structures.get(idx) {
                 let volume_mm3 = structure_volume_mm3.get(idx).copied().flatten();
                 draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
             }
-        }
-    }
 
     if cursor_in_viewport {
         Some(detected)
@@ -736,8 +734,8 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
             continue;
         };
 
-        if let Some(normal_span_mm) = contour_normal_span_mm(points_mm, &geometry) {
-            if normal_span_mm > 0.5 {
+        if let Some(normal_span_mm) = contour_normal_span_mm(points_mm, &geometry)
+            && normal_span_mm > 0.5 {
                 debug!(
                     "RTSTRUCT: contour plane residual for '{}' contour={} is {:.6} mm",
                     structure.name,
@@ -745,7 +743,6 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
                     normal_span_mm,
                 );
             }
-        }
 
         resolved.push(ResolvedContourSampling {
             contour_index,

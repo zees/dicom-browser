@@ -235,7 +235,7 @@ impl ExtractDataTab {
                                 self.selected_tags
                                     .push(SelectedTag { tag, name: name.clone() });
                             }
-                            ui.label(&name).on_hover_text(format!("{vr}"));
+                            ui.label(&name).on_hover_text(vr.to_string());
                         });
                     }
                 });
@@ -408,11 +408,10 @@ impl ExtractDataTab {
             _ => return,
         };
 
-        if should_copy {
-            if let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
+        if should_copy
+            && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
                 ctx.copy_text(copy_selection(rows, &self.tag_names, a, c));
             }
-        }
 
         // ── Toolbar ───────────────────────────────────────────────────────────
         ui.horizontal(|ui| {

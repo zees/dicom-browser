@@ -141,11 +141,10 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
 
     // 2. Try a known health path.
     let health_url = format!("{base}/health");
-    if let Ok(resp) = client.get(&health_url).send() {
-        if resp.status().is_success() {
+    if let Ok(resp) = client.get(&health_url).send()
+        && resp.status().is_success() {
             return Ok(format!("GET /health -> HTTP {}", resp.status().as_u16()));
         }
-    }
 
     // 3. Fall back to HEAD on the base URL.
     match client.head(base).send() {

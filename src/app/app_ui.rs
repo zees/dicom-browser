@@ -9,7 +9,7 @@ use crate::ui::{
 };
 
 use super::DicomBrowserApp;
-use super::tabs::{show_instance_tabs, show_loading_spinner, TabAction};
+use super::tabs::{area_title_tab, show_instance_tabs, show_loading_spinner, TabAction};
 use super::types::{DiffSource, TabContent};
 
 impl DicomBrowserApp {
@@ -369,7 +369,7 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         if !self.mpr_fullscreen {
         egui::Panel::top("top_panel")
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("Open File...").clicked() {
@@ -465,6 +465,8 @@ impl eframe::App for DicomBrowserApp {
             s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
             s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
             s.disable_splash = self.settings_dialog.applied_disable_splash();
+            s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
+            self.tab_bar_position = s.tab_bar_position;
             if s.disable_splash {
                 self.splash_start = None;
             }
@@ -542,7 +544,7 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         egui::Panel::bottom("status_bar")
             .min_size(24.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&self.status)
@@ -564,35 +566,59 @@ impl eframe::App for DicomBrowserApp {
         // Viewer is only a side panel when the browser is also
         // visible; when the browser is off it fills the central panel.
         // ----------------------------------------------------------------
+        // Every visible area keeps at least its minimum width so that no panel
+        // can be dragged (or a window resize can't squeeze it) wide enough to
+        // completely cover another. `available_width()` shrinks as each right
+        // panel is added, so each cap reserves room for what is still to its left.
+        const MIN_CENTRAL_WIDTH: f32 = 260.0;
+        const VIEWER_MIN_WIDTH: f32 = 400.0;
+        const STRUCTURE_MIN_WIDTH: f32 = 280.0;
+
         if self.show_viewer && self.show_browser {
             let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
-            let five_sixth_screen = ui.ctx().content_rect().width() * 5.0 / 6.0;
+            // Reserve room for the browser (central) and, when shown, the
+            // structure view, so the viewer can't cover either of them.
+            let reserved = MIN_CENTRAL_WIDTH
+                + if self.show_structure_view {
+                    STRUCTURE_MIN_WIDTH
+                } else {
+                    0.0
+                };
+            let viewer_max = (ui.available_width() - reserved).max(VIEWER_MIN_WIDTH);
             egui::Panel::right("viewer_panel")
                 .resizable(true)
                 .default_size(two_third_screen)
-                .min_size(400.0)
-                .max_size(five_sixth_screen)
-                .show_inside(ui, |ui| {
+                .min_size(VIEWER_MIN_WIDTH)
+                .max_size(viewer_max)
+                .show(ui, |ui| {
+                    if area_title_tab(ui, "Viewer") {
+                        self.show_viewer = false;
+                    }
                     let actions = show_instance_tabs(
                         &mut self.instance_tabs,
                         &mut self.active_tab,
+                        self.tab_bar_position,
                         ui,
                     );
                     self.handle_tab_actions(actions, ui.ctx());
-                    if self.instance_tabs.is_empty() {
-                        self.show_viewer = false;
-                    }
                 });
         }
 
         if self.show_structure_view {
-            let half_screen = ui.ctx().content_rect().width() / 2.0;
+            // `available_width()` here already excludes the viewer side panel;
+            // reserve room so whatever fills the central panel (browser or
+            // viewer) can't be completely covered by the structure view.
+            let structure_max =
+                (ui.available_width() - MIN_CENTRAL_WIDTH).max(STRUCTURE_MIN_WIDTH);
             egui::Panel::right("structure_view_panel")
                 .resizable(true)
                 .default_size(420.0)
-                .min_size(280.0)
-                .max_size(half_screen)
-                .show_inside(ui, |ui| {
+                .min_size(STRUCTURE_MIN_WIDTH)
+                .max_size(structure_max)
+                .show(ui, |ui| {
+                    if area_title_tab(ui, "Structure View") {
+                        self.show_structure_view = false;
+                    }
                     let mut search_ctx = QueryAttributesSearch {
                         active: self.search.active,
                         text: &mut self.search.text,
@@ -644,14 +670,24 @@ impl eframe::App for DicomBrowserApp {
         // viewer when browser is off; otherwise an empty placeholder.
         // In fullscreen mode: render only the active MPR viewer.
         // ----------------------------------------------------------------
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        // Match the side panels' top inner margin (2) so the Browser title tab
+        // lines up horizontally with the Structure View / Viewer tabs.
+        let central_frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 2,
+            bottom: 8,
+        });
+        egui::CentralPanel::default().frame(central_frame).show(ui, |ui| {
             if self.mpr_fullscreen {
-                if let Some(tab) = self.instance_tabs.get_mut(self.active_tab) {
-                    if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                if let Some(tab) = self.instance_tabs.get_mut(self.active_tab)
+                    && let TabContent::Mpr { viewer, .. } = &mut tab.content {
                         viewer.show(ui);
                     }
-                }
             } else if self.show_browser {
+                if area_title_tab(ui, "Browser") {
+                    self.show_browser = false;
+                }
                 ui.horizontal(|ui| {
                     ui.heading("Patients / Studies");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -739,15 +775,16 @@ impl eframe::App for DicomBrowserApp {
                 self.handle_tree_actions(actions, ui);
             } else if self.show_viewer {
                 // Browser is off — viewer fills the full central panel.
+                if area_title_tab(ui, "Viewer") {
+                    self.show_viewer = false;
+                }
                 let actions = show_instance_tabs(
                     &mut self.instance_tabs,
                     &mut self.active_tab,
+                    self.tab_bar_position,
                     ui,
                 );
                 self.handle_tab_actions(actions, ui.ctx());
-                if self.instance_tabs.is_empty() {
-                    self.show_viewer = false;
-                }
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(

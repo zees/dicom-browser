@@ -7,22 +7,22 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 ## Layout Overview
 
 ```
-┌──────────────────────────┬────────────────┬──────────────────┐
-│                          │                │                  │
-│       Axial (XY)         │  Coronal (XZ)  │   Info Sidebar   │
-│       top-left           │  top-right     │                  │
-│                          │                │                  │
-├──────────────────────────┤                │                  │
-│                          │                │                  │
-│      Sagittal (YZ)       │                │                  │
-│      bottom-left         │                │                  │
-│                          │                │                  │
-└──────────────────────────┴────────────────┴──────────────────┘
-                                             │  Info Content   │
-                                             └─────────────────┘
+┌──────────────────────────┬────────────────┐
+│                          │                │
+│       Axial (XY)         │  Coronal (XZ)  │
+│       top-left           │  top-right     │
+│                          │                │
+├──────────────────────────┼────────────────┤
+│                          │                │
+│      Sagittal (YZ)       │   Info Pane    │
+│      bottom-left         │  bottom-right  │
+│                          │                │
+└──────────────────────────┴────────────────┘
 ```
 
-The three viewports share a common 3-D cursor. Moving the cursor in any viewport instantly updates the slice position shown in the other two. The info panel on the right adapts its content based on what data is loaded.
+Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, Overlay, or BEV). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
+
+The three viewports share a common 3-D cursor. Moving the cursor in any viewport instantly updates the slice position shown in the other two.
 
 ---
 
@@ -52,7 +52,7 @@ All interactions are performed while the mouse cursor hovers over the viewport y
 | **Left-button drag** | Pan the in-plane image. The crosshair stays fixed at the centre; the image moves under it. The other two viewports update their slice index so the world position under the crosshair is consistent. |
 | **Ctrl + scroll wheel** | Zoom in or out. The zoom multiplier ranges from 0.1× to 20× and is applied uniformly to all three viewports. |
 | **Right-button drag** | Adjust window/level: horizontal movement changes the **Window Width** (contrast); vertical movement changes the **Window Center** (brightness). |
-| **Double-click** | Place a user-defined **point marker** at the clicked location. The marker records the X, Y, Z coordinates (mm) and the Hounsfield Unit at that position. |
+| **Click / double-click** | Place or build a measurement, depending on the active tool in the **Geometry** pane (Point / Distance / Angle — see below). With the default **Point** tool, double-click places a point marker. |
 
 ---
 
@@ -64,7 +64,7 @@ A crosshair is drawn at the centre of each viewport. It is purely a display elem
 
 ## Window / Level
 
-The current **Window Center (WC)** and **Window Width (WW)** are shown as numeric labels overlaid on each viewport. They can be adjusted interactively by right-button drag (see above). When a registration overlay is loaded, separate W/L controls for the primary and secondary volumes appear in the **Overlay** info pane.
+Window/level is adjusted interactively by right-button drag in any viewport (horizontal = Window Width, vertical = Window Center), applied to all three views. When a registration overlay is loaded, separate **WC** / **WW** drag controls for the primary and secondary volumes appear in the **Overlay** pane.
 
 ---
 
@@ -80,14 +80,14 @@ When a series is first opened, frames are decoded and assembled into a 3-D volum
 
 ## Info Sidebar
 
-The right side of the MPR viewer is divided into two columns:
+The far-right sidebar is always visible and contains:
 
-- **Sidebar** (narrow, left) — always visible; shows patient summary, cursor coordinates, and buttons to switch between info panes.
-- **Content area** (wide, right) — shows the selected info pane.
+- **Patient** summary (top).
+- **Loaded Instances** (when RT/registration objects are attached).
+- **Center** (cursor coordinates).
+- **Pane selector** buttons.
 
 ### Patient Summary
-
-Shown at the top of the sidebar at all times:
 
 | Field | Source |
 |---|---|
@@ -95,12 +95,17 @@ Shown at the top of the sidebar at all times:
 | ID | Patient ID (0010,0020) |
 | DOB | Patient's Birth Date (0010,0030), formatted as DD.MM.YYYY |
 | Sex | Patient's Sex (0010,0040) |
+| Plan / Series | The loaded RT plan label + date (or the series description + date when no plan is loaded) |
 
-If no patient metadata was loaded the section shows *"No patient metadata loaded"*.
+If no patient metadata was loaded the section shows *"No patient metadata loaded."*
+
+### Loaded Instances
+
+Shown when structures, dose, registrations, or a plan have been attached to the viewer. Each row lists the instance label (type + number/name) and the last 8 characters of its SOP Instance UID, with a **View** button that jumps to that instance in the browser tree.
 
 ### Center (Cursor Coordinates)
 
-Shown below the patient summary. Displays the current 3-D cursor position as editable drag-value controls:
+Displays the current 3-D cursor position as editable drag-value controls:
 
 | Field | Description |
 |---|---|
@@ -110,107 +115,70 @@ Shown below the patient summary. Displays the current 3-D cursor position as edi
 
 Dragging any value moves the cursor to the new position, updating all three viewports.
 
-### Info Pane Selector
+### Pane Selector
 
-Below the cursor section, a column of buttons switches between the available info panes. Only panes relevant to the currently loaded data are shown. The active pane is highlighted in blue.
+Below the cursor section, buttons switch between the available panes. Only panes relevant to the currently loaded data are shown; the active pane's button is highlighted. There are two groups:
 
----
+- **View panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**, **BEV**.
+- **Meta panes** (independent of the View pane) render inside the sidebar: **ROIs**, **Dose**, **Geometry**.
 
-## Info Panes
-
-### ROIs Pane
-
-**When shown:** one or more RT Structure Sets have been loaded (structures are visible).
-
-**Button label:** `ROIs (N)` where N is the number of loaded ROI structures.
-
-Displays:
-
-- A scrollable table of all Region of Interest (ROI) structures with one row per ROI:
-
-| Column | Description |
-|---|---|
-| Colour swatch | Filled square in the ROI's assigned colour. Click to open a colour picker. |
-| Visibility checkbox | Show or hide this ROI's contours in all viewports. |
-| Name | ROI name from the structure set. |
-| Type | Interpreted structure type (e.g. ORGAN, GTV, PTV, EXTERNAL) or *n/a* if not specified. |
-| Volume | ROI volume in cm³. Shown as *deferred* for large hidden ROIs (calculated only when made visible), or *–* if not yet computed. |
-
-- A progress bar at the bottom shows the status of the structure slice cache build, which runs in the background.
-
-**Tips:**
-- Toggle all ROIs quickly by hiding and re-showing them individually.
-- ROI colours persist for the session but can be changed freely.
+The **3D**, **DVH**, and **MLC** View panes have a **⛶** button (top-right) to maximise the pane over all four viewports; **⊟** restores the four-quadrant layout.
 
 ---
 
-### Dose Pane
+## View Panes
 
-**When shown:** one or more dose overlay volumes have been loaded (e.g. after loading an RT Dose instance associated with the series).
+### 3D Pane
 
-**Button label:** `Dose`
+**Button:** `3D` — **when shown:** a volume is loaded.
 
-Displays a configurable colour wash table:
+A 3-D surface rendering built from the CT volume:
 
-| Column | Description |
-|---|---|
-| Dose value | Editable threshold (Gy) for this colour stop. Drag to adjust. |
-| Colour | Colour assigned to this dose level. Click the swatch to open a colour picker. |
+- A translucent skin iso-surface and a bone iso-surface (toggle with **Show bone iso-surface**), with visible RT structure meshes rendered so internal structures show through.
+- Patient orientation labels (L/R/A/P/S/I) and coloured axis lines at the viewport edges.
+- RT Plan beams can be overlaid: **Display treatment beams** (red) and **Display setup beams** (blue) draw lines from source to isocenter (arc paths when the gantry rotates). Hover a beam line for a tooltip with beam name, gantry/couch angles, and SAD.
 
-Dose stops are listed in reverse order (highest dose at the top). A label shows the maximum dose in the volume. Changes are applied in real time to the colour wash overlay rendered in all viewports.
+**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the CT volume…"*.
 
----
+### MLC Pane
+
+**Button:** `MLC` — **when shown:** an RT Plan is loaded.
+
+A beam's-eye-view (BEV) at the beam isocenter plane:
+
+- An oblique CT slice through the beam plane as background, with visible ROI contours overlaid.
+- Jaw boundaries and MLC leaf positions drawn as an aperture, rotated by the collimator angle.
+- Zoom and pan for close inspection; the pane fills the whole content area.
+
+**Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, plus a read-out of the current **CP** (control point), **Gantry**, **Collimator**, **Table** angles, and **Zoom**.
+
+> For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the standalone [MLC viewer](viewers.md#mlc-viewer) (**View MLC Leaves**).
 
 ### DVH Pane
 
-**When shown:** both RT structures and a dose overlay are loaded.
+**Button:** `DVH` — **when shown:** both RT structures **and** a dose overlay are loaded.
 
-**Button label:** `DVH`
+A cumulative dose-volume histogram, one curve per structure selected for the DVH:
 
-> Dose-Volume Histogram content will be added in a future release. The pane is reserved as a placeholder.
+- X-axis: dose as a percentage of the maximum dose (the header shows `Cumulative DVH — 100 % dose = <max> Gy`); Y-axis: volume percentage. Grid ticks every 10 %.
+- Each curve uses its ROI's colour; the hovered structure's curve is thickened and brought to the front.
+- Hovering draws a vertical guide and a tooltip with the dose (Gy and %) and each ROI's volume fraction at that dose.
+- A legend lists the colour swatch, ROI name, volume (cm³), and max dose (Gy) per structure.
+- A **Vol** / **A-Z** toggle sorts the tooltip/legend by volume at the cursor or alphabetically.
 
----
-
-### Markers Pane
-
-**When shown:** one or more point markers exist (either placed by the user or derived from an RT Plan isocenter).
-
-**Button label:** `Markers (N)` where N is the total number of markers.
-
-Displays a scrollable table with one row per marker:
-
-| Column | Description |
-|---|---|
-| X, Y, Z | Marker position in millimetres |
-| HU | Hounsfield Unit sampled from the CT volume at the marker position |
-| Dose | Dose (Gy) sampled from the first visible dose overlay, if present |
-| Description | *user-defined* for interactively placed markers; *Isocenter N* for plan-derived isocenters |
-| View button | Jump the 3-D cursor to this marker's position |
-| × button | Delete the marker (only for user-defined markers; plan isocenters cannot be deleted) |
-
-Double-clicking a row also jumps the cursor to that marker.
-
-**Placing markers:** double-click anywhere in any viewport. The marker is placed at the 3-D world position corresponding to the click location in that plane. The dose value is sampled automatically if a dose overlay is visible.
-
----
+Select which structures appear by ticking their **DVH** column in the **ROIs** pane. Messages guide you when no dose overlay is visible or no structures are selected; *"Computing DVH curves…"* is shown while curves are built.
 
 ### Overlay Pane
 
-**When shown:** a spatial registration has been loaded and a secondary volume is overlaid on the primary CT.
-
-**Button label:** `Overlay`
+**Button:** `Overlay` — **when shown:** a spatial registration has been loaded and a secondary volume is overlaid on the primary CT.
 
 Controls the blending of two co-registered volumes:
 
-**Primary image** (blue ■):
-- Window Center (WC) — drag to adjust brightness
-- Window Width (WW) — drag to adjust contrast (minimum 1.0)
-
-**Secondary image** (amber ■):
-- Window Center (WC) — drag to adjust brightness
-- Window Width (WW) — drag to adjust contrast
+**Primary image** (blue ■): **WC** (brightness) and **WW** (contrast, min 1.0) drag controls.
+**Secondary image** (amber ■): **WC** and **WW** drag controls.
 
 **Blend controls:**
+
 | Control | Description |
 |---|---|
 | Show primary checkbox | Toggle visibility of the primary volume |
@@ -219,74 +187,101 @@ Controls the blending of two co-registered volumes:
 
 Adjust the blend slider to smoothly transition between the two images and evaluate registration quality.
 
----
-
-### MLC Pane
-
-**When shown:** an RT Plan has been loaded (either directly or as part of an RT bundle).
-
-**Button label:** `MLC`
-
-Provides a beam's-eye-view (BEV) rendering and leaf position inspection for the treatment plan.
-
-**Controls:**
-
-| Control | Description |
-|---|---|
-| Beam selector dropdown | Lists all beams in the plan by name and number. Select a beam to load its geometry. |
-| Control point selector | Navigate between the control points of the selected beam. |
-
-**Display:**
-
-- An oblique CT slice at the beam isocenter is rendered in the background, computed from the 3-D volume along the beam axis.
-- Jaw boundaries (X and Y) are drawn as rectangular overlays.
-- MLC leaf positions are overlaid as coloured bars showing the open/closed state of each leaf pair.
-- Zoom and pan controls allow inspection of fine leaf details.
-
-The MLC pane fills the full content area (no scroll wrapper) to maximise the available space for the BEV rendering.
-
----
-
 ### BEV Pane
 
-**When shown:** always available as a fallback.
+**Button:** `BEV` — **when shown:** an RT Plan is loaded; also serves as the default fallback View pane.
 
-**Button label:** `BEV`
-
-Displays a beam's-eye-view rendering when RT Plan data is available. When no RT Plan is loaded this pane shows an empty canvas and serves as the default selected pane.
-
-This is the pane that is selected automatically when no other pane is applicable.
+Displays a beam's-eye-view rendering with jaw and MLC overlays (see the MLC pane). With no image volume or plan attached it shows a short placeholder message.
 
 ---
 
-## Structures Overlay
+## Meta Panes
 
-When an RT Structure Set is loaded (via **View RT Structure Set** context menu or as part of an RT bundle):
+### ROIs Pane
+
+**Button:** `ROIs (N)` — **when shown:** one or more RT Structure Sets have been loaded (N = number of ROIs).
+
+A scrollable table with one row per Region of Interest:
+
+| Column | Description |
+|---|---|
+| Colour swatch | Filled square in the ROI's assigned colour. Click to open a colour picker. |
+| Visibility checkbox | Show or hide this ROI's contours in all viewports. |
+| DVH checkbox | Include this ROI in the [DVH pane](#dvh-pane). |
+| Name | ROI name from the structure set. |
+| Type | Interpreted structure type (e.g. ORGAN, GTV, PTV, EXTERNAL) or *n/a*. |
+| Volume | ROI volume in cm³. Shown as *deferred* for large hidden ROIs (computed only when made visible), or *–* if not yet computed. |
+
+A progress bar at the bottom shows the status of the structure slice-cache build, which runs in the background.
+
+### Dose Pane
+
+**Button:** `Dose` — **when shown:** one or more dose overlay volumes have been loaded.
+
+A configurable colour-wash table:
+
+| Column | Description |
+|---|---|
+| Dose value | Editable threshold (Gy) for this colour stop. Drag to adjust. |
+| Colour | Colour assigned to this dose level. Click the swatch to open a colour picker. |
+
+Dose stops are listed in reverse order (highest dose at the top). A label shows the maximum dose in the volume. Changes apply in real time to the colour wash rendered in all viewports.
+
+### Geometry Pane (Markers & Measurements)
+
+**Button:** `Geometry` — always available.
+
+Provides the measurement tools and lists placed markers and measurements.
+
+**Tool selector:**
+
+| Tool | Usage |
+|---|---|
+| **Point** | Double-click in a viewport to place a point marker (records X, Y, Z in mm and the HU at that location). |
+| **Distance** | Click two points in a viewport; the connecting line is labelled with the distance in mm. A dashed rubber-band previews the line before the second click. |
+| **Angle** | Click three points — first arm, vertex, second arm; the angle in degrees is labelled at the vertex. |
+
+**Markers table** — one row per point marker:
+
+| Column | Description |
+|---|---|
+| X, Y, Z | Marker position in millimetres |
+| HU | Hounsfield Unit sampled from the CT volume |
+| Dose | Dose (Gy) sampled from the first visible dose overlay, if present |
+| Description | *user-defined* for placed markers; *Isocenter N* for plan-derived isocenters |
+| View button | Jump the 3-D cursor to this marker's position (double-clicking the row does the same) |
+| × button | Delete the marker (user-defined markers only; plan isocenters cannot be deleted) |
+
+**Measurements table** — one row per distance or angle, showing its type, value (mm or °), and a delete button. *"No measurements placed."* is shown when nothing has been added.
+
+---
+
+## Overlays Summary
+
+### Structures Overlay
+
+When an RT Structure Set is loaded (via **View RT Structure Set** or as part of an RT bundle):
 
 - Contours are drawn in their assigned colours on all three MPR viewports.
 - Only ROIs whose visibility checkbox is enabled in the **ROIs** pane are rendered.
-- Contour rendering is driven by a background cache build; the **ROIs** pane shows a progress bar during the build.
-- Large ROIs that are hidden are marked *deferred* — their volume and slice data are computed only when made visible to avoid unnecessary processing.
+- Rendering is driven by a background cache build; the **ROIs** pane shows a progress bar during the build.
+- Large hidden ROIs are marked *deferred* — their volume and slice data are computed only when made visible.
 
----
-
-## Dose Overlay
+### Dose Overlay
 
 When an RT Dose volume is loaded:
 
 - A colour wash is applied over the CT image in all three viewports.
 - The colour stops defined in the **Dose** pane control the wash colours and thresholds.
-- The dose value at any point can be sampled by placing a marker (double-click).
+- The dose value at any point can be sampled by placing a marker.
 
----
-
-## Registration Overlay
+### Registration Overlay
 
 When a Spatial Registration instance is loaded via **View Registration**:
 
 - A secondary volume (e.g. a planning CT) is warped into the coordinate space of the primary volume.
 - Both volumes are rendered simultaneously with adjustable blending via the **Overlay** pane.
-- Separate W/L controls for each volume allow independent contrast adjustment.
+- Separate WC/WW controls for each volume allow independent contrast adjustment.
 
 ---
 
@@ -298,4 +293,6 @@ When a Spatial Registration instance is loaded via **View Registration**:
 | Ctrl + scroll wheel | Hover any viewport | Zoom all viewports in / out |
 | Left drag | Hover any viewport | Pan image, update cursor |
 | Right drag | Hover any viewport | Adjust WC (vertical) and WW (horizontal) |
-| Double-click | Hover any viewport | Place point marker |
+| Click / double-click | Hover any viewport | Place a marker or build a distance/angle measurement (per active Geometry tool) |
+| Left drag | 3D pane | Orbit the camera |
+| Ctrl + scroll wheel | 3D pane | Zoom the 3D camera |

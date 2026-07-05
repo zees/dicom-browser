@@ -26,12 +26,12 @@ use bev_pane::{show_bev_meta_controls, render_bev_dummy};
 use three_d_pane::{show_threed_meta_controls, render_three_d};
 
 // Color constants — accessible from child modules via super::
-pub(self) const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
-pub(self) const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
-pub(self) const TEXT_MUTED: Color32 = Color32::from_rgb(170, 170, 170);
-pub(self) const TAB_ACTIVE_FILL: Color32 = Color32::from_rgb(54, 92, 138);
-pub(self) const TAB_IDLE_FILL: Color32 = Color32::from_rgb(36, 36, 36);
-pub(self) const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
+ const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
+ const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
+ const TEXT_MUTED: Color32 = Color32::from_rgb(170, 170, 170);
+ const TAB_ACTIVE_FILL: Color32 = Color32::from_rgb(54, 92, 138);
+ const TAB_IDLE_FILL: Color32 = Color32::from_rgb(36, 36, 36);
+ const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
 
 type RenderFn = fn(
     &mut MprViewer,
@@ -138,11 +138,10 @@ pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
     }
 
     // ── Meta pane: deactivate if it is no longer visible ─────────────────────
-    if let Some(meta_kind) = viewer.active_meta_pane {
-        if !(plugin_for(meta_kind).is_visible)(viewer) {
+    if let Some(meta_kind) = viewer.active_meta_pane
+        && !(plugin_for(meta_kind).is_visible)(viewer) {
             viewer.active_meta_pane = None;
         }
-    }
 }
 
 pub(super) fn show_info_sidebar(
@@ -219,7 +218,7 @@ fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
                     ui.end_row();
                 }
             }
-            if visible_view_plugins.len() % 2 != 0 {
+            if !visible_view_plugins.len().is_multiple_of(2) {
                 ui.label("");
                 ui.end_row();
             }

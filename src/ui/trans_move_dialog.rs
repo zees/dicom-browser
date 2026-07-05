@@ -291,11 +291,10 @@ impl TransMoveDialog {
         self.total_done = 0;
         self.total_errors = 0;
         self.rx = None;
-        if self.target_editing.is_empty() {
-            if let Some(addr) = history_first {
+        if self.target_editing.is_empty()
+            && let Some(addr) = history_first {
                 self.target_editing = addr.to_owned();
             }
-        }
         self.open = true;
     }
 
@@ -608,12 +607,11 @@ impl TransMoveDialog {
             TransMoveUpdate::ServerPushProgress { label, completed, failed, warning, remaining } => {
                 // Update the last log entry for this label in-place to avoid flooding.
                 let new_msg = format!("  {label}  ✓{completed}  ✗{failed}  ⚠{warning}  ↻{remaining}");
-                if let Some(last) = self.log.last_mut() {
-                    if !last.0 && last.1.contains(&label) {
+                if let Some(last) = self.log.last_mut()
+                    && !last.0 && last.1.contains(&label) {
                         last.1 = new_msg;
                         return;
                     }
-                }
                 self.log.push((false, new_msg));
             }
             TransMoveUpdate::Done { total_done, total_errors } => {

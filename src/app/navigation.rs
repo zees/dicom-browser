@@ -26,14 +26,13 @@ impl DicomBrowserApp {
     /// then refresh data from it.
     pub(super) fn connect_to_address(&mut self) {
         let mut addr = self.address_bar.current.trim().to_owned();
-        if let Some(search) = self.address_bar.search_value() {
-            if looks_like_address_input(&search) {
+        if let Some(search) = self.address_bar.search_value()
+            && looks_like_address_input(&search) {
                 addr = search;
                 self.address_bar.current = addr.clone();
                 self.address_bar.editing = addr.clone();
                 self.address_bar.search.clear();
             }
-        }
 
         if addr.is_empty() {
             self.status = "Address is empty".to_owned();
@@ -45,11 +44,10 @@ impl DicomBrowserApp {
 
         self.persist_address_history();
 
-        if let Some(old_backend) = self.backend.take() {
-            if let Err(e) = old_backend.shutdown() {
+        if let Some(old_backend) = self.backend.take()
+            && let Err(e) = old_backend.shutdown() {
                 error!("[APP] backend shutdown during switch failed: {e}");
             }
-        }
         // Drop zip temp dir after backend shutdown so any in-flight SQLite
         // operations finish before the directory is removed.
         self.backend_zip_guard = None;

@@ -298,6 +298,9 @@ pub enum DistancePhase {
 }
 
 #[derive(Clone)]
+// Variants intentionally share the `Waiting` prefix: they name successive
+// input-collection states; `First`/`Second`/`Third` alone would read less clearly.
+#[allow(clippy::enum_variant_names)]
 pub enum AnglePhase {
     WaitingFirst,
     /// First arm point placed; awaiting the vertex click.

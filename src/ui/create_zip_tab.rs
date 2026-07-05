@@ -437,8 +437,8 @@ impl CreateZipTab {
         sop_class_uid: String,
         instance_number: String,
     ) {
-        if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid) {
-            if let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid) {
+        if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid)
+            && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid) {
                 if s.instances.iter().any(|i| i.sop_uid == sop_uid) {
                     return;
                 }
@@ -453,7 +453,6 @@ impl CreateZipTab {
                     error: None,
                 });
             }
-        }
     }
 
     // ── Message handling ──────────────────────────────────────────────────
@@ -551,8 +550,8 @@ impl CreateZipTab {
                 series_uid,
                 instances,
             } => {
-                if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid) {
-                    if let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid) {
+                if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid)
+                    && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid) {
                         s.loading = false;
                         let checked = s.desired_check;
                         for seed in instances {
@@ -570,7 +569,6 @@ impl CreateZipTab {
                             });
                         }
                     }
-                }
             }
             ZipMsg::QueryError(e) => self.query_errors.push(e),
             ZipMsg::QueryDone => {
@@ -705,8 +703,8 @@ impl CreateZipTab {
                     &s.series_uid,
                 );
                 for i in &s.instances {
-                    if i.checked && i.available {
-                        if let Some(path) = &i.path {
+                    if i.checked && i.available
+                        && let Some(path) = &i.path {
                             out.push(ZipEntry {
                                 archive_path: format!(
                                     "{}/{}/{}/{}.dcm",
@@ -718,7 +716,6 @@ impl CreateZipTab {
                                 source: path.clone(),
                             });
                         }
-                    }
                 }
             }
         }
@@ -855,9 +852,12 @@ impl CreateZipTab {
 
     /// Render the checkbox tree. Free function over the fields it needs so the
     /// egui closures borrow disjoint data rather than all of `self`.
+    // Index-based iteration is deliberate: `si`/`ri`/`ii` feed egui's per-row ID
+    // salts and index parallel nested Vecs, so `enumerate()` would not simplify it.
+    #[allow(clippy::needless_range_loop)]
     fn show_tree(
         ui: &mut Ui,
-        studies: &mut Vec<StudyNode>,
+        studies: &mut [StudyNode],
         patient_name: &str,
         patient_id: &str,
     ) {

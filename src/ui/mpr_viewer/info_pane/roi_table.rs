@@ -110,11 +110,10 @@ pub(super) fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirt
         }
     }
     for (i, change) in dvh_changes.into_iter().enumerate() {
-        if let Some(v) = change {
-            if let Some(sel) = viewer.structure_dvh_selected.get_mut(i) {
+        if let Some(v) = change
+            && let Some(sel) = viewer.structure_dvh_selected.get_mut(i) {
                 *sel = v;
             }
-        }
     }
     if any_vis {
         viewer.request_structure_cache_rebuild();

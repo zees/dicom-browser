@@ -454,8 +454,8 @@ pub(super) fn render_viewport_cells(
 
             // Rubber-band line preview for in-progress tool.
             let hover_pos = ui.input(|i| i.pointer.hover_pos());
-            if let Some(hover) = hover_pos {
-                if rect.contains(hover) {
+            if let Some(hover) = hover_pos
+                && rect.contains(hover) {
                     let preview_color  = Color32::from_rgba_unmultiplied(0, 210, 255, 160);
                     let preview_stroke = Stroke::new(1.0, preview_color);
                     match &viewer.active_geometry_tool {
@@ -516,7 +516,6 @@ pub(super) fn render_viewport_cells(
                         }
                     }
                 }
-            }
 
             // Show grab-in-progress cursor while dragging an endpoint.
             if viewer.geometry_drag.is_some() {
@@ -530,13 +529,12 @@ pub(super) fn render_viewport_cells(
             {
                 let pressed_here = ui.input(|i| {
                     i.pointer.primary_pressed()
-                        && i.pointer.press_origin().map_or(false, |p| rect.contains(p))
+                        && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
                 });
-                if pressed_here {
-                    if let Some(ep) = hover_endpoint {
+                if pressed_here
+                    && let Some(ep) = hover_endpoint {
                         viewer.geometry_drag = Some(ep);
                     }
-                }
             }
         }
 
@@ -560,8 +558,8 @@ pub(super) fn render_viewport_cells(
         }
 
         // Eye button — only on the Axial (native-plane) viewport.
-        if vp_idx == 0 {
-            if let Some(ref native_ref) = viewer.native_instance_ref.clone() {
+        if vp_idx == 0
+            && let Some(ref native_ref) = viewer.native_instance_ref.clone() {
                 let slice_sop = viewer.slice_sop_uids
                     .get(viewer.cursor.axial_index())
                     .filter(|s| !s.is_empty())
@@ -597,7 +595,6 @@ pub(super) fn render_viewport_cells(
                     }
                 }
             }
-        }
 
         // ── Left-drag: endpoint move OR pan ───────────────────────────────────
         if response.dragged_by(egui::PointerButton::Primary) {
@@ -687,13 +684,13 @@ pub(super) fn render_viewport_cells(
         }
 
         // ── Double-click: place point marker (only when no geometry tool active) ─
-        if response.double_clicked() && matches!(viewer.active_geometry_tool, GeometryTool::None) {
-            if let (Some(pos), Some((nz, ny, nx))) =
+        if response.double_clicked() && matches!(viewer.active_geometry_tool, GeometryTool::None)
+            && let (Some(pos), Some((nz, ny, nx))) =
                 (response.interact_pointer_pos(), vol_dims)
             {
                 let (dz, dy, dx) = spacing;
-                if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                    if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
+                if dx > 0.0 && dy > 0.0 && dz > 0.0
+                    && let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
                         let u_mm = (pos.x - origin.x) / scale;
                         let v_mm_raw = (pos.y - origin.y) / scale;
                         let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
@@ -756,21 +753,18 @@ pub(super) fn render_viewport_cells(
                             });
                         }
                     }
-                }
             }
-        }
 
         // ── Single-click: advance active geometry tool ─────────────────────────
         if response.clicked()
             && !response.double_clicked()
             && !matches!(viewer.active_geometry_tool, GeometryTool::None)
-        {
-            if let (Some(pos), Some((_, ny, nx))) =
+            && let (Some(pos), Some((_, ny, nx))) =
                 (response.interact_pointer_pos(), vol_dims)
             {
                 let (dz, dy, dx) = spacing;
-                if dx > 0.0 && dy > 0.0 && dz > 0.0 {
-                    if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
+                if dx > 0.0 && dy > 0.0 && dz > 0.0
+                    && let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
                         let u_mm     = (pos.x - origin.x) / scale;
                         let v_mm_raw = (pos.y - origin.y) / scale;
                         let v_mm     = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
@@ -803,9 +797,7 @@ pub(super) fn render_viewport_cells(
                         };
                         viewer.active_geometry_tool = new_tool;
                     }
-                }
             }
-        }
     }
 
     (dirty, next_hover, cursor_in_any_viewport)

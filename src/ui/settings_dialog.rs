@@ -1,6 +1,8 @@
 use egui::{ComboBox, Grid};
 
-use crate::config::{AppSettings, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, LogLevel};
+use crate::config::{
+    AppSettings, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, TabBarPosition,
+};
 
 #[derive(PartialEq)]
 enum Tab {
@@ -27,6 +29,7 @@ pub struct SettingsDialog {
     iso_smoothing_changed: bool,
     show_bone_surface_changed: bool,
     disable_splash: bool,
+    tab_bar_position: TabBarPosition,
 }
 
 impl Default for SettingsDialog {
@@ -48,6 +51,7 @@ impl Default for SettingsDialog {
             iso_smoothing_changed: false,
             show_bone_surface_changed: false,
             disable_splash: false,
+            tab_bar_position: TabBarPosition::default(),
         }
     }
 }
@@ -55,6 +59,7 @@ impl Default for SettingsDialog {
 impl SettingsDialog {
     pub fn open_with_settings(&mut self, s: &AppSettings) {
         self.disable_splash = s.disable_splash;
+        self.tab_bar_position = s.tab_bar_position;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.contour_display = s.contour_display;
@@ -139,6 +144,26 @@ impl SettingsDialog {
         if self.disable_splash != before {
             self.dirty = true;
         }
+
+        ui.add_space(8.0);
+        Grid::new("settings_layout_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Tab bar position:");
+                let before = self.tab_bar_position;
+                ComboBox::from_id_salt("tab_bar_position_combo")
+                    .selected_text(self.tab_bar_position.label())
+                    .show_ui(ui, |ui| {
+                        for v in [TabBarPosition::Left, TabBarPosition::Top] {
+                            ui.selectable_value(&mut self.tab_bar_position, v, v.label());
+                        }
+                    });
+                if self.tab_bar_position != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
 
         ui.add_space(8.0);
         Grid::new("settings_logging_grid")
@@ -332,5 +357,9 @@ impl SettingsDialog {
 
     pub fn applied_disable_splash(&self) -> bool {
         self.disable_splash
+    }
+
+    pub fn applied_tab_bar_position(&self) -> TabBarPosition {
+        self.tab_bar_position
     }
 }

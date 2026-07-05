@@ -142,8 +142,8 @@ pub(super) fn render_geometry_compact(
         viewer.markers.remove(i);
         dirty.mark_all();
     }
-    if let Some(i) = to_jump {
-        if let Some((nz, ny, nx)) = vol_dims {
+    if let Some(i) = to_jump
+        && let Some((nz, ny, nx)) = vol_dims {
             let snap   = &snaps[i];
             let iop    = viewer.iop_or_identity();
             let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
@@ -154,7 +154,6 @@ pub(super) fn render_geometry_compact(
                 dirty.mark_all();
             }
         }
-    }
 
     // ── Distance / Angle items ────────────────────────────────────────────────
     let mut to_delete_geom: Option<usize> = None;
@@ -283,8 +282,8 @@ pub(super) fn render_geometry(
             viewer.markers.remove(i);
             dirty.mark_all();
         }
-        if let Some(i) = to_jump {
-            if let Some((nz, ny, nx)) = vol_dims {
+        if let Some(i) = to_jump
+            && let Some((nz, ny, nx)) = vol_dims {
                 let (x, y, z, _, _, _, _) = marker_data[i];
                 let iop    = viewer.iop_or_identity();
                 let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
@@ -295,7 +294,6 @@ pub(super) fn render_geometry(
                     dirty.mark_all();
                 }
             }
-        }
     }
 
     // ── Distance / Angle items ────────────────────────────────────────────────

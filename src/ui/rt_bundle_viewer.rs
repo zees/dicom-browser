@@ -174,11 +174,10 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
         .show_header(ui, |ui| {
             ui.strong(title_rich);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(action) = view_action {
-                    if ui.add_enabled(!phase2_pending, egui::Button::new("View").small()).clicked() {
+                if let Some(action) = view_action
+                    && ui.add_enabled(!phase2_pending, egui::Button::new("View").small()).clicked() {
                         actions.push(action);
                     }
-                }
             });
         })
         .body(|ui| {

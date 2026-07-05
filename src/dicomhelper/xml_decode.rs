@@ -44,11 +44,10 @@ pub fn decode_embedded_xml(
     display: &str,
 ) -> Option<XmlDecode> {
     // Text VRs: the rendered value already is the (candidate) XML string.
-    if display.len() <= MAX_XML_BYTES && display.trim_start().starts_with('<') {
-        if let Some(nodes) = xml_nodes_from_str(display) {
+    if display.len() <= MAX_XML_BYTES && display.trim_start().starts_with('<')
+        && let Some(nodes) = xml_nodes_from_str(display) {
             return Some(XmlDecode { nodes, preview: display.to_owned() });
         }
-    }
 
     // Binary VRs: interpret the raw bytes as text, then parse.
     if matches!(vr, "OB" | "OW" | "UN") {
@@ -105,14 +104,13 @@ fn node_from_xml(node: roxmltree::Node) -> AttrNode {
     for child in node.children() {
         if child.is_element() {
             children.push(node_from_xml(child));
-        } else if child.is_text() {
-            if let Some(t) = child.text() {
+        } else if child.is_text()
+            && let Some(t) = child.text() {
                 let t = t.trim();
                 if !t.is_empty() {
                     text_parts.push(t.to_owned());
                 }
             }
-        }
     }
 
     AttrNode {

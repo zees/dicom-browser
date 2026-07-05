@@ -440,11 +440,10 @@ impl ConnectionSettingsDialog {
                 }
             });
 
-        if let Some(i) = to_echo {
-            if let Some(conn) = entries.get(i).cloned() {
+        if let Some(i) = to_echo
+            && let Some(conn) = entries.get(i).cloned() {
                 self.spawn_echo(i, conn);
             }
-        }
         if let Some(i) = to_delete {
             entries.remove(i);
             self.echo_states.remove(&i);

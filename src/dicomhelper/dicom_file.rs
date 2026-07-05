@@ -149,11 +149,10 @@ fn extract_code_from_item_children(children: &[AttrNode]) -> Option<String> {
     let find = |group: u16, element: u16| -> Option<String> {
         let tag = Tag(group, element);
         children.iter().find_map(|n| {
-            if n.tag == tag {
-                if let NodeValue::Primitive { display, .. } = &n.value {
+            if n.tag == tag
+                && let NodeValue::Primitive { display, .. } = &n.value {
                     return Some(display.trim().to_owned());
                 }
-            }
             None
         })
     };
