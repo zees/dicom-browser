@@ -25,6 +25,9 @@ pub enum TransMoveTransport {
 // Worker → dialog channel types
 // ---------------------------------------------------------------------------
 
+// Fields are hand-aligned into columns for readability; keep rustfmt off this
+// enum so the alignment survives.
+#[rustfmt::skip]
 pub enum TransMoveUpdate {
     SeriesStart {
         label: String,
@@ -43,10 +46,10 @@ pub enum TransMoveUpdate {
     },
     /// Emitted by both C-MOVE Push and SEND-RS Push on each poll/RSP.
     ServerPushProgress {
-        label: String,
+        label:     String,
         completed: u16,
-        failed: u16,
-        warning: u16,
+        failed:    u16,
+        warning:   u16,
         remaining: u16,
     },
     Done {
