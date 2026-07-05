@@ -253,6 +253,72 @@ impl TreeViewState {
 }
 
 // ---------------------------------------------------------------------------
+// Patient label formatting
+// ---------------------------------------------------------------------------
+
+/// Turn a DICOM PN value ("Family^Given^Middle^Prefix^Suffix") into a readable
+/// "Given Family" string, dropping the `^` component separators. Falls back to
+/// the raw value (trimmed of trailing separators) when it isn't in PN form.
+fn format_person_name(raw: &str) -> String {
+    let mut parts = raw.split('^');
+    let family = parts.next().unwrap_or("").trim();
+    let given = parts.next().unwrap_or("").trim();
+    match (family.is_empty(), given.is_empty()) {
+        (false, false) => format!("{family}, {given}"),
+        (false, true) => family.to_owned(),
+        (true, false) => given.to_owned(),
+        // No usable components – strip any leftover carets so they aren't shown.
+        (true, true) => raw.replace('^', " ").trim().to_owned(),
+    }
+}
+
+/// Format sex and birth date as a trailing label segment, e.g.
+/// " · M · 1985 March 12". Returns `None` when neither is available.
+fn format_sex_birth(sex: &str, birth_date: &str) -> Option<String> {
+    let mut segs: Vec<String> = Vec::new();
+    let sex = sex.trim();
+    if !sex.is_empty() {
+        segs.push(sex.to_owned());
+    }
+    if let Some(bd) = format_birth_date(birth_date) {
+        segs.push(bd);
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(format!(" · {}", segs.join(" · ")))
+    }
+}
+
+/// Format a DICOM DA value (YYYYMMDD) as "year, month-in-letters, day",
+/// e.g. "1985 March 12". Returns `None` if the value isn't a valid date.
+fn format_birth_date(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() != 8 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let year = &s[0..4];
+    let month: usize = s[4..6].parse().ok()?;
+    let day: usize = s[6..8].parse().ok()?;
+    const MONTHS: [&str; 12] = [
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "June",
+        "July",
+        "Aug",
+        "Sept",
+        "Oct",
+        "Nov",
+        "Dec",
+    ];
+    let month_name = MONTHS.get(month.checked_sub(1)?)?;
+    Some(format!("{day} {month_name} {year}"))
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -290,7 +356,11 @@ pub fn show_tree(
         .show(ui, |ui| {
             for (pi, patient) in patients.iter().enumerate() {
                 // ── Patient row ──────────────────────────────────────────
-                let patient_label = format!("👤 {} [{}]", patient.patient_name, patient.patient_id);
+                let mut patient_label =
+                    format!("👤 {} [{}]", format_person_name(&patient.patient_name), patient.patient_id);
+                if let Some(extra) = format_sex_birth(&patient.sex, &patient.birth_date) {
+                    patient_label.push_str(&extra);
+                }
                 let patient_selected =
                     selection.patient_idx == Some(pi) && selection.study_idx.is_none();
 
