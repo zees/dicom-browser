@@ -5,3 +5,6 @@
 
 # style: apply rustfmt across the codebase (no logic changes)
 6ba226652f931ca7e98dc74007d37fd0b9eb0214
+
+# style: keep hand-aligned message enums (rustfmt::skip)
+11dadca8e689039ab16a6d27174ef0ee40270f4d
