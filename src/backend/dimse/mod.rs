@@ -29,6 +29,20 @@ use pdu::STUDY_ROOT_FIND;
 
 pub use echo::echo;
 
+/// SpecificCharacterSet (0008,0005) element for outgoing C-FIND identifiers,
+/// per the user-configured default. Returns `None` when the user selected the
+/// legacy "do not send" option, so the request omits the attribute entirely.
+///
+/// dicom-rs' encoder switches its text codec right after writing (0008,0005),
+/// and identifiers are always serialised in ascending tag order, so declaring
+/// the set here makes every following PN/LO matching key encode accordingly.
+fn cfind_charset_element() -> Option<DataElement<InMemDicomObject>> {
+    crate::config::AppSettings::load_or_default()
+        .cfind_charset
+        .dicom_code()
+        .map(|code| DataElement::new(tags::SPECIFIC_CHARACTER_SET, VR::CS, code))
+}
+
 // ── RAII semaphore permit ────────────────────────────────────────────────────
 
 /// RAII guard that holds one permit from the association semaphore.
@@ -173,7 +187,8 @@ impl DicomBackend for DimseBackend {
             DataElement::new(tags::NUMBER_OF_STUDY_RELATED_SERIES, VR::IS, ""),
             DataElement::new(tags::NUMBER_OF_STUDY_RELATED_INSTANCES, VR::IS, ""),
         ];
-        let _ = &mut elements; // suppress unused-mut warning
+        // Declare how the (possibly non-ASCII) matching keys are encoded.
+        elements.extend(cfind_charset_element());
 
         let id_obj = InMemDicomObject::from_element_iter(elements);
         let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
@@ -231,7 +246,7 @@ impl DicomBackend for DimseBackend {
         study_instance_uid: &str,
         on_series: &mut dyn FnMut(Series),
     ) -> Result<(), BackendError> {
-        let id_obj = InMemDicomObject::from_element_iter([
+        let mut elems = vec![
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES"),
             DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
             DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, ""),
@@ -241,7 +256,10 @@ impl DicomBackend for DimseBackend {
             DataElement::new(tags::SERIES_DATE, VR::DA, ""),
             DataElement::new(tags::SERIES_TIME, VR::TM, ""),
             DataElement::new(tags::NUMBER_OF_SERIES_RELATED_INSTANCES, VR::IS, ""),
-        ]);
+        ];
+        // Declare the character set so returned SeriesDescription decodes correctly.
+        elems.extend(cfind_charset_element());
+        let id_obj = InMemDicomObject::from_element_iter(elems);
 
         self.do_cfind_stream(STUDY_ROOT_FIND, id_obj, &mut |ds| {
             on_series(Series {
@@ -314,6 +332,8 @@ impl DicomBackend for DimseBackend {
                 DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::Empty),
             ]);
         }
+        // Declare the character set so returned text keys decode correctly.
+        elems.extend(cfind_charset_element());
         let id_obj = InMemDicomObject::from_element_iter(elems);
 
         let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
@@ -382,5 +402,44 @@ impl DicomBackend for DimseBackend {
 
     fn as_cmove_push_capable(&self) -> Option<&dyn crate::backend::CMovePushCapable> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CFindCharacterSet;
+    use dicom_encoding::TransferSyntaxIndex;
+    use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+
+    /// The whole feature rests on dicom-rs switching its text codec after it
+    /// writes SpecificCharacterSet, so a following PN matching key must encode
+    /// in the declared set. Guard that contract.
+    #[test]
+    fn charset_element_makes_pn_encode_as_utf8() {
+        let ts = TransferSyntaxRegistry
+            .get("1.2.840.10008.1.2.1") // Explicit VR Little Endian
+            .unwrap();
+        let obj = InMemDicomObject::from_element_iter([
+            DataElement::new(
+                tags::SPECIFIC_CHARACTER_SET,
+                VR::CS,
+                CFindCharacterSet::IsoIr192.dicom_code().unwrap(),
+            ),
+            DataElement::new(tags::PATIENT_NAME, VR::PN, "Müller"),
+        ]);
+        let mut buf = Vec::new();
+        obj.write_dataset_with_ts(&mut buf, ts).unwrap();
+        // "ü" as UTF-8 is 0xC3 0xBC; Latin-1 would be the single byte 0xFC.
+        assert!(
+            buf.windows(2).any(|w| w == [0xC3, 0xBC]),
+            "PatientName was not UTF-8 encoded after ISO_IR 192 was declared"
+        );
+    }
+
+    #[test]
+    fn none_variant_omits_charset() {
+        assert_eq!(CFindCharacterSet::None.dicom_code(), None);
+        assert_eq!(CFindCharacterSet::IsoIr192.dicom_code(), Some("ISO_IR 192"));
     }
 }

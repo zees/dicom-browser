@@ -505,6 +505,7 @@ impl eframe::App for DicomBrowserApp {
             s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
             s.disable_splash = self.settings_dialog.applied_disable_splash();
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
+            s.cfind_charset = self.settings_dialog.applied_cfind_charset();
             self.tab_bar_position = s.tab_bar_position;
             if s.disable_splash {
                 self.splash_start = None;
