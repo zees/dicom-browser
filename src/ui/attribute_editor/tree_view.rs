@@ -1,13 +1,14 @@
-use egui_extras::{Column, TableBuilder};
-use dicom_core::Tag;
-use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
-use crate::ui::table_selection::{handle_cell, in_selection, SELECTION_BG};
 use super::AttributeEditorDialog;
 use super::detail_dialog::{AttributeDetailState, ViewMode};
 use super::helpers::{
-    collect_visible_rows, copy_attr_selection, highlighted_label, prim_val, row_context_menu,
-    toggle_expanded_by_visible_row, truncate_preview, SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS,
+    SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS, collect_visible_rows, copy_attr_selection,
+    highlighted_label, prim_val, row_context_menu, toggle_expanded_by_visible_row,
+    truncate_preview,
 };
+use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use crate::ui::table_selection::{SELECTION_BG, handle_cell, in_selection};
+use dicom_core::Tag;
+use egui_extras::{Column, TableBuilder};
 
 impl AttributeEditorDialog {
     pub(super) fn show_tree(&mut self, ui: &mut egui::Ui, max_height: f32) {
@@ -53,10 +54,9 @@ impl AttributeEditorDialog {
                 }
                 via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
             });
-            if should_copy
-                && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
-                    ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
-                }
+            if should_copy && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
+                ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
+            }
 
             let scroll_width = ui.available_width();
             let scroll_height = max_height;
@@ -137,9 +137,7 @@ impl AttributeEditorDialog {
                                     format!("({:04X},{:04X})", tag.group(), tag.element())
                                 };
                                 let val_for_search: Option<String> = match &node.value {
-                                    NodeValue::Primitive { display, .. } => {
-                                        Some(display.clone())
-                                    }
+                                    NodeValue::Primitive { display, .. } => Some(display.clone()),
                                     _ => None,
                                 };
                                 let vm_str = match &node.value {
@@ -157,13 +155,18 @@ impl AttributeEditorDialog {
                                 };
                                 let vr_str = match &node.value {
                                     NodeValue::Primitive { vr, .. } => vr.clone(),
-                                    NodeValue::Sequence { .. }
-                                    | NodeValue::SequenceItem { .. } => "SQ".to_owned(),
+                                    NodeValue::Sequence { .. } | NodeValue::SequenceItem { .. } => {
+                                        "SQ".to_owned()
+                                    }
                                     NodeValue::Other { vr } => vr.clone(),
                                     NodeValue::Xml { .. } => "XML".to_owned(),
                                 };
                                 let val_str = match &node.value {
-                                    NodeValue::Primitive { vr, display, multiplicity } => {
+                                    NodeValue::Primitive {
+                                        vr,
+                                        display,
+                                        multiplicity,
+                                    } => {
                                         if *multiplicity > 1 || !node.children.is_empty() {
                                             truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
                                         } else if vr == "UI" {
@@ -239,8 +242,7 @@ impl AttributeEditorDialog {
                                         ui.add_space(indent);
                                         let has_children = !node.children.is_empty();
                                         if has_children {
-                                            let arrow =
-                                                if node.expanded { "▾" } else { "▸" };
+                                            let arrow = if node.expanded { "▾" } else { "▸" };
                                             if ui.small_button(arrow).clicked() {
                                                 toggle_row_idx = Some(row_idx);
                                             }
@@ -445,7 +447,11 @@ impl AttributeEditorDialog {
 
                                 if row_double_clicked {
                                     match &node.value {
-                                        NodeValue::Primitive { vr, multiplicity, display } => {
+                                        NodeValue::Primitive {
+                                            vr,
+                                            multiplicity,
+                                            display,
+                                        } => {
                                             detail_request = Some((
                                                 tag,
                                                 node.keyword.clone(),
@@ -500,8 +506,9 @@ impl AttributeEditorDialog {
             }
 
             if let Some((tag, keyword, vr, multiplicity, raw_value)) = detail_request {
-                let has_adapted =
-                    self.renderer_registry.has_adapted_renderer(&tag, &keyword, &vr);
+                let has_adapted = self
+                    .renderer_registry
+                    .has_adapted_renderer(&tag, &keyword, &vr);
                 self.detail_dialog = Some(AttributeDetailState {
                     tag,
                     keyword,

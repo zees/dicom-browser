@@ -22,11 +22,11 @@ pub enum SendRsStatus {
 
 #[derive(Debug, Clone, Default)]
 pub struct SendRsResult {
-    pub status:      SendRsStatus,
-    pub remaining:   u16,
-    pub completed:   u16,
-    pub failed:      u16,
-    pub warning:     u16,
+    pub status: SendRsStatus,
+    pub remaining: u16,
+    pub completed: u16,
+    pub failed: u16,
+    pub warning: u16,
     #[allow(dead_code)]
     pub failed_uids: Vec<String>,
     /// Raw HTTP status (200 = terminal, 202 = pending).
@@ -42,8 +42,13 @@ pub struct SendRsResult {
 
 pub enum SendRsScope<'a> {
     Studies,
-    Series   { study_uid: &'a str },
-    Instances { study_uid: &'a str, series_uid: &'a str },
+    Series {
+        study_uid: &'a str,
+    },
+    Instances {
+        study_uid: &'a str,
+        series_uid: &'a str,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -73,19 +78,19 @@ pub fn parse_send_result(json: &Value, http_status: u16) -> SendRsResult {
     let status_val = tag_u16(json, "00000900");
     let status = match status_val {
         0xFF00 | 0xFF01 => SendRsStatus::Pending,
-        0x0000          => SendRsStatus::Success,
+        0x0000 => SendRsStatus::Success,
         0xB000 | 0xB006 | 0xB007 => SendRsStatus::Warning,
-        _               => SendRsStatus::Failure,
+        _ => SendRsStatus::Failure,
     };
 
     let failed_uids = tag_string_list(json, "00080058");
 
     SendRsResult {
         status,
-        remaining:   tag_u16(json, "00001020"),
-        completed:   tag_u16(json, "00001021"),
-        failed:      tag_u16(json, "00001022"),
-        warning:     tag_u16(json, "00001023"),
+        remaining: tag_u16(json, "00001020"),
+        completed: tag_u16(json, "00001021"),
+        failed: tag_u16(json, "00001022"),
+        warning: tag_u16(json, "00001023"),
         failed_uids,
         http_status,
         retry_after: None, // caller sets this from Retry-After header
@@ -140,7 +145,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn make_json(status_hex: u64, remaining: u64, completed: u64, failed: u64, warning: u64) -> Value {
+    fn make_json(
+        status_hex: u64,
+        remaining: u64,
+        completed: u64,
+        failed: u64,
+        warning: u64,
+    ) -> Value {
         json!({
             "00000900": { "vr": "US", "Value": [status_hex] },
             "00001020": { "vr": "US", "Value": [remaining] },
@@ -196,8 +207,14 @@ mod tests {
     fn test_new_transaction_uid() {
         let uid = new_transaction_uid();
         assert!(uid.starts_with("2.25."), "UID must start with 2.25.: {uid}");
-        assert!(uid.len() <= 64, "UID must be ≤ 64 chars, got {}: {uid}", uid.len());
-        assert!(uid.chars().all(|c| c.is_ascii_digit() || c == '.'),
-            "UID must contain only digits and dots: {uid}");
+        assert!(
+            uid.len() <= 64,
+            "UID must be ≤ 64 chars, got {}: {uid}",
+            uid.len()
+        );
+        assert!(
+            uid.chars().all(|c| c.is_ascii_digit() || c == '.'),
+            "UID must contain only digits and dots: {uid}"
+        );
     }
 }

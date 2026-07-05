@@ -1,5 +1,5 @@
-use egui::{Color32, RichText};
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use egui::{Color32, RichText};
 
 pub(super) const VALUE_PREVIEW_MAX_CHARS: usize = 100;
 
@@ -46,7 +46,8 @@ pub(super) fn toggle_expanded_by_visible_row(nodes: &mut Vec<AttrNode>, target_r
                 }
                 return true;
             }
-            if node.expanded && !node.children.is_empty()
+            if node.expanded
+                && !node.children.is_empty()
                 && visit(&mut node.children, target_row, idx)
             {
                 return true;
@@ -70,9 +71,7 @@ pub(super) fn expand_path_to_flat_idx(
         if this == target {
             return true;
         }
-        if !node.children.is_empty()
-            && expand_path_to_flat_idx(&mut node.children, target, idx)
-        {
+        if !node.children.is_empty() && expand_path_to_flat_idx(&mut node.children, target, idx) {
             node.expanded = true;
             return true;
         }
@@ -126,9 +125,10 @@ pub(super) fn prim_val(nodes: &[AttrNode], group: u16, element: u16) -> Option<S
     let tag = dicom_core::Tag(group, element);
     nodes.iter().find_map(|n| {
         if n.tag == tag
-            && let NodeValue::Primitive { display, .. } = &n.value {
-                return Some(display.clone());
-            }
+            && let NodeValue::Primitive { display, .. } = &n.value
+        {
+            return Some(display.clone());
+        }
         None
     })
 }
@@ -155,8 +155,10 @@ pub(super) fn row_context_menu(
 
     ui.menu_button("Copy Special", |ui| {
         if ui.button("Entire Attribute").clicked() {
-            ui.ctx()
-                .copy_text(format!("{}\t{}\t{}\t{}\t{}", tag_str, keyword, vm_str, vr_str, val_str));
+            ui.ctx().copy_text(format!(
+                "{}\t{}\t{}\t{}\t{}",
+                tag_str, keyword, vm_str, vr_str, val_str
+            ));
             ui.close();
         }
         if ui.button("Attribute Tag").clicked() {
@@ -172,12 +174,11 @@ pub(super) fn row_context_menu(
     ui.separator();
 
     if let Some(uid) = instance_sop_class_uid {
-        let url = crate::dicomhelper::sop_class_lookup::sop_class_part3_url(uid).unwrap_or_else(
-            || {
+        let url =
+            crate::dicomhelper::sop_class_lookup::sop_class_part3_url(uid).unwrap_or_else(|| {
                 "https://dicom.nema.org/medical/dicom/current/output/chtml/part06/chapter_a.html"
                     .to_owned()
-            },
-        );
+            });
         if ui.button("Lookup SOP Class").clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             ui.close();
@@ -327,9 +328,10 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
             }
             if vr == "UI"
                 && let Some(name) = crate::config::resolve_uid_manufacturer(display)
-                    && name.to_lowercase().contains(query) {
-                        return true;
-                    }
+                && name.to_lowercase().contains(query)
+            {
+                return true;
+            }
         }
         NodeValue::Sequence { .. } => {}
         NodeValue::SequenceItem { index } => {

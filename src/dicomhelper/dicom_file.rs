@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use dicom_core::{DataElement, Tag, VR};
+use crate::dicomhelper::private_attributes::{lookup_private_keyword, private_creator_tag};
 use dicom_core::dictionary::DataDictionary;
 use dicom_core::header::Header;
 use dicom_core::value::Value as DicomValue;
+use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
-use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 use dicom_object::file::ReadPreamble;
 use dicom_object::mem::InMemElement;
-use crate::dicomhelper::private_attributes::{lookup_private_keyword, private_creator_tag};
+use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 
 // ---------------------------------------------------------------------------
 // Tree node model
@@ -78,8 +78,10 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
                 .iter()
                 .enumerate()
                 .map(|(i, item_obj)| {
-                    let item_children: Vec<AttrNode> =
-                        item_obj.iter().map(|e| node_from_element(item_obj, e)).collect();
+                    let item_children: Vec<AttrNode> = item_obj
+                        .iter()
+                        .map(|e| node_from_element(item_obj, e))
+                        .collect();
                     AttrNode {
                         tag,
                         keyword: format!("Item {}", i + 1),
@@ -101,7 +103,10 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
             AttrNode {
                 tag,
                 keyword,
-                value: NodeValue::Sequence { item_count: items.len(), display },
+                value: NodeValue::Sequence {
+                    item_count: items.len(),
+                    display,
+                },
                 children,
                 expanded: false,
             }
@@ -113,18 +118,26 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
             // Some attributes carry an XML document as their value (directly in a
             // text VR, or as bytes in OB/OW/UN). When one is detected, expose the
             // decoded XML tree as children so it can be unfolded like a sequence.
-            let children =
-                match crate::dicomhelper::xml_decode::decode_embedded_xml(elem, &vr, multiplicity, &display) {
-                    Some(xml) => {
-                        display = xml.preview;
-                        xml.nodes
-                    }
-                    None => vec![],
-                };
+            let children = match crate::dicomhelper::xml_decode::decode_embedded_xml(
+                elem,
+                &vr,
+                multiplicity,
+                &display,
+            ) {
+                Some(xml) => {
+                    display = xml.preview;
+                    xml.nodes
+                }
+                None => vec![],
+            };
             AttrNode {
                 tag,
                 keyword,
-                value: NodeValue::Primitive { vr, multiplicity, display },
+                value: NodeValue::Primitive {
+                    vr,
+                    multiplicity,
+                    display,
+                },
                 children,
                 expanded: false,
             }
@@ -150,15 +163,16 @@ fn extract_code_from_item_children(children: &[AttrNode]) -> Option<String> {
         let tag = Tag(group, element);
         children.iter().find_map(|n| {
             if n.tag == tag
-                && let NodeValue::Primitive { display, .. } = &n.value {
-                    return Some(display.trim().to_owned());
-                }
+                && let NodeValue::Primitive { display, .. } = &n.value
+            {
+                return Some(display.trim().to_owned());
+            }
             None
         })
     };
     let code_value = find(0x0008, 0x0100)?;
-    let scheme     = find(0x0008, 0x0102).unwrap_or_default();
-    let meaning    = find(0x0008, 0x0104).unwrap_or_default();
+    let scheme = find(0x0008, 0x0102).unwrap_or_default();
+    let meaning = find(0x0008, 0x0104).unwrap_or_default();
     Some(format!("({code_value}, {scheme}, {meaning})"))
 }
 
@@ -191,7 +205,12 @@ impl DicomFileState {
 
     pub fn from_object(path: PathBuf, obj: DefaultDicomObject) -> Self {
         let tree = build_tree(&obj);
-        Self { path, obj, tree, dirty: false }
+        Self {
+            path,
+            obj,
+            tree,
+            dirty: false,
+        }
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -267,7 +286,11 @@ mod tests {
         let tag = Tag(0x0071, 0x1002);
         let xml = b"<Doc><Item>1</Item></Doc>".to_vec();
         let mut obj = InMemDicomObject::new_empty();
-        obj.put(DataElement::new(tag, VR::OB, PrimitiveValue::U8(xml.into())));
+        obj.put(DataElement::new(
+            tag,
+            VR::OB,
+            PrimitiveValue::U8(xml.into()),
+        ));
 
         let tree = build_tree(&obj);
         let n = node(&tree, tag);

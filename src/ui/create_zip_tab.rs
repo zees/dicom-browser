@@ -14,14 +14,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 use egui::{Color32, RichText, Ui};
 
 use crate::app::TempDirGuard;
-use crate::backend::zip_writer::{run_zip, ZipEntry, ZipResult};
+use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 
 // ---------------------------------------------------------------------------
 // Messages from the background worker (see app::create_zip_worker)
@@ -116,7 +116,11 @@ enum Tri {
 
 fn series_tri(s: &SeriesNode) -> Tri {
     if s.instances.is_empty() {
-        return if s.desired_check { Tri::Checked } else { Tri::Unchecked };
+        return if s.desired_check {
+            Tri::Checked
+        } else {
+            Tri::Unchecked
+        };
     }
     let checked = s.instances.iter().filter(|i| i.checked).count();
     if checked == 0 {
@@ -130,7 +134,11 @@ fn series_tri(s: &SeriesNode) -> Tri {
 
 fn study_tri(st: &StudyNode) -> Tri {
     if st.series.is_empty() {
-        return if st.desired_check { Tri::Checked } else { Tri::Unchecked };
+        return if st.desired_check {
+            Tri::Checked
+        } else {
+            Tri::Unchecked
+        };
     }
     let mut all_checked = true;
     let mut all_unchecked = true;
@@ -227,9 +235,7 @@ fn sanitize(s: &str) -> String {
 /// Sanitize `label`, but fall back to `fallback` (e.g. a UID) when the label has
 /// no meaningful content (empty, only separators, or only whitespace).
 fn sanitize_or(label: &str, fallback: &str) -> String {
-    let meaningful = label
-        .chars()
-        .any(|c| c.is_alphanumeric());
+    let meaningful = label.chars().any(|c| c.is_alphanumeric());
     if meaningful {
         sanitize(label)
     } else {
@@ -358,21 +364,22 @@ impl CreateZipTab {
         instance_number: String,
     ) {
         if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid)
-            && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid) {
-                if s.instances.iter().any(|i| i.sop_uid == sop_uid) {
-                    return;
-                }
-                let checked = s.desired_check;
-                s.instances.push(InstanceNode {
-                    sop_uid,
-                    sop_class_uid,
-                    instance_number,
-                    checked,
-                    available: false,
-                    path: None,
-                    error: None,
-                });
+            && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid)
+        {
+            if s.instances.iter().any(|i| i.sop_uid == sop_uid) {
+                return;
             }
+            let checked = s.desired_check;
+            s.instances.push(InstanceNode {
+                sop_uid,
+                sop_class_uid,
+                instance_number,
+                checked,
+                available: false,
+                path: None,
+                error: None,
+            });
+        }
     }
 
     // ── Message handling ──────────────────────────────────────────────────
@@ -471,24 +478,25 @@ impl CreateZipTab {
                 instances,
             } => {
                 if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid)
-                    && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid) {
-                        s.loading = false;
-                        let checked = s.desired_check;
-                        for seed in instances {
-                            if s.instances.iter().any(|i| i.sop_uid == seed.sop_uid) {
-                                continue;
-                            }
-                            s.instances.push(InstanceNode {
-                                sop_uid: seed.sop_uid,
-                                sop_class_uid: seed.sop_class_uid,
-                                instance_number: seed.instance_number,
-                                checked,
-                                available: false,
-                                path: None,
-                                error: None,
-                            });
+                    && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid)
+                {
+                    s.loading = false;
+                    let checked = s.desired_check;
+                    for seed in instances {
+                        if s.instances.iter().any(|i| i.sop_uid == seed.sop_uid) {
+                            continue;
                         }
+                        s.instances.push(InstanceNode {
+                            sop_uid: seed.sop_uid,
+                            sop_class_uid: seed.sop_class_uid,
+                            instance_number: seed.instance_number,
+                            checked,
+                            available: false,
+                            path: None,
+                            error: None,
+                        });
                     }
+                }
             }
             ZipMsg::QueryError(e) => self.query_errors.push(e),
             ZipMsg::QueryDone => {
@@ -613,29 +621,26 @@ impl CreateZipTab {
             "patient",
         );
         for st in &self.studies {
-            let study_dir = sanitize_or(
-                &format!("{}_{}", st.date, st.description),
-                &st.study_uid,
-            );
+            let study_dir = sanitize_or(&format!("{}_{}", st.date, st.description), &st.study_uid);
             for s in &st.series {
-                let series_dir = sanitize_or(
-                    &format!("{}_{}", s.modality, s.description),
-                    &s.series_uid,
-                );
+                let series_dir =
+                    sanitize_or(&format!("{}_{}", s.modality, s.description), &s.series_uid);
                 for i in &s.instances {
-                    if i.checked && i.available
-                        && let Some(path) = &i.path {
-                            out.push(ZipEntry {
-                                archive_path: format!(
-                                    "{}/{}/{}/{}.dcm",
-                                    patient_dir,
-                                    study_dir,
-                                    series_dir,
-                                    sanitize(&i.sop_uid)
-                                ),
-                                source: path.clone(),
-                            });
-                        }
+                    if i.checked
+                        && i.available
+                        && let Some(path) = &i.path
+                    {
+                        out.push(ZipEntry {
+                            archive_path: format!(
+                                "{}/{}/{}/{}.dcm",
+                                patient_dir,
+                                study_dir,
+                                series_dir,
+                                sanitize(&i.sop_uid)
+                            ),
+                            source: path.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -761,12 +766,7 @@ impl CreateZipTab {
             .id_salt("create_zip_tree")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Self::show_tree(
-                    ui,
-                    &mut self.studies,
-                    &self.patient_name,
-                    &self.patient_id,
-                );
+                Self::show_tree(ui, &mut self.studies, &self.patient_name, &self.patient_id);
             });
     }
 
@@ -775,12 +775,7 @@ impl CreateZipTab {
     // Index-based iteration is deliberate: `si`/`ri`/`ii` feed egui's per-row ID
     // salts and index parallel nested Vecs, so `enumerate()` would not simplify it.
     #[allow(clippy::needless_range_loop)]
-    fn show_tree(
-        ui: &mut Ui,
-        studies: &mut [StudyNode],
-        patient_name: &str,
-        patient_id: &str,
-    ) {
+    fn show_tree(ui: &mut Ui, studies: &mut [StudyNode], patient_name: &str, patient_id: &str) {
         // ── Patient row ────────────────────────────────────────────────────
         ui.horizontal(|ui| {
             let tri = patient_tri(studies);
@@ -851,7 +846,11 @@ impl CreateZipTab {
                             let s = &studies[si].series[ri];
                             let label = format!(
                                 "📁 [{}] {} ({} img)",
-                                if s.modality.is_empty() { "??" } else { &s.modality },
+                                if s.modality.is_empty() {
+                                    "??"
+                                } else {
+                                    &s.modality
+                                },
                                 if s.description.is_empty() {
                                     "(no description)"
                                 } else {
@@ -875,9 +874,7 @@ impl CreateZipTab {
                                 ui.horizontal(|ui| {
                                     let inst = &mut studies[si].series[ri].instances[ii];
                                     let mut checked = inst.checked;
-                                    if ui
-                                        .add(egui::Checkbox::without_text(&mut checked))
-                                        .clicked()
+                                    if ui.add(egui::Checkbox::without_text(&mut checked)).clicked()
                                     {
                                         inst.checked = checked;
                                     }
@@ -886,10 +883,8 @@ impl CreateZipTab {
                                         let u = &inst.sop_uid;
                                         &u[u.len().saturating_sub(12)..]
                                     };
-                                    let label = format!(
-                                        "🖼 #{} […{}]",
-                                        inst.instance_number, uid_tail
-                                    );
+                                    let label =
+                                        format!("🖼 #{} […{}]", inst.instance_number, uid_tail);
                                     let color = if inst.available {
                                         AVAILABLE_COLOR
                                     } else {
@@ -971,9 +966,5 @@ fn tri_checkbox(ui: &mut Ui, state: Tri) -> Option<bool> {
     let resp = ui.add(
         egui::Checkbox::without_text(&mut checked).indeterminate(matches!(state, Tri::Partial)),
     );
-    if resp.clicked() {
-        Some(checked)
-    } else {
-        None
-    }
+    if resp.clicked() { Some(checked) } else { None }
 }

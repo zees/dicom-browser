@@ -4,9 +4,9 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 #[cfg(windows)]
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::path::PathBuf;
 #[cfg(windows)]
 use std::path::Path;
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::mpsc::{self, Receiver};
 #[cfg(windows)]
@@ -155,9 +155,8 @@ fn deliver_open_request(endpoint_path: &Path, paths: &[PathBuf]) -> Result<(), S
         }
     }
 
-    Err(last_error.unwrap_or_else(|| {
-        "Could not contact the running DICOM Browser instance.".to_owned()
-    }))
+    Err(last_error
+        .unwrap_or_else(|| "Could not contact the running DICOM Browser instance.".to_owned()))
 }
 
 #[cfg(windows)]
@@ -189,14 +188,13 @@ fn write_endpoint_file(path: &Path, endpoint: &EndpointInfo) -> Result<(), Strin
     }
     let payload = serde_json::to_vec(endpoint)
         .map_err(|e| format!("Could not serialize IPC endpoint metadata: {e}"))?;
-    std::fs::write(path, payload)
-        .map_err(|e| format!("Could not write IPC endpoint metadata: {e}"))
+    std::fs::write(path, payload).map_err(|e| format!("Could not write IPC endpoint metadata: {e}"))
 }
 
 #[cfg(windows)]
 fn read_endpoint_file(path: &Path) -> Result<EndpointInfo, String> {
-    let payload = std::fs::read(path)
-        .map_err(|e| format!("Could not read IPC endpoint metadata: {e}"))?;
+    let payload =
+        std::fs::read(path).map_err(|e| format!("Could not read IPC endpoint metadata: {e}"))?;
     serde_json::from_slice(&payload)
         .map_err(|e| format!("Could not parse IPC endpoint metadata: {e}"))
 }

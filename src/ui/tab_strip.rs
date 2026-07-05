@@ -126,7 +126,13 @@ pub fn paint_tab_shape(
     } else {
         pal.inactive_fill
     };
-    painter.rect(rect, cr, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    painter.rect(
+        rect,
+        cr,
+        fill,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
 
     if is_active {
         // Erase the border on the content-facing edge so the active tab

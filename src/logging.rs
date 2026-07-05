@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use simplelog::{
-    CombinedLogger, ConfigBuilder, LevelFilter, SharedLogger,
-    TermLogger, TerminalMode, ColorChoice, WriteLogger,
+    ColorChoice, CombinedLogger, ConfigBuilder, LevelFilter, SharedLogger, TermLogger,
+    TerminalMode, WriteLogger,
 };
 
-use crate::config::{log_dir, LogLevel};
+use crate::config::{LogLevel, log_dir};
 
 /// Log files whose mtime is older than this are eligible for deletion.
 const LOG_MAX_AGE_SECS: u64 = 28 * 24 * 60 * 60;
@@ -72,9 +72,12 @@ pub fn init(level: LogLevel) -> Option<std::path::PathBuf> {
 
 fn init_stderr_fallback(level: LogLevel) {
     let cfg = ConfigBuilder::new().set_time_format_rfc3339().build();
-    let _ = CombinedLogger::init(vec![
-        TermLogger::new(level.to_level_filter(), cfg, TerminalMode::Stderr, ColorChoice::Auto),
-    ]);
+    let _ = CombinedLogger::init(vec![TermLogger::new(
+        level.to_level_filter(),
+        cfg,
+        TerminalMode::Stderr,
+        ColorChoice::Auto,
+    )]);
 }
 
 /// Best-effort cleanup of stale log files. Deletes `.log` files older than
@@ -103,7 +106,12 @@ pub fn clean_old_logs() {
         }
     }
 
-    for path in select_logs_to_delete(&mut files, SystemTime::now(), LOG_MIN_KEEP, LOG_MAX_AGE_SECS) {
+    for path in select_logs_to_delete(
+        &mut files,
+        SystemTime::now(),
+        LOG_MIN_KEEP,
+        LOG_MAX_AGE_SECS,
+    ) {
         match fs::remove_file(&path) {
             Ok(()) => log::info!("[LOG] removed stale log {}", path.display()),
             Err(e) => log::warn!("[LOG] cannot remove {}: {e}", path.display()),

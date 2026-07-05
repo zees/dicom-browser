@@ -1,16 +1,16 @@
 //! C-FIND SCU implementation.
 
-use std::time::Duration;
+use super::BackendError;
+use super::DimseBackend;
+use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::pdu::{
+    build_cfind_rq, collect_data_pdus, decode_dataset, encode_dataset, parse_status,
+    split_command_data,
+};
 use dicom_object::InMemDicomObject;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{error, warn};
-use super::DimseBackend;
-use super::BackendError;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
-use super::pdu::{
-    build_cfind_rq, collect_data_pdus, encode_dataset, decode_dataset,
-    parse_status, split_command_data,
-};
+use std::time::Duration;
 
 impl DimseBackend {
     /// Establish an association and run a C-FIND query, returning all results.
@@ -75,7 +75,10 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("Send C-FIND-RQ: {e}")))?;
 
         'recv: loop {
-            match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
+            match assoc
+                .receive()
+                .map_err(|e| BackendError(format!("Receive: {e}")))?
+            {
                 Pdu::PData { data } => {
                     let (cmd_pdv, data_pdv) = split_command_data(data);
                     if let Some((_, cmd_bytes)) = cmd_pdv {
@@ -86,8 +89,12 @@ impl DimseBackend {
                                 // Pending — the identifier follows.
                                 let id_data = match data_pdv {
                                     Some((_, d, true)) => d,
-                                    Some((_, initial, false)) => collect_data_pdus(&mut assoc, initial)?,
-                                    None if has_dataset => collect_data_pdus(&mut assoc, Vec::new())?,
+                                    Some((_, initial, false)) => {
+                                        collect_data_pdus(&mut assoc, initial)?
+                                    }
+                                    None if has_dataset => {
+                                        collect_data_pdus(&mut assoc, Vec::new())?
+                                    }
                                     None => continue 'recv,
                                 };
                                 match decode_dataset(&id_data, &pc.transfer_syntax) {

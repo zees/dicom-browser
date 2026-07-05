@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
-use dicom_object::open_file as dicom_open_file;
-use crate::backend::{resolve_address, DicomBackend};
-use crate::backend::dimse::DimseBackend;
+use crate::app::trans_move_worker::spawn_trans_move_worker;
 use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::dimse::DimseBackend;
 use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
-use crate::config::Connection;
 use crate::backend::trans_move::{
-    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveSeries,
-    TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveRequest, TransMoveTransport,
+    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveRequest,
+    TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
 };
-use crate::app::trans_move_worker::spawn_trans_move_worker;
+use crate::backend::{DicomBackend, resolve_address};
+use crate::config::Connection;
+use dicom_object::open_file as dicom_open_file;
 
 use super::DicomBrowserApp;
 use super::types::DiffSelection;
@@ -26,7 +26,11 @@ impl DicomBrowserApp {
         ii: Option<usize>,
     ) -> Option<TransMoveSpec> {
         let backend = self.backend.as_ref()?;
-        let source_label = format!("{} — {}", backend.name(), self.build_scope_label(pi, si, ri, ii));
+        let source_label = format!(
+            "{} — {}",
+            backend.name(),
+            self.build_scope_label(pi, si, ri, ii)
+        );
 
         let studies = match (si, ri, ii) {
             // Single instance
@@ -142,7 +146,10 @@ impl DicomBrowserApp {
                 .collect(),
         };
 
-        Some(TransMoveSpec { studies, source_label })
+        Some(TransMoveSpec {
+            studies,
+            source_label,
+        })
     }
 
     pub(super) fn build_scope_label(
@@ -183,7 +190,11 @@ impl DicomBrowserApp {
                     if series.series_instance_uid != selection.series_uid {
                         continue;
                     }
-                    if let Some(ii) = series.instances.iter().position(|inst| inst.sop_instance_uid == selection.sop_uid) {
+                    if let Some(ii) = series
+                        .instances
+                        .iter()
+                        .position(|inst| inst.sop_instance_uid == selection.sop_uid)
+                    {
                         return self.build_trans_move_spec(pi, Some(si), Some(ri), Some(ii));
                     }
                 }

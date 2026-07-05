@@ -1,7 +1,6 @@
 /// Background colour used to paint selected cells when the widget does not
 /// handle highlighting internally (e.g. via `selectable_label`).
-pub const SELECTION_BG: egui::Color32 =
-    egui::Color32::from_rgba_premultiplied(100, 150, 255, 60);
+pub const SELECTION_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(100, 150, 255, 60);
 
 /// Returns `true` when `(row, col)` falls inside the bounding rectangle
 /// defined by `anchor` and `cursor`.  Direction-independent: works regardless
@@ -14,10 +13,7 @@ pub fn in_selection(
 ) -> bool {
     match (anchor, cursor) {
         (Some((ar, ac)), Some((cr, cc))) => {
-            row >= ar.min(cr)
-                && row <= ar.max(cr)
-                && col >= ac.min(cc)
-                && col <= ac.max(cc)
+            row >= ar.min(cr) && row <= ar.max(cr) && col >= ac.min(cc) && col <= ac.max(cc)
         }
         _ => false,
     }

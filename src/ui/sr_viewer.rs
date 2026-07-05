@@ -7,27 +7,27 @@ use egui::{Color32, RichText, ScrollArea};
 // DICOM SR tag constants
 // ---------------------------------------------------------------------------
 
-const CONCEPT_NAME_SEQ:     Tag = Tag(0x0040, 0xA043);
-const VALUE_TYPE:           Tag = Tag(0x0040, 0xA040);
-const RELATIONSHIP_TYPE:    Tag = Tag(0x0040, 0xA010);
-const CONTENT_SEQ:          Tag = Tag(0x0040, 0xA730);
-const TEXT_VALUE:           Tag = Tag(0x0040, 0xA160);
-const CONCEPT_CODE_SEQ:     Tag = Tag(0x0040, 0xA168);
-const MEASURED_VALUE_SEQ:   Tag = Tag(0x0040, 0xA300);
-const NUMERIC_VALUE:        Tag = Tag(0x0040, 0xA30A);
-const MEASUREMENT_UNITS_SEQ:Tag = Tag(0x0040, 0x08EA);
-const DATE_VALUE:           Tag = Tag(0x0040, 0xA121);
-const TIME_VALUE:           Tag = Tag(0x0040, 0xA122);
-const DATETIME_VALUE:       Tag = Tag(0x0040, 0xA120);
-const UID_VALUE:            Tag = Tag(0x0040, 0xA124);
-const PNAME_VALUE:          Tag = Tag(0x0040, 0xA123);
-const REF_SOP_SEQ:          Tag = Tag(0x0008, 0x1199);
+const CONCEPT_NAME_SEQ: Tag = Tag(0x0040, 0xA043);
+const VALUE_TYPE: Tag = Tag(0x0040, 0xA040);
+const RELATIONSHIP_TYPE: Tag = Tag(0x0040, 0xA010);
+const CONTENT_SEQ: Tag = Tag(0x0040, 0xA730);
+const TEXT_VALUE: Tag = Tag(0x0040, 0xA160);
+const CONCEPT_CODE_SEQ: Tag = Tag(0x0040, 0xA168);
+const MEASURED_VALUE_SEQ: Tag = Tag(0x0040, 0xA300);
+const NUMERIC_VALUE: Tag = Tag(0x0040, 0xA30A);
+const MEASUREMENT_UNITS_SEQ: Tag = Tag(0x0040, 0x08EA);
+const DATE_VALUE: Tag = Tag(0x0040, 0xA121);
+const TIME_VALUE: Tag = Tag(0x0040, 0xA122);
+const DATETIME_VALUE: Tag = Tag(0x0040, 0xA120);
+const UID_VALUE: Tag = Tag(0x0040, 0xA124);
+const PNAME_VALUE: Tag = Tag(0x0040, 0xA123);
+const REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199);
 const REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const CODE_MEANING:         Tag = Tag(0x0008, 0x0104);
-const COMPLETION_FLAG:      Tag = Tag(0x0040, 0xA491);
-const VERIFICATION_FLAG:    Tag = Tag(0x0040, 0xA493);
-const GRAPHIC_TYPE:         Tag = Tag(0x0070, 0x0023);
-const GRAPHIC_TYPE_3D:      Tag = Tag(0x0070, 0x0297);
+const CODE_MEANING: Tag = Tag(0x0008, 0x0104);
+const COMPLETION_FLAG: Tag = Tag(0x0040, 0xA491);
+const VERIFICATION_FLAG: Tag = Tag(0x0040, 0xA493);
+const GRAPHIC_TYPE: Tag = Tag(0x0070, 0x0023);
+const GRAPHIC_TYPE_3D: Tag = Tag(0x0070, 0x0297);
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -385,18 +385,18 @@ fn parse_sr_item(item: &InMemDicomObject) -> SrNode {
     let concept_name = get_code_meaning(item, CONCEPT_NAME_SEQ);
 
     let value = match value_type.as_str() {
-        "TEXT"      => get_str(item, TEXT_VALUE),
-        "CODE"      => get_code_meaning(item, CONCEPT_CODE_SEQ),
-        "NUM"       => parse_numeric(item),
-        "DATE"      => get_str(item, DATE_VALUE),
-        "TIME"      => get_str(item, TIME_VALUE),
-        "DATETIME"  => get_str(item, DATETIME_VALUE),
-        "UIDREF"    => get_str(item, UID_VALUE),
-        "PNAME"     => get_str(item, PNAME_VALUE),
+        "TEXT" => get_str(item, TEXT_VALUE),
+        "CODE" => get_code_meaning(item, CONCEPT_CODE_SEQ),
+        "NUM" => parse_numeric(item),
+        "DATE" => get_str(item, DATE_VALUE),
+        "TIME" => get_str(item, TIME_VALUE),
+        "DATETIME" => get_str(item, DATETIME_VALUE),
+        "UIDREF" => get_str(item, UID_VALUE),
+        "PNAME" => get_str(item, PNAME_VALUE),
         "IMAGE" | "COMPOSITE" | "WAVEFORM" => parse_sop_ref(item),
-        "SCOORD"    => parse_scoord(item),
-        "SCOORD3D"  => parse_scoord3d(item),
-        _           => String::new(),
+        "SCOORD" => parse_scoord(item),
+        "SCOORD3D" => parse_scoord3d(item),
+        _ => String::new(),
     };
 
     let children = get_content_children(item);
@@ -492,12 +492,20 @@ fn parse_sop_ref(item: &InMemDicomObject) -> String {
 
 fn parse_scoord(item: &InMemDicomObject) -> String {
     let t = get_str(item, GRAPHIC_TYPE);
-    if t.is_empty() { "Spatial Coordinates".to_owned() } else { format!("Spatial Coordinates ({t})") }
+    if t.is_empty() {
+        "Spatial Coordinates".to_owned()
+    } else {
+        format!("Spatial Coordinates ({t})")
+    }
 }
 
 fn parse_scoord3d(item: &InMemDicomObject) -> String {
     let t = get_str(item, GRAPHIC_TYPE_3D);
-    if t.is_empty() { "3D Spatial Coordinates".to_owned() } else { format!("3D Spatial Coordinates ({t})") }
+    if t.is_empty() {
+        "3D Spatial Coordinates".to_owned()
+    } else {
+        format!("3D Spatial Coordinates ({t})")
+    }
 }
 
 /// Recursively collect nested Content Sequence children.

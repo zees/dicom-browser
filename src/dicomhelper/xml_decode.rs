@@ -44,10 +44,15 @@ pub fn decode_embedded_xml(
     display: &str,
 ) -> Option<XmlDecode> {
     // Text VRs: the rendered value already is the (candidate) XML string.
-    if display.len() <= MAX_XML_BYTES && display.trim_start().starts_with('<')
-        && let Some(nodes) = xml_nodes_from_str(display) {
-            return Some(XmlDecode { nodes, preview: display.to_owned() });
-        }
+    if display.len() <= MAX_XML_BYTES
+        && display.trim_start().starts_with('<')
+        && let Some(nodes) = xml_nodes_from_str(display)
+    {
+        return Some(XmlDecode {
+            nodes,
+            preview: display.to_owned(),
+        });
+    }
 
     // Binary VRs: interpret the raw bytes as text, then parse.
     if matches!(vr, "OB" | "OW" | "UN") {
@@ -67,7 +72,10 @@ pub fn decode_embedded_xml(
         }
         let text = decode_text(&bytes)?;
         let nodes = xml_nodes_from_str(&text)?;
-        return Some(XmlDecode { nodes, preview: text });
+        return Some(XmlDecode {
+            nodes,
+            preview: text,
+        });
     }
 
     None
@@ -94,7 +102,10 @@ fn node_from_xml(node: roxmltree::Node) -> AttrNode {
         children.push(AttrNode {
             tag: XML_NODE_TAG,
             keyword: format!("@{}", attr.name()),
-            value: NodeValue::Xml { value: attr.value().to_owned(), is_attribute: true },
+            value: NodeValue::Xml {
+                value: attr.value().to_owned(),
+                is_attribute: true,
+            },
             children: Vec::new(),
             expanded: false,
         });
@@ -105,12 +116,13 @@ fn node_from_xml(node: roxmltree::Node) -> AttrNode {
         if child.is_element() {
             children.push(node_from_xml(child));
         } else if child.is_text()
-            && let Some(t) = child.text() {
-                let t = t.trim();
-                if !t.is_empty() {
-                    text_parts.push(t.to_owned());
-                }
+            && let Some(t) = child.text()
+        {
+            let t = t.trim();
+            if !t.is_empty() {
+                text_parts.push(t.to_owned());
             }
+        }
     }
 
     AttrNode {
@@ -118,7 +130,10 @@ fn node_from_xml(node: roxmltree::Node) -> AttrNode {
         // Wrap element names in angle brackets so XML tags read as `<name>`,
         // distinct from XML attributes (which are `@`-prefixed) and DICOM tags.
         keyword: format!("<{}>", node.tag_name().name()),
-        value: NodeValue::Xml { value: text_parts.join(" "), is_attribute: false },
+        value: NodeValue::Xml {
+            value: text_parts.join(" "),
+            is_attribute: false,
+        },
         children,
         expanded: false,
     }
@@ -161,7 +176,10 @@ fn decode_utf16(bytes: &[u8], to_u16: fn([u8; 2]) -> u16) -> Option<String> {
     if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| to_u16([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| to_u16([c[0], c[1]]))
+        .collect();
     String::from_utf16(&units).ok()
 }
 
@@ -184,7 +202,10 @@ mod tests {
 
         let title = leaf(&root.children, "<Title>").unwrap();
         match &title.value {
-            NodeValue::Xml { value, is_attribute } => {
+            NodeValue::Xml {
+                value,
+                is_attribute,
+            } => {
                 assert_eq!(value, "Hello");
                 assert!(!is_attribute);
             }
@@ -202,7 +223,10 @@ mod tests {
         assert_eq!(root.children.len(), 3);
         let id = leaf(&root.children, "@id").unwrap();
         match &id.value {
-            NodeValue::Xml { value, is_attribute } => {
+            NodeValue::Xml {
+                value,
+                is_attribute,
+            } => {
                 assert_eq!(value, "3");
                 assert!(is_attribute);
             }

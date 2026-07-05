@@ -5,7 +5,7 @@ use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::dicomhelper::dicom_file::DicomFileState;
-use crate::dicomhelper::diff::{merge_nodes, DiffRow, FieldStatus};
+use crate::dicomhelper::diff::{DiffRow, FieldStatus, merge_nodes};
 
 const VALUE_PREVIEW_MAX_CHARS: usize = 50;
 
@@ -38,18 +38,42 @@ impl DicomDiffViewer {
         let left_state = DicomFileState::from_object(std::path::PathBuf::new(), left);
         let right_state = DicomFileState::from_object(std::path::PathBuf::new(), right);
         let rows = merge_nodes(&left_state.tree, &right_state.tree);
-        Ok(Self { left_path: left_label, right_path: right_label, rows })
+        Ok(Self {
+            left_path: left_label,
+            right_path: right_label,
+            rows,
+        })
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("DICOM Diff Viewer");
-            ui.label(RichText::new("Differences").color(Color32::from_rgb(190, 70, 70)).small());
-            ui.label(RichText::new("Expected differences").color(Color32::from_rgb(80, 160, 80)).small());
-            ui.label(RichText::new("Missing").color(Color32::from_gray(160)).small());
+            ui.label(
+                RichText::new("Differences")
+                    .color(Color32::from_rgb(190, 70, 70))
+                    .small(),
+            );
+            ui.label(
+                RichText::new("Expected differences")
+                    .color(Color32::from_rgb(80, 160, 80))
+                    .small(),
+            );
+            ui.label(
+                RichText::new("Missing")
+                    .color(Color32::from_gray(160))
+                    .small(),
+            );
         });
-        ui.label(RichText::new(format!("A: {}", self.left_path)).small().monospace());
-        ui.label(RichText::new(format!("B: {}", self.right_path)).small().monospace());
+        ui.label(
+            RichText::new(format!("A: {}", self.left_path))
+                .small()
+                .monospace(),
+        );
+        ui.label(
+            RichText::new(format!("B: {}", self.right_path))
+                .small()
+                .monospace(),
+        );
         ui.separator();
 
         TableBuilder::new(ui)
@@ -209,16 +233,28 @@ fn cell_label(
         FieldStatus::Same => (ui.visuals().text_color(), Color32::TRANSPARENT),
         FieldStatus::Different => {
             if dark_mode {
-                (Color32::from_rgb(245, 150, 150), Color32::from_rgb(78, 36, 36))
+                (
+                    Color32::from_rgb(245, 150, 150),
+                    Color32::from_rgb(78, 36, 36),
+                )
             } else {
-                (Color32::from_rgb(145, 36, 36), Color32::from_rgb(255, 228, 228))
+                (
+                    Color32::from_rgb(145, 36, 36),
+                    Color32::from_rgb(255, 228, 228),
+                )
             }
         }
         FieldStatus::ExpectedDifferent => {
             if dark_mode {
-                (Color32::from_rgb(150, 235, 150), Color32::from_rgb(34, 74, 34))
+                (
+                    Color32::from_rgb(150, 235, 150),
+                    Color32::from_rgb(34, 74, 34),
+                )
             } else {
-                (Color32::from_rgb(24, 120, 24), Color32::from_rgb(228, 248, 228))
+                (
+                    Color32::from_rgb(24, 120, 24),
+                    Color32::from_rgb(228, 248, 228),
+                )
             }
         }
         FieldStatus::Missing => {
@@ -230,7 +266,10 @@ fn cell_label(
         }
     };
 
-    let mut rich = RichText::new(&text).small().color(text_color).background_color(bg_color);
+    let mut rich = RichText::new(&text)
+        .small()
+        .color(text_color)
+        .background_color(bg_color);
     if monospace {
         rich = rich.monospace();
     }

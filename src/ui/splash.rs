@@ -21,13 +21,16 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
 
     // ── CT gantry ring (bottom-left corner, partially visible) ──────────
     {
-        let center = Pos2::new(screen.left() - screen.width() * 0.08, screen.bottom() + screen.height() * 0.08);
+        let center = Pos2::new(
+            screen.left() - screen.width() * 0.08,
+            screen.bottom() + screen.height() * 0.08,
+        );
         let r_outer = screen.width() * 0.60;
         let r_inner = r_outer - 28.0;
         let color = Color32::from_rgba_unmultiplied(60, 110, 200, 28);
         let spoke_color = Color32::from_rgba_unmultiplied(60, 110, 200, 18);
         let a_start = -PI * 0.58;
-        let a_end   = -PI * 0.02;
+        let a_end = -PI * 0.02;
         let steps = 48usize;
         for i in 0..steps {
             let a0 = a_start + (a_end - a_start) * i as f32 / steps as f32;
@@ -36,7 +39,10 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
             painter.line_segment([p(r_outer, a0), p(r_outer, a1)], Stroke::new(1.5, color));
             painter.line_segment([p(r_inner, a0), p(r_inner, a1)], Stroke::new(1.0, color));
             if i % 8 == 0 {
-                painter.line_segment([p(r_inner, a0), p(r_outer, a0)], Stroke::new(1.0, spoke_color));
+                painter.line_segment(
+                    [p(r_inner, a0), p(r_outer, a0)],
+                    Stroke::new(1.0, spoke_color),
+                );
             }
         }
         // Bore opening arc
@@ -53,49 +59,116 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
     // ── MPR crosshair markers ────────────────────────────────────────────
     {
         let positions = [
-            (screen.left() + screen.width() * 0.22, screen.top() + screen.height() * 0.28),
-            (screen.right() - screen.width() * 0.28, screen.top() + screen.height() * 0.22),
-            (screen.left() + screen.width() * 0.18, screen.bottom() - screen.height() * 0.22),
+            (
+                screen.left() + screen.width() * 0.22,
+                screen.top() + screen.height() * 0.28,
+            ),
+            (
+                screen.right() - screen.width() * 0.28,
+                screen.top() + screen.height() * 0.22,
+            ),
+            (
+                screen.left() + screen.width() * 0.18,
+                screen.bottom() - screen.height() * 0.22,
+            ),
         ];
         for (cx, cy) in positions {
             let arm = 44.0;
             let gap = 7.0;
             let c = Color32::from_rgba_unmultiplied(100, 180, 255, 22);
-            painter.line_segment([Pos2::new(cx - arm, cy), Pos2::new(cx - gap, cy)], Stroke::new(1.0, c));
-            painter.line_segment([Pos2::new(cx + gap, cy), Pos2::new(cx + arm, cy)], Stroke::new(1.0, c));
-            painter.line_segment([Pos2::new(cx, cy - arm), Pos2::new(cx, cy - gap)], Stroke::new(1.0, c));
-            painter.line_segment([Pos2::new(cx, cy + gap), Pos2::new(cx, cy + arm)], Stroke::new(1.0, c));
-            painter.circle_stroke(Pos2::new(cx, cy), 18.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(100, 180, 255, 15)));
+            painter.line_segment(
+                [Pos2::new(cx - arm, cy), Pos2::new(cx - gap, cy)],
+                Stroke::new(1.0, c),
+            );
+            painter.line_segment(
+                [Pos2::new(cx + gap, cy), Pos2::new(cx + arm, cy)],
+                Stroke::new(1.0, c),
+            );
+            painter.line_segment(
+                [Pos2::new(cx, cy - arm), Pos2::new(cx, cy - gap)],
+                Stroke::new(1.0, c),
+            );
+            painter.line_segment(
+                [Pos2::new(cx, cy + gap), Pos2::new(cx, cy + arm)],
+                Stroke::new(1.0, c),
+            );
+            painter.circle_stroke(
+                Pos2::new(cx, cy),
+                18.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(100, 180, 255, 15)),
+            );
         }
     }
 
     // ── MPR view-panel labels ────────────────────────────────────────────
     {
         let lc = Color32::from_rgba_unmultiplied(120, 160, 220, 40);
-        let f  = FontId::monospace(10.0);
-        painter.text(Pos2::new(screen.left()  + 10.0, screen.top()    + 10.0), Align2::LEFT_TOP,     "AXIAL",    f.clone(), lc);
-        painter.text(Pos2::new(screen.right() - 10.0, screen.top()    + 10.0), Align2::RIGHT_TOP,    "CORONAL",  f.clone(), lc);
-        painter.text(Pos2::new(screen.left()  + 10.0, screen.bottom() - 10.0), Align2::LEFT_BOTTOM,  "SAGITTAL", f.clone(), lc);
-        painter.text(Pos2::new(screen.right() - 10.0, screen.bottom() - 10.0), Align2::RIGHT_BOTTOM, "3D",       f,         lc);
+        let f = FontId::monospace(10.0);
+        painter.text(
+            Pos2::new(screen.left() + 10.0, screen.top() + 10.0),
+            Align2::LEFT_TOP,
+            "AXIAL",
+            f.clone(),
+            lc,
+        );
+        painter.text(
+            Pos2::new(screen.right() - 10.0, screen.top() + 10.0),
+            Align2::RIGHT_TOP,
+            "CORONAL",
+            f.clone(),
+            lc,
+        );
+        painter.text(
+            Pos2::new(screen.left() + 10.0, screen.bottom() - 10.0),
+            Align2::LEFT_BOTTOM,
+            "SAGITTAL",
+            f.clone(),
+            lc,
+        );
+        painter.text(
+            Pos2::new(screen.right() - 10.0, screen.bottom() - 10.0),
+            Align2::RIGHT_BOTTOM,
+            "3D",
+            f,
+            lc,
+        );
     }
 
     // ── Orientation labels (L/R/A/P) around crosshair ───────────────────
     {
         let oc = Color32::from_rgba_unmultiplied(160, 200, 255, 35);
-        let f  = FontId::monospace(9.0);
+        let f = FontId::monospace(9.0);
         let cx = screen.left() + screen.width() * 0.22;
-        let cy = screen.top()  + screen.height() * 0.28;
-        let d  = 58.0;
-        painter.text(Pos2::new(cx - d, cy), Align2::RIGHT_CENTER, "R", f.clone(), oc);
-        painter.text(Pos2::new(cx + d, cy), Align2::LEFT_CENTER,  "L", f.clone(), oc);
-        painter.text(Pos2::new(cx, cy - d), Align2::CENTER_BOTTOM, "H", f.clone(), oc);
-        painter.text(Pos2::new(cx, cy + d), Align2::CENTER_TOP,    "F", f,         oc);
+        let cy = screen.top() + screen.height() * 0.28;
+        let d = 58.0;
+        painter.text(
+            Pos2::new(cx - d, cy),
+            Align2::RIGHT_CENTER,
+            "R",
+            f.clone(),
+            oc,
+        );
+        painter.text(
+            Pos2::new(cx + d, cy),
+            Align2::LEFT_CENTER,
+            "L",
+            f.clone(),
+            oc,
+        );
+        painter.text(
+            Pos2::new(cx, cy - d),
+            Align2::CENTER_BOTTOM,
+            "H",
+            f.clone(),
+            oc,
+        );
+        painter.text(Pos2::new(cx, cy + d), Align2::CENTER_TOP, "F", f, oc);
     }
 
     // ── Faint DICOM tag columns ──────────────────────────────────────────
     {
         let tc = Color32::from_rgba_unmultiplied(80, 110, 160, 30);
-        let f  = FontId::monospace(9.0);
+        let f = FontId::monospace(9.0);
         let row_h = 13.0;
 
         // Bottom-right: general image/patient tags (inset 48px from right, 55px from bottom)
@@ -115,7 +188,13 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
         let bx1 = screen.right() - 148.0;
         let by1 = screen.bottom() - 55.0;
         for (i, tag) in col1.iter().enumerate() {
-            painter.text(Pos2::new(bx1, by1 - i as f32 * row_h), Align2::RIGHT_BOTTOM, tag, f.clone(), tc);
+            painter.text(
+                Pos2::new(bx1, by1 - i as f32 * row_h),
+                Align2::RIGHT_BOTTOM,
+                tag,
+                f.clone(),
+                tc,
+            );
         }
 
         // Bottom-left: RT Plan tags (inset 60px from left, 42px from bottom)
@@ -134,7 +213,13 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
         let bx2 = screen.left() + 90.0;
         let by2 = screen.bottom() - 42.0;
         for (i, tag) in col2.iter().enumerate() {
-            painter.text(Pos2::new(bx2, by2 - i as f32 * row_h), Align2::LEFT_BOTTOM, tag, f.clone(), tc);
+            painter.text(
+                Pos2::new(bx2, by2 - i as f32 * row_h),
+                Align2::LEFT_BOTTOM,
+                tag,
+                f.clone(),
+                tc,
+            );
         }
 
         // Top-right: RT Dose / RT Structure tags (inset 36px from right, 68px from top)
@@ -152,7 +237,13 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
         let bx3 = screen.right() - 36.0;
         let ty3 = screen.top() + 68.0;
         for (i, tag) in col3.iter().enumerate() {
-            painter.text(Pos2::new(bx3, ty3 + i as f32 * row_h), Align2::RIGHT_TOP, tag, f.clone(), tc);
+            painter.text(
+                Pos2::new(bx3, ty3 + i as f32 * row_h),
+                Align2::RIGHT_TOP,
+                tag,
+                f.clone(),
+                tc,
+            );
         }
     }
 
@@ -171,7 +262,10 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
     // Accent top border on card
     let accent = Color32::from_rgb(64, 140, 230);
     painter.line_segment(
-        [card_rect.left_top() + Vec2::new(12.0, 0.0), card_rect.right_top() + Vec2::new(-12.0, 0.0)],
+        [
+            card_rect.left_top() + Vec2::new(12.0, 0.0),
+            card_rect.right_top() + Vec2::new(-12.0, 0.0),
+        ],
         Stroke::new(2.0, accent),
     );
 
@@ -190,7 +284,11 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
             Color32::WHITE,
         );
     } else {
-        painter.rect_filled(logo_rect, CornerRadius::same(8), Color32::from_rgb(40, 80, 160));
+        painter.rect_filled(
+            logo_rect,
+            CornerRadius::same(8),
+            Color32::from_rgb(40, 80, 160),
+        );
     }
 
     // App title
@@ -229,7 +327,11 @@ pub fn show_splash(ui: &mut egui::Ui, progress: f32, logo_texture: Option<&Textu
         Pos2::new(card_rect.left() + bar_margin, bar_y),
         Pos2::new(card_rect.right() - bar_margin, bar_y + bar_h),
     );
-    painter.rect_filled(bar_track, CornerRadius::same(2), Color32::from_rgba_unmultiplied(255, 255, 255, 20));
+    painter.rect_filled(
+        bar_track,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+    );
 
     // Progress bar fill
     let fill_w = bar_track.width() * progress;

@@ -1,19 +1,17 @@
 //! C-STORE SCU implementation.
 
-use std::time::Duration;
-use dicom_object::DefaultDicomObject;
+use super::BackendError;
+use super::DimseBackend;
+use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::attr::get_u16;
+use super::pdu::{build_cstore_rq, decode_implicit_le, split_command_data};
 use dicom_dictionary_std::tags;
-use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_encoding::TransferSyntaxIndex;
+use dicom_object::DefaultDicomObject;
+use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info, warn};
-use super::DimseBackend;
-use super::BackendError;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
-use super::pdu::{
-    build_cstore_rq, decode_implicit_le, split_command_data,
-};
-use super::attr::get_u16;
+use std::time::Duration;
 
 impl DimseBackend {
     #[allow(dead_code)]
@@ -54,16 +52,25 @@ impl DimseBackend {
 
         // Re-encode the dataset in the negotiated transfer syntax.
         let accepted_ts_uid = pc.transfer_syntax.trim().to_owned();
-        debug!("C-STORE association established: accepted_ts={accepted_ts_uid} pc_id={}", pc.id);
+        debug!(
+            "C-STORE association established: accepted_ts={accepted_ts_uid} pc_id={}",
+            pc.id
+        );
         let ts = TransferSyntaxRegistry
             .get(&accepted_ts_uid)
-            .ok_or_else(|| BackendError(format!("C-STORE: unknown transfer syntax {accepted_ts_uid}")))?;
+            .ok_or_else(|| {
+                BackendError(format!(
+                    "C-STORE: unknown transfer syntax {accepted_ts_uid}"
+                ))
+            })?;
         let mut dataset_buf: Vec<u8> = Vec::new();
         obj.write_dataset_with_ts(&mut dataset_buf, ts)
             .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
 
         let msg_id = 1u16;
-        let chunk_size = (self.config.max_pdu_length as usize).saturating_sub(6).max(512);
+        let chunk_size = (self.config.max_pdu_length as usize)
+            .saturating_sub(6)
+            .max(512);
         debug!(
             "C-STORE dataset encoded: {} bytes, chunk_size={chunk_size}",
             dataset_buf.len()
@@ -80,7 +87,14 @@ impl DimseBackend {
             })
             .map_err(|e| BackendError(format!("C-STORE: send command: {e}")))?;
 
-        send_dataset_chunks(&mut assoc, pc.id, &dataset_buf, chunk_size, &sop_instance_uid, &self.config.address)?;
+        send_dataset_chunks(
+            &mut assoc,
+            pc.id,
+            &dataset_buf,
+            chunk_size,
+            &sop_instance_uid,
+            &self.config.address,
+        )?;
 
         receive_cstore_rsp(&mut assoc, &sop_instance_uid)?;
 
@@ -122,16 +136,25 @@ impl DimseBackend {
             .ok_or_else(|| BackendError("C-STORE: no accepted presentation context".to_owned()))?;
 
         let accepted_ts_uid = pc.transfer_syntax.trim().to_owned();
-        debug!("C-STORE (object) association established: accepted_ts={accepted_ts_uid} pc_id={}", pc.id);
+        debug!(
+            "C-STORE (object) association established: accepted_ts={accepted_ts_uid} pc_id={}",
+            pc.id
+        );
         let ts = TransferSyntaxRegistry
             .get(&accepted_ts_uid)
-            .ok_or_else(|| BackendError(format!("C-STORE: unknown transfer syntax {accepted_ts_uid}")))?;
+            .ok_or_else(|| {
+                BackendError(format!(
+                    "C-STORE: unknown transfer syntax {accepted_ts_uid}"
+                ))
+            })?;
         let mut dataset_buf: Vec<u8> = Vec::new();
         obj.write_dataset_with_ts(&mut dataset_buf, ts)
             .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
 
         let msg_id = 1u16;
-        let chunk_size = (self.config.max_pdu_length as usize).saturating_sub(32).max(512);
+        let chunk_size = (self.config.max_pdu_length as usize)
+            .saturating_sub(32)
+            .max(512);
         debug!(
             "C-STORE (object) dataset encoded: {} bytes, chunk_size={chunk_size}",
             dataset_buf.len()
@@ -148,7 +171,14 @@ impl DimseBackend {
             })
             .map_err(|e| BackendError(format!("C-STORE: send command: {e}")))?;
 
-        send_dataset_chunks(&mut assoc, pc.id, &dataset_buf, chunk_size, &sop_instance_uid, &self.config.address)?;
+        send_dataset_chunks(
+            &mut assoc,
+            pc.id,
+            &dataset_buf,
+            chunk_size,
+            &sop_instance_uid,
+            &self.config.address,
+        )?;
 
         receive_cstore_rsp(&mut assoc, &sop_instance_uid)?;
 
@@ -211,7 +241,10 @@ fn receive_cstore_rsp(
     sop_instance_uid: &str,
 ) -> Result<(), BackendError> {
     'recv: loop {
-        match assoc.receive().map_err(|e| BackendError(format!("C-STORE: receive: {e}")))? {
+        match assoc
+            .receive()
+            .map_err(|e| BackendError(format!("C-STORE: receive: {e}")))?
+        {
             Pdu::PData { data } => {
                 let (cmd_pdv, _) = split_command_data(data);
                 if let Some((_, cmd_bytes)) = cmd_pdv {
@@ -220,12 +253,16 @@ fn receive_cstore_rsp(
                     if status == 0x0000 {
                         break 'recv; // success
                     } else if status & 0xF000 != 0 {
-                        error!("C-STORE failed: sop_instance={sop_instance_uid} status=0x{status:04X}");
+                        error!(
+                            "C-STORE failed: sop_instance={sop_instance_uid} status=0x{status:04X}"
+                        );
                         return Err(BackendError(format!(
                             "C-STORE failed with status 0x{status:04X}"
                         )));
                     }
-                    warn!("C-STORE warning status: sop_instance={sop_instance_uid} status=0x{status:04X}");
+                    warn!(
+                        "C-STORE warning status: sop_instance={sop_instance_uid} status=0x{status:04X}"
+                    );
                     break 'recv; // warning status — treat as success
                 }
             }

@@ -8,19 +8,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
+use log::{debug, error, info, warn};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
-use log::{debug, error, info, warn};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
-    SendRsCapable, SendRsScope, SendRsResult, parse_send_result,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, SendRsCapable,
+    SendRsResult, SendRsScope, Series, Study, StudyQuery, is_image_modality, is_rtdose, is_rtplan,
+    is_rtstruct, parse_send_result,
 };
 use crate::config::DicomWebConfig;
-use http::{build_http_client, reqwest_error_chain, https_mismatch_hint};
-use json::{get_tag_str, collect_attributes, extract_first_multipart_body};
+use http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
+use json::{collect_attributes, extract_first_multipart_body, get_tag_str};
 
 // ---------------------------------------------------------------------------
 // OPTIONS / Capabilities (PS3.18 §8.9 / Annex H)
@@ -28,17 +28,25 @@ use json::{get_tag_str, collect_attributes, extract_first_multipart_body};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServiceCapabilities {
-    #[allow(dead_code)] #[serde(default)] pub description: String,
-    #[serde(rename = "mimeTypes", default)] pub mime_types: Vec<String>,
-    #[serde(rename = "queryParameters", default)] pub query_parameters: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub description: String,
+    #[serde(rename = "mimeTypes", default)]
+    pub mime_types: Vec<String>,
+    #[serde(rename = "queryParameters", default)]
+    pub query_parameters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResourceCapabilities {
-    #[serde(rename = "QIDO-RS")] pub qido_rs: Option<ServiceCapabilities>,
-    #[serde(rename = "WADO-RS")] pub wado_rs: Option<ServiceCapabilities>,
-    #[serde(rename = "STOW-RS")] pub stow_rs: Option<ServiceCapabilities>,
-    #[serde(rename = "SEND-RS")] pub send_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "QIDO-RS")]
+    pub qido_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "WADO-RS")]
+    pub wado_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "STOW-RS")]
+    pub stow_rs: Option<ServiceCapabilities>,
+    #[serde(rename = "SEND-RS")]
+    pub send_rs: Option<ServiceCapabilities>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,14 +99,13 @@ impl DicomwebBackend {
             }
         }
         debug!("QIDO-RS GET {request_url}");
-        let resp = self
-            .client
-            .get(request_url.clone())
-            .send()
-            .map_err(|e| {
-                error!("QIDO-RS request failed for {request_url}: {e}");
-                BackendError(format!("DICOMweb request failed for {url}: {e}{}", https_mismatch_hint(&url, &e)))
-            })?;
+        let resp = self.client.get(request_url.clone()).send().map_err(|e| {
+            error!("QIDO-RS request failed for {request_url}: {e}");
+            BackendError(format!(
+                "DICOMweb request failed for {url}: {e}{}",
+                https_mismatch_hint(&url, &e)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -142,9 +149,10 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     // 2. Try a known health path.
     let health_url = format!("{base}/health");
     if let Ok(resp) = client.get(&health_url).send()
-        && resp.status().is_success() {
-            return Ok(format!("GET /health -> HTTP {}", resp.status().as_u16()));
-        }
+        && resp.status().is_success()
+    {
+        return Ok(format!("GET /health -> HTTP {}", resp.status().as_u16()));
+    }
 
     // 3. Fall back to HEAD on the base URL.
     match client.head(base).send() {
@@ -181,7 +189,11 @@ pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult,
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let body = resp.json::<CapabilitiesBody>().ok();
-    Ok(CapabilitiesResult { allow_header, body, status })
+    Ok(CapabilitiesResult {
+        allow_header,
+        body,
+        status,
+    })
 }
 
 impl DicomBackend for DicomwebBackend {
@@ -303,7 +315,10 @@ impl DicomBackend for DicomwebBackend {
         debug!("QIDO-RS query_series: study={study_instance_uid}");
         let suffix = format!("studies/{study_instance_uid}/series");
         let datasets = self.send_json_query(&suffix, &[])?;
-        info!("QIDO-RS query_series: {} series found for study={study_instance_uid}", datasets.len());
+        info!(
+            "QIDO-RS query_series: {} series found for study={study_instance_uid}",
+            datasets.len()
+        );
         Ok(datasets
             .into_iter()
             .map(|ds| Series {
@@ -326,7 +341,9 @@ impl DicomBackend for DicomwebBackend {
         series_instance_uid: &str,
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
-        debug!("QIDO-RS query_instances: study={study_instance_uid} series={series_instance_uid} modality={modality}");
+        debug!(
+            "QIDO-RS query_instances: study={study_instance_uid} series={series_instance_uid} modality={modality}"
+        );
         let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
         let mut fields: Vec<(&str, &str)> = Vec::new();
         if is_rtstruct(modality) {
@@ -369,7 +386,10 @@ impl DicomBackend for DicomwebBackend {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let datasets = self.send_json_query(&suffix, &params)?;
-        info!("QIDO-RS query_instances: {} instances found for series={series_instance_uid}", datasets.len());
+        info!(
+            "QIDO-RS query_instances: {} instances found for series={series_instance_uid}",
+            datasets.len()
+        );
         Ok(datasets
             .into_iter()
             .map(|ds| Instance {
@@ -389,7 +409,8 @@ impl DicomBackend for DicomwebBackend {
         _sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
         debug!("WADO-RS get_instance: sop={sop_instance_uid}");
-        let bytes = self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
+        let bytes =
+            self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
         OpenFileOptions::new()
             .read_preamble(ReadPreamble::Auto)
             .from_reader(std::io::Cursor::new(bytes))
@@ -419,8 +440,12 @@ impl DicomBackend for DicomwebBackend {
                 let sop_uid = inst.sop_instance_uid.clone();
                 let client = self.client.clone();
                 std::thread::spawn(move || -> Result<DefaultDicomObject, BackendError> {
-                    let backend = DicomwebBackend { base_url: (*base_url).clone(), client };
-                    backend.fetch_instance_bytes(&study_uid, &series_uid, &sop_uid)
+                    let backend = DicomwebBackend {
+                        base_url: (*base_url).clone(),
+                        client,
+                    };
+                    backend
+                        .fetch_instance_bytes(&study_uid, &series_uid, &sop_uid)
                         .and_then(|bytes| {
                             OpenFileOptions::new()
                                 .read_preamble(ReadPreamble::Auto)
@@ -435,7 +460,10 @@ impl DicomBackend for DicomwebBackend {
         let mut received = 0usize;
         for handle in handles {
             match handle.join() {
-                Ok(Ok(obj)) => { received += 1; on_instance(obj); }
+                Ok(Ok(obj)) => {
+                    received += 1;
+                    on_instance(obj);
+                }
                 Ok(Err(e)) => {
                     error!("WADO-RS instance fetch failed for series={series_instance_uid}: {e}");
                     return Err(e);
@@ -443,7 +471,9 @@ impl DicomBackend for DicomwebBackend {
                 Err(_) => return Err(BackendError("WADO-RS fetch thread panicked".to_owned())),
             }
         }
-        info!("WADO-RS get_series_objects: {received}/{total} instances fetched for series={series_instance_uid}");
+        info!(
+            "WADO-RS get_series_objects: {received}/{total} instances fetched for series={series_instance_uid}"
+        );
         Ok(())
     }
 
@@ -455,7 +485,11 @@ impl DicomBackend for DicomwebBackend {
     }
 
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
-        let sop = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
+        let sop = obj
+            .meta()
+            .media_storage_sop_instance_uid()
+            .trim()
+            .to_owned();
         info!("STOW-RS store_instance_object: sop={sop}");
         let mut file_bytes: Vec<u8> = Vec::new();
         obj.write_all(&mut file_bytes)
@@ -477,9 +511,8 @@ impl DicomwebBackend {
         body.extend_from_slice(&file_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let content_type = format!(
-            "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
-        );
+        let content_type =
+            format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
         let url = self.endpoint("studies");
         debug!("STOW-RS POST {} ({} bytes payload)", url, file_bytes.len());
         let resp = self
@@ -501,7 +534,10 @@ impl DicomwebBackend {
                 "STOW-RS failed for {url}: HTTP {status} {body_text}"
             )));
         }
-        info!("STOW-RS complete: HTTP {} for {url}", resp.status().as_u16());
+        info!(
+            "STOW-RS complete: HTTP {} for {url}",
+            resp.status().as_u16()
+        );
         Ok(())
     }
 
@@ -542,7 +578,10 @@ impl DicomwebBackend {
             .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?
             .to_vec();
 
-        debug!("WADO-RS received {} bytes for sop={sop_instance_uid}", bytes.len());
+        debug!(
+            "WADO-RS received {} bytes for sop={sop_instance_uid}",
+            bytes.len()
+        );
         if bytes.starts_with(b"--") {
             Ok(extract_first_multipart_body(&bytes).unwrap_or(bytes))
         } else {
@@ -557,12 +596,16 @@ impl DicomwebBackend {
 
 fn send_rs_url(base: &str, scope: &SendRsScope<'_>, tx_uid: &str) -> String {
     match scope {
-        SendRsScope::Studies =>
-            format!("{base}/studies/send-requests/{tx_uid}"),
-        SendRsScope::Series { study_uid } =>
-            format!("{base}/studies/{study_uid}/series/send-requests/{tx_uid}"),
-        SendRsScope::Instances { study_uid, series_uid } =>
-            format!("{base}/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}"),
+        SendRsScope::Studies => format!("{base}/studies/send-requests/{tx_uid}"),
+        SendRsScope::Series { study_uid } => {
+            format!("{base}/studies/{study_uid}/series/send-requests/{tx_uid}")
+        }
+        SendRsScope::Instances {
+            study_uid,
+            series_uid,
+        } => format!(
+            "{base}/studies/{study_uid}/series/{series_uid}/instances/send-requests/{tx_uid}"
+        ),
     }
 }
 
@@ -586,7 +629,8 @@ impl SendRsCapable for DicomwebBackend {
         }
         debug!("SEND-RS POST {req_url}");
 
-        let resp = self.client
+        let resp = self
+            .client
             .post(req_url.clone())
             .header("Accept", "application/dicom+json")
             .header("Content-Length", "0")
@@ -601,17 +645,23 @@ impl SendRsCapable for DicomwebBackend {
                     .get("Retry-After")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
-                let body = resp.json::<serde_json::Value>().unwrap_or(serde_json::Value::Null);
+                let body = resp
+                    .json::<serde_json::Value>()
+                    .unwrap_or(serde_json::Value::Null);
                 let mut result = parse_send_result(&body, http_status);
                 result.retry_after = retry_after;
                 info!("SEND-RS POST accepted: tx={tx_uid}");
                 Ok(result)
             }
-            409 => Err(BackendError("SEND-RS: duplicate transaction UID — retry with a new UID".to_owned())),
+            409 => Err(BackendError(
+                "SEND-RS: duplicate transaction UID — retry with a new UID".to_owned(),
+            )),
             _ => {
                 let body = resp.text().unwrap_or_default();
                 error!("SEND-RS POST HTTP {http_status} for {url_str}: {body}");
-                Err(BackendError(format!("SEND-RS POST failed: HTTP {http_status} {body}")))
+                Err(BackendError(format!(
+                    "SEND-RS POST failed: HTTP {http_status} {body}"
+                )))
             }
         }
     }
@@ -624,7 +674,8 @@ impl SendRsCapable for DicomwebBackend {
         let url_str = send_rs_url(&self.base_url, &scope, tx_uid);
         debug!("SEND-RS GET {url_str}");
 
-        let resp = self.client
+        let resp = self
+            .client
             .get(&url_str)
             .header("Accept", "application/dicom+json")
             .send()
@@ -638,17 +689,25 @@ impl SendRsCapable for DicomwebBackend {
                     .get("Retry-After")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
-                let body = resp.json::<serde_json::Value>().unwrap_or(serde_json::Value::Null);
+                let body = resp
+                    .json::<serde_json::Value>()
+                    .unwrap_or(serde_json::Value::Null);
                 let mut result = parse_send_result(&body, http_status);
                 result.retry_after = retry_after;
                 Ok(result)
             }
-            404 => Err(BackendError(format!("SEND-RS: transaction not found: {tx_uid}"))),
-            410 => Err(BackendError(format!("SEND-RS: transaction expired (410 Gone): {tx_uid}"))),
+            404 => Err(BackendError(format!(
+                "SEND-RS: transaction not found: {tx_uid}"
+            ))),
+            410 => Err(BackendError(format!(
+                "SEND-RS: transaction expired (410 Gone): {tx_uid}"
+            ))),
             _ => {
                 let body = resp.text().unwrap_or_default();
                 error!("SEND-RS GET HTTP {http_status} for {url_str}: {body}");
-                Err(BackendError(format!("SEND-RS GET failed: HTTP {http_status} {body}")))
+                Err(BackendError(format!(
+                    "SEND-RS GET failed: HTTP {http_status} {body}"
+                )))
             }
         }
     }

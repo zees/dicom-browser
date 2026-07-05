@@ -73,18 +73,20 @@ impl RtBundle {
         structure_set: Option<&RtStructInfo>,
     ) -> String {
         if let Some(p) = plan
-            && !p.plan_label.is_empty() {
-                return p.plan_label.clone();
-            }
+            && !p.plan_label.is_empty()
+        {
+            return p.plan_label.clone();
+        }
         for d in doses {
             if !d.dose_comment.is_empty() {
                 return d.dose_comment.clone();
             }
         }
         if let Some(s) = structure_set
-            && !s.ss_label.is_empty() {
-                return s.ss_label.clone();
-            }
+            && !s.ss_label.is_empty()
+        {
+            return s.ss_label.clone();
+        }
         "Unknown Bundle".to_owned()
     }
 }

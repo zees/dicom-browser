@@ -6,20 +6,20 @@
 //! on are shared with the dialog and live in `backend::trans_move`.
 
 use std::sync::{
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Sender},
-    Arc, Mutex,
 };
 use std::time::Duration;
 
 use dicom_object::open_file as dicom_open_file;
 
-use crate::backend::{
-    CMovePushScope, DicomBackend, Instance, Series, new_transaction_uid, SendRsScope, SendRsStatus,
-};
 use crate::backend::trans_move::{
-    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveSeries, TransMoveSource,
-    TransMoveSpec, TransMoveTransport, TransMoveUpdate,
+    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveSeries,
+    TransMoveSource, TransMoveSpec, TransMoveTransport, TransMoveUpdate,
+};
+use crate::backend::{
+    CMovePushScope, DicomBackend, Instance, SendRsScope, SendRsStatus, Series, new_transaction_uid,
 };
 
 /// Spawn the trans-move worker on a new thread.
@@ -34,7 +34,15 @@ pub fn spawn_trans_move_worker(
 ) {
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_trans_move(source, target, spec, transport, cancel, tx.clone(), ctx.clone());
+            run_trans_move(
+                source,
+                target,
+                spec,
+                transport,
+                cancel,
+                tx.clone(),
+                ctx.clone(),
+            );
         }));
         if let Err(e) = result {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
@@ -44,8 +52,14 @@ pub fn spawn_trans_move_worker(
             } else {
                 "unknown panic".to_owned()
             };
-            let _ = tx.send(TransMoveUpdate::Log { message: format!("Internal error (panic): {msg}"), is_error: true });
-            let _ = tx.send(TransMoveUpdate::Done { total_done: 0, total_errors: 1 });
+            let _ = tx.send(TransMoveUpdate::Log {
+                message: format!("Internal error (panic): {msg}"),
+                is_error: true,
+            });
+            let _ = tx.send(TransMoveUpdate::Done {
+                total_done: 0,
+                total_errors: 1,
+            });
             ctx.request_repaint();
         }
     });
@@ -61,16 +75,14 @@ fn run_trans_move(
     ctx: egui::Context,
 ) {
     match transport {
-        TransMoveTransport::Direct => {
-            match source {
-                TransMoveSource::Backend(src) => {
-                    run_backend_trans_move(src, target.unwrap(), spec, cancel, tx, ctx);
-                }
-                TransMoveSource::LocalFiles(series_list) => {
-                    run_local_send(target.unwrap(), series_list, cancel, tx, ctx);
-                }
+        TransMoveTransport::Direct => match source {
+            TransMoveSource::Backend(src) => {
+                run_backend_trans_move(src, target.unwrap(), spec, cancel, tx, ctx);
             }
-        }
+            TransMoveSource::LocalFiles(series_list) => {
+                run_local_send(target.unwrap(), series_list, cancel, tx, ctx);
+            }
+        },
         TransMoveTransport::CMovePush { destination_aet } => {
             if let TransMoveSource::Backend(src) = source {
                 run_cmove_push(src, spec, destination_aet, cancel, tx, ctx);
@@ -97,9 +109,8 @@ fn transfer_instance_from_backend(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let delays_ms: &[u64] = &[
-        500, 1_000, 2_000, 4_000, 4_000, 4_000,
-        4_000, 4_000, 4_000, 4_000, 4_000, 4_000,
-        4_000, 4_000, 4_000,
+        500, 1_000, 2_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000,
+        4_000, 4_000,
     ];
     let mut last_err = String::new();
     for (attempt, &wait_ms) in std::iter::once(&0u64).chain(delays_ms.iter()).enumerate() {
@@ -109,9 +120,12 @@ fn transfer_instance_from_backend(
             }
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
-        match source.get_instance_object(study_uid, series_uid, &inst.sop_uid, &inst.sop_class_uid) {
+        match source.get_instance_object(study_uid, series_uid, &inst.sop_uid, &inst.sop_class_uid)
+        {
             Ok(obj) => {
-                return target.store_instance_object(&obj).map_err(|e| format!("store: {e}"));
+                return target
+                    .store_instance_object(&obj)
+                    .map_err(|e| format!("store: {e}"));
             }
             Err(e) => {
                 last_err = e.to_string();
@@ -128,9 +142,11 @@ fn transfer_local_instance(
     target: &dyn DicomBackend,
     inst: &LocalTransMoveInstance,
 ) -> Result<(), String> {
-    let obj = dicom_open_file(&inst.path)
-        .map_err(|e| format!("open {}: {e}", inst.path.display()))?;
-    target.store_instance_object(&obj).map_err(|e| format!("store: {e}"))
+    let obj =
+        dicom_open_file(&inst.path).map_err(|e| format!("open {}: {e}", inst.path.display()))?;
+    target
+        .store_instance_object(&obj)
+        .map_err(|e| format!("store: {e}"))
 }
 
 fn run_backend_trans_move(
@@ -145,7 +161,9 @@ fn run_backend_trans_move(
     let mut total_errors = 0usize;
 
     'studies: for study in &spec.studies {
-        if cancel.load(Ordering::Relaxed) { break 'studies; }
+        if cancel.load(Ordering::Relaxed) {
+            break 'studies;
+        }
 
         let series_list: Vec<TransMoveSeries> = if study.series.is_empty() {
             match source.query_series(&study.study_uid) {
@@ -165,14 +183,19 @@ fn run_backend_trans_move(
         };
 
         for series in &series_list {
-            if cancel.load(Ordering::Relaxed) { break 'studies; }
+            if cancel.load(Ordering::Relaxed) {
+                break 'studies;
+            }
 
             let instances: Vec<TransMoveInstance> = if series.instances.is_empty() {
                 match source.query_instances(&study.study_uid, &series.series_uid, "") {
                     Ok(vec) => vec.into_iter().map(instance_to_spec).collect(),
                     Err(e) => {
                         let _ = tx.send(TransMoveUpdate::Log {
-                            message: format!("Error querying instances for series {}: {e}", series.series_uid),
+                            message: format!(
+                                "Error querying instances for series {}: {e}",
+                                series.series_uid
+                            ),
                             is_error: true,
                         });
                         ctx.request_repaint();
@@ -191,7 +214,10 @@ fn run_backend_trans_move(
             });
             ctx.request_repaint();
 
-            struct InstResult { number: String, error: Option<String> }
+            struct InstResult {
+                number: String,
+                error: Option<String>,
+            }
 
             let workers = 8usize.min(total_in_series.max(1));
             let (inst_tx, inst_rx) = mpsc::channel::<TransMoveInstance>();
@@ -206,17 +232,31 @@ fn run_backend_trans_move(
                 let study_uid = study.study_uid.clone();
                 let series_uid = series.series_uid.clone();
                 let cancel = Arc::clone(&cancel);
-                std::thread::spawn(move || loop {
-                    let inst = { inst_rx.lock().unwrap().recv() };
-                    let inst = match inst { Ok(i) => i, Err(_) => return };
-                    let error = if cancel.load(Ordering::Relaxed) {
-                        Some("cancelled".to_owned())
-                    } else {
-                        transfer_instance_from_backend(
-                            &*source, &*target, &study_uid, &series_uid, &inst, &cancel,
-                        ).err()
-                    };
-                    let _ = res_tx.send(InstResult { number: inst.instance_number, error });
+                std::thread::spawn(move || {
+                    loop {
+                        let inst = { inst_rx.lock().unwrap().recv() };
+                        let inst = match inst {
+                            Ok(i) => i,
+                            Err(_) => return,
+                        };
+                        let error = if cancel.load(Ordering::Relaxed) {
+                            Some("cancelled".to_owned())
+                        } else {
+                            transfer_instance_from_backend(
+                                &*source,
+                                &*target,
+                                &study_uid,
+                                &series_uid,
+                                &inst,
+                                &cancel,
+                            )
+                            .err()
+                        };
+                        let _ = res_tx.send(InstResult {
+                            number: inst.instance_number,
+                            error,
+                        });
+                    }
                 });
             }
             drop(res_tx);
@@ -231,7 +271,11 @@ fn run_backend_trans_move(
             for res in res_rx {
                 done_in_series += 1;
                 let is_error = res.error.is_some();
-                if is_error { total_errors += 1; } else { total_done += 1; }
+                if is_error {
+                    total_errors += 1;
+                } else {
+                    total_done += 1;
+                }
                 let _ = tx.send(TransMoveUpdate::InstanceDone {
                     number: res.number,
                     done_in_series,
@@ -242,11 +286,16 @@ fn run_backend_trans_move(
                 ctx.request_repaint();
             }
 
-            if cancel.load(Ordering::Relaxed) { break 'studies; }
+            if cancel.load(Ordering::Relaxed) {
+                break 'studies;
+            }
         }
     }
 
-    let _ = tx.send(TransMoveUpdate::Done { total_done, total_errors });
+    let _ = tx.send(TransMoveUpdate::Done {
+        total_done,
+        total_errors,
+    });
     ctx.request_repaint();
 }
 
@@ -261,7 +310,9 @@ fn run_local_send(
     let mut total_errors = 0usize;
 
     for series in &series_list {
-        if cancel.load(Ordering::Relaxed) { break; }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
 
         let total_in_series = series.instances.len();
         let _ = tx.send(TransMoveUpdate::SeriesStart {
@@ -271,11 +322,17 @@ fn run_local_send(
         ctx.request_repaint();
 
         for (index, inst) in series.instances.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) { break; }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
 
             let error = transfer_local_instance(&*target, inst).err();
             let is_error = error.is_some();
-            if is_error { total_errors += 1; } else { total_done += 1; }
+            if is_error {
+                total_errors += 1;
+            } else {
+                total_done += 1;
+            }
 
             let _ = tx.send(TransMoveUpdate::InstanceDone {
                 number: inst.instance_number.clone(),
@@ -288,7 +345,10 @@ fn run_local_send(
         }
     }
 
-    let _ = tx.send(TransMoveUpdate::Done { total_done, total_errors });
+    let _ = tx.send(TransMoveUpdate::Done {
+        total_done,
+        total_errors,
+    });
     ctx.request_repaint();
 }
 
@@ -304,20 +364,26 @@ fn run_cmove_push(
     tx: Sender<TransMoveUpdate>,
     ctx: egui::Context,
 ) {
-    let capable = source.as_cmove_push_capable()
+    let capable = source
+        .as_cmove_push_capable()
         .expect("C-MOVE Push dispatched but source is not CMovePushCapable");
     let mut total_done = 0usize;
     let mut total_errors = 0usize;
 
     'studies: for study in &spec.studies {
-        if cancel.load(Ordering::Relaxed) { break 'studies; }
+        if cancel.load(Ordering::Relaxed) {
+            break 'studies;
+        }
 
         let series_list: Vec<TransMoveSeries> = if study.series.is_empty() {
             match source.query_series(&study.study_uid) {
                 Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
                 Err(e) => {
                     let _ = tx.send(TransMoveUpdate::Log {
-                        message: format!("C-MOVE Push: error querying series for {}: {e}", study.study_uid),
+                        message: format!(
+                            "C-MOVE Push: error querying series for {}: {e}",
+                            study.study_uid
+                        ),
                         is_error: true,
                     });
                     ctx.request_repaint();
@@ -330,12 +396,14 @@ fn run_cmove_push(
         };
 
         for series in &series_list {
-            if cancel.load(Ordering::Relaxed) { break 'studies; }
+            if cancel.load(Ordering::Relaxed) {
+                break 'studies;
+            }
 
             let scope = CMovePushScope {
-                study_uid:  study.study_uid.clone(),
+                study_uid: study.study_uid.clone(),
                 series_uid: Some(series.series_uid.clone()),
-                sop_uid:    None,
+                sop_uid: None,
             };
             let label = series.series_label.clone();
             let _ = tx.send(TransMoveUpdate::Log {
@@ -349,16 +417,18 @@ fn run_cmove_push(
             let label2 = label.clone();
             let result = capable.cmove_push(&scope, &destination_aet, &mut |p| {
                 let _ = tx2.send(TransMoveUpdate::ServerPushProgress {
-                    label:     label2.clone(),
+                    label: label2.clone(),
                     completed: p.completed,
-                    failed:    p.failed,
-                    warning:   p.warning,
+                    failed: p.failed,
+                    warning: p.warning,
                     remaining: p.remaining,
                 });
                 ctx2.request_repaint();
             });
             match result {
-                Ok(()) => { total_done += 1; }
+                Ok(()) => {
+                    total_done += 1;
+                }
                 Err(e) => {
                     total_errors += 1;
                     let _ = tx.send(TransMoveUpdate::Log {
@@ -371,7 +441,10 @@ fn run_cmove_push(
         }
     }
 
-    let _ = tx.send(TransMoveUpdate::Done { total_done, total_errors });
+    let _ = tx.send(TransMoveUpdate::Done {
+        total_done,
+        total_errors,
+    });
     ctx.request_repaint();
 }
 
@@ -387,13 +460,16 @@ fn run_send_rs_push(
     tx: Sender<TransMoveUpdate>,
     ctx: egui::Context,
 ) {
-    let capable = source.as_send_rs_capable()
+    let capable = source
+        .as_send_rs_capable()
         .expect("SEND-RS Push dispatched but source is not SendRsCapable");
     let mut total_done = 0usize;
     let mut total_errors = 0usize;
 
     'studies: for study in &spec.studies {
-        if cancel.load(Ordering::Relaxed) { break 'studies; }
+        if cancel.load(Ordering::Relaxed) {
+            break 'studies;
+        }
 
         // Determine scope variant as owned strings, reconstructed fresh each time needed.
         // Single-series, single-instance → Instances scope; single-series → Series scope; else Studies.
@@ -407,12 +483,14 @@ fn run_send_rs_push(
 
         let make_scope = || -> SendRsScope<'_> {
             match (&scope_series_uid, is_single_instance) {
-                (Some(series_uid), true) =>
-                    SendRsScope::Instances { study_uid: &study_uid_owned, series_uid },
-                (Some(_), false) =>
-                    SendRsScope::Series { study_uid: &study_uid_owned },
-                (None, _) =>
-                    SendRsScope::Studies,
+                (Some(series_uid), true) => SendRsScope::Instances {
+                    study_uid: &study_uid_owned,
+                    series_uid,
+                },
+                (Some(_), false) => SendRsScope::Series {
+                    study_uid: &study_uid_owned,
+                },
+                (None, _) => SendRsScope::Studies,
             }
         };
 
@@ -448,17 +526,20 @@ fn run_send_rs_push(
 
         // Emit initial progress.
         let _ = tx.send(TransMoveUpdate::ServerPushProgress {
-            label:     label.clone(),
+            label: label.clone(),
             completed: initial.completed,
-            failed:    initial.failed,
-            warning:   initial.warning,
+            failed: initial.failed,
+            warning: initial.warning,
             remaining: initial.remaining,
         });
         ctx.request_repaint();
 
         // Check if already terminal.
         if !matches!(initial.status, SendRsStatus::Pending) {
-            if matches!(initial.status, SendRsStatus::Success | SendRsStatus::Warning) {
+            if matches!(
+                initial.status,
+                SendRsStatus::Success | SendRsStatus::Warning
+            ) {
                 total_done += 1;
             } else {
                 total_errors += 1;
@@ -470,11 +551,15 @@ fn run_send_rs_push(
 
         // Polling loop.
         loop {
-            if cancel.load(Ordering::Relaxed) { break; }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
 
             std::thread::sleep(Duration::from_secs(poll_secs));
 
-            if cancel.load(Ordering::Relaxed) { break; }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
 
             let poll_result = capable.get_send_result(make_scope(), &tx_uid);
             match poll_result {
@@ -489,26 +574,38 @@ fn run_send_rs_push(
                 }
                 Ok(r) => {
                     let _ = tx.send(TransMoveUpdate::ServerPushProgress {
-                        label:     label.clone(),
+                        label: label.clone(),
                         completed: r.completed,
-                        failed:    r.failed,
-                        warning:   r.warning,
+                        failed: r.failed,
+                        warning: r.warning,
                         remaining: r.remaining,
                     });
                     ctx.request_repaint();
 
                     match r.status {
                         SendRsStatus::Pending => continue,
-                        SendRsStatus::Success => { total_done += 1; break; }
-                        SendRsStatus::Warning => { total_done += 1; break; }
-                        SendRsStatus::Failure => { total_errors += 1; break; }
+                        SendRsStatus::Success => {
+                            total_done += 1;
+                            break;
+                        }
+                        SendRsStatus::Warning => {
+                            total_done += 1;
+                            break;
+                        }
+                        SendRsStatus::Failure => {
+                            total_errors += 1;
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    let _ = tx.send(TransMoveUpdate::Done { total_done, total_errors });
+    let _ = tx.send(TransMoveUpdate::Done {
+        total_done,
+        total_errors,
+    });
     ctx.request_repaint();
 }
 
@@ -520,9 +617,16 @@ fn series_to_spec(s: Series) -> TransMoveSeries {
     let label = if s.series_description.is_empty() {
         format!("[{}] #{}", s.modality, s.series_number)
     } else {
-        format!("[{}] {} – {}", s.modality, s.series_number, s.series_description)
+        format!(
+            "[{}] {} – {}",
+            s.modality, s.series_number, s.series_description
+        )
     };
-    TransMoveSeries { series_uid: s.series_instance_uid, series_label: label, instances: Vec::new() }
+    TransMoveSeries {
+        series_uid: s.series_instance_uid,
+        series_label: label,
+        instances: Vec::new(),
+    }
 }
 
 fn instance_to_spec(i: Instance) -> TransMoveInstance {

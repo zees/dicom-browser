@@ -7,17 +7,26 @@ impl DicomBrowserApp {
             return true;
         }
 
-        let resolved = crate::backend::resolve_address(&self.address_bar.current, &self.address_bar.history);
+        let resolved =
+            crate::backend::resolve_address(&self.address_bar.current, &self.address_bar.history);
         let likely_cert_problem = crate::backend::tls::looks_like_certificate_error(error);
         let likely_tls_problem = crate::backend::tls::looks_like_tls_handshake_error(error);
 
         let should_probe = match &resolved.connection {
             crate::config::Connection::DicomWeb(cfg) => {
-                let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+                let is_https = cfg
+                    .address
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("https://");
                 is_https || likely_cert_problem || likely_tls_problem
             }
             crate::config::Connection::Fhir(cfg) => {
-                let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+                let is_https = cfg
+                    .address
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("https://");
                 is_https || likely_cert_problem || likely_tls_problem
             }
             crate::config::Connection::Dimse(cfg) => {
@@ -42,7 +51,11 @@ impl DicomBrowserApp {
                 crate::backend::tls::diagnose_https_certificate(&cfg.address).ok()
             }
             crate::config::Connection::Dimse(cfg) => {
-                crate::backend::tls::diagnose_dimse_certificate(&cfg.address, cfg.tls_server_name.as_deref()).ok()
+                crate::backend::tls::diagnose_dimse_certificate(
+                    &cfg.address,
+                    cfg.tls_server_name.as_deref(),
+                )
+                .ok()
             }
             crate::config::Connection::FileSystem(_) => None,
         };
@@ -52,7 +65,9 @@ impl DicomBrowserApp {
                 diagnostics: diag,
                 error: error.to_owned(),
             });
-            self.status = "TLS certificate validation failed. Review certificate details before trusting.".to_owned();
+            self.status =
+                "TLS certificate validation failed. Review certificate details before trusting."
+                    .to_owned();
             true
         } else {
             false
@@ -81,24 +96,37 @@ impl DicomBrowserApp {
             },
         );
 
-        if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust) {
-            let current_conn = self.address_bar.history
+        if matches!(
+            action,
+            crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust
+        ) {
+            let current_conn = self
+                .address_bar
+                .history
                 .iter()
                 .find(|c| c.address() == self.address_bar.current)
                 .cloned()
-                .unwrap_or_else(|| crate::backend::default_connection_for_address(&self.address_bar.current));
+                .unwrap_or_else(|| {
+                    crate::backend::default_connection_for_address(&self.address_bar.current)
+                });
 
             let result = crate::backend::tls::apply_cert_trust(current_conn, &prompt.diagnostics);
 
-            if let Some(entry) = self.address_bar.history.iter_mut().find(|c| c.address() == self.address_bar.current) {
+            if let Some(entry) = self
+                .address_bar
+                .history
+                .iter_mut()
+                .find(|c| c.address() == self.address_bar.current)
+            {
                 *entry = result.connection.clone();
             }
             if result.address_rewritten
                 && let crate::config::Connection::DicomWeb(cfg) = &result.connection
-                    && self.address_bar.current.starts_with("https://") {
-                        self.address_bar.current = cfg.address.clone();
-                        self.address_bar.editing = cfg.address.clone();
-                    }
+                && self.address_bar.current.starts_with("https://")
+            {
+                self.address_bar.current = cfg.address.clone();
+                self.address_bar.editing = cfg.address.clone();
+            }
 
             self.persist_address_history();
             self.status = result.status_message("Reconnecting...");
@@ -106,7 +134,10 @@ impl DicomBrowserApp {
             if result.can_proceed() {
                 self.connect_to_address();
             }
-        } else if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel) {
+        } else if matches!(
+            action,
+            crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel
+        ) {
             self.tls_cert_prompt = None;
             self.status = "Certificate trust was cancelled".to_owned();
         }

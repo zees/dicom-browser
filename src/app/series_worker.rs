@@ -1,16 +1,15 @@
 use log::error;
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self};
+use std::sync::{Arc, Mutex};
 
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::DicomBackend;
-use crate::model::{compute_auto_window, RawFrame};
+use crate::model::{RawFrame, compute_auto_window};
 
 use super::types::TaskResult;
-
 
 pub(super) struct InstanceResult {
     pub instance_number: i32,
@@ -31,11 +30,14 @@ pub(super) struct InstanceResult {
 
 /// Decode all frames from an in-memory DICOM object.
 pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
-
-    if obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
+    if obj
+        .element_opt(Tag(0x7FE0, 0x0010))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err("This series has no pixel data.".to_owned());
     }
-
 
     let instance_number = obj
         .element_opt(Tag(0x0020, 0x0013))
@@ -163,12 +165,12 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .and_then(|e| e.strings().ok())
         .and_then(|v| {
             Some([
-                v.first()? .trim().parse::<f32>().ok()?,
-                v.get(1)?  .trim().parse::<f32>().ok()?,
-                v.get(2)?  .trim().parse::<f32>().ok()?,
-                v.get(3)?  .trim().parse::<f32>().ok()?,
-                v.get(4)?  .trim().parse::<f32>().ok()?,
-                v.get(5)?  .trim().parse::<f32>().ok()?,
+                v.first()?.trim().parse::<f32>().ok()?,
+                v.get(1)?.trim().parse::<f32>().ok()?,
+                v.get(2)?.trim().parse::<f32>().ok()?,
+                v.get(3)?.trim().parse::<f32>().ok()?,
+                v.get(4)?.trim().parse::<f32>().ok()?,
+                v.get(5)?.trim().parse::<f32>().ok()?,
             ])
         });
 
@@ -264,32 +266,32 @@ pub(super) fn decode_series_frames(
     for _ in 0..workers {
         let obj_rx_r = Arc::clone(&obj_rx);
         let result_tx_r = result_tx.clone();
-        std::thread::spawn(move || loop {
-            let obj = {
-                let guard = obj_rx_r.lock().unwrap();
-                guard.recv()
-            };
-            match obj {
-                Ok(o) => {
-                    let _ = result_tx_r.send(decode_instance(o));
+        std::thread::spawn(move || {
+            loop {
+                let obj = {
+                    let guard = obj_rx_r.lock().unwrap();
+                    guard.recv()
+                };
+                match obj {
+                    Ok(o) => {
+                        let _ = result_tx_r.send(decode_instance(o));
+                    }
+                    Err(_) => return,
                 }
-                Err(_) => return,
             }
         });
     }
     drop(result_tx);
 
     // ── Spawn retrieval thread ───────────────────────────────────────────────
-    let study_uid_for_ref  = study_uid.clone();
+    let study_uid_for_ref = study_uid.clone();
     let series_uid_for_ref = series_uid.clone();
     {
         let backend_r = Arc::clone(&backend);
         std::thread::spawn(move || {
-            if let Err(e) =
-                backend_r.get_series_objects(&study_uid, &series_uid, &mut |obj| {
-                    let _ = obj_tx.send(obj);
-                })
-            {
+            if let Err(e) = backend_r.get_series_objects(&study_uid, &series_uid, &mut |obj| {
+                let _ = obj_tx.send(obj);
+            }) {
                 error!("Series retrieval error: {e}");
             }
         });
@@ -305,7 +307,16 @@ pub(super) fn decode_series_frames(
 
     for result in result_rx {
         match result {
-            Ok(InstanceResult { instance_number, frames, window, spacing_mm, iop, modality, sop_uid, sop_class_uid }) => {
+            Ok(InstanceResult {
+                instance_number,
+                frames,
+                window,
+                spacing_mm,
+                iop,
+                modality,
+                sop_uid,
+                sop_class_uid,
+            }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_idx,
@@ -319,11 +330,11 @@ pub(super) fn decode_series_frames(
                 if !native_ref_sent && !sop_uid.is_empty() {
                     let _ = tx.send(TaskResult::SeriesViewerNativeRef {
                         tab_idx,
-                        study_uid:     study_uid_for_ref.clone(),
-                        series_uid:    series_uid_for_ref.clone(),
-                        sop_uid:       sop_uid.clone(),
+                        study_uid: study_uid_for_ref.clone(),
+                        series_uid: series_uid_for_ref.clone(),
+                        sop_uid: sop_uid.clone(),
                         sop_class_uid: sop_class_uid.clone(),
-                        modality:      modality.clone().unwrap_or_default(),
+                        modality: modality.clone().unwrap_or_default(),
                     });
                     native_ref_sent = true;
                 }
@@ -339,7 +350,10 @@ pub(super) fn decode_series_frames(
                     }
                     if !spacing_sent {
                         if let Some(s) = spacing_mm {
-                            let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm: s });
+                            let _ = tx.send(TaskResult::SeriesViewerSpacing {
+                                tab_idx,
+                                spacing_mm: s,
+                            });
                         }
                         spacing_sent = true;
                     }
@@ -369,7 +383,10 @@ pub(super) fn decode_series_frames(
                 ctx.request_repaint();
             }
             Err(err) => {
-                let _ = tx.send(TaskResult::SeriesViewerError { tab_idx, error: err });
+                let _ = tx.send(TaskResult::SeriesViewerError {
+                    tab_idx,
+                    error: err,
+                });
                 ctx.request_repaint();
                 return;
             }
@@ -377,7 +394,10 @@ pub(super) fn decode_series_frames(
     }
 
     // Now the actual frame count is known.
-    let _ = tx.send(TaskResult::SeriesViewerTotal { tab_idx, total: retrieved });
+    let _ = tx.send(TaskResult::SeriesViewerTotal {
+        tab_idx,
+        total: retrieved,
+    });
     let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
     ctx.request_repaint();
 }

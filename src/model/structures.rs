@@ -36,9 +36,9 @@ pub struct ContourSamplingMetadata {
 /// 2-D polyline using egui's painter API.
 #[derive(Clone)]
 pub struct RtStructure {
-    pub name:    String,
+    pub name: String,
     pub interpreted_type: String,
-    pub color:   Color32,
+    pub color: Color32,
     pub visible: bool,
     /// Canonical base sampling geometry for this ROI, derived either from
     /// referenced images or from embedded Source Pixel Planes metadata.
@@ -104,7 +104,9 @@ fn plane_intersection<'a>(
     let mut result = Vec::new();
 
     for contour in contours {
-        if contour.len() < 2 { continue; }
+        if contour.len() < 2 {
+            continue;
+        }
 
         // Collect crossing points by iterating over each edge.
         let mut pts: Vec<[f32; 2]> = Vec::new();

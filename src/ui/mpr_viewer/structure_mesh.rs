@@ -104,8 +104,12 @@ fn build_sdf(
     for r in resolved {
         for p in &r.points_mm {
             for i in 0..3 {
-                if p[i] < min[i] { min[i] = p[i]; }
-                if p[i] > max[i] { max[i] = p[i]; }
+                if p[i] < min[i] {
+                    min[i] = p[i];
+                }
+                if p[i] > max[i] {
+                    max[i] = p[i];
+                }
             }
         }
     }
@@ -148,7 +152,9 @@ fn build_sdf(
     // Each (z_mm, list-of-polygons) tuple is one contour plane.
     let mut planes: Vec<(f32, Vec<&[[f32; 3]]>)> = Vec::new();
     for r in resolved {
-        if r.points_mm.len() < 3 { continue; }
+        if r.points_mm.len() < 3 {
+            continue;
+        }
         let z_mm = r.points_mm[0][2];
         let mut inserted = false;
         for (existing_z, polys) in planes.iter_mut() {
@@ -176,11 +182,13 @@ fn build_sdf(
     // ── 5. Stack the 2D slices into a 3D SDF, linearly interpolating in z ──
     let mut data = vec![0.0f32; nx * ny * nz];
     let cap_distance = margin * 0.5; // beyond this many mm past the end plane
-                                     // the SDF tapers to clearly outside.
-    data.par_chunks_mut(nx * ny).enumerate().for_each(|(k, slice)| {
-        let z = origin[2] + k as f32 * spacing[2];
-        fill_slice_from_stack(slice, z, &planes, &plane_slices, cap_distance);
-    });
+    // the SDF tapers to clearly outside.
+    data.par_chunks_mut(nx * ny)
+        .enumerate()
+        .for_each(|(k, slice)| {
+            let z = origin[2] + k as f32 * spacing[2];
+            fill_slice_from_stack(slice, z, &planes, &plane_slices, cap_distance);
+        });
 
     // ── 6. Optional one-pass 3D box blur for in-plane smoothing ─────────────
     if spacing[0] > 1.0 || spacing[1] > 1.0 || spacing[2] > 1.0 {
@@ -210,21 +218,20 @@ fn build_2d_sdf_slice(
         .collect();
 
     let mut slice = vec![f32::INFINITY; nx * ny];
-    slice
-        .par_chunks_mut(nx)
-        .enumerate()
-        .for_each(|(j, row)| {
-            let y_mm = origin[1] + j as f32 * spacing[1];
-            for (i, cell) in row.iter_mut().enumerate() {
-                let x_mm = origin[0] + i as f32 * spacing[0];
-                let mut best = f32::INFINITY;
-                for poly in &polys_xy {
-                    let d = signed_distance_to_polygon(x_mm, y_mm, poly);
-                    if d < best { best = d; }
+    slice.par_chunks_mut(nx).enumerate().for_each(|(j, row)| {
+        let y_mm = origin[1] + j as f32 * spacing[1];
+        for (i, cell) in row.iter_mut().enumerate() {
+            let x_mm = origin[0] + i as f32 * spacing[0];
+            let mut best = f32::INFINITY;
+            for poly in &polys_xy {
+                let d = signed_distance_to_polygon(x_mm, y_mm, poly);
+                if d < best {
+                    best = d;
                 }
-                *cell = best;
             }
-        });
+            *cell = best;
+        }
+    });
     slice
 }
 
@@ -246,7 +253,9 @@ fn signed_distance_to_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> f32 {
         if (ay > py) != (by > py) {
             let denom = (by - ay).abs().max(1e-6);
             let x_int = (bx - ax) * (py - ay) / denom + ax;
-            if px < x_int { inside = !inside; }
+            if px < x_int {
+                inside = !inside;
+            }
         }
 
         // Squared distance to segment (a, b).
@@ -255,13 +264,17 @@ fn signed_distance_to_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> f32 {
         let l2 = dx * dx + dy * dy;
         let t = if l2 > 1e-12 {
             (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0)
-        } else { 0.0 };
+        } else {
+            0.0
+        };
         let qx = ax + t * dx;
         let qy = ay + t * dy;
         let dxp = px - qx;
         let dyp = py - qy;
         let d2 = dxp * dxp + dyp * dyp;
-        if d2 < min_d2 { min_d2 = d2; }
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
 
         j = i;
     }
@@ -308,7 +321,9 @@ fn fill_slice_from_stack(
     // Locate the interval [k, k+1] bracketing z_mm, then linearly interpolate
     // the two bracketing 2D SDFs.
     let mut k = 0;
-    while k + 1 < n && planes[k + 1].0 < z_mm { k += 1; }
+    while k + 1 < n && planes[k + 1].0 < z_mm {
+        k += 1;
+    }
     let z_a = planes[k].0;
     let z_b = planes[k + 1].0;
     let t = ((z_mm - z_a) / (z_b - z_a)).clamp(0.0, 1.0);
@@ -330,24 +345,26 @@ fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
         let kc = k.clamp(0, nz as isize - 1) as usize;
         input[kc * nx * ny + jc * nx + ic]
     };
-    out.par_chunks_mut(nx * ny).enumerate().for_each(|(k, slice)| {
-        let k_i = k as isize;
-        for j in 0..ny {
-            let j_i = j as isize;
-            for i in 0..nx {
-                let i_i = i as isize;
-                let mut sum = 0.0f32;
-                for dk in -1..=1 {
-                    for dj in -1..=1 {
-                        for di in -1..=1 {
-                            sum += at(i_i + di, j_i + dj, k_i + dk);
+    out.par_chunks_mut(nx * ny)
+        .enumerate()
+        .for_each(|(k, slice)| {
+            let k_i = k as isize;
+            for j in 0..ny {
+                let j_i = j as isize;
+                for i in 0..nx {
+                    let i_i = i as isize;
+                    let mut sum = 0.0f32;
+                    for dk in -1..=1 {
+                        for dj in -1..=1 {
+                            for di in -1..=1 {
+                                sum += at(i_i + di, j_i + dj, k_i + dk);
+                            }
                         }
                     }
+                    slice[j * nx + i] = sum * (1.0 / 27.0);
                 }
-                slice[j * nx + i] = sum * (1.0 / 27.0);
             }
-        }
-    });
+        });
     out
 }
 
@@ -470,7 +487,9 @@ fn emit_tet_triangles(
     let inside_corner = (0..4).find(|&i| s[i] < 0.0).unwrap_or(0);
     let inside_pos = p[inside_corner];
 
-    let push_oriented = |a: [f32; 3], b: [f32; 3], c: [f32; 3],
+    let push_oriented = |a: [f32; 3],
+                         b: [f32; 3],
+                         c: [f32; 3],
                          v: &mut Vec<[f32; 3]>,
                          tlist: &mut Vec<[u32; 3]>| {
         // Triangle normal vs. direction from inside-corner to triangle centroid.
@@ -582,7 +601,10 @@ struct BvhBuild {
 
 fn build_bvh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> TriangleBvh {
     if triangles.is_empty() {
-        return TriangleBvh { nodes: Vec::new(), tri_indices: Vec::new() };
+        return TriangleBvh {
+            nodes: Vec::new(),
+            tri_indices: Vec::new(),
+        };
     }
 
     let items: Vec<BvhTri> = triangles
@@ -607,7 +629,12 @@ fn build_bvh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> TriangleBvh {
                 (aabb_min[1] + aabb_max[1]) * 0.5,
                 (aabb_min[2] + aabb_max[2]) * 0.5,
             ];
-            BvhTri { aabb_min, aabb_max, centroid, tri_index: i as u32 }
+            BvhTri {
+                aabb_min,
+                aabb_max,
+                centroid,
+                tri_index: i as u32,
+            }
         })
         .collect();
 
@@ -615,7 +642,10 @@ fn build_bvh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> TriangleBvh {
     let mut items_mut = items;
     bvh_recurse(&mut build, &mut items_mut);
 
-    TriangleBvh { nodes: build.nodes, tri_indices: build.tri_indices }
+    TriangleBvh {
+        nodes: build.nodes,
+        tri_indices: build.tri_indices,
+    }
 }
 
 fn bvh_recurse(build: &mut BvhBuild, items: &mut [BvhTri]) -> i32 {
@@ -624,13 +654,22 @@ fn bvh_recurse(build: &mut BvhBuild, items: &mut [BvhTri]) -> i32 {
     let mut aabb_max = [f32::NEG_INFINITY; 3];
     for it in items.iter() {
         for ax in 0..3 {
-            if it.aabb_min[ax] < aabb_min[ax] { aabb_min[ax] = it.aabb_min[ax]; }
-            if it.aabb_max[ax] > aabb_max[ax] { aabb_max[ax] = it.aabb_max[ax]; }
+            if it.aabb_min[ax] < aabb_min[ax] {
+                aabb_min[ax] = it.aabb_min[ax];
+            }
+            if it.aabb_max[ax] > aabb_max[ax] {
+                aabb_max[ax] = it.aabb_max[ax];
+            }
         }
     }
 
     let node_idx = build.nodes.len();
-    build.nodes.push(BvhNode { aabb_min, aabb_max, left: 0, right: 0 });
+    build.nodes.push(BvhNode {
+        aabb_min,
+        aabb_max,
+        left: 0,
+        right: 0,
+    });
 
     if items.len() <= BVH_LEAF_SIZE {
         // Leaf: record the triangle index range in tri_indices.
@@ -651,12 +690,18 @@ fn bvh_recurse(build: &mut BvhBuild, items: &mut [BvhTri]) -> i32 {
         aabb_max[1] - aabb_min[1],
         aabb_max[2] - aabb_min[2],
     ];
-    let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] { 0 }
-               else if extent[1] >= extent[2] { 1 }
-               else { 2 };
+    let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] {
+        0
+    } else if extent[1] >= extent[2] {
+        1
+    } else {
+        2
+    };
     let mid = items.len() / 2;
     items.select_nth_unstable_by(mid, |a, b| {
-        a.centroid[axis].partial_cmp(&b.centroid[axis]).unwrap_or(std::cmp::Ordering::Equal)
+        a.centroid[axis]
+            .partial_cmp(&b.centroid[axis])
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let (left_items, right_items) = items.split_at_mut(mid);
 
@@ -677,13 +722,11 @@ pub(super) fn intersect_mesh_with_axis_plane(
     plane_mm: f32,
 ) -> Vec<([f32; 2], [f32; 2])> {
     let axis = match plane {
-        Plane::Axial    => 2,
-        Plane::Coronal  => 1,
+        Plane::Axial => 2,
+        Plane::Coronal => 1,
         Plane::Sagittal => 0,
     };
-    if mesh.triangles.is_empty()
-        || plane_mm < mesh.aabb_min[axis]
-        || plane_mm > mesh.aabb_max[axis]
+    if mesh.triangles.is_empty() || plane_mm < mesh.aabb_min[axis] || plane_mm > mesh.aabb_max[axis]
     {
         return Vec::new();
     }
@@ -750,8 +793,12 @@ pub(super) fn intersect_mesh_with_oblique_plane(
                         if iz == 0 { min[2] } else { max[2] },
                     ];
                     let s = dot3([p[0] - iso[0], p[1] - iso[1], p[2] - iso[2]], normal);
-                    if s < min_s { min_s = s; }
-                    if s > max_s { max_s = s; }
+                    if s < min_s {
+                        min_s = s;
+                    }
+                    if s > max_s {
+                        max_s = s;
+                    }
                 }
             }
         }
@@ -770,7 +817,8 @@ pub(super) fn intersect_mesh_with_oblique_plane(
         }
         if node.left < 0 {
             iterate_leaf_triangles(mesh, idx, |a, b, c| {
-                if let Some(seg) = triangle_oblique_intersection([a, b, c], iso, right, up, normal) {
+                if let Some(seg) = triangle_oblique_intersection([a, b, c], iso, right, up, normal)
+                {
                     segments.push(seg);
                 }
             });
@@ -788,9 +836,12 @@ pub(super) fn point_in_mesh(mesh: &StructureMesh, point: [f32; 3]) -> bool {
     if mesh.triangles.is_empty() || mesh.bvh.nodes.is_empty() {
         return false;
     }
-    if point[0] < mesh.aabb_min[0] || point[0] > mesh.aabb_max[0]
-        || point[1] < mesh.aabb_min[1] || point[1] > mesh.aabb_max[1]
-        || point[2] < mesh.aabb_min[2] || point[2] > mesh.aabb_max[2]
+    if point[0] < mesh.aabb_min[0]
+        || point[0] > mesh.aabb_max[0]
+        || point[1] < mesh.aabb_min[1]
+        || point[1] > mesh.aabb_max[1]
+        || point[2] < mesh.aabb_min[2]
+        || point[2] > mesh.aabb_max[2]
     {
         return false;
     }
@@ -813,9 +864,10 @@ pub(super) fn point_in_mesh(mesh: &StructureMesh, point: [f32; 3]) -> bool {
                 let b = mesh.vertices[tri[1] as usize];
                 let c = mesh.vertices[tri[2] as usize];
                 if let Some(t) = moller_trumbore(point, dir, a, b, c)
-                    && t > 0.0 {
-                        hits += 1;
-                    }
+                    && t > 0.0
+                {
+                    hits += 1;
+                }
             }
         } else {
             stack.push(node.left as usize);
@@ -837,22 +889,20 @@ fn ray_aabb_hit_forward(o: [f32; 3], d: [f32; 3], min: [f32; 3], max: [f32; 3]) 
             let inv = 1.0 / d[ax];
             let mut t1 = (min[ax] - o[ax]) * inv;
             let mut t2 = (max[ax] - o[ax]) * inv;
-            if t1 > t2 { std::mem::swap(&mut t1, &mut t2); }
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
             tmin = tmin.max(t1);
             tmax = tmax.min(t2);
-            if tmin > tmax { return false; }
+            if tmin > tmax {
+                return false;
+            }
         }
     }
     tmax >= 0.0
 }
 
-fn moller_trumbore(
-    o: [f32; 3],
-    d: [f32; 3],
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
-) -> Option<f32> {
+fn moller_trumbore(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f32> {
     let edge1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let edge2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let h = cross3(d, edge2);
@@ -932,13 +982,15 @@ fn triangle_axis_intersection(
             }
         }
     }
-    if n < 2 { return None; }
+    if n < 2 {
+        return None;
+    }
 
     let project = |p: [f32; 3]| -> [f32; 2] {
         match axis {
-            0 => [p[1], p[2]],  // sagittal: (y, z)
-            1 => [p[0], p[2]],  // coronal:  (x, z)
-            _ => [p[0], p[1]],  // axial:    (x, y)
+            0 => [p[1], p[2]], // sagittal: (y, z)
+            1 => [p[0], p[2]], // coronal:  (x, z)
+            _ => [p[0], p[1]], // axial:    (x, y)
         }
     };
     Some((project(pts[0]), project(pts[1])))
@@ -953,9 +1005,18 @@ fn triangle_oblique_intersection(
     normal: [f32; 3],
 ) -> Option<([f32; 2], [f32; 2])> {
     let s = [
-        dot3([tri[0][0] - iso[0], tri[0][1] - iso[1], tri[0][2] - iso[2]], normal),
-        dot3([tri[1][0] - iso[0], tri[1][1] - iso[1], tri[1][2] - iso[2]], normal),
-        dot3([tri[2][0] - iso[0], tri[2][1] - iso[1], tri[2][2] - iso[2]], normal),
+        dot3(
+            [tri[0][0] - iso[0], tri[0][1] - iso[1], tri[0][2] - iso[2]],
+            normal,
+        ),
+        dot3(
+            [tri[1][0] - iso[0], tri[1][1] - iso[1], tri[1][2] - iso[2]],
+            normal,
+        ),
+        dot3(
+            [tri[2][0] - iso[0], tri[2][1] - iso[1], tri[2][2] - iso[2]],
+            normal,
+        ),
     ];
     let sign_count = (s[0] > 0.0) as i32 + (s[1] > 0.0) as i32 + (s[2] > 0.0) as i32;
     if sign_count == 0 || sign_count == 3 {
@@ -981,7 +1042,9 @@ fn triangle_oblique_intersection(
             }
         }
     }
-    if n < 2 { return None; }
+    if n < 2 {
+        return None;
+    }
 
     let right_len = dot3(right, right).max(1e-12).sqrt();
     let up_len = dot3(up, up).max(1e-12).sqrt();
@@ -1006,9 +1069,8 @@ fn mesh_volume_mm3(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> f32 {
             b[2] * c[0] - b[0] * c[2],
             b[0] * c[1] - b[1] * c[0],
         ];
-        let v = a[0] as f64 * bxc[0] as f64
-              + a[1] as f64 * bxc[1] as f64
-              + a[2] as f64 * bxc[2] as f64;
+        let v =
+            a[0] as f64 * bxc[0] as f64 + a[1] as f64 * bxc[1] as f64 + a[2] as f64 * bxc[2] as f64;
         sum += v / 6.0;
     }
     sum.abs() as f32
@@ -1021,8 +1083,12 @@ fn compute_aabb(vertices: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     let mut max = [f32::NEG_INFINITY; 3];
     for v in vertices {
         for ax in 0..3 {
-            if v[ax] < min[ax] { min[ax] = v[ax]; }
-            if v[ax] > max[ax] { max[ax] = v[ax]; }
+            if v[ax] < min[ax] {
+                min[ax] = v[ax];
+            }
+            if v[ax] > max[ax] {
+                max[ax] = v[ax];
+            }
         }
     }
     (min, max)
@@ -1053,18 +1119,16 @@ mod tests {
         };
         for i in 0..n_slices {
             // Skip the polar caps (radius would be ~0); start one step in.
-            let t = (i as f32 + 0.5) / n_slices as f32;       // 0..1
+            let t = (i as f32 + 0.5) / n_slices as f32; // 0..1
             let z = center[2] - radius + 2.0 * radius * t;
             let r = (radius * radius - (z - center[2]).powi(2)).max(0.0).sqrt();
-            if r < 1e-3 { continue; }
+            if r < 1e-3 {
+                continue;
+            }
             let mut points = Vec::with_capacity(n_vertices);
             for k in 0..n_vertices {
                 let a = (k as f32) * (std::f32::consts::TAU / n_vertices as f32);
-                points.push([
-                    center[0] + r * a.cos(),
-                    center[1] + r * a.sin(),
-                    z,
-                ]);
+                points.push([center[0] + r * a.cos(), center[1] + r * a.sin(), z]);
             }
             out.push(ResolvedContourSampling {
                 contour_index: i,
@@ -1090,8 +1154,7 @@ mod tests {
         let center = [50.0, 60.0, 70.0];
         let radius = 20.0;
         let resolved = synthetic_sphere(center, radius, 21, 64);
-        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0))
-            .expect("sphere mesh");
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
 
         let segments = intersect_mesh_with_axis_plane(&mesh, Plane::Axial, center[2]);
         assert!(!segments.is_empty(), "axial slice produced no segments");
@@ -1100,7 +1163,9 @@ mod tests {
         for p in segment_endpoints_2d(&segments) {
             let d = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2)).sqrt();
             let dev = (d - radius).abs();
-            if dev > max_dev { max_dev = dev; }
+            if dev > max_dev {
+                max_dev = dev;
+            }
         }
         // Bound accounts for: 64-gon vs. circle approximation in the source
         // contour (~0.05 mm), 1 mm SDF grid quantization (~0.5 mm), and
@@ -1121,8 +1186,7 @@ mod tests {
         let center = [50.0, 60.0, 70.0];
         let radius = 20.0;
         let resolved = synthetic_sphere(center, radius, 21, 64);
-        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0))
-            .expect("sphere mesh");
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
 
         let segments = intersect_mesh_with_axis_plane(&mesh, Plane::Coronal, center[1]);
         assert!(!segments.is_empty(), "coronal slice produced no segments");
@@ -1131,7 +1195,9 @@ mod tests {
         for p in segment_endpoints_2d(&segments) {
             let d = ((p[0] - center[0]).powi(2) + (p[1] - center[2]).powi(2)).sqrt();
             let dev = (d - radius).abs();
-            if dev > max_dev { max_dev = dev; }
+            if dev > max_dev {
+                max_dev = dev;
+            }
         }
         // Coronal smoothness target: < 2 mm. The old stair-step code would
         // typically show deviations on the order of the slice spacing (2 mm
@@ -1149,15 +1215,16 @@ mod tests {
         let center = [50.0, 60.0, 70.0];
         let radius = 20.0;
         let resolved = synthetic_sphere(center, radius, 21, 64);
-        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0))
-            .expect("sphere mesh");
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
 
         let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
         let ratio = mesh.voxel_mm3 / expected;
         assert!(
             (0.95..=1.05).contains(&ratio),
             "mesh volume {} mm³ outside 5% of analytical {} mm³ (ratio {})",
-            mesh.voxel_mm3, expected, ratio,
+            mesh.voxel_mm3,
+            expected,
+            ratio,
         );
     }
 }

@@ -2,7 +2,7 @@ use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::super::MprViewer;
 use super::super::types::PaneDirtyFlags;
-use super::{TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, TAB_STROKE};
+use super::{TAB_STROKE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn show_bev_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
     let Some(rt_plan) = viewer.rt_plan.as_ref() else {
@@ -36,11 +36,7 @@ pub(super) fn show_bev_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
         .collect();
 
     if beam_choices.is_empty() {
-        ui.label(
-            RichText::new("No beams in plan.")
-                .small()
-                .color(TEXT_MUTED),
-        );
+        ui.label(RichText::new("No beams in plan.").small().color(TEXT_MUTED));
         return;
     }
 
@@ -66,7 +62,9 @@ pub(super) fn show_bev_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
             }
         });
 
-    let Some(beam) = viewer.active_beam() else { return; };
+    let Some(beam) = viewer.active_beam() else {
+        return;
+    };
     let cp_idx = viewer
         .bev_state
         .active_control_point
@@ -124,11 +122,21 @@ pub(super) fn render_bev_dummy(
     _dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.volume.is_none() {
-        ui.label(RichText::new("No image volume available for BEV rendering.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No image volume available for BEV rendering.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     }
     let Some(beam) = viewer.active_beam().cloned() else {
-        ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No beam selected.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
     let cp_index = viewer
@@ -142,7 +150,12 @@ pub(super) fn render_bev_dummy(
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(bev_side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::BLACK);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, TAB_STROKE), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, TAB_STROKE),
+        egui::StrokeKind::Outside,
+    );
 
     if let Some(tex) = &viewer.bev_state.tex {
         painter.image(
@@ -161,7 +174,13 @@ pub(super) fn render_bev_dummy(
         );
     }
 
-    draw_bev_overlay(&painter, rect, &beam, &cp, viewer.bev_state.extent_mm.max(1.0));
+    draw_bev_overlay(
+        &painter,
+        rect,
+        &beam,
+        &cp,
+        viewer.bev_state.extent_mm.max(1.0),
+    );
 
     if response.dragged_by(egui::PointerButton::Secondary) {
         let delta = ui.input(|i| i.pointer.delta());
@@ -173,15 +192,17 @@ pub(super) fn render_bev_dummy(
         if !response.hovered() {
             return (0.0, 0.0);
         }
-        i.events.iter().fold((0.0, 0.0), |(ctrl_sum, plain_sum), event| match event {
-            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
-                (ctrl_sum + delta.y, plain_sum)
-            }
-            egui::Event::MouseWheel { delta, modifiers, .. } if !modifiers.ctrl => {
-                (ctrl_sum, plain_sum + delta.y)
-            }
-            _ => (ctrl_sum, plain_sum),
-        })
+        i.events
+            .iter()
+            .fold((0.0, 0.0), |(ctrl_sum, plain_sum), event| match event {
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if modifiers.ctrl => (ctrl_sum + delta.y, plain_sum),
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if !modifiers.ctrl => (ctrl_sum, plain_sum + delta.y),
+                _ => (ctrl_sum, plain_sum),
+            })
     });
     if ctrl_scroll_delta != 0.0 {
         viewer.zoom_bev(ctrl_scroll_delta.signum());
@@ -208,11 +229,17 @@ pub(super) fn draw_bev_overlay(
 
     let center = to_screen(0.0, 0.0);
     painter.line_segment(
-        [Pos2::new(center.x - 6.0, center.y), Pos2::new(center.x + 6.0, center.y)],
+        [
+            Pos2::new(center.x - 6.0, center.y),
+            Pos2::new(center.x + 6.0, center.y),
+        ],
         Stroke::new(1.0, Color32::from_rgb(255, 220, 0)),
     );
     painter.line_segment(
-        [Pos2::new(center.x, center.y - 6.0), Pos2::new(center.x, center.y + 6.0)],
+        [
+            Pos2::new(center.x, center.y - 6.0),
+            Pos2::new(center.x, center.y + 6.0),
+        ],
         Stroke::new(1.0, Color32::from_rgb(255, 220, 0)),
     );
 
@@ -226,8 +253,12 @@ pub(super) fn draw_bev_overlay(
         );
     }
 
-    let Some(mlc) = &beam.mlc else { return; };
-    let Some(positions) = &cp.mlc_leaf_positions_mm else { return; };
+    let Some(mlc) = &beam.mlc else {
+        return;
+    };
+    let Some(positions) = &cp.mlc_leaf_positions_mm else {
+        return;
+    };
 
     let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
     if pairs == 0 {

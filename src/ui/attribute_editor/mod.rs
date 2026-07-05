@@ -1,5 +1,5 @@
-use egui::{Color32, RichText};
 use dicom_object::DefaultDicomObject;
+use egui::{Color32, RichText};
 
 use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState};
 use crate::ui::attribute_renderers::RendererRegistry;
@@ -143,5 +143,4 @@ impl AttributeEditorDialog {
         self.show_tree(ui, ui.available_height());
         self.show_detail_dialog(ui.ctx());
     }
-
 }

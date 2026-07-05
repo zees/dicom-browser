@@ -43,12 +43,7 @@ pub enum ZipResult {
 
 /// Write `entries` into a new zip archive at `dest`, sending progress on `tx`
 /// and calling `notify` after every message. Intended to run on its own thread.
-pub fn run_zip(
-    entries: Vec<ZipEntry>,
-    dest: PathBuf,
-    tx: Sender<ZipResult>,
-    notify: impl Fn(),
-) {
+pub fn run_zip(entries: Vec<ZipEntry>, dest: PathBuf, tx: Sender<ZipResult>, notify: impl Fn()) {
     let total = entries.len();
     let file = match std::fs::File::create(&dest) {
         Ok(f) => f,
@@ -84,7 +79,10 @@ pub fn run_zip(
             notify();
             return;
         }
-        let _ = tx.send(ZipResult::Progress { done: idx + 1, total });
+        let _ = tx.send(ZipResult::Progress {
+            done: idx + 1,
+            total,
+        });
         notify();
     }
 

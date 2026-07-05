@@ -1,8 +1,8 @@
-use std::collections::{HashSet, HashMap};
+use std::collections::{HashMap, HashSet};
 
-use egui::{Color32, RichText, Sense, Ui};
-use crate::backend::{LoadState, Patient};
 use crate::backend::references::InstanceReferences;
+use crate::backend::{LoadState, Patient};
+use egui::{Color32, RichText, Sense, Ui};
 
 // ---------------------------------------------------------------------------
 // Selection
@@ -115,9 +115,19 @@ pub enum TreeAction {
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
     /// User selected "View MLC Leaves" on an RTPLAN instance.
-    ViewMlcLeaves { pi: usize, si: usize, ri: usize, ii: usize },
+    ViewMlcLeaves {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
     /// User selected "View Dose References" on an RTPLAN instance.
-    ViewDoseReferences { pi: usize, si: usize, ri: usize, ii: usize },
+    ViewDoseReferences {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
     /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
     ViewRtStructureSetFromBundle {
         pi: usize,
@@ -142,19 +152,19 @@ pub enum TreeAction {
     ViewRtDose {
         pi: usize,
         /// RT Dose instance UIDs.
-        study_uid:    String,
-        series_uid:   String,
-        sop_uid:      String,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
         sop_class_uid: String,
         /// Referenced RT Plan (from the same bundle), if present.
-        rtplan_study_uid:    Option<String>,
-        rtplan_series_uid:   Option<String>,
-        rtplan_sop_uid:      Option<String>,
+        rtplan_study_uid: Option<String>,
+        rtplan_series_uid: Option<String>,
+        rtplan_sop_uid: Option<String>,
         rtplan_sop_class_uid: Option<String>,
         /// Referenced RT Structure Set (from the same bundle), if present.
-        rtstruct_study_uid:    Option<String>,
-        rtstruct_series_uid:   Option<String>,
-        rtstruct_sop_uid:      Option<String>,
+        rtstruct_study_uid: Option<String>,
+        rtstruct_series_uid: Option<String>,
+        rtstruct_sop_uid: Option<String>,
         rtstruct_sop_class_uid: Option<String>,
     },
     /// User selected "View DICOM attributes" on an instance – always opens the
@@ -266,12 +276,19 @@ pub fn show_tree(
             for (pi, patient) in patients.iter().enumerate() {
                 // ── Patient row ──────────────────────────────────────────
                 let patient_label = format!("👤 {} [{}]", patient.patient_name, patient.patient_id);
-                let patient_selected = selection.patient_idx == Some(pi)
-                    && selection.study_idx.is_none();
+                let patient_selected =
+                    selection.patient_idx == Some(pi) && selection.study_idx.is_none();
 
                 let pat_open = state.patients_open[pi];
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::selectable(false, if pat_open { "▾" } else { "▸" })).on_hover_text("Query Studies...").clicked() {
+                    if ui
+                        .add(egui::Button::selectable(
+                            false,
+                            if pat_open { "▾" } else { "▸" },
+                        ))
+                        .on_hover_text("Query Studies...")
+                        .clicked()
+                    {
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
                     if search_marks.active && search_marks.patients.contains(&pi) {
@@ -279,7 +296,10 @@ pub fn show_tree(
                     }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
                     if resp.clicked() {
-                        *selection = TreeSelection { patient_idx: Some(pi), ..Default::default() };
+                        *selection = TreeSelection {
+                            patient_idx: Some(pi),
+                            ..Default::default()
+                        };
                     }
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
@@ -339,7 +359,13 @@ pub fn show_tree(
                     let stu_open = state.studies_open[pi][si];
                     ui.indent(format!("pat{pi}stu{si}"), |ui| {
                         ui.horizontal(|ui| {
-                            let expand_clicked = ui.add(egui::Button::selectable(false, if stu_open { "▾" } else { "▸" })).on_hover_text("Query Series...").clicked();
+                            let expand_clicked = ui
+                                .add(egui::Button::selectable(
+                                    false,
+                                    if stu_open { "▾" } else { "▸" },
+                                ))
+                                .on_hover_text("Query Series...")
+                                .clicked();
                             if search_marks.active && search_marks.studies.contains(&(pi, si)) {
                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                             }
@@ -422,7 +448,8 @@ pub fn show_tree(
                             }
                             if will_open && study.load_state == LoadState::NotLoaded {
                                 actions.push(TreeAction::LoadSeries(pi, si));
-                            }                        });
+                            }
+                        });
                         if !state.studies_open[pi][si] {
                             return;
                         }
@@ -433,8 +460,10 @@ pub fn show_tree(
                             let series = &patient.studies[si].series[ri];
                             let series_label = format!(
                                 "📁 [{}] {} – {} ({} img)",
-                                series.modality, series.series_number,
-                                series.series_description, series.instances.len()
+                                series.modality,
+                                series.series_number,
+                                series.series_description,
+                                series.instances.len()
                             );
                             let ser_selected = selection.patient_idx == Some(pi)
                                 && selection.study_idx == Some(si)
@@ -444,9 +473,19 @@ pub fn show_tree(
                             let ser_open = state.series_open[pi][si][ri];
                             ui.indent(format!("stu{pi}{si}ser{ri}"), |ui| {
                                 ui.horizontal(|ui| {
-                                    let expand_clicked = ui.add(egui::Button::selectable(false, if ser_open { "▾" } else { "▸" })).on_hover_text("Query Instances...").clicked();
-                                    if search_marks.active && search_marks.series.contains(&(pi, si, ri)) {
-                                        ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                                    let expand_clicked = ui
+                                        .add(egui::Button::selectable(
+                                            false,
+                                            if ser_open { "▾" } else { "▸" },
+                                        ))
+                                        .on_hover_text("Query Instances...")
+                                        .clicked();
+                                    if search_marks.active
+                                        && search_marks.series.contains(&(pi, si, ri))
+                                    {
+                                        ui.label(
+                                            RichText::new("●").color(SEARCH_HIT_COLOR).small(),
+                                        );
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
                                     // Spinner shown while instances are loading
@@ -531,7 +570,8 @@ pub fn show_tree(
                                     }
                                     if will_open && series.load_state == LoadState::NotLoaded {
                                         actions.push(TreeAction::LoadInstances(pi, si, ri));
-                                    }                                });
+                                    }
+                                });
 
                                 if !state.series_open[pi][si][ri] {
                                     return;
@@ -561,21 +601,39 @@ pub fn show_tree(
                                         && *state.refs_open.get(&key).unwrap_or(&false);
 
                                     ui.indent(format!("ser{pi}{si}{ri}inst{ii}"), |ui| {
-                                        let resp = ui.horizontal(|ui| {
-                                            if has_ref_backend {
-                                                let arrow = if inst_open { "▾" } else { "▸" };
-                                                if ui.add(egui::Button::selectable(false, arrow)).on_hover_text("Query References...").clicked() {
-                                                    let open = state.refs_open.entry(key).or_insert(false);
-                                                    *open = !*open;
+                                        let resp = ui
+                                            .horizontal(|ui| {
+                                                if has_ref_backend {
+                                                    let arrow =
+                                                        if inst_open { "▾" } else { "▸" };
+                                                    if ui
+                                                        .add(egui::Button::selectable(false, arrow))
+                                                        .on_hover_text("Query References...")
+                                                        .clicked()
+                                                    {
+                                                        let open = state
+                                                            .refs_open
+                                                            .entry(key)
+                                                            .or_insert(false);
+                                                        *open = !*open;
+                                                    }
+                                                } else {
+                                                    ui.add_space(ui.spacing().interact_size.x);
                                                 }
-                                            } else {
-                                                ui.add_space(ui.spacing().interact_size.x);
-                                            }
-                                            if search_marks.active && search_marks.instances.contains(&(pi, si, ri, ii)) {
-                                                ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
-                                            }
-                                            ui.selectable_label(inst_selected, &inst_label)
-                                        }).inner;
+                                                if search_marks.active
+                                                    && search_marks
+                                                        .instances
+                                                        .contains(&(pi, si, ri, ii))
+                                                {
+                                                    ui.label(
+                                                        RichText::new("●")
+                                                            .color(SEARCH_HIT_COLOR)
+                                                            .small(),
+                                                    );
+                                                }
+                                                ui.selectable_label(inst_selected, &inst_label)
+                                            })
+                                            .inner;
                                         if inst_selected && state.scroll_to_selection {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                             state.scroll_to_selection = false;
@@ -585,34 +643,54 @@ pub fn show_tree(
                                             let sop_class = &instance.sop_class_uid;
                                             if sop_class == "1.2.840.10008.5.1.4.1.1.66.1" {
                                                 if ui.button("View Registration").clicked() {
-                                                    actions.push(TreeAction::ViewRegistration(pi, si, ri, ii));
+                                                    actions.push(TreeAction::ViewRegistration(
+                                                        pi, si, ri, ii,
+                                                    ));
                                                     ui.close();
                                                 }
                                                 ui.separator();
                                             }
                                             if crate::backend::is_rtstruct(&series.modality) {
                                                 if ui.button("View RT Structure Set").clicked() {
-                                                    actions.push(TreeAction::ViewRtStructureSet(pi, si, ri, ii));
+                                                    actions.push(TreeAction::ViewRtStructureSet(
+                                                        pi, si, ri, ii,
+                                                    ));
                                                     ui.close();
                                                 }
                                                 ui.separator();
                                             }
                                             if crate::backend::is_rtplan(&series.modality) {
                                                 if ui.button("View MLC Leaves").clicked() {
-                                                    actions.push(TreeAction::ViewMlcLeaves { pi, si, ri, ii });
+                                                    actions.push(TreeAction::ViewMlcLeaves {
+                                                        pi,
+                                                        si,
+                                                        ri,
+                                                        ii,
+                                                    });
                                                     ui.close();
                                                 }
                                                 if ui.button("View Dose References").clicked() {
-                                                    actions.push(TreeAction::ViewDoseReferences { pi, si, ri, ii });
+                                                    actions.push(TreeAction::ViewDoseReferences {
+                                                        pi,
+                                                        si,
+                                                        ri,
+                                                        ii,
+                                                    });
                                                     ui.close();
                                                 }
                                                 ui.separator();
                                             }
                                             // "View DICOM attributes" for SR instances so the raw
                                             // attribute tree is still accessible.
-                                            if crate::backend::is_structured_report(&series.modality) {
+                                            if crate::backend::is_structured_report(
+                                                &series.modality,
+                                            ) {
                                                 if ui.button("View DICOM attributes").clicked() {
-                                                    actions.push(TreeAction::ViewInstanceAttributes(pi, si, ri, ii));
+                                                    actions.push(
+                                                        TreeAction::ViewInstanceAttributes(
+                                                            pi, si, ri, ii,
+                                                        ),
+                                                    );
                                                     ui.close();
                                                 }
                                                 ui.separator();
@@ -638,25 +716,33 @@ pub fn show_tree(
                                             }
                                             ui.separator();
                                             if ui.button("Set as Diff File A").clicked() {
-                                                actions.push(TreeAction::SelectDiffBase(pi, si, ri, ii));
+                                                actions.push(TreeAction::SelectDiffBase(
+                                                    pi, si, ri, ii,
+                                                ));
                                                 ui.close();
                                             }
                                             if ui.button("Compare with Diff File A").clicked() {
-                                                actions.push(TreeAction::CompareWithDiffBase(pi, si, ri, ii));
+                                                actions.push(TreeAction::CompareWithDiffBase(
+                                                    pi, si, ri, ii,
+                                                ));
                                                 ui.close();
                                             }
                                             if !open_attribute_files.is_empty() {
                                                 ui.separator();
                                                 ui.menu_button("Diff against open file", |ui| {
-                                                    for (open_uid, open_label) in open_attribute_files {
+                                                    for (open_uid, open_label) in
+                                                        open_attribute_files
+                                                    {
                                                         if ui.button(open_label).clicked() {
-                                                            actions.push(TreeAction::CompareWithOpenFile(
-                                                                pi,
-                                                                si,
-                                                                ri,
-                                                                ii,
-                                                                open_uid.clone(),
-                                                            ));
+                                                            actions.push(
+                                                                TreeAction::CompareWithOpenFile(
+                                                                    pi,
+                                                                    si,
+                                                                    ri,
+                                                                    ii,
+                                                                    open_uid.clone(),
+                                                                ),
+                                                            );
                                                             ui.close();
                                                         }
                                                     }
@@ -672,9 +758,14 @@ pub fn show_tree(
                                                 });
                                                 ui.close();
                                             }
-                                            if has_ref_backend && ui.button("Create FileLocator").clicked() {
+                                            if has_ref_backend
+                                                && ui.button("Create FileLocator").clicked()
+                                            {
                                                 actions.push(TreeAction::CreateFileLocator {
-                                                    pi, si, ri, ii,
+                                                    pi,
+                                                    si,
+                                                    ri,
+                                                    ii,
                                                 });
                                                 ui.close();
                                             }
@@ -704,14 +795,19 @@ pub fn show_tree(
                                                 series_idx: Some(ri),
                                                 instance_idx: Some(ii),
                                             };
-                                            actions.push(TreeAction::InstanceActivated(pi, si, ri, ii));
+                                            actions.push(TreeAction::InstanceActivated(
+                                                pi, si, ri, ii,
+                                            ));
                                         }
 
                                         // ── Reference child nodes ─────────────────────
                                         if inst_open {
                                             show_instance_references(
                                                 ui,
-                                                pi, si, ri, ii,
+                                                pi,
+                                                si,
+                                                ri,
+                                                ii,
                                                 refs,
                                                 &mut actions,
                                             );
@@ -749,7 +845,10 @@ fn show_instance_references(
     // Trigger load if not yet started.
     let needs_load = matches!(
         refs,
-        None | Some(InstanceReferences { load_state: RefsLoadState::NotLoaded, .. })
+        None | Some(InstanceReferences {
+            load_state: RefsLoadState::NotLoaded,
+            ..
+        })
     );
     if needs_load {
         actions.push(TreeAction::LoadReferences(pi, si, ri, ii));
@@ -781,19 +880,29 @@ fn show_instance_references(
                             [refr.to_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
                         let label = format!("{} -> …{}", refr.sequence_name, uid_tail);
-                        let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
+                        let color = if refr.available {
+                            AVAILABLE_COLOR
+                        } else {
+                            MISSING_COLOR
+                        };
                         let to_uid = refr.to_sop_instance_uid.clone();
                         let available = refr.available;
                         let hover = if available {
                             format!("{}\n{}", refr.to_sop_instance_uid, refr.to_sop_class_uid)
                         } else {
-                            format!("{}\n{}\n(not available locally)",
-                                refr.to_sop_instance_uid, refr.to_sop_class_uid)
+                            format!(
+                                "{}\n{}\n(not available locally)",
+                                refr.to_sop_instance_uid, refr.to_sop_class_uid
+                            )
                         };
                         let study_uid = refr.to_study_instance_uid.clone();
                         let series_uid = refr.to_series_instance_uid.clone();
                         ui.indent(format!("refr{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.add(egui::Label::new(RichText::new(label).color(color)).sense(Sense::click()))
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(RichText::new(label).color(color))
+                                        .sense(Sense::click()),
+                                )
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
                                 actions.push(TreeAction::NavigateToSop {
@@ -814,7 +923,11 @@ fn show_instance_references(
                             [refr.from_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
                         let label = format!("{} <- …{}", refr.sequence_name, uid_tail);
-                        let color = if refr.available { AVAILABLE_COLOR } else { MISSING_COLOR };
+                        let color = if refr.available {
+                            AVAILABLE_COLOR
+                        } else {
+                            MISSING_COLOR
+                        };
                         let from_uid = refr.from_sop_instance_uid.clone();
                         // to_study/series_instance_uid are repurposed by references_to()
                         // to carry the study/series of the *from* instance via a JOIN.
@@ -824,11 +937,17 @@ fn show_instance_references(
                         let hover = if available {
                             format!("{}\n{}", refr.from_sop_instance_uid, refr.to_sop_class_uid)
                         } else {
-                            format!("{}\n{}\n(not available locally)",
-                                refr.from_sop_instance_uid, refr.to_sop_class_uid)
+                            format!(
+                                "{}\n{}\n(not available locally)",
+                                refr.from_sop_instance_uid, refr.to_sop_class_uid
+                            )
                         };
                         ui.indent(format!("reft{pi}{si}{ri}{ii}{uid_tail}"), |ui| {
-                            let resp = ui.add(egui::Label::new(RichText::new(label).color(color)).sense(Sense::click()))
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(RichText::new(label).color(color))
+                                        .sense(Sense::click()),
+                                )
                                 .on_hover_text(hover);
                             if resp.double_clicked() && available {
                                 actions.push(TreeAction::NavigateToSop {

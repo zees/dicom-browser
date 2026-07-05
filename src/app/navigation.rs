@@ -1,15 +1,15 @@
 use log::error;
 use std::sync::Arc;
 
-use crate::backend::{
-    looks_like_address_input, resolve_address, DicomBackend, LoadState,
-    NavigationTarget, StudyQuery,
-};
-use crate::backend::dimse::DimseBackend;
 use crate::backend::dicomweb::DicomwebBackend;
+use crate::backend::dimse::DimseBackend;
 use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::backend::references::ReferenceQueryable;
+use crate::backend::{
+    DicomBackend, LoadState, NavigationTarget, StudyQuery, looks_like_address_input,
+    resolve_address,
+};
 use crate::config::{self, Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{TreeSelection, TreeViewState};
@@ -17,8 +17,8 @@ use crate::ui::tree_view::{TreeSelection, TreeViewState};
 use super::DicomBrowserApp;
 use super::recent_items::RecentItemKind;
 use super::types::{
-    DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
-    TaskResult, ViewerTab,
+    DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent, TaskResult,
+    ViewerTab,
 };
 
 impl DicomBrowserApp {
@@ -27,12 +27,13 @@ impl DicomBrowserApp {
     pub(super) fn connect_to_address(&mut self) {
         let mut addr = self.address_bar.current.trim().to_owned();
         if let Some(search) = self.address_bar.search_value()
-            && looks_like_address_input(&search) {
-                addr = search;
-                self.address_bar.current = addr.clone();
-                self.address_bar.editing = addr.clone();
-                self.address_bar.search.clear();
-            }
+            && looks_like_address_input(&search)
+        {
+            addr = search;
+            self.address_bar.current = addr.clone();
+            self.address_bar.editing = addr.clone();
+            self.address_bar.search.clear();
+        }
 
         if addr.is_empty() {
             self.status = "Address is empty".to_owned();
@@ -45,9 +46,10 @@ impl DicomBrowserApp {
         self.persist_address_history();
 
         if let Some(old_backend) = self.backend.take()
-            && let Err(e) = old_backend.shutdown() {
-                error!("[APP] backend shutdown during switch failed: {e}");
-            }
+            && let Err(e) = old_backend.shutdown()
+        {
+            error!("[APP] backend shutdown during switch failed: {e}");
+        }
         // Drop zip temp dir after backend shutdown so any in-flight SQLite
         // operations finish before the directory is removed.
         self.backend_zip_guard = None;
@@ -73,16 +75,16 @@ impl DicomBrowserApp {
         };
         if let Some(store) = self.recent_items.as_mut() {
             let _ = match recent_kind {
-                RecentItemKind::LocalFolder => store.record_local_folder(std::path::Path::new(&addr)),
+                RecentItemKind::LocalFolder => {
+                    store.record_local_folder(std::path::Path::new(&addr))
+                }
                 _ => store.record_server_address(&addr),
             };
         }
 
         match resolved.target {
             NavigationTarget::BrowseRoot | NavigationTarget::LocalBrowse { .. } => {}
-            NavigationTarget::BrowseStudy {
-                study_instance_uid,
-            } => {
+            NavigationTarget::BrowseStudy { study_instance_uid } => {
                 self.pending_navigation = Some(PendingNavigation::Remote {
                     study_uid: Some(study_instance_uid),
                     series_uid: None,
@@ -111,7 +113,11 @@ impl DicomBrowserApp {
                 });
             }
             NavigationTarget::LocalInstance { path } => {
-                if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                if path
+                    .extension()
+                    .map(|e| e.eq_ignore_ascii_case("zip"))
+                    .unwrap_or(false)
+                {
                     self.start_zip_extraction(path);
                 } else {
                     self.open_local_instance_file(path);
@@ -127,7 +133,9 @@ impl DicomBrowserApp {
     pub(super) fn persist_address_history(&self) {
         let mut cfg = Config::load_or_default();
         cfg.connections = self.address_bar.history.clone();
-        cfg.last_connection_idx = self.address_bar.history
+        cfg.last_connection_idx = self
+            .address_bar
+            .history
             .iter()
             .position(|c| c.address() == self.address_bar.current);
         cfg.send_destinations = self.send_destinations.clone();
@@ -149,14 +157,13 @@ impl DicomBrowserApp {
         self.selection = TreeSelection::default();
         self.loading_patients = true;
         self.patients_load_progress = None;
-        let search_value = self
-            .address_bar
-            .search_value()
-            .map(|v| if v.starts_with('*') && v.ends_with('*') {
+        let search_value = self.address_bar.search_value().map(|v| {
+            if v.starts_with('*') && v.ends_with('*') {
                 v
             } else {
                 format!("*{}*", v.trim_matches('*'))
-            });
+            }
+        });
         self.status = if let Some(v) = &search_value {
             format!("Querying… (search: {v})")
         } else {
@@ -168,15 +175,19 @@ impl DicomBrowserApp {
         // The spinner in the tree area calls request_repaint() every frame, so
         // the channel will be drained promptly once the query result arrives.
         std::thread::spawn(move || {
-            let query = StudyQuery { patient_name: search_value, ..StudyQuery::default() };
+            let query = StudyQuery {
+                patient_name: search_value,
+                ..StudyQuery::default()
+            };
             let tx_progress = tx.clone();
-            let result = backend.query_studies_with_progress(&query, &mut |processed, total, parsed| {
-                let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
-                    processed,
-                    total,
-                    parsed,
+            let result =
+                backend.query_studies_with_progress(&query, &mut |processed, total, parsed| {
+                    let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
+                        processed,
+                        total,
+                        parsed,
+                    });
                 });
-            });
             let _ = tx.send(TaskResult::PatientsLoaded { result });
         });
     }
@@ -196,16 +207,11 @@ impl DicomBrowserApp {
             return;
         };
 
-        let Some((pi, si)) = self
-            .patients
-            .iter()
-            .enumerate()
-            .find_map(|(pi, patient)| {
-                patient.studies.iter().enumerate().find_map(|(si, study)| {
-                    (study.study_instance_uid == target_study_uid).then_some((pi, si))
-                })
+        let Some((pi, si)) = self.patients.iter().enumerate().find_map(|(pi, patient)| {
+            patient.studies.iter().enumerate().find_map(|(si, study)| {
+                (study.study_instance_uid == target_study_uid).then_some((pi, si))
             })
-        else {
+        }) else {
             self.status = format!("Study not found: {target_study_uid}");
             self.pending_navigation = None;
             return;
@@ -264,7 +270,9 @@ impl DicomBrowserApp {
 
         if self.patients[pi].studies[si].series[ri].load_state == LoadState::NotLoaded {
             let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
-            let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            let series_uid = self.patients[pi].studies[si].series[ri]
+                .series_instance_uid
+                .clone();
             let modality = self.patients[pi].studies[si].series[ri].modality.clone();
             self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
             let tx = self.task_tx.clone();
@@ -272,7 +280,13 @@ impl DicomBrowserApp {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
+                let _ = tx.send(TaskResult::InstancesLoaded {
+                    pi,
+                    si,
+                    ri,
+                    search_gen: None,
+                    result,
+                });
                 ctx.request_repaint();
             });
             return;
@@ -313,9 +327,9 @@ impl DicomBrowserApp {
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
 
-        let already_open = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
-        });
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid),
+        );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
@@ -334,7 +348,10 @@ impl DicomBrowserApp {
                         sop_class_uid: sop_class_uid.clone(),
                         label: format!("{} #{}", series.modality, instance.instance_number),
                     }),
-                    specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                    specialized_view: SpecializedViewAction::for_instance(
+                        &modality,
+                        &sop_class_uid,
+                    ),
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
@@ -347,9 +364,8 @@ impl DicomBrowserApp {
             let backend = Arc::clone(self.backend.as_ref().expect("backend should exist"));
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let result = backend.get_instance_object(
-                    &study_uid, &series_uid, &sop_uid, &sop_class_uid,
-                );
+                let result =
+                    backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,

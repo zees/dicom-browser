@@ -10,7 +10,13 @@ use super::DicomBrowserApp;
 use super::types::{DiffSelection, DiffSource, TabContent, TaskResult, ViewerTab};
 
 impl DicomBrowserApp {
-    pub(super) fn make_diff_selection(&self, pi: usize, si: usize, ri: usize, ii: usize) -> DiffSelection {
+    pub(super) fn make_diff_selection(
+        &self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    ) -> DiffSelection {
         let study = &self.patients[pi].studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
@@ -24,37 +30,41 @@ impl DicomBrowserApp {
     }
 
     pub(super) fn find_open_diff_source_by_sop_uid(&self, sop_uid: &str) -> Option<DiffSource> {
-        self.instance_tabs.iter().find_map(|tab| match &tab.content {
-            TabContent::Attribute {
-                sop_uid: open_uid,
-                diff_source,
-                loading,
-                ..
-            }
-            | TabContent::StructuredReport {
-                sop_uid: open_uid,
-                diff_source,
-                loading,
-                ..
-            } if !*loading && *open_uid == sop_uid => Some(diff_source.clone()),
-            _ => None,
-        })
+        self.instance_tabs
+            .iter()
+            .find_map(|tab| match &tab.content {
+                TabContent::Attribute {
+                    sop_uid: open_uid,
+                    diff_source,
+                    loading,
+                    ..
+                }
+                | TabContent::StructuredReport {
+                    sop_uid: open_uid,
+                    diff_source,
+                    loading,
+                    ..
+                } if !*loading && *open_uid == sop_uid => Some(diff_source.clone()),
+                _ => None,
+            })
     }
 
     pub(super) fn diff_source_for_tab(&self, tab_idx: usize) -> Option<DiffSource> {
-        self.instance_tabs.get(tab_idx).and_then(|tab| match &tab.content {
-            TabContent::Attribute {
-                diff_source,
-                loading,
-                ..
-            }
-            | TabContent::StructuredReport {
-                diff_source,
-                loading,
-                ..
-            } if !*loading => Some(diff_source.clone()),
-            _ => None,
-        })
+        self.instance_tabs
+            .get(tab_idx)
+            .and_then(|tab| match &tab.content {
+                TabContent::Attribute {
+                    diff_source,
+                    loading,
+                    ..
+                }
+                | TabContent::StructuredReport {
+                    diff_source,
+                    loading,
+                    ..
+                } if !*loading => Some(diff_source.clone()),
+                _ => None,
+            })
     }
 
     pub(super) fn open_diff_between(
@@ -87,7 +97,8 @@ impl DicomBrowserApp {
             return;
         }
 
-        let needs_backend = matches!(left, DiffSource::Remote(_)) || matches!(right, DiffSource::Remote(_));
+        let needs_backend =
+            matches!(left, DiffSource::Remote(_)) || matches!(right, DiffSource::Remote(_));
         if needs_backend && self.backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -118,7 +129,10 @@ impl DicomBrowserApp {
                 let (right_label, right_obj) = load_diff_source(&right, backend.as_ref())?;
                 Ok((left_label, left_obj, right_label, right_obj))
             })();
-            let _ = tx.send(TaskResult::DiffViewerReady { tab_idx, result: Box::new(result) });
+            let _ = tx.send(TaskResult::DiffViewerReady {
+                tab_idx,
+                result: Box::new(result),
+            });
             ctx.request_repaint();
         });
 

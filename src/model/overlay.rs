@@ -77,18 +77,18 @@ pub struct DoseColorStop {
 /// A secondary volumetric overlay (dose grid, PET volume, etc.) displayed
 /// on top of the primary image in all MPR viewports.
 pub struct OverlayLayer {
-    pub label:   String,
+    pub label: String,
     /// The overlay voxel data, wrapped in `Arc` so per-frame snapshots are cheap.
-    pub volume:  Arc<ImageVolume>,
+    pub volume: Arc<ImageVolume>,
     /// ImageOrientationPatient: `[row_x, row_y, row_z, col_x, col_y, col_z]`.
-    pub iop:           [f32; 6],
-    pub colormap:      Colormap,
+    pub iop: [f32; 6],
+    pub colormap: Colormap,
     /// Opacity in `[0, 1]`.
-    pub alpha:         f32,
+    pub alpha: f32,
     /// The value range mapped to `[0, 1]` by the colormap.
     /// `display_range.0` is the minimum dose to display (transparent below).
     pub display_range: (f32, f32),
-    pub visible:       bool,
+    pub visible: bool,
     /// Configurable colour stops for the dose-wash gradient, sorted ascending
     /// by `dose_gy`.  When non-empty and `colormap == Wash`, the renderer
     /// interpolates between these stops instead of using the built-in wash.

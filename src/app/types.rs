@@ -1,18 +1,14 @@
 use dicom_object::DefaultDicomObject;
 
-use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
+use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
     DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure,
 };
 use crate::ui::{
-    attribute_editor::AttributeEditorDialog,
-    create_zip_tab::CreateZipTab,
-    diff_viewer::DicomDiffViewer,
-    dose_ref_viewer::DoseRefViewer,
-    extract_data_tab::ExtractDataTab,
-    mpr_viewer::MprViewer,
-    sr_viewer::SrViewer,
+    attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab,
+    diff_viewer::DicomDiffViewer, dose_ref_viewer::DoseRefViewer, extract_data_tab::ExtractDataTab,
+    mpr_viewer::MprViewer, sr_viewer::SrViewer,
 };
 
 pub(super) enum TaskResult {
@@ -56,11 +52,7 @@ pub(super) enum TaskResult {
         result: Result<DefaultDicomObject, BackendError>,
     },
     /// Initial window/level determined for a series viewer tab.
-    SeriesViewerWl {
-        tab_idx: usize,
-        wc: f64,
-        ww: f64,
-    },
+    SeriesViewerWl { tab_idx: usize, wc: f64, ww: f64 },
     /// One decoded frame ready to append to the series viewer.
     SeriesViewerFrame {
         tab_idx: usize,
@@ -71,15 +63,9 @@ pub(super) enum TaskResult {
         sop_uid: String,
     },
     /// Pixel data absent or decode failed.
-    SeriesViewerError {
-        tab_idx: usize,
-        error: String,
-    },
+    SeriesViewerError { tab_idx: usize, error: String },
     /// Total number of frames expected for a series viewer tab.
-    SeriesViewerTotal {
-        tab_idx: usize,
-        total: usize,
-    },
+    SeriesViewerTotal { tab_idx: usize, total: usize },
     /// Progress of DICOM instance retrieval for a series viewer tab.
     SeriesViewerRetrieveProgress {
         tab_idx: usize,
@@ -87,54 +73,43 @@ pub(super) enum TaskResult {
         total: usize,
     },
     /// All frames have been sent; series viewer is complete.
-    SeriesViewerDone {
-        tab_idx: usize,
-    },
+    SeriesViewerDone { tab_idx: usize },
     /// Physical voxel spacing extracted from the first decoded instance.
     /// Tuple: (slice_distance_mm, row_spacing_mm, col_spacing_mm).
     SeriesViewerSpacing {
-        tab_idx:    usize,
+        tab_idx: usize,
         spacing_mm: (f32, f32, f32),
     },
     /// ImageOrientationPatient extracted from the first decoded instance.
     /// Six direction cosines: [row_x, row_y, row_z, col_x, col_y, col_z].
-    SeriesViewerIop {
-        tab_idx: usize,
-        iop:     [f32; 6],
-    },
+    SeriesViewerIop { tab_idx: usize, iop: [f32; 6] },
     /// DICOM Modality (0008,0060) for the series viewer. Used to pick
     /// modality-specific iso-surface thresholds for the 3D pane (CT uses
     /// Hounsfield-Unit thresholds; non-CT data uses an Otsu-derived envelope).
-    SeriesViewerModality {
-        tab_idx:  usize,
-        modality: String,
-    },
+    SeriesViewerModality { tab_idx: usize, modality: String },
     /// A representative instance from the native (acquired) plane of the series.
     /// Used to populate the eye-button shortcut in the Axial viewport so the
     /// user can jump straight to the DICOM attributes of the current series.
     SeriesViewerNativeRef {
-        tab_idx:      usize,
-        study_uid:    String,
-        series_uid:   String,
-        sop_uid:      String,
+        tab_idx: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
         sop_class_uid: String,
-        modality:     String,
+        modality: String,
     },
     /// Slice-by-slice progress while the MPR volume is being assembled.
     MprBuildProgress {
         tab_idx: usize,
-        done:    usize,
-        total:   usize,
+        done: usize,
+        total: usize,
     },
     /// Volume build finished on a background thread; ready to apply to the MPR viewer.
-    MprVolumeReady {
-        tab_idx: usize,
-        volume:  ImageVolume,
-    },
+    MprVolumeReady { tab_idx: usize, volume: ImageVolume },
     /// SOPInstanceUIDs in the same order as the volume's Z slices (sorted by IPP·normal).
     /// Sent immediately after `MprVolumeReady` from the same build thread.
     MprSliceSopUids {
-        tab_idx:  usize,
+        tab_idx: usize,
         sop_uids: Vec<String>,
     },
     /// Parsed RTSTRUCT contours, converted into MPR-local millimetres.
@@ -153,19 +128,11 @@ pub(super) enum TaskResult {
     },
     /// Tab label update for viewers that have no dedicated ready-result
     /// (e.g. dose-only primary volumes).
-    RtTabLabel {
-        tab_idx: usize,
-        label: String,
-    },
+    RtTabLabel { tab_idx: usize, label: String },
     /// Parsed RT Plan beam/control-point data ready to attach to the MPR viewer.
-    RtPlanReady {
-        tab_idx: usize,
-        plan: RtPlan,
-    },
+    RtPlanReady { tab_idx: usize, plan: RtPlan },
     /// Parsed RT Plan for the standalone MLC viewer dialog (no tab needed).
-    RtPlanForMlcDialog {
-        plan: RtPlan,
-    },
+    RtPlanForMlcDialog { plan: RtPlan },
     /// Parsed dose-reference overview ready for the in-pane DoseReference Viewer tab.
     DoseRefOverviewReady {
         tab_idx: usize,
@@ -185,47 +152,35 @@ pub(super) enum TaskResult {
     /// The primary series is loaded via the standard MPR pipeline; the secondary
     /// is loaded in the same background thread and arrives as RegSecondaryVolumeReady.
     RegParsed {
-        tab_idx:              usize,
-        primary_series_uid:   String,
-        primary_study_uid:    String,
+        tab_idx: usize,
+        primary_series_uid: String,
+        primary_study_uid: String,
         /// Secondary-space → primary-space 4×4 matrix (forward).
-        reg_matrix:     [[f32; 4]; 4],
+        reg_matrix: [[f32; 4]; 4],
         /// Pre-computed inverse: primary-space → secondary-space.
         reg_matrix_inv: [[f32; 4]; 4],
     },
     /// Secondary series volume built and ready to attach as MPR registration overlay.
     RegSecondaryVolumeReady {
-        tab_idx:        usize,
-        volume:         ImageVolume,
-        iop:            [f32; 6],
-        reg_matrix:     [[f32; 4]; 4],
+        tab_idx: usize,
+        volume: ImageVolume,
+        iop: [f32; 6],
+        reg_matrix: [[f32; 4]; 4],
         reg_matrix_inv: [[f32; 4]; 4],
-        wc:             f64,
-        ww:             f64,
+        wc: f64,
+        ww: f64,
     },
     /// Loading failed.
-    RegViewerError {
-        tab_idx: usize,
-        error: String,
-    },
+    RegViewerError { tab_idx: usize, error: String },
     /// Intermediate status message while loading.
-    RegViewerStatus {
-        tab_idx: usize,
-        message: String,
-    },
+    RegViewerStatus { tab_idx: usize, message: String },
     /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
     /// Phase 2 (RT Dose) continues in the same background thread.
-    RtBundlesPhase1 {
-        bundles: Vec<RtBundle>,
-    },
+    RtBundlesPhase1 { bundles: Vec<RtBundle> },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
-    RtBundlesPhase2 {
-        bundles: Vec<RtBundle>,
-    },
+    RtBundlesPhase2 { bundles: Vec<RtBundle> },
     /// RT bundle query failed unrecoverably (e.g. all series queries failed).
-    RtBundlesError {
-        message: String,
-    },
+    RtBundlesError { message: String },
     /// A ZIP file was successfully extracted to a temp directory; ready to open
     /// as a filesystem backend.
     ZipExtracted {
@@ -233,9 +188,7 @@ pub(super) enum TaskResult {
         zip_name: String,
     },
     /// ZIP extraction failed.
-    ZipExtractFailed {
-        error: String,
-    },
+    ZipExtractFailed { error: String },
 }
 
 #[derive(Clone)]

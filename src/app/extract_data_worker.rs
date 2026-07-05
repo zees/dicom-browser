@@ -11,8 +11,13 @@ use crate::model::extract_data::ExtractRow;
 // ---------------------------------------------------------------------------
 
 pub enum ScopeRequest {
-    Series { study_uid: String, series_uid: String },
-    Study { study_uid: String },
+    Series {
+        study_uid: String,
+        series_uid: String,
+    },
+    Study {
+        study_uid: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -39,20 +44,21 @@ pub fn run_extraction(
     ctx: egui::Context,
 ) {
     let series_pairs: Vec<(String, String)> = match scope {
-        ScopeRequest::Series { study_uid, series_uid } => vec![(study_uid, series_uid)],
-        ScopeRequest::Study { study_uid } => {
-            match backend.query_series(&study_uid) {
-                Ok(series) => series
-                    .into_iter()
-                    .map(|s| (study_uid.clone(), s.series_instance_uid))
-                    .collect(),
-                Err(e) => {
-                    let _ = tx.send(Err(format!("Failed to query series: {e}")));
-                    ctx.request_repaint();
-                    return;
-                }
+        ScopeRequest::Series {
+            study_uid,
+            series_uid,
+        } => vec![(study_uid, series_uid)],
+        ScopeRequest::Study { study_uid } => match backend.query_series(&study_uid) {
+            Ok(series) => series
+                .into_iter()
+                .map(|s| (study_uid.clone(), s.series_instance_uid))
+                .collect(),
+            Err(e) => {
+                let _ = tx.send(Err(format!("Failed to query series: {e}")));
+                ctx.request_repaint();
+                return;
             }
-        }
+        },
     };
 
     let mut rows: Vec<ExtractRow> = Vec::new();
@@ -98,7 +104,10 @@ pub fn run_extraction(
 // Per-file extraction helpers
 // ---------------------------------------------------------------------------
 
-fn extract_tags_from_object(obj: &dicom_object::DefaultDicomObject, tags: &[Option<Tag>]) -> Vec<String> {
+fn extract_tags_from_object(
+    obj: &dicom_object::DefaultDicomObject,
+    tags: &[Option<Tag>],
+) -> Vec<String> {
     tags.iter()
         .map(|opt_tag| match opt_tag {
             Some(tag) => extract_single_tag(obj, *tag),

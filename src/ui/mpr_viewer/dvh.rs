@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::model::ImageVolume;
 
 use super::geometry::{cross3, normalize3};
-use super::structure_mesh::{point_in_mesh, StructureMesh};
+use super::structure_mesh::{StructureMesh, point_in_mesh};
 
 /// One cumulative DVH curve.
 pub(super) struct Dvh {
@@ -106,7 +106,9 @@ pub(super) fn compute_dvh(
     let scale = DEFAULT_BINS as f32 / max_dose_gy;
     for d in &inside_doses {
         let mut idx = (*d * scale) as usize;
-        if idx >= DEFAULT_BINS { idx = DEFAULT_BINS - 1; }
+        if idx >= DEFAULT_BINS {
+            idx = DEFAULT_BINS - 1;
+        }
         counts[idx] += 1;
     }
 
@@ -127,5 +129,9 @@ pub(super) fn compute_dvh(
         points.push((d, f));
     }
 
-    Dvh { points, total_volume_mm3, max_dose_gy }
+    Dvh {
+        points,
+        total_volume_mm3,
+        max_dose_gy,
+    }
 }

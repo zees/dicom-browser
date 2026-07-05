@@ -19,18 +19,14 @@ pub enum RawFrame {
         image_position: Option<[f32; 3]>,
     },
     /// Pre-rendered RGBA — used for colour photometric interpretations.
-    Rgb {
-        rgba: Vec<u8>,
-        rows: u32,
-        cols: u32,
-    },
+    Rgb { rgba: Vec<u8>, rows: u32, cols: u32 },
 }
 
 impl RawFrame {
     pub fn dims(&self) -> (u32, u32) {
         match self {
             RawFrame::Gray { rows, cols, .. } => (*rows, *cols),
-            RawFrame::Rgb  { rows, cols, .. } => (*rows, *cols),
+            RawFrame::Rgb { rows, cols, .. } => (*rows, *cols),
         }
     }
 }

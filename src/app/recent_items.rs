@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use dicom_object::DefaultDicomObject;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
 use crate::config;
 
@@ -98,8 +98,11 @@ pub(super) struct RecentItem {
 
 impl RecentItem {
     pub fn local_path(&self) -> Option<PathBuf> {
-        matches!(self.kind, RecentItemKind::LocalFile | RecentItemKind::LocalFolder)
-            .then(|| PathBuf::from(&self.locator))
+        matches!(
+            self.kind,
+            RecentItemKind::LocalFile | RecentItemKind::LocalFolder
+        )
+        .then(|| PathBuf::from(&self.locator))
     }
 
     pub fn exists(&self) -> bool {
@@ -161,8 +164,8 @@ impl RecentItemsStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create recent-items DB directory: {e}"))?;
         }
-        let conn = Connection::open(&db_path)
-            .map_err(|e| format!("Cannot open recent-items DB: {e}"))?;
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("Cannot open recent-items DB: {e}"))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS recent_items (
@@ -210,7 +213,10 @@ impl RecentItemsStore {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let metadata = RecentItemMetadata { display_name, ..RecentItemMetadata::default() };
+        let metadata = RecentItemMetadata {
+            display_name,
+            ..RecentItemMetadata::default()
+        };
         let locator = path.to_string_lossy().into_owned();
         self.upsert_item(&locator, RecentItemKind::LocalFolder, &metadata)
     }
@@ -328,9 +334,12 @@ fn format_opened_at(timestamp: i64) -> String {
         .timestamp_opt(timestamp, 0)
         .earliest()
         .or_else(|| {
-            DateTime::<Utc>::from_timestamp(timestamp, 0).map(|date_time| date_time.with_timezone(&Local))
+            DateTime::<Utc>::from_timestamp(timestamp, 0)
+                .map(|date_time| date_time.with_timezone(&Local))
         })
-        .or_else(|| DateTime::<Utc>::from_timestamp(0, 0).map(|date_time| date_time.with_timezone(&Local)));
+        .or_else(|| {
+            DateTime::<Utc>::from_timestamp(0, 0).map(|date_time| date_time.with_timezone(&Local))
+        });
 
     match date_time {
         Some(date_time) => date_time.format("%Y-%m-%d %H:%M:%S").to_string(),

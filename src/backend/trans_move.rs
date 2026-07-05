@@ -43,10 +43,10 @@ pub enum TransMoveUpdate {
     },
     /// Emitted by both C-MOVE Push and SEND-RS Push on each poll/RSP.
     ServerPushProgress {
-        label:     String,
+        label: String,
         completed: u16,
-        failed:    u16,
-        warning:   u16,
+        failed: u16,
+        warning: u16,
         remaining: u16,
     },
     Done {

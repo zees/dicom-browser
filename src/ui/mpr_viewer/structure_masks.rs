@@ -1,9 +1,9 @@
 use std::sync::mpsc;
 
 use super::{
-    structure_cache::{build_structure_slice_cache_with_progress, estimate_structure_voxel_volume},
-    types::{StructureBuildMsg, StructureMaskCache, DEFER_LARGE_ROI_VOXEL_THRESHOLD},
     MprViewer,
+    structure_cache::{build_structure_slice_cache_with_progress, estimate_structure_voxel_volume},
+    types::{DEFER_LARGE_ROI_VOXEL_THRESHOLD, StructureBuildMsg, StructureMaskCache},
 };
 
 impl MprViewer {
@@ -36,14 +36,18 @@ impl MprViewer {
         if let Some(rx) = &self.structure_masks_pending {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    StructureBuildMsg::Progress { generation, done, total }
-                        if generation == self.structure_build_generation =>
-                    {
+                    StructureBuildMsg::Progress {
+                        generation,
+                        done,
+                        total,
+                    } if generation == self.structure_build_generation => {
                         self.structure_build_progress = Some((done, total));
                     }
-                    StructureBuildMsg::RoiReady { generation, index, mesh }
-                        if generation == self.structure_build_generation =>
-                    {
+                    StructureBuildMsg::RoiReady {
+                        generation,
+                        index,
+                        mesh,
+                    } if generation == self.structure_build_generation => {
                         if self.structure_volume_mm3.len() <= index {
                             self.structure_volume_mm3.resize(index + 1, None);
                         }
@@ -53,13 +57,22 @@ impl MprViewer {
                                 global_cache.per_structure[index] = Some(mesh);
                             }
                         }
-                        if self.structure_auto_activate_pending.get(index).copied().unwrap_or(false)
-                            && !self.structure_visibility_touched.get(index).copied().unwrap_or(false)
+                        if self
+                            .structure_auto_activate_pending
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false)
+                            && !self
+                                .structure_visibility_touched
+                                .get(index)
+                                .copied()
+                                .unwrap_or(false)
                         {
                             if let Some(roi) = self.structures.get_mut(index) {
                                 roi.visible = true;
                             }
-                            if let Some(flag) = self.structure_auto_activate_pending.get_mut(index) {
+                            if let Some(flag) = self.structure_auto_activate_pending.get_mut(index)
+                            {
                                 *flag = false;
                             }
                         }
@@ -91,9 +104,11 @@ impl MprViewer {
     ) {
         if !self.structure_masks_dirty
             && let Some(cache) = self.structure_masks.as_ref()
-                && cache.dims == dims && cache.spacing == spacing {
-                    return;
-                }
+            && cache.dims == dims
+            && cache.spacing == spacing
+        {
+            return;
+        }
 
         if self.structure_masks_pending.is_some() {
             return;
@@ -127,10 +142,11 @@ impl MprViewer {
         }
 
         if let Some(cache) = self.structure_masks.as_ref()
-            && (cache.dims != dims || cache.spacing != spacing) {
-                self.structure_masks = None;
-                self.structure_volume_mm3 = vec![None; self.structures.len()];
-            }
+            && (cache.dims != dims || cache.spacing != spacing)
+        {
+            self.structure_masks = None;
+            self.structure_volume_mm3 = vec![None; self.structures.len()];
+        }
 
         if self.structure_masks.is_none() {
             self.structure_masks = Some(StructureMaskCache {
@@ -147,10 +163,7 @@ impl MprViewer {
             if self.structure_deferred_large[i] != is_large {
                 self.structure_deferred_large[i] = is_large;
             }
-            if is_large
-                && !self.structure_visibility_touched[i]
-                && self.structures[i].visible
-            {
+            if is_large && !self.structure_visibility_touched[i] && self.structures[i].visible {
                 self.structures[i].visible = false;
                 auto_changed = true;
             }
@@ -200,7 +213,11 @@ impl MprViewer {
             .unwrap_or_else(|| vec![true; self.structures.len()]);
         let build_flags: Vec<bool> = (0..self.structures.len())
             .map(|i| {
-                let requested = self.structure_auto_activate_pending.get(i).copied().unwrap_or(false)
+                let requested = self
+                    .structure_auto_activate_pending
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false)
                     || self.structures.get(i).map(|s| s.visible).unwrap_or(false);
                 requested && missing_flags.get(i).copied().unwrap_or(true)
             })

@@ -83,15 +83,26 @@ fn draw_reference(ui: &mut egui::Ui, idx: usize, entry: &DoseReferenceEntry) {
                 tags.push(format!("Purpose: {}", entry.dose_value_purpose));
             }
             if !entry.dose_value_interpretation.is_empty() {
-                tags.push(format!("Interpretation: {}", entry.dose_value_interpretation));
+                tags.push(format!(
+                    "Interpretation: {}",
+                    entry.dose_value_interpretation
+                ));
             }
             if !tags.is_empty() {
-                ui.label(RichText::new(tags.join("   ·   ")).small().color(TEXT_SECONDARY));
+                ui.label(
+                    RichText::new(tags.join("   ·   "))
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
             }
 
             // ── Identity / authored detail ─────────────────────────────────────
             if let Some(roi) = entry.referenced_roi_number {
-                ui.label(RichText::new(format!("Referenced ROI #{roi}")).small().color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(format!("Referenced ROI #{roi}"))
+                        .small()
+                        .color(TEXT_MUTED),
+                );
             }
             if let Some([x, y, z]) = entry.point_coordinates {
                 ui.label(
@@ -126,10 +137,18 @@ fn draw_dose_summary(ui: &mut egui::Ui, entry: &DoseReferenceEntry) {
     });
 
     let is_target = entry.ref_type.eq_ignore_ascii_case("TARGET");
-    match (is_target, entry.target_prescription_dose, entry.calculated_dose) {
+    match (
+        is_target,
+        entry.target_prescription_dose,
+        entry.calculated_dose,
+    ) {
         (true, Some(presc), Some(calc)) => {
             let delta = calc - presc;
-            let pct = if presc != 0.0 { calc / presc * 100.0 } else { 0.0 };
+            let pct = if presc != 0.0 {
+                calc / presc * 100.0
+            } else {
+                0.0
+            };
             // "Within prescription" when min/max bounds are present and satisfied;
             // otherwise fall back to a ±5 % tolerance around the prescription.
             let ok = within_bounds(calc, entry.target_min_dose, entry.target_max_dose)
@@ -164,7 +183,11 @@ fn draw_dose_summary(ui: &mut egui::Ui, entry: &DoseReferenceEntry) {
         extra.push(format!("Target max: {}", fmt_gy(d)));
     }
     if !extra.is_empty() {
-        ui.label(RichText::new(extra.join("   ·   ")).small().color(TEXT_MUTED));
+        ui.label(
+            RichText::new(extra.join("   ·   "))
+                .small()
+                .color(TEXT_MUTED),
+        );
     }
 }
 

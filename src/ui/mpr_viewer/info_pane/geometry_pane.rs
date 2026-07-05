@@ -1,35 +1,39 @@
 use egui::{Color32, RichText, Sense, Ui};
 
-use super::super::MprViewer;
-use super::super::types::{AnglePhase, DistancePhase, GeometryItem, GeometryTool, PaneDirtyFlags};
-use super::super::geometry::{normalize3, dot3, patient_to_voxel_unclamped};
 use super::super::MarkerKind;
-use super::{TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, TAB_ACTIVE_FILL, TAB_IDLE_FILL, TAB_STROKE};
+use super::super::MprViewer;
+use super::super::geometry::{dot3, normalize3, patient_to_voxel_unclamped};
+use super::super::types::{AnglePhase, DistancePhase, GeometryItem, GeometryTool, PaneDirtyFlags};
+use super::{TAB_ACTIVE_FILL, TAB_IDLE_FILL, TAB_STROKE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 /// Renders the [Point] / [Distance] / [Angle] tool-selector buttons and an
 /// optional in-progress hint line. Shared between compact and full geometry panels.
 pub(super) fn render_geometry_tool_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
     let is_distance = matches!(viewer.active_geometry_tool, GeometryTool::Distance(_));
-    let is_angle    = matches!(viewer.active_geometry_tool, GeometryTool::Angle(_));
-    let is_none     = matches!(viewer.active_geometry_tool, GeometryTool::None);
+    let is_angle = matches!(viewer.active_geometry_tool, GeometryTool::Angle(_));
+    let is_none = matches!(viewer.active_geometry_tool, GeometryTool::None);
 
     ui.horizontal(|ui| {
         let make_btn = |label: &str, active: bool| {
-            egui::Button::new(
-                RichText::new(label).size(11.0).color(TEXT_PRIMARY),
-            )
-            .fill(if active { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
-            .stroke(egui::Stroke::new(1.0, TAB_STROKE))
+            egui::Button::new(RichText::new(label).size(11.0).color(TEXT_PRIMARY))
+                .fill(if active {
+                    TAB_ACTIVE_FILL
+                } else {
+                    TAB_IDLE_FILL
+                })
+                .stroke(egui::Stroke::new(1.0, TAB_STROKE))
         };
 
-        if ui.add(make_btn("Point", is_none))
+        if ui
+            .add(make_btn("Point", is_none))
             .on_hover_text("Double-click in a viewport to place a point marker")
             .clicked()
         {
             viewer.active_geometry_tool = GeometryTool::None;
         }
 
-        if ui.add(make_btn("Distance", is_distance))
+        if ui
+            .add(make_btn("Distance", is_distance))
             .on_hover_text("Click two points in a viewport to measure distance")
             .clicked()
         {
@@ -40,7 +44,8 @@ pub(super) fn render_geometry_tool_buttons(viewer: &mut MprViewer, ui: &mut Ui) 
             };
         }
 
-        if ui.add(make_btn("Angle", is_angle))
+        if ui
+            .add(make_btn("Angle", is_angle))
             .on_hover_text("Click three points in a viewport to measure an angle")
             .clicked()
         {
@@ -53,12 +58,12 @@ pub(super) fn render_geometry_tool_buttons(viewer: &mut MprViewer, ui: &mut Ui) 
     });
 
     let hint = match &viewer.active_geometry_tool {
-        GeometryTool::Distance(DistancePhase::WaitingFirst)      => Some("Click first point"),
-        GeometryTool::Distance(DistancePhase::WaitingSecond(_))  => Some("Click second point"),
-        GeometryTool::Angle(AnglePhase::WaitingFirst)            => Some("Click first arm point"),
-        GeometryTool::Angle(AnglePhase::WaitingSecond(_))        => Some("Click vertex"),
-        GeometryTool::Angle(AnglePhase::WaitingThird(_, _))      => Some("Click second arm point"),
-        _                                                         => None,
+        GeometryTool::Distance(DistancePhase::WaitingFirst) => Some("Click first point"),
+        GeometryTool::Distance(DistancePhase::WaitingSecond(_)) => Some("Click second point"),
+        GeometryTool::Angle(AnglePhase::WaitingFirst) => Some("Click first arm point"),
+        GeometryTool::Angle(AnglePhase::WaitingSecond(_)) => Some("Click vertex"),
+        GeometryTool::Angle(AnglePhase::WaitingThird(_, _)) => Some("Click second arm point"),
+        _ => None,
     };
     if let Some(hint) = hint {
         ui.label(RichText::new(hint).small().italics().color(TEXT_MUTED));
@@ -87,24 +92,32 @@ pub(super) fn render_geometry_compact(
 
     // ── Point markers ─────────────────────────────────────────────────────────
     struct MarkerSnap {
-        x: f32, y: f32, z: f32,
+        x: f32,
+        y: f32,
+        z: f32,
         hu: f32,
         dose_gy: Option<f32>,
         desc: String,
         deletable: bool,
     }
-    let snaps: Vec<MarkerSnap> = viewer.markers.iter().map(|m| MarkerSnap {
-        x: m.x_mm, y: m.y_mm, z: m.z_mm,
-        hu: m.hu,
-        dose_gy: m.dose_gy,
-        desc: match &m.kind {
-            MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
-            MarkerKind::UserDefined  => "user-defined".to_owned(),
-        },
-        deletable: matches!(m.kind, MarkerKind::UserDefined),
-    }).collect();
+    let snaps: Vec<MarkerSnap> = viewer
+        .markers
+        .iter()
+        .map(|m| MarkerSnap {
+            x: m.x_mm,
+            y: m.y_mm,
+            z: m.z_mm,
+            hu: m.hu,
+            dose_gy: m.dose_gy,
+            desc: match &m.kind {
+                MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
+                MarkerKind::UserDefined => "user-defined".to_owned(),
+            },
+            deletable: matches!(m.kind, MarkerKind::UserDefined),
+        })
+        .collect();
 
-    let mut to_jump:          Option<usize> = None;
+    let mut to_jump: Option<usize> = None;
     let mut to_delete_marker: Option<usize> = None;
 
     for (i, snap) in snaps.iter().enumerate() {
@@ -123,7 +136,11 @@ pub(super) fn render_geometry_compact(
             })
             .body(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("HU: {:.0}", snap.hu)).small().color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(format!("HU: {:.0}", snap.hu))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
                     if let Some(dose) = snap.dose_gy {
                         ui.label(
                             RichText::new(format!("{:.3} Gy", dose))
@@ -143,17 +160,20 @@ pub(super) fn render_geometry_compact(
         dirty.mark_all();
     }
     if let Some(i) = to_jump
-        && let Some((nz, ny, nx)) = vol_dims {
-            let snap   = &snaps[i];
-            let iop    = viewer.iop_or_identity();
-            let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-            if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [snap.x, snap.y, snap.z]) {
-                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                dirty.mark_all();
-            }
+        && let Some((nz, ny, nx)) = vol_dims
+    {
+        let snap = &snaps[i];
+        let iop = viewer.iop_or_identity();
+        let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+        if let Some((vx, vy, vz)) =
+            patient_to_voxel_unclamped(iop, origin, spacing, [snap.x, snap.y, snap.z])
+        {
+            viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+            viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+            viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+            dirty.mark_all();
         }
+    }
 
     // ── Distance / Angle items ────────────────────────────────────────────────
     let mut to_delete_geom: Option<usize> = None;
@@ -161,8 +181,8 @@ pub(super) fn render_geometry_compact(
         ui.horizontal(|ui| {
             match item {
                 GeometryItem::Distance { p1, p2 } => {
-                    let d = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
-                    let dist = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
+                    let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     ui.label(
                         RichText::new(format!("Distance: {dist:.1} mm"))
                             .small()
@@ -170,8 +190,8 @@ pub(super) fn render_geometry_compact(
                     );
                 }
                 GeometryItem::Angle { arm1, apex, arm2 } => {
-                    let v1 = [arm1[0]-apex[0], arm1[1]-apex[1], arm1[2]-apex[2]];
-                    let v2 = [arm2[0]-apex[0], arm2[1]-apex[1], arm2[2]-apex[2]];
+                    let v1 = [arm1[0] - apex[0], arm1[1] - apex[1], arm1[2] - apex[2]];
+                    let v2 = [arm2[0] - apex[0], arm2[1] - apex[1], arm2[2] - apex[2]];
                     let n1 = normalize3(v1);
                     let n2 = normalize3(v2);
                     let angle = dot3(n1, n2).clamp(-1.0, 1.0).acos().to_degrees();
@@ -204,7 +224,12 @@ pub(super) fn render_geometry(
     ui.add_space(4.0);
 
     if viewer.markers.is_empty() && viewer.geometry_items.is_empty() {
-        ui.label(RichText::new("No measurements placed.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No measurements placed.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     }
 
@@ -230,17 +255,21 @@ pub(super) fn render_geometry(
             });
 
         type MarkerRow = (f32, f32, f32, f32, Option<f32>, String, bool);
-        let marker_data: Vec<MarkerRow> = viewer.markers.iter().map(|m| {
-            let desc = match &m.kind {
-                MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
-                MarkerKind::UserDefined  => "user-defined".to_owned(),
-            };
-            let deletable = matches!(m.kind, MarkerKind::UserDefined);
-            (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
-        }).collect();
+        let marker_data: Vec<MarkerRow> = viewer
+            .markers
+            .iter()
+            .map(|m| {
+                let desc = match &m.kind {
+                    MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
+                    MarkerKind::UserDefined => "user-defined".to_owned(),
+                };
+                let deletable = matches!(m.kind, MarkerKind::UserDefined);
+                (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
+            })
+            .collect();
 
         let mut to_delete: Option<usize> = None;
-        let mut to_jump:   Option<usize> = None;
+        let mut to_jump: Option<usize> = None;
         egui::Grid::new("marker_rows")
             .num_columns(ncols)
             .spacing([4.0, 2.0])
@@ -248,15 +277,27 @@ pub(super) fn render_geometry(
             .show(ui, |ui| {
                 for (i, (x, y, z, hu, dose, desc, deletable)) in marker_data.iter().enumerate() {
                     let responses = [
-                        ui.add(egui::Label::new(RichText::new(format!("{x:.1}")).small()).sense(Sense::click())),
-                        ui.add(egui::Label::new(RichText::new(format!("{y:.1}")).small()).sense(Sense::click())),
-                        ui.add(egui::Label::new(RichText::new(format!("{z:.1}")).small()).sense(Sense::click())),
-                        ui.add(egui::Label::new(RichText::new(format!("{hu:.0}")).small()).sense(Sense::click())),
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{x:.1}")).small())
+                                .sense(Sense::click()),
+                        ),
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{y:.1}")).small())
+                                .sense(Sense::click()),
+                        ),
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{z:.1}")).small())
+                                .sense(Sense::click()),
+                        ),
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{hu:.0}")).small())
+                                .sense(Sense::click()),
+                        ),
                     ];
                     if show_dose_col {
                         let dose_text = match dose {
                             Some(v) => format!("{v:.3}"),
-                            None    => "—".to_owned(),
+                            None => "—".to_owned(),
                         };
                         ui.label(RichText::new(dose_text).small());
                     }
@@ -283,17 +324,19 @@ pub(super) fn render_geometry(
             dirty.mark_all();
         }
         if let Some(i) = to_jump
-            && let Some((nz, ny, nx)) = vol_dims {
-                let (x, y, z, _, _, _, _) = marker_data[i];
-                let iop    = viewer.iop_or_identity();
-                let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-                if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x, y, z]) {
-                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
+            && let Some((nz, ny, nx)) = vol_dims
+        {
+            let (x, y, z, _, _, _, _) = marker_data[i];
+            let iop = viewer.iop_or_identity();
+            let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+            if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x, y, z])
+            {
+                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
             }
+        }
     }
 
     // ── Distance / Angle items ────────────────────────────────────────────────
@@ -314,8 +357,8 @@ pub(super) fn render_geometry(
                 for (i, item) in viewer.geometry_items.iter().enumerate() {
                     match item {
                         GeometryItem::Distance { p1, p2 } => {
-                            let d = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
-                            let dist = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
+                            let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+                            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                             ui.label(RichText::new("Distance").small().color(TEXT_MUTED));
                             ui.label(
                                 RichText::new(format!("{dist:.1} mm"))
@@ -324,8 +367,8 @@ pub(super) fn render_geometry(
                             );
                         }
                         GeometryItem::Angle { arm1, apex, arm2 } => {
-                            let v1 = [arm1[0]-apex[0], arm1[1]-apex[1], arm1[2]-apex[2]];
-                            let v2 = [arm2[0]-apex[0], arm2[1]-apex[1], arm2[2]-apex[2]];
+                            let v1 = [arm1[0] - apex[0], arm1[1] - apex[1], arm1[2] - apex[2]];
+                            let v2 = [arm2[0] - apex[0], arm2[1] - apex[1], arm2[2] - apex[2]];
                             let n1 = normalize3(v1);
                             let n2 = normalize3(v2);
                             let angle = dot3(n1, n2).clamp(-1.0, 1.0).acos().to_degrees();

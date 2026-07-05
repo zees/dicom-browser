@@ -1,10 +1,7 @@
+use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use log::debug;
-use egui::{
-    Color32, Rect, RichText, Sense, Stroke, TextureHandle,
-    TextureOptions, Vec2,
-};
 
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 
 use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
 use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure};
@@ -13,12 +10,12 @@ mod bev;
 mod dvh;
 mod geometry;
 mod info_pane;
-mod types;
 mod slice_extraction;
 mod structure_cache;
-mod structure_mesh;
 mod structure_masks;
+mod structure_mesh;
 mod three_d;
+mod types;
 mod viewport_render;
 
 /// One-time GPU resource setup for the 3D info pane. Call at app start with
@@ -28,12 +25,12 @@ pub fn three_d_ensure_renderer(render_state: &eframe::egui_wgpu::RenderState) {
 }
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
-use types::{
-    BevRenderMsg, BevState, InfoPaneKind, MaximizedQuadrant, Plane, ViewportState,
-    StructureMaskCache, StructureBuildMsg,
-};
-use slice_extraction::{extract_slice_image, DoseOverlayParams, RegOverlayParams};
+use slice_extraction::{DoseOverlayParams, RegOverlayParams, extract_slice_image};
 use structure_cache::structure_z_range_mm;
+use types::{
+    BevRenderMsg, BevState, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
+    StructureMaskCache, ViewportState,
+};
 
 type PrepareForBuildResult = (
     Vec<RawFrame>,
@@ -41,7 +38,7 @@ type PrepareForBuildResult = (
     Option<(f32, f32, f32)>,
     Option<[f32; 6]>,
     Option<String>,
-    Vec<String>,   // per-frame SOPInstanceUIDs, same index as frames
+    Vec<String>, // per-frame SOPInstanceUIDs, same index as frames
 );
 
 // ---------------------------------------------------------------------------
@@ -49,8 +46,8 @@ type PrepareForBuildResult = (
 // ---------------------------------------------------------------------------
 
 pub use types::{
-    GeometryItem, GeometryTool,
-    LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta, PointMarker, RtBundleDisplayInfo,
+    GeometryItem, GeometryTool, LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta,
+    PointMarker, RtBundleDisplayInfo,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,19 +76,19 @@ pub use types::{
 /// architecture.
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
-    frames:          Vec<RawFrame>,
-    frame_order:     Vec<(usize, usize)>,
-    frame_sop_uids:  Vec<String>,
+    frames: Vec<RawFrame>,
+    frame_order: Vec<(usize, usize)>,
+    frame_sop_uids: Vec<String>,
 
     // ── Volume ──────────────────────────────────────────────────────────────
     pub volume: Option<Arc<ImageVolume>>,
 
     // ── Shared display state ─────────────────────────────────────────────────
     /// 3-D cursor in voxel space — single source of truth for all viewports.
-    pub cursor:        Cursor3D,
+    pub cursor: Cursor3D,
     pub window_center: f64,
-    pub window_width:  f64,
-    pub error:         Option<String>,
+    pub window_width: f64,
+    pub error: Option<String>,
 
     // ── Per-viewport state: [0]=Axial, [1]=Coronal, [2]=Sagittal ────────────
     viewports: [ViewportState; 3],
@@ -201,19 +198,19 @@ pub struct MprViewer {
 
     // ── Registration overlay (optional) ──────────────────────────────────────
     /// Secondary series volume to overlay (resampled into primary space).
-    pub reg_secondary:      Option<Arc<ImageVolume>>,
+    pub reg_secondary: Option<Arc<ImageVolume>>,
     /// ImageOrientationPatient of the secondary series.
-    pub reg_secondary_iop:  Option<[f32; 6]>,
+    pub reg_secondary_iop: Option<[f32; 6]>,
     /// Secondary→primary 4×4 matrix (forward direction).
-    pub reg_matrix_fwd:     Option<[[f32; 4]; 4]>,
+    pub reg_matrix_fwd: Option<[[f32; 4]; 4]>,
     /// Primary→secondary 4×4 matrix (inverse; used for per-pixel lookup).
-    pub reg_matrix_inv:     Option<[[f32; 4]; 4]>,
+    pub reg_matrix_inv: Option<[[f32; 4]; 4]>,
     /// 0 = primary only (blue), 1 = secondary only (amber).
-    pub reg_blend:          f32,
-    pub reg_show_primary:   bool,
+    pub reg_blend: f32,
+    pub reg_show_primary: bool,
     pub reg_show_secondary: bool,
-    pub reg_secondary_wc:   f64,
-    pub reg_secondary_ww:   f64,
+    pub reg_secondary_wc: f64,
+    pub reg_secondary_ww: f64,
 
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
@@ -269,27 +266,27 @@ impl MprViewer {
     /// initial value is never seen in practice.
     pub fn new(patient: PatientInfo) -> Self {
         Self {
-            frames:         Vec::new(),
-            frame_order:    Vec::new(),
+            frames: Vec::new(),
+            frame_order: Vec::new(),
             frame_sop_uids: Vec::new(),
-            volume:         None,
-            cursor:      Cursor3D::new(0.0, 0.0, 0.0),
+            volume: None,
+            cursor: Cursor3D::new(0.0, 0.0, 0.0),
             window_center: 0.0,
-            window_width:  1.0,
-            error:       None,
+            window_width: 1.0,
+            error: None,
             viewports: [
                 ViewportState::new(Plane::Axial),
                 ViewportState::new(Plane::Coronal),
                 ViewportState::new(Plane::Sagittal),
             ],
-            pending:         PendingVolumeMeta::default(),
-            build_progress:  None,
-            building:        false,
+            pending: PendingVolumeMeta::default(),
+            build_progress: None,
+            building: false,
             has_gray_frames: false,
             placeholder_tex: None,
-            zoom:            1.0,
-            overlays:    Vec::new(),
-            structures:  Vec::new(),
+            zoom: 1.0,
+            overlays: Vec::new(),
+            structures: Vec::new(),
             structure_masks: None,
             structure_masks_dirty: true,
             structure_masks_pending: None,
@@ -304,10 +301,10 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
-            markers:              Vec::new(),
-            geometry_items:       Vec::new(),
+            markers: Vec::new(),
+            geometry_items: Vec::new(),
             active_geometry_tool: GeometryTool::None,
-            geometry_drag:        None,
+            geometry_drag: None,
             loaded_instances: Vec::new(),
             pending_open_instance: None,
             native_instance_ref: None,
@@ -322,18 +319,19 @@ impl MprViewer {
             rt_plan: None,
             bev_state: BevState::new(),
             three_d_state: three_d::ThreeDState::new(),
-            reg_secondary:      None,
-            reg_secondary_iop:  None,
-            reg_matrix_fwd:     None,
-            reg_matrix_inv:     None,
-            reg_blend:          0.5,
-            reg_show_primary:   true,
+            reg_secondary: None,
+            reg_secondary_iop: None,
+            reg_matrix_fwd: None,
+            reg_matrix_inv: None,
+            reg_blend: 0.5,
+            reg_show_primary: true,
             reg_show_secondary: true,
-            reg_secondary_wc:   128.0,
-            reg_secondary_ww:   256.0,
+            reg_secondary_wc: 128.0,
+            reg_secondary_ww: 256.0,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
-            show_contour_vertices: crate::config::AppSettings::load_or_default().show_contour_vertices,
+            show_contour_vertices: crate::config::AppSettings::load_or_default()
+                .show_contour_vertices,
             iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
             show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
             show_treatment_beams: true,
@@ -354,7 +352,6 @@ impl MprViewer {
     pub fn set_show_contour_vertices(&mut self, on: bool) {
         self.show_contour_vertices = on;
     }
-
 
     /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh
     /// skin/bone build on next paint.
@@ -394,7 +391,7 @@ impl MprViewer {
 
     fn slice_texture_options(&self) -> TextureOptions {
         match self.image_interpolation {
-            ImageInterpolation::Linear  => TextureOptions::LINEAR,
+            ImageInterpolation::Linear => TextureOptions::LINEAR,
             ImageInterpolation::Nearest => TextureOptions::NEAREST,
         }
     }
@@ -455,11 +452,11 @@ impl MprViewer {
 
     /// Apply a completed volume (built off-thread) and re-centre the cursor.
     pub fn apply_volume(&mut self, volume: ImageVolume) {
-        self.building       = false;
+        self.building = false;
         self.build_progress = None;
         self.cursor = Cursor3D::centered(
-            volume.cols()     as u32,
-            volume.rows()     as u32,
+            volume.cols() as u32,
+            volume.rows() as u32,
             volume.n_slices(),
         );
         // The volume itself is now the authoritative source for spacing /
@@ -480,18 +477,18 @@ impl MprViewer {
     pub fn apply_reg_overlay(
         &mut self,
         secondary: ImageVolume,
-        iop:            [f32; 6],
+        iop: [f32; 6],
         reg_matrix_fwd: [[f32; 4]; 4],
         reg_matrix_inv: [[f32; 4]; 4],
-        wc:  f64,
-        ww:  f64,
+        wc: f64,
+        ww: f64,
     ) {
-        self.reg_secondary     = Some(Arc::new(secondary));
+        self.reg_secondary = Some(Arc::new(secondary));
         self.reg_secondary_iop = Some(iop);
-        self.reg_matrix_fwd    = Some(reg_matrix_fwd);
-        self.reg_matrix_inv    = Some(reg_matrix_inv);
-        self.reg_secondary_wc  = wc;
-        self.reg_secondary_ww  = ww;
+        self.reg_matrix_fwd = Some(reg_matrix_fwd);
+        self.reg_matrix_inv = Some(reg_matrix_inv);
+        self.reg_secondary_wc = wc;
+        self.reg_secondary_ww = ww;
         for vp in &mut self.viewports {
             vp.invalidate();
         }
@@ -505,7 +502,9 @@ impl MprViewer {
                 "RTSTRUCT ROI[{i}] '{}' contours={} z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
                 s.name,
                 s.contours.len(),
-                s.sampling_geometry.as_ref().and_then(|sp| sp.image_orientation),
+                s.sampling_geometry
+                    .as_ref()
+                    .and_then(|sp| sp.image_orientation),
                 s.sampling_geometry.as_ref().and_then(|sp| sp.slice_spacing),
             );
         }
@@ -539,13 +538,17 @@ impl MprViewer {
     }
 
     fn compute_isocenter_markers(&self) -> Vec<PointMarker> {
-        let Some(plan) = &self.rt_plan else { return Vec::new(); };
-        let Some(vol)  = &self.volume  else { return Vec::new(); };
+        let Some(plan) = &self.rt_plan else {
+            return Vec::new();
+        };
+        let Some(vol) = &self.volume else {
+            return Vec::new();
+        };
 
         let iop = self.iop_or_identity();
         let col_dir = [iop[0], iop[1], iop[2]];
         let row_dir = [iop[3], iop[4], iop[5]];
-        let normal  = geometry::cross3(col_dir, row_dir);
+        let normal = geometry::cross3(col_dir, row_dir);
         let (dz, dy, dx) = vol.spacing;
 
         let dose_overlay = self.overlays.iter().find(|o| o.visible);
@@ -554,7 +557,9 @@ impl MprViewer {
         let mut unique: Vec<[f32; 3]> = Vec::new();
         for beam in &plan.beams {
             for cp in &beam.control_points {
-                let Some(iso) = cp.isocenter_mm else { continue; };
+                let Some(iso) = cp.isocenter_mm else {
+                    continue;
+                };
                 let dup = unique.iter().any(|e| {
                     (iso[0] - e[0]).abs() < 0.5
                         && (iso[1] - e[1]).abs() < 0.5
@@ -578,9 +583,9 @@ impl MprViewer {
 
                 let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
                 let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
-                let zi = (geometry::dot3(off, normal)  / dz).round() as isize;
-                let nx = vol.cols()     as isize;
-                let ny = vol.rows()     as isize;
+                let zi = (geometry::dot3(off, normal) / dz).round() as isize;
+                let nx = vol.cols() as isize;
+                let ny = vol.rows() as isize;
                 let nz = vol.n_slices() as isize;
                 let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
                     vol.data[[zi as usize, yi as usize, xi as usize]]
@@ -590,26 +595,35 @@ impl MprViewer {
 
                 // Sample dose at the patient-space isocenter position.
                 let dose_gy = dose_overlay.and_then(|ov| {
-                    let d_iop  = ov.iop;
-                    let d_col  = [d_iop[0], d_iop[1], d_iop[2]];
-                    let d_row  = [d_iop[3], d_iop[4], d_iop[5]];
-                    let d_nrm  = geometry::cross3(d_col, d_row);
+                    let d_iop = ov.iop;
+                    let d_col = [d_iop[0], d_iop[1], d_iop[2]];
+                    let d_row = [d_iop[3], d_iop[4], d_iop[5]];
+                    let d_nrm = geometry::cross3(d_col, d_row);
                     let (d_dz, d_dy, d_dx) = ov.volume.spacing;
                     let d_orig = ov.volume.origin;
-                    let doff   = [iso[0] - d_orig[0], iso[1] - d_orig[1], iso[2] - d_orig[2]];
-                    let dc     = geometry::dot3(doff, d_col) / d_dx;
-                    let dr     = geometry::dot3(doff, d_row) / d_dy;
-                    let dz_f   = geometry::dot3(doff, d_nrm) / d_dz;
+                    let doff = [iso[0] - d_orig[0], iso[1] - d_orig[1], iso[2] - d_orig[2]];
+                    let dc = geometry::dot3(doff, d_col) / d_dx;
+                    let dr = geometry::dot3(doff, d_row) / d_dy;
+                    let dz_f = geometry::dot3(doff, d_nrm) / d_dz;
                     let vnz = ov.volume.n_slices() as f32;
-                    let vnr = ov.volume.rows()     as f32;
-                    let vnc = ov.volume.cols()     as f32;
+                    let vnr = ov.volume.rows() as f32;
+                    let vnc = ov.volume.cols() as f32;
                     if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
                         return None;
                     }
-                    Some(slice_extraction::dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+                    Some(slice_extraction::dose_sample_trilinear(
+                        &ov.volume, dz_f, dr, dc,
+                    ))
                 });
 
-                PointMarker { x_mm: iso[0], y_mm: iso[1], z_mm: iso[2], hu, dose_gy, kind: MarkerKind::Isocenter(i + 1) }
+                PointMarker {
+                    x_mm: iso[0],
+                    y_mm: iso[1],
+                    z_mm: iso[2],
+                    hu,
+                    dose_gy,
+                    kind: MarkerKind::Isocenter(i + 1),
+                }
             })
             .collect()
     }
@@ -638,8 +652,12 @@ impl MprViewer {
             self.dvh_cache.resize_with(n, || None);
         }
 
-        let Some(overlay) = self.overlays.get(dose_idx) else { return; };
-        let Some(cache) = self.structure_masks.as_ref() else { return; };
+        let Some(overlay) = self.overlays.get(dose_idx) else {
+            return;
+        };
+        let Some(cache) = self.structure_masks.as_ref() else {
+            return;
+        };
         let dose_volume = Arc::clone(&overlay.volume);
         let dose_iop = overlay.iop;
         // RT structure contours are stored relative to the CT volume origin
@@ -648,20 +666,28 @@ impl MprViewer {
         let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
 
         for si in 0..n {
-            if !self.structure_dvh_selected.get(si).copied().unwrap_or(false) {
+            if !self
+                .structure_dvh_selected
+                .get(si)
+                .copied()
+                .unwrap_or(false)
+            {
                 continue;
             }
             if self.dvh_cache[si].is_some() {
                 continue;
             }
-            let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else { continue; };
+            let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else {
+                continue;
+            };
             let d = dvh::compute_dvh(mesh, &dose_volume, dose_iop, mesh_frame_origin);
             self.dvh_cache[si] = Some(d);
         }
     }
 
     fn refresh_isocenter_markers(&mut self) {
-        let user_markers: Vec<PointMarker> = self.markers
+        let user_markers: Vec<PointMarker> = self
+            .markers
             .drain(..)
             .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
             .collect();
@@ -686,7 +712,9 @@ impl MprViewer {
     }
 
     pub(super) fn set_active_beam(&mut self, beam_index: usize) {
-        let Some(plan) = self.rt_plan.as_ref() else { return; };
+        let Some(plan) = self.rt_plan.as_ref() else {
+            return;
+        };
         let max_index = plan.beams.len().saturating_sub(1);
         let beam_index = beam_index.min(max_index);
         if self.bev_state.active_beam != beam_index {
@@ -698,9 +726,12 @@ impl MprViewer {
     }
 
     pub(super) fn step_bev_control_point(&mut self, delta: i32) {
-        let Some(beam) = self.active_beam() else { return; };
+        let Some(beam) = self.active_beam() else {
+            return;
+        };
         let max_index = beam.control_points.len().saturating_sub(1) as i32;
-        let next = (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
+        let next =
+            (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
         if self.bev_state.active_control_point != next {
             self.bev_state.active_control_point = next;
             self.bev_state.invalidate();
@@ -726,15 +757,23 @@ impl MprViewer {
 
     pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
         if let Some(rx) = &self.bev_state.pending
-            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
-                self.bev_state.tex = Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
-                self.bev_state.extent_mm = extent_mm;
-                self.bev_state.pending = None;
-            }
+            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv()
+        {
+            self.bev_state.tex =
+                Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
+            self.bev_state.extent_mm = extent_mm;
+            self.bev_state.pending = None;
+        }
 
-        let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
-    let Some(beam) = self.active_beam().cloned() else { return; };
-        let Some(control_point) = self.active_control_point().cloned() else { return; };
+        let Some(vol) = self.volume.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(beam) = self.active_beam().cloned() else {
+            return;
+        };
+        let Some(control_point) = self.active_control_point().cloned() else {
+            return;
+        };
 
         let size_px = size_px.max(128);
         if self.bev_state.requested_size_px != size_px {
@@ -784,17 +823,23 @@ impl MprViewer {
         view_extent: f32,
     ) {
         if let Some(rx) = &self.bev_state.beam_plane_pending
-            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv() {
-                self.bev_state.beam_plane_tex = Some(
-                    ctx.load_texture("mpr_beam_plane", image, self.slice_texture_options()),
-                );
-                self.bev_state.beam_plane_extent_mm = extent_mm;
-                self.bev_state.beam_plane_pending = None;
-            }
+            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv()
+        {
+            self.bev_state.beam_plane_tex =
+                Some(ctx.load_texture("mpr_beam_plane", image, self.slice_texture_options()));
+            self.bev_state.beam_plane_extent_mm = extent_mm;
+            self.bev_state.beam_plane_pending = None;
+        }
 
-        let Some(vol) = self.volume.as_ref().map(Arc::clone) else { return; };
-        let Some(beam) = self.active_beam().cloned() else { return; };
-        let Some(cp) = self.active_control_point().cloned() else { return; };
+        let Some(vol) = self.volume.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(beam) = self.active_beam().cloned() else {
+            return;
+        };
+        let Some(cp) = self.active_control_point().cloned() else {
+            return;
+        };
 
         let size_px = size_px.max(64);
         if self.bev_state.beam_plane_size_px != size_px {
@@ -820,12 +865,15 @@ impl MprViewer {
         self.bev_state.beam_plane_pending = Some(rx);
         self.bev_state.beam_plane_dirty = false;
         rayon::spawn(move || {
-            let image = bev::render_beam_plane_slice(&vol, iop, &beam, &cp, wc, ww, size_px, view_extent);
-            let _ = tx.send(BevRenderMsg { image, extent_mm: view_extent });
+            let image =
+                bev::render_beam_plane_slice(&vol, iop, &beam, &cp, wc, ww, size_px, view_extent);
+            let _ = tx.send(BevRenderMsg {
+                image,
+                extent_mm: view_extent,
+            });
             ctx2.request_repaint();
         });
     }
-
 
     // -----------------------------------------------------------------------
     // Main show method
@@ -924,24 +972,28 @@ impl MprViewer {
         // ── Async texture refresh ─────────────────────────────────────────────
         {
             const NAMES: [&str; 3] = ["mpr_axial", "mpr_coronal", "mpr_sagittal"];
-            let ctx    = ui.ctx().clone();
+            let ctx = ui.ctx().clone();
             let cursor = self.cursor;
-            let wc     = self.window_center;
-            let ww     = self.window_width;
+            let wc = self.window_center;
+            let ww = self.window_width;
 
             let vol_arc = self.volume.as_ref().map(Arc::clone);
 
             let primary_iop: [f32; 6] = self.iop_or_identity();
             let overlay_snapshot: Option<RegOverlayParams> = {
-                match (&self.reg_secondary, self.reg_secondary_iop, self.reg_matrix_inv) {
+                match (
+                    &self.reg_secondary,
+                    self.reg_secondary_iop,
+                    self.reg_matrix_inv,
+                ) {
                     (Some(sec), Some(sec_iop), Some(matrix_inv)) => Some(RegOverlayParams {
-                        secondary_vol:  Arc::clone(sec),
-                        secondary_iop:  sec_iop,
+                        secondary_vol: Arc::clone(sec),
+                        secondary_iop: sec_iop,
                         matrix_inv,
-                        secondary_wc:   self.reg_secondary_wc,
-                        secondary_ww:   self.reg_secondary_ww,
-                        blend:          self.reg_blend,
-                        show_primary:   self.reg_show_primary,
+                        secondary_wc: self.reg_secondary_wc,
+                        secondary_ww: self.reg_secondary_ww,
+                        blend: self.reg_blend,
+                        show_primary: self.reg_show_primary,
                         show_secondary: self.reg_show_secondary,
                     }),
                     _ => None,
@@ -951,15 +1003,17 @@ impl MprViewer {
 
             // Dose-wash: snapshot the first visible overlay (if any).
             // Arc::clone is cheap — no voxel data copied per frame.
-            let dose_snapshot: Option<DoseOverlayParams> = self.overlays.iter()
+            let dose_snapshot: Option<DoseOverlayParams> = self
+                .overlays
+                .iter()
                 .find(|o| o.visible)
                 .map(|o| DoseOverlayParams {
-                    volume:        Arc::clone(&o.volume),
-                    iop:           o.iop,
-                    alpha:         o.alpha,
+                    volume: Arc::clone(&o.volume),
+                    iop: o.iop,
+                    alpha: o.alpha,
                     display_range: o.display_range,
-                    colormap:      o.colormap,
-                    dose_stops:    Arc::new(o.dose_stops.clone()),
+                    colormap: o.colormap,
+                    dose_stops: Arc::new(o.dose_stops.clone()),
                 });
             let dose_arc: Arc<Option<DoseOverlayParams>> = Arc::new(dose_snapshot);
             let zoom = self.zoom;
@@ -969,37 +1023,40 @@ impl MprViewer {
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
                 if let Some(rx) = &vp.pending
-                    && let Ok(img) = rx.try_recv() {
-                        vp.tex     = Some(ctx.load_texture(NAMES[i], img, slice_tex_opts));
-                        vp.pending = None;
-                    }
+                    && let Ok(img) = rx.try_recv()
+                {
+                    vp.tex = Some(ctx.load_texture(NAMES[i], img, slice_tex_opts));
+                    vp.pending = None;
+                }
 
                 // 2. Schedule: if dirty and no task is running, launch one.
-                if vp.dirty && vp.pending.is_none()
-                    && let Some(vol) = vol_arc.as_ref().map(Arc::clone) {
-                        let (tx, rx)   = mpsc::channel();
-                        vp.pending     = Some(rx);
-                        vp.dirty       = false;
-                        let plane      = vp.plane;
-                        let ctx2       = ctx.clone();
-                        let ov_arc     = Arc::clone(&overlay_arc);
-                        let dose_arc   = Arc::clone(&dose_arc);
-                        rayon::spawn(move || {
-                            let img = extract_slice_image(
-                                &vol,
-                                primary_iop,
-                                cursor,
-                                plane,
-                                wc,
-                                ww,
-                                zoom,
-                                ov_arc.as_ref().as_ref(),
-                                dose_arc.as_ref().as_ref(),
-                            );
-                            let _ = tx.send(img);
-                            ctx2.request_repaint();
-                        });
-                    }
+                if vp.dirty
+                    && vp.pending.is_none()
+                    && let Some(vol) = vol_arc.as_ref().map(Arc::clone)
+                {
+                    let (tx, rx) = mpsc::channel();
+                    vp.pending = Some(rx);
+                    vp.dirty = false;
+                    let plane = vp.plane;
+                    let ctx2 = ctx.clone();
+                    let ov_arc = Arc::clone(&overlay_arc);
+                    let dose_arc = Arc::clone(&dose_arc);
+                    rayon::spawn(move || {
+                        let img = extract_slice_image(
+                            &vol,
+                            primary_iop,
+                            cursor,
+                            plane,
+                            wc,
+                            ww,
+                            zoom,
+                            ov_arc.as_ref().as_ref(),
+                            dose_arc.as_ref().as_ref(),
+                        );
+                        let _ = tx.send(img);
+                        ctx2.request_repaint();
+                    });
+                }
 
                 if vp.pending.is_some() {
                     any_pending = true;
@@ -1050,9 +1107,9 @@ impl MprViewer {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
-                        Some(delta.y)
-                    }
+                    egui::Event::MouseWheel {
+                        delta, modifiers, ..
+                    } if modifiers.ctrl => Some(delta.y),
                     _ => None,
                 })
                 .sum()
@@ -1063,15 +1120,27 @@ impl MprViewer {
 
         // ── Per-viewport render + input ───────────────────────────────────────
         let (mut dirty, next_hover, cursor_in_any_viewport) =
-            viewport_render::render_viewport_cells(self, ui, vol_dims, spacing, vp_rects, vp_visible);
-        self.hovered_structure = if cursor_in_any_viewport { next_hover } else { None };
+            viewport_render::render_viewport_cells(
+                self, ui, vol_dims, spacing, vp_rects, vp_visible,
+            );
+        self.hovered_structure = if cursor_in_any_viewport {
+            next_hover
+        } else {
+            None
+        };
         // ── Info content pane (bottom-middle, or full area if maximized) ────
         if info_visible {
             let painter = ui.painter().with_clip_rect(info_content_rect);
             painter.rect_filled(info_content_rect, 0.0, Color32::BLACK);
-            painter.rect_stroke(info_content_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                info_content_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
 
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_content_rect.shrink(8.0)));
+            let mut child =
+                ui.new_child(egui::UiBuilder::new().max_rect(info_content_rect.shrink(8.0)));
             show_info_content(self, &mut child, vol_dims, spacing, &mut dirty);
         }
 
@@ -1079,22 +1148,34 @@ impl MprViewer {
         {
             let painter = ui.painter().with_clip_rect(info_side_rect);
             painter.rect_filled(info_side_rect, 0.0, Color32::BLACK);
-            painter.rect_stroke(info_side_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                info_side_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
 
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(info_side_rect.shrink(8.0)));
+            let mut child =
+                ui.new_child(egui::UiBuilder::new().max_rect(info_side_rect.shrink(8.0)));
             show_info_sidebar(self, &mut child, vol_dims, spacing, &mut dirty);
         }
 
         // ── Propagate dirty flags ─────────────────────────────────────────────
-        if dirty.axial    { self.viewports[0].invalidate(); }
-        if dirty.coronal  { self.viewports[1].invalidate(); }
-        if dirty.sagittal { self.viewports[2].invalidate(); }
+        if dirty.axial {
+            self.viewports[0].invalidate();
+        }
+        if dirty.coronal {
+            self.viewports[1].invalidate();
+        }
+        if dirty.sagittal {
+            self.viewports[2].invalidate();
+        }
 
         // ── App-level fullscreen toggle (lower-right of the whole viewer) ─────
         // Added last so it sits on top of everything else in the hit-test order.
         {
             const BTN_SIZE: f32 = 22.0;
-            const BTN_PAD:  f32 = 6.0;
+            const BTN_PAD: f32 = 6.0;
             let btn_rect = egui::Rect::from_min_size(
                 egui::Pos2::new(
                     avail.max.x - BTN_SIZE - BTN_PAD,
@@ -1108,7 +1189,9 @@ impl MprViewer {
                 ("⛶", "Expand viewer to full screen")
             };
             let button = egui::Button::new(
-                RichText::new(label).size(14.0).color(Color32::from_rgb(240, 240, 240)),
+                RichText::new(label)
+                    .size(14.0)
+                    .color(Color32::from_rgb(240, 240, 240)),
             )
             .fill(Color32::from_rgb(36, 36, 36))
             .stroke(Stroke::new(1.0, Color32::from_gray(96)));

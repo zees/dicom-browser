@@ -40,11 +40,17 @@ pub fn frame_to_color_image(frame: &RawFrame, wc: f64, ww: f64) -> ColorImage {
 /// Convert a 2-D slice of HU values (already rescaled f32) to a `ColorImage`.
 ///
 /// `slice` is row-major: index `[row * cols + col]`.
-pub fn hu_slice_to_color_image(slice: &[f32], rows: usize, cols: usize, wc: f64, ww: f64) -> ColorImage {
+pub fn hu_slice_to_color_image(
+    slice: &[f32],
+    rows: usize,
+    cols: usize,
+    wc: f64,
+    ww: f64,
+) -> ColorImage {
     use rayon::prelude::*;
 
     let lower = wc - ww / 2.0;
-    let range  = ww.max(1.0);
+    let range = ww.max(1.0);
 
     let pixels: Vec<Color32> = slice
         .par_iter()
@@ -52,7 +58,7 @@ pub fn hu_slice_to_color_image(slice: &[f32], rows: usize, cols: usize, wc: f64,
         .collect();
 
     ColorImage {
-        size:        [cols, rows],
+        size: [cols, rows],
         pixels,
         source_size: egui::epaint::vec2(cols as f32, rows as f32),
     }
@@ -71,38 +77,48 @@ pub fn compute_auto_window(frame: &RawFrame) -> (f64, f64) {
             rescale_slope: slope,
             rescale_intercept: intercept,
             ..
-        } => {
-            match (bits_allocated, pixel_repr) {
-                (16, 1) => {
-                    for b in bytes.chunks_exact(2) {
-                        let v = i16::from_le_bytes([b[0], b[1]]) as f64 * slope + intercept;
-                        if v < min { min = v; }
-                        if v > max { max = v; }
+        } => match (bits_allocated, pixel_repr) {
+            (16, 1) => {
+                for b in bytes.chunks_exact(2) {
+                    let v = i16::from_le_bytes([b[0], b[1]]) as f64 * slope + intercept;
+                    if v < min {
+                        min = v;
                     }
-                }
-                (16, _) => {
-                    for b in bytes.chunks_exact(2) {
-                        let v = u16::from_le_bytes([b[0], b[1]]) as f64 * slope + intercept;
-                        if v < min { min = v; }
-                        if v > max { max = v; }
-                    }
-                }
-                _ => {
-                    for &b in bytes.iter() {
-                        let v = b as f64 * slope + intercept;
-                        if v < min { min = v; }
-                        if v > max { max = v; }
+                    if v > max {
+                        max = v;
                     }
                 }
             }
-        }
+            (16, _) => {
+                for b in bytes.chunks_exact(2) {
+                    let v = u16::from_le_bytes([b[0], b[1]]) as f64 * slope + intercept;
+                    if v < min {
+                        min = v;
+                    }
+                    if v > max {
+                        max = v;
+                    }
+                }
+            }
+            _ => {
+                for &b in bytes.iter() {
+                    let v = b as f64 * slope + intercept;
+                    if v < min {
+                        min = v;
+                    }
+                    if v > max {
+                        max = v;
+                    }
+                }
+            }
+        },
         RawFrame::Rgb { .. } => return (128.0, 256.0),
     }
 
     if min.is_infinite() || max.is_infinite() || min >= max {
         return (128.0, 256.0);
     }
-    (( min + max) / 2.0, max - min)
+    ((min + max) / 2.0, max - min)
 }
 
 // ---------------------------------------------------------------------------
@@ -125,8 +141,8 @@ fn apply_windowing_gray(
     use rayon::prelude::*;
 
     let lower = wc - ww / 2.0;
-    let range  = ww.max(1.0);
-    let total  = (rows * cols) as usize;
+    let range = ww.max(1.0);
+    let total = (rows * cols) as usize;
 
     let pixels: Vec<Color32> = match (bits_allocated, pixel_repr) {
         (16, 1) => bytes
@@ -161,7 +177,7 @@ fn apply_windowing_gray(
     };
 
     ColorImage {
-        size:        [cols as usize, rows as usize],
+        size: [cols as usize, rows as usize],
         pixels,
         source_size: egui::epaint::vec2(cols as f32, rows as f32),
     }
@@ -170,6 +186,8 @@ fn apply_windowing_gray(
 #[inline]
 pub fn gray_pixel(val: f64, lower: f64, range: f64, invert: bool) -> Color32 {
     let mut norm = ((val - lower) / range).clamp(0.0, 1.0);
-    if invert { norm = 1.0 - norm; }
+    if invert {
+        norm = 1.0 - norm;
+    }
     Color32::from_gray((norm * 255.0) as u8)
 }

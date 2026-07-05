@@ -4,7 +4,7 @@ mod parser;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -12,20 +12,19 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, trace, warn};
 
-use crate::config::FileSystemConfig;
+use super::references::{InstanceReference, ReferenceQueryable};
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, StudyQuery,
 };
-use super::references::{InstanceReference, ReferenceQueryable};
+use crate::config::FileSystemConfig;
 use db::{
-    evict_stale_roots, file_path_for_sop_in_root, finalize_db_connection, insert_instance,
-    load_all_for_root, load_file_mtimes_for_root, open_db, query_references,
+    ROOT_MAX_AGE_SECS, evict_stale_roots, file_path_for_sop_in_root, finalize_db_connection,
+    insert_instance, load_all_for_root, load_file_mtimes_for_root, open_db, query_references,
     recover_db_after_unclean_shutdown, root_scope_params, stamp_root, store_references,
-    ROOT_MAX_AGE_SECS,
 };
 use parser::{
-    file_mtime, group_into_patients, instance_attributes_from_record, now_unix, parse_dicom_file,
-    record_matches_query, InstanceRecord,
+    InstanceRecord, file_mtime, group_into_patients, instance_attributes_from_record, now_unix,
+    parse_dicom_file, record_matches_query,
 };
 
 // ---------------------------------------------------------------------------
@@ -151,14 +150,23 @@ impl FilesystemBackend {
 
         debug!(
             "FS scan_and_sync: disk={total}, db={}, to_process={}, to_remove={}",
-            db_files.len(), to_process.len(), to_remove.len()
+            db_files.len(),
+            to_process.len(),
+            to_remove.len()
         );
 
         // Fast path: nothing changed
         if to_process.is_empty() && to_remove.is_empty() {
             let cached_records = load_all_for_root(conn, &root_path_str)?;
-            on_progress(FsScanProgress { processed: total, total, parsed: 0 });
-            debug!("FS scan_and_sync: fast path (no changes), {} cached records", cached_records.len());
+            on_progress(FsScanProgress {
+                processed: total,
+                total,
+                parsed: 0,
+            });
+            debug!(
+                "FS scan_and_sync: fast path (no changes), {} cached records",
+                cached_records.len()
+            );
             return Ok(cached_records);
         }
 
@@ -171,11 +179,8 @@ impl FilesystemBackend {
                 params![path],
             )
             .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
-            conn.execute(
-                "DELETE FROM instances WHERE file_path = ?1",
-                params![path],
-            )
-            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
+            conn.execute("DELETE FROM instances WHERE file_path = ?1", params![path])
+                .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
         }
 
         // Parse and cache new or modified files (non-DICOM files return None and are skipped)
@@ -197,7 +202,10 @@ impl FilesystemBackend {
             });
         }
 
-        info!("FS scan_and_sync done: parsed={parsed}, removed={}", to_remove.len());
+        info!(
+            "FS scan_and_sync done: parsed={parsed}, removed={}",
+            to_remove.len()
+        );
         load_all_for_root(conn, &root_path_str)
     }
 }
@@ -211,7 +219,13 @@ fn parse_and_cache(
 ) -> Option<InstanceRecord> {
     let parsed = parse_dicom_file(path, path_str)?;
     for (seq_tag, seq_name, refs) in &parsed.references {
-        store_references(conn, &parsed.record.sop_instance_uid, refs, seq_tag, seq_name);
+        store_references(
+            conn,
+            &parsed.record.sop_instance_uid,
+            refs,
+            seq_tag,
+            seq_name,
+        );
     }
     insert_instance(conn, &parsed.record, mtime);
     Some(parsed.record)
@@ -268,16 +282,25 @@ impl DicomBackend for FilesystemBackend {
             let records = self.scan_and_sync(conn, &mut |p| {
                 on_progress(p.processed, p.total, p.parsed);
             })?;
-            debug!("FS query_studies_with_progress: {} records after scan", records.len());
+            debug!(
+                "FS query_studies_with_progress: {} records after scan",
+                records.len()
+            );
 
             let filtered: Vec<InstanceRecord> = records
                 .into_iter()
                 .filter(|r| record_matches_query(r, query))
                 .collect();
-            debug!("FS query_studies_with_progress: {} records after filter", filtered.len());
+            debug!(
+                "FS query_studies_with_progress: {} records after filter",
+                filtered.len()
+            );
 
             let mut patients = group_into_patients(filtered);
-            info!("FS query_studies_with_progress: {} patient(s) found", patients.len());
+            info!(
+                "FS query_studies_with_progress: {} patient(s) found",
+                patients.len()
+            );
 
             for patient in &mut patients {
                 for study in &mut patient.studies {
@@ -292,12 +315,14 @@ impl DicomBackend for FilesystemBackend {
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
         self.with_db_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT series_instance_uid, series_number, modality, series_description,
+            let mut stmt = conn
+                .prepare(
+                    "SELECT series_instance_uid, series_number, modality, series_description,
                         MIN(content_date), MIN(content_time)
                  FROM instances WHERE study_instance_uid = ?1
                  GROUP BY series_instance_uid",
-            ).map_err(|e| BackendError(e.to_string()))?;
+                )
+                .map_err(|e| BackendError(e.to_string()))?;
 
             let series: Vec<Series> = stmt
                 .query_map(params![study_instance_uid], |row| {
@@ -444,24 +469,39 @@ impl DicomBackend for FilesystemBackend {
         let dest_name = dicom_object::open_file(file_path)
             .ok()
             .and_then(|obj| {
-                let uid = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
-                if uid.is_empty() { None } else { Some(format!("{uid}.dcm")) }
+                let uid = obj
+                    .meta()
+                    .media_storage_sop_instance_uid()
+                    .trim()
+                    .to_owned();
+                if uid.is_empty() {
+                    None
+                } else {
+                    Some(format!("{uid}.dcm"))
+                }
             })
-            .or_else(|| file_path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| {
+                file_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| format!("{}.dcm", Uuid::new_v4()));
 
         let dest = self.root_path.join(&dest_name);
-        std::fs::copy(file_path, &dest)
-            .map_err(|e| {
-                error!("FS store_instance: copy to {} failed: {e}", dest.display());
-                BackendError(format!("FS store: copy to {}: {e}", dest.display()))
-            })?;
+        std::fs::copy(file_path, &dest).map_err(|e| {
+            error!("FS store_instance: copy to {} failed: {e}", dest.display());
+            BackendError(format!("FS store: copy to {}: {e}", dest.display()))
+        })?;
         info!("FS store_instance: copied to {}", dest.display());
         Ok(())
     }
 
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
-        let uid = obj.meta().media_storage_sop_instance_uid().trim().to_owned();
+        let uid = obj
+            .meta()
+            .media_storage_sop_instance_uid()
+            .trim()
+            .to_owned();
         let dest_name = if uid.is_empty() {
             format!("{}.dcm", Uuid::new_v4())
         } else {
@@ -469,11 +509,13 @@ impl DicomBackend for FilesystemBackend {
         };
         let dest = self.root_path.join(&dest_name);
         info!("FS store_instance_object: sop={uid} → {}", dest.display());
-        obj.write_to_file(&dest)
-            .map_err(|e| {
-                error!("FS store_instance_object: write to {} failed: {e}", dest.display());
-                BackendError(format!("FS store: write to {}: {e}", dest.display()))
-            })?;
+        obj.write_to_file(&dest).map_err(|e| {
+            error!(
+                "FS store_instance_object: write to {} failed: {e}",
+                dest.display()
+            );
+            BackendError(format!("FS store: write to {}: {e}", dest.display()))
+        })?;
         Ok(())
     }
 }
@@ -520,14 +562,20 @@ impl ReferenceQueryable for FilesystemBackend {
         })
     }
 
-    fn study_series_for_sop(&self, sop_uid: &str) -> Result<Option<(String, String)>, BackendError> {
+    fn study_series_for_sop(
+        &self,
+        sop_uid: &str,
+    ) -> Result<Option<(String, String)>, BackendError> {
         self.with_db_connection(|conn| {
-            let result = conn.query_row(
-                "SELECT study_instance_uid, series_instance_uid \
+            let result = conn
+                .query_row(
+                    "SELECT study_instance_uid, series_instance_uid \
                  FROM instances WHERE sop_instance_uid = ?1",
-                params![sop_uid],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            ).optional().map_err(|e| BackendError(e.to_string()))?;
+                    params![sop_uid],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| BackendError(e.to_string()))?;
             Ok(result)
         })
     }

@@ -2,17 +2,17 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 
 use super::super::MprViewer;
 use super::super::bev as bev_mod;
+use super::super::geometry::{add3, cross3, dot3, normalize3, scale3};
 use super::super::three_d;
-use super::super::geometry::{scale3, add3, cross3, dot3, normalize3};
 use super::super::types::PaneDirtyFlags;
-use super::{TEXT_SECONDARY, TAB_STROKE};
+use super::{TAB_STROKE, TEXT_SECONDARY};
 
 pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
     if viewer.rt_plan.is_some() {
         ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
-        ui.checkbox(&mut viewer.show_setup_beams,     "Display setup beams");
+        ui.checkbox(&mut viewer.show_setup_beams, "Display setup beams");
     }
-    ui.checkbox(&mut viewer.show_bone_surface,    "Show bone iso-surface");
+    ui.checkbox(&mut viewer.show_bone_surface, "Show bone iso-surface");
 }
 
 pub(super) fn render_three_d(
@@ -40,8 +40,16 @@ pub(super) fn render_three_d(
         match rx.try_recv() {
             Ok(result) => {
                 if result.generation == viewer.three_d_state.generation {
-                    let skin_n = result.skin.as_ref().map(|m| m.indices.len() / 3).unwrap_or(0);
-                    let bone_n = result.bone.as_ref().map(|m| m.indices.len() / 3).unwrap_or(0);
+                    let skin_n = result
+                        .skin
+                        .as_ref()
+                        .map(|m| m.indices.len() / 3)
+                        .unwrap_or(0);
+                    let bone_n = result
+                        .bone
+                        .as_ref()
+                        .map(|m| m.indices.len() / 3)
+                        .unwrap_or(0);
                     viewer.three_d_state.skin = result.skin;
                     viewer.three_d_state.bone = result.bone;
                     viewer.three_d_state.target = result.center_mm;
@@ -105,23 +113,24 @@ pub(super) fn render_three_d(
     if response.dragged_by(egui::PointerButton::Primary) {
         let delta = ui.input(|i| i.pointer.delta());
         viewer.three_d_state.azimuth_deg += delta.x * 0.5;
-        viewer.three_d_state.elevation_deg = (viewer.three_d_state.elevation_deg
-            + delta.y * 0.5)
-            .clamp(-85.0, 85.0);
+        viewer.three_d_state.elevation_deg =
+            (viewer.three_d_state.elevation_deg + delta.y * 0.5).clamp(-85.0, 85.0);
     }
     let ctrl_scroll = ui.input(|i| {
         if !response.hovered() {
             return 0.0;
         }
         i.events.iter().fold(0.0, |acc, e| match e {
-            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => acc + delta.y,
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } if modifiers.ctrl => acc + delta.y,
             _ => acc,
         })
     });
     if ctrl_scroll != 0.0 {
         let factor = (1.0 - ctrl_scroll.signum() * 0.1).clamp(0.5, 1.5);
-        viewer.three_d_state.radius =
-            (viewer.three_d_state.radius * factor).clamp(20.0, viewer.three_d_state.base_radius * 5.0);
+        viewer.three_d_state.radius = (viewer.three_d_state.radius * factor)
+            .clamp(20.0, viewer.three_d_state.base_radius * 5.0);
         ui.ctx().request_repaint();
     }
 
@@ -181,8 +190,9 @@ pub(super) fn render_three_d(
             viewer.three_d_state.target[1] - camera_pos[1],
             viewer.three_d_state.target[2] - camera_pos[2],
         ];
-        let len =
-            (to_target[0].powi(2) + to_target[1].powi(2) + to_target[2].powi(2)).sqrt().max(1e-6);
+        let len = (to_target[0].powi(2) + to_target[1].powi(2) + to_target[2].powi(2))
+            .sqrt()
+            .max(1e-6);
         [to_target[0] / len, to_target[1] / len, to_target[2] / len]
     };
 
@@ -237,17 +247,22 @@ pub(super) fn render_three_d(
 
     // ── RT Plan beam geometry overlay ────────────────────────────────────────
     if (viewer.show_treatment_beams || viewer.show_setup_beams)
-    && let Some(plan) = viewer.rt_plan.as_ref() {
-        let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|&p| rect.contains(p));
-        if let Some((tooltip_pos, tooltip_text)) =
-            draw_beam_overlays_3d(&painter, rect, view_proj, plan, hover_pos,
-                                  viewer.show_treatment_beams, viewer.show_setup_beams)
-        {
-            let galley = painter.layout_no_wrap(
-                tooltip_text,
-                FontId::proportional(11.0),
-                Color32::WHITE,
-            );
+        && let Some(plan) = viewer.rt_plan.as_ref()
+    {
+        let hover_pos = ui
+            .input(|i| i.pointer.hover_pos())
+            .filter(|&p| rect.contains(p));
+        if let Some((tooltip_pos, tooltip_text)) = draw_beam_overlays_3d(
+            &painter,
+            rect,
+            view_proj,
+            plan,
+            hover_pos,
+            viewer.show_treatment_beams,
+            viewer.show_setup_beams,
+        ) {
+            let galley =
+                painter.layout_no_wrap(tooltip_text, FontId::proportional(11.0), Color32::WHITE);
             let tl = Pos2::new(
                 (tooltip_pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
                 (tooltip_pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
@@ -308,18 +323,18 @@ pub(super) fn draw_three_d_orientation_labels(
         let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
         [v[0] / len, v[1] / len, v[2] / len]
     };
-    let s = normalize(cross(f, up_world));   // screen-right axis (world LPS)
-    let u = cross(s, f);                     // screen-up axis (already unit)
+    let s = normalize(cross(f, up_world)); // screen-right axis (world LPS)
+    let u = cross(s, f); // screen-up axis (already unit)
     let dot3_local = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
     // DICOM LPS: +X = patient Left, +Y = Posterior, +Z = Superior.
     let axes: [(&str, [f32; 3]); 6] = [
-        ("L", [ 1.0, 0.0, 0.0]),
+        ("L", [1.0, 0.0, 0.0]),
         ("R", [-1.0, 0.0, 0.0]),
-        ("P", [ 0.0, 1.0, 0.0]),
-        ("A", [ 0.0,-1.0, 0.0]),
-        ("S", [ 0.0, 0.0, 1.0]),
-        ("I", [ 0.0, 0.0,-1.0]),
+        ("P", [0.0, 1.0, 0.0]),
+        ("A", [0.0, -1.0, 0.0]),
+        ("S", [0.0, 0.0, 1.0]),
+        ("I", [0.0, 0.0, -1.0]),
     ];
 
     const INSET: f32 = 14.0;
@@ -340,7 +355,7 @@ pub(super) fn draw_three_d_orientation_labels(
     // edges already convey the orientation, and a near-centre label would
     // collide with the opposite-axis label.
     const EDGE_THRESHOLD: f32 = 0.707; // 45°
-    const HIDE_THRESHOLD: f32 = 0.22;  // ~13°
+    const HIDE_THRESHOLD: f32 = 0.22; // ~13°
 
     // ── Thin anatomical axis lines (drawn first so labels render on top) ───
     // One line per LPS axis (X = L/R, Y = A/P, Z = S/I). Endpoints are
@@ -364,8 +379,16 @@ pub(super) fn draw_three_d_orientation_labels(
         }
         let nx = sx / len;
         let ny = sy / len;
-        let tx = if nx.abs() > 1e-6 { half_w / nx.abs() } else { f32::INFINITY };
-        let ty = if ny.abs() > 1e-6 { half_h / ny.abs() } else { f32::INFINITY };
+        let tx = if nx.abs() > 1e-6 {
+            half_w / nx.abs()
+        } else {
+            f32::INFINITY
+        };
+        let ty = if ny.abs() > 1e-6 {
+            half_h / ny.abs()
+        } else {
+            f32::INFINITY
+        };
         let t_edge = tx.min(ty);
         let radius_scale = (len / EDGE_THRESHOLD).min(1.0);
         let t_label = t_edge * radius_scale;
@@ -391,8 +414,16 @@ pub(super) fn draw_three_d_orientation_labels(
         let nx = sx / len;
         let ny = sy / len;
         // Distance from centre to the inset rect edge along (nx, ny).
-        let tx = if nx.abs() > 1e-6 { half_w / nx.abs() } else { f32::INFINITY };
-        let ty = if ny.abs() > 1e-6 { half_h / ny.abs() } else { f32::INFINITY };
+        let tx = if nx.abs() > 1e-6 {
+            half_w / nx.abs()
+        } else {
+            f32::INFINITY
+        };
+        let ty = if ny.abs() > 1e-6 {
+            half_h / ny.abs()
+        } else {
+            f32::INFINITY
+        };
         let t_edge = tx.min(ty);
         // For shallow angles (len < EDGE_THRESHOLD), shrink the radius so
         // the label drifts inward proportionally to the in-plane axis length.
@@ -407,14 +438,16 @@ pub(super) fn draw_three_d_orientation_labels(
 /// screen coordinates. Returns `None` when the point is behind the near plane.
 pub(super) fn world_to_screen(pos: [f32; 3], vp: [[f32; 4]; 4], rect: Rect) -> Option<Pos2> {
     // `vp` is column-major: vp[col][row].  This matches the WGSL `M * v` convention.
-    let x = vp[0][0]*pos[0] + vp[1][0]*pos[1] + vp[2][0]*pos[2] + vp[3][0];
-    let y = vp[0][1]*pos[0] + vp[1][1]*pos[1] + vp[2][1]*pos[2] + vp[3][1];
-    let w = vp[0][3]*pos[0] + vp[1][3]*pos[1] + vp[2][3]*pos[2] + vp[3][3];
-    if w < 1e-4 { return None; }
+    let x = vp[0][0] * pos[0] + vp[1][0] * pos[1] + vp[2][0] * pos[2] + vp[3][0];
+    let y = vp[0][1] * pos[0] + vp[1][1] * pos[1] + vp[2][1] * pos[2] + vp[3][1];
+    let w = vp[0][3] * pos[0] + vp[1][3] * pos[1] + vp[2][3] * pos[2] + vp[3][3];
+    if w < 1e-4 {
+        return None;
+    }
     let ndx = x / w;
     let ndy = y / w;
     Some(Pos2::new(
-        (ndx + 1.0) * 0.5 * rect.width()  + rect.min.x,
+        (ndx + 1.0) * 0.5 * rect.width() + rect.min.x,
         (1.0 - ndy) * 0.5 * rect.height() + rect.min.y,
     ))
 }
@@ -422,13 +455,19 @@ pub(super) fn world_to_screen(pos: [f32; 3], vp: [[f32; 4]; 4], rect: Rect) -> O
 /// Returns a screen position even when outside the viewport rect (w > 0).
 /// Used to extrapolate where an off-screen source point would land so the
 /// label can be clamped to the boundary.
-pub(super) fn world_to_screen_unclamped(pos: [f32; 3], vp: [[f32; 4]; 4], rect: Rect) -> Option<Pos2> {
-    let x = vp[0][0]*pos[0] + vp[1][0]*pos[1] + vp[2][0]*pos[2] + vp[3][0];
-    let y = vp[0][1]*pos[0] + vp[1][1]*pos[1] + vp[2][1]*pos[2] + vp[3][1];
-    let w = vp[0][3]*pos[0] + vp[1][3]*pos[1] + vp[2][3]*pos[2] + vp[3][3];
-    if w <= 0.0 { return None; }
+pub(super) fn world_to_screen_unclamped(
+    pos: [f32; 3],
+    vp: [[f32; 4]; 4],
+    rect: Rect,
+) -> Option<Pos2> {
+    let x = vp[0][0] * pos[0] + vp[1][0] * pos[1] + vp[2][0] * pos[2] + vp[3][0];
+    let y = vp[0][1] * pos[0] + vp[1][1] * pos[1] + vp[2][1] * pos[2] + vp[3][1];
+    let w = vp[0][3] * pos[0] + vp[1][3] * pos[1] + vp[2][3] * pos[2] + vp[3][3];
+    if w <= 0.0 {
+        return None;
+    }
     Some(Pos2::new(
-        (x / w + 1.0) * 0.5 * rect.width()  + rect.min.x,
+        (x / w + 1.0) * 0.5 * rect.width() + rect.min.x,
         (1.0 - y / w) * 0.5 * rect.height() + rect.min.y,
     ))
 }
@@ -438,19 +477,24 @@ pub(super) fn world_to_screen_unclamped(pos: [f32; 3], vp: [[f32; 4]; 4], rect: 
 pub(super) fn line_rect_exit(inside: Pos2, outside: Pos2, rect: Rect) -> Pos2 {
     let d = outside - inside;
     let mut t = 1.0_f32;
-    if d.x >  1e-4 { t = t.min((rect.max.x - inside.x) / d.x); }
-    else if d.x < -1e-4 { t = t.min((rect.min.x - inside.x) / d.x); }
-    if d.y >  1e-4 { t = t.min((rect.max.y - inside.y) / d.y); }
-    else if d.y < -1e-4 { t = t.min((rect.min.y - inside.y) / d.y); }
+    if d.x > 1e-4 {
+        t = t.min((rect.max.x - inside.x) / d.x);
+    } else if d.x < -1e-4 {
+        t = t.min((rect.min.x - inside.x) / d.x);
+    }
+    if d.y > 1e-4 {
+        t = t.min((rect.max.y - inside.y) / d.y);
+    } else if d.y < -1e-4 {
+        t = t.min((rect.min.y - inside.y) / d.y);
+    }
     inside + d * t.clamp(0.0, 1.0)
 }
 
 /// Rodrigues' rotation: rotate `v` around unit `axis` by `angle` radians.
 pub(super) fn rodrigues_rotate(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
     let (cos_a, sin_a) = (angle.cos(), angle.sin());
-    add3(add3(
-        scale3(v, cos_a),
-        scale3(cross3(axis, v), sin_a)),
+    add3(
+        add3(scale3(v, cos_a), scale3(cross3(axis, v), sin_a)),
         scale3(axis, dot3(axis, v) * (1.0 - cos_a)),
     )
 }
@@ -460,12 +504,32 @@ pub(super) fn rodrigues_rotate(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32;
 pub(super) fn signed_arc_deg(first: f32, last: f32, direction: &str) -> f32 {
     let diff = last - first;
     match direction.trim().to_ascii_uppercase().as_str() {
-        "CW" => if diff > 0.0 { diff } else if diff < 0.0 { diff + 360.0 } else { 0.0 },
-        "CC" => if diff < 0.0 { diff } else if diff > 0.0 { diff - 360.0 } else { 0.0 },
+        "CW" => {
+            if diff > 0.0 {
+                diff
+            } else if diff < 0.0 {
+                diff + 360.0
+            } else {
+                0.0
+            }
+        }
+        "CC" => {
+            if diff < 0.0 {
+                diff
+            } else if diff > 0.0 {
+                diff - 360.0
+            } else {
+                0.0
+            }
+        }
         _ => {
             let mut d = diff;
-            while d >  180.0 { d -= 360.0; }
-            while d < -180.0 { d += 360.0; }
+            while d > 180.0 {
+                d -= 360.0;
+            }
+            while d < -180.0 {
+                d += 360.0;
+            }
             d
         }
     }
@@ -476,19 +540,19 @@ pub(super) fn signed_arc_deg(first: f32, last: f32, direction: &str) -> f32 {
 /// arcs spanning more than 180° are drawn correctly.  `arc_diff_deg` is the
 /// signed sweep produced by `signed_arc_deg`.
 pub(super) fn arc_source_points_directed(
-    iso:           [f32; 3],
-    first_gantry:  f32,
-    couch:         f32,
-    sad:           f32,
-    arc_diff_deg:  f32,
-    steps:         usize,
+    iso: [f32; 3],
+    first_gantry: f32,
+    couch: f32,
+    sad: f32,
+    arc_diff_deg: f32,
+    steps: usize,
 ) -> Vec<[f32; 3]> {
     let last_gantry = first_gantry + arc_diff_deg;
     let u = scale3(bev_mod::beam_direction(first_gantry, couch), -1.0);
-    let v = scale3(bev_mod::beam_direction(last_gantry,  couch), -1.0);
+    let v = scale3(bev_mod::beam_direction(last_gantry, couch), -1.0);
 
     let n_raw = cross3(u, v);
-    let n_len = (n_raw[0]*n_raw[0] + n_raw[1]*n_raw[1] + n_raw[2]*n_raw[2]).sqrt();
+    let n_len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
     if n_len < 1e-6 {
         return vec![add3(iso, scale3(u, sad)), add3(iso, scale3(v, sad))];
     }
@@ -500,20 +564,39 @@ pub(super) fn arc_source_points_directed(
     let u_cw = scale3(bev_mod::beam_direction(first_gantry + 0.1, couch), -1.0);
     let cw_is_positive = dot3(cross3(u, u_cw), n) > 0.0;
 
-    let is_cw    = arc_diff_deg > 0.0;
-    let base_ang = if arc_diff_deg.abs() <= 180.0 { short_angle } else { std::f32::consts::TAU - short_angle };
-    let theta: f32 = if is_cw == cw_is_positive { base_ang } else { -base_ang };
+    let is_cw = arc_diff_deg > 0.0;
+    let base_ang = if arc_diff_deg.abs() <= 180.0 {
+        short_angle
+    } else {
+        std::f32::consts::TAU - short_angle
+    };
+    let theta: f32 = if is_cw == cw_is_positive {
+        base_ang
+    } else {
+        -base_ang
+    };
 
-    (0..=steps).map(|i| {
-        let t = i as f32 / steps as f32;
-        add3(iso, scale3(rodrigues_rotate(u, n, theta * t), sad))
-    }).collect()
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            add3(iso, scale3(rodrigues_rotate(u, n, theta * t), sad))
+        })
+        .collect()
 }
 
-pub(super) fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
+pub(super) fn draw_dashed_line(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
     let delta = b - a;
     let total = delta.length();
-    if total < 1.0 { return; }
+    if total < 1.0 {
+        return;
+    }
     let dir = delta / total;
     let period = dash + gap;
     let mut t = 0.0_f32;
@@ -528,7 +611,9 @@ pub(super) fn point_seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let ap = p - a;
     let len_sq = ab.length_sq();
-    if len_sq < 1e-6 { return ap.length(); }
+    if len_sq < 1e-6 {
+        return ap.length();
+    }
     let t = (ap.dot(ab) / len_sq).clamp(0.0, 1.0);
     (p - (a + ab * t)).length()
 }
@@ -551,18 +636,24 @@ pub(super) fn draw_beam_overlays_3d(
     show_setup: bool,
 ) -> Option<(Pos2, String)> {
     let hover_color = Color32::WHITE;
-    const HOVER_DIST:  f32   = 8.0;
-    const ARC_STEPS:   usize = 32;
-    const DASH:        f32   = 7.0;
-    const GAP:         f32   = 4.0;
-    const LABEL_INSET: f32   = 18.0;
+    const HOVER_DIST: f32 = 8.0;
+    const ARC_STEPS: usize = 32;
+    const DASH: f32 = 7.0;
+    const GAP: f32 = 4.0;
+    const LABEL_INSET: f32 = 18.0;
 
     let mut tooltip: Option<(Pos2, String)> = None;
 
     for beam in &plan.beams {
-        let is_treatment = beam.treatment_delivery_type.eq_ignore_ascii_case("TREATMENT");
-        if is_treatment && !show_treatment { continue; }
-        if !is_treatment && !show_setup    { continue; }
+        let is_treatment = beam
+            .treatment_delivery_type
+            .eq_ignore_ascii_case("TREATMENT");
+        if is_treatment && !show_treatment {
+            continue;
+        }
+        if !is_treatment && !show_setup {
+            continue;
+        }
 
         let sad = beam.source_axis_distance_mm.unwrap_or(1000.0);
 
@@ -570,10 +661,26 @@ pub(super) fn draw_beam_overlays_3d(
             continue;
         };
 
-        let first_gantry   = beam.control_points.first().map(|cp| cp.gantry_angle_deg).unwrap_or(0.0);
-        let last_gantry    = beam.control_points.last() .map(|cp| cp.gantry_angle_deg).unwrap_or(0.0);
-        let couch          = beam.control_points.first().map(|cp| cp.patient_support_angle_deg).unwrap_or(0.0);
-        let rotation_dir   = beam.control_points.first().map(|cp| cp.gantry_rotation_direction.as_str()).unwrap_or("");
+        let first_gantry = beam
+            .control_points
+            .first()
+            .map(|cp| cp.gantry_angle_deg)
+            .unwrap_or(0.0);
+        let last_gantry = beam
+            .control_points
+            .last()
+            .map(|cp| cp.gantry_angle_deg)
+            .unwrap_or(0.0);
+        let couch = beam
+            .control_points
+            .first()
+            .map(|cp| cp.patient_support_angle_deg)
+            .unwrap_or(0.0);
+        let rotation_dir = beam
+            .control_points
+            .first()
+            .map(|cp| cp.gantry_rotation_direction.as_str())
+            .unwrap_or("");
         let is_arc = beam.control_points.len() >= 2 && (first_gantry - last_gantry).abs() > 1.0;
         let arc_diff = signed_arc_deg(first_gantry, last_gantry, rotation_dir);
 
@@ -589,14 +696,17 @@ pub(super) fn draw_beam_overlays_3d(
         };
 
         let iso_screen = world_to_screen(iso, view_proj, rect);
-        let src_start  = source_at(first_gantry);
-        let src_end    = source_at(last_gantry);
+        let src_start = source_at(first_gantry);
+        let src_end = source_at(last_gantry);
 
         // ── Hover test ───────────────────────────────────────────────────────
         let mut min_dist = f32::MAX;
         if let Some(hp) = hover_pos {
             let test = |a3: [f32; 3], b3: [f32; 3]| -> f32 {
-                match (world_to_screen(a3, view_proj, rect), world_to_screen(b3, view_proj, rect)) {
+                match (
+                    world_to_screen(a3, view_proj, rect),
+                    world_to_screen(b3, view_proj, rect),
+                ) {
                     (Some(a2), Some(b2)) => point_seg_dist(hp, a2, b2),
                     _ => f32::MAX,
                 }
@@ -604,7 +714,8 @@ pub(super) fn draw_beam_overlays_3d(
             min_dist = min_dist.min(test(src_start, iso));
             if is_arc {
                 min_dist = min_dist.min(test(src_end, iso));
-                let pts = arc_source_points_directed(iso, first_gantry, couch, sad, arc_diff, ARC_STEPS);
+                let pts =
+                    arc_source_points_directed(iso, first_gantry, couch, sad, arc_diff, ARC_STEPS);
                 for w in pts.windows(2) {
                     min_dist = min_dist.min(test(w[0], w[1]));
                 }
@@ -626,8 +737,10 @@ pub(super) fn draw_beam_overlays_3d(
             if let (Some(s), Some(i)) = (world_to_screen(src_end, view_proj, rect), iso_screen) {
                 draw_dashed_line(painter, s, i, stroke, DASH, GAP);
             }
-            let pts     = arc_source_points_directed(iso, first_gantry, couch, sad, arc_diff, ARC_STEPS);
-            let screens: Vec<Option<Pos2>> = pts.iter()
+            let pts =
+                arc_source_points_directed(iso, first_gantry, couch, sad, arc_diff, ARC_STEPS);
+            let screens: Vec<Option<Pos2>> = pts
+                .iter()
                 .map(|&p| world_to_screen(p, view_proj, rect))
                 .collect();
             for w in screens.windows(2) {
@@ -645,7 +758,11 @@ pub(super) fn draw_beam_overlays_3d(
                 let outward = if let Some(iso_s) = iso_screen {
                     let d = src_unc - iso_s;
                     let len = d.length();
-                    if len > 1.0 { d / len * 8.0 } else { Vec2::new(0.0, -8.0) }
+                    if len > 1.0 {
+                        d / len * 8.0
+                    } else {
+                        Vec2::new(0.0, -8.0)
+                    }
                 } else {
                     Vec2::new(0.0, -8.0)
                 };
@@ -653,17 +770,27 @@ pub(super) fn draw_beam_overlays_3d(
             } else if let Some(iso_s) = iso_screen {
                 // Source off-screen: place label at the line's viewport-boundary
                 // crossing, then nudge LABEL_INSET pixels toward the isocenter.
-                let exit   = line_rect_exit(iso_s, src_unc, rect);
+                let exit = line_rect_exit(iso_s, src_unc, rect);
                 let inward = {
                     let d = iso_s - exit;
                     let len = d.length();
-                    if len > 1.0 { d / len * LABEL_INSET } else { Vec2::ZERO }
+                    if len > 1.0 {
+                        d / len * LABEL_INSET
+                    } else {
+                        Vec2::ZERO
+                    }
                 };
                 exit + inward
             } else {
                 continue;
             };
-            painter.text(label_pos, Align2::LEFT_CENTER, &beam.name, FontId::proportional(11.0), color);
+            painter.text(
+                label_pos,
+                Align2::LEFT_CENTER,
+                &beam.name,
+                FontId::proportional(11.0),
+                color,
+            );
         }
 
         // ── Tooltip ───────────────────────────────────────────────────────────
@@ -671,17 +798,25 @@ pub(super) fn draw_beam_overlays_3d(
             let hp = hover_pos.unwrap();
             tooltip = if is_arc {
                 let dir_label = match rotation_dir.trim().to_ascii_uppercase().as_str() {
-                    "CW" => " CW", "CC" => " CC", _ => "",
+                    "CW" => " CW",
+                    "CC" => " CC",
+                    _ => "",
                 };
-                Some((hp, format!(
-                    "{} (arc)\nGantry: {:.1}° → {:.1}° ({:+.1}°{})\nCouch: {:.1}°\nSAD: {:.0} mm",
-                    beam.name, first_gantry, last_gantry, arc_diff, dir_label, couch, sad,
-                )))
+                Some((
+                    hp,
+                    format!(
+                        "{} (arc)\nGantry: {:.1}° → {:.1}° ({:+.1}°{})\nCouch: {:.1}°\nSAD: {:.0} mm",
+                        beam.name, first_gantry, last_gantry, arc_diff, dir_label, couch, sad,
+                    ),
+                ))
             } else {
-                Some((hp, format!(
-                    "{}\nGantry: {:.1}°\nCouch: {:.1}°\nSAD: {:.0} mm",
-                    beam.name, first_gantry, couch, sad,
-                )))
+                Some((
+                    hp,
+                    format!(
+                        "{}\nGantry: {:.1}°\nCouch: {:.1}°\nSAD: {:.0} mm",
+                        beam.name, first_gantry, couch, sad,
+                    ),
+                ))
             };
         }
     }
@@ -689,7 +824,9 @@ pub(super) fn draw_beam_overlays_3d(
     tooltip
 }
 
-pub(super) fn collect_structure_uploads(viewer: &MprViewer) -> Vec<(three_d::SurfaceMesh, egui::Color32)> {
+pub(super) fn collect_structure_uploads(
+    viewer: &MprViewer,
+) -> Vec<(three_d::SurfaceMesh, egui::Color32)> {
     let Some(cache) = viewer.structure_masks.as_ref() else {
         return Vec::new();
     };
@@ -709,7 +846,10 @@ pub(super) fn collect_structure_uploads(viewer: &MprViewer) -> Vec<(three_d::Sur
             continue;
         }
         if let Some(Some(mesh)) = cache.per_structure.get(i) {
-            out.push((three_d::structure_to_surface_with_offset(mesh, origin), structure.color));
+            out.push((
+                three_d::structure_to_surface_with_offset(mesh, origin),
+                structure.color,
+            ));
         }
     }
     out

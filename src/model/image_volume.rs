@@ -55,25 +55,31 @@ impl ImageVolume {
         }
 
         let (rows, cols) = frames[0].dims();
-        let nz           = frames.len();
-        let slice_len    = rows as usize * cols as usize;
+        let nz = frames.len();
+        let slice_len = rows as usize * cols as usize;
 
         // Pre-validate: all frames must be Gray with consistent dimensions.
         for frame in frames {
             match frame {
-                RawFrame::Gray { rows: fr, cols: fc, .. } => {
-                    if *fr != rows || *fc != cols { return None; }
+                RawFrame::Gray {
+                    rows: fr, cols: fc, ..
+                } => {
+                    if *fr != rows || *fc != cols {
+                        return None;
+                    }
                 }
                 RawFrame::Rgb { .. } => return None,
             }
         }
 
         let mut data = Array3::<f32>::zeros([nz, rows as usize, cols as usize]);
-        let counter  = AtomicUsize::new(0);
+        let counter = AtomicUsize::new(0);
 
         // `zeros` allocates a single contiguous C-order block — par_chunks_mut
         // divides it into non-overlapping per-slice mutable views.
-        let flat = data.as_slice_mut().expect("freshly allocated Array3 is contiguous");
+        let flat = data
+            .as_slice_mut()
+            .expect("freshly allocated Array3 is contiguous");
 
         flat.par_chunks_mut(slice_len)
             .zip(frames.par_iter())
@@ -82,14 +88,16 @@ impl ImageVolume {
                     bytes,
                     bits_allocated,
                     pixel_repr,
-                    rescale_slope:     slope,
+                    rescale_slope: slope,
                     rescale_intercept: intercept,
                     ..
-                } = frame {
+                } = frame
+                {
                     let dst = ndarray::ArrayViewMut2::from_shape(
                         (rows as usize, cols as usize),
                         dst_flat,
-                    ).expect("slice length matches frame dims");
+                    )
+                    .expect("slice length matches frame dims");
                     decode_into_slice(bytes, *bits_allocated, *pixel_repr, *slope, *intercept, dst);
                 }
                 let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -99,7 +107,7 @@ impl ImageVolume {
         Some(Self {
             data,
             spacing: spacing_mm.unwrap_or((1.0, 1.0, 1.0)),
-            origin:  origin.unwrap_or([0.0, 0.0, 0.0]),
+            origin: origin.unwrap_or([0.0, 0.0, 0.0]),
             iop,
             modality,
         })
@@ -109,9 +117,15 @@ impl ImageVolume {
     // Dimensions
     // -----------------------------------------------------------------------
 
-    pub fn n_slices(&self) -> usize { self.data.shape()[0] }
-    pub fn rows(&self)     -> usize { self.data.shape()[1] }
-    pub fn cols(&self)     -> usize { self.data.shape()[2] }
+    pub fn n_slices(&self) -> usize {
+        self.data.shape()[0]
+    }
+    pub fn rows(&self) -> usize {
+        self.data.shape()[1]
+    }
+    pub fn cols(&self) -> usize {
+        self.data.shape()[2]
+    }
 
     // -----------------------------------------------------------------------
     // Slice extraction
@@ -164,14 +178,14 @@ fn decode_into_slice(
         (16, 1) => {
             for (i, b) in bytes.chunks_exact(2).take(total).enumerate() {
                 let raw = i16::from_le_bytes([b[0], b[1]]) as f64;
-                let hu  = (raw * slope + intercept) as f32;
+                let hu = (raw * slope + intercept) as f32;
                 dst[[i / cols, i % cols]] = hu;
             }
         }
         (16, _) => {
             for (i, b) in bytes.chunks_exact(2).take(total).enumerate() {
                 let raw = u16::from_le_bytes([b[0], b[1]]) as f64;
-                let hu  = (raw * slope + intercept) as f32;
+                let hu = (raw * slope + intercept) as f32;
                 dst[[i / cols, i % cols]] = hu;
             }
         }

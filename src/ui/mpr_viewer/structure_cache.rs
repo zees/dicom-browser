@@ -8,8 +8,8 @@
 // ---------------------------------------------------------------------------
 
 use log::debug;
-use std::sync::{mpsc, Arc};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use rayon::prelude::*;
@@ -19,11 +19,9 @@ use crate::model::{Cursor3D, RtStructure, SamplingGeometry};
 
 use super::geometry::{cross3, dot3, normalize3};
 use super::structure_mesh::{
-    self, intersect_mesh_with_axis_plane, intersect_mesh_with_oblique_plane, StructureMesh,
+    self, StructureMesh, intersect_mesh_with_axis_plane, intersect_mesh_with_oblique_plane,
 };
-use super::types::{
-    Plane, ResolvedContourSampling, StructureBuildMsg, StructureMaskCache,
-};
+use super::types::{Plane, ResolvedContourSampling, StructureBuildMsg, StructureMaskCache};
 
 // ── Screen coordinate helper ─────────────────────────────────────────────────
 
@@ -76,14 +74,13 @@ pub(super) fn draw_structure_overlays(
     }
 
     let plane_mm = match plane {
-        Plane::Axial    => cursor.z * dz,
-        Plane::Coronal  => cursor.y * dy,
+        Plane::Axial => cursor.z * dz,
+        Plane::Coronal => cursor.y * dy,
         Plane::Sagittal => cursor.x * dx,
     };
 
-    let to_screen = |a: [f32; 2]| -> Pos2 {
-        map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h)
-    };
+    let to_screen =
+        |a: [f32; 2]| -> Pos2 { map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h) };
 
     // ── 1. Collect screen-space segments per visible structure ─────────────
     //
@@ -131,9 +128,7 @@ pub(super) fn draw_structure_overlays(
         for (si, _, segs) in &per_structure {
             for seg in segs {
                 let d2 = point_to_segment_dist_sq(hp, seg[0], seg[1]);
-                if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX
-                    && best.is_none_or(|(prev, _)| d2 < prev)
-                {
+                if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX && best.is_none_or(|(prev, _)| d2 < prev) {
                     best = Some((d2, *si));
                 }
             }
@@ -168,8 +163,16 @@ pub(super) fn draw_structure_overlays(
     let vertex_tooltip_drawn_for: Option<usize> =
         if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
             draw_raw_vertex_dots_and_tooltip(
-                painter, structures, plane, plane_mm, (dz, dy, dx),
-                origin, scale, v_flip, phys_h, ct_origin,
+                painter,
+                structures,
+                plane,
+                plane_mm,
+                (dz, dy, dx),
+                origin,
+                scale,
+                v_flip,
+                phys_h,
+                ct_origin,
                 structure_volume_mm3,
             )
         } else {
@@ -177,12 +180,14 @@ pub(super) fn draw_structure_overlays(
         };
 
     // ── 5. ROI hover tooltip (only in the viewport with the cursor) ────────
-    if cursor_in_viewport && vertex_tooltip_drawn_for.is_none()
+    if cursor_in_viewport
+        && vertex_tooltip_drawn_for.is_none()
         && let (Some(idx), Some(hp)) = (detected, hover_pos)
-            && let Some(structure) = structures.get(idx) {
-                let volume_mm3 = structure_volume_mm3.get(idx).copied().flatten();
-                draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
-            }
+        && let Some(structure) = structures.get(idx)
+    {
+        let volume_mm3 = structure_volume_mm3.get(idx).copied().flatten();
+        draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
+    }
 
     if cursor_in_viewport {
         Some(detected)
@@ -198,18 +203,20 @@ fn fallback_intersect_segments(
     (dz, dy, dx): (f32, f32, f32),
 ) -> Vec<([f32; 2], [f32; 2])> {
     let (slice_mm, tolerance_mm) = match plane {
-        Plane::Axial    => (cursor.z * dz, dz.max(0.5)),
-        Plane::Coronal  => (cursor.y * dy, dy.max(0.5)),
+        Plane::Axial => (cursor.z * dz, dz.max(0.5)),
+        Plane::Coronal => (cursor.y * dy, dy.max(0.5)),
         Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
     };
     let polylines_mm = match plane {
-        Plane::Axial    => structure.intersect_axial(slice_mm, tolerance_mm),
-        Plane::Coronal  => structure.intersect_coronal(slice_mm, tolerance_mm),
+        Plane::Axial => structure.intersect_axial(slice_mm, tolerance_mm),
+        Plane::Coronal => structure.intersect_coronal(slice_mm, tolerance_mm),
         Plane::Sagittal => structure.intersect_sagittal(slice_mm, tolerance_mm),
     };
     let mut out = Vec::new();
     for poly in polylines_mm {
-        if poly.len() < 2 { continue; }
+        if poly.len() < 2 {
+            continue;
+        }
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
@@ -226,7 +233,9 @@ fn point_to_segment_dist_sq(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let l2 = abx * abx + aby * aby;
     let t = if l2 > 1e-6 {
         ((p.x - a.x) * abx + (p.y - a.y) * aby) / l2
-    } else { 0.0 };
+    } else {
+        0.0
+    };
     let t = t.clamp(0.0, 1.0);
     let qx = a.x + t * abx;
     let qy = a.y + t * aby;
@@ -255,8 +264,8 @@ fn draw_roi_hover_tooltip(
     let name_galley = painter.layout_no_wrap(name.to_owned(), name_font, FG);
     let volume_text = match volume_mm3 {
         Some(v) if v >= 1_000.0 => format!("{:.2} cm³", v / 1_000.0),
-        Some(v)                 => format!("{:.1} mm³", v),
-        None                    => "volume: pending…".to_owned(),
+        Some(v) => format!("{:.1} mm³", v),
+        None => "volume: pending…".to_owned(),
     };
     let vol_galley = painter.layout_no_wrap(volume_text, body_font, FG);
 
@@ -267,14 +276,23 @@ fn draw_roi_hover_tooltip(
 
     let clip = painter.clip_rect();
     let mut tl = Pos2::new(anchor.x + 14.0, anchor.y + 14.0);
-    if tl.x + size.x > clip.max.x { tl.x = anchor.x - 14.0 - size.x; }
-    if tl.y + size.y > clip.max.y { tl.y = anchor.y - 14.0 - size.y; }
+    if tl.x + size.x > clip.max.x {
+        tl.x = anchor.x - 14.0 - size.x;
+    }
+    if tl.y + size.y > clip.max.y {
+        tl.y = anchor.y - 14.0 - size.y;
+    }
     tl.x = tl.x.max(clip.min.x + 2.0);
     tl.y = tl.y.max(clip.min.y + 2.0);
 
     let bg = Rect::from_min_size(tl, size);
     painter.rect_filled(bg, 3.0, BG);
-    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        bg,
+        3.0,
+        Stroke::new(0.5, STROKE_COL),
+        egui::StrokeKind::Outside,
+    );
 
     // Header row: colored swatch + name.
     let row_y = tl.y + PAD;
@@ -283,10 +301,18 @@ fn draw_roi_hover_tooltip(
         Vec2::splat(SWATCH),
     );
     painter.rect_filled(swatch_rect, 1.0, color);
-    painter.rect_stroke(swatch_rect, 1.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        swatch_rect,
+        1.0,
+        Stroke::new(0.5, STROKE_COL),
+        egui::StrokeKind::Outside,
+    );
 
     painter.galley(
-        Pos2::new(swatch_rect.right() + 6.0, row_y + (header_h - name_galley.size().y) * 0.5),
+        Pos2::new(
+            swatch_rect.right() + 6.0,
+            row_y + (header_h - name_galley.size().y) * 0.5,
+        ),
         name_galley,
         FG,
     );
@@ -327,18 +353,15 @@ fn draw_raw_vertex_dots_and_tooltip(
         }
         for vertex in raw_contour_vertices(structure, plane, plane_mm, spacing) {
             let in_plane = project_3d_to_view_plane(vertex, plane);
-            let screen = map_plane_mm_to_screen(
-                in_plane[0], in_plane[1], origin, scale, v_flip, phys_h,
-            );
+            let screen =
+                map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
             painter.circle_filled(screen, DOT_RADIUS, structure.color);
 
             if let Some(hp) = hover_pos {
                 let dx = hp.x - screen.x;
                 let dy = hp.y - screen.y;
                 let d2 = dx * dx + dy * dy;
-                if d2 < HIT_RADIUS_SQ
-                    && best_hit.as_ref().is_none_or(|(prev, _, _)| d2 < *prev)
-                {
+                if d2 < HIT_RADIUS_SQ && best_hit.as_ref().is_none_or(|(prev, _, _)| d2 < *prev) {
                     best_hit = Some((d2, vertex, si));
                 }
             }
@@ -351,10 +374,13 @@ fn draw_raw_vertex_dots_and_tooltip(
 
     // Highlight the hovered vertex.
     let in_plane = project_3d_to_view_plane(vertex, plane);
-    let dot_screen = map_plane_mm_to_screen(
-        in_plane[0], in_plane[1], origin, scale, v_flip, phys_h,
+    let dot_screen =
+        map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
+    painter.circle_stroke(
+        dot_screen,
+        DOT_RADIUS + 2.5,
+        Stroke::new(1.5, structure.color),
     );
-    painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, structure.color));
 
     // Combined tooltip: ROI swatch + name + volume + absolute patient-mm
     // coordinates. Contour data is stored relative to the CT origin (see
@@ -365,7 +391,14 @@ fn draw_raw_vertex_dots_and_tooltip(
         vertex[2] + ct_origin[2],
     ];
     let volume_mm3 = structure_volume_mm3.get(si).copied().flatten();
-    draw_vertex_with_roi_tooltip(painter, hp, &structure.name, structure.color, volume_mm3, abs);
+    draw_vertex_with_roi_tooltip(
+        painter,
+        hp,
+        &structure.name,
+        structure.color,
+        volume_mm3,
+        abs,
+    );
     Some(si)
 }
 
@@ -387,13 +420,13 @@ fn draw_vertex_with_roi_tooltip(
     const STROKE_COL: Color32 = Color32::from_gray(90);
 
     let title_font = FontId::proportional(11.0);
-    let body_font  = FontId::monospace(10.0);
+    let body_font = FontId::monospace(10.0);
 
     let name_galley = painter.layout_no_wrap(name.to_owned(), title_font, FG);
     let volume_text = match volume_mm3 {
         Some(v) if v >= 1_000.0 => format!("{:.2} cm³", v / 1_000.0),
-        Some(v)                 => format!("{:.1} mm³", v),
-        None                    => "volume: pending…".to_owned(),
+        Some(v) => format!("{:.1} mm³", v),
+        None => "volume: pending…".to_owned(),
     };
     let body_galleys = [
         painter.layout_no_wrap(volume_text, body_font.clone(), FG),
@@ -403,7 +436,10 @@ fn draw_vertex_with_roi_tooltip(
     ];
 
     let header_h = name_galley.size().y.max(SWATCH);
-    let body_w = body_galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
+    let body_w = body_galleys
+        .iter()
+        .map(|g| g.size().x)
+        .fold(0.0_f32, f32::max);
     let content_w = (SWATCH + 6.0 + name_galley.size().x).max(body_w);
     let body_h: f32 = body_galleys.iter().map(|g| g.size().y).sum::<f32>()
         + LINE_GAP * (body_galleys.len() as f32 - 1.0);
@@ -412,14 +448,23 @@ fn draw_vertex_with_roi_tooltip(
 
     let clip = painter.clip_rect();
     let mut tl = Pos2::new(anchor.x + 14.0, anchor.y + 14.0);
-    if tl.x + size.x > clip.max.x { tl.x = anchor.x - 14.0 - size.x; }
-    if tl.y + size.y > clip.max.y { tl.y = anchor.y - 14.0 - size.y; }
+    if tl.x + size.x > clip.max.x {
+        tl.x = anchor.x - 14.0 - size.x;
+    }
+    if tl.y + size.y > clip.max.y {
+        tl.y = anchor.y - 14.0 - size.y;
+    }
     tl.x = tl.x.max(clip.min.x + 2.0);
     tl.y = tl.y.max(clip.min.y + 2.0);
 
     let bg = Rect::from_min_size(tl, size);
     painter.rect_filled(bg, 3.0, BG);
-    painter.rect_stroke(bg, 3.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        bg,
+        3.0,
+        Stroke::new(0.5, STROKE_COL),
+        egui::StrokeKind::Outside,
+    );
 
     // Header row: swatch + ROI name.
     let row_y = tl.y + PAD;
@@ -428,9 +473,18 @@ fn draw_vertex_with_roi_tooltip(
         Vec2::splat(SWATCH),
     );
     painter.rect_filled(swatch_rect, 1.0, color);
-    painter.rect_stroke(swatch_rect, 1.0, Stroke::new(0.5, STROKE_COL), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        swatch_rect,
+        1.0,
+        Stroke::new(0.5, STROKE_COL),
+        egui::StrokeKind::Outside,
+    );
     let name_y = row_y + (header_h - name_galley.size().y) * 0.5;
-    painter.galley(Pos2::new(swatch_rect.right() + 6.0, name_y), name_galley, FG);
+    painter.galley(
+        Pos2::new(swatch_rect.right() + 6.0, name_y),
+        name_galley,
+        FG,
+    );
 
     // Body lines (volume + x/y/z).
     let mut y = row_y + header_h + LINE_GAP;
@@ -444,8 +498,8 @@ fn draw_vertex_with_roi_tooltip(
 #[inline]
 fn project_3d_to_view_plane(p: [f32; 3], plane: Plane) -> [f32; 2] {
     match plane {
-        Plane::Axial    => [p[0], p[1]],
-        Plane::Coronal  => [p[0], p[2]],
+        Plane::Axial => [p[0], p[1]],
+        Plane::Coronal => [p[0], p[2]],
         Plane::Sagittal => [p[1], p[2]],
     }
 }
@@ -457,17 +511,13 @@ fn raw_contour_vertices(
     (dz, _dy, _dx): (f32, f32, f32),
 ) -> Vec<[f32; 3]> {
     match plane {
-        Plane::Axial    => raw_axial_vertices(structure, plane_mm, dz),
-        Plane::Coronal  => raw_perpendicular_vertices(structure, plane_mm, 1),
+        Plane::Axial => raw_axial_vertices(structure, plane_mm, dz),
+        Plane::Coronal => raw_perpendicular_vertices(structure, plane_mm, 1),
         Plane::Sagittal => raw_perpendicular_vertices(structure, plane_mm, 0),
     }
 }
 
-fn raw_axial_vertices(
-    structure: &RtStructure,
-    z_mm: f32,
-    slice_spacing_mm: f32,
-) -> Vec<[f32; 3]> {
+fn raw_axial_vertices(structure: &RtStructure, z_mm: f32, slice_spacing_mm: f32) -> Vec<[f32; 3]> {
     let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut best_contour: Option<&Vec<[f32; 3]>> = None;
     let mut best_dist = f32::INFINITY;
@@ -522,8 +572,8 @@ fn raw_contour_segments(
         // Axial uses dz to size the snap tolerance. Coronal / sagittal pull
         // their in-plane coordinates straight from the contour data, so they
         // don't need dy / dx.
-        Plane::Axial    => raw_axial_segments(structure, plane_mm, dz),
-        Plane::Coronal  => raw_perpendicular_segments(structure, plane_mm, 1),
+        Plane::Axial => raw_axial_segments(structure, plane_mm, dz),
+        Plane::Coronal => raw_perpendicular_segments(structure, plane_mm, 1),
         Plane::Sagittal => raw_perpendicular_segments(structure, plane_mm, 0),
     }
 }
@@ -548,7 +598,9 @@ fn raw_axial_segments(
         }
     }
 
-    let Some(contour) = best_contour else { return Vec::new(); };
+    let Some(contour) = best_contour else {
+        return Vec::new();
+    };
     let mut out = Vec::with_capacity(contour.len());
     let n = contour.len();
     for i in 0..n {
@@ -618,11 +670,7 @@ fn contour_mean_z(contour: &[[f32; 3]]) -> f32 {
 
 /// Edges of `contour` crossing `axis == plane_mm`. For an axial contour each
 /// crossing is a 3D point on the polygon boundary at the slice plane.
-fn contour_crossings_at(
-    contour: &[[f32; 3]],
-    axis: usize,
-    plane_mm: f32,
-) -> Vec<[f32; 3]> {
+fn contour_crossings_at(contour: &[[f32; 3]], axis: usize, plane_mm: f32) -> Vec<[f32; 3]> {
     let n = contour.len();
     let mut out = Vec::new();
     for i in 0..n {
@@ -713,7 +761,10 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
     let mut resolved = Vec::new();
 
     for (contour_index, points_mm) in structure.contours.iter().enumerate() {
-        let Some(geometry) = structure.effective_sampling_geometry(contour_index).cloned() else {
+        let Some(geometry) = structure
+            .effective_sampling_geometry(contour_index)
+            .cloned()
+        else {
             continue;
         };
         if points_mm.len() < 3 {
@@ -728,21 +779,19 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
         else {
             debug!(
                 "RTSTRUCT: contour resolution skipped for '{}' contour={} due to incomplete sampling geometry",
-                structure.name,
-                contour_index,
+                structure.name, contour_index,
             );
             continue;
         };
 
         if let Some(normal_span_mm) = contour_normal_span_mm(points_mm, &geometry)
-            && normal_span_mm > 0.5 {
-                debug!(
-                    "RTSTRUCT: contour plane residual for '{}' contour={} is {:.6} mm",
-                    structure.name,
-                    contour_index,
-                    normal_span_mm,
-                );
-            }
+            && normal_span_mm > 0.5
+        {
+            debug!(
+                "RTSTRUCT: contour plane residual for '{}' contour={} is {:.6} mm",
+                structure.name, contour_index, normal_span_mm,
+            );
+        }
 
         resolved.push(ResolvedContourSampling {
             contour_index,
@@ -821,8 +870,12 @@ pub(super) fn estimate_structure_voxel_volume(
         }
     }
 
-    if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite()
-        || !max_x.is_finite() || !max_y.is_finite() || !max_z.is_finite()
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !min_z.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || !max_z.is_finite()
     {
         return 0;
     }

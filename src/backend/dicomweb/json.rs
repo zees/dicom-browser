@@ -1,7 +1,7 @@
+use crate::backend::DicomAttribute;
+use crate::dicomhelper::private_attributes::lookup_private_name;
 use dicom_core::{DataDictionary, Tag};
 use serde_json::Value;
-use crate::dicomhelper::private_attributes::lookup_private_name;
-use crate::backend::DicomAttribute;
 
 pub(super) fn get_tag_str(dataset: &Value, tag_hex: &str) -> String {
     dataset
@@ -23,9 +23,10 @@ pub(super) fn tag_value_to_string(tag_obj: &Value) -> Option<String> {
         // Person Name values are represented as nested objects.
         for key in ["Alphabetic", "Ideographic", "Phonetic"] {
             if let Some(s) = obj.get(key).and_then(Value::as_str)
-                && !s.is_empty() {
-                    return Some(s.to_owned());
-                }
+                && !s.is_empty()
+            {
+                return Some(s.to_owned());
+            }
         }
         return Some(first.to_string());
     }
@@ -91,7 +92,8 @@ pub(super) fn extract_first_multipart_body(bytes: &[u8]) -> Option<Vec<u8>> {
     let delim_bytes = &bytes[..first_crlf]; // includes the leading "--"
 
     // Find the first boundary
-    let start = bytes.windows(delim_bytes.len())
+    let start = bytes
+        .windows(delim_bytes.len())
         .position(|w| w == delim_bytes)?;
 
     // Skip past it and the following \r\n

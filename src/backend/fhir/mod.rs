@@ -21,7 +21,10 @@ use log::{debug, error, info, warn};
 use reqwest::blocking::Client;
 use serde_json::Value;
 
-use super::dicomweb::{DicomwebBackend, http::{build_http_client, reqwest_error_chain, https_mismatch_hint}};
+use super::dicomweb::{
+    DicomwebBackend,
+    http::{build_http_client, https_mismatch_hint, reqwest_error_chain},
+};
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
     StudyQuery,
@@ -67,11 +70,7 @@ impl FhirBackend {
 
     /// Issue a GET against the FHIR base URL with the supplied suffix and
     /// query params, returning the parsed JSON body.
-    fn get_json(
-        &self,
-        suffix: &str,
-        params: &[(String, String)],
-    ) -> Result<Value, BackendError> {
+    fn get_json(&self, suffix: &str, params: &[(String, String)]) -> Result<Value, BackendError> {
         let url = self.endpoint(suffix);
         let mut request_url = reqwest::Url::parse(&url)
             .map_err(|e| BackendError(format!("Invalid FHIR URL {url}: {e}")))?;
@@ -176,19 +175,27 @@ impl FhirBackend {
                 supported
             }
             Err(e) => {
-                warn!("FHIR: could not read CapabilityStatement: {e}; assuming _include is supported");
+                warn!(
+                    "FHIR: could not read CapabilityStatement: {e}; assuming _include is supported"
+                );
                 true
             }
         }
     }
 
     fn supports_include(&self) -> bool {
-        let cached = *self.include_supported.lock().expect("include_supported poisoned");
+        let cached = *self
+            .include_supported
+            .lock()
+            .expect("include_supported poisoned");
         if let Some(v) = cached {
             return v;
         }
         let result = self.probe_include_support();
-        *self.include_supported.lock().expect("include_supported poisoned") = Some(result);
+        *self
+            .include_supported
+            .lock()
+            .expect("include_supported poisoned") = Some(result);
         result
     }
 
@@ -209,9 +216,18 @@ impl FhirBackend {
                 .get("fullUrl")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let Some(resource) = entry.get("resource") else { continue };
-            let rtype = resource.get("resourceType").and_then(Value::as_str).unwrap_or("");
-            let id = resource.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let Some(resource) = entry.get("resource") else {
+                continue;
+            };
+            let rtype = resource
+                .get("resourceType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = resource
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             match rtype {
                 "ImagingStudy" => imaging_studies.push(resource.clone()),
                 "Patient" => {
@@ -233,7 +249,11 @@ impl FhirBackend {
                 _ => {}
             }
         }
-        BundleParts { imaging_studies, patients, endpoints }
+        BundleParts {
+            imaging_studies,
+            patients,
+            endpoints,
+        }
     }
 
     /// Locate an ImagingStudy's DICOMweb endpoint URL.
@@ -252,7 +272,9 @@ impl FhirBackend {
             .unwrap_or_default();
         let mut http_fallback: Option<String> = None;
         for r in refs {
-            let Some(reference) = r.get("reference").and_then(Value::as_str) else { continue };
+            let Some(reference) = r.get("reference").and_then(Value::as_str) else {
+                continue;
+            };
             // Some servers put the DICOMweb URL directly in the reference field
             // instead of referencing an Endpoint resource.
             if reference.starts_with("http://") || reference.starts_with("https://") {
@@ -261,7 +283,9 @@ impl FhirBackend {
                 }
                 continue;
             }
-            let Some(endpoint) = endpoints.get(reference) else { continue };
+            let Some(endpoint) = endpoints.get(reference) else {
+                continue;
+            };
             let address = endpoint
                 .get("address")
                 .and_then(Value::as_str)
@@ -298,7 +322,10 @@ impl FhirBackend {
 
     /// Build a transient DicomwebBackend pointed at the resolved retrieval
     /// endpoint, sharing this backend's JWT token.
-    fn dicomweb_for_study(&self, study_instance_uid: &str) -> Result<DicomwebBackend, BackendError> {
+    fn dicomweb_for_study(
+        &self,
+        study_instance_uid: &str,
+    ) -> Result<DicomwebBackend, BackendError> {
         let url = {
             let cache = self.endpoint_cache.lock().expect("endpoint cache poisoned");
             cache.get(study_instance_uid).cloned()
@@ -326,10 +353,7 @@ impl FhirBackend {
 
     /// Fetch (or re-fetch) the ImagingStudy resource for the given DICOM UID,
     /// store it in `studies_cache` and (if resolvable) in `endpoint_cache`.
-    fn refresh_study_cache(
-        &self,
-        study_instance_uid: &str,
-    ) -> Result<Value, BackendError> {
+    fn refresh_study_cache(&self, study_instance_uid: &str) -> Result<Value, BackendError> {
         let identifier = format!("{DICOM_UID_SYSTEM}|{study_instance_uid}");
         let mut params = vec![("identifier".to_owned(), identifier)];
         if self.supports_include() {
@@ -433,13 +457,15 @@ impl DicomBackend for FhirBackend {
 
         let mut common_params: Vec<(String, String)> = Vec::new();
         if let Some(f) = &query.date_from
-            && let Some(d) = fhir_date(f) {
-                common_params.push(("started".to_owned(), format!("ge{d}")));
-            }
+            && let Some(d) = fhir_date(f)
+        {
+            common_params.push(("started".to_owned(), format!("ge{d}")));
+        }
         if let Some(t) = &query.date_to
-            && let Some(d) = fhir_date(t) {
-                common_params.push(("started".to_owned(), format!("le{d}")));
-            }
+            && let Some(d) = fhir_date(t)
+        {
+            common_params.push(("started".to_owned(), format!("le{d}")));
+        }
         if let Some(v) = &query.modality {
             common_params.push(("modality".to_owned(), v.clone()));
         }
@@ -494,7 +520,9 @@ impl DicomBackend for FhirBackend {
             patients_collected.extend(parts.patients);
             endpoints_collected.extend(parts.endpoints);
             for study in parts.imaging_studies {
-                let Some(uid) = imaging_study_uid(&study) else { continue };
+                let Some(uid) = imaging_study_uid(&study) else {
+                    continue;
+                };
                 if seen_study_uids.insert(uid) {
                     studies_collected.push(study);
                 }
@@ -547,7 +575,11 @@ impl DicomBackend for FhirBackend {
                 };
                 match self.get_json_url(&url) {
                     Ok(patient) => {
-                        let id = patient.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let id = patient
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         if !id.is_empty() {
                             patients_collected.insert(format!("Patient/{id}"), patient.clone());
                         }
@@ -563,7 +595,9 @@ impl DicomBackend for FhirBackend {
             let mut studies_cache = self.studies_cache.lock().expect("studies cache poisoned");
             let mut endpoint_cache = self.endpoint_cache.lock().expect("endpoint cache poisoned");
             for study in &studies_collected {
-                let Some(uid) = imaging_study_uid(study) else { continue };
+                let Some(uid) = imaging_study_uid(study) else {
+                    continue;
+                };
                 studies_cache.insert(uid.clone(), study.clone());
                 if let Some(endpoint_url) =
                     Self::resolve_dicomweb_endpoint(study, &endpoints_collected)
@@ -646,7 +680,11 @@ impl DicomBackend for FhirBackend {
         let series: Vec<Series> = series_array
             .into_iter()
             .map(|s| Series {
-                series_instance_uid: s.get("uid").and_then(Value::as_str).unwrap_or("").to_owned(),
+                series_instance_uid: s
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 series_number: s
                     .get("number")
                     .map(|n| match n {
@@ -681,9 +719,7 @@ impl DicomBackend for FhirBackend {
         series_instance_uid: &str,
         _modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
-        debug!(
-            "FHIR query_instances: study={study_instance_uid} series={series_instance_uid}"
-        );
+        debug!("FHIR query_instances: study={study_instance_uid} series={series_instance_uid}");
         let imaging_study = match self.cached_imaging_study(study_instance_uid) {
             Some(v) => v,
             None => self.refresh_study_cache(study_instance_uid)?,
@@ -792,13 +828,15 @@ impl DicomBackend for FhirBackend {
 
     fn store_instance(&self, _file_path: &std::path::Path) -> Result<(), BackendError> {
         Err(BackendError(
-            "FHIR backend does not support store; configure a DICOMweb destination instead".to_owned(),
+            "FHIR backend does not support store; configure a DICOMweb destination instead"
+                .to_owned(),
         ))
     }
 
     fn store_instance_object(&self, _obj: &DefaultDicomObject) -> Result<(), BackendError> {
         Err(BackendError(
-            "FHIR backend does not support store; configure a DICOMweb destination instead".to_owned(),
+            "FHIR backend does not support store; configure a DICOMweb destination instead"
+                .to_owned(),
         ))
     }
 }
@@ -818,7 +856,8 @@ fn imaging_study_uid(study: &Value) -> Option<String> {
         return Some(strip_dicom_uid_prefix(value));
     }
     // Fallback: first identifier value if no urn:dicom:uid system tag.
-    identifiers.first()
+    identifiers
+        .first()
         .and_then(|i| i.get("value").and_then(Value::as_str))
         .map(strip_dicom_uid_prefix)
 }
@@ -868,14 +907,26 @@ fn imaging_study_accession(study: &Value) -> String {
 fn imaging_study_attributes(study: &Value) -> Vec<DicomAttribute> {
     let mut attrs = Vec::new();
     let uid = imaging_study_uid(study).unwrap_or_default();
-    attrs.push(DicomAttribute::new("(0020,000D)", "Study Instance UID", &uid));
-    attrs.push(DicomAttribute::new("(0008,0020)", "Study Date", &imaging_study_date(study)));
+    attrs.push(DicomAttribute::new(
+        "(0020,000D)",
+        "Study Instance UID",
+        &uid,
+    ));
+    attrs.push(DicomAttribute::new(
+        "(0008,0020)",
+        "Study Date",
+        &imaging_study_date(study),
+    ));
     let desc = study
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    attrs.push(DicomAttribute::new("(0008,1030)", "Study Description", &desc));
+    attrs.push(DicomAttribute::new(
+        "(0008,1030)",
+        "Study Description",
+        &desc,
+    ));
     attrs.push(DicomAttribute::new(
         "(0008,0050)",
         "Accession Number",
@@ -919,16 +970,32 @@ fn series_modality(series: &Value) -> String {
 fn series_attributes(series: &Value) -> Vec<DicomAttribute> {
     let mut attrs = Vec::new();
     let uid = series.get("uid").and_then(Value::as_str).unwrap_or("");
-    attrs.push(DicomAttribute::new("(0020,000E)", "Series Instance UID", uid));
-    attrs.push(DicomAttribute::new("(0008,0060)", "Modality", &series_modality(series)));
+    attrs.push(DicomAttribute::new(
+        "(0020,000E)",
+        "Series Instance UID",
+        uid,
+    ));
+    attrs.push(DicomAttribute::new(
+        "(0008,0060)",
+        "Modality",
+        &series_modality(series),
+    ));
     if let Some(num) = series.get("number").and_then(Value::as_u64) {
-        attrs.push(DicomAttribute::new("(0020,0011)", "Series Number", &num.to_string()));
+        attrs.push(DicomAttribute::new(
+            "(0020,0011)",
+            "Series Number",
+            &num.to_string(),
+        ));
     }
     let desc = series
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("");
-    attrs.push(DicomAttribute::new("(0008,103E)", "Series Description", desc));
+    attrs.push(DicomAttribute::new(
+        "(0008,103E)",
+        "Series Description",
+        desc,
+    ));
     if let Some(num) = series.get("numberOfInstances").and_then(Value::as_u64) {
         attrs.push(DicomAttribute::new(
             "(0020,1209)",
@@ -936,8 +1003,16 @@ fn series_attributes(series: &Value) -> Vec<DicomAttribute> {
             &num.to_string(),
         ));
     }
-    if let Some(body_site) = series.get("bodySite").and_then(|b| b.get("display")).and_then(Value::as_str) {
-        attrs.push(DicomAttribute::new("(0018,0015)", "Body Part Examined", body_site));
+    if let Some(body_site) = series
+        .get("bodySite")
+        .and_then(|b| b.get("display"))
+        .and_then(Value::as_str)
+    {
+        attrs.push(DicomAttribute::new(
+            "(0018,0015)",
+            "Body Part Examined",
+            body_site,
+        ));
     }
     attrs
 }
@@ -952,9 +1027,17 @@ fn instance_attributes(inst: &Value) -> Vec<DicomAttribute> {
         .and_then(Value::as_str)
         .map(strip_dicom_uid_prefix)
         .unwrap_or_default();
-    attrs.push(DicomAttribute::new("(0008,0016)", "SOP Class UID", &sop_class));
+    attrs.push(DicomAttribute::new(
+        "(0008,0016)",
+        "SOP Class UID",
+        &sop_class,
+    ));
     if let Some(num) = inst.get("number").and_then(Value::as_u64) {
-        attrs.push(DicomAttribute::new("(0020,0013)", "Instance Number", &num.to_string()));
+        attrs.push(DicomAttribute::new(
+            "(0020,0013)",
+            "Instance Number",
+            &num.to_string(),
+        ));
     }
     if let Some(title) = inst.get("title").and_then(Value::as_str) {
         attrs.push(DicomAttribute::new("(0008,0008)", "Image Type", title));
@@ -963,7 +1046,9 @@ fn instance_attributes(inst: &Value) -> Vec<DicomAttribute> {
 }
 
 fn patient_demographics(patient: Option<&Value>) -> (String, String, String, String) {
-    let Some(p) = patient else { return (String::new(), String::new(), String::new(), String::new()); };
+    let Some(p) = patient else {
+        return (String::new(), String::new(), String::new(), String::new());
+    };
     let patient_id = p
         .get("identifier")
         .and_then(Value::as_array)
@@ -1009,7 +1094,10 @@ fn format_human_name(name: &Value) -> String {
         })
         .unwrap_or_default();
     if family.is_empty() && given.is_empty() {
-        name.get("text").and_then(Value::as_str).unwrap_or("").to_owned()
+        name.get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
     } else if given.is_empty() {
         family.to_owned()
     } else {

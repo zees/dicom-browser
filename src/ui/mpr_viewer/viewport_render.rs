@@ -1,16 +1,17 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-use crate::model::frame_to_color_image;
 use super::{
-    geometry,
-    slice_extraction::{dose_sample_trilinear, fit_scale_phys, in_plane_cursor_mm, plane_phys_size},
+    MprViewer, geometry,
+    slice_extraction::{
+        dose_sample_trilinear, fit_scale_phys, in_plane_cursor_mm, plane_phys_size,
+    },
     structure_cache::draw_structure_overlays,
     types::{
-        AnglePhase, DistancePhase, GeometryItem, GeometryTool,
-        MarkerKind, MaximizedQuadrant, PaneDirtyFlags, Plane, PointMarker,
+        AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, MaximizedQuadrant,
+        PaneDirtyFlags, Plane, PointMarker,
     },
-    MprViewer,
 };
+use crate::model::frame_to_color_image;
 
 // ---------------------------------------------------------------------------
 // Building-phase placeholder layout
@@ -24,14 +25,10 @@ impl MprViewer {
         let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
 
         let axial_rect = Rect::from_min_size(avail.min, Vec2::new(col_w, half_h));
-        let coronal_rect = Rect::from_min_size(
-            avail.min + Vec2::new(col_w, 0.0),
-            Vec2::new(col_w, half_h),
-        );
-        let sagittal_rect = Rect::from_min_size(
-            avail.min + Vec2::new(0.0, half_h),
-            Vec2::new(col_w, half_h),
-        );
+        let coronal_rect =
+            Rect::from_min_size(avail.min + Vec2::new(col_w, 0.0), Vec2::new(col_w, half_h));
+        let sagittal_rect =
+            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(col_w, half_h));
         let info_rect = Rect::from_min_size(
             avail.min + Vec2::new(col_w, half_h),
             Vec2::new(col_w, half_h),
@@ -50,21 +47,20 @@ impl MprViewer {
 
             if self.placeholder_tex.is_none() && !self.frames.is_empty() {
                 let mid = self.frames.len() / 2;
-                let img = frame_to_color_image(&self.frames[mid], self.window_center, self.window_width);
-                self.placeholder_tex = Some(
-                    ui.ctx().load_texture("mpr_placeholder", img, self.slice_texture_options()),
-                );
+                let img =
+                    frame_to_color_image(&self.frames[mid], self.window_center, self.window_width);
+                self.placeholder_tex = Some(ui.ctx().load_texture(
+                    "mpr_placeholder",
+                    img,
+                    self.slice_texture_options(),
+                ));
             }
 
             if let Some(tex) = &self.placeholder_tex {
-                let tid      = tex.id();
+                let tid = tex.id();
                 let tex_size = tex.size_vec2();
-                let scale    = (axial_rect.width() / tex_size.x)
-                    .min(axial_rect.height() / tex_size.y);
-                let img_rect = Rect::from_center_size(
-                    axial_rect.center(),
-                    tex_size * scale,
-                );
+                let scale = (axial_rect.width() / tex_size.x).min(axial_rect.height() / tex_size.y);
+                let img_rect = Rect::from_center_size(axial_rect.center(), tex_size * scale);
                 painter.image(
                     tid,
                     img_rect,
@@ -80,7 +76,12 @@ impl MprViewer {
                 FontId::proportional(11.0),
                 Color32::from_rgb(255, 220, 0),
             );
-            painter.rect_stroke(axial_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                axial_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
         }
 
         // ── Coronal + Sagittal: progress while building ───────────────────────
@@ -94,10 +95,15 @@ impl MprViewer {
                 FontId::proportional(11.0),
                 Color32::from_rgb(255, 220, 0),
             );
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
 
-            let bar_w  = (rect.width() * 0.6).max(120.0);
-            let bar_h  = 20.0_f32;
+            let bar_w = (rect.width() * 0.6).max(120.0);
+            let bar_h = 20.0_f32;
             let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(bar_w, bar_h));
 
             match self.build_progress {
@@ -127,13 +133,23 @@ impl MprViewer {
         {
             let painter = ui.painter().with_clip_rect(info_rect);
             painter.rect_filled(info_rect, 0.0, Color32::BLACK);
-            painter.rect_stroke(info_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                info_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
         }
 
         {
             let painter = ui.painter().with_clip_rect(side_rect);
             painter.rect_filled(side_rect, 0.0, Color32::BLACK);
-            painter.rect_stroke(side_rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                side_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
         }
 
         ui.ctx().request_repaint();
@@ -170,7 +186,7 @@ pub(super) fn render_viewport_cells(
         if !vp_visible[vp_idx] {
             continue;
         }
-        let rect  = vp_rects[vp_idx];
+        let rect = vp_rects[vp_idx];
         let plane = viewer.viewports[vp_idx].plane;
         let tex_id = viewer.viewports[vp_idx].tex.as_ref().map(|t| t.id());
         let mut plane_transform: Option<(f32, f32, f32, bool, Pos2)> = None;
@@ -182,16 +198,18 @@ pub(super) fn render_viewport_cells(
         if let (Some(tid), Some((nz, ny, nx))) = (tex_id, vol_dims) {
             let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
             if phys_w > 0.0 && phys_h > 0.0 {
-                let scale              = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
+                let scale = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
                 let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(viewer.cursor, plane, spacing);
                 let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
-                let pv_mm  = if v_flip { phys_h - pv_mm_raw } else { pv_mm_raw };
+                let pv_mm = if v_flip {
+                    phys_h - pv_mm_raw
+                } else {
+                    pv_mm_raw
+                };
                 let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
                 plane_transform = Some((phys_w, phys_h, scale, v_flip, origin));
-                let img_rect = Rect::from_min_size(
-                    origin,
-                    Vec2::new(phys_w * scale, phys_h * scale),
-                );
+                let img_rect =
+                    Rect::from_min_size(origin, Vec2::new(phys_w * scale, phys_h * scale));
                 let uv_rect = if v_flip {
                     Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.0))
                 } else {
@@ -230,24 +248,36 @@ pub(super) fn render_viewport_cells(
 
         // Crosshair — always at viewport centre. Arms stop short of each edge
         // to leave room for the anatomical-orientation labels.
-        let center     = rect.center();
-        let ch_stroke  = Stroke::new(1.0, Color32::from_rgb(255, 220, 0));
-        let gap        = 8.0_f32;
+        let center = rect.center();
+        let ch_stroke = Stroke::new(1.0, Color32::from_rgb(255, 220, 0));
+        let gap = 8.0_f32;
         let edge_inset = 22.0_f32;
         painter.line_segment(
-            [Pos2::new(rect.min.x + edge_inset, center.y), Pos2::new(center.x - gap, center.y)],
+            [
+                Pos2::new(rect.min.x + edge_inset, center.y),
+                Pos2::new(center.x - gap, center.y),
+            ],
             ch_stroke,
         );
         painter.line_segment(
-            [Pos2::new(center.x + gap, center.y), Pos2::new(rect.max.x - edge_inset, center.y)],
+            [
+                Pos2::new(center.x + gap, center.y),
+                Pos2::new(rect.max.x - edge_inset, center.y),
+            ],
             ch_stroke,
         );
         painter.line_segment(
-            [Pos2::new(center.x, rect.min.y + edge_inset), Pos2::new(center.x, center.y - gap)],
+            [
+                Pos2::new(center.x, rect.min.y + edge_inset),
+                Pos2::new(center.x, center.y - gap),
+            ],
             ch_stroke,
         );
         painter.line_segment(
-            [Pos2::new(center.x, center.y + gap), Pos2::new(center.x, rect.max.y - edge_inset)],
+            [
+                Pos2::new(center.x, center.y + gap),
+                Pos2::new(center.x, rect.max.y - edge_inset),
+            ],
             ch_stroke,
         );
 
@@ -298,29 +328,32 @@ pub(super) fn render_viewport_cells(
         }
 
         // Border.
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Outside);
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, Color32::from_gray(55)),
+            egui::StrokeKind::Outside,
+        );
 
         // ── Input: scroll (slice navigation — skip when Ctrl is held) ─────────
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if ui.rect_contains_pointer(rect) && scroll != 0.0
-            && !ui.input(|i| i.modifiers.ctrl)
-        {
+        if ui.rect_contains_pointer(rect) && scroll != 0.0 && !ui.input(|i| i.modifiers.ctrl) {
             let step = if scroll > 0.0 { -1.0_f32 } else { 1.0_f32 };
             if let Some((nz, ny, nx)) = vol_dims {
                 match plane {
                     Plane::Axial => {
-                        viewer.cursor.z = (viewer.cursor.z + step)
-                            .clamp(0.0, nz.saturating_sub(1) as f32);
+                        viewer.cursor.z =
+                            (viewer.cursor.z + step).clamp(0.0, nz.saturating_sub(1) as f32);
                         dirty.axial = true;
                     }
                     Plane::Coronal => {
-                        viewer.cursor.y = (viewer.cursor.y + step)
-                            .clamp(0.0, ny.saturating_sub(1) as f32);
+                        viewer.cursor.y =
+                            (viewer.cursor.y + step).clamp(0.0, ny.saturating_sub(1) as f32);
                         dirty.coronal = true;
                     }
                     Plane::Sagittal => {
-                        viewer.cursor.x = (viewer.cursor.x + step)
-                            .clamp(0.0, nx.saturating_sub(1) as f32);
+                        viewer.cursor.x =
+                            (viewer.cursor.x + step).clamp(0.0, nx.saturating_sub(1) as f32);
                         dirty.sagittal = true;
                     }
                 }
@@ -330,10 +363,10 @@ pub(super) fn render_viewport_cells(
         // ── Marker dots ────────────────────────────────────────────────────────
         if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
             let (dz, dy, dx) = spacing;
-            let iop      = viewer.iop_or_identity();
-            let col_dir  = [iop[0], iop[1], iop[2]];
-            let row_dir  = [iop[3], iop[4], iop[5]];
-            let normal   = geometry::cross3(col_dir, row_dir);
+            let iop = viewer.iop_or_identity();
+            let col_dir = [iop[0], iop[1], iop[2]];
+            let row_dir = [iop[3], iop[4], iop[5]];
+            let normal = geometry::cross3(col_dir, row_dir);
             let vol_orig = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
             for marker in &viewer.markers {
                 // Convert patient LPS marker to voxel-space mm (distance from
@@ -348,19 +381,26 @@ pub(super) fn render_viewport_cells(
                 let vz_mm = geometry::dot3(off, normal);
                 let (mu_mm, mv_mm_raw, on_slice) = match plane {
                     Plane::Axial => (
-                        vx_mm, vy_mm,
+                        vx_mm,
+                        vy_mm,
                         (vz_mm / dz).round() as usize == viewer.cursor.axial_index(),
                     ),
                     Plane::Coronal => (
-                        vx_mm, vz_mm,
+                        vx_mm,
+                        vz_mm,
                         (vy_mm / dy).round() as usize == viewer.cursor.coronal_index(),
                     ),
                     Plane::Sagittal => (
-                        vy_mm, vz_mm,
+                        vy_mm,
+                        vz_mm,
                         (vx_mm / dx).round() as usize == viewer.cursor.sagittal_index(),
                     ),
                 };
-                let mv_mm = if v_flip { phys_h - mv_mm_raw } else { mv_mm_raw };
+                let mv_mm = if v_flip {
+                    phys_h - mv_mm_raw
+                } else {
+                    mv_mm_raw
+                };
                 if on_slice {
                     let sx = origin.x + mu_mm * scale;
                     let sy = origin.y + mv_mm * scale;
@@ -394,14 +434,14 @@ pub(super) fn render_viewport_cells(
         // second hit-test against a stale pointer position.
         let mut hover_endpoint: Option<(usize, usize)> = None;
         if let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
-            let geom_color  = Color32::from_rgb(0, 210, 255);
+            let geom_color = Color32::from_rgb(0, 210, 255);
             let geom_stroke = Stroke::new(1.5, geom_color);
 
             // Project a stored 3D point [x_mm, y_mm, z_mm] onto this plane.
             let project = |p: [f32; 3]| -> Pos2 {
                 let (u, v_raw) = match plane {
-                    Plane::Axial    => (p[0], p[1]),
-                    Plane::Coronal  => (p[0], p[2]),
+                    Plane::Axial => (p[0], p[1]),
+                    Plane::Coronal => (p[0], p[2]),
                     Plane::Sagittal => (p[1], p[2]),
                 };
                 let v = if v_flip { phys_h - v_raw } else { v_raw };
@@ -416,8 +456,8 @@ pub(super) fn render_viewport_cells(
                         painter.line_segment([s1, s2], geom_stroke);
                         painter.circle_filled(s1, 3.0, geom_color);
                         painter.circle_filled(s2, 3.0, geom_color);
-                        let d = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
-                        let dist_mm = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
+                        let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+                        let dist_mm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         let mid = Pos2::new((s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5);
                         painter.text(
                             mid + Vec2::new(4.0, -8.0),
@@ -428,18 +468,19 @@ pub(super) fn render_viewport_cells(
                         );
                     }
                     GeometryItem::Angle { arm1, apex, arm2 } => {
-                        let sa1   = project(*arm1);
+                        let sa1 = project(*arm1);
                         let sapex = project(*apex);
-                        let sa2   = project(*arm2);
+                        let sa2 = project(*arm2);
                         painter.line_segment([sa1, sapex], geom_stroke);
                         painter.line_segment([sa2, sapex], geom_stroke);
-                        painter.circle_filled(sa1,   3.0, geom_color);
-                        painter.circle_filled(sapex,  3.0, geom_color);
-                        painter.circle_filled(sa2,   3.0, geom_color);
-                        let v1 = [arm1[0]-apex[0], arm1[1]-apex[1], arm1[2]-apex[2]];
-                        let v2 = [arm2[0]-apex[0], arm2[1]-apex[1], arm2[2]-apex[2]];
-                        let cos_a = geometry::dot3(geometry::normalize3(v1), geometry::normalize3(v2))
-                            .clamp(-1.0, 1.0);
+                        painter.circle_filled(sa1, 3.0, geom_color);
+                        painter.circle_filled(sapex, 3.0, geom_color);
+                        painter.circle_filled(sa2, 3.0, geom_color);
+                        let v1 = [arm1[0] - apex[0], arm1[1] - apex[1], arm1[2] - apex[2]];
+                        let v2 = [arm2[0] - apex[0], arm2[1] - apex[1], arm2[2] - apex[2]];
+                        let cos_a =
+                            geometry::dot3(geometry::normalize3(v1), geometry::normalize3(v2))
+                                .clamp(-1.0, 1.0);
                         let angle_deg = cos_a.acos().to_degrees();
                         painter.text(
                             sapex + Vec2::new(6.0, -6.0),
@@ -455,67 +496,76 @@ pub(super) fn render_viewport_cells(
             // Rubber-band line preview for in-progress tool.
             let hover_pos = ui.input(|i| i.pointer.hover_pos());
             if let Some(hover) = hover_pos
-                && rect.contains(hover) {
-                    let preview_color  = Color32::from_rgba_unmultiplied(0, 210, 255, 160);
-                    let preview_stroke = Stroke::new(1.0, preview_color);
-                    match &viewer.active_geometry_tool {
-                        GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
-                            let s1 = project(*p1);
-                            painter.circle_filled(s1, 3.0, geom_color);
-                            draw_dashed_line(&painter, s1, hover, preview_stroke);
-                        }
-                        GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
-                            let s1 = project(*arm1);
-                            painter.circle_filled(s1, 3.0, geom_color);
-                            draw_dashed_line(&painter, s1, hover, preview_stroke);
-                        }
-                        GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
-                            let sa1   = project(*arm1);
-                            let sapex = project(*apex);
-                            painter.circle_filled(sa1,   3.0, geom_color);
-                            painter.circle_filled(sapex,  3.0, geom_color);
-                            painter.line_segment([sa1, sapex], geom_stroke);
-                            draw_dashed_line(&painter, sapex, hover, preview_stroke);
-                        }
-                        _ => {}
+                && rect.contains(hover)
+            {
+                let preview_color = Color32::from_rgba_unmultiplied(0, 210, 255, 160);
+                let preview_stroke = Stroke::new(1.0, preview_color);
+                match &viewer.active_geometry_tool {
+                    GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
+                        let s1 = project(*p1);
+                        painter.circle_filled(s1, 3.0, geom_color);
+                        draw_dashed_line(&painter, s1, hover, preview_stroke);
                     }
+                    GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
+                        let s1 = project(*arm1);
+                        painter.circle_filled(s1, 3.0, geom_color);
+                        draw_dashed_line(&painter, s1, hover, preview_stroke);
+                    }
+                    GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
+                        let sa1 = project(*arm1);
+                        let sapex = project(*apex);
+                        painter.circle_filled(sa1, 3.0, geom_color);
+                        painter.circle_filled(sapex, 3.0, geom_color);
+                        painter.line_segment([sa1, sapex], geom_stroke);
+                        draw_dashed_line(&painter, sapex, hover, preview_stroke);
+                    }
+                    _ => {}
+                }
 
-                    // Endpoint grab highlight — only when no placement tool is active.
-                    // Also records hover_endpoint so drag-start can use it directly.
-                    if matches!(viewer.active_geometry_tool, GeometryTool::None) {
-                        const HIT_RADIUS: f32 = 8.0;
-                        'hit: for (item_idx, item) in viewer.geometry_items.iter().enumerate() {
-                            match item {
-                                GeometryItem::Distance { p1, p2 } => {
-                                    for (ep_idx, pt) in [*p1, *p2].iter().enumerate() {
-                                        let sp = project(*pt);
-                                        if (sp - hover).length() <= HIT_RADIUS {
-                                            hover_endpoint = Some((item_idx, ep_idx));
-                                            painter.circle_stroke(sp, HIT_RADIUS, Stroke::new(1.0, Color32::WHITE));
-                                            if viewer.geometry_drag.is_none() {
-                                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                                            }
-                                            break 'hit;
+                // Endpoint grab highlight — only when no placement tool is active.
+                // Also records hover_endpoint so drag-start can use it directly.
+                if matches!(viewer.active_geometry_tool, GeometryTool::None) {
+                    const HIT_RADIUS: f32 = 8.0;
+                    'hit: for (item_idx, item) in viewer.geometry_items.iter().enumerate() {
+                        match item {
+                            GeometryItem::Distance { p1, p2 } => {
+                                for (ep_idx, pt) in [*p1, *p2].iter().enumerate() {
+                                    let sp = project(*pt);
+                                    if (sp - hover).length() <= HIT_RADIUS {
+                                        hover_endpoint = Some((item_idx, ep_idx));
+                                        painter.circle_stroke(
+                                            sp,
+                                            HIT_RADIUS,
+                                            Stroke::new(1.0, Color32::WHITE),
+                                        );
+                                        if viewer.geometry_drag.is_none() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                                         }
+                                        break 'hit;
                                     }
                                 }
-                                GeometryItem::Angle { arm1, apex, arm2 } => {
-                                    for (ep_idx, pt) in [*arm1, *apex, *arm2].iter().enumerate() {
-                                        let sp = project(*pt);
-                                        if (sp - hover).length() <= HIT_RADIUS {
-                                            hover_endpoint = Some((item_idx, ep_idx));
-                                            painter.circle_stroke(sp, HIT_RADIUS, Stroke::new(1.0, Color32::WHITE));
-                                            if viewer.geometry_drag.is_none() {
-                                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                                            }
-                                            break 'hit;
+                            }
+                            GeometryItem::Angle { arm1, apex, arm2 } => {
+                                for (ep_idx, pt) in [*arm1, *apex, *arm2].iter().enumerate() {
+                                    let sp = project(*pt);
+                                    if (sp - hover).length() <= HIT_RADIUS {
+                                        hover_endpoint = Some((item_idx, ep_idx));
+                                        painter.circle_stroke(
+                                            sp,
+                                            HIT_RADIUS,
+                                            Stroke::new(1.0, Color32::WHITE),
+                                        );
+                                        if viewer.geometry_drag.is_none() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                                         }
+                                        break 'hit;
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
 
             // Show grab-in-progress cursor while dragging an endpoint.
             if viewer.geometry_drag.is_some() {
@@ -531,10 +581,9 @@ pub(super) fn render_viewport_cells(
                     i.pointer.primary_pressed()
                         && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
                 });
-                if pressed_here
-                    && let Some(ep) = hover_endpoint {
-                        viewer.geometry_drag = Some(ep);
-                    }
+                if pressed_here && let Some(ep) = hover_endpoint {
+                    viewer.geometry_drag = Some(ep);
+                }
             }
         }
 
@@ -548,53 +597,55 @@ pub(super) fn render_viewport_cells(
             Plane::Coronal => MaximizedQuadrant::Coronal,
             Plane::Sagittal => MaximizedQuadrant::Sagittal,
         };
-        if let Some(new_state) = render_viewport_maximize_button(
-            ui,
-            rect,
-            this_quadrant,
-            viewer.maximized_quadrant,
-        ) {
+        if let Some(new_state) =
+            render_viewport_maximize_button(ui, rect, this_quadrant, viewer.maximized_quadrant)
+        {
             viewer.maximized_quadrant = new_state;
         }
 
         // Eye button — only on the Axial (native-plane) viewport.
         if vp_idx == 0
-            && let Some(ref native_ref) = viewer.native_instance_ref.clone() {
-                let slice_sop = viewer.slice_sop_uids
-                    .get(viewer.cursor.axial_index())
-                    .filter(|s| !s.is_empty())
-                    .cloned();
-                if let Some(sop_uid) = slice_sop {
-                    const BTN_SIZE: f32 = 22.0;
-                    const BTN_PAD:  f32 = 6.0;
-                    const BTN_GAP:  f32 = 4.0;
-                    let btn_rect = Rect::from_min_size(
-                        Pos2::new(
-                            rect.max.x - BTN_SIZE * 2.0 - BTN_PAD * 2.0 - BTN_GAP,
-                            rect.min.y + BTN_PAD,
-                        ),
-                        Vec2::splat(BTN_SIZE),
-                    );
-                    let button = egui::Button::new(
-                        RichText::new("👁").size(13.0).color(Color32::from_rgb(240, 240, 240)),
-                    )
-                    .fill(Color32::from_rgb(36, 36, 36))
-                    .stroke(Stroke::new(1.0, Color32::from_gray(96)));
-                    if ui.put(btn_rect, button)
-                        .on_hover_text("Open in Attribute Viewer")
-                        .clicked()
-                    {
-                        viewer.pending_open_instance = Some(super::types::LoadedInstanceRef {
-                            label:         native_ref.modality.clone(),
-                            modality:      native_ref.modality.clone(),
-                            study_uid:     native_ref.study_uid.clone(),
-                            series_uid:    native_ref.series_uid.clone(),
-                            sop_class_uid: native_ref.sop_class_uid.clone(),
-                            sop_uid,
-                        });
-                    }
+            && let Some(ref native_ref) = viewer.native_instance_ref.clone()
+        {
+            let slice_sop = viewer
+                .slice_sop_uids
+                .get(viewer.cursor.axial_index())
+                .filter(|s| !s.is_empty())
+                .cloned();
+            if let Some(sop_uid) = slice_sop {
+                const BTN_SIZE: f32 = 22.0;
+                const BTN_PAD: f32 = 6.0;
+                const BTN_GAP: f32 = 4.0;
+                let btn_rect = Rect::from_min_size(
+                    Pos2::new(
+                        rect.max.x - BTN_SIZE * 2.0 - BTN_PAD * 2.0 - BTN_GAP,
+                        rect.min.y + BTN_PAD,
+                    ),
+                    Vec2::splat(BTN_SIZE),
+                );
+                let button = egui::Button::new(
+                    RichText::new("👁")
+                        .size(13.0)
+                        .color(Color32::from_rgb(240, 240, 240)),
+                )
+                .fill(Color32::from_rgb(36, 36, 36))
+                .stroke(Stroke::new(1.0, Color32::from_gray(96)));
+                if ui
+                    .put(btn_rect, button)
+                    .on_hover_text("Open in Attribute Viewer")
+                    .clicked()
+                {
+                    viewer.pending_open_instance = Some(super::types::LoadedInstanceRef {
+                        label: native_ref.modality.clone(),
+                        modality: native_ref.modality.clone(),
+                        study_uid: native_ref.study_uid.clone(),
+                        series_uid: native_ref.series_uid.clone(),
+                        sop_class_uid: native_ref.sop_class_uid.clone(),
+                        sop_uid,
+                    });
                 }
             }
+        }
 
         // ── Left-drag: endpoint move OR pan ───────────────────────────────────
         if response.dragged_by(egui::PointerButton::Primary) {
@@ -603,17 +654,17 @@ pub(super) fn render_viewport_cells(
                 if let (Some(pos), Some((_, phys_h, scale, v_flip, origin))) =
                     (response.interact_pointer_pos(), plane_transform)
                 {
-                    let u_mm     = (pos.x - origin.x) / scale;
+                    let u_mm = (pos.x - origin.x) / scale;
                     let v_mm_raw = (pos.y - origin.y) / scale;
-                    let v_mm     = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
+                    let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
                     if let Some(item) = viewer.geometry_items.get_mut(item_idx) {
                         match item {
                             GeometryItem::Distance { p1, p2 } => {
                                 let ep = if ep_idx == 0 { p1 } else { p2 };
                                 *ep = match plane {
-                                    Plane::Axial    => [u_mm, v_mm,   ep[2]],
-                                    Plane::Coronal  => [u_mm, ep[1],  v_mm ],
-                                    Plane::Sagittal => [ep[0], u_mm,  v_mm ],
+                                    Plane::Axial => [u_mm, v_mm, ep[2]],
+                                    Plane::Coronal => [u_mm, ep[1], v_mm],
+                                    Plane::Sagittal => [ep[0], u_mm, v_mm],
                                 };
                             }
                             GeometryItem::Angle { arm1, apex, arm2 } => {
@@ -623,9 +674,9 @@ pub(super) fn render_viewport_cells(
                                     _ => arm2,
                                 };
                                 *ep = match plane {
-                                    Plane::Axial    => [u_mm, v_mm,   ep[2]],
-                                    Plane::Coronal  => [u_mm, ep[1],  v_mm ],
-                                    Plane::Sagittal => [ep[0], u_mm,  v_mm ],
+                                    Plane::Axial => [u_mm, v_mm, ep[2]],
+                                    Plane::Coronal => [u_mm, ep[1], v_mm],
+                                    Plane::Sagittal => [ep[0], u_mm, v_mm],
                                 };
                             }
                         }
@@ -646,7 +697,7 @@ pub(super) fn render_viewport_cells(
                                 viewer.cursor.y = (viewer.cursor.y - delta.y / (dy * scale))
                                     .clamp(0.0, ny.saturating_sub(1) as f32);
                                 dirty.sagittal = true;
-                                dirty.coronal  = true;
+                                dirty.coronal = true;
                             }
                             Plane::Coronal => {
                                 viewer.cursor.x = (viewer.cursor.x - delta.x / (dx * scale))
@@ -654,7 +705,7 @@ pub(super) fn render_viewport_cells(
                                 viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
                                     .clamp(0.0, nz.saturating_sub(1) as f32);
                                 dirty.sagittal = true;
-                                dirty.axial    = true;
+                                dirty.axial = true;
                             }
                             Plane::Sagittal => {
                                 viewer.cursor.y = (viewer.cursor.y - delta.x / (dy * scale))
@@ -662,7 +713,7 @@ pub(super) fn render_viewport_cells(
                                 viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
                                     .clamp(0.0, nz.saturating_sub(1) as f32);
                                 dirty.coronal = true;
-                                dirty.axial   = true;
+                                dirty.axial = true;
                             }
                         }
                     }
@@ -677,127 +728,148 @@ pub(super) fn render_viewport_cells(
         // ── Right-drag: windowing ──────────────────────────────────────────────
         if response.dragged_by(egui::PointerButton::Secondary) {
             let delta = response.drag_delta();
-            viewer.window_width  = (viewer.window_width  + delta.x as f64 * 2.0).max(1.0);
+            viewer.window_width = (viewer.window_width + delta.x as f64 * 2.0).max(1.0);
             viewer.window_center -= delta.y as f64 * 2.0;
             dirty.mark_all();
             viewer.invalidate_bev();
         }
 
         // ── Double-click: place point marker (only when no geometry tool active) ─
-        if response.double_clicked() && matches!(viewer.active_geometry_tool, GeometryTool::None)
-            && let (Some(pos), Some((nz, ny, nx))) =
-                (response.interact_pointer_pos(), vol_dims)
+        if response.double_clicked()
+            && matches!(viewer.active_geometry_tool, GeometryTool::None)
+            && let (Some(pos), Some((nz, ny, nx))) = (response.interact_pointer_pos(), vol_dims)
+        {
+            let (dz, dy, dx) = spacing;
+            if dx > 0.0
+                && dy > 0.0
+                && dz > 0.0
+                && let Some((_, phys_h, scale, v_flip, origin)) = plane_transform
             {
-                let (dz, dy, dx) = spacing;
-                if dx > 0.0 && dy > 0.0 && dz > 0.0
-                    && let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
-                        let u_mm = (pos.x - origin.x) / scale;
-                        let v_mm_raw = (pos.y - origin.y) / scale;
-                        let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
-                        let (xi, yi, zi) = match plane {
-                            Plane::Axial => (
-                                (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
-                                (v_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
-                                viewer.cursor.axial_index(),
-                            ),
-                            Plane::Coronal => (
-                                (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
-                                viewer.cursor.coronal_index(),
-                                (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
-                            ),
-                            Plane::Sagittal => (
-                                viewer.cursor.sagittal_index(),
-                                (u_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
-                                (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
-                            ),
-                        };
-                        let hu = viewer.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
-                        if let Some(hu) = hu {
-                            // Compute patient LPS position for this voxel.
-                            let p_iop   = viewer.iop_or_identity();
-                            let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
-                            let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
-                            let normal  = geometry::cross3(col_dir, row_dir);
-                            let orig    = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-                            let (pdz, pdy, pdx) = spacing;
-                            let px = orig[0] + xi as f32 * pdx * col_dir[0] + yi as f32 * pdy * row_dir[0] + zi as f32 * pdz * normal[0];
-                            let py = orig[1] + xi as f32 * pdx * col_dir[1] + yi as f32 * pdy * row_dir[1] + zi as f32 * pdz * normal[1];
-                            let pz = orig[2] + xi as f32 * pdx * col_dir[2] + yi as f32 * pdy * row_dir[2] + zi as f32 * pdz * normal[2];
+                let u_mm = (pos.x - origin.x) / scale;
+                let v_mm_raw = (pos.y - origin.y) / scale;
+                let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
+                let (xi, yi, zi) = match plane {
+                    Plane::Axial => (
+                        (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
+                        (v_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
+                        viewer.cursor.axial_index(),
+                    ),
+                    Plane::Coronal => (
+                        (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
+                        viewer.cursor.coronal_index(),
+                        (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
+                    ),
+                    Plane::Sagittal => (
+                        viewer.cursor.sagittal_index(),
+                        (u_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
+                        (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
+                    ),
+                };
+                let hu = viewer.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
+                if let Some(hu) = hu {
+                    // Compute patient LPS position for this voxel.
+                    let p_iop = viewer.iop_or_identity();
+                    let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
+                    let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
+                    let normal = geometry::cross3(col_dir, row_dir);
+                    let orig = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+                    let (pdz, pdy, pdx) = spacing;
+                    let px = orig[0]
+                        + xi as f32 * pdx * col_dir[0]
+                        + yi as f32 * pdy * row_dir[0]
+                        + zi as f32 * pdz * normal[0];
+                    let py = orig[1]
+                        + xi as f32 * pdx * col_dir[1]
+                        + yi as f32 * pdy * row_dir[1]
+                        + zi as f32 * pdz * normal[1];
+                    let pz = orig[2]
+                        + xi as f32 * pdx * col_dir[2]
+                        + yi as f32 * pdy * row_dir[2]
+                        + zi as f32 * pdz * normal[2];
 
-                            let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
-                                let d_iop  = ov.iop;
-                                let d_col  = [d_iop[0], d_iop[1], d_iop[2]];
-                                let d_row  = [d_iop[3], d_iop[4], d_iop[5]];
-                                let d_nrm  = geometry::cross3(d_col, d_row);
-                                let (d_dz, d_dy, d_dx) = ov.volume.spacing;
-                                let d_orig = ov.volume.origin;
-                                let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
-                                let dc  = geometry::dot3(off, d_col) / d_dx;
-                                let dr  = geometry::dot3(off, d_row) / d_dy;
-                                let dz_f = geometry::dot3(off, d_nrm) / d_dz;
-                                let nz = ov.volume.n_slices() as f32;
-                                let nr = ov.volume.rows()    as f32;
-                                let nc = ov.volume.cols()    as f32;
-                                if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
-                                    return None;
-                                }
-                                Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
-                            });
-                            viewer.markers.push(PointMarker {
-                                x_mm: px,
-                                y_mm: py,
-                                z_mm: pz,
-                                hu,
-                                dose_gy,
-                                kind: MarkerKind::UserDefined,
-                            });
+                    let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
+                        let d_iop = ov.iop;
+                        let d_col = [d_iop[0], d_iop[1], d_iop[2]];
+                        let d_row = [d_iop[3], d_iop[4], d_iop[5]];
+                        let d_nrm = geometry::cross3(d_col, d_row);
+                        let (d_dz, d_dy, d_dx) = ov.volume.spacing;
+                        let d_orig = ov.volume.origin;
+                        let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
+                        let dc = geometry::dot3(off, d_col) / d_dx;
+                        let dr = geometry::dot3(off, d_row) / d_dy;
+                        let dz_f = geometry::dot3(off, d_nrm) / d_dz;
+                        let nz = ov.volume.n_slices() as f32;
+                        let nr = ov.volume.rows() as f32;
+                        let nc = ov.volume.cols() as f32;
+                        if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc
+                        {
+                            return None;
                         }
-                    }
+                        Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+                    });
+                    viewer.markers.push(PointMarker {
+                        x_mm: px,
+                        y_mm: py,
+                        z_mm: pz,
+                        hu,
+                        dose_gy,
+                        kind: MarkerKind::UserDefined,
+                    });
+                }
             }
+        }
 
         // ── Single-click: advance active geometry tool ─────────────────────────
         if response.clicked()
             && !response.double_clicked()
             && !matches!(viewer.active_geometry_tool, GeometryTool::None)
-            && let (Some(pos), Some((_, ny, nx))) =
-                (response.interact_pointer_pos(), vol_dims)
+            && let (Some(pos), Some((_, ny, nx))) = (response.interact_pointer_pos(), vol_dims)
+        {
+            let (dz, dy, dx) = spacing;
+            if dx > 0.0
+                && dy > 0.0
+                && dz > 0.0
+                && let Some((_, phys_h, scale, v_flip, origin)) = plane_transform
             {
-                let (dz, dy, dx) = spacing;
-                if dx > 0.0 && dy > 0.0 && dz > 0.0
-                    && let Some((_, phys_h, scale, v_flip, origin)) = plane_transform {
-                        let u_mm     = (pos.x - origin.x) / scale;
-                        let v_mm_raw = (pos.y - origin.y) / scale;
-                        let v_mm     = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
-                        let pt: [f32; 3] = match plane {
-                            Plane::Axial    => [u_mm, v_mm, viewer.cursor.z * dz],
-                            Plane::Coronal  => [u_mm, viewer.cursor.y * dy, v_mm],
-                            Plane::Sagittal => [viewer.cursor.x * dx, u_mm, v_mm],
-                        };
-                        let _ = (nx, ny); // dims validated above via dx/dy/dz checks
-                        let tool = viewer.active_geometry_tool.clone();
-                        let new_tool = match tool {
-                            GeometryTool::Distance(DistancePhase::WaitingFirst) => {
-                                GeometryTool::Distance(DistancePhase::WaitingSecond(pt))
-                            }
-                            GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
-                                viewer.geometry_items.push(GeometryItem::Distance { p1, p2: pt });
-                                GeometryTool::None
-                            }
-                            GeometryTool::Angle(AnglePhase::WaitingFirst) => {
-                                GeometryTool::Angle(AnglePhase::WaitingSecond(pt))
-                            }
-                            GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
-                                GeometryTool::Angle(AnglePhase::WaitingThird(arm1, pt))
-                            }
-                            GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
-                                viewer.geometry_items.push(GeometryItem::Angle { arm1, apex, arm2: pt });
-                                GeometryTool::None
-                            }
-                            other => other,
-                        };
-                        viewer.active_geometry_tool = new_tool;
+                let u_mm = (pos.x - origin.x) / scale;
+                let v_mm_raw = (pos.y - origin.y) / scale;
+                let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
+                let pt: [f32; 3] = match plane {
+                    Plane::Axial => [u_mm, v_mm, viewer.cursor.z * dz],
+                    Plane::Coronal => [u_mm, viewer.cursor.y * dy, v_mm],
+                    Plane::Sagittal => [viewer.cursor.x * dx, u_mm, v_mm],
+                };
+                let _ = (nx, ny); // dims validated above via dx/dy/dz checks
+                let tool = viewer.active_geometry_tool.clone();
+                let new_tool = match tool {
+                    GeometryTool::Distance(DistancePhase::WaitingFirst) => {
+                        GeometryTool::Distance(DistancePhase::WaitingSecond(pt))
                     }
+                    GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
+                        viewer
+                            .geometry_items
+                            .push(GeometryItem::Distance { p1, p2: pt });
+                        GeometryTool::None
+                    }
+                    GeometryTool::Angle(AnglePhase::WaitingFirst) => {
+                        GeometryTool::Angle(AnglePhase::WaitingSecond(pt))
+                    }
+                    GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
+                        GeometryTool::Angle(AnglePhase::WaitingThird(arm1, pt))
+                    }
+                    GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
+                        viewer.geometry_items.push(GeometryItem::Angle {
+                            arm1,
+                            apex,
+                            arm2: pt,
+                        });
+                        GeometryTool::None
+                    }
+                    other => other,
+                };
+                viewer.active_geometry_tool = new_tool;
             }
+        }
     }
 
     (dirty, next_hover, cursor_in_any_viewport)
@@ -820,11 +892,11 @@ fn anatomical_label_for_direction(dir: [f32; 3]) -> &'static str {
     };
     let positive = dir[max_axis] >= 0.0;
     match max_axis {
-        0 if positive => "L",     // +X = patient's Left (DICOM LPS)
+        0 if positive => "L", // +X = patient's Left (DICOM LPS)
         0 => "R",
-        1 if positive => "P",     // +Y = Posterior
+        1 if positive => "P", // +Y = Posterior
         1 => "A",
-        _ if positive => "S",     // +Z = Superior
+        _ if positive => "S", // +Z = Superior
         _ => "I",
     }
 }
@@ -869,7 +941,7 @@ fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
     }
     let dir = delta / len;
     const DASH: f32 = 5.0;
-    const GAP:  f32 = 3.0;
+    const GAP: f32 = 3.0;
     let mut t = 0.0_f32;
     while t < len {
         let t1 = (t + DASH).min(len);
@@ -903,7 +975,9 @@ fn render_viewport_maximize_button(
         ("⛶", "Maximize this view to cover all four viewports")
     };
     let button = egui::Button::new(
-        RichText::new(label).size(14.0).color(Color32::from_rgb(240, 240, 240)),
+        RichText::new(label)
+            .size(14.0)
+            .color(Color32::from_rgb(240, 240, 240)),
     )
     .fill(Color32::from_rgb(36, 36, 36))
     .stroke(Stroke::new(1.0, Color32::from_gray(96)));
@@ -918,7 +992,11 @@ fn render_viewport_maximize_button(
         );
     }
     if clicked {
-        Some(if am_maximized { None } else { Some(this_quadrant) })
+        Some(if am_maximized {
+            None
+        } else {
+            Some(this_quadrant)
+        })
     } else {
         None
     }

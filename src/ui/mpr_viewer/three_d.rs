@@ -9,8 +9,8 @@
 // the volume is replaced.
 // ---------------------------------------------------------------------------
 
-use std::sync::{mpsc, Arc};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 
 use eframe::egui_wgpu::{self, CallbackTrait};
 use eframe::wgpu;
@@ -206,8 +206,7 @@ fn build_iso_surfaces(
     info!(
         "[3D] iso-build start: vol=({nx}x{ny}x{nz}) downsample_step={step} -> grid=({sx}x{sy}x{sz}) \
          spacing_mm=({:.2},{:.2},{:.2}) origin_mm=({:.2},{:.2},{:.2}) blur_passes={blur_passes} strategy={strategy:?}",
-        spacing[0], spacing[1], spacing[2],
-        origin[0], origin[1], origin[2],
+        spacing[0], spacing[1], spacing[2], origin[0], origin[1], origin[2],
     );
     // Optional pre-blur of the volume before iso-surfacing. Each 3×3×3
     // box-blur pass approximates a small Gaussian and softens the stairstep
@@ -258,8 +257,12 @@ fn build_iso_surfaces(
     for m in skin.iter().chain(bone.iter()) {
         for v in &m.vertices {
             for ax in 0..3 {
-                if v[ax] < min[ax] { min[ax] = v[ax]; }
-                if v[ax] > max[ax] { max[ax] = v[ax]; }
+                if v[ax] < min[ax] {
+                    min[ax] = v[ax];
+                }
+                if v[ax] > max[ax] {
+                    max[ax] = v[ax];
+                }
             }
         }
     }
@@ -303,24 +306,26 @@ fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
         let kc = k.clamp(0, nz as isize - 1) as usize;
         input[kc * nx * ny + jc * nx + ic]
     };
-    out.par_chunks_mut(nx * ny).enumerate().for_each(|(k, slice)| {
-        let k_i = k as isize;
-        for j in 0..ny {
-            let j_i = j as isize;
-            for i in 0..nx {
-                let i_i = i as isize;
-                let mut sum = 0.0f32;
-                for dk in -1..=1 {
-                    for dj in -1..=1 {
-                        for di in -1..=1 {
-                            sum += at(i_i + di, j_i + dj, k_i + dk);
+    out.par_chunks_mut(nx * ny)
+        .enumerate()
+        .for_each(|(k, slice)| {
+            let k_i = k as isize;
+            for j in 0..ny {
+                let j_i = j as isize;
+                for i in 0..nx {
+                    let i_i = i as isize;
+                    let mut sum = 0.0f32;
+                    for dk in -1..=1 {
+                        for dj in -1..=1 {
+                            for di in -1..=1 {
+                                sum += at(i_i + di, j_i + dj, k_i + dk);
+                            }
                         }
                     }
+                    slice[j * nx + i] = sum * (1.0 / 27.0);
                 }
-                slice[j * nx + i] = sum * (1.0 / 27.0);
             }
-        }
-    });
+        });
     out
 }
 
@@ -338,8 +343,12 @@ fn otsu_threshold(data: &[f32]) -> f32 {
     let mut max = f32::NEG_INFINITY;
     for &v in data {
         if v.is_finite() {
-            if v < min { min = v; }
-            if v > max { max = v; }
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
         }
     }
     if !min.is_finite() || !max.is_finite() || max <= min {
@@ -352,7 +361,9 @@ fn otsu_threshold(data: &[f32]) -> f32 {
     let mut hist = [0u64; BINS];
     let mut n: u64 = 0;
     for &v in data {
-        if !v.is_finite() { continue; }
+        if !v.is_finite() {
+            continue;
+        }
         let b = ((v - min) * scale).round().clamp(0.0, (BINS - 1) as f32) as usize;
         hist[b] += 1;
         n += 1;
@@ -369,13 +380,15 @@ fn otsu_threshold(data: &[f32]) -> f32 {
         .sum();
     let n_f = n as f64;
 
-    let mut w_b: f64 = 0.0;        // weight of background class
-    let mut sum_b: f64 = 0.0;      // weighted sum of background class
+    let mut w_b: f64 = 0.0; // weight of background class
+    let mut sum_b: f64 = 0.0; // weighted sum of background class
     let mut best_var: f64 = -1.0;
     let mut best_bin: usize = 0;
     for (i, &c) in hist.iter().enumerate() {
         w_b += c as f64;
-        if w_b <= 0.0 || w_b >= n_f { continue; }
+        if w_b <= 0.0 || w_b >= n_f {
+            continue;
+        }
         sum_b += i as f64 * c as f64;
         let w_f = n_f - w_b;
         let mu_b = sum_b / w_b;
@@ -413,8 +426,14 @@ fn extract_iso_mesh(
         [0, 6, 4, 5],
     ];
     const CORNERS: [[u8; 3]; 8] = [
-        [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
-        [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 1, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [1, 0, 1],
+        [1, 1, 1],
+        [0, 1, 1],
     ];
 
     use rayon::prelude::*;
@@ -506,7 +525,11 @@ fn extract_iso_mesh(
         }
     }
 
-    Some(SurfaceMesh { vertices, normals, indices })
+    Some(SurfaceMesh {
+        vertices,
+        normals,
+        indices,
+    })
 }
 
 fn emit_tet_triangles(
@@ -540,24 +563,29 @@ fn emit_tet_triangles(
     let inside_corner = (0..4).find(|&i| s[i] < 0.0).unwrap_or(0);
     let inside_pos = p[inside_corner];
 
-    let push_oriented = |a: [f32; 3], b: [f32; 3], c: [f32; 3],
-                         v: &mut Vec<[f32; 3]>,
-                         i: &mut Vec<u32>| {
-        let nx = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]);
-        let ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
-        let nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        let cx = (a[0] + b[0] + c[0]) / 3.0 - inside_pos[0];
-        let cy = (a[1] + b[1] + c[1]) / 3.0 - inside_pos[1];
-        let cz = (a[2] + b[2] + c[2]) / 3.0 - inside_pos[2];
-        let outward = nx * cx + ny * cy + nz * cz;
-        let base = v.len() as u32;
-        if outward >= 0.0 {
-            v.push(a); v.push(b); v.push(c);
-        } else {
-            v.push(a); v.push(c); v.push(b);
-        }
-        i.push(base); i.push(base + 1); i.push(base + 2);
-    };
+    let push_oriented =
+        |a: [f32; 3], b: [f32; 3], c: [f32; 3], v: &mut Vec<[f32; 3]>, i: &mut Vec<u32>| {
+            let nx = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]);
+            let ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+            let nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            let cx = (a[0] + b[0] + c[0]) / 3.0 - inside_pos[0];
+            let cy = (a[1] + b[1] + c[1]) / 3.0 - inside_pos[1];
+            let cz = (a[2] + b[2] + c[2]) / 3.0 - inside_pos[2];
+            let outward = nx * cx + ny * cy + nz * cz;
+            let base = v.len() as u32;
+            if outward >= 0.0 {
+                v.push(a);
+                v.push(b);
+                v.push(c);
+            } else {
+                v.push(a);
+                v.push(c);
+                v.push(b);
+            }
+            i.push(base);
+            i.push(base + 1);
+            i.push(base + 2);
+        };
 
     match mask {
         0b0001 => push_oriented(interp(0, 1), interp(0, 2), interp(0, 3), verts, idx),
@@ -704,9 +732,7 @@ struct StructureGpuMesh {
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-pub(super) fn ensure_renderer(
-    render_state: &egui_wgpu::RenderState,
-) {
+pub(super) fn ensure_renderer(render_state: &egui_wgpu::RenderState) {
     let mut writer = render_state.renderer.write();
     if writer.callback_resources.get::<GpuRenderer>().is_some() {
         return;
@@ -1001,7 +1027,9 @@ fn build_gpu_mesh(
 }
 
 fn log_mesh_aabb(label: &str, verts: Option<&[[f32; 3]]>) {
-    let Some(v) = verts else { return; };
+    let Some(v) = verts else {
+        return;
+    };
     if v.is_empty() {
         info!("[3D] aabb {label}: <empty>");
         return;
@@ -1010,13 +1038,23 @@ fn log_mesh_aabb(label: &str, verts: Option<&[[f32; 3]]>) {
     let mut mx = [f32::NEG_INFINITY; 3];
     for p in v {
         for ax in 0..3 {
-            if p[ax] < mn[ax] { mn[ax] = p[ax]; }
-            if p[ax] > mx[ax] { mx[ax] = p[ax]; }
+            if p[ax] < mn[ax] {
+                mn[ax] = p[ax];
+            }
+            if p[ax] > mx[ax] {
+                mx[ax] = p[ax];
+            }
         }
     }
     info!(
         "[3D] aabb {label}: x=[{:.1},{:.1}] y=[{:.1},{:.1}] z=[{:.1},{:.1}] n_verts={}",
-        mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], v.len()
+        mn[0],
+        mx[0],
+        mn[1],
+        mx[1],
+        mn[2],
+        mx[2],
+        v.len()
     );
 }
 
@@ -1054,65 +1092,71 @@ impl CallbackTrait for ThreeDPaintCallback {
 
         // Upload fresh meshes if the generation moved on.
         if let Some(upload) = &self.upload
-            && renderer.cached_generation != self.generation {
-                info!(
-                    "[3D] gpu upload gen {} -> {}: skin_v={} bone_v={} structures={}",
-                    renderer.cached_generation, self.generation,
-                    upload.skin.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
-                    upload.bone.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
-                    upload.structures.len(),
-                );
-                log_mesh_aabb("skin", upload.skin.as_ref().map(|m| m.vertices.as_slice()));
-                log_mesh_aabb("bone", upload.bone.as_ref().map(|m| m.vertices.as_slice()));
-                for (i, (m, _)) in upload.structures.iter().enumerate() {
-                    log_mesh_aabb(&format!("struct[{i}]"), Some(m.vertices.as_slice()));
-                }
-                let skin = upload.skin.as_ref().and_then(|m| {
-                    build_gpu_mesh(
-                        device,
-                        &renderer.material_bg_layout,
-                        m,
-                        MaterialUniform {
-                            base_color: [0.95, 0.78, 0.66, 0.28],
-                            params: [0.18, 0.9, 0.0, 0.0],
-                        },
-                        "skin",
-                    )
-                });
-                let bone = upload.bone.as_ref().and_then(|m| {
-                    build_gpu_mesh(
-                        device,
-                        &renderer.material_bg_layout,
-                        m,
-                        MaterialUniform {
-                            base_color: [0.94, 0.92, 0.85, 1.0],
-                            params: [0.22, 0.9, 0.0, 0.0],
-                        },
-                        "bone",
-                    )
-                });
-                let mut structures = Vec::with_capacity(upload.structures.len());
-                for (i, (mesh, color)) in upload.structures.iter().enumerate() {
-                    let r = color.r() as f32 / 255.0;
-                    let g = color.g() as f32 / 255.0;
-                    let b = color.b() as f32 / 255.0;
-                    let material = MaterialUniform {
-                        base_color: [r, g, b, 0.55],
-                        params: [0.25, 0.85, 0.0, 0.0],
-                    };
-                    if let Some(gpu) = build_gpu_mesh(
-                        device,
-                        &renderer.material_bg_layout,
-                        mesh,
-                        material,
-                        &format!("structure_{i}"),
-                    ) {
-                        structures.push(StructureGpuMesh { mesh: gpu });
-                    }
-                }
-                renderer.cached = Some(GpuMeshes { skin, bone, structures });
-                renderer.cached_generation = self.generation;
+            && renderer.cached_generation != self.generation
+        {
+            info!(
+                "[3D] gpu upload gen {} -> {}: skin_v={} bone_v={} structures={}",
+                renderer.cached_generation,
+                self.generation,
+                upload.skin.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
+                upload.bone.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
+                upload.structures.len(),
+            );
+            log_mesh_aabb("skin", upload.skin.as_ref().map(|m| m.vertices.as_slice()));
+            log_mesh_aabb("bone", upload.bone.as_ref().map(|m| m.vertices.as_slice()));
+            for (i, (m, _)) in upload.structures.iter().enumerate() {
+                log_mesh_aabb(&format!("struct[{i}]"), Some(m.vertices.as_slice()));
             }
+            let skin = upload.skin.as_ref().and_then(|m| {
+                build_gpu_mesh(
+                    device,
+                    &renderer.material_bg_layout,
+                    m,
+                    MaterialUniform {
+                        base_color: [0.95, 0.78, 0.66, 0.28],
+                        params: [0.18, 0.9, 0.0, 0.0],
+                    },
+                    "skin",
+                )
+            });
+            let bone = upload.bone.as_ref().and_then(|m| {
+                build_gpu_mesh(
+                    device,
+                    &renderer.material_bg_layout,
+                    m,
+                    MaterialUniform {
+                        base_color: [0.94, 0.92, 0.85, 1.0],
+                        params: [0.22, 0.9, 0.0, 0.0],
+                    },
+                    "bone",
+                )
+            });
+            let mut structures = Vec::with_capacity(upload.structures.len());
+            for (i, (mesh, color)) in upload.structures.iter().enumerate() {
+                let r = color.r() as f32 / 255.0;
+                let g = color.g() as f32 / 255.0;
+                let b = color.b() as f32 / 255.0;
+                let material = MaterialUniform {
+                    base_color: [r, g, b, 0.55],
+                    params: [0.25, 0.85, 0.0, 0.0],
+                };
+                if let Some(gpu) = build_gpu_mesh(
+                    device,
+                    &renderer.material_bg_layout,
+                    mesh,
+                    material,
+                    &format!("structure_{i}"),
+                ) {
+                    structures.push(StructureGpuMesh { mesh: gpu });
+                }
+            }
+            renderer.cached = Some(GpuMeshes {
+                skin,
+                bone,
+                structures,
+            });
+            renderer.cached_generation = self.generation;
+        }
 
         // (Re)allocate offscreen targets to match the viewport.
         // Access the egui_wgpu renderer to register/free our color view as a
@@ -1135,7 +1179,8 @@ impl CallbackTrait for ThreeDPaintCallback {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1170,13 +1215,22 @@ impl CallbackTrait for ThreeDPaintCallback {
                 ],
             }));
 
-            renderer.offscreen = Some(OffscreenTargets { color_tex, color_view, depth_view });
+            renderer.offscreen = Some(OffscreenTargets {
+                color_tex,
+                color_view,
+                depth_view,
+            });
         }
 
         // Update camera uniform.
         let camera = CameraUniform {
             view_proj: self.view_proj,
-            camera_pos: [self.camera_pos[0], self.camera_pos[1], self.camera_pos[2], 1.0],
+            camera_pos: [
+                self.camera_pos[0],
+                self.camera_pos[1],
+                self.camera_pos[2],
+                1.0,
+            ],
             light_dir: [self.light_dir[0], self.light_dir[1], self.light_dir[2], 0.0],
         };
         queue.write_buffer(&renderer.camera_buf, 0, bytemuck::bytes_of(&camera));
@@ -1240,9 +1294,14 @@ impl CallbackTrait for ThreeDPaintCallback {
             let skin_n = meshes.skin.as_ref().map(|s| s.nidx).unwrap_or(0);
             debug!(
                 "[3D] offscreen pass drew bone={} skin={} structures={} viewport={}x{} cam=({:.1},{:.1},{:.1})",
-                bone_n, skin_n, meshes.structures.len(),
-                self.viewport_size.0, self.viewport_size.1,
-                self.camera_pos[0], self.camera_pos[1], self.camera_pos[2],
+                bone_n,
+                skin_n,
+                meshes.structures.len(),
+                self.viewport_size.0,
+                self.viewport_size.1,
+                self.camera_pos[0],
+                self.camera_pos[1],
+                self.camera_pos[2],
             );
         } else if !have_meshes {
             debug!("[3D] prepare: no cached meshes yet (offscreen render skipped)");
@@ -1403,12 +1462,7 @@ fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
         [s[0], u[0], -f[0], 0.0],
         [s[1], u[1], -f[1], 0.0],
         [s[2], u[2], -f[2], 0.0],
-        [
-            -dot(s, eye),
-            -dot(u, eye),
-            dot(f, eye),
-            1.0,
-        ],
+        [-dot(s, eye), -dot(u, eye), dot(f, eye), 1.0],
     ]
 }
 

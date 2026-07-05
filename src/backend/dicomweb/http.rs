@@ -1,7 +1,7 @@
-use std::time::Duration;
-use reqwest::blocking::Client;
-use log::{error, warn};
 use crate::backend::tls;
+use log::{error, warn};
+use reqwest::blocking::Client;
+use std::time::Duration;
 
 pub(crate) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> Client {
     let mut builder = Client::builder().timeout(timeout);
@@ -30,7 +30,10 @@ pub(crate) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> C
         Ok(client) => client,
         Err(e) => {
             error!("HTTP client build failed, falling back to defaults: {e:?}");
-            Client::builder().timeout(timeout).build().unwrap_or_else(|_| Client::new())
+            Client::builder()
+                .timeout(timeout)
+                .build()
+                .unwrap_or_else(|_| Client::new())
         }
     }
 }
@@ -48,7 +51,8 @@ pub(crate) fn reqwest_error_chain(e: &reqwest::Error) -> String {
 
 pub(crate) fn https_mismatch_hint(url: &str, e: &reqwest::Error) -> &'static str {
     let is_http = url.trim_start().to_ascii_lowercase().starts_with("http://");
-    let is_transport_error = !e.is_status() && !e.is_timeout() && !e.is_redirect() && !e.is_decode();
+    let is_transport_error =
+        !e.is_status() && !e.is_timeout() && !e.is_redirect() && !e.is_decode();
     if is_http && is_transport_error {
         " — server may require HTTPS (try changing http:// to https://)"
     } else {

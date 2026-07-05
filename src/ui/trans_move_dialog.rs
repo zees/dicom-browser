@@ -1,20 +1,19 @@
 //! Trans-Move dialog — copy DICOM data from the active source backend to any target.
 
 use std::sync::{
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::Receiver,
-    Arc,
 };
 
 use egui::{Color32, RichText, ScrollArea, Ui};
 
-use crate::backend::{classify_address, AddressKind};
 use crate::backend::default_connection_for_address;
 use crate::backend::trans_move::{
     TransMoveRequest, TransMoveSource, TransMoveSpec, TransMoveTransport, TransMoveUpdate,
 };
+use crate::backend::{AddressKind, classify_address};
 use crate::config::{Connection, SendDestination};
-
 
 // ---------------------------------------------------------------------------
 // Inline new-destination editor (shown when user clicks "+ Add…")
@@ -48,21 +47,43 @@ impl NewDestEditor {
         let mut saved = None;
         ui.horizontal(|ui| {
             ui.label("Name:");
-            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(100.0).hint_text("optional"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.name)
+                    .desired_width(100.0)
+                    .hint_text("optional"),
+            );
             if self.is_dimse {
                 ui.label("AE Title:");
-                ui.add(egui::TextEdit::singleline(&mut self.address).desired_width(120.0).hint_text("WORKSTATION"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.address)
+                        .desired_width(120.0)
+                        .hint_text("WORKSTATION"),
+                );
             } else {
                 ui.label("URL:");
-                ui.add(egui::TextEdit::singleline(&mut self.address).desired_width(200.0).hint_text("http://..."));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.address)
+                        .desired_width(200.0)
+                        .hint_text("http://..."),
+                );
             }
             let can_save = !self.address.trim().is_empty();
             if ui.add_enabled(can_save, egui::Button::new("Add")).clicked() {
-                let name = if self.name.trim().is_empty() { None } else { Some(self.name.trim().to_owned()) };
-                let dest = if self.is_dimse {
-                    SendDestination::Dimse { name, ae_title: self.address.trim().to_owned() }
+                let name = if self.name.trim().is_empty() {
+                    None
                 } else {
-                    SendDestination::DicomWeb { name, url: self.address.trim().to_owned() }
+                    Some(self.name.trim().to_owned())
+                };
+                let dest = if self.is_dimse {
+                    SendDestination::Dimse {
+                        name,
+                        ae_title: self.address.trim().to_owned(),
+                    }
+                } else {
+                    SendDestination::DicomWeb {
+                        name,
+                        url: self.address.trim().to_owned(),
+                    }
                 };
                 saved = Some(dest);
                 self.open = false;
@@ -163,9 +184,10 @@ impl TransMoveDialog {
         self.total_errors = 0;
         self.rx = None;
         if self.target_editing.is_empty()
-            && let Some(addr) = history_first {
-                self.target_editing = addr.to_owned();
-            }
+            && let Some(addr) = history_first
+        {
+            self.target_editing = addr.to_owned();
+        }
         self.open = true;
     }
 
@@ -236,20 +258,21 @@ impl TransMoveDialog {
                 if self.push_enabled {
                     // Filter destinations by what the source supports.
                     let is_send_rs = source.supports_send_rs_push();
-                    let is_cmove  = source.supports_cmove_push();
+                    let is_cmove = source.supports_cmove_push();
                     let compatible: Vec<(usize, &SendDestination)> = send_destinations
                         .iter()
                         .enumerate()
                         .filter(|(_, d)| match d {
                             SendDestination::DicomWeb { .. } => is_send_rs,
-                            SendDestination::Dimse { .. }    => is_cmove,
+                            SendDestination::Dimse { .. } => is_cmove,
                         })
                         .collect();
 
                     ui.horizontal(|ui| {
                         ui.label("Destination:");
 
-                        let label = self.selected_dest_idx
+                        let label = self
+                            .selected_dest_idx
                             .and_then(|idx| send_destinations.get(idx))
                             .map(|d| d.display_label())
                             .unwrap_or_else(|| "(none)".to_owned());
@@ -265,7 +288,11 @@ impl TransMoveDialog {
                                     }
                                 }
                                 if compatible.is_empty() {
-                                    ui.label(RichText::new("No compatible destinations saved.").small().color(Color32::YELLOW));
+                                    ui.label(
+                                        RichText::new("No compatible destinations saved.")
+                                            .small()
+                                            .color(Color32::YELLOW),
+                                    );
                                 }
                             });
 
@@ -287,11 +314,18 @@ impl TransMoveDialog {
                     // Direct mode: free-text address bar with history combo.
                     ui.label("Target address:");
                     ui.horizontal(|ui| {
-                        let (badge_label, badge_color) = match classify_address(&self.target_editing) {
-                            AddressKind::Dimse => ("DIMSE", Color32::from_rgb(0x18, 0x5f, 0xa5)),
-                            AddressKind::DICOMweb => ("DICOMweb", Color32::from_rgb(0x0f, 0x6e, 0x56)),
-                            AddressKind::FileSystem => ("FS", Color32::from_rgb(0x85, 0x4f, 0x0b)),
-                        };
+                        let (badge_label, badge_color) =
+                            match classify_address(&self.target_editing) {
+                                AddressKind::Dimse => {
+                                    ("DIMSE", Color32::from_rgb(0x18, 0x5f, 0xa5))
+                                }
+                                AddressKind::DICOMweb => {
+                                    ("DICOMweb", Color32::from_rgb(0x0f, 0x6e, 0x56))
+                                }
+                                AddressKind::FileSystem => {
+                                    ("FS", Color32::from_rgb(0x85, 0x4f, 0x0b))
+                                }
+                            };
                         ui.label(
                             RichText::new(badge_label)
                                 .small()
@@ -301,7 +335,10 @@ impl TransMoveDialog {
                         );
 
                         let truncated = if self.target_editing.len() > 40 {
-                            format!("…{}", &self.target_editing[self.target_editing.len() - 39..])
+                            format!(
+                                "…{}",
+                                &self.target_editing[self.target_editing.len() - 39..]
+                            )
                         } else {
                             self.target_editing.clone()
                         };
@@ -343,13 +380,25 @@ impl TransMoveDialog {
                     };
 
                     let action_label = source.action_label();
-                    if ui.add_enabled(can_start, egui::Button::new(action_label)).clicked() {
+                    if ui
+                        .add_enabled(can_start, egui::Button::new(action_label))
+                        .clicked()
+                    {
                         let transport = if self.push_enabled {
-                            match self.selected_dest_idx.and_then(|i| send_destinations.get(i)) {
-                                Some(SendDestination::Dimse { ae_title, .. }) =>
-                                    TransMoveTransport::CMovePush { destination_aet: ae_title.clone() },
-                                Some(SendDestination::DicomWeb { url, .. }) =>
-                                    TransMoveTransport::SendRsPush { destination_url: url.clone() },
+                            match self
+                                .selected_dest_idx
+                                .and_then(|i| send_destinations.get(i))
+                            {
+                                Some(SendDestination::Dimse { ae_title, .. }) => {
+                                    TransMoveTransport::CMovePush {
+                                        destination_aet: ae_title.clone(),
+                                    }
+                                }
+                                Some(SendDestination::DicomWeb { url, .. }) => {
+                                    TransMoveTransport::SendRsPush {
+                                        destination_url: url.clone(),
+                                    }
+                                }
                                 None => TransMoveTransport::Direct,
                             }
                         } else {
@@ -387,24 +436,33 @@ impl TransMoveDialog {
                 ui.add_space(6.0);
 
                 // ── Progress (Direct mode) ────────────────────────────────
-                if !self.push_enabled && (self.running || self.total_done > 0 || self.total_errors > 0) {
+                if !self.push_enabled
+                    && (self.running || self.total_done > 0 || self.total_errors > 0)
+                {
                     if !self.current_series.is_empty() {
                         ui.label(RichText::new(format!("Series: {}", self.current_series)).small());
                     }
                     if self.total_in_series > 0 {
                         let frac = self.done_in_series as f32 / self.total_in_series as f32;
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(format!("{} / {} instances", self.done_in_series, self.total_in_series)),
-                        );
+                        ui.add(egui::ProgressBar::new(frac).text(format!(
+                            "{} / {} instances",
+                            self.done_in_series, self.total_in_series
+                        )));
                     }
                 }
                 if self.total_done > 0 || self.total_errors > 0 {
-                    let color = if self.total_errors > 0 { Color32::YELLOW } else { Color32::from_gray(180) };
+                    let color = if self.total_errors > 0 {
+                        Color32::YELLOW
+                    } else {
+                        Color32::from_gray(180)
+                    };
                     ui.label(
-                        RichText::new(format!("Done: {}   Errors: {}", self.total_done, self.total_errors))
-                            .small()
-                            .color(color),
+                        RichText::new(format!(
+                            "Done: {}   Errors: {}",
+                            self.total_done, self.total_errors
+                        ))
+                        .small()
+                        .color(color),
                     );
                     ui.add_space(4.0);
                 }
@@ -459,9 +517,16 @@ impl TransMoveDialog {
                 self.current_series = label.clone();
                 self.total_in_series = total;
                 self.done_in_series = 0;
-                self.log.push((false, format!("▶ Series: {label} ({total} instances)")));
+                self.log
+                    .push((false, format!("▶ Series: {label} ({total} instances)")));
             }
-            TransMoveUpdate::InstanceDone { number, done_in_series, total_in_series, is_error, message } => {
+            TransMoveUpdate::InstanceDone {
+                number,
+                done_in_series,
+                total_in_series,
+                is_error,
+                message,
+            } => {
                 self.done_in_series = done_in_series;
                 self.total_in_series = total_in_series;
                 if is_error {
@@ -475,17 +540,29 @@ impl TransMoveDialog {
             TransMoveUpdate::Log { message, is_error } => {
                 self.log.push((is_error, message));
             }
-            TransMoveUpdate::ServerPushProgress { label, completed, failed, warning, remaining } => {
+            TransMoveUpdate::ServerPushProgress {
+                label,
+                completed,
+                failed,
+                warning,
+                remaining,
+            } => {
                 // Update the last log entry for this label in-place to avoid flooding.
-                let new_msg = format!("  {label}  ✓{completed}  ✗{failed}  ⚠{warning}  ↻{remaining}");
+                let new_msg =
+                    format!("  {label}  ✓{completed}  ✗{failed}  ⚠{warning}  ↻{remaining}");
                 if let Some(last) = self.log.last_mut()
-                    && !last.0 && last.1.contains(&label) {
-                        last.1 = new_msg;
-                        return;
-                    }
+                    && !last.0
+                    && last.1.contains(&label)
+                {
+                    last.1 = new_msg;
+                    return;
+                }
                 self.log.push((false, new_msg));
             }
-            TransMoveUpdate::Done { total_done, total_errors } => {
+            TransMoveUpdate::Done {
+                total_done,
+                total_errors,
+            } => {
                 self.running = false;
                 let summary = if total_errors == 0 {
                     format!("✓ Complete — {total_done} transferred.")

@@ -12,43 +12,103 @@ pub struct AttributeLookupDialog {
 /// DICOM PS3.5 definitions for all standard VRs, plus context-dependent forms.
 fn vr_tooltip(vr: &str) -> &'static str {
     match vr {
-        "AE" => "Application Entity\nUp to 16 characters identifying an Application Entity. Leading and trailing spaces are non-significant.",
-        "AS" => "Age String\n4 characters: nnnD (days), nnnW (weeks), nnnM (months), or nnnY (years). Example: 075Y.",
-        "AT" => "Attribute Tag\nOrdered pair of 16-bit unsigned integers representing a Data Element Tag. Example: (0018,00A0).",
-        "CS" => "Code String\nUp to 16 characters from the set of uppercase letters, digits, space, and underscore.",
+        "AE" => {
+            "Application Entity\nUp to 16 characters identifying an Application Entity. Leading and trailing spaces are non-significant."
+        }
+        "AS" => {
+            "Age String\n4 characters: nnnD (days), nnnW (weeks), nnnM (months), or nnnY (years). Example: 075Y."
+        }
+        "AT" => {
+            "Attribute Tag\nOrdered pair of 16-bit unsigned integers representing a Data Element Tag. Example: (0018,00A0)."
+        }
+        "CS" => {
+            "Code String\nUp to 16 characters from the set of uppercase letters, digits, space, and underscore."
+        }
         "DA" => "Date\n8 characters YYYYMMDD. Example: 20030827.",
-        "DS" => "Decimal String\nUp to 16 characters representing a fixed-point or floating-point number. Example: -0.01.",
-        "DT" => "Date Time\nUp to 26 characters YYYYMMDDHHMMSS.FFFFFF&ZZXX. Trailing components may be omitted. Example: 20130408173155.0±0500.",
-        "FL" => "Floating Point Single\n4-byte (32-bit) IEEE 754 single-precision floating-point number.",
-        "FD" => "Floating Point Double\n8-byte (64-bit) IEEE 754 double-precision floating-point number.",
-        "IS" => "Integer String\nUp to 12 characters representing a base-10 integer. Example: -1234567.",
-        "LO" => "Long String\nUp to 64 characters. May not contain \\ or any control character except ESC.",
+        "DS" => {
+            "Decimal String\nUp to 16 characters representing a fixed-point or floating-point number. Example: -0.01."
+        }
+        "DT" => {
+            "Date Time\nUp to 26 characters YYYYMMDDHHMMSS.FFFFFF&ZZXX. Trailing components may be omitted. Example: 20130408173155.0±0500."
+        }
+        "FL" => {
+            "Floating Point Single\n4-byte (32-bit) IEEE 754 single-precision floating-point number."
+        }
+        "FD" => {
+            "Floating Point Double\n8-byte (64-bit) IEEE 754 double-precision floating-point number."
+        }
+        "IS" => {
+            "Integer String\nUp to 12 characters representing a base-10 integer. Example: -1234567."
+        }
+        "LO" => {
+            "Long String\nUp to 64 characters. May not contain \\ or any control character except ESC."
+        }
         "LT" => "Long Text\nUp to 10240 characters. May contain one or more paragraphs.",
-        "OB" => "Other Byte\nSequence of bytes (octet-stream) of even length. Encoding determined by negotiated Transfer Syntax.",
-        "OD" => "Other Double\nSequence of 64-bit (8-byte) IEEE 754 double-precision floats. Even-length byte stream.",
-        "OF" => "Other Float\nSequence of 32-bit (4-byte) IEEE 754 single-precision floats. Even-length byte stream.",
+        "OB" => {
+            "Other Byte\nSequence of bytes (octet-stream) of even length. Encoding determined by negotiated Transfer Syntax."
+        }
+        "OD" => {
+            "Other Double\nSequence of 64-bit (8-byte) IEEE 754 double-precision floats. Even-length byte stream."
+        }
+        "OF" => {
+            "Other Float\nSequence of 32-bit (4-byte) IEEE 754 single-precision floats. Even-length byte stream."
+        }
         "OL" => "Other Long\nSequence of 32-bit (4-byte) words. Even-length byte stream.",
-        "OV" => "Other 64-bit Very Long\nSequence of 64-bit (8-byte) words. Even-length byte stream.",
-        "OW" => "Other Word\nSequence of 16-bit (2-byte) words. Even-length byte stream. Encoding determined by negotiated Transfer Syntax.",
-        "PN" => "Person Name\nUp to 5 components separated by ^, each up to 64 characters. Components: family^given^middle^prefix^suffix.",
-        "SH" => "Short String\nUp to 16 characters. May not contain \\ or any control character except ESC.",
-        "SL" => "Signed Long\n4-byte (32-bit) two's complement signed integer. Range: −2147483648 to +2147483647.",
-        "SQ" => "Sequence of Items\nContains a sequence of zero or more Datasets (Items). Used for nested structured data.",
-        "SS" => "Signed Short\n2-byte (16-bit) two's complement signed integer. Range: −32768 to +32767.",
+        "OV" => {
+            "Other 64-bit Very Long\nSequence of 64-bit (8-byte) words. Even-length byte stream."
+        }
+        "OW" => {
+            "Other Word\nSequence of 16-bit (2-byte) words. Even-length byte stream. Encoding determined by negotiated Transfer Syntax."
+        }
+        "PN" => {
+            "Person Name\nUp to 5 components separated by ^, each up to 64 characters. Components: family^given^middle^prefix^suffix."
+        }
+        "SH" => {
+            "Short String\nUp to 16 characters. May not contain \\ or any control character except ESC."
+        }
+        "SL" => {
+            "Signed Long\n4-byte (32-bit) two's complement signed integer. Range: −2147483648 to +2147483647."
+        }
+        "SQ" => {
+            "Sequence of Items\nContains a sequence of zero or more Datasets (Items). Used for nested structured data."
+        }
+        "SS" => {
+            "Signed Short\n2-byte (16-bit) two's complement signed integer. Range: −32768 to +32767."
+        }
         "ST" => "Short Text\nUp to 1024 characters. May contain one or more paragraphs.",
-        "SV" => "Signed 64-bit Very Long\n8-byte (64-bit) two's complement signed integer. Range: −2⁶³ to +2⁶³−1.",
-        "TM" => "Time\nUp to 14 characters HHMMSS.FFFFFF. Trailing components may be omitted. Example: 183200.00.",
-        "UC" => "Unlimited Characters\nCharacter string of potentially unlimited length. May not contain \\ or any control character except ESC and LF/FF/CR.",
-        "UI" => "Unique Identifier (UID)\nUp to 64 characters from the set of digits 0–9 and '.'. Encodes a DICOM UID.",
+        "SV" => {
+            "Signed 64-bit Very Long\n8-byte (64-bit) two's complement signed integer. Range: −2⁶³ to +2⁶³−1."
+        }
+        "TM" => {
+            "Time\nUp to 14 characters HHMMSS.FFFFFF. Trailing components may be omitted. Example: 183200.00."
+        }
+        "UC" => {
+            "Unlimited Characters\nCharacter string of potentially unlimited length. May not contain \\ or any control character except ESC and LF/FF/CR."
+        }
+        "UI" => {
+            "Unique Identifier (UID)\nUp to 64 characters from the set of digits 0–9 and '.'. Encodes a DICOM UID."
+        }
         "UL" => "Unsigned Long\n4-byte (32-bit) unsigned integer. Range: 0 to 4294967295.",
-        "UN" => "Unknown\nSequence of bytes of even length with unknown encoding. Used when the VR is not known.",
-        "UR" => "Universal Resource Identifier or Locator\nCharacter string of potentially unlimited length encoding a URI or URL. Leading/trailing spaces non-significant.",
+        "UN" => {
+            "Unknown\nSequence of bytes of even length with unknown encoding. Used when the VR is not known."
+        }
+        "UR" => {
+            "Universal Resource Identifier or Locator\nCharacter string of potentially unlimited length encoding a URI or URL. Leading/trailing spaces non-significant."
+        }
         "US" => "Unsigned Short\n2-byte (16-bit) unsigned integer. Range: 0 to 65535.",
-        "UT" => "Unlimited Text\nCharacter string of potentially unlimited length. May contain one or more paragraphs.",
+        "UT" => {
+            "Unlimited Text\nCharacter string of potentially unlimited length. May contain one or more paragraphs."
+        }
         "UV" => "Unsigned 64-bit Very Long\n8-byte (64-bit) unsigned integer. Range: 0 to 2⁶⁴−1.",
-        "US or SS" => "Context-dependent\nUS (Unsigned Short) if Pixel Representation (0028,0103) is 0 (unsigned).\nSS (Signed Short) if Pixel Representation is 1 (signed).",
-        "OB or OW" => "Context-dependent\nOB (Other Byte) or OW (Other Word) depending on context (e.g. bit depth or transfer syntax).",
-        "US or OW" => "Context-dependent\nUS (Unsigned Short) or OW (Other Word) — typically used for LUT data.",
+        "US or SS" => {
+            "Context-dependent\nUS (Unsigned Short) if Pixel Representation (0028,0103) is 0 (unsigned).\nSS (Signed Short) if Pixel Representation is 1 (signed)."
+        }
+        "OB or OW" => {
+            "Context-dependent\nOB (Other Byte) or OW (Other Word) depending on context (e.g. bit depth or transfer syntax)."
+        }
+        "US or OW" => {
+            "Context-dependent\nUS (Unsigned Short) or OW (Other Word) — typically used for LUT data."
+        }
         _ => "",
     }
 }
@@ -116,32 +176,28 @@ impl AttributeLookupDialog {
                 } else {
                     ui.label(format!("{} attribute(s) found:", self.results.len()));
                     ui.add_space(4.0);
-                    ScrollArea::vertical()
-                        .max_height(300.0)
-                        .show(ui, |ui| {
-                            Grid::new("lookup_results")
-                                .num_columns(3)
-                                .spacing([16.0, 4.0])
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    ui.strong("Name");
-                                    ui.strong("Tag");
-                                    ui.strong("VR");
-                                    ui.end_row();
-                                    for (name, tag, vr) in &self.results {
-                                        ui.label(name);
-                                        ui.label(egui::RichText::new(tag).monospace());
-                                        let tooltip = vr_tooltip(vr);
-                                        let vr_label = ui.label(
-                                            egui::RichText::new(vr).monospace(),
-                                        );
-                                        if !tooltip.is_empty() {
-                                            vr_label.on_hover_text(tooltip);
-                                        }
-                                        ui.end_row();
+                    ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        Grid::new("lookup_results")
+                            .num_columns(3)
+                            .spacing([16.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Name");
+                                ui.strong("Tag");
+                                ui.strong("VR");
+                                ui.end_row();
+                                for (name, tag, vr) in &self.results {
+                                    ui.label(name);
+                                    ui.label(egui::RichText::new(tag).monospace());
+                                    let tooltip = vr_tooltip(vr);
+                                    let vr_label = ui.label(egui::RichText::new(vr).monospace());
+                                    if !tooltip.is_empty() {
+                                        vr_label.on_hover_text(tooltip);
                                     }
-                                });
-                        });
+                                    ui.end_row();
+                                }
+                            });
+                    });
                 }
             });
         self.open = open;
