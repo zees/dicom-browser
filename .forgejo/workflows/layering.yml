@@ -1,0 +1,25 @@
+name: layering
+
+# Enforce the app/ui/model boundary (src/doc/plan-08-layering-assessment.md §7).
+# Pure grep — no Rust toolchain needed, so this runs in seconds.
+
+on:
+  push:
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'LICENSE'
+  pull_request:
+
+jobs:
+  check-layering:
+    runs-on: linux-amd64
+    # A Node image gives us git + node (for actions/checkout) + bash/grep with no
+    # Rust toolchain to pull — the build.yaml Rust image isn't needed for a grep.
+    container:
+      image: node:20-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check layering boundary
+        run: bash tools/check-layering.sh
