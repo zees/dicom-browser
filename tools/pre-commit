@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Local pre-commit hook: block commits that break the layering boundary.
+# Install once with:   ln -sf ../../tools/pre-commit .git/hooks/pre-commit
+exec bash "$(git rev-parse --show-toplevel)/tools/check-layering.sh"

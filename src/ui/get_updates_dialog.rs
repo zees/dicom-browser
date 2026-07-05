@@ -10,7 +10,11 @@ use egui::{Button, ComboBox, Grid, RadioButton, ScrollArea, TextEdit, Ui};
 use log::{error, info};
 use serde_json::Value;
 
-use crate::backend::dicomweb::http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
+use crate::backend::fhir::updates::{
+    create_subscription, delete_subscription, fetch_patient_blocking, format_human_name,
+    get_fhir_json, imaging_study_uid, run_webhook_server, series_modality, PatientFetchState,
+    UpdateEntry,
+};
 use crate::config::{Connection, FhirConfig};
 
 // ---------------------------------------------------------------------------
@@ -49,29 +53,6 @@ impl CriteriaKind {
 // ---------------------------------------------------------------------------
 // Update entry
 // ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-pub struct UpdateEntry {
-    pub timestamp: String,
-    pub resource_type: String,
-    pub resource_id: String,
-    pub method: String,
-    pub summary: String,
-    /// Full FHIR resource as delivered in the notification Bundle. Drives the
-    /// details panel (series listing, study identifiers, patient demographics)
-    /// without re-querying the server.
-    pub resource: Option<Value>,
-    /// Resolved `Patient/{id}` reference if the resource carries one
-    /// (ImagingStudy.subject, or Patient.id self-reference).
-    pub patient_ref: Option<String>,
-}
-
-#[derive(Clone)]
-enum PatientFetchState {
-    Loading,
-    Loaded(Value),
-    Failed(String),
-}
 
 // ---------------------------------------------------------------------------
 // Dialog
@@ -590,54 +571,16 @@ impl GetUpdatesDialog {
         let webhook_url = self.webhook_url.trim().to_owned();
         let base = cfg.address.trim_end_matches('/').to_owned();
 
-        let body = serde_json::json!({
-            "resourceType": "Subscription",
-            "status": "requested",
-            "reason": "Notify on resource changes",
-            "criteria": criteria,
-            "channel": {
-                "type": "rest-hook",
-                "endpoint": webhook_url,
-                "payload": "application/fhir+json"
-            }
-        });
-
-        let client = build_http_client(Duration::from_secs(15), cfg.jwt_token.as_deref());
-        let post_url = format!("{base}/Subscription");
-        match client
-            .post(&post_url)
-            .header("Content-Type", "application/fhir+json")
-            .json(&body)
-            .send()
-        {
-            Ok(resp) if resp.status().is_success() => {
-                let location = resp
-                    .headers()
-                    .get("Location")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| {
-                        if s.starts_with("http") {
-                            s.to_owned()
-                        } else {
-                            format!("{base}/{}", s.trim_start_matches('/'))
-                        }
-                    })
-                    .unwrap_or_else(|| format!("{base}/Subscription/unknown"));
-
+        match create_subscription(&base, cfg.jwt_token.as_deref(), &criteria, &webhook_url) {
+            Ok(location) => {
                 self.subscription_url = Some(location);
                 self.fhir_address = base;
                 self.jwt_token = cfg.jwt_token.clone();
                 self.status = format!("Subscribed ({criteria})");
                 info!("FHIR subscription created, criteria={criteria}");
             }
-            Ok(resp) => {
-                let status = resp.status();
-                let text = resp.text().unwrap_or_default();
-                self.status = format!("Subscribe failed: HTTP {status} — {text}");
-            }
             Err(e) => {
-                let hint = https_mismatch_hint(&post_url, &e);
-                self.status = format!("Subscribe failed: {}{}", reqwest_error_chain(&e), hint);
+                self.status = format!("Subscribe failed: {e}");
             }
         }
     }
@@ -705,11 +648,9 @@ impl GetUpdatesDialog {
 
     fn cancel_subscription(&mut self) {
         if let Some(url) = self.subscription_url.take() {
-            let client = build_http_client(Duration::from_secs(10), self.jwt_token.as_deref());
-            if let Err(e) = client.delete(&url).send() {
-                error!("FHIR subscription DELETE failed: {e}");
-            } else {
-                info!("FHIR subscription cancelled: {url}");
+            match delete_subscription(&url, self.jwt_token.as_deref()) {
+                Err(e) => error!("FHIR subscription DELETE failed: {e}"),
+                Ok(()) => info!("FHIR subscription cancelled: {url}"),
             }
         }
 
@@ -728,28 +669,10 @@ impl GetUpdatesDialog {
             return;
         };
 
-        let client = build_http_client(Duration::from_secs(10), self.jwt_token.as_deref());
-        let resp = match client.get(&url).send() {
-            Ok(r) => r,
-            Err(e) => {
-                let hint = https_mismatch_hint(&url, &e);
-                self.status =
-                    format!("Status refresh failed: {}{}", reqwest_error_chain(&e), hint);
-                return;
-            }
-        };
-
-        if !resp.status().is_success() {
-            let code = resp.status();
-            let text = resp.text().unwrap_or_default();
-            self.status = format!("Status refresh: HTTP {code} — {text}");
-            return;
-        }
-
-        let body: Value = match resp.json() {
+        let body = match get_fhir_json(&url, self.jwt_token.as_deref()) {
             Ok(v) => v,
             Err(e) => {
-                self.status = format!("Status refresh: invalid JSON ({e})");
+                self.status = format!("Status refresh failed: {e}");
                 return;
             }
         };
@@ -803,28 +726,10 @@ impl GetUpdatesDialog {
         let base = cfg.address.trim_end_matches('/');
         let url = format!("{base}/metadata");
 
-        let client = build_http_client(Duration::from_secs(10), cfg.jwt_token.as_deref());
-        let resp = match client.get(&url).send() {
-            Ok(r) => r,
-            Err(e) => {
-                let hint = https_mismatch_hint(&url, &e);
-                self.status =
-                    format!("Capability check failed: {}{}", reqwest_error_chain(&e), hint);
-                return;
-            }
-        };
-
-        if !resp.status().is_success() {
-            let code = resp.status();
-            let text = resp.text().unwrap_or_default();
-            self.status = format!("Capability check: HTTP {code} — {text}");
-            return;
-        }
-
-        let body: Value = match resp.json() {
+        let body = match get_fhir_json(&url, cfg.jwt_token.as_deref()) {
             Ok(v) => v,
             Err(e) => {
-                self.status = format!("Capability check: invalid JSON ({e})");
+                self.status = format!("Capability check failed: {e}");
                 return;
             }
         };
@@ -879,152 +784,6 @@ impl GetUpdatesDialog {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Webhook listener thread
-// ---------------------------------------------------------------------------
-
-fn run_webhook_server(
-    server: tiny_http::Server,
-    port: u16,
-    tx: mpsc::Sender<UpdateEntry>,
-    shutdown: Arc<AtomicBool>,
-) {
-    info!("FHIR webhook listener started on port {port}");
-
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-        match server.recv_timeout(Duration::from_millis(250)) {
-            Ok(Some(mut req)) => {
-                let mut body = String::new();
-                let _ = req.as_reader().read_to_string(&mut body);
-                let now = chrono::Local::now().format("%H:%M:%S").to_string();
-
-                if let Ok(bundle) = serde_json::from_str::<Value>(&body) {
-                    let entries = bundle
-                        .get("entry")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    for entry in &entries {
-                        let resource = entry.get("resource");
-                        let resource_type = resource
-                            .and_then(|r| r.get("resourceType"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Unknown")
-                            .to_owned();
-                        let resource_id = resource
-                            .and_then(|r| r.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let method = entry
-                            .get("request")
-                            .and_then(|r| r.get("method"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let summary = make_summary(resource, &resource_type);
-                        let patient_ref = extract_patient_ref(resource, &resource_type);
-                        let _ = tx.send(UpdateEntry {
-                            timestamp: now.clone(),
-                            resource_type,
-                            resource_id,
-                            method,
-                            summary,
-                            resource: resource.cloned(),
-                            patient_ref,
-                        });
-                    }
-                }
-
-                let _ = req.respond(tiny_http::Response::from_string("").with_status_code(200));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                error!("Webhook listener error: {e}");
-                break;
-            }
-        }
-    }
-
-    info!("FHIR webhook listener stopped");
-}
-
-/// Normalize the patient reference for an incoming notification to the form
-/// `Patient/{id}` so the details cache can be keyed consistently regardless of
-/// whether the server delivered a relative reference, an absolute URL, or a
-/// Patient resource itself.
-fn extract_patient_ref(resource: Option<&Value>, resource_type: &str) -> Option<String> {
-    let resource = resource?;
-    match resource_type {
-        "Patient" => {
-            let id = resource.get("id").and_then(Value::as_str)?;
-            Some(format!("Patient/{id}"))
-        }
-        "ImagingStudy" => {
-            let raw = resource
-                .get("subject")
-                .and_then(|s| s.get("reference"))
-                .and_then(Value::as_str)?;
-            // Strip any absolute URL prefix so cache keys collapse across
-            // `Patient/X` and `https://srv/fhir/Patient/X` representations.
-            let trimmed = raw.trim();
-            if let Some(idx) = trimmed.rfind("Patient/") {
-                Some(trimmed[idx..].to_owned())
-            } else {
-                Some(trimmed.to_owned())
-            }
-        }
-        _ => None,
-    }
-}
-
-fn fetch_patient_blocking(
-    base: &str,
-    token: Option<&str>,
-    reference: &str,
-) -> PatientFetchState {
-    let url = if reference.starts_with("http://") || reference.starts_with("https://") {
-        reference.to_owned()
-    } else {
-        format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            reference.trim_start_matches('/')
-        )
-    };
-
-    let client = build_http_client(Duration::from_secs(10), token);
-    let resp = match client
-        .get(&url)
-        .header("Accept", "application/fhir+json")
-        .send()
-    {
-        Ok(r) => r,
-        Err(e) => {
-            let hint = https_mismatch_hint(&url, &e);
-            return PatientFetchState::Failed(format!(
-                "{}{}",
-                reqwest_error_chain(&e),
-                hint
-            ));
-        }
-    };
-
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let body = resp.text().unwrap_or_default();
-        return PatientFetchState::Failed(format!("HTTP {code} — {body}"));
-    }
-
-    match resp.json::<Value>() {
-        Ok(v) => PatientFetchState::Loaded(v),
-        Err(e) => PatientFetchState::Failed(format!("invalid JSON ({e})")),
-    }
-}
-
 fn render_patient_details(ui: &mut Ui, patient: &Value) {
     let name = patient
         .get("name")
@@ -1060,100 +819,5 @@ fn render_patient_details(ui: &mut Ui, patient: &Value) {
                 ui.label(format!("Identifier: {value} ({system})"));
             }
         }
-    }
-}
-
-fn format_human_name(name: &Value) -> String {
-    let family = name.get("family").and_then(Value::as_str).unwrap_or("");
-    let given = name
-        .get("given")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<&str>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    if family.is_empty() && given.is_empty() {
-        name.get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    } else if given.is_empty() {
-        family.to_owned()
-    } else {
-        format!("{family}, {given}")
-    }
-}
-
-fn imaging_study_uid(study: &Value) -> Option<String> {
-    let identifiers = study.get("identifier").and_then(Value::as_array)?;
-    for ident in identifiers {
-        let system = ident.get("system").and_then(Value::as_str).unwrap_or("");
-        if system.eq_ignore_ascii_case("urn:dicom:uid") {
-            let value = ident.get("value").and_then(Value::as_str)?;
-            return Some(strip_uid_prefix(value));
-        }
-    }
-    identifiers
-        .first()
-        .and_then(|i| i.get("value").and_then(Value::as_str))
-        .map(strip_uid_prefix)
-}
-
-fn strip_uid_prefix(s: &str) -> String {
-    s.strip_prefix("urn:oid:")
-        .or_else(|| s.strip_prefix("urn:dicom:uid:"))
-        .unwrap_or(s)
-        .to_owned()
-}
-
-fn series_modality(series: &Value) -> String {
-    let modality = series.get("modality");
-    if let Some(code) = modality.and_then(|m| m.get("code")).and_then(Value::as_str) {
-        return code.to_owned();
-    }
-    if let Some(code) = modality
-        .and_then(|m| m.get("coding"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(|c| c.get("code"))
-        .and_then(Value::as_str)
-    {
-        return code.to_owned();
-    }
-    String::new()
-}
-
-fn make_summary(resource: Option<&Value>, resource_type: &str) -> String {
-    match resource_type {
-        "Patient" => {
-            let name = resource
-                .and_then(|r| r.get("name"))
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|n| n.get("text").or_else(|| n.get("family")))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let id = resource
-                .and_then(|r| r.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            format!("{name} ({id})").trim_matches(|c| c == '(' || c == ')' || c == ' ').to_owned()
-        }
-        "ImagingStudy" => {
-            let desc = resource
-                .and_then(|r| r.get("description"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let date = resource
-                .and_then(|r| r.get("started"))
-                .and_then(Value::as_str)
-                .and_then(|s| s.get(..10))
-                .unwrap_or("");
-            format!("{desc} {date}").trim().to_owned()
-        }
-        _ => String::new(),
     }
 }

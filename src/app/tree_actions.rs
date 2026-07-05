@@ -210,7 +210,7 @@ impl DicomBrowserApp {
                             .map(|c| c.address().to_owned());
                         self.trans_move_dialog.open_for(
                             spec,
-                            crate::ui::trans_move_dialog::TransMoveSource::Backend(Arc::clone(backend)),
+                            crate::backend::trans_move::TransMoveSource::Backend(Arc::clone(backend)),
                             first_addr.as_deref(),
                         );
                     } else {
@@ -790,7 +790,7 @@ impl DicomBrowserApp {
                         study.study_date, study.study_description
                     );
                     let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
-                        crate::ui::extract_data_tab::ExtractionScope::Study { pi, si },
+                        crate::model::extract_data::ExtractionScope::Study { pi, si },
                         label.clone(),
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
@@ -810,7 +810,7 @@ impl DicomBrowserApp {
                         series.modality, series.series_number, series.series_description
                     );
                     let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
-                        crate::ui::extract_data_tab::ExtractionScope::Series { pi, si, ri },
+                        crate::model::extract_data::ExtractionScope::Series { pi, si, ri },
                         label.clone(),
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
