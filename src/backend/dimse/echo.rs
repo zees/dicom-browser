@@ -1,17 +1,19 @@
 //! C-ECHO (Verification) SCU.
 
-use std::time::Duration;
+use super::BackendError;
+use super::assoc::{
+    base_assoc_opts, establish_dimse_assoc, is_dimse_tls_enabled, with_read_timeout,
+};
+use super::pdu::{
+    NO_DATASET, build_command, encode_u16, encode_ui, parse_command_field_status,
+    split_command_data,
+};
+use crate::config::DimseConfig;
 use dicom_core::VR;
 use dicom_dictionary_std::{tags, uids};
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info};
-use super::BackendError;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, is_dimse_tls_enabled, with_read_timeout};
-use super::pdu::{
-    build_command, encode_u16, encode_ui, parse_command_field_status, split_command_data,
-    NO_DATASET,
-};
-use crate::config::DimseConfig;
+use std::time::Duration;
 
 const CF_C_ECHO_RQ: u16 = 0x0030;
 const CF_C_ECHO_RSP: u16 = 0x8030;
@@ -44,20 +46,29 @@ pub fn echo(config: &DimseConfig) -> Result<(), String> {
         error!("DIMSE C-ECHO: association failed: {}", e.0);
         e.0
     })?;
-    debug!("DIMSE C-ECHO: association established to {}", config.address);
+    debug!(
+        "DIMSE C-ECHO: association established to {}",
+        config.address
+    );
 
     let pc = assoc
         .presentation_contexts()
         .first()
         .cloned()
         .ok_or_else(|| {
-            error!("DIMSE C-ECHO: no presentation context accepted (server rejected Verification?)");
+            error!(
+                "DIMSE C-ECHO: no presentation context accepted (server rejected Verification?)"
+            );
             "No presentation context accepted".to_owned()
         })?;
     debug!("DIMSE C-ECHO: accepted presentation context id={}", pc.id);
 
     let echo_rq = build_command(&[
-        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(uids::VERIFICATION)),
+        (
+            tags::AFFECTED_SOP_CLASS_UID,
+            VR::UI,
+            encode_ui(uids::VERIFICATION),
+        ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_ECHO_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(1)),
         (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(NO_DATASET)),
@@ -84,11 +95,10 @@ pub fn echo(config: &DimseConfig) -> Result<(), String> {
     })? {
         Pdu::PData { data } => {
             if let Some((_, cmd_bytes)) = split_command_data(data).0 {
-                let (cf, status, _) = parse_command_field_status(&cmd_bytes)
-                    .map_err(|e| {
-                        error!("DIMSE C-ECHO: parse response failed: {e}");
-                        format!("Parse response: {e}")
-                    })?;
+                let (cf, status, _) = parse_command_field_status(&cmd_bytes).map_err(|e| {
+                    error!("DIMSE C-ECHO: parse response failed: {e}");
+                    format!("Parse response: {e}")
+                })?;
                 if cf != CF_C_ECHO_RSP {
                     error!("DIMSE C-ECHO: unexpected command field 0x{cf:04X}");
                     return Err(format!("Unexpected command field: 0x{cf:04X}"));

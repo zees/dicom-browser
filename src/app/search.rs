@@ -32,7 +32,9 @@ impl DicomBrowserApp {
     /// Launch background C-FIND queries for unloaded series in the search scope,
     /// then finalize immediately if everything is already loaded.
     pub(super) fn start_search_queries(&mut self, ctx: &egui::Context) {
-        let Some(_backend) = self.backend.as_ref() else { return };
+        let Some(_backend) = self.backend.as_ref() else {
+            return;
+        };
 
         self.search.running = true;
         self.search.generation += 1;
@@ -90,14 +92,22 @@ impl DicomBrowserApp {
         for (si, ri) in needs_load {
             self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
             let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
-            let series_uid = self.patients[pi].studies[si].series[ri].series_instance_uid.clone();
+            let series_uid = self.patients[pi].studies[si].series[ri]
+                .series_instance_uid
+                .clone();
             let modality = self.patients[pi].studies[si].series[ri].modality.clone();
             let tx = self.task_tx.clone();
             let ctx_clone = ctx.clone();
             let backend = Arc::clone(self.backend.as_ref().unwrap());
             std::thread::spawn(move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: Some(generation), result });
+                let _ = tx.send(TaskResult::InstancesLoaded {
+                    pi,
+                    si,
+                    ri,
+                    search_gen: Some(generation),
+                    result,
+                });
                 ctx_clone.request_repaint();
             });
         }

@@ -1,8 +1,8 @@
-use egui::{Color32, RichText, Window};
+use super::AttributeEditorDialog;
+use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
-use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
-use super::AttributeEditorDialog;
+use egui::{Color32, RichText, Window};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ViewMode {
@@ -92,9 +92,11 @@ impl AttributeEditorDialog {
 
                 ui.separator();
 
-                let has_adapted = self
-                    .renderer_registry
-                    .has_adapted_renderer(&state.tag, &state.keyword, &state.vr);
+                let has_adapted = self.renderer_registry.has_adapted_renderer(
+                    &state.tag,
+                    &state.keyword,
+                    &state.vr,
+                );
 
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut state.view_mode, ViewMode::Raw, "Raw");
@@ -107,112 +109,104 @@ impl AttributeEditorDialog {
 
                 egui::ScrollArea::both()
                     .id_salt("attr_detail_scroll")
-                    .show(ui, |ui| {
-                        match state.view_mode {
-                            ViewMode::Raw => {
-                                if state.raw_value.is_empty() {
-                                    ui.label(
-                                        RichText::new("Binary data — not representable as text.")
-                                            .italics()
-                                            .color(Color32::GRAY),
-                                    );
-                                } else {
-                                    let mut v = state.raw_value.clone();
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut v)
-                                            .desired_width(f32::INFINITY)
-                                            .font(egui::TextStyle::Monospace),
-                                    );
-                                }
+                    .show(ui, |ui| match state.view_mode {
+                        ViewMode::Raw => {
+                            if state.raw_value.is_empty() {
+                                ui.label(
+                                    RichText::new("Binary data — not representable as text.")
+                                        .italics()
+                                        .color(Color32::GRAY),
+                                );
+                            } else {
+                                let mut v = state.raw_value.clone();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut v)
+                                        .desired_width(f32::INFINITY)
+                                        .font(egui::TextStyle::Monospace),
+                                );
                             }
-                            ViewMode::Adapted => {
-                                if is_pixel_data {
-                                    if state.pixel_frame_count > 1 {
-                                        ui.horizontal(|ui| {
-                                            let can_prev = state.pixel_frame > 0;
-                                            let can_next =
-                                                state.pixel_frame + 1 < state.pixel_frame_count;
-                                            if ui
-                                                .add_enabled(can_prev, egui::Button::new("◀"))
-                                                .clicked()
-                                            {
-                                                state.pixel_frame -= 1;
-                                                state.pixel_decode_attempted = false;
-                                                state.pixel_texture = None;
-                                            }
-                                            ui.label(format!(
-                                                "Frame {} / {}",
-                                                state.pixel_frame + 1,
-                                                state.pixel_frame_count,
-                                            ));
-                                            if ui
-                                                .add_enabled(can_next, egui::Button::new("▶"))
-                                                .clicked()
-                                            {
-                                                state.pixel_frame += 1;
-                                                state.pixel_decode_attempted = false;
-                                                state.pixel_texture = None;
-                                            }
-                                        });
-                                        ui.separator();
-                                    }
+                        }
+                        ViewMode::Adapted => {
+                            if is_pixel_data {
+                                if state.pixel_frame_count > 1 {
+                                    ui.horizontal(|ui| {
+                                        let can_prev = state.pixel_frame > 0;
+                                        let can_next =
+                                            state.pixel_frame + 1 < state.pixel_frame_count;
+                                        if ui
+                                            .add_enabled(can_prev, egui::Button::new("◀"))
+                                            .clicked()
+                                        {
+                                            state.pixel_frame -= 1;
+                                            state.pixel_decode_attempted = false;
+                                            state.pixel_texture = None;
+                                        }
+                                        ui.label(format!(
+                                            "Frame {} / {}",
+                                            state.pixel_frame + 1,
+                                            state.pixel_frame_count,
+                                        ));
+                                        if ui
+                                            .add_enabled(can_next, egui::Button::new("▶"))
+                                            .clicked()
+                                        {
+                                            state.pixel_frame += 1;
+                                            state.pixel_decode_attempted = false;
+                                            state.pixel_texture = None;
+                                        }
+                                    });
+                                    ui.separator();
+                                }
 
-                                    if let Some(err) = &state.pixel_error {
-                                        ui.label(
-                                            RichText::new(err)
-                                                .color(Color32::from_rgb(200, 60, 60)),
-                                        );
-                                    } else if let Some(tex) = &state.pixel_texture {
-                                        let tex_size = egui::vec2(
-                                            tex.size()[0] as f32,
-                                            tex.size()[1] as f32,
-                                        );
-                                        let scale =
-                                            (ui.available_width() / tex_size.x).min(1.0);
-                                        let display_size = tex_size * scale;
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            display_size,
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().image(
-                                            tex.id(),
-                                            rect,
-                                            egui::Rect::from_min_max(
-                                                egui::Pos2::ZERO,
-                                                egui::Pos2::new(1.0, 1.0),
-                                            ),
-                                            Color32::WHITE,
-                                        );
-                                        ui.add_space(4.0);
-                                        let (wc, ww) = state.pixel_window;
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}×{} px   W: {:.0}  L: {:.0}",
-                                                tex.size()[0],
-                                                tex.size()[1],
-                                                ww,
-                                                wc,
-                                            ))
-                                            .small()
-                                            .color(Color32::GRAY),
-                                        );
-                                    } else {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            ui.label("Decoding pixel data…");
-                                        });
-                                    }
+                                if let Some(err) = &state.pixel_error {
+                                    ui.label(
+                                        RichText::new(err).color(Color32::from_rgb(200, 60, 60)),
+                                    );
+                                } else if let Some(tex) = &state.pixel_texture {
+                                    let tex_size =
+                                        egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32);
+                                    let scale = (ui.available_width() / tex_size.x).min(1.0);
+                                    let display_size = tex_size * scale;
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(display_size, egui::Sense::hover());
+                                    ui.painter().image(
+                                        tex.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::Pos2::new(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                    ui.add_space(4.0);
+                                    let (wc, ww) = state.pixel_window;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}×{} px   W: {:.0}  L: {:.0}",
+                                            tex.size()[0],
+                                            tex.size()[1],
+                                            ww,
+                                            wc,
+                                        ))
+                                        .small()
+                                        .color(Color32::GRAY),
+                                    );
                                 } else {
-                                    let tag = state.tag;
-                                    let keyword = state.keyword.clone();
-                                    let vr = state.vr.clone();
-                                    let raw_value = state.raw_value.clone();
-                                    let multiplicity = state.multiplicity;
-                                    if let Some(renderer) =
-                                        self.renderer_registry.find(&tag, &keyword, &vr)
-                                    {
-                                        renderer.render(ui, &raw_value, multiplicity);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label("Decoding pixel data…");
+                                    });
+                                }
+                            } else {
+                                let tag = state.tag;
+                                let keyword = state.keyword.clone();
+                                let vr = state.vr.clone();
+                                let raw_value = state.raw_value.clone();
+                                let multiplicity = state.multiplicity;
+                                if let Some(renderer) =
+                                    self.renderer_registry.find(&tag, &keyword, &vr)
+                                {
+                                    renderer.render(ui, &raw_value, multiplicity);
                                 }
                             }
                         }
@@ -272,8 +266,7 @@ fn decode_pixel_frame_from_obj(
                         let cb = px[1] as f32 - 128.0;
                         let cr = px[2] as f32 - 128.0;
                         let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
-                        let g =
-                            (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
+                        let g = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
                         let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
                         [r, g, b, 255u8]
                     } else if px.len() >= 3 {

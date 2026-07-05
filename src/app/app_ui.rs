@@ -1,5 +1,5 @@
-use log::{debug, warn};
 use egui::{Color32, RichText};
+use log::{debug, warn};
 use rfd::FileDialog;
 
 use crate::config::AppSettings;
@@ -9,7 +9,7 @@ use crate::ui::{
 };
 
 use super::DicomBrowserApp;
-use super::tabs::{area_title_tab, show_instance_tabs, show_loading_spinner, TabAction};
+use super::tabs::{TabAction, area_title_tab, show_instance_tabs, show_loading_spinner};
 use super::types::{DiffSource, TabContent};
 
 impl DicomBrowserApp {
@@ -27,14 +27,20 @@ impl DicomBrowserApp {
 
                     match source {
                         DiffSource::Remote(selection) => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_selection(&selection)
+                            {
                                 self.open_remote_registration_view(pi, si, ri, ii, ctx);
                             } else {
-                                self.status = "Could not resolve the selected registration instance.".to_owned();
+                                self.status =
+                                    "Could not resolve the selected registration instance."
+                                        .to_owned();
                             }
                         }
                         DiffSource::Local { sop_uid, .. } => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_sop_uid(&sop_uid)
+                            {
                                 self.open_remote_registration_view(pi, si, ri, ii, ctx);
                             } else {
                                 self.status = "View Registration needs the referenced image series loaded from a backend; it can't be shown from a standalone file.".to_owned();
@@ -53,10 +59,14 @@ impl DicomBrowserApp {
 
                     match source {
                         DiffSource::Remote(selection) => {
-                            if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection) {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_selection(&selection)
+                            {
                                 self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
                             } else {
-                                self.status = "Could not resolve the selected structured report instance.".to_owned();
+                                self.status =
+                                    "Could not resolve the selected structured report instance."
+                                        .to_owned();
                             }
                         }
                         DiffSource::Local { path, .. } => {
@@ -92,14 +102,16 @@ impl DicomBrowserApp {
                         continue;
                     };
                     let Some(other) = self.diff_source_for_tab(other_idx) else {
-                        self.status = "The selected open file is not ready for diff yet.".to_owned();
+                        self.status =
+                            "The selected open file is not ready for diff yet.".to_owned();
                         continue;
                     };
                     self.open_diff_between(other, current, ctx);
                 }
                 TabAction::OpenTransMove(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
-                        self.status = "The selected tab is not ready for Trans-Move yet.".to_owned();
+                        self.status =
+                            "The selected tab is not ready for Trans-Move yet.".to_owned();
                         warn!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
                         continue;
                     };
@@ -107,22 +119,27 @@ impl DicomBrowserApp {
                         DiffSource::Remote(selection) => {
                             debug!(
                                 "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
-                                selection.study_uid,
-                                selection.series_uid,
-                                selection.sop_uid,
+                                selection.study_uid, selection.series_uid, selection.sop_uid,
                             );
-                            if let Some(spec) = self.build_trans_move_spec_for_selection(&selection) {
+                            if let Some(spec) = self.build_trans_move_spec_for_selection(&selection)
+                            {
                                 let Some(backend) = self.backend.as_ref() else {
-                                    self.status = "Trans-Move: no active source backend.".to_owned();
+                                    self.status =
+                                        "Trans-Move: no active source backend.".to_owned();
                                     ctx.request_repaint();
                                     continue;
                                 };
-                                let first_addr = self.address_bar.history.first()
+                                let first_addr = self
+                                    .address_bar
+                                    .history
+                                    .first()
                                     .map(|c| c.address().to_owned());
                                 self.status = format!("Opening Trans-Move for {}", selection.label);
                                 self.trans_move_dialog.open_for(
                                     spec,
-                                    crate::backend::trans_move::TransMoveSource::Backend(std::sync::Arc::clone(backend)),
+                                    crate::backend::trans_move::TransMoveSource::Backend(
+                                        std::sync::Arc::clone(backend),
+                                    ),
                                     first_addr.as_deref(),
                                 );
                                 ctx.request_repaint();
@@ -133,9 +150,7 @@ impl DicomBrowserApp {
                                 );
                                 warn!(
                                     "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
-                                    selection.study_uid,
-                                    selection.series_uid,
-                                    selection.sop_uid,
+                                    selection.study_uid, selection.series_uid, selection.sop_uid,
                                 );
                                 ctx.request_repaint();
                             }
@@ -143,7 +158,10 @@ impl DicomBrowserApp {
                         DiffSource::Local { path, label, .. } => {
                             match self.build_local_send_context(&path, &label) {
                                 Ok((spec, source)) => {
-                                    let first_addr = self.address_bar.history.first()
+                                    let first_addr = self
+                                        .address_bar
+                                        .history
+                                        .first()
                                         .map(|c| c.address().to_owned());
                                     self.status = format!("Opening Send dialog for {}", label);
                                     self.trans_move_dialog.open_for(
@@ -193,9 +211,9 @@ impl DicomBrowserApp {
                             sop_uid: inst.sop_uid.clone(),
                             path: std::path::PathBuf::new(),
                             diff_source: DiffSource::Remote(super::types::DiffSelection {
-                                study_uid:     inst.study_uid.clone(),
-                                series_uid:    inst.series_uid.clone(),
-                                sop_uid:       inst.sop_uid.clone(),
+                                study_uid: inst.study_uid.clone(),
+                                series_uid: inst.series_uid.clone(),
+                                sop_uid: inst.sop_uid.clone(),
                                 sop_class_uid: inst.sop_class_uid.clone(),
                                 label: diff_label,
                             }),
@@ -203,13 +221,15 @@ impl DicomBrowserApp {
                                 &inst.modality,
                                 &inst.sop_class_uid,
                             ),
-                            viewer: Box::new(crate::ui::attribute_editor::AttributeEditorDialog::default()),
+                            viewer: Box::new(
+                                crate::ui::attribute_editor::AttributeEditorDialog::default(),
+                            ),
                             loading: true,
                         },
                     });
                     self.active_tab = tab_idx;
                     self.show_viewer = true;
-                    let tx  = self.task_tx.clone();
+                    let tx = self.task_tx.clone();
                     let ctx2 = ctx.clone();
                     let backend = std::sync::Arc::clone(self.backend.as_ref().unwrap());
                     let series_desc = inst.modality.clone();
@@ -230,7 +250,9 @@ impl DicomBrowserApp {
                     });
                 }
                 TabAction::ViewMlcLeaves(tab_idx) => {
-                    let Some(tab) = self.instance_tabs.get(tab_idx) else { continue; };
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
                     let source = match &tab.content {
                         TabContent::Attribute { diff_source, .. } => diff_source.clone(),
                         _ => continue,
@@ -242,28 +264,38 @@ impl DicomBrowserApp {
                                 continue;
                             };
                             let backend = std::sync::Arc::clone(backend);
-                            let tx  = self.task_tx.clone();
+                            let tx = self.task_tx.clone();
                             let ctx2 = ctx.clone();
                             std::thread::spawn(move || {
                                 super::rtplan_worker::load_rtplan_for_mlc_dialog(
-                                    backend, sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid, tx, ctx2,
+                                    backend,
+                                    sel.study_uid,
+                                    sel.series_uid,
+                                    sel.sop_uid,
+                                    sel.sop_class_uid,
+                                    tx,
+                                    ctx2,
                                 );
                             });
                         }
                         // Plans loaded from disk aren't in any backend — open the
                         // file directly by path instead.
                         DiffSource::Local { path, .. } => {
-                            let tx  = self.task_tx.clone();
+                            let tx = self.task_tx.clone();
                             let ctx2 = ctx.clone();
                             std::thread::spawn(move || {
-                                super::rtplan_worker::load_rtplan_for_mlc_dialog_from_path(path, tx, ctx2);
+                                super::rtplan_worker::load_rtplan_for_mlc_dialog_from_path(
+                                    path, tx, ctx2,
+                                );
                             });
                         }
                     }
                     self.status = "Loading MLC leaves…".to_owned();
                 }
                 TabAction::ViewDoseReferences(tab_idx) => {
-                    let Some(tab) = self.instance_tabs.get(tab_idx) else { continue; };
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
                     let source = match &tab.content {
                         TabContent::Attribute { diff_source, .. } => diff_source.clone(),
                         _ => continue,
@@ -275,7 +307,11 @@ impl DicomBrowserApp {
                                 continue;
                             }
                             self.open_dose_ref_viewer(
-                                ctx, sel.study_uid, sel.series_uid, sel.sop_uid, sel.sop_class_uid,
+                                ctx,
+                                sel.study_uid,
+                                sel.series_uid,
+                                sel.sop_uid,
+                                sel.sop_class_uid,
                             );
                         }
                         // Plans loaded from disk aren't in any backend — open the
@@ -287,9 +323,11 @@ impl DicomBrowserApp {
                     self.status = "Loading dose references…".to_owned();
                 }
                 TabAction::StartExtraction { tab_idx, request } => {
-                    use std::sync::Arc;
+                    use crate::app::extract_data_worker::{
+                        ScopeRequest, parse_tag_string, run_extraction,
+                    };
                     use crate::model::extract_data::ExtractionScope;
-                    use crate::app::extract_data_worker::{ScopeRequest, parse_tag_string, run_extraction};
+                    use std::sync::Arc;
 
                     let Some(backend) = self.backend.as_ref() else {
                         self.status = "Extract Data: no active backend.".to_owned();
@@ -302,9 +340,7 @@ impl DicomBrowserApp {
                         .collect();
                     let scope_req = match request.scope {
                         ExtractionScope::Study { pi, si } => ScopeRequest::Study {
-                            study_uid: self.patients[pi].studies[si]
-                                .study_instance_uid
-                                .clone(),
+                            study_uid: self.patients[pi].studies[si].study_instance_uid.clone(),
                         },
                         ExtractionScope::Series { pi, si, ri } => {
                             let study = &self.patients[pi].studies[si];
@@ -355,7 +391,9 @@ impl eframe::App for DicomBrowserApp {
 
         // ── Sync MPR fullscreen state from the active viewer ──────────────────
         // Read what the viewer decided last frame, then update the OS viewport.
-        let viewer_wants_fullscreen = self.instance_tabs.get(self.active_tab)
+        let viewer_wants_fullscreen = self
+            .instance_tabs
+            .get(self.active_tab)
             .and_then(|tab| match &tab.content {
                 TabContent::Mpr { viewer, .. } => Some(viewer.app_fullscreen),
                 _ => None,
@@ -363,17 +401,15 @@ impl eframe::App for DicomBrowserApp {
             .unwrap_or(false);
         if viewer_wants_fullscreen != self.mpr_fullscreen {
             self.mpr_fullscreen = viewer_wants_fullscreen;
-            ui.ctx().send_viewport_cmd(
-                egui::ViewportCommand::Fullscreen(self.mpr_fullscreen),
-            );
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.mpr_fullscreen));
         }
 
         // ----------------------------------------------------------------
         // Top bar: View menu + optional address bar (shown when browser is on)
         // ----------------------------------------------------------------
         if !self.mpr_fullscreen {
-        egui::Panel::top("top_panel")
-            .show(ui, |ui| {
+            egui::Panel::top("top_panel").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("Open File...").clicked() {
@@ -393,7 +429,8 @@ impl eframe::App for DicomBrowserApp {
                             ui.close();
                         }
                         if ui.button("Settings...").clicked() {
-                            self.settings_dialog.open_with_settings(&AppSettings::load_or_default());
+                            self.settings_dialog
+                                .open_with_settings(&AppSettings::load_or_default());
                             ui.close();
                         }
                         ui.separator();
@@ -458,9 +495,7 @@ impl eframe::App for DicomBrowserApp {
             self.show_about_dialog = about_open;
         }
 
-        if self.settings_dialog.open
-            && self.settings_dialog.show(ui.ctx())
-        {
+        if self.settings_dialog.open && self.settings_dialog.show(ui.ctx()) {
             let mut s = AppSettings::load_or_default();
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
@@ -538,135 +573,141 @@ impl eframe::App for DicomBrowserApp {
         }
 
         self.attribute_lookup_dialog.show(ui.ctx());
-        self.get_updates_dialog.show(ui.ctx(), &self.address_bar.history);
+        self.get_updates_dialog
+            .show(ui.ctx(), &self.address_bar.history);
         self.show_tls_cert_prompt(ui.ctx());
 
-
         if !self.mpr_fullscreen {
-        // ----------------------------------------------------------------
-        // Status bar (bottom)
-        // ----------------------------------------------------------------
-        egui::Panel::bottom("status_bar")
-            .min_size(24.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&self.status)
-                            .small()
-                            .color(Color32::from_gray(160)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // ----------------------------------------------------------------
+            // Status bar (bottom)
+            // ----------------------------------------------------------------
+            egui::Panel::bottom("status_bar")
+                .min_size(24.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(self.backend.as_ref().map(|b| b.name()).unwrap_or("No backend"))
+                            RichText::new(&self.status)
+                                .small()
+                                .color(Color32::from_gray(160)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(
+                                    self.backend
+                                        .as_ref()
+                                        .map(|b| b.name())
+                                        .unwrap_or("No backend"),
+                                )
                                 .small()
                                 .color(Color32::from_gray(120)),
-                        );
+                            );
+                        });
                     });
                 });
-            });
 
-        // ----------------------------------------------------------------
-        // Right panels — added furthest-right first.
-        // Viewer is only a side panel when the browser is also
-        // visible; when the browser is off it fills the central panel.
-        // ----------------------------------------------------------------
-        // Every visible area keeps at least its minimum width so that no panel
-        // can be dragged (or a window resize can't squeeze it) wide enough to
-        // completely cover another. `available_width()` shrinks as each right
-        // panel is added, so each cap reserves room for what is still to its left.
-        const MIN_CENTRAL_WIDTH: f32 = 260.0;
-        const VIEWER_MIN_WIDTH: f32 = 400.0;
-        const STRUCTURE_MIN_WIDTH: f32 = 280.0;
+            // ----------------------------------------------------------------
+            // Right panels — added furthest-right first.
+            // Viewer is only a side panel when the browser is also
+            // visible; when the browser is off it fills the central panel.
+            // ----------------------------------------------------------------
+            // Every visible area keeps at least its minimum width so that no panel
+            // can be dragged (or a window resize can't squeeze it) wide enough to
+            // completely cover another. `available_width()` shrinks as each right
+            // panel is added, so each cap reserves room for what is still to its left.
+            const MIN_CENTRAL_WIDTH: f32 = 260.0;
+            const VIEWER_MIN_WIDTH: f32 = 400.0;
+            const STRUCTURE_MIN_WIDTH: f32 = 280.0;
 
-        if self.show_viewer && self.show_browser {
-            let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
-            // Reserve room for the browser (central) and, when shown, the
-            // structure view, so the viewer can't cover either of them.
-            let reserved = MIN_CENTRAL_WIDTH
-                + if self.show_structure_view {
-                    STRUCTURE_MIN_WIDTH
-                } else {
-                    0.0
-                };
-            let viewer_max = (ui.available_width() - reserved).max(VIEWER_MIN_WIDTH);
-            egui::Panel::right("viewer_panel")
-                .resizable(true)
-                .default_size(two_third_screen)
-                .min_size(VIEWER_MIN_WIDTH)
-                .max_size(viewer_max)
-                .show(ui, |ui| {
-                    if area_title_tab(ui, "Viewer") {
-                        self.show_viewer = false;
-                    }
-                    let actions = show_instance_tabs(
-                        &mut self.instance_tabs,
-                        &mut self.active_tab,
-                        self.tab_bar_position,
-                        ui,
-                    );
-                    self.handle_tab_actions(actions, ui.ctx());
-                });
-        }
-
-        if self.show_structure_view {
-            // `available_width()` here already excludes the viewer side panel;
-            // reserve room so whatever fills the central panel (browser or
-            // viewer) can't be completely covered by the structure view.
-            let structure_max =
-                (ui.available_width() - MIN_CENTRAL_WIDTH).max(STRUCTURE_MIN_WIDTH);
-            egui::Panel::right("structure_view_panel")
-                .resizable(true)
-                .default_size(420.0)
-                .min_size(STRUCTURE_MIN_WIDTH)
-                .max_size(structure_max)
-                .show(ui, |ui| {
-                    if area_title_tab(ui, "Structure View") {
-                        self.show_structure_view = false;
-                    }
-                    let mut search_ctx = QueryAttributesSearch {
-                        active: self.search.active,
-                        text: &mut self.search.text,
-                        running: self.search.running,
-                        pending: self.search.pending,
-                        total: self.search.total,
+            if self.show_viewer && self.show_browser {
+                let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
+                // Reserve room for the browser (central) and, when shown, the
+                // structure view, so the viewer can't cover either of them.
+                let reserved = MIN_CENTRAL_WIDTH
+                    + if self.show_structure_view {
+                        STRUCTURE_MIN_WIDTH
+                    } else {
+                        0.0
                     };
-                    let mut rt_bundle_actions = Vec::new();
-                    let panel_action = structure_view::show_structure_view(
-                        ui,
-                        &self.structure_view_content,
-                        &self.patients,
-                        &self.selection,
-                        &mut search_ctx,
-                        self.rt_bundle_state.as_ref(),
-                        &mut rt_bundle_actions,
-                    );
-                    match self.structure_view_content {
-                        StructureViewContent::QueryAttributes => {
-                            if panel_action {
-                                if self.search.running {
-                                    // Queue for after current search finishes
-                                    self.search.queued = Some(self.search.text.clone());
-                                } else if self.search.text.is_empty() {
-                                    // "Clear" pressed
-                                    self.search_marks.clear();
-                                } else {
-                                    self.start_search_queries(ui.ctx());
+                let viewer_max = (ui.available_width() - reserved).max(VIEWER_MIN_WIDTH);
+                egui::Panel::right("viewer_panel")
+                    .resizable(true)
+                    .default_size(two_third_screen)
+                    .min_size(VIEWER_MIN_WIDTH)
+                    .max_size(viewer_max)
+                    .show(ui, |ui| {
+                        if area_title_tab(ui, "Viewer") {
+                            self.show_viewer = false;
+                        }
+                        let actions = show_instance_tabs(
+                            &mut self.instance_tabs,
+                            &mut self.active_tab,
+                            self.tab_bar_position,
+                            ui,
+                        );
+                        self.handle_tab_actions(actions, ui.ctx());
+                    });
+            }
+
+            if self.show_structure_view {
+                // `available_width()` here already excludes the viewer side panel;
+                // reserve room so whatever fills the central panel (browser or
+                // viewer) can't be completely covered by the structure view.
+                let structure_max =
+                    (ui.available_width() - MIN_CENTRAL_WIDTH).max(STRUCTURE_MIN_WIDTH);
+                egui::Panel::right("structure_view_panel")
+                    .resizable(true)
+                    .default_size(420.0)
+                    .min_size(STRUCTURE_MIN_WIDTH)
+                    .max_size(structure_max)
+                    .show(ui, |ui| {
+                        if area_title_tab(ui, "Structure View") {
+                            self.show_structure_view = false;
+                        }
+                        let mut search_ctx = QueryAttributesSearch {
+                            active: self.search.active,
+                            text: &mut self.search.text,
+                            running: self.search.running,
+                            pending: self.search.pending,
+                            total: self.search.total,
+                        };
+                        let mut rt_bundle_actions = Vec::new();
+                        let panel_action = structure_view::show_structure_view(
+                            ui,
+                            &self.structure_view_content,
+                            &self.patients,
+                            &self.selection,
+                            &mut search_ctx,
+                            self.rt_bundle_state.as_ref(),
+                            &mut rt_bundle_actions,
+                        );
+                        match self.structure_view_content {
+                            StructureViewContent::QueryAttributes => {
+                                if panel_action {
+                                    if self.search.running {
+                                        // Queue for after current search finishes
+                                        self.search.queued = Some(self.search.text.clone());
+                                    } else if self.search.text.is_empty() {
+                                        // "Clear" pressed
+                                        self.search_marks.clear();
+                                    } else {
+                                        self.start_search_queries(ui.ctx());
+                                    }
+                                }
+                            }
+                            StructureViewContent::RtBundles => {
+                                if panel_action {
+                                    // User clicked "← Back": return to query attributes view.
+                                    self.structure_view_content =
+                                        StructureViewContent::QueryAttributes;
+                                    self.rt_bundle_state = None;
                                 }
                             }
                         }
-                        StructureViewContent::RtBundles => {
-                            if panel_action {
-                                // User clicked "← Back": return to query attributes view.
-                                self.structure_view_content = StructureViewContent::QueryAttributes;
-                                self.rt_bundle_state = None;
-                            }
+                        if !rt_bundle_actions.is_empty() {
+                            self.handle_tree_actions(rt_bundle_actions, ui);
                         }
-                    }
-                    if !rt_bundle_actions.is_empty() {
-                        self.handle_tree_actions(rt_bundle_actions, ui);
-                    }
-                });
-        }
+                    });
+            }
         } // end if !self.mpr_fullscreen (status bar + side panels)
 
         // ----------------------------------------------------------------
@@ -682,123 +723,130 @@ impl eframe::App for DicomBrowserApp {
             top: 2,
             bottom: 8,
         });
-        egui::CentralPanel::default().frame(central_frame).show(ui, |ui| {
-            if self.mpr_fullscreen {
-                if let Some(tab) = self.instance_tabs.get_mut(self.active_tab)
-                    && let TabContent::Mpr { viewer, .. } = &mut tab.content {
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| {
+                if self.mpr_fullscreen {
+                    if let Some(tab) = self.instance_tabs.get_mut(self.active_tab)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
+                    {
                         viewer.show(ui);
                     }
-            } else if self.show_browser {
-                if area_title_tab(ui, "Browser") {
-                    self.show_browser = false;
-                }
-                ui.horizontal(|ui| {
-                    ui.heading("Patients / Studies");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
-                            self.refresh_from_backend();
-                        }
-                        if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
-                            for v in &mut self.tree_state.patients_open {
-                                *v = true;
+                } else if self.show_browser {
+                    if area_title_tab(ui, "Browser") {
+                        self.show_browser = false;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.heading("Patients / Studies");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
+                                self.refresh_from_backend();
                             }
-                            for row in &mut self.tree_state.studies_open {
-                                for v in row {
+                            if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
+                                for v in &mut self.tree_state.patients_open {
                                     *v = true;
                                 }
+                                for row in &mut self.tree_state.studies_open {
+                                    for v in row {
+                                        *v = true;
+                                    }
+                                }
                             }
-                        }
-                        if ui.small_button(" - ").on_hover_text("Collapse all").clicked() {
-                            for v in &mut self.tree_state.patients_open {
-                                *v = false;
+                            if ui
+                                .small_button(" - ")
+                                .on_hover_text("Collapse all")
+                                .clicked()
+                            {
+                                for v in &mut self.tree_state.patients_open {
+                                    *v = false;
+                                }
                             }
-                        }
+                        });
                     });
-                });
-                ui.separator();
+                    ui.separator();
 
-                if self.loading_patients {
-                    if let Some((processed, total, parsed)) = self.patients_load_progress {
-                        if total > 0 {
-                            let progress = processed as f32 / total as f32;
-                            ui.add(
+                    if self.loading_patients {
+                        if let Some((processed, total, parsed)) = self.patients_load_progress {
+                            if total > 0 {
+                                let progress = processed as f32 / total as f32;
+                                ui.add(
                                 egui::ProgressBar::new(progress)
                                     .text(format!(
                                         "Scanning files: {processed} / {total} (parsed: {parsed})"
                                     ))
                                     .animate(true),
                             );
+                            } else {
+                                show_loading_spinner(ui, "Querying patients…");
+                            }
                         } else {
                             show_loading_spinner(ui, "Querying patients…");
                         }
-                    } else {
-                        show_loading_spinner(ui, "Querying patients…");
+                        ui.ctx().request_repaint();
                     }
-                    ui.ctx().request_repaint();
-                }
-                let open_attribute_files: Vec<(String, String)> = self
-                    .instance_tabs
-                    .iter()
-                    .filter_map(|tab| {
-                        if let TabContent::Attribute {
-                            sop_uid,
-                            path,
-                            loading,
-                            ..
-                        } = &tab.content
-                        {
-                            if *loading || path.as_os_str().is_empty() {
-                                return None;
-                            }
-                            let file_name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            let label = if file_name.is_empty() {
-                                tab.label.clone()
+                    let open_attribute_files: Vec<(String, String)> = self
+                        .instance_tabs
+                        .iter()
+                        .filter_map(|tab| {
+                            if let TabContent::Attribute {
+                                sop_uid,
+                                path,
+                                loading,
+                                ..
+                            } = &tab.content
+                            {
+                                if *loading || path.as_os_str().is_empty() {
+                                    return None;
+                                }
+                                let file_name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned();
+                                let label = if file_name.is_empty() {
+                                    tab.label.clone()
+                                } else {
+                                    format!("{}: {}", tab.label, file_name)
+                                };
+                                Some((sop_uid.clone(), label))
                             } else {
-                                format!("{}: {}", tab.label, file_name)
-                            };
-                            Some((sop_uid.clone(), label))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let actions = tree_view::show_tree(
-                    ui,
-                    &self.patients,
-                    &mut self.tree_state,
-                    &mut self.selection,
-                    &open_attribute_files,
-                    &self.search_marks,
-                    &self.instance_refs,
-                    self.reference_backend.is_some(),
-                );
-                self.handle_tree_actions(actions, ui);
-            } else if self.show_viewer {
-                // Browser is off — viewer fills the full central panel.
-                if area_title_tab(ui, "Viewer") {
-                    self.show_viewer = false;
-                }
-                let actions = show_instance_tabs(
-                    &mut self.instance_tabs,
-                    &mut self.active_tab,
-                    self.tab_bar_position,
-                    ui,
-                );
-                self.handle_tab_actions(actions, ui.ctx());
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("All panels hidden. Use the View menu to show panels.")
-                            .italics()
-                            .color(Color32::GRAY),
+                                None
+                            }
+                        })
+                        .collect();
+                    let actions = tree_view::show_tree(
+                        ui,
+                        &self.patients,
+                        &mut self.tree_state,
+                        &mut self.selection,
+                        &open_attribute_files,
+                        &self.search_marks,
+                        &self.instance_refs,
+                        self.reference_backend.is_some(),
                     );
-                });
-            }
-        });
+                    self.handle_tree_actions(actions, ui);
+                } else if self.show_viewer {
+                    // Browser is off — viewer fills the full central panel.
+                    if area_title_tab(ui, "Viewer") {
+                        self.show_viewer = false;
+                    }
+                    let actions = show_instance_tabs(
+                        &mut self.instance_tabs,
+                        &mut self.active_tab,
+                        self.tab_bar_position,
+                        ui,
+                    );
+                    self.handle_tab_actions(actions, ui.ctx());
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("All panels hidden. Use the View menu to show panels.")
+                                .italics()
+                                .color(Color32::GRAY),
+                        );
+                    });
+                }
+            });
 
         // Trans-Move dialog — show after panel actions so a tab-menu request can
         // open the dialog in the same frame.
@@ -816,4 +864,3 @@ impl eframe::App for DicomBrowserApp {
         }
     }
 }
-

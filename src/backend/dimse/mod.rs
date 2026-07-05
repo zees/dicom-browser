@@ -9,23 +9,23 @@ mod cstore;
 mod echo;
 mod pdu;
 
-use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::AtomicU16;
-use dicom_core::{DataElement, Tag, VR};
 use dicom_core::value::PrimitiveValue;
+use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::error;
+use std::sync::atomic::AtomicU16;
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery, is_rtstruct, is_rtplan, is_rtdose, is_image_modality,
+    StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
+use assoc::aet_implied_port;
 use attr::{collect_attributes, get_str};
 use cmove::{SharedCmoveScp, run_shared_cmove_scp};
 use pdu::STUDY_ROOT_FIND;
-use assoc::aet_implied_port;
 
 pub use echo::echo;
 
@@ -71,10 +71,12 @@ impl DimseBackend {
         let slots = config.max_associations.max(1);
         let default_aet = config.calling_ae_title.clone();
         let move_aet = config.move_aet.clone().unwrap_or(default_aet);
-        let move_port = config.move_port
+        let move_port = config
+            .move_port
             .unwrap_or_else(|| aet_implied_port(&move_aet).unwrap_or(11112));
 
-        let (cmove_scp, cmove_stop_tx) = if matches!(config.retrieve_method, RetrieveMethod::CMove) {
+        let (cmove_scp, cmove_stop_tx) = if matches!(config.retrieve_method, RetrieveMethod::CMove)
+        {
             match std::net::TcpListener::bind(format!("0.0.0.0:{move_port}")) {
                 Ok(listener) => {
                     listener.set_nonblocking(true).ok();
@@ -119,7 +121,9 @@ impl DimseBackend {
             available = cvar.wait(available).unwrap();
         }
         *available -= 1;
-        AssocPermit { sem: Arc::clone(&self.assoc_sem) }
+        AssocPermit {
+            sem: Arc::clone(&self.assoc_sem),
+        }
     }
 }
 
@@ -299,7 +303,7 @@ impl DicomBackend for DimseBackend {
         if is_image_modality(modality) {
             elems.extend([
                 DataElement::new(tags::IMAGE_POSITION_PATIENT, VR::DS, ""),
-                DataElement::new(tags::ROWS,    VR::US, PrimitiveValue::Empty),
+                DataElement::new(tags::ROWS, VR::US, PrimitiveValue::Empty),
                 DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::Empty),
             ]);
         }
@@ -346,10 +350,14 @@ impl DicomBackend for DimseBackend {
     ) -> Result<(), BackendError> {
         match self.config.retrieve_method {
             RetrieveMethod::CGet => match self.config.retrieve_mode {
-                RetrieveMode::SeriesGet =>
-                    self.do_cget_series(study_instance_uid, series_instance_uid, on_instance),
-                RetrieveMode::ParallelInstanceGet =>
-                    self.do_cget_parallel_instances(study_instance_uid, series_instance_uid, on_instance),
+                RetrieveMode::SeriesGet => {
+                    self.do_cget_series(study_instance_uid, series_instance_uid, on_instance)
+                }
+                RetrieveMode::ParallelInstanceGet => self.do_cget_parallel_instances(
+                    study_instance_uid,
+                    series_instance_uid,
+                    on_instance,
+                ),
             },
             RetrieveMethod::CMove => {
                 self.do_cmove_series(study_instance_uid, series_instance_uid, on_instance)

@@ -1,5 +1,5 @@
-use log::warn;
 use dicom_object::open_file as dicom_open_file;
+use log::warn;
 
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::sr_viewer::SrViewer;
@@ -45,9 +45,9 @@ impl DicomBrowserApp {
             .unwrap_or_default();
         let specialized_view = SpecializedViewAction::for_instance(&modality, &sop_class_uid);
 
-        if let Some(idx) = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
-        }) {
+        if let Some(idx) = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid),
+        ) {
             self.active_tab = idx;
             self.show_viewer = true;
             self.show_structure_view = false;
@@ -60,7 +60,11 @@ impl DicomBrowserApp {
             None => viewer.open_file(&path),
         }
         self.instance_tabs.push(ViewerTab {
-            label: if modality.is_empty() { "FS".to_owned() } else { modality.clone() },
+            label: if modality.is_empty() {
+                "FS".to_owned()
+            } else {
+                modality.clone()
+            },
             content: TabContent::Attribute {
                 sop_uid: sop_uid.clone(),
                 path: path.clone(),
@@ -139,9 +143,9 @@ impl DicomBrowserApp {
         sop_uid: String,
         path: std::path::PathBuf,
     ) -> usize {
-        let already_open = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid)
-        });
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
+        );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
@@ -206,7 +210,11 @@ impl DicomBrowserApp {
         }
 
         if path.is_file() {
-            if path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+            if path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+            {
                 self.start_zip_extraction(path);
                 return;
             }
@@ -253,7 +261,8 @@ impl DicomBrowserApp {
             .filter_map(|file| file.path)
             .collect();
         if dropped_paths.is_empty() {
-            self.status = "Input ignored: dropped items did not contain local filesystem paths".to_owned();
+            self.status =
+                "Input ignored: dropped items did not contain local filesystem paths".to_owned();
             ctx.request_repaint();
             return;
         }
@@ -269,8 +278,8 @@ impl DicomBrowserApp {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        std::thread::spawn(move || {
-            match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
+        std::thread::spawn(
+            move || match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
                 Ok(guard) => {
                     let _ = tx.send(TaskResult::ZipExtracted {
                         temp_guard: std::sync::Arc::new(guard),
@@ -280,8 +289,8 @@ impl DicomBrowserApp {
                 Err(e) => {
                     let _ = tx.send(TaskResult::ZipExtractFailed { error: e });
                 }
-            }
-        });
+            },
+        );
     }
 
     pub(super) fn request_foreground(&self, ctx: &egui::Context) {
@@ -331,61 +340,81 @@ const HWND_TOPMOST: HwndInsertAfter = -1;
 const HWND_NOTOPMOST: HwndInsertAfter = -2;
 
 #[cfg(windows)]
-unsafe fn windows_raise_current_window() { unsafe {
-    let mut hwnd: Hwnd = 0;
-    let hwnd_ptr = &mut hwnd as *mut Hwnd;
-    EnumWindows(Some(enum_windows_proc), hwnd_ptr as Lparam);
-    if hwnd == 0 {
-        return;
-    }
+unsafe fn windows_raise_current_window() {
+    unsafe {
+        let mut hwnd: Hwnd = 0;
+        let hwnd_ptr = &mut hwnd as *mut Hwnd;
+        EnumWindows(Some(enum_windows_proc), hwnd_ptr as Lparam);
+        if hwnd == 0 {
+            return;
+        }
 
-    let foreground = GetForegroundWindow();
-    let current_thread = GetCurrentThreadId();
-    let mut foreground_thread = 0u32;
-    if foreground != 0 {
-        foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
-    }
+        let foreground = GetForegroundWindow();
+        let current_thread = GetCurrentThreadId();
+        let mut foreground_thread = 0u32;
+        if foreground != 0 {
+            foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+        }
 
-    if foreground_thread != 0 && foreground_thread != current_thread {
-        let _ = AttachThreadInput(foreground_thread, current_thread, 1);
-    }
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            let _ = AttachThreadInput(foreground_thread, current_thread, 1);
+        }
 
-    if IsIconic(hwnd) != 0 {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-    } else {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
 
-    let _ = BringWindowToTop(hwnd);
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = SetActiveWindow(hwnd);
-    let _ = SetFocus(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
 
-    if foreground_thread != 0 && foreground_thread != current_thread {
-        let _ = AttachThreadInput(foreground_thread, current_thread, 0);
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            let _ = AttachThreadInput(foreground_thread, current_thread, 0);
+        }
     }
-}}
+}
 
 #[cfg(windows)]
-unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool { unsafe {
-    if IsWindowVisible(hwnd) == 0 {
-        return 1;
-    }
+unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
 
-    let mut pid = 0u32;
-    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid != std::process::id() {
-        return 1;
-    }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != std::process::id() {
+            return 1;
+        }
 
-    let slot = lparam as *mut Hwnd;
-    if !slot.is_null() {
-        *slot = hwnd;
+        let slot = lparam as *mut Hwnd;
+        if !slot.is_null() {
+            *slot = hwnd;
+        }
+        0
     }
-    0
-}}
+}
 
 #[cfg(windows)]
 #[link(name = "user32")]

@@ -1,32 +1,33 @@
 //! C-MOVE SCU and SCP (shared persistent listener) implementation.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use super::BackendError;
+use super::DimseBackend;
+use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::attr::{find_pc_ts, get_str, get_u16};
+use super::pdu::decode_implicit_le;
+use super::pdu::{
+    CF_C_STORE_RQ, IMPLICIT_VR_LE, NO_DATASET, STORAGE_CLASSES, STUDY_ROOT_MOVE, build_cmove_rq,
+    build_cstore_rsp, encode_dataset, parse_as_dcm_object, parse_command_field_status,
+    split_command_data,
+};
+use crate::backend::{CMovePushCapable, CMovePushProgress, CMovePushScope};
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{error, info, warn};
-use super::DimseBackend;
-use super::BackendError;
-use crate::backend::{CMovePushCapable, CMovePushProgress, CMovePushScope};
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
-use super::pdu::{
-    build_cmove_rq, build_cstore_rsp, encode_dataset,
-    parse_as_dcm_object, parse_command_field_status, split_command_data,
-    CF_C_STORE_RQ, IMPLICIT_VR_LE, NO_DATASET, STORAGE_CLASSES, STUDY_ROOT_MOVE,
-};
-use super::pdu::decode_implicit_le;
-use super::attr::{find_pc_ts, get_str, get_u16};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Shared state for the persistent C-MOVE SCP listener.
 /// Maps `MoveOriginatorMessageID → result sender` so each concurrent
 /// `do_cmove` call receives only its own C-STORE sub-operations.
 pub(super) struct SharedCmoveScp {
-    pub(super) channels: Mutex<HashMap<u16, std::sync::mpsc::Sender<Result<DefaultDicomObject, String>>>>,
+    pub(super) channels:
+        Mutex<HashMap<u16, std::sync::mpsc::Sender<Result<DefaultDicomObject, String>>>>,
 }
 
 impl DimseBackend {
@@ -38,12 +39,9 @@ impl DimseBackend {
         sop_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
         let mut result: Option<DefaultDicomObject> = None;
-        self.do_cmove(
-            study_uid,
-            series_uid,
-            Some(sop_uid),
-            &mut |obj| { result.get_or_insert(obj); },
-        )?;
+        self.do_cmove(study_uid, series_uid, Some(sop_uid), &mut |obj| {
+            result.get_or_insert(obj);
+        })?;
         result.ok_or_else(|| BackendError("C-MOVE: no instance received".to_owned()))
     }
 
@@ -75,9 +73,11 @@ impl DimseBackend {
         // back to this specific call.
         let msg_id = self.move_msg_counter.fetch_add(1, Ordering::Relaxed);
 
-        let scp = self.cmove_scp.as_ref()
-            .ok_or_else(|| BackendError("C-MOVE SCP not available (port bind failed at startup)".to_owned()))?;
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<DefaultDicomObject, String>>();
+        let scp = self.cmove_scp.as_ref().ok_or_else(|| {
+            BackendError("C-MOVE SCP not available (port bind failed at startup)".to_owned())
+        })?;
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<Result<DefaultDicomObject, String>>();
         scp.channels.lock().unwrap().insert(msg_id, result_tx);
 
         // Run the SCU side inside a closure so we can always clean up the
@@ -101,7 +101,9 @@ impl DimseBackend {
                 .presentation_contexts()
                 .first()
                 .cloned()
-                .ok_or_else(|| BackendError("C-MOVE: no presentation context accepted".to_owned()))?;
+                .ok_or_else(|| {
+                    BackendError("C-MOVE: no presentation context accepted".to_owned())
+                })?;
 
             let level = if sop_uid.is_some() { "IMAGE" } else { "SERIES" };
             let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
@@ -142,8 +144,8 @@ impl DimseBackend {
                         if let Some((_, cmd_bytes)) = cmd_pdv {
                             let (_, status, _) = parse_command_field_status(&cmd_bytes)?;
                             match status {
-                                0x0000 => break 'recv,  // complete
-                                0xFF00 => {}            // pending, continue
+                                0x0000 => break 'recv, // complete
+                                0xFF00 => {}           // pending, continue
                                 s => {
                                     if s & 0xF000 != 0 {
                                         error!("C-MOVE error status: 0x{s:04X}");
@@ -189,7 +191,9 @@ impl DimseBackend {
         destination_aet: &str,
         on_progress: &mut dyn FnMut(CMovePushProgress),
     ) -> Result<(), BackendError> {
-        let msg_id = self.move_msg_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let msg_id = self
+            .move_msg_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _permit = self.acquire_assoc_permit();
 
         let mut assoc = establish_dimse_assoc(
@@ -208,7 +212,9 @@ impl DimseBackend {
             .presentation_contexts()
             .first()
             .cloned()
-            .ok_or_else(|| BackendError("C-MOVE Push: no presentation context accepted".to_owned()))?;
+            .ok_or_else(|| {
+                BackendError("C-MOVE Push: no presentation context accepted".to_owned())
+            })?;
 
         // Build identifier dataset based on scope.
         let level = if scope.sop_uid.is_some() {
@@ -223,10 +229,18 @@ impl DimseBackend {
             DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, scope.study_uid.as_str()),
         ];
         if let Some(series) = &scope.series_uid {
-            elems.push(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series.as_str()));
+            elems.push(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                series.as_str(),
+            ));
         }
         if let Some(sop) = &scope.sop_uid {
-            elems.push(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop.as_str()));
+            elems.push(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                sop.as_str(),
+            ));
         }
         let id_obj = InMemDicomObject::from_element_iter(elems);
         let id_bytes = encode_dataset(&id_obj, &move_pc.transfer_syntax)?;
@@ -251,7 +265,10 @@ impl DimseBackend {
             })
             .map_err(|e| BackendError(format!("C-MOVE Push: send RQ: {e}")))?;
 
-        info!("C-MOVE Push: sent RQ → {destination_aet} for study={}", scope.study_uid);
+        info!(
+            "C-MOVE Push: sent RQ → {destination_aet} for study={}",
+            scope.study_uid
+        );
 
         // Read C-MOVE-RSP PDUs until terminal status, emitting progress on each pending.
         let mut final_status = 0u16;
@@ -265,13 +282,16 @@ impl DimseBackend {
                         // Extract sub-operation counters from the command dataset.
                         let cmd_obj = match decode_implicit_le(&cmd_bytes) {
                             Ok(o) => o,
-                            Err(_) => { final_status = status; break 'recv; }
+                            Err(_) => {
+                                final_status = status;
+                                break 'recv;
+                            }
                         };
                         let progress = CMovePushProgress {
                             remaining: get_u16(&cmd_obj, tags::NUMBER_OF_REMAINING_SUBOPERATIONS),
                             completed: get_u16(&cmd_obj, tags::NUMBER_OF_COMPLETED_SUBOPERATIONS),
-                            failed:    get_u16(&cmd_obj, tags::NUMBER_OF_FAILED_SUBOPERATIONS),
-                            warning:   get_u16(&cmd_obj, tags::NUMBER_OF_WARNING_SUBOPERATIONS),
+                            failed: get_u16(&cmd_obj, tags::NUMBER_OF_FAILED_SUBOPERATIONS),
+                            warning: get_u16(&cmd_obj, tags::NUMBER_OF_WARNING_SUBOPERATIONS),
                             status,
                         };
 
@@ -314,7 +334,9 @@ impl DimseBackend {
             // Association closed before terminal RSP.
             Ok(())
         } else {
-            Err(BackendError(format!("C-MOVE Push failed: status 0x{final_status:04X}")))
+            Err(BackendError(format!(
+                "C-MOVE Push failed: status 0x{final_status:04X}"
+            )))
         }
     }
 }
@@ -339,7 +361,10 @@ fn collect_scp_data_pdus(
 ) -> Result<Vec<u8>, BackendError> {
     let mut all: Vec<u8> = initial;
     loop {
-        match assoc.receive().map_err(|e| BackendError(format!("SCP receive data PDU: {e}")))? {
+        match assoc
+            .receive()
+            .map_err(|e| BackendError(format!("SCP receive data PDU: {e}")))?
+        {
             Pdu::PData { data } => {
                 let mut done = false;
                 for pdv in data {
@@ -354,7 +379,11 @@ fn collect_scp_data_pdus(
                     return Ok(all);
                 }
             }
-            _ => return Err(BackendError("SCP: expected P-DATA for dataset fragment".to_owned())),
+            _ => {
+                return Err(BackendError(
+                    "SCP: expected P-DATA for dataset fragment".to_owned(),
+                ));
+            }
         }
     }
 }
@@ -408,10 +437,10 @@ fn handle_cmove_scp_connection(
     scp: Arc<SharedCmoveScp>,
 ) {
     let mut scp_opts = ServerAssociationOptions::new()
-            .ae_title(move_aet.as_str())
-            .accept_any()
-            .promiscuous(true)
-            .max_pdu_length(max_pdu);
+        .ae_title(move_aet.as_str())
+        .accept_any()
+        .promiscuous(true)
+        .max_pdu_length(max_pdu);
     for &sc in STORAGE_CLASSES {
         scp_opts = scp_opts.with_abstract_syntax(sc);
     }
@@ -445,14 +474,15 @@ fn handle_cmove_scp_connection(
                 }
 
                 let move_orig_msg_id = get_u16(&cmd_obj, Tag(0x0000, 0x1031));
-                let sop_class    = get_str(&cmd_obj, tags::AFFECTED_SOP_CLASS_UID);
+                let sop_class = get_str(&cmd_obj, tags::AFFECTED_SOP_CLASS_UID);
                 let sop_instance = get_str(&cmd_obj, tags::AFFECTED_SOP_INSTANCE_UID);
                 let store_msg_id = get_u16(&cmd_obj, tags::MESSAGE_ID);
                 let has_dataset = cmd_obj
                     .element(tags::COMMAND_DATA_SET_TYPE)
                     .ok()
                     .and_then(|e| e.value().to_int::<u16>().ok())
-                    .unwrap_or(NO_DATASET) != NO_DATASET;
+                    .unwrap_or(NO_DATASET)
+                    != NO_DATASET;
 
                 let store_data = match data_pdv {
                     Some((_, d, true)) => d,
@@ -487,8 +517,12 @@ fn handle_cmove_scp_connection(
                 // Clone the sender while holding the lock, then send without it.
                 let tx_opt = scp.channels.lock().unwrap().get(&move_orig_msg_id).cloned();
                 match tx_opt {
-                    Some(tx) => { let _ = tx.send(parsed); }
-                    None => warn!("[C-MOVE SCP] no channel for MoveOriginatorMessageID={move_orig_msg_id}"),
+                    Some(tx) => {
+                        let _ = tx.send(parsed);
+                    }
+                    None => warn!(
+                        "[C-MOVE SCP] no channel for MoveOriginatorMessageID={move_orig_msg_id}"
+                    ),
                 }
 
                 // Always respond success so the remote SCU continues.

@@ -3,7 +3,10 @@ use std::sync::mpsc;
 
 use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
-use crate::config::{Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod, RetrieveMode};
+use crate::config::{
+    Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod,
+    RetrieveMode,
+};
 
 // ---------------------------------------------------------------------------
 // Echo state
@@ -140,7 +143,10 @@ impl Default for EntryEditBuffer {
 
 impl EntryEditBuffer {
     fn from_connection(c: &Connection) -> Self {
-        let mut buf = Self { kind: ConnectionKind::from_connection(c), ..Self::default() };
+        let mut buf = Self {
+            kind: ConnectionKind::from_connection(c),
+            ..Self::default()
+        };
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         if let Connection::DicomWeb(d) = c {
@@ -186,9 +192,19 @@ impl EntryEditBuffer {
             if t.is_empty() { None } else { Some(t) }
         };
         match self.kind {
-            ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig { name, address, jwt_token }),
-            ConnectionKind::Fhir => Connection::Fhir(FhirConfig { name, address, jwt_token }),
-            ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig { name, address }),
+            ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig {
+                name,
+                address,
+                jwt_token,
+            }),
+            ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
+                name,
+                address,
+                jwt_token,
+            }),
+            ConnectionKind::FileSystem => {
+                Connection::FileSystem(FileSystemConfig { name, address })
+            }
             ConnectionKind::Dimse => Connection::Dimse(DimseConfig {
                 name,
                 address,
@@ -230,9 +246,7 @@ impl EntryEditBuffer {
         if self.address.trim().is_empty() {
             return false;
         }
-        if self.kind == ConnectionKind::Dimse
-            && self.retrieve_method == RetrieveMethod::CMove
-        {
+        if self.kind == ConnectionKind::Dimse && self.retrieve_method == RetrieveMethod::CMove {
             let port = self.move_port.trim();
             if port.is_empty() {
                 return self.aet_is_ret_format();
@@ -288,7 +302,12 @@ impl Default for ConnectionSettingsDialog {
 }
 
 impl ConnectionSettingsDialog {
-    pub fn show(&mut self, ctx: &egui::Context, entries: &mut Vec<Connection>, send_destinations: &mut Vec<crate::config::SendDestination>) -> bool {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        entries: &mut Vec<Connection>,
+        send_destinations: &mut Vec<crate::config::SendDestination>,
+    ) -> bool {
         // Drain completed echo results.
         while let Ok((idx, state)) = self.echo_rx.try_recv() {
             match state {
@@ -335,7 +354,12 @@ impl ConnectionSettingsDialog {
         changed || cert_changed
     }
 
-    fn show_contents(&mut self, ui: &mut Ui, entries: &mut Vec<Connection>, send_destinations: &mut Vec<crate::config::SendDestination>) -> bool {
+    fn show_contents(
+        &mut self,
+        ui: &mut Ui,
+        entries: &mut Vec<Connection>,
+        send_destinations: &mut Vec<crate::config::SendDestination>,
+    ) -> bool {
         let mut changed = false;
         let mut to_delete: Option<usize> = None;
         let mut to_edit: Option<usize> = None;
@@ -373,14 +397,17 @@ impl ConnectionSettingsDialog {
                                 // Echo result indicator + optional capabilities badge
                                 ui.horizontal(|ui| {
                                     match self.echo_states.get(&i) {
-                                        None => { ui.label(""); }
+                                        None => {
+                                            ui.label("");
+                                        }
                                         Some(EchoState::Running) => {
                                             ui.label(egui::RichText::new("⟳ …").weak());
                                         }
                                         Some(EchoState::Ok(msg)) => {
                                             ui.label(
-                                                egui::RichText::new(format!("✓ {msg}"))
-                                                    .color(egui::Color32::from_rgb(0x2e, 0x8b, 0x57)),
+                                                egui::RichText::new(format!("✓ {msg}")).color(
+                                                    egui::Color32::from_rgb(0x2e, 0x8b, 0x57),
+                                                ),
                                             )
                                             .on_hover_text(msg);
                                         }
@@ -411,29 +438,48 @@ impl ConnectionSettingsDialog {
                                                     caps.has_wado.then_some("WADO"),
                                                     caps.has_stow.then_some("STOW"),
                                                     caps.has_send.then_some("SEND"),
-                                                ].into_iter().flatten().collect();
+                                                ]
+                                                .into_iter()
+                                                .flatten()
+                                                .collect();
                                                 let tip = if services.is_empty() {
-                                                    format!("HTTP {} — no capabilities body", caps.status)
+                                                    format!(
+                                                        "HTTP {} — no capabilities body",
+                                                        caps.status
+                                                    )
                                                 } else {
-                                                    format!("HTTP {} — {}", caps.status, services.join(", "))
+                                                    format!(
+                                                        "HTTP {} — {}",
+                                                        caps.status,
+                                                        services.join(", ")
+                                                    )
                                                 };
-                                                ui.label(egui::RichText::new("📋")
-                                                    .color(egui::Color32::from_rgb(0x2e, 0x8b, 0x57)))
-                                                    .on_hover_text(tip);
+                                                ui.label(egui::RichText::new("📋").color(
+                                                    egui::Color32::from_rgb(0x2e, 0x8b, 0x57),
+                                                ))
+                                                .on_hover_text(tip);
                                             }
                                             Some(CapabilitiesState::Err(msg)) => {
-                                                ui.label(egui::RichText::new("📋")
-                                                    .color(egui::Color32::RED))
-                                                    .on_hover_text(msg.clone());
+                                                ui.label(
+                                                    egui::RichText::new("📋")
+                                                        .color(egui::Color32::RED),
+                                                )
+                                                .on_hover_text(msg.clone());
                                             }
                                             None => {}
                                         }
                                     }
                                 });
 
-                                if ui.small_button("🔔 Echo").clicked() { to_echo = Some(i); }
-                                if ui.small_button("✏ Edit").clicked() { to_edit = Some(i); }
-                                if ui.small_button("🗑 Delete").clicked() { to_delete = Some(i); }
+                                if ui.small_button("🔔 Echo").clicked() {
+                                    to_echo = Some(i);
+                                }
+                                if ui.small_button("✏ Edit").clicked() {
+                                    to_edit = Some(i);
+                                }
+                                if ui.small_button("🗑 Delete").clicked() {
+                                    to_delete = Some(i);
+                                }
                                 ui.end_row();
                             }
                         });
@@ -441,9 +487,10 @@ impl ConnectionSettingsDialog {
             });
 
         if let Some(i) = to_echo
-            && let Some(conn) = entries.get(i).cloned() {
-                self.spawn_echo(i, conn);
-            }
+            && let Some(conn) = entries.get(i).cloned()
+        {
+            self.spawn_echo(i, conn);
+        }
         if let Some(i) = to_delete {
             entries.remove(i);
             self.echo_states.remove(&i);
@@ -489,10 +536,26 @@ impl ConnectionSettingsDialog {
                     ComboBox::from_id_salt("conn_kind_combo")
                         .selected_text(self.buffer.kind.label())
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.buffer.kind, ConnectionKind::Dimse, "DIMSE");
-                            ui.selectable_value(&mut self.buffer.kind, ConnectionKind::DicomWeb, "DICOMWeb");
-                            ui.selectable_value(&mut self.buffer.kind, ConnectionKind::Fhir, "FHIR");
-                            ui.selectable_value(&mut self.buffer.kind, ConnectionKind::FileSystem, "File System");
+                            ui.selectable_value(
+                                &mut self.buffer.kind,
+                                ConnectionKind::Dimse,
+                                "DIMSE",
+                            );
+                            ui.selectable_value(
+                                &mut self.buffer.kind,
+                                ConnectionKind::DicomWeb,
+                                "DICOMWeb",
+                            );
+                            ui.selectable_value(
+                                &mut self.buffer.kind,
+                                ConnectionKind::Fhir,
+                                "FHIR",
+                            );
+                            ui.selectable_value(
+                                &mut self.buffer.kind,
+                                ConnectionKind::FileSystem,
+                                "File System",
+                            );
                         });
                     ui.end_row();
 
@@ -654,10 +717,13 @@ impl ConnectionSettingsDialog {
                     Some(CapabilitiesState::Running)
                 );
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(
-                        !is_running && self.buffer.is_valid() && self.edit_idx.is_some(),
-                        Button::new("📋 Query Capabilities"),
-                    ).clicked() {
+                    if ui
+                        .add_enabled(
+                            !is_running && self.buffer.is_valid() && self.edit_idx.is_some(),
+                            Button::new("📋 Query Capabilities"),
+                        )
+                        .clicked()
+                    {
                         to_capabilities = Some(self.edit_idx.unwrap());
                     }
                     if is_running {
@@ -717,7 +783,10 @@ impl ConnectionSettingsDialog {
                     .pick_file();
                 if let Some(path) = picked {
                     self.tls_message = match crate::backend::tls::import_pem_file(&path) {
-                        Ok(count) => Some(format!("Imported {count} certificate(s) from {}", path.display())),
+                        Ok(count) => Some(format!(
+                            "Imported {count} certificate(s) from {}",
+                            path.display()
+                        )),
                         Err(e) => Some(format!("Import failed: {e}")),
                     };
                 }
@@ -752,7 +821,9 @@ impl ConnectionSettingsDialog {
             let state = match result {
                 Ok(msg) => EchoState::Ok(msg),
                 Err(msg) => {
-                    if let Some(diagnostics) = crate::backend::tls::diagnose_connection_certificate(&conn, &msg) {
+                    if let Some(diagnostics) =
+                        crate::backend::tls::diagnose_connection_certificate(&conn, &msg)
+                    {
                         EchoState::CertPrompt {
                             connection: conn.clone(),
                             error: msg,
@@ -768,7 +839,8 @@ impl ConnectionSettingsDialog {
     }
 
     fn spawn_capabilities(&mut self, idx: usize, config: DicomWebConfig) {
-        self.capabilities_states.insert(idx, CapabilitiesState::Running);
+        self.capabilities_states
+            .insert(idx, CapabilitiesState::Running);
         let tx = self.capabilities_tx.clone();
         std::thread::spawn(move || {
             let state = match crate::backend::dicomweb::query_capabilities(&config) {
@@ -790,7 +862,9 @@ impl ConnectionSettingsDialog {
                         wado_mime_types: wado.map(|s| s.mime_types.clone()).unwrap_or_default(),
                         stow_mime_types: stow.map(|s| s.mime_types.clone()).unwrap_or_default(),
                         send_mime_types: send.map(|s| s.mime_types.clone()).unwrap_or_default(),
-                        query_parameters: qido.map(|s| s.query_parameters.clone()).unwrap_or_default(),
+                        query_parameters: qido
+                            .map(|s| s.query_parameters.clone())
+                            .unwrap_or_default(),
                     })
                 }
             };
@@ -799,22 +873,26 @@ impl ConnectionSettingsDialog {
     }
 
     fn show_capabilities_dialog(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.capabilities_dialog_idx else { return; };
+        let Some(idx) = self.capabilities_dialog_idx else {
+            return;
+        };
         let mut open = true;
         egui::Window::new("Server Capabilities")
             .open(&mut open)
             .resizable(true)
             .min_width(420.0)
-            .show(ctx, |ui| {
-                match self.capabilities_states.get(&idx) {
-                    None | Some(CapabilitiesState::Running) => {
-                        ui.label(egui::RichText::new("⟳ Querying…").weak());
-                    }
-                    Some(CapabilitiesState::Err(msg)) => {
-                        ui.colored_label(egui::Color32::RED, format!("✗ {msg}"));
-                    }
-                    Some(CapabilitiesState::Success(caps)) => {
-                        Grid::new("caps_dialog_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            .show(ctx, |ui| match self.capabilities_states.get(&idx) {
+                None | Some(CapabilitiesState::Running) => {
+                    ui.label(egui::RichText::new("⟳ Querying…").weak());
+                }
+                Some(CapabilitiesState::Err(msg)) => {
+                    ui.colored_label(egui::Color32::RED, format!("✗ {msg}"));
+                }
+                Some(CapabilitiesState::Success(caps)) => {
+                    Grid::new("caps_dialog_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
                             ui.label("HTTP status:");
                             ui.label(caps.status.to_string());
                             ui.end_row();
@@ -824,16 +902,32 @@ impl ConnectionSettingsDialog {
                                 ui.end_row();
                             }
                             ui.label("QIDO-RS:");
-                            ui.label(if caps.has_qido { "✓ advertised" } else { "— not advertised" });
+                            ui.label(if caps.has_qido {
+                                "✓ advertised"
+                            } else {
+                                "— not advertised"
+                            });
                             ui.end_row();
                             ui.label("WADO-RS:");
-                            ui.label(if caps.has_wado { "✓ advertised" } else { "— not advertised" });
+                            ui.label(if caps.has_wado {
+                                "✓ advertised"
+                            } else {
+                                "— not advertised"
+                            });
                             ui.end_row();
                             ui.label("STOW-RS:");
-                            ui.label(if caps.has_stow { "✓ advertised" } else { "— not advertised" });
+                            ui.label(if caps.has_stow {
+                                "✓ advertised"
+                            } else {
+                                "— not advertised"
+                            });
                             ui.end_row();
                             ui.label("SEND-RS:");
-                            ui.label(if caps.has_send { "✓ advertised" } else { "— not advertised" });
+                            ui.label(if caps.has_send {
+                                "✓ advertised"
+                            } else {
+                                "— not advertised"
+                            });
                             ui.end_row();
                             if !caps.send_mime_types.is_empty() {
                                 ui.label("SEND-RS MIME:");
@@ -856,18 +950,18 @@ impl ConnectionSettingsDialog {
                                 ui.end_row();
                             }
                         });
-                        if !caps.query_parameters.is_empty() {
-                            CollapsingHeader::new(format!(
-                                "QIDO-RS query parameters ({})", caps.query_parameters.len()
-                            ))
-                            .id_salt("caps_dialog_qido_params")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                for param in &caps.query_parameters {
-                                    ui.label(egui::RichText::new(param).monospace().small());
-                                }
-                            });
-                        }
+                    if !caps.query_parameters.is_empty() {
+                        CollapsingHeader::new(format!(
+                            "QIDO-RS query parameters ({})",
+                            caps.query_parameters.len()
+                        ))
+                        .id_salt("caps_dialog_qido_params")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for param in &caps.query_parameters {
+                                ui.label(egui::RichText::new(param).monospace().small());
+                            }
+                        });
                     }
                 }
             });
@@ -898,8 +992,14 @@ impl ConnectionSettingsDialog {
             },
         );
 
-        if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust) {
-            let result = crate::backend::tls::apply_cert_trust(prompt.connection.clone(), &prompt.diagnostics);
+        if matches!(
+            action,
+            crate::ui::tls_cert_dialog::TlsCertDialogAction::Trust
+        ) {
+            let result = crate::backend::tls::apply_cert_trust(
+                prompt.connection.clone(),
+                &prompt.diagnostics,
+            );
             let can_retry = result.can_proceed();
 
             let mut changed = false;
@@ -914,7 +1014,10 @@ impl ConnectionSettingsDialog {
             self.tls_message = Some(result.status_message("Retrying connection test..."));
             self.cert_prompt = None;
             changed
-        } else if matches!(action, crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel) {
+        } else if matches!(
+            action,
+            crate::ui::tls_cert_dialog::TlsCertDialogAction::Cancel
+        ) {
             self.cert_prompt = None;
             self.tls_message = Some("Certificate trust was cancelled".to_owned());
             false
@@ -928,16 +1031,21 @@ impl ConnectionSettingsDialog {
 // Send Destinations editor (free function, called from show_contents)
 // ---------------------------------------------------------------------------
 
-fn show_send_destinations(ui: &mut egui::Ui, destinations: &mut Vec<crate::config::SendDestination>) -> bool {
+fn show_send_destinations(
+    ui: &mut egui::Ui,
+    destinations: &mut Vec<crate::config::SendDestination>,
+) -> bool {
     use crate::config::SendDestination;
 
     let mut changed = false;
     let mut to_delete: Option<usize> = None;
 
     ui.label(
-        egui::RichText::new("Named destinations for Send push modes (DIMSE AETs and DICOMweb URLs).")
-            .small()
-            .color(egui::Color32::from_gray(160)),
+        egui::RichText::new(
+            "Named destinations for Send push modes (DIMSE AETs and DICOMweb URLs).",
+        )
+        .small()
+        .color(egui::Color32::from_gray(160)),
     );
     ui.add_space(4.0);
 
@@ -946,26 +1054,70 @@ fn show_send_destinations(ui: &mut egui::Ui, destinations: &mut Vec<crate::confi
         ui.horizontal(|ui| {
             match dest {
                 SendDestination::Dimse { ae_title, name } => {
-                    ui.label(egui::RichText::new("AET").small().monospace()
-                        .color(egui::Color32::from_rgb(0x18, 0x5f, 0xa5)));
-                    if ui.add(egui::TextEdit::singleline(ae_title).desired_width(120.0)
-                        .hint_text("AE Title")).changed() { changed = true; }
+                    ui.label(
+                        egui::RichText::new("AET")
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_rgb(0x18, 0x5f, 0xa5)),
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(ae_title)
+                                .desired_width(120.0)
+                                .hint_text("AE Title"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
                     let mut n = name.clone().unwrap_or_default();
-                    if ui.add(egui::TextEdit::singleline(&mut n).desired_width(120.0)
-                        .hint_text("optional name")).changed() {
-                        *name = if n.trim().is_empty() { None } else { Some(n.trim().to_owned()) };
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut n)
+                                .desired_width(120.0)
+                                .hint_text("optional name"),
+                        )
+                        .changed()
+                    {
+                        *name = if n.trim().is_empty() {
+                            None
+                        } else {
+                            Some(n.trim().to_owned())
+                        };
                         changed = true;
                     }
                 }
                 SendDestination::DicomWeb { url, name } => {
-                    ui.label(egui::RichText::new("URL").small().monospace()
-                        .color(egui::Color32::from_rgb(0x0f, 0x6e, 0x56)));
-                    if ui.add(egui::TextEdit::singleline(url).desired_width(200.0)
-                        .hint_text("http://...")).changed() { changed = true; }
+                    ui.label(
+                        egui::RichText::new("URL")
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_rgb(0x0f, 0x6e, 0x56)),
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(url)
+                                .desired_width(200.0)
+                                .hint_text("http://..."),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
                     let mut n = name.clone().unwrap_or_default();
-                    if ui.add(egui::TextEdit::singleline(&mut n).desired_width(120.0)
-                        .hint_text("optional name")).changed() {
-                        *name = if n.trim().is_empty() { None } else { Some(n.trim().to_owned()) };
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut n)
+                                .desired_width(120.0)
+                                .hint_text("optional name"),
+                        )
+                        .changed()
+                    {
+                        *name = if n.trim().is_empty() {
+                            None
+                        } else {
+                            Some(n.trim().to_owned())
+                        };
                         changed = true;
                     }
                 }
@@ -984,11 +1136,17 @@ fn show_send_destinations(ui: &mut egui::Ui, destinations: &mut Vec<crate::confi
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.small_button("+ AE Title").clicked() {
-            destinations.push(SendDestination::Dimse { name: None, ae_title: String::new() });
+            destinations.push(SendDestination::Dimse {
+                name: None,
+                ae_title: String::new(),
+            });
             changed = true;
         }
         if ui.small_button("+ DICOMweb URL").clicked() {
-            destinations.push(SendDestination::DicomWeb { name: None, url: "http://".to_owned() });
+            destinations.push(SendDestination::DicomWeb {
+                name: None,
+                url: "http://".to_owned(),
+            });
             changed = true;
         }
     });

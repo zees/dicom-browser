@@ -6,7 +6,7 @@
 
 #[inline]
 pub(super) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
@@ -21,15 +21,21 @@ pub(super) fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
 
 #[inline]
 pub(super) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 #[inline]
 pub(super) fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let n2 = dot3(v, v);
-    if n2 <= 1e-12 { return [0.0, 0.0, 0.0]; }
+    if n2 <= 1e-12 {
+        return [0.0, 0.0, 0.0];
+    }
     let inv = n2.sqrt().recip();
-    [v[0]*inv, v[1]*inv, v[2]*inv]
+    [v[0] * inv, v[1] * inv, v[2] * inv]
 }
 
 // ── Coordinate transforms ────────────────────────────────────────────────────
@@ -41,14 +47,16 @@ pub(super) fn normalize3(v: [f32; 3]) -> [f32; 3] {
 /// `spacing` — (dz, dy, dx) voxel spacing in mm
 #[inline]
 pub(super) fn voxel_to_patient(
-    iop:     [f32; 6],
-    origin:  [f32; 3],
+    iop: [f32; 6],
+    origin: [f32; 3],
     spacing: (f32, f32, f32),
-    vx: f32, vy: f32, vz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
 ) -> [f32; 3] {
     let col_dir = [iop[0], iop[1], iop[2]];
     let row_dir = [iop[3], iop[4], iop[5]];
-    let normal  = cross3(col_dir, row_dir);
+    let normal = cross3(col_dir, row_dir);
     let (dz, dy, dx) = spacing;
     [
         origin[0] + vx * dx * col_dir[0] + vy * dy * row_dir[0] + vz * dz * normal[0],
@@ -63,22 +71,26 @@ pub(super) fn voxel_to_patient(
 /// bounds-check — callers are responsible for that.
 #[inline]
 pub(super) fn patient_to_voxel_unclamped(
-    iop:     [f32; 6],
-    origin:  [f32; 3],
+    iop: [f32; 6],
+    origin: [f32; 3],
     spacing: (f32, f32, f32),
     patient: [f32; 3],
 ) -> Option<(f32, f32, f32)> {
     let (dz, dy, dx) = spacing;
-    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 { return None; }
+    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return None;
+    }
     let col_dir = [iop[0], iop[1], iop[2]];
     let row_dir = [iop[3], iop[4], iop[5]];
-    let normal  = cross3(col_dir, row_dir);
-    let off = [patient[0] - origin[0], patient[1] - origin[1], patient[2] - origin[2]];
+    let normal = cross3(col_dir, row_dir);
+    let off = [
+        patient[0] - origin[0],
+        patient[1] - origin[1],
+        patient[2] - origin[2],
+    ];
     Some((
         dot3(off, col_dir) / dx,
         dot3(off, row_dir) / dy,
-        dot3(off, normal)  / dz,
+        dot3(off, normal) / dz,
     ))
 }
-
-

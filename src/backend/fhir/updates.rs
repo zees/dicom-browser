@@ -6,7 +6,7 @@
 //! parsing live here so `ui` stays rendering-only. Egui-free.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use log::{error, info};
@@ -167,11 +167,7 @@ pub fn fetch_patient_blocking(
         Ok(r) => r,
         Err(e) => {
             let hint = https_mismatch_hint(&url, &e);
-            return PatientFetchState::Failed(format!(
-                "{}{}",
-                reqwest_error_chain(&e),
-                hint
-            ));
+            return PatientFetchState::Failed(format!("{}{}", reqwest_error_chain(&e), hint));
         }
     };
 
@@ -246,7 +242,11 @@ pub fn create_subscription(
 /// DELETE a subscription resource by its full URL.
 pub fn delete_subscription(url: &str, token: Option<&str>) -> Result<(), String> {
     let client = build_http_client(Duration::from_secs(10), token);
-    client.delete(url).send().map(|_| ()).map_err(|e| e.to_string())
+    client
+        .delete(url)
+        .send()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// GET a FHIR resource as JSON, returning a formatted error string on any
@@ -265,7 +265,8 @@ pub fn get_fhir_json(url: &str, token: Option<&str>) -> Result<Value, String> {
         let text = resp.text().unwrap_or_default();
         return Err(format!("HTTP {code} — {text}"));
     }
-    resp.json::<Value>().map_err(|e| format!("invalid JSON ({e})"))
+    resp.json::<Value>()
+        .map_err(|e| format!("invalid JSON ({e})"))
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +350,9 @@ fn make_summary(resource: Option<&Value>, resource_type: &str) -> String {
                 .and_then(|r| r.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            format!("{name} ({id})").trim_matches(|c| c == '(' || c == ')' || c == ' ').to_owned()
+            format!("{name} ({id})")
+                .trim_matches(|c| c == '(' || c == ')' || c == ' ')
+                .to_owned()
         }
         "ImagingStudy" => {
             let desc = resource

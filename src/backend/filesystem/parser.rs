@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use dicom_core::value::Value as DicomValue;
 use dicom_core::Tag;
+use dicom_core::value::Value as DicomValue;
 use dicom_object::{OpenFileOptions, file::ReadPreamble};
 
 use crate::backend::{
-    DicomAttribute, Instance, LoadState, Patient, Series, Study, StudyQuery,
-    is_rtstruct, is_rtplan, is_rtdose, is_rtimage, is_spatial_reg, is_image_modality,
+    DicomAttribute, Instance, LoadState, Patient, Series, Study, StudyQuery, is_image_modality,
+    is_rtdose, is_rtimage, is_rtplan, is_rtstruct, is_spatial_reg,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,30 +55,30 @@ pub(super) const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 pub(super) const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
 // Reference sequences (RT chain)
 const TAG_REF_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
-const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002);       // RTDOSE → RTPLAN
+const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002); // RTDOSE → RTPLAN
 const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 // RTSTRUCT → image references (nested 4 levels deep)
-const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);  // ReferencedFrameOfReferenceSequence
-const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);       // RTReferencedStudySequence
-const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);      // RTReferencedSeriesSequence
-const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);      // ContourImageSequence
+const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010); // ReferencedFrameOfReferenceSequence
+const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012); // RTReferencedStudySequence
+const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014); // RTReferencedSeriesSequence
+const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016); // ContourImageSequence
 // Generic image reference sequence
-const TAG_REF_IMAGE_SEQ: Tag = Tag(0x0008, 0x1140);          // ReferencedImageSequence
+const TAG_REF_IMAGE_SEQ: Tag = Tag(0x0008, 0x1140); // ReferencedImageSequence
 // General Reference Module
-const TAG_SOURCE_IMAGE_SEQ: Tag = Tag(0x0008, 0x2112);       // SourceImageSequence
+const TAG_SOURCE_IMAGE_SEQ: Tag = Tag(0x0008, 0x2112); // SourceImageSequence
 // Spatial Registration
-const TAG_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0308);       // RegistrationSequence
+const TAG_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0308); // RegistrationSequence
 // Common Instance Reference Module
-const TAG_STUDIES_OTHER_REF_SEQ: Tag = Tag(0x0008, 0x1200);  // StudiesContainingOtherReferencedInstancesSequence
-const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);         // ReferencedSeriesSequence
-const TAG_REF_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A);       // ReferencedInstanceSequence
+const TAG_STUDIES_OTHER_REF_SEQ: Tag = Tag(0x0008, 0x1200); // StudiesContainingOtherReferencedInstancesSequence
+const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115); // ReferencedSeriesSequence
+const TAG_REF_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A); // ReferencedInstanceSequence
 const TAG_STUDY_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000D); // StudyInstanceUID (within sequence items)
 const TAG_SERIES_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000E); // SeriesInstanceUID (within sequence items)
 // RTPLAN → RTIMAGE references (nested inside BeamSequence)
-const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);               // BeamSequence
+const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0); // BeamSequence
 const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
-const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042);      // ReferencedReferenceImageSequence
+const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042); // ReferencedReferenceImageSequence
 
 // ---------------------------------------------------------------------------
 // Internal record (maps 1:1 to a DB row)
@@ -181,12 +181,13 @@ fn get_str(obj: &dicom_object::DefaultDicomObject, tag: Tag) -> String {
 
 /// Extract all reference tuples from a flat top-level DICOM sequence.
 /// Study and series UIDs are left empty (not available in these sequences).
-fn extract_sequence_refs(
-    obj: &dicom_object::DefaultDicomObject,
-    seq_tag: Tag,
-) -> Vec<RefTuple> {
-    let Ok(elem) = obj.element(seq_tag) else { return Vec::new() };
-    let DicomValue::Sequence(seq) = elem.value() else { return Vec::new() };
+fn extract_sequence_refs(obj: &dicom_object::DefaultDicomObject, seq_tag: Tag) -> Vec<RefTuple> {
+    let Ok(elem) = obj.element(seq_tag) else {
+        return Vec::new();
+    };
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return Vec::new();
+    };
     seq.items()
         .iter()
         .filter_map(|item| {
@@ -206,7 +207,11 @@ fn extract_sequence_refs(
                     _ => None,
                 })
                 .unwrap_or_default();
-            if sop_uid.is_empty() { None } else { Some((sop_uid, class_uid, String::new(), String::new())) }
+            if sop_uid.is_empty() {
+                None
+            } else {
+                Some((sop_uid, class_uid, String::new(), String::new()))
+            }
         })
         .collect()
 }
@@ -234,50 +239,60 @@ fn extract_common_instance_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<R
 
     // 1. StudiesContainingOtherReferencedInstancesSequence (0008,1200)
     if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ)
-        && let DicomValue::Sequence(studies_seq) = studies_elem.value() {
-            for study_item in studies_seq.items() {
-                let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID_TAG);
-                if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ)
-                    && let DicomValue::Sequence(series_seq) = series_elem.value() {
-                        for series_item in series_seq.items() {
-                            let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
-                                && let DicomValue::Sequence(inst_seq) = inst_elem.value() {
-                                    for inst_item in inst_seq.items() {
-                                        let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
-                                        if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
-                                            continue;
-                                        }
-                                        let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
-                                        result.push((sop_uid, class_uid, study_uid.clone(), series_uid.clone()));
-                                    }
-                                }
-                        }
-                    }
-            }
-        }
-    if !result.is_empty() {
-        return result;
-    }
-
-    // 2. ReferencedSeriesSequence (0008,1115) at top level — no study UID available
-    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ)
-        && let DicomValue::Sequence(series_seq) = series_elem.value() {
-            for series_item in series_seq.items() {
-                let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
-                    && let DicomValue::Sequence(inst_seq) = inst_elem.value() {
+        && let DicomValue::Sequence(studies_seq) = studies_elem.value()
+    {
+        for study_item in studies_seq.items() {
+            let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID_TAG);
+            if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ)
+                && let DicomValue::Sequence(series_seq) = series_elem.value()
+            {
+                for series_item in series_seq.items() {
+                    let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
+                    if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                        && let DicomValue::Sequence(inst_seq) = inst_elem.value()
+                    {
                         for inst_item in inst_seq.items() {
                             let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
                             if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
                                 continue;
                             }
                             let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
-                            result.push((sop_uid, class_uid, String::new(), series_uid.clone()));
+                            result.push((
+                                sop_uid,
+                                class_uid,
+                                study_uid.clone(),
+                                series_uid.clone(),
+                            ));
                         }
                     }
+                }
             }
         }
+    }
+    if !result.is_empty() {
+        return result;
+    }
+
+    // 2. ReferencedSeriesSequence (0008,1115) at top level — no study UID available
+    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ)
+        && let DicomValue::Sequence(series_seq) = series_elem.value()
+    {
+        for series_item in series_seq.items() {
+            let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
+            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                && let DicomValue::Sequence(inst_seq) = inst_elem.value()
+            {
+                for inst_item in inst_seq.items() {
+                    let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
+                    if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                        continue;
+                    }
+                    let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
+                    result.push((sop_uid, class_uid, String::new(), series_uid.clone()));
+                }
+            }
+        }
+    }
     if !result.is_empty() {
         return result;
     }
@@ -294,12 +309,20 @@ fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<Re
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    let Ok(fof_elem) = obj.element(TAG_REF_FRAME_OF_REF_SEQ) else { return result };
-    let DicomValue::Sequence(fof_seq) = fof_elem.value() else { return result };
+    let Ok(fof_elem) = obj.element(TAG_REF_FRAME_OF_REF_SEQ) else {
+        return result;
+    };
+    let DicomValue::Sequence(fof_seq) = fof_elem.value() else {
+        return result;
+    };
 
     for fof_item in fof_seq.items() {
-        let Ok(study_elem) = fof_item.element(TAG_RT_REF_STUDY_SEQ) else { continue };
-        let DicomValue::Sequence(study_seq) = study_elem.value() else { continue };
+        let Ok(study_elem) = fof_item.element(TAG_RT_REF_STUDY_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(study_seq) = study_elem.value() else {
+            continue;
+        };
 
         for study_item in study_seq.items() {
             // In RTReferencedStudySequence, ReferencedSOPInstanceUID holds the Study Instance UID.
@@ -312,8 +335,12 @@ fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<Re
                 })
                 .unwrap_or_default();
 
-            let Ok(series_elem) = study_item.element(TAG_RT_REF_SERIES_SEQ) else { continue };
-            let DicomValue::Sequence(series_seq) = series_elem.value() else { continue };
+            let Ok(series_elem) = study_item.element(TAG_RT_REF_SERIES_SEQ) else {
+                continue;
+            };
+            let DicomValue::Sequence(series_seq) = series_elem.value() else {
+                continue;
+            };
 
             for series_item in series_seq.items() {
                 let series_uid = series_item
@@ -325,8 +352,12 @@ fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<Re
                     })
                     .unwrap_or_default();
 
-                let Ok(img_elem) = series_item.element(TAG_CONTOUR_IMAGE_SEQ) else { continue };
-                let DicomValue::Sequence(img_seq) = img_elem.value() else { continue };
+                let Ok(img_elem) = series_item.element(TAG_CONTOUR_IMAGE_SEQ) else {
+                    continue;
+                };
+                let DicomValue::Sequence(img_seq) = img_elem.value() else {
+                    continue;
+                };
 
                 for img_item in img_seq.items() {
                     let sop_uid = img_item
@@ -366,12 +397,20 @@ fn extract_rtplan_image_refs(
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    let Ok(beam_elem) = obj.element(TAG_BEAM_SEQ) else { return result };
-    let DicomValue::Sequence(beam_seq) = beam_elem.value() else { return result };
+    let Ok(beam_elem) = obj.element(TAG_BEAM_SEQ) else {
+        return result;
+    };
+    let DicomValue::Sequence(beam_seq) = beam_elem.value() else {
+        return result;
+    };
 
     for beam_item in beam_seq.items() {
-        let Ok(inner_elem) = beam_item.element(inner_seq_tag) else { continue };
-        let DicomValue::Sequence(inner_seq) = inner_elem.value() else { continue };
+        let Ok(inner_elem) = beam_item.element(inner_seq_tag) else {
+            continue;
+        };
+        let DicomValue::Sequence(inner_seq) = inner_elem.value() else {
+            continue;
+        };
 
         for ref_item in inner_seq.items() {
             let sop_uid = ref_item
@@ -406,12 +445,20 @@ fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTu
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    let Ok(reg_elem) = obj.element(TAG_REGISTRATION_SEQ) else { return result };
-    let DicomValue::Sequence(reg_seq) = reg_elem.value() else { return result };
+    let Ok(reg_elem) = obj.element(TAG_REGISTRATION_SEQ) else {
+        return result;
+    };
+    let DicomValue::Sequence(reg_seq) = reg_elem.value() else {
+        return result;
+    };
 
     for reg_item in reg_seq.items() {
-        let Ok(img_elem) = reg_item.element(TAG_REF_IMAGE_SEQ) else { continue };
-        let DicomValue::Sequence(img_seq) = img_elem.value() else { continue };
+        let Ok(img_elem) = reg_item.element(TAG_REF_IMAGE_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(img_seq) = img_elem.value() else {
+            continue;
+        };
 
         for ref_item in img_seq.items() {
             let sop_uid = ref_item
@@ -462,9 +509,17 @@ fn extract_general_or_common_refs(obj: &dicom_object::DefaultDicomObject) -> Vec
 
     // 2. General Reference Module — flat, no study/series context.
     //    Only add UIDs not already covered by the Common module above.
-    for seq_tag in &[TAG_REF_IMAGE_SEQ, TAG_REF_INSTANCE_SEQ, TAG_SOURCE_IMAGE_SEQ] {
-        let Ok(elem) = obj.element(*seq_tag) else { continue };
-        let DicomValue::Sequence(seq) = elem.value() else { continue };
+    for seq_tag in &[
+        TAG_REF_IMAGE_SEQ,
+        TAG_REF_INSTANCE_SEQ,
+        TAG_SOURCE_IMAGE_SEQ,
+    ] {
+        let Ok(elem) = obj.element(*seq_tag) else {
+            continue;
+        };
+        let DicomValue::Sequence(seq) = elem.value() else {
+            continue;
+        };
         for item in seq.items() {
             let sop_uid = item
                 .element(TAG_REF_SOP_INSTANCE_UID)
@@ -524,12 +579,16 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
     // RT Plan only: read through TreatmentSite (3010,0077), the farthest field we index.
     // RT Plan files do not carry large contour payloads so the extra read depth is acceptable.
     const TAG_STOP_DEFAULT: Tag = Tag(0x3006, 0x0011); // just past (3006,0010)
-    const TAG_STOP_RTPLAN:  Tag = Tag(0x3010, 0x0078); // just past TreatmentSite (3010,0077)
+    const TAG_STOP_RTPLAN: Tag = Tag(0x3010, 0x0078); // just past TreatmentSite (3010,0077)
 
     // Quick first-pass read: Modality is at (0008,0060); stop just past it.
     let stop_tag = {
         let peek = open_until(path, Tag(0x0008, 0x0061))?;
-        if is_rtplan(&get_str(&peek, TAG_MODALITY)) { TAG_STOP_RTPLAN } else { TAG_STOP_DEFAULT }
+        if is_rtplan(&get_str(&peek, TAG_MODALITY)) {
+            TAG_STOP_RTPLAN
+        } else {
+            TAG_STOP_DEFAULT
+        }
     };
 
     let obj = open_until(path, stop_tag)?;
@@ -583,60 +642,68 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
 
     if is_rtstruct(&record.modality) {
         references.push((
-            "(3006,0016)".into(), "ContourImageSequence".into(),
+            "(3006,0016)".into(),
+            "ContourImageSequence".into(),
             extract_rtstruct_image_refs(&obj),
         ));
     }
     if is_rtplan(&record.modality) {
         references.push((
-            "(300C,0060)".into(), "ReferencedStructureSetSequence".into(),
+            "(300C,0060)".into(),
+            "ReferencedStructureSetSequence".into(),
             extract_sequence_refs(&obj, TAG_REF_STRUCTURE_SET_SEQ),
         ));
         references.push((
-            "(300A,00CA)".into(), "PlannedVerificationImageSequence".into(),
+            "(300A,00CA)".into(),
+            "PlannedVerificationImageSequence".into(),
             extract_rtplan_image_refs(&obj, TAG_PLANNED_VERIF_IMAGE_SEQ),
         ));
         references.push((
-            "(300C,0042)".into(), "ReferencedReferenceImageSequence".into(),
+            "(300C,0042)".into(),
+            "ReferencedReferenceImageSequence".into(),
             extract_rtplan_image_refs(&obj, TAG_REF_REF_IMAGE_SEQ),
         ));
     }
     if is_rtdose(&record.modality) {
         references.push((
-            "(300C,0002)".into(), "ReferencedRTPlanSequence".into(),
+            "(300C,0002)".into(),
+            "ReferencedRTPlanSequence".into(),
             extract_sequence_refs(&obj, TAG_REF_RT_PLAN_SEQ),
         ));
         references.push((
-            "(300C,0060)".into(), "ReferencedStructureSetSequence".into(),
+            "(300C,0060)".into(),
+            "ReferencedStructureSetSequence".into(),
             extract_sequence_refs(&obj, TAG_REF_STRUCTURE_SET_SEQ),
         ));
         references.push((
-            "(0008,1140)".into(), "ReferencedImageSequence".into(),
+            "(0008,1140)".into(),
+            "ReferencedImageSequence".into(),
             extract_common_instance_refs(&obj),
         ));
     }
     if is_rtimage(&record.modality) {
         references.push((
-            "(300C,0002)".into(), "ReferencedRTPlanSequence".into(),
+            "(300C,0002)".into(),
+            "ReferencedRTPlanSequence".into(),
             extract_sequence_refs(&obj, TAG_REF_RT_PLAN_SEQ),
         ));
     }
     if is_spatial_reg(&record.modality) {
         references.push((
-            "(0008,1140)".into(), "ReferencedImageSequence".into(),
+            "(0008,1140)".into(),
+            "ReferencedImageSequence".into(),
             extract_spatial_reg_refs(&obj),
         ));
     }
-    let is_known = is_rtstruct(&record.modality) || is_rtplan(&record.modality)
-        || is_rtdose(&record.modality) || is_rtimage(&record.modality)
+    let is_known = is_rtstruct(&record.modality)
+        || is_rtplan(&record.modality)
+        || is_rtdose(&record.modality)
+        || is_rtimage(&record.modality)
         || is_spatial_reg(&record.modality);
     if !is_known {
         let refs = extract_general_or_common_refs(&obj);
         if !refs.is_empty() {
-            references.push((
-                "(0008,1140)".into(), "ReferencedImageSequence".into(),
-                refs,
-            ));
+            references.push(("(0008,1140)".into(), "ReferencedImageSequence".into(), refs));
         }
     }
 
@@ -647,44 +714,51 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
 // Build instance attributes from a record
 // ---------------------------------------------------------------------------
 
-pub(super) fn instance_attributes_from_record(rec: &InstanceRecord, modality: &str) -> Vec<DicomAttribute> {
+pub(super) fn instance_attributes_from_record(
+    rec: &InstanceRecord,
+    modality: &str,
+) -> Vec<DicomAttribute> {
     let mut attrs = vec![
         DicomAttribute::new("(0008,0018)", "SOPInstanceUID", &rec.sop_instance_uid),
-        DicomAttribute::new("(0008,0016)", "SOPClassUID",    &rec.sop_class_uid),
+        DicomAttribute::new("(0008,0016)", "SOPClassUID", &rec.sop_class_uid),
         DicomAttribute::new("(0020,0013)", "InstanceNumber", &rec.instance_number),
     ];
     if is_rtstruct(modality) {
         attrs.extend([
             DicomAttribute::new("(3006,0002)", "StructureSetLabel", &rec.structure_set_label),
-            DicomAttribute::new("(3006,0004)", "StructureSetName",  &rec.structure_set_name),
-            DicomAttribute::new("(3006,0008)", "StructureSetDate",  &rec.structure_set_date),
-            DicomAttribute::new("(3006,0009)", "StructureSetTime",  &rec.structure_set_time),
+            DicomAttribute::new("(3006,0004)", "StructureSetName", &rec.structure_set_name),
+            DicomAttribute::new("(3006,0008)", "StructureSetDate", &rec.structure_set_date),
+            DicomAttribute::new("(3006,0009)", "StructureSetTime", &rec.structure_set_time),
         ]);
     }
     if is_rtplan(modality) {
         attrs.extend([
-            DicomAttribute::new("(300A,0002)", "RTPlanLabel",       &rec.rt_plan_label),
-            DicomAttribute::new("(300A,0003)", "RTPlanName",        &rec.rt_plan_name),
+            DicomAttribute::new("(300A,0002)", "RTPlanLabel", &rec.rt_plan_label),
+            DicomAttribute::new("(300A,0003)", "RTPlanName", &rec.rt_plan_name),
             DicomAttribute::new("(300A,0004)", "RTPlanDescription", &rec.rt_plan_description),
-            DicomAttribute::new("(300A,0006)", "RTPlanDate",        &rec.rt_plan_date),
-            DicomAttribute::new("(300A,0007)", "RTPlanTime",        &rec.rt_plan_time),
-            DicomAttribute::new("(300A,000A)", "PlanIntent",        &rec.plan_intent),
-            DicomAttribute::new("(3010,0077)", "TreatmentSite",     &rec.treatment_site),
+            DicomAttribute::new("(300A,0006)", "RTPlanDate", &rec.rt_plan_date),
+            DicomAttribute::new("(300A,0007)", "RTPlanTime", &rec.rt_plan_time),
+            DicomAttribute::new("(300A,000A)", "PlanIntent", &rec.plan_intent),
+            DicomAttribute::new("(3010,0077)", "TreatmentSite", &rec.treatment_site),
         ]);
     }
     if is_rtdose(modality) {
         attrs.extend([
-            DicomAttribute::new("(0008,0023)", "ContentDate",       &rec.content_date),
-            DicomAttribute::new("(0008,0033)", "ContentTime",       &rec.content_time),
-            DicomAttribute::new("(3004,0004)", "DoseType",          &rec.dose_type),
-            DicomAttribute::new("(3004,0006)", "DoseComment",       &rec.dose_comment),
+            DicomAttribute::new("(0008,0023)", "ContentDate", &rec.content_date),
+            DicomAttribute::new("(0008,0033)", "ContentTime", &rec.content_time),
+            DicomAttribute::new("(3004,0004)", "DoseType", &rec.dose_type),
+            DicomAttribute::new("(3004,0006)", "DoseComment", &rec.dose_comment),
             DicomAttribute::new("(3004,000A)", "DoseSummationType", &rec.dose_summation_type),
         ]);
     }
     if is_image_modality(modality) {
         attrs.extend([
-            DicomAttribute::new("(0020,0032)", "ImagePositionPatient", &rec.image_position_patient),
-            DicomAttribute::new("(0028,0010)", "Rows",    &rec.rows),
+            DicomAttribute::new(
+                "(0020,0032)",
+                "ImagePositionPatient",
+                &rec.image_position_patient,
+            ),
+            DicomAttribute::new("(0028,0010)", "Rows", &rec.rows),
             DicomAttribute::new("(0028,0011)", "Columns", &rec.columns),
         ]);
     }
@@ -712,7 +786,11 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
                     attributes: vec![
                         DicomAttribute::new("(0010,0010)", "PatientName", &rec.patient_name),
                         DicomAttribute::new("(0010,0020)", "PatientID", &rec.patient_id),
-                        DicomAttribute::new("(0010,0030)", "PatientBirthDate", &rec.patient_birth_date),
+                        DicomAttribute::new(
+                            "(0010,0030)",
+                            "PatientBirthDate",
+                            &rec.patient_birth_date,
+                        ),
                         DicomAttribute::new("(0010,0040)", "PatientSex", &rec.patient_sex),
                     ],
                 };
@@ -730,10 +808,22 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
                     accession_number: rec.accession_number.clone(),
                     series: Vec::new(),
                     attributes: vec![
-                        DicomAttribute::new("(0020,000D)", "StudyInstanceUID", &rec.study_instance_uid),
+                        DicomAttribute::new(
+                            "(0020,000D)",
+                            "StudyInstanceUID",
+                            &rec.study_instance_uid,
+                        ),
                         DicomAttribute::new("(0008,0020)", "StudyDate", &rec.study_date),
-                        DicomAttribute::new("(0008,1030)", "StudyDescription", &rec.study_description),
-                        DicomAttribute::new("(0008,0050)", "AccessionNumber", &rec.accession_number),
+                        DicomAttribute::new(
+                            "(0008,1030)",
+                            "StudyDescription",
+                            &rec.study_description,
+                        ),
+                        DicomAttribute::new(
+                            "(0008,0050)",
+                            "AccessionNumber",
+                            &rec.accession_number,
+                        ),
                     ],
                     load_state: LoadState::NotLoaded,
                 });
@@ -757,10 +847,18 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
                 series_time: rec.content_time.clone(),
                 instances: Vec::new(),
                 attributes: vec![
-                    DicomAttribute::new("(0020,000E)", "SeriesInstanceUID", &rec.series_instance_uid),
+                    DicomAttribute::new(
+                        "(0020,000E)",
+                        "SeriesInstanceUID",
+                        &rec.series_instance_uid,
+                    ),
                     DicomAttribute::new("(0020,0011)", "SeriesNumber", &rec.series_number),
                     DicomAttribute::new("(0008,0060)", "Modality", &rec.modality),
-                    DicomAttribute::new("(0008,103E)", "SeriesDescription", &rec.series_description),
+                    DicomAttribute::new(
+                        "(0008,103E)",
+                        "SeriesDescription",
+                        &rec.series_description,
+                    ),
                 ],
                 load_state: LoadState::NotLoaded,
             });
@@ -784,33 +882,49 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
 
 pub(super) fn record_matches_query(rec: &InstanceRecord, query: &StudyQuery) -> bool {
     if let Some(pn) = &query.patient_name
-        && !pn.is_empty() && !matches_wildcard(pn, &rec.patient_name) {
-            return false;
-        }
+        && !pn.is_empty()
+        && !matches_wildcard(pn, &rec.patient_name)
+    {
+        return false;
+    }
     if let Some(pid) = &query.patient_id
-        && !pid.is_empty() && !matches_wildcard(pid, &rec.patient_id) {
-            return false;
-        }
+        && !pid.is_empty()
+        && !matches_wildcard(pid, &rec.patient_id)
+    {
+        return false;
+    }
     if let Some(modality) = &query.modality
-        && !modality.is_empty() && !rec.modality.eq_ignore_ascii_case(modality) {
-            return false;
-        }
+        && !modality.is_empty()
+        && !rec.modality.eq_ignore_ascii_case(modality)
+    {
+        return false;
+    }
     if let Some(acc) = &query.accession_number
-        && !acc.is_empty() && !matches_wildcard(acc, &rec.accession_number) {
-            return false;
-        }
+        && !acc.is_empty()
+        && !matches_wildcard(acc, &rec.accession_number)
+    {
+        return false;
+    }
     if let Some(desc) = &query.study_description
-        && !desc.is_empty() && !matches_wildcard(desc, &rec.study_description) {
-            return false;
-        }
+        && !desc.is_empty()
+        && !matches_wildcard(desc, &rec.study_description)
+    {
+        return false;
+    }
     if let Some(from) = &query.date_from
-        && !from.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() < from.as_str() {
-            return false;
-        }
+        && !from.is_empty()
+        && !rec.study_date.is_empty()
+        && rec.study_date.as_str() < from.as_str()
+    {
+        return false;
+    }
     if let Some(to) = &query.date_to
-        && !to.is_empty() && !rec.study_date.is_empty() && rec.study_date.as_str() > to.as_str() {
-            return false;
-        }
+        && !to.is_empty()
+        && !rec.study_date.is_empty()
+        && rec.study_date.as_str() > to.as_str()
+    {
+        return false;
+    }
     true
 }
 
@@ -830,8 +944,7 @@ fn wildcard_match_inner(p: &[char], v: &[char]) -> bool {
     match (p.first(), v.first()) {
         (None, None) => true,
         (Some('*'), _) => {
-            wildcard_match_inner(&p[1..], v)
-                || (!v.is_empty() && wildcard_match_inner(p, &v[1..]))
+            wildcard_match_inner(&p[1..], v) || (!v.is_empty() && wildcard_match_inner(p, &v[1..]))
         }
         (Some('?'), Some(_)) => wildcard_match_inner(&p[1..], &v[1..]),
         (Some(pc), Some(vc)) if pc == vc => wildcard_match_inner(&p[1..], &v[1..]),

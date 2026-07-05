@@ -2,9 +2,13 @@ use egui::{RichText, Sense, Ui, Vec2};
 
 use super::super::MprViewer;
 use super::super::types::PaneDirtyFlags;
-use super::{TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED};
+use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
-pub(super) fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirty: &mut PaneDirtyFlags) {
+pub(super) fn render_roi_table_compact(
+    viewer: &mut MprViewer,
+    ui: &mut Ui,
+    dirty: &mut PaneDirtyFlags,
+) {
     if viewer.structures.is_empty() {
         ui.label(
             RichText::new("No ROIs loaded.")
@@ -51,7 +55,11 @@ pub(super) fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirt
                 name: roi.name.clone(),
                 type_str: roi.interpreted_type.clone(),
                 visible: roi.visible,
-                dvh_sel: viewer.structure_dvh_selected.get(i).copied().unwrap_or(false),
+                dvh_sel: viewer
+                    .structure_dvh_selected
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false),
                 vol_text,
             }
         })
@@ -65,8 +73,7 @@ pub(super) fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirt
         let id = ui.make_persistent_id(("roi_compact", i));
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
                 ui.painter().rect_filled(rect, 2.0, snap.color);
                 ui.label(RichText::new(&snap.name).small().color(TEXT_PRIMARY));
                 if !snap.type_str.is_empty() {
@@ -83,17 +90,12 @@ pub(super) fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirt
                         vis_changes[i] = Some(v);
                     }
                     let mut d = snap.dvh_sel;
-                    if ui
-                        .checkbox(&mut d, RichText::new("DVH").small())
-                        .changed()
-                    {
+                    if ui.checkbox(&mut d, RichText::new("DVH").small()).changed() {
                         dvh_changes[i] = Some(d);
                     }
                 });
                 if !snap.vol_text.is_empty() {
-                    ui.label(
-                        RichText::new(&snap.vol_text).small().color(TEXT_MUTED),
-                    );
+                    ui.label(RichText::new(&snap.vol_text).small().color(TEXT_MUTED));
                 }
             });
     }
@@ -111,9 +113,10 @@ pub(super) fn render_roi_table_compact(viewer: &mut MprViewer, ui: &mut Ui, dirt
     }
     for (i, change) in dvh_changes.into_iter().enumerate() {
         if let Some(v) = change
-            && let Some(sel) = viewer.structure_dvh_selected.get_mut(i) {
-                *sel = v;
-            }
+            && let Some(sel) = viewer.structure_dvh_selected.get_mut(i)
+        {
+            *sel = v;
+        }
     }
     if any_vis {
         viewer.request_structure_cache_rebuild();
@@ -129,12 +132,18 @@ pub(super) fn render_roi_table(
     dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.structures.is_empty() {
-        ui.label(RichText::new("No ROIs loaded.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No ROIs loaded.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     }
 
     if viewer.structure_dvh_selected.len() != viewer.structures.len() {
-        viewer.structure_dvh_selected
+        viewer
+            .structure_dvh_selected
             .resize(viewer.structures.len(), false);
     }
 
@@ -179,14 +188,26 @@ pub(super) fn render_roi_table(
                 } else {
                     roi.interpreted_type.clone()
                 };
-                if viewer.structure_deferred_large.get(i).copied().unwrap_or(false) && !roi.visible {
+                if viewer
+                    .structure_deferred_large
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false)
+                    && !roi.visible
+                {
                     type_text.push_str(" [deferred]");
                 }
                 ui.label(RichText::new(type_text).small().color(TEXT_MUTED));
 
                 let vol_text = match viewer.structure_volume_mm3.get(i).and_then(|v| *v) {
                     Some(v) => format!("{:.2}", v / 1000.0),
-                    None if viewer.structure_deferred_large.get(i).copied().unwrap_or(false) && !roi.visible => {
+                    None if viewer
+                        .structure_deferred_large
+                        .get(i)
+                        .copied()
+                        .unwrap_or(false)
+                        && !roi.visible =>
+                    {
                         "deferred".to_owned()
                     }
                     None => "-".to_owned(),
@@ -213,7 +234,11 @@ pub(super) fn render_roi_table(
         } else {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.0));
-                ui.label(RichText::new("Preparing contour cache…").small().color(TEXT_SECONDARY));
+                ui.label(
+                    RichText::new("Preparing contour cache…")
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
             });
         }
     }

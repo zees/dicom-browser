@@ -12,7 +12,12 @@ pub(super) fn render_dose_wash(
     dirty: &mut PaneDirtyFlags,
 ) {
     let Some(ov) = viewer.overlays.iter_mut().find(|overlay| overlay.visible) else {
-        ui.label(RichText::new("No visible dose overlay.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No visible dose overlay.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
 
@@ -24,19 +29,26 @@ pub(super) fn render_dose_wash(
         .spacing([6.0, 2.0])
         .striped(true)
         .show(ui, |ui| {
-            ui.label(RichText::new("Dose (Gy)").small().color(super::TEXT_SECONDARY));
+            ui.label(
+                RichText::new("Dose (Gy)")
+                    .small()
+                    .color(super::TEXT_SECONDARY),
+            );
             ui.label(RichText::new("Colour").small().color(super::TEXT_SECONDARY));
             ui.end_row();
 
             for stop in ov.dose_stops.iter_mut().rev() {
                 ui.scope(|ui| {
                     ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                    if ui.add(
-                        egui::DragValue::new(&mut stop.dose_gy)
-                            .speed(0.1)
-                            .suffix(" Gy")
-                            .range(0.0..=max_gy),
-                    ).changed() {
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut stop.dose_gy)
+                                .speed(0.1)
+                                .suffix(" Gy")
+                                .range(0.0..=max_gy),
+                        )
+                        .changed()
+                    {
                         changed = true;
                     }
                 });
@@ -44,7 +56,9 @@ pub(super) fn render_dose_wash(
                     ui,
                     &mut stop.color,
                     egui::color_picker::Alpha::Opaque,
-                ).changed() {
+                )
+                .changed()
+                {
                     changed = true;
                 }
                 ui.end_row();

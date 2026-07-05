@@ -6,9 +6,9 @@ pub mod config;
 pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
 mod logging;
+pub mod model;
 mod single_instance;
 mod ui;
-pub mod model;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
@@ -21,8 +21,14 @@ fn configure_fonts(ctx: &egui::Context) {
     let candidates = [
         ("emoji", "C:/Windows/Fonts/seguiemj.ttf"),
         ("symbol", "C:/Windows/Fonts/seguisym.ttf"),
-        ("noto_emoji", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
-        ("noto_symbols", "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+        (
+            "noto_emoji",
+            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        ),
+        (
+            "noto_symbols",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        ),
         ("apple_emoji", "/System/Library/Fonts/Apple Color Emoji.ttc"),
     ];
 
@@ -49,14 +55,12 @@ fn main() -> eframe::Result<()> {
     let startup_single_file = (args.len() == 1)
         .then_some(args.first().cloned().unwrap_or_default())
         .filter(|p| Path::new(p).is_file());
-    let startup_diff_files = if args.len() == 2
-        && Path::new(&args[0]).is_file()
-        && Path::new(&args[1]).is_file()
-    {
-        Some((args[0].clone(), args[1].clone()))
-    } else {
-        None
-    };
+    let startup_diff_files =
+        if args.len() == 2 && Path::new(&args[0]).is_file() && Path::new(&args[1]).is_file() {
+            Some((args[0].clone(), args[1].clone()))
+        } else {
+            None
+        };
     let startup_input = if startup_single_file.is_none() && startup_diff_files.is_none() {
         args.first().cloned()
     } else {
@@ -138,13 +142,7 @@ fn main() -> eframe::Result<()> {
                 )))
             } else if let Some((left, right)) = startup_diff_files.as_ref() {
                 let mut app = app::DicomBrowserApp::new_with_options(
-                    cc,
-                    false,
-                    false,
-                    ipc_rx,
-                    None,
-                    None,
-                    true,
+                    cc, false, false, ipc_rx, None, None, true,
                 );
                 app.open_startup_local_diff_files(left.clone().into(), right.clone().into());
                 Ok(Box::new(app))

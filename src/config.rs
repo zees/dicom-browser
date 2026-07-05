@@ -6,29 +6,29 @@ use std::path::PathBuf;
 // ---------------------------------------------------------------------------
 
 pub static MANUFACTURER_ROOT_UIDS: &[(&str, &str)] = &[
-    ("medPhoton",                          "1.2.826.0.1.3680043.2.940"),
-    ("pydicom",                            "1.2.826.0.1.3680043.8.498"),
-    ("Medical Connections",               "1.2.826.0.1.3680043"),
-    ("Toshiba Medical Systems",           "1.2.392.200036.9116"),
-    ("Siemens (DIN)",                     "1.2.276.0.76.3.1.8"),
-    ("CMS (Elekta)",                      "2.16.840.1.114337"),
-    ("ViewRay",                           "2.16.840.1.114493"),
-    ("OFFIS",                             "1.2.276.0.7230010"),
-    ("Helax (Elekta)",                    "1.3.6.1.4.1.2452"),
-    ("RaySearch",                         "1.2.752.243.1.1"),
-    ("Accuray",                           "1.2.840.114358"),
-    ("Hologic",                           "1.2.840.113681"),
-    ("Elekta",                            "1.2.840.113854"),
-    ("Merge",                             "1.2.840.113669"),
-    ("GE",                                "1.2.840.113619"),
-    ("JIRA",                              "1.2.392.200036"),
-    ("Agfa",                              "1.2.124.113532"),
-    ("Siemens (ECMA)",                    "1.3.12.2.1107"),
-    ("Philips",                           "1.3.46.670589"),
-    ("DICOM Standard",                    "1.2.840.10008"),
-    ("Brainlab",                          "1.2.276.0.20"),
-    ("Varian",                            "1.2.246.352"),
-    ("dcm4che",                           "1.2.40.0.13"),
+    ("medPhoton", "1.2.826.0.1.3680043.2.940"),
+    ("pydicom", "1.2.826.0.1.3680043.8.498"),
+    ("Medical Connections", "1.2.826.0.1.3680043"),
+    ("Toshiba Medical Systems", "1.2.392.200036.9116"),
+    ("Siemens (DIN)", "1.2.276.0.76.3.1.8"),
+    ("CMS (Elekta)", "2.16.840.1.114337"),
+    ("ViewRay", "2.16.840.1.114493"),
+    ("OFFIS", "1.2.276.0.7230010"),
+    ("Helax (Elekta)", "1.3.6.1.4.1.2452"),
+    ("RaySearch", "1.2.752.243.1.1"),
+    ("Accuray", "1.2.840.114358"),
+    ("Hologic", "1.2.840.113681"),
+    ("Elekta", "1.2.840.113854"),
+    ("Merge", "1.2.840.113669"),
+    ("GE", "1.2.840.113619"),
+    ("JIRA", "1.2.392.200036"),
+    ("Agfa", "1.2.124.113532"),
+    ("Siemens (ECMA)", "1.3.12.2.1107"),
+    ("Philips", "1.3.46.670589"),
+    ("DICOM Standard", "1.2.840.10008"),
+    ("Brainlab", "1.2.276.0.20"),
+    ("Varian", "1.2.246.352"),
+    ("dcm4che", "1.2.40.0.13"),
     ("Universal Unique Identifier (UUID)", "2.25"),
 ];
 
@@ -51,9 +51,9 @@ pub fn resolve_uid_manufacturer(uid: &str) -> Option<&'static str> {
 ///
 /// Returns `None` when none of the lookups match.
 pub fn resolve_uid_label(uid: &str) -> Option<String> {
-    use dicom_transfer_syntax_registry::{TransferSyntaxIndex as _, TransferSyntaxRegistry};
-    use dicom_dictionary_std::StandardSopClassDictionary;
     use dicom_core::dictionary::UidDictionary as _;
+    use dicom_dictionary_std::StandardSopClassDictionary;
+    use dicom_transfer_syntax_registry::{TransferSyntaxIndex as _, TransferSyntaxRegistry};
 
     // 1. Transfer syntax registry
     if let Some(ts) = TransferSyntaxRegistry.get(uid) {
@@ -112,8 +112,8 @@ impl LogLevel {
     pub fn label(self) -> &'static str {
         match self {
             LogLevel::Error => "Error",
-            LogLevel::Warn  => "Warn",
-            LogLevel::Info  => "Info",
+            LogLevel::Warn => "Warn",
+            LogLevel::Info => "Info",
             LogLevel::Debug => "Debug",
             LogLevel::Trace => "Trace",
         }
@@ -122,8 +122,8 @@ impl LogLevel {
     pub fn to_level_filter(self) -> log::LevelFilter {
         match self {
             LogLevel::Error => log::LevelFilter::Error,
-            LogLevel::Warn  => log::LevelFilter::Warn,
-            LogLevel::Info  => log::LevelFilter::Info,
+            LogLevel::Warn => log::LevelFilter::Warn,
+            LogLevel::Info => log::LevelFilter::Info,
             LogLevel::Debug => log::LevelFilter::Debug,
             LogLevel::Trace => log::LevelFilter::Trace,
         }
@@ -142,7 +142,7 @@ pub enum ImageInterpolation {
 impl ImageInterpolation {
     pub fn label(self) -> &'static str {
         match self {
-            ImageInterpolation::Linear  => "Linear",
+            ImageInterpolation::Linear => "Linear",
             ImageInterpolation::Nearest => "Nearest (no interpolation)",
         }
     }
@@ -165,7 +165,7 @@ impl ContourDisplay {
     pub fn label(self) -> &'static str {
         match self {
             ContourDisplay::Smoothed => "Smoothed (mesh)",
-            ContourDisplay::Raw      => "Raw (no smoothing)",
+            ContourDisplay::Raw => "Raw (no smoothing)",
         }
     }
 }
@@ -199,7 +199,7 @@ impl TabBarPosition {
     pub fn label(self) -> &'static str {
         match self {
             TabBarPosition::Left => "Left of the views (stacked)",
-            TabBarPosition::Top  => "On top of the views (horizontal)",
+            TabBarPosition::Top => "On top of the views (horizontal)",
         }
     }
 }
@@ -222,7 +222,6 @@ impl IsoSurfaceSmoothing {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -256,13 +255,21 @@ pub struct DicomWebConfig {
 
 impl DicomWebConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        Self { name: None, address: address.into(), jwt_token: None }
+        Self {
+            name: None,
+            address: address.into(),
+            jwt_token: None,
+        }
     }
 }
 
 impl DicomConnection for DicomWebConfig {
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
-    fn address(&self) -> &str { &self.address }
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -286,13 +293,21 @@ pub struct FhirConfig {
 
 impl FhirConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        Self { name: None, address: address.into(), jwt_token: None }
+        Self {
+            name: None,
+            address: address.into(),
+            jwt_token: None,
+        }
     }
 }
 
 impl DicomConnection for FhirConfig {
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
-    fn address(&self) -> &str { &self.address }
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -308,13 +323,20 @@ pub struct FileSystemConfig {
 
 impl FileSystemConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        Self { name: None, address: address.into() }
+        Self {
+            name: None,
+            address: address.into(),
+        }
     }
 }
 
 impl DicomConnection for FileSystemConfig {
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
-    fn address(&self) -> &str { &self.address }
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -362,13 +384,22 @@ pub struct DimseConfig {
 
 impl DimseConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        Self { address: address.into(), ..Self::default() }
+        Self {
+            address: address.into(),
+            ..Self::default()
+        }
     }
 
-    fn default_max_associations() -> usize { 10 }
+    fn default_max_associations() -> usize {
+        10
+    }
 
     pub fn effective_transfer_pdu_length(&self) -> u32 {
-        if self.transfer_pdu_length > 0 { self.transfer_pdu_length } else { self.max_pdu_length }
+        if self.transfer_pdu_length > 0 {
+            self.transfer_pdu_length
+        } else {
+            self.max_pdu_length
+        }
     }
 }
 
@@ -395,8 +426,12 @@ impl Default for DimseConfig {
 }
 
 impl DicomConnection for DimseConfig {
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
-    fn address(&self) -> &str { &self.address }
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -489,13 +524,13 @@ impl SendDestination {
             SendDestination::Dimse { name, ae_title } => {
                 match name.as_deref().filter(|n| !n.is_empty()) {
                     Some(n) => format!("{n} ({ae_title})"),
-                    None    => ae_title.clone(),
+                    None => ae_title.clone(),
                 }
             }
             SendDestination::DicomWeb { name, url } => {
                 match name.as_deref().filter(|n| !n.is_empty()) {
                     Some(n) => format!("{n} ({url})"),
-                    None    => url.clone(),
+                    None => url.clone(),
                 }
             }
         }
@@ -503,14 +538,14 @@ impl SendDestination {
 
     pub fn address(&self) -> &str {
         match self {
-            SendDestination::Dimse   { ae_title, .. } => ae_title,
-            SendDestination::DicomWeb { url, .. }      => url,
+            SendDestination::Dimse { ae_title, .. } => ae_title,
+            SendDestination::DicomWeb { url, .. } => url,
         }
     }
 
     pub fn name_mut(&mut self) -> &mut Option<String> {
         match self {
-            SendDestination::Dimse   { name, .. } => name,
+            SendDestination::Dimse { name, .. } => name,
             SendDestination::DicomWeb { name, .. } => name,
         }
     }
@@ -520,8 +555,7 @@ impl SendDestination {
 // Top-level Config (connection history → connections.toml)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub connections: Vec<Connection>,
@@ -611,7 +645,9 @@ pub struct AppSettings {
     pub tab_bar_position: TabBarPosition,
 }
 
-fn default_show_bone_surface() -> bool { true }
+fn default_show_bone_surface() -> bool {
+    true
+}
 
 impl Default for AppSettings {
     fn default() -> Self {

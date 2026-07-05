@@ -1,14 +1,14 @@
 //! Constants, command-set building, dataset encode/decode, and PDU helpers.
 
-use std::io::Cursor;
+use super::BackendError;
+use super::assoc::DimseClientAssociation;
 use dicom_core::{Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::TransferSyntaxIndex;
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
-use super::BackendError;
-use super::assoc::DimseClientAssociation;
+use std::io::Cursor;
 
 // ── SOP class UIDs ───────────────────────────────────────────────────────────
 
@@ -60,7 +60,11 @@ pub(super) const NO_DATASET: u16 = 0x0101;
 
 pub(super) fn build_cfind_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
     build_command(&[
-        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
+        (
+            tags::AFFECTED_SOP_CLASS_UID,
+            VR::UI,
+            encode_ui(sop_class_uid),
+        ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_FIND_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
         (tags::PRIORITY, VR::US, encode_u16(0x0000)),
@@ -70,7 +74,11 @@ pub(super) fn build_cfind_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
 
 pub(super) fn build_cget_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
     build_command(&[
-        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
+        (
+            tags::AFFECTED_SOP_CLASS_UID,
+            VR::UI,
+            encode_ui(sop_class_uid),
+        ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_GET_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
         (tags::PRIORITY, VR::US, encode_u16(0x0000)),
@@ -78,11 +86,19 @@ pub(super) fn build_cget_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
     ])
 }
 
-pub(super) fn build_cmove_rq(sop_class_uid: &str, move_destination: &str, message_id: u16) -> Vec<u8> {
+pub(super) fn build_cmove_rq(
+    sop_class_uid: &str,
+    move_destination: &str,
+    message_id: u16,
+) -> Vec<u8> {
     // Elements must be in ascending tag order (DICOM PS3.7).
     // (0000,0002) (0000,0100) (0000,0110) (0000,0600) (0000,0700) (0000,0800)
     build_command(&[
-        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
+        (
+            tags::AFFECTED_SOP_CLASS_UID,
+            VR::UI,
+            encode_ui(sop_class_uid),
+        ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_MOVE_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
         (tags::MOVE_DESTINATION, VR::AE, encode_ae(move_destination)),
@@ -91,13 +107,25 @@ pub(super) fn build_cmove_rq(sop_class_uid: &str, move_destination: &str, messag
     ])
 }
 
-pub(super) fn build_cstore_rq(sop_class_uid: &str, sop_instance_uid: &str, message_id: u16) -> Vec<u8> {
+pub(super) fn build_cstore_rq(
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+    message_id: u16,
+) -> Vec<u8> {
     build_command(&[
-        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
+        (
+            tags::AFFECTED_SOP_CLASS_UID,
+            VR::UI,
+            encode_ui(sop_class_uid),
+        ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_STORE_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
         (tags::PRIORITY, VR::US, encode_u16(0x0000)),
-        (tags::AFFECTED_SOP_INSTANCE_UID, VR::UI, encode_ui(sop_instance_uid)),
+        (
+            tags::AFFECTED_SOP_INSTANCE_UID,
+            VR::UI,
+            encode_ui(sop_instance_uid),
+        ),
         (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(0x0001)), // has dataset
     ])
 }
@@ -109,7 +137,11 @@ pub(super) fn build_cstore_rsp(
     message_id: u16,
 ) -> Vec<u8> {
     build_command(&[
-        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(sop_class_uid)),
+        (
+            tags::AFFECTED_SOP_CLASS_UID,
+            VR::UI,
+            encode_ui(sop_class_uid),
+        ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_STORE_RSP)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
         (
@@ -172,7 +204,11 @@ pub(super) fn encode_ui(uid: &str) -> Vec<u8> {
 pub(super) fn encode_ae(ae: &str) -> Vec<u8> {
     // AE padding is space (0x20); trim to 16 chars per DICOM standard.
     let trimmed = ae.trim();
-    let truncated = if trimmed.len() > 16 { &trimmed[..16] } else { trimmed };
+    let truncated = if trimmed.len() > 16 {
+        &trimmed[..16]
+    } else {
+        trimmed
+    };
     let bytes = truncated.as_bytes();
     if bytes.len() % 2 == 0 {
         bytes.to_vec()
@@ -185,7 +221,10 @@ pub(super) fn encode_ae(ae: &str) -> Vec<u8> {
 
 // ── Dataset encode / decode ──────────────────────────────────────────────────
 
-pub(super) fn encode_dataset(obj: &InMemDicomObject, ts_uid: &str) -> Result<Vec<u8>, BackendError> {
+pub(super) fn encode_dataset(
+    obj: &InMemDicomObject,
+    ts_uid: &str,
+) -> Result<Vec<u8>, BackendError> {
     let ts = TransferSyntaxRegistry
         .get(ts_uid)
         .ok_or_else(|| BackendError(format!("Unknown transfer syntax: {ts_uid}")))?;
@@ -246,7 +285,9 @@ pub(super) fn split_command_data(pdvs: Vec<PDataValue>) -> PDataParts {
     for pdv in pdvs {
         match pdv.value_type {
             PDataValueType::Command => cmd = Some((pdv.presentation_context_id, pdv.data)),
-            PDataValueType::Data => dat = Some((pdv.presentation_context_id, pdv.data, pdv.is_last)),
+            PDataValueType::Data => {
+                dat = Some((pdv.presentation_context_id, pdv.data, pdv.is_last))
+            }
         }
     }
     (cmd, dat)
@@ -278,7 +319,11 @@ pub(super) fn collect_data_pdus(
                     return Ok(all);
                 }
             }
-            _ => return Err(BackendError("Expected P-DATA for dataset fragment".to_owned())),
+            _ => {
+                return Err(BackendError(
+                    "Expected P-DATA for dataset fragment".to_owned(),
+                ));
+            }
         }
     }
 }

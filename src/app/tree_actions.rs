@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use crate::backend::{self, LoadState};
+use crate::app::TempDirGuard;
 use crate::backend::references::RefsLoadState;
+use crate::backend::{self, LoadState};
 use crate::model::{RtBundlePhase, RtBundleState};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::create_zip_tab::{CreateZipTab, ZipMsg};
-use crate::app::TempDirGuard;
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
 use crate::ui::sr_viewer::SrViewer;
 use crate::ui::structure_view::StructureViewContent;
@@ -131,14 +131,7 @@ impl DicomBrowserApp {
                     let ctx = ui.ctx().clone();
                     let backend = Arc::clone(self.backend.as_ref().unwrap());
                     std::thread::spawn(move || {
-                        decode_series_frames(
-                            backend,
-                            study_uid,
-                            series_uid,
-                            tab_idx,
-                            tx,
-                            ctx,
-                        );
+                        decode_series_frames(backend, study_uid, series_uid, tab_idx, tx, ctx);
                     });
                 }
                 TreeAction::LoadSeries(pi, si) => {
@@ -158,11 +151,7 @@ impl DicomBrowserApp {
                         let tx_item = tx.clone();
                         let ctx_item = ctx.clone();
                         let result = backend.query_series_stream(&uid, &mut |series| {
-                            let _ = tx_item.send(TaskResult::SeriesStreamItem {
-                                pi,
-                                si,
-                                series,
-                            });
+                            let _ = tx_item.send(TaskResult::SeriesStreamItem { pi, si, series });
                             ctx_item.request_repaint();
                         });
                         let _ = tx.send(TaskResult::SeriesStreamDone { pi, si, result });
@@ -180,14 +169,21 @@ impl DicomBrowserApp {
                     self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
                     let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
                     let series_uid = self.patients[pi].studies[si].series[ri]
-                        .series_instance_uid.clone();
+                        .series_instance_uid
+                        .clone();
                     let modality = self.patients[pi].studies[si].series[ri].modality.clone();
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
                     let backend = Arc::clone(self.backend.as_ref().unwrap());
                     std::thread::spawn(move || {
                         let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                        let _ = tx.send(TaskResult::InstancesLoaded { pi, si, ri, search_gen: None, result });
+                        let _ = tx.send(TaskResult::InstancesLoaded {
+                            pi,
+                            si,
+                            ri,
+                            search_gen: None,
+                            result,
+                        });
                         ctx.request_repaint();
                     });
                 }
@@ -206,11 +202,16 @@ impl DicomBrowserApp {
                             self.status = "No active backend to move from.".to_owned();
                             continue;
                         };
-                        let first_addr = self.address_bar.history.first()
+                        let first_addr = self
+                            .address_bar
+                            .history
+                            .first()
                             .map(|c| c.address().to_owned());
                         self.trans_move_dialog.open_for(
                             spec,
-                            crate::backend::trans_move::TransMoveSource::Backend(Arc::clone(backend)),
+                            crate::backend::trans_move::TransMoveSource::Backend(Arc::clone(
+                                backend,
+                            )),
                             first_addr.as_deref(),
                         );
                     } else {
@@ -221,15 +222,16 @@ impl DicomBrowserApp {
                     let Some(ref_backend) = self.reference_backend.as_ref() else {
                         continue;
                     };
-                    let sop_uid = self.patients[pi].studies[si].series[ri]
-                        .instances[ii].sop_instance_uid.clone();
+                    let sop_uid = self.patients[pi].studies[si].series[ri].instances[ii]
+                        .sop_instance_uid
+                        .clone();
                     // Skip if already loading or loaded.
                     if let Some(cached) = self.instance_refs.get(&sop_uid)
                         && (cached.load_state == RefsLoadState::Loading
                             || cached.load_state == RefsLoadState::Loaded)
-                        {
-                            continue;
-                        }
+                    {
+                        continue;
+                    }
                     self.instance_refs
                         .entry(sop_uid.clone())
                         .or_default()
@@ -238,11 +240,9 @@ impl DicomBrowserApp {
                     let ctx = ui.ctx().clone();
                     let backend = Arc::clone(ref_backend);
                     std::thread::spawn(move || {
-                        let result = backend.references_from(&sop_uid)
-                            .and_then(|from| {
-                                backend.references_to(&sop_uid)
-                                    .map(|to| (from, to))
-                            });
+                        let result = backend
+                            .references_from(&sop_uid)
+                            .and_then(|from| backend.references_to(&sop_uid).map(|to| (from, to)));
                         let _ = tx.send(TaskResult::ReferencesLoaded { sop_uid, result });
                         ctx.request_repaint();
                     });
@@ -255,9 +255,9 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient  = &self.patients[pi];
-                    let study    = &patient.studies[si];
-                    let series   = &study.series[ri];
+                    let patient = &self.patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
                     let instance = &series.instances[ii];
                     let (study_uid, series_uid, sop_uid, sop_class_uid) = (
                         study.study_instance_uid.clone(),
@@ -266,11 +266,17 @@ impl DicomBrowserApp {
                         instance.sop_class_uid.clone(),
                     );
                     let backend = Arc::clone(self.backend.as_ref().unwrap());
-                    let tx  = self.task_tx.clone();
+                    let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         super::rtplan_worker::load_rtplan_for_mlc_dialog(
-                            backend, study_uid, series_uid, sop_uid, sop_class_uid, tx, ctx,
+                            backend,
+                            study_uid,
+                            series_uid,
+                            sop_uid,
+                            sop_class_uid,
+                            tx,
+                            ctx,
                         );
                     });
                     self.status = "Loading MLC leaves…".to_owned();
@@ -280,9 +286,9 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient  = &self.patients[pi];
-                    let study    = &patient.studies[si];
-                    let series   = &study.series[ri];
+                    let patient = &self.patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
                     let instance = &series.instances[ii];
                     let (study_uid, series_uid, sop_uid, sop_class_uid) = (
                         study.study_instance_uid.clone(),
@@ -290,7 +296,13 @@ impl DicomBrowserApp {
                         instance.sop_instance_uid.clone(),
                         instance.sop_class_uid.clone(),
                     );
-                    self.open_dose_ref_viewer(ui.ctx(), study_uid, series_uid, sop_uid, sop_class_uid);
+                    self.open_dose_ref_viewer(
+                        ui.ctx(),
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
+                    );
                     self.status = "Loading dose references…".to_owned();
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
@@ -299,8 +311,8 @@ impl DicomBrowserApp {
                         continue;
                     }
                     let patient = &self.patients[pi];
-                    let study   = &patient.studies[si];
-                    let series  = &study.series[ri];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
                     let instance = &series.instances[ii];
                     let (study_uid, series_uid, sop_uid, sop_class_uid) = (
                         study.study_instance_uid.clone(),
@@ -308,7 +320,15 @@ impl DicomBrowserApp {
                         instance.sop_instance_uid.clone(),
                         instance.sop_class_uid.clone(),
                     );
-                    self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, true);
+                    self.open_rtstruct_viewer(
+                        ui,
+                        pi,
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
+                        true,
+                    );
                 }
                 TreeAction::ViewRtStructureSetFromBundle {
                     pi,
@@ -330,7 +350,15 @@ impl DicomBrowserApp {
                         sop_class_uid: sop_class_uid.clone(),
                     };
                     let ss_sop = sop_uid.clone();
-                    let tab_idx = self.open_rtstruct_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid, false);
+                    let tab_idx = self.open_rtstruct_viewer(
+                        ui,
+                        pi,
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
+                        false,
+                    );
                     self.set_loaded_instances(tab_idx, vec![inst]);
                     self.set_rt_bundle_display_info(tab_idx, None, None, Some(&ss_sop));
                 }
@@ -349,10 +377,15 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) =
-                        (rtstruct_study_uid, rtstruct_series_uid, rtstruct_sop_uid, rtstruct_sop_class_uid)
-                    else {
-                        self.status = "RT Plan BEV requires a linked RT Structure Set with image data.".to_owned();
+                    let (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) = (
+                        rtstruct_study_uid,
+                        rtstruct_series_uid,
+                        rtstruct_sop_uid,
+                        rtstruct_sop_class_uid,
+                    ) else {
+                        self.status =
+                            "RT Plan BEV requires a linked RT Structure Set with image data."
+                                .to_owned();
                         continue;
                     };
 
@@ -375,15 +408,8 @@ impl DicomBrowserApp {
                         },
                     ];
                     let plan_sop = sop_uid.clone();
-                    let tab_idx = self.open_rtstruct_viewer(
-                        ui,
-                        pi,
-                        ss_study,
-                        ss_series,
-                        ss_sop,
-                        ss_cls,
-                        false,
-                    );
+                    let tab_idx = self
+                        .open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls, false);
                     self.spawn_rtplan_load(
                         ui,
                         study_uid,
@@ -414,7 +440,12 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    match (rtstruct_study_uid, rtstruct_series_uid, rtstruct_sop_uid, rtstruct_sop_class_uid) {
+                    match (
+                        rtstruct_study_uid,
+                        rtstruct_series_uid,
+                        rtstruct_sop_uid,
+                        rtstruct_sop_class_uid,
+                    ) {
                         (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) => {
                             // Build loaded instance list before moving the UIDs into closures.
                             let mut instances = vec![
@@ -460,18 +491,32 @@ impl DicomBrowserApp {
                                 ui, pi, ss_study, ss_series, ss_sop, ss_cls, false,
                             );
                             // Thread 2: dose overlay — starts in parallel with thread 1.
-                            let tx      = self.task_tx.clone();
-                            let ctx     = ui.ctx().clone();
+                            let tx = self.task_tx.clone();
+                            let ctx = ui.ctx().clone();
                             let backend = Arc::clone(self.backend.as_ref().unwrap());
                             std::thread::spawn(move || {
                                 load_dose_overlay(
-                                    backend, study_uid, series_uid, sop_uid, sop_class_uid,
-                                    tab_idx, tx, ctx,
+                                    backend,
+                                    study_uid,
+                                    series_uid,
+                                    sop_uid,
+                                    sop_class_uid,
+                                    tab_idx,
+                                    tx,
+                                    ctx,
                                 );
                             });
-                            if let (Some(plan_study), Some(plan_series), Some(plan_sop), Some(plan_cls)) =
-                                (rtplan_study_uid, rtplan_series_uid, rtplan_sop_uid, rtplan_sop_class_uid)
-                            {
+                            if let (
+                                Some(plan_study),
+                                Some(plan_series),
+                                Some(plan_sop),
+                                Some(plan_cls),
+                            ) = (
+                                rtplan_study_uid,
+                                rtplan_series_uid,
+                                rtplan_sop_uid,
+                                rtplan_sop_class_uid,
+                            ) {
                                 self.spawn_rtplan_load(
                                     ui,
                                     plan_study,
@@ -491,16 +536,14 @@ impl DicomBrowserApp {
                         }
                         _ => {
                             // Dose-only bundle: load dose as the primary MPR volume.
-                            let mut instances = vec![
-                                LoadedInstanceRef {
-                                    label: "RTDOSE".to_owned(),
-                                    modality: "RTDOSE".to_owned(),
-                                    study_uid: study_uid.clone(),
-                                    series_uid: series_uid.clone(),
-                                    sop_uid: sop_uid.clone(),
-                                    sop_class_uid: sop_class_uid.clone(),
-                                },
-                            ];
+                            let mut instances = vec![LoadedInstanceRef {
+                                label: "RTDOSE".to_owned(),
+                                modality: "RTDOSE".to_owned(),
+                                study_uid: study_uid.clone(),
+                                series_uid: series_uid.clone(),
+                                sop_uid: sop_uid.clone(),
+                                sop_class_uid: sop_class_uid.clone(),
+                            }];
                             if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
                                 rtplan_study_uid.as_ref(),
                                 rtplan_series_uid.as_ref(),
@@ -520,11 +563,24 @@ impl DicomBrowserApp {
                             let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
 
                             let tab_idx = self.open_dose_viewer(
-                                ui, pi, study_uid, series_uid, sop_uid, sop_class_uid,
+                                ui,
+                                pi,
+                                study_uid,
+                                series_uid,
+                                sop_uid,
+                                sop_class_uid,
                             );
-                            if let (Some(plan_study), Some(plan_series), Some(plan_sop), Some(plan_cls)) =
-                                (rtplan_study_uid, rtplan_series_uid, rtplan_sop_uid, rtplan_sop_class_uid)
-                            {
+                            if let (
+                                Some(plan_study),
+                                Some(plan_series),
+                                Some(plan_sop),
+                                Some(plan_cls),
+                            ) = (
+                                rtplan_study_uid,
+                                rtplan_series_uid,
+                                rtplan_sop_uid,
+                                rtplan_sop_class_uid,
+                            ) {
                                 self.spawn_rtplan_load(
                                     ui,
                                     plan_study,
@@ -549,18 +605,18 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    let patient    = &self.patients[pi];
-                    let study      = &patient.studies[si];
-                    let series     = &study.series[ri];
-                    let instance   = &series.instances[ii];
+                    let patient = &self.patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
+                    let instance = &series.instances[ii];
 
-                    let sop_uid       = instance.sop_instance_uid.clone();
+                    let sop_uid = instance.sop_instance_uid.clone();
                     let sop_class_uid = instance.sop_class_uid.clone();
-                    let study_uid     = study.study_instance_uid.clone();
-                    let series_uid    = series.series_instance_uid.clone();
-                    let series_desc   = series.series_description.clone();
-                    let inst_num      = instance.instance_number.clone();
-                    let modality      = series.modality.clone();
+                    let study_uid = study.study_instance_uid.clone();
+                    let series_uid = series.series_instance_uid.clone();
+                    let series_desc = series.series_description.clone();
+                    let inst_num = instance.instance_number.clone();
+                    let modality = series.modality.clone();
 
                     // Deduplicate: if an Attribute tab for this SOP is already open, focus it.
                     let already_open = self.instance_tabs.iter().position(|t| {
@@ -579,8 +635,13 @@ impl DicomBrowserApp {
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
-                            diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
-                            specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                            diff_source: DiffSource::Remote(
+                                self.make_diff_selection(pi, si, ri, ii),
+                            ),
+                            specialized_view: SpecializedViewAction::for_instance(
+                                &modality,
+                                &sop_class_uid,
+                            ),
                             viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
                         },
@@ -589,12 +650,15 @@ impl DicomBrowserApp {
                     self.show_viewer = true;
                     self.show_structure_view = false;
 
-                    let tx      = self.task_tx.clone();
-                    let ctx     = ui.ctx().clone();
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
                     let backend = Arc::clone(self.backend.as_ref().unwrap());
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
-                            &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                            &study_uid,
+                            &series_uid,
+                            &sop_uid,
+                            &sop_class_uid,
                         );
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
@@ -646,7 +710,10 @@ impl DicomBrowserApp {
                                 sop_class_uid: sop_class_uid.clone(),
                                 label: diff_label,
                             }),
-                            specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                            specialized_view: SpecializedViewAction::for_instance(
+                                &modality,
+                                &sop_class_uid,
+                            ),
                             viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
                         },
@@ -655,13 +722,16 @@ impl DicomBrowserApp {
                     self.show_viewer = true;
                     self.show_structure_view = false;
 
-                    let tx      = self.task_tx.clone();
-                    let ctx     = ui.ctx().clone();
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
                     let backend = Arc::clone(self.backend.as_ref().unwrap());
                     let series_desc = modality.clone();
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
-                            &study_uid, &series_uid, &sop_uid, &sop_class_uid,
+                            &study_uid,
+                            &series_uid,
+                            &sop_uid,
+                            &sop_class_uid,
                         );
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
@@ -683,7 +753,11 @@ impl DicomBrowserApp {
                     let study_uids: Vec<String> = if let Some(si) = si {
                         vec![patient.studies[si].study_instance_uid.clone()]
                     } else {
-                        patient.studies.iter().map(|s| s.study_instance_uid.clone()).collect()
+                        patient
+                            .studies
+                            .iter()
+                            .map(|s| s.study_instance_uid.clone())
+                            .collect()
                     };
 
                     if study_uids.is_empty() {
@@ -716,13 +790,15 @@ impl DicomBrowserApp {
                     let ctx = ui.ctx().clone();
                     let backend = Arc::clone(backend);
                     std::thread::spawn(move || {
-                        super::rt_bundle_worker::run_rt_bundle_worker(
-                            backend, study_uids, tx, ctx,
-                        );
+                        super::rt_bundle_worker::run_rt_bundle_worker(backend, study_uids, tx, ctx);
                     });
                     self.status = "Querying RT data…".to_owned();
                 }
-                TreeAction::NavigateToSop { sop_uid, study_uid, series_uid } => {
+                TreeAction::NavigateToSop {
+                    sop_uid,
+                    study_uid,
+                    series_uid,
+                } => {
                     use crate::app::types::PendingNavigation;
                     // Fast path: instance is already in the in-memory tree.
                     let mut found = false;
@@ -785,10 +861,7 @@ impl DicomBrowserApp {
                 }
                 TreeAction::ExtractDataStudy { pi, si } => {
                     let study = &self.patients[pi].studies[si];
-                    let label = format!(
-                        "{} – {}",
-                        study.study_date, study.study_description
-                    );
+                    let label = format!("{} – {}", study.study_date, study.study_description);
                     let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
                         crate::model::extract_data::ExtractionScope::Study { pi, si },
                         label.clone(),
@@ -840,7 +913,7 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         ui: &mut egui::Ui,
     ) {
-        use super::create_zip_worker::{run_zip_worker, ZipWorkerScope};
+        use super::create_zip_worker::{ZipWorkerScope, run_zip_worker};
 
         let Some(_backend) = self.backend.as_ref() else {
             self.status = "No active backend".to_owned();
@@ -853,8 +926,8 @@ impl DicomBrowserApp {
         // Per-tab temporary folder for retrieved instances. Wrapped in a
         // shared guard so it is removed only once both the tab and the worker
         // have released it. `cancel` lets the tab stop the worker on close.
-        let temp_dir = std::env::temp_dir()
-            .join(format!("dicom-browser-zip-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("dicom-browser-zip-{}", uuid::Uuid::new_v4()));
         if let Err(e) = std::fs::create_dir_all(&temp_dir) {
             self.status = format!("Failed to create temp folder: {e}");
             return;
@@ -1034,16 +1107,26 @@ impl DicomBrowserApp {
             (Some(ri), Some(ii)) => {
                 let series = &study.series[ri];
                 let sop_uid = &series.instances[ii].sop_instance_uid;
-                format!("/study/{}/series/{}/instance/{}", study_uid, series.series_instance_uid, sop_uid)
+                format!(
+                    "/study/{}/series/{}/instance/{}",
+                    study_uid, series.series_instance_uid, sop_uid
+                )
             }
             (Some(ri), None) => {
-                format!("/study/{}/series/{}", study_uid, study.series[ri].series_instance_uid)
+                format!(
+                    "/study/{}/series/{}",
+                    study_uid, study.series[ri].series_instance_uid
+                )
             }
             _ => format!("/study/{}", study_uid),
         };
 
         let current = self.address_bar.current.clone();
-        let conn = self.address_bar.history.iter().find(|c| c.address() == current.as_str());
+        let conn = self
+            .address_bar
+            .history
+            .iter()
+            .find(|c| c.address() == current.as_str());
 
         let locator = match conn {
             Some(Connection::Dimse(cfg)) => {
@@ -1057,7 +1140,11 @@ impl DicomBrowserApp {
                 format!("{}{}", cfg.address.trim_end_matches('/'), nav_path)
             }
             Some(Connection::FileSystem(cfg)) => {
-                format!("dicomfile://{}{}", cfg.address.trim_end_matches('/'), nav_path)
+                format!(
+                    "dicomfile://{}{}",
+                    cfg.address.trim_end_matches('/'),
+                    nav_path
+                )
             }
             None => format!("{}{}", current.trim_end_matches('/'), nav_path),
         };
@@ -1078,7 +1165,9 @@ impl DicomBrowserApp {
         let series = &study.series[ri];
         let instance = &series.instances[ii];
 
-        let Some(backend) = self.backend.as_ref() else { return; };
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
 
         match backend.get_instance(
             &study.study_instance_uid,
@@ -1111,9 +1200,9 @@ impl DicomBrowserApp {
         close_structure_view: bool,
     ) -> usize {
         let tab_series_uid = format!("RTSTRUCT:{sop_uid}");
-        let already_open = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
-        });
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
@@ -1146,11 +1235,20 @@ impl DicomBrowserApp {
             self.show_structure_view = false;
         }
 
-        let tx      = self.task_tx.clone();
-        let ctx     = ui.ctx().clone();
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
-            load_rtstruct_into_mpr(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+            load_rtstruct_into_mpr(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
         });
 
         tab_idx
@@ -1168,9 +1266,9 @@ impl DicomBrowserApp {
         sop_class_uid: String,
     ) -> usize {
         let tab_series_uid = format!("RTDOSE:{sop_uid}");
-        let already_open = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid)
-        });
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
@@ -1197,11 +1295,20 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx      = self.task_tx.clone();
-        let ctx     = ui.ctx().clone();
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
-            load_dose_as_primary(backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx);
+            load_dose_as_primary(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
         });
 
         tab_idx
@@ -1217,9 +1324,9 @@ impl DicomBrowserApp {
         sop_uid: String,
         sop_class_uid: String,
     ) -> usize {
-        let already_open = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid)
-        });
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
+        );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
@@ -1245,7 +1352,14 @@ impl DicomBrowserApp {
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
             super::rtplan_worker::load_dose_ref_overview(
-                backend, study_uid, series_uid, sop_uid, sop_class_uid, tab_idx, tx, ctx,
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
             );
         });
 
@@ -1282,9 +1396,10 @@ impl DicomBrowserApp {
 
     fn set_loaded_instances(&mut self, tab_idx: usize, instances: Vec<LoadedInstanceRef>) {
         if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
-            && let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                viewer.loaded_instances = instances;
-            }
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.loaded_instances = instances;
+        }
     }
 
     /// Derive the plan/date display info from the RT bundle that contains the
@@ -1296,41 +1411,47 @@ impl DicomBrowserApp {
         dose_sop_uid: Option<&str>,
         ss_sop_uid: Option<&str>,
     ) {
-        let Some(state) = self.rt_bundle_state.as_ref() else { return; };
+        let Some(state) = self.rt_bundle_state.as_ref() else {
+            return;
+        };
 
         let bundle = state.bundles.iter().find(|b| {
-            plan_sop_uid .is_some_and(|u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
-            || dose_sop_uid.is_some_and(|u| b.doses.iter().any(|d| d.sop_uid == u))
-            || ss_sop_uid  .is_some_and(|u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
+            plan_sop_uid.is_some_and(|u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
+                || dose_sop_uid.is_some_and(|u| b.doses.iter().any(|d| d.sop_uid == u))
+                || ss_sop_uid
+                    .is_some_and(|u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
         });
-        let Some(bundle) = bundle else { return; };
+        let Some(bundle) = bundle else {
+            return;
+        };
 
         let info = if let Some(plan) = &bundle.plan {
             RtBundleDisplayInfo {
                 label: plan.plan_label.clone(),
-                date:  plan.plan_date.clone(),
-                time:  plan.plan_time.clone(),
+                date: plan.plan_date.clone(),
+                time: plan.plan_time.clone(),
             }
         } else if let Some(ss) = &bundle.structure_set {
             RtBundleDisplayInfo {
                 label: ss.ss_label.clone(),
-                date:  ss.ss_date.clone(),
-                time:  ss.ss_time.clone(),
+                date: ss.ss_date.clone(),
+                time: ss.ss_time.clone(),
             }
         } else if let Some(dose) = bundle.doses.first() {
             RtBundleDisplayInfo {
                 label: dose.dose_comment.clone(),
-                date:  String::new(),
-                time:  String::new(),
+                date: String::new(),
+                time: String::new(),
             }
         } else {
             return;
         };
 
         if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
-            && let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                viewer.rt_bundle_info = Some(info);
-            }
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.rt_bundle_info = Some(info);
+        }
     }
 
     pub(super) fn find_instance_indices_by_selection(
@@ -1436,7 +1557,10 @@ impl DicomBrowserApp {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),
                     diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
-                    specialized_view: SpecializedViewAction::for_instance(&modality, &sop_class_uid),
+                    specialized_view: SpecializedViewAction::for_instance(
+                        &modality,
+                        &sop_class_uid,
+                    ),
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
@@ -1451,7 +1575,8 @@ impl DicomBrowserApp {
         let ctx = ctx.clone();
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
-            let result = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let result =
+                backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
@@ -1512,7 +1637,8 @@ impl DicomBrowserApp {
         let ctx = ctx.clone();
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         std::thread::spawn(move || {
-            let result = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let result =
+                backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
@@ -1545,9 +1671,9 @@ impl DicomBrowserApp {
         let study_uid = study.study_instance_uid.clone();
         let series_uid = series.series_instance_uid.clone();
 
-        let already_open = self.instance_tabs.iter().position(|t| {
-            matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid)
-        });
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid),
+        );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;

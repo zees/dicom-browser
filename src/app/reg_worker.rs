@@ -1,10 +1,10 @@
 use log::error;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::{mpsc, Mutex};
+use std::sync::{Mutex, mpsc};
 
-use dicom_core::Tag;
 use dicom_core::DicomValue;
+use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
@@ -96,14 +96,12 @@ fn do_load(
         parse_registration_sequence(&reg_obj, study_uid)?;
 
     // 3 – Resolve study UIDs for both referenced series.
-    let primary_study_uid =
-        find_study_uid_for_series(&primary_item.series_uid, patients)
-            .or_else(|| series_to_study.get(&primary_item.series_uid).cloned())
-            .unwrap_or_else(|| study_uid.to_owned());
-    let secondary_study_uid =
-        find_study_uid_for_series(&secondary_item.series_uid, patients)
-            .or_else(|| series_to_study.get(&secondary_item.series_uid).cloned())
-            .unwrap_or_else(|| study_uid.to_owned());
+    let primary_study_uid = find_study_uid_for_series(&primary_item.series_uid, patients)
+        .or_else(|| series_to_study.get(&primary_item.series_uid).cloned())
+        .unwrap_or_else(|| study_uid.to_owned());
+    let secondary_study_uid = find_study_uid_for_series(&secondary_item.series_uid, patients)
+        .or_else(|| series_to_study.get(&secondary_item.series_uid).cloned())
+        .unwrap_or_else(|| study_uid.to_owned());
 
     // 4 – Invert the matrix (secondary→primary becomes primary→secondary).
     let reg_matrix = secondary_item.matrix;
@@ -113,8 +111,8 @@ fn do_load(
     // 5 – Report that parsing is done; primary series loading is now possible.
     let _ = tx.send(TaskResult::RegParsed {
         tab_idx,
-        primary_series_uid:   primary_item.series_uid.clone(),
-        primary_study_uid:    primary_study_uid.clone(),
+        primary_series_uid: primary_item.series_uid.clone(),
+        primary_study_uid: primary_study_uid.clone(),
         reg_matrix,
         reg_matrix_inv,
     });
@@ -143,7 +141,7 @@ fn do_load(
     let _ = tx.send(TaskResult::RegSecondaryVolumeReady {
         tab_idx,
         volume: secondary_volume,
-        iop:    secondary_iop,
+        iop: secondary_iop,
         reg_matrix,
         reg_matrix_inv,
         wc,
@@ -166,18 +164,21 @@ fn decode_reg_series(
     let (obj_tx, obj_rx) = mpsc::channel::<DefaultDicomObject>();
     let obj_rx = Arc::new(Mutex::new(obj_rx));
 
-    let (result_tx, result_rx) =
-        mpsc::channel::<Result<RegInstanceResult, String>>();
+    let (result_tx, result_rx) = mpsc::channel::<Result<RegInstanceResult, String>>();
 
     // Spawn decode workers.
     for _ in 0..4usize {
         let rx = Arc::clone(&obj_rx);
         let tx = result_tx.clone();
-        std::thread::spawn(move || loop {
-            let obj = { rx.lock().unwrap().recv() };
-            match obj {
-                Ok(o) => { let _ = tx.send(decode_reg_instance(o)); }
-                Err(_) => return,
+        std::thread::spawn(move || {
+            loop {
+                let obj = { rx.lock().unwrap().recv() };
+                match obj {
+                    Ok(o) => {
+                        let _ = tx.send(decode_reg_instance(o));
+                    }
+                    Err(_) => return,
+                }
             }
         });
     }
@@ -186,7 +187,7 @@ fn decode_reg_series(
     // Retrieval thread.
     {
         let backend_r = Arc::clone(&backend);
-        let study  = study_uid.to_owned();
+        let study = study_uid.to_owned();
         let series = series_uid.to_owned();
         std::thread::spawn(move || {
             if let Err(e) = backend_r.get_series_objects(&study, &series, &mut |obj| {
@@ -197,23 +198,31 @@ fn decode_reg_series(
         });
     }
 
-    let instances: Vec<RegInstanceResult> = result_rx
-        .into_iter()
-        .collect::<Result<Vec<_>, String>>()?;
+    let instances: Vec<RegInstanceResult> =
+        result_rx.into_iter().collect::<Result<Vec<_>, String>>()?;
 
     Ok(instances)
 }
 
 fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, String> {
-    if obj.element_opt(Tag(0x7FE0, 0x0010)).ok().flatten().is_none() {
+    if obj
+        .element_opt(Tag(0x7FE0, 0x0010))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err("Instance has no pixel data".to_owned());
     }
 
     let window_center = obj
-        .element_opt(Tag(0x0028, 0x1050)).ok().flatten()
+        .element_opt(Tag(0x0028, 0x1050))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_float64().ok());
     let window_width = obj
-        .element_opt(Tag(0x0028, 0x1051)).ok().flatten()
+        .element_opt(Tag(0x0028, 0x1051))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_float64().ok());
     let window = match (window_center, window_width) {
         (Some(c), Some(w)) if w > 0.0 => Some((c, w)),
@@ -221,17 +230,23 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     };
 
     let slope = obj
-        .element_opt(Tag(0x0028, 0x1053)).ok().flatten()
+        .element_opt(Tag(0x0028, 0x1053))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_float64().ok())
         .unwrap_or(1.0);
     let intercept = obj
-        .element_opt(Tag(0x0028, 0x1052)).ok().flatten()
+        .element_opt(Tag(0x0028, 0x1052))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_float64().ok())
         .unwrap_or(0.0);
 
     // ImagePositionPatient (0020,0032)
     let image_position: Option<[f32; 3]> = obj
-        .element_opt(Tag(0x0020, 0x0032)).ok().flatten()
+        .element_opt(Tag(0x0020, 0x0032))
+        .ok()
+        .flatten()
         .and_then(|e| e.strings().ok())
         .and_then(|v| {
             let x = v.first()?.trim().parse::<f32>().ok()?;
@@ -242,12 +257,12 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 
     // ImageOrientationPatient (0020,0037)
     let image_orientation: Option<[f32; 6]> = obj
-        .element_opt(Tag(0x0020, 0x0037)).ok().flatten()
+        .element_opt(Tag(0x0020, 0x0037))
+        .ok()
+        .flatten()
         .and_then(|e| e.strings().ok())
         .and_then(|v| {
-            let vals: Vec<f32> = v.iter()
-                .filter_map(|s| s.trim().parse().ok())
-                .collect();
+            let vals: Vec<f32> = v.iter().filter_map(|s| s.trim().parse().ok()).collect();
             if vals.len() >= 6 {
                 Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]])
             } else {
@@ -257,7 +272,9 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 
     // PixelSpacing (0028,0030)
     let pixel_spacing = obj
-        .element_opt(Tag(0x0028, 0x0030)).ok().flatten()
+        .element_opt(Tag(0x0028, 0x0030))
+        .ok()
+        .flatten()
         .and_then(|e| e.strings().ok());
     let (row_spacing, col_spacing) = pixel_spacing
         .and_then(|v| {
@@ -268,12 +285,16 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         .unwrap_or((1.0, 1.0));
 
     let slice_thickness = obj
-        .element_opt(Tag(0x0018, 0x0050)).ok().flatten()
+        .element_opt(Tag(0x0018, 0x0050))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_float64().ok())
         .map(|v| v as f32)
         .unwrap_or(1.0);
     let dz = obj
-        .element_opt(Tag(0x0018, 0x0088)).ok().flatten()
+        .element_opt(Tag(0x0018, 0x0088))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_float64().ok())
         .map(|v| v as f32)
         .unwrap_or(slice_thickness);
@@ -284,12 +305,12 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         .map_err(|e| format!("Pixel decode error: {e}"))?;
 
     let nframes = decoded.number_of_frames();
-    let rows    = decoded.rows();
-    let cols    = decoded.columns();
-    let bits    = decoded.bits_allocated();
-    let repr    = decoded.pixel_representation() as u16;
+    let rows = decoded.rows();
+    let cols = decoded.columns();
+    let bits = decoded.bits_allocated();
+    let repr = decoded.pixel_representation() as u16;
     let photometric = decoded.photometric_interpretation().to_string();
-    let invert  = photometric.contains("MONOCHROME1");
+    let invert = photometric.contains("MONOCHROME1");
 
     let mut frames = Vec::with_capacity(nframes as usize);
     for frame_idx in 0..nframes {
@@ -300,11 +321,14 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 
         let frame = if photometric.contains("RGB") || photometric.contains("YBR") {
             RawFrame::Rgb {
-                rgba: raw.chunks(3)
+                rgba: raw
+                    .chunks(3)
                     .flat_map(|px| {
                         let (r, g, b) = if px.len() >= 3 {
                             (px[0], px[1], px[2])
-                        } else { (0, 0, 0) };
+                        } else {
+                            (0, 0, 0)
+                        };
                         [r, g, b, 255u8]
                     })
                     .collect(),
@@ -332,7 +356,9 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     // DICOM Modality (0008,0060) so the secondary volume self-describes when
     // it eventually reaches MprViewer::apply_volume.
     let modality = obj
-        .element_opt(Tag(0x0008, 0x0060)).ok().flatten()
+        .element_opt(Tag(0x0008, 0x0060))
+        .ok()
+        .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
         .filter(|s| !s.is_empty());
 
@@ -358,14 +384,18 @@ fn build_reg_volume_spatial(
     instances: Vec<RegInstanceResult>,
 ) -> Result<(ImageVolume, [f32; 6]), String> {
     if instances.is_empty() {
-        return Err(format!("Could not build {label} volume: no instances were decoded"));
+        return Err(format!(
+            "Could not build {label} volume: no instances were decoded"
+        ));
     }
 
-    let iop = instances.iter()
+    let iop = instances
+        .iter()
         .find_map(|r| r.image_orientation)
         .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
-    let spacing_mm = instances.iter()
+    let spacing_mm = instances
+        .iter()
         .find_map(|r| r.spacing_mm)
         .unwrap_or((1.0, 1.0, 1.0));
 
@@ -373,7 +403,9 @@ fn build_reg_volume_spatial(
     let mut frames_with_ipp: Vec<(RawFrame, [f32; 3])> = Vec::new();
     for (inst_idx, inst) in instances.iter().enumerate() {
         for (fi, frame) in inst.frames.iter().enumerate() {
-            let ipp = inst.image_position.unwrap_or([0.0, 0.0, (inst_idx * 1000 + fi) as f32]);
+            let ipp = inst
+                .image_position
+                .unwrap_or([0.0, 0.0, (inst_idx * 1000 + fi) as f32]);
             frames_with_ipp.push((frame.clone(), ipp));
         }
     }
@@ -433,7 +465,9 @@ fn build_reg_volume_spatial(
         modality,
         |_| {},
     )
-    .ok_or_else(|| format!("Could not build {label} volume: ImageVolume::build failed unexpectedly"))?;
+    .ok_or_else(|| {
+        format!("Could not build {label} volume: ImageVolume::build failed unexpectedly")
+    })?;
 
     Ok((volume, iop))
 }
@@ -444,7 +478,13 @@ fn build_reg_volume_spatial(
 
 /// Read a trimmed, non-empty UID string from `tag` in `item`. Returns `None` if absent or empty.
 fn read_uid(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> Option<String> {
-    let s = item.element(tag).ok()?.to_str().unwrap_or_default().trim().to_owned();
+    let s = item
+        .element(tag)
+        .ok()?
+        .to_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     if s.is_empty() { None } else { Some(s) }
 }
 
@@ -458,12 +498,20 @@ fn scan_ref_series_seq(
     series_to_study: &mut HashMap<String, String>,
 ) {
     for series_item in items {
-        let Some(series_uid) = read_uid(series_item, Tag(0x0020, 0x000E)) else { continue };
+        let Some(series_uid) = read_uid(series_item, Tag(0x0020, 0x000E)) else {
+            continue;
+        };
         if let Some(study) = study_uid {
-            series_to_study.entry(series_uid.clone()).or_insert_with(|| study.to_owned());
+            series_to_study
+                .entry(series_uid.clone())
+                .or_insert_with(|| study.to_owned());
         }
-        let Ok(ref_inst_elem) = series_item.element(Tag(0x0008, 0x114A)) else { continue };
-        let DicomValue::Sequence(ref_inst_seq) = ref_inst_elem.value() else { continue };
+        let Ok(ref_inst_elem) = series_item.element(Tag(0x0008, 0x114A)) else {
+            continue;
+        };
+        let DicomValue::Sequence(ref_inst_seq) = ref_inst_elem.value() else {
+            continue;
+        };
         for inst_item in ref_inst_seq.items() {
             if let Some(sop_uid) = read_uid(inst_item, Tag(0x0008, 0x1155)) {
                 sop_to_series.insert(sop_uid, series_uid.clone());
@@ -481,26 +529,34 @@ fn build_reference_maps(
 
     // Same-study references — study UID is the REG object's own study.
     if let Ok(elem) = obj.element(Tag(0x0008, 0x1115))
-        && let DicomValue::Sequence(seq) = elem.value() {
-            scan_ref_series_seq(seq.items(), Some(reg_study_uid), &mut sop_to_series, &mut series_to_study);
-        }
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        scan_ref_series_seq(
+            seq.items(),
+            Some(reg_study_uid),
+            &mut sop_to_series,
+            &mut series_to_study,
+        );
+    }
 
     // Cross-study references — study UID is explicit in each (0008,1200) item.
     if let Ok(elem) = obj.element(Tag(0x0008, 0x1200))
-        && let DicomValue::Sequence(studies_seq) = elem.value() {
-            for study_item in studies_seq.items() {
-                let study_uid = read_uid(study_item, Tag(0x0020, 0x000D));
-                if let Ok(ref_elem) = study_item.element(Tag(0x0008, 0x1115))
-                    && let DicomValue::Sequence(ref_seq) = ref_elem.value() {
-                        scan_ref_series_seq(
-                            ref_seq.items(),
-                            study_uid.as_deref(),
-                            &mut sop_to_series,
-                            &mut series_to_study,
-                        );
-                    }
+        && let DicomValue::Sequence(studies_seq) = elem.value()
+    {
+        for study_item in studies_seq.items() {
+            let study_uid = read_uid(study_item, Tag(0x0020, 0x000D));
+            if let Ok(ref_elem) = study_item.element(Tag(0x0008, 0x1115))
+                && let DicomValue::Sequence(ref_seq) = ref_elem.value()
+            {
+                scan_ref_series_seq(
+                    ref_seq.items(),
+                    study_uid.as_deref(),
+                    &mut sop_to_series,
+                    &mut series_to_study,
+                );
             }
         }
+    }
 
     (sop_to_series, series_to_study)
 }
@@ -568,13 +624,12 @@ fn parse_reg_seq_item(
                 let s = e.to_str().unwrap_or_default().trim().to_owned();
                 if s.is_empty() { None } else { Some(s) }
             })
-            .ok_or_else(|| "No SOP Instance UID (0008,1155) in Referenced Image Sequence".to_owned())?;
-        sop_to_series
-            .get(&sop_uid)
-            .cloned()
-            .ok_or_else(|| format!(
-                "SOP Instance UID {sop_uid} not found in root-level Referenced Series Sequence"
-            ))?
+            .ok_or_else(|| {
+                "No SOP Instance UID (0008,1155) in Referenced Image Sequence".to_owned()
+            })?;
+        sop_to_series.get(&sop_uid).cloned().ok_or_else(|| {
+            format!("SOP Instance UID {sop_uid} not found in root-level Referenced Series Sequence")
+        })?
     };
 
     let matrix = {
@@ -598,11 +653,12 @@ fn parse_reg_seq_item(
                 if s.is_empty() { None } else { Some(s) }
             });
         if let Some(ref t) = matrix_type
-            && t != "RIGID" {
-                return Err(format!(
-                    "Unsupported Frame of Reference Transformation Matrix Type: {t} (only RIGID is supported)"
-                ));
-            }
+            && t != "RIGID"
+        {
+            return Err(format!(
+                "Unsupported Frame of Reference Transformation Matrix Type: {t} (only RIGID is supported)"
+            ));
+        }
 
         let mat_seq_elem = mat_reg_item
             .element(Tag(0x0070, 0x030A))
@@ -625,10 +681,7 @@ fn parse_reg_seq_item(
             .filter_map(|s| s.trim().parse::<f32>().ok())
             .collect();
         if vals.len() < 16 {
-            return Err(format!(
-                "Expected 16 matrix values, found {}",
-                vals.len()
-            ));
+            return Err(format!("Expected 16 matrix values, found {}", vals.len()));
         }
         let mut m = [[0.0f32; 4]; 4];
         for i in 0..4 {
@@ -680,8 +733,12 @@ fn auto_window_from_volume(vol: &ImageVolume) -> (f64, f64) {
     let slice = vol.axial_slice(vol.n_slices() / 2);
     let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
     for &v in slice.iter() {
-        if v < min { min = v; }
-        if v > max { max = v; }
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
     }
     if min.is_infinite() || max.is_infinite() || min >= max {
         return (128.0, 256.0);
@@ -707,33 +764,32 @@ pub(super) fn invert_4x4(m: &[[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
     let c1 = a[2][0] * a[3][2] - a[3][0] * a[2][2];
     let c0 = a[2][0] * a[3][1] - a[3][0] * a[2][1];
 
-    let det =
-        s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
     if det.abs() < 1e-10 {
         return None;
     }
     let d = 1.0 / det;
 
     let mut b = [[0.0f32; 4]; 4];
-    b[0][0] = ( a[1][1]*c5 - a[1][2]*c4 + a[1][3]*c3) * d;
-    b[0][1] = (-a[0][1]*c5 + a[0][2]*c4 - a[0][3]*c3) * d;
-    b[0][2] = ( a[3][1]*s5 - a[3][2]*s4 + a[3][3]*s3) * d;
-    b[0][3] = (-a[2][1]*s5 + a[2][2]*s4 - a[2][3]*s3) * d;
+    b[0][0] = (a[1][1] * c5 - a[1][2] * c4 + a[1][3] * c3) * d;
+    b[0][1] = (-a[0][1] * c5 + a[0][2] * c4 - a[0][3] * c3) * d;
+    b[0][2] = (a[3][1] * s5 - a[3][2] * s4 + a[3][3] * s3) * d;
+    b[0][3] = (-a[2][1] * s5 + a[2][2] * s4 - a[2][3] * s3) * d;
 
-    b[1][0] = (-a[1][0]*c5 + a[1][2]*c2 - a[1][3]*c1) * d;
-    b[1][1] = ( a[0][0]*c5 - a[0][2]*c2 + a[0][3]*c1) * d;
-    b[1][2] = (-a[3][0]*s5 + a[3][2]*s2 - a[3][3]*s1) * d;
-    b[1][3] = ( a[2][0]*s5 - a[2][2]*s2 + a[2][3]*s1) * d;
+    b[1][0] = (-a[1][0] * c5 + a[1][2] * c2 - a[1][3] * c1) * d;
+    b[1][1] = (a[0][0] * c5 - a[0][2] * c2 + a[0][3] * c1) * d;
+    b[1][2] = (-a[3][0] * s5 + a[3][2] * s2 - a[3][3] * s1) * d;
+    b[1][3] = (a[2][0] * s5 - a[2][2] * s2 + a[2][3] * s1) * d;
 
-    b[2][0] = ( a[1][0]*c4 - a[1][1]*c2 + a[1][3]*c0) * d;
-    b[2][1] = (-a[0][0]*c4 + a[0][1]*c2 - a[0][3]*c0) * d;
-    b[2][2] = ( a[3][0]*s4 - a[3][1]*s2 + a[3][3]*s0) * d;
-    b[2][3] = (-a[2][0]*s4 + a[2][1]*s2 - a[2][3]*s0) * d;
+    b[2][0] = (a[1][0] * c4 - a[1][1] * c2 + a[1][3] * c0) * d;
+    b[2][1] = (-a[0][0] * c4 + a[0][1] * c2 - a[0][3] * c0) * d;
+    b[2][2] = (a[3][0] * s4 - a[3][1] * s2 + a[3][3] * s0) * d;
+    b[2][3] = (-a[2][0] * s4 + a[2][1] * s2 - a[2][3] * s0) * d;
 
-    b[3][0] = (-a[1][0]*c3 + a[1][1]*c1 - a[1][2]*c0) * d;
-    b[3][1] = ( a[0][0]*c3 - a[0][1]*c1 + a[0][2]*c0) * d;
-    b[3][2] = (-a[3][0]*s3 + a[3][1]*s1 - a[3][2]*s0) * d;
-    b[3][3] = ( a[2][0]*s3 - a[2][1]*s1 + a[2][2]*s0) * d;
+    b[3][0] = (-a[1][0] * c3 + a[1][1] * c1 - a[1][2] * c0) * d;
+    b[3][1] = (a[0][0] * c3 - a[0][1] * c1 + a[0][2] * c0) * d;
+    b[3][2] = (-a[3][0] * s3 + a[3][1] * s1 - a[3][2] * s0) * d;
+    b[3][3] = (a[2][0] * s3 - a[2][1] * s1 + a[2][2] * s0) * d;
 
     Some(b)
 }

@@ -20,8 +20,8 @@ const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
 const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
 const TAG_BEAM_DESCRIPTION: Tag = Tag(0x300A, 0x00C3);
-const TAG_TREATMENT_MACHINE_NAME: Tag   = Tag(0x300A, 0x00B2);
-const TAG_TREATMENT_DELIVERY_TYPE: Tag  = Tag(0x300A, 0x00CE);
+const TAG_TREATMENT_MACHINE_NAME: Tag = Tag(0x300A, 0x00B2);
+const TAG_TREATMENT_DELIVERY_TYPE: Tag = Tag(0x300A, 0x00CE);
 const TAG_SOURCE_AXIS_DISTANCE: Tag = Tag(0x300A, 0x00B4);
 const TAG_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x00B6);
 const TAG_RT_BEAM_LIMITING_DEVICE_TYPE: Tag = Tag(0x300A, 0x00B8);
@@ -86,7 +86,8 @@ pub(super) fn load_rtplan_into_mpr(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid) else {
+    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+    else {
         ctx.request_repaint();
         return;
     };
@@ -109,7 +110,8 @@ pub(super) fn load_rtplan_for_mlc_dialog(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid) else {
+    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+    else {
         ctx.request_repaint();
         return;
     };
@@ -213,14 +215,18 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
 
     // 1. Dose Reference Sequence → entries + lookups.
     let dr_elem = obj.element(TAG_DOSE_REFERENCE_SEQ).ok()?;
-    let DicomValue::Sequence(dr_seq) = dr_elem.value() else { return None };
+    let DicomValue::Sequence(dr_seq) = dr_elem.value() else {
+        return None;
+    };
 
     let mut references: Vec<DoseReferenceEntry> = Vec::new();
     let mut number_to_idx: HashMap<i32, usize> = HashMap::new();
     let mut uid_to_number: HashMap<String, i32> = HashMap::new();
 
     for item in dr_seq.items() {
-        let Some(number) = item_i32(item, TAG_DOSE_REFERENCE_NUMBER) else { continue };
+        let Some(number) = item_i32(item, TAG_DOSE_REFERENCE_NUMBER) else {
+            continue;
+        };
         let uid = item_str(item, TAG_DOSE_REFERENCE_UID);
         number_to_idx.insert(number, references.len());
         if !uid.is_empty() {
@@ -254,47 +260,57 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
     let mut beam_coeffs: HashMap<i32, HashMap<i32, f32>> = HashMap::new();
 
     if let Ok(elem) = obj.element(TAG_BEAM_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value() {
-            for beam in seq.items() {
-                let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else { continue };
-                beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        for beam in seq.items() {
+            let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else {
+                continue;
+            };
+            beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
 
-                let mut coeffs: HashMap<i32, f32> = HashMap::new();
-                if let Ok(cp_elem) = beam.element(TAG_CONTROL_POINT_SEQ)
-                    && let DicomValue::Sequence(cp_seq) = cp_elem.value() {
-                        for cp in cp_seq.items() {
-                            let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else { continue };
-                            let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else { continue };
-                            for rdr in rdr_seq.items() {
-                                let Some(dr_num) =
-                                    item_i32(rdr, TAG_REFERENCED_DOSE_REFERENCE_NUMBER)
-                                else { continue };
-                                if let Some(coeff) =
-                                    item_f32(rdr, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT)
-                                {
-                                    // Keep the largest (i.e. final) coefficient per reference.
-                                    let slot = coeffs.entry(dr_num).or_insert(coeff);
-                                    if coeff > *slot {
-                                        *slot = coeff;
-                                    }
-                                }
+            let mut coeffs: HashMap<i32, f32> = HashMap::new();
+            if let Ok(cp_elem) = beam.element(TAG_CONTROL_POINT_SEQ)
+                && let DicomValue::Sequence(cp_seq) = cp_elem.value()
+            {
+                for cp in cp_seq.items() {
+                    let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else {
+                        continue;
+                    };
+                    let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else {
+                        continue;
+                    };
+                    for rdr in rdr_seq.items() {
+                        let Some(dr_num) = item_i32(rdr, TAG_REFERENCED_DOSE_REFERENCE_NUMBER)
+                        else {
+                            continue;
+                        };
+                        if let Some(coeff) =
+                            item_f32(rdr, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT)
+                        {
+                            // Keep the largest (i.e. final) coefficient per reference.
+                            let slot = coeffs.entry(dr_num).or_insert(coeff);
+                            if coeff > *slot {
+                                *slot = coeff;
                             }
                         }
                     }
-                beam_coeffs.insert(beam_number, coeffs);
+                }
             }
+            beam_coeffs.insert(beam_number, coeffs);
         }
+    }
 
     // 3 + 4. Fraction Group Sequence → resolve coeff(b, d) and push contributions.
     if let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value() {
-            for fg in seq.items() {
-                let fg_number = item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default();
-                let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED).unwrap_or(0);
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        for fg in seq.items() {
+            let fg_number = item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default();
+            let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED).unwrap_or(0);
 
-                // Fallback 3: the group references exactly one dose reference.
-                let group_single_dr = fg
-                    .element(TAG_REFERENCED_DOSE_REFERENCE_SEQ)
+            // Fallback 3: the group references exactly one dose reference.
+            let group_single_dr =
+                fg.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ)
                     .ok()
                     .and_then(|e| match e.value() {
                         DicomValue::Sequence(s) => {
@@ -308,55 +324,92 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
                         _ => None,
                     });
 
-                let Ok(rb_elem) = fg.element(TAG_REFERENCED_BEAM_SEQ) else { continue };
-                let DicomValue::Sequence(rb_seq) = rb_elem.value() else { continue };
-                for rb in rb_seq.items() {
-                    let Some(beam_number) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else { continue };
-                    let Some(beam_dose) = item_f32(rb, TAG_BEAM_DOSE) else { continue };
-                    let beam_name = beam_names.get(&beam_number).cloned().unwrap_or_default();
+            let Ok(rb_elem) = fg.element(TAG_REFERENCED_BEAM_SEQ) else {
+                continue;
+            };
+            let DicomValue::Sequence(rb_seq) = rb_elem.value() else {
+                continue;
+            };
+            for rb in rb_seq.items() {
+                let Some(beam_number) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else {
+                    continue;
+                };
+                let Some(beam_dose) = item_f32(rb, TAG_BEAM_DOSE) else {
+                    continue;
+                };
+                let beam_name = beam_names.get(&beam_number).cloned().unwrap_or_default();
 
-                    // Priority 1: per-control-point cumulative coefficients (mechanism b).
-                    let coeffs = beam_coeffs.get(&beam_number).filter(|m| !m.is_empty());
-                    if let Some(map) = coeffs {
-                        for (&dr_num, &coeff) in map {
-                            push_contribution(
-                                &mut references, &number_to_idx, dr_num, beam_number,
-                                &beam_name, fg_number, fractions, beam_dose, coeff,
-                            );
-                        }
-                        continue;
-                    }
-
-                    // Priority 2: beam-level Referenced Dose Reference UID.
-                    let ref_dr_uid = item_str(rb, TAG_REFERENCED_DOSE_REFERENCE_UID);
-                    if let Some(&dr_num) = uid_to_number.get(&ref_dr_uid).filter(|_| !ref_dr_uid.is_empty()) {
+                // Priority 1: per-control-point cumulative coefficients (mechanism b).
+                let coeffs = beam_coeffs.get(&beam_number).filter(|m| !m.is_empty());
+                if let Some(map) = coeffs {
+                    for (&dr_num, &coeff) in map {
                         push_contribution(
-                            &mut references, &number_to_idx, dr_num, beam_number,
-                            &beam_name, fg_number, fractions, beam_dose, 1.0,
-                        );
-                        continue;
-                    }
-
-                    // Priority 3: the fraction group's single dose reference.
-                    if let Some(dr_num) = group_single_dr {
-                        push_contribution(
-                            &mut references, &number_to_idx, dr_num, beam_number,
-                            &beam_name, fg_number, fractions, beam_dose, 1.0,
+                            &mut references,
+                            &number_to_idx,
+                            dr_num,
+                            beam_number,
+                            &beam_name,
+                            fg_number,
+                            fractions,
+                            beam_dose,
+                            coeff,
                         );
                     }
+                    continue;
+                }
+
+                // Priority 2: beam-level Referenced Dose Reference UID.
+                let ref_dr_uid = item_str(rb, TAG_REFERENCED_DOSE_REFERENCE_UID);
+                if let Some(&dr_num) = uid_to_number
+                    .get(&ref_dr_uid)
+                    .filter(|_| !ref_dr_uid.is_empty())
+                {
+                    push_contribution(
+                        &mut references,
+                        &number_to_idx,
+                        dr_num,
+                        beam_number,
+                        &beam_name,
+                        fg_number,
+                        fractions,
+                        beam_dose,
+                        1.0,
+                    );
+                    continue;
+                }
+
+                // Priority 3: the fraction group's single dose reference.
+                if let Some(dr_num) = group_single_dr {
+                    push_contribution(
+                        &mut references,
+                        &number_to_idx,
+                        dr_num,
+                        beam_number,
+                        &beam_name,
+                        fg_number,
+                        fractions,
+                        beam_dose,
+                        1.0,
+                    );
                 }
             }
         }
+    }
 
     // Finalize: stable ordering + totals.
     for entry in &mut references {
-        entry.contributions.sort_by_key(|c| (c.fraction_group_number, c.beam_number));
+        entry
+            .contributions
+            .sort_by_key(|c| (c.fraction_group_number, c.beam_number));
         if !entry.contributions.is_empty() {
             entry.calculated_dose = Some(entry.contributions.iter().map(|c| c.dose_total).sum());
         }
     }
 
-    Some(DoseReferenceOverview { plan_label, references })
+    Some(DoseReferenceOverview {
+        plan_label,
+        references,
+    })
 }
 
 /// Append one beam's dose contribution to the dose reference identified by
@@ -373,7 +426,9 @@ fn push_contribution(
     beam_dose_per_fraction: f32,
     coefficient: f32,
 ) {
-    let Some(&idx) = number_to_idx.get(&dr_number) else { return };
+    let Some(&idx) = number_to_idx.get(&dr_number) else {
+        return;
+    };
     references[idx].contributions.push(BeamDoseContribution {
         beam_number,
         beam_name: beam_name.to_owned(),
@@ -397,13 +452,11 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     };
 
     let beam_elem = obj.element(TAG_BEAM_SEQ).ok()?;
-    let DicomValue::Sequence(beam_seq) = beam_elem.value() else { return None };
+    let DicomValue::Sequence(beam_seq) = beam_elem.value() else {
+        return None;
+    };
 
-    let beams: Vec<RtPlanBeam> = beam_seq
-        .items()
-        .iter()
-        .filter_map(parse_beam)
-        .collect();
+    let beams: Vec<RtPlanBeam> = beam_seq.items().iter().filter_map(parse_beam).collect();
 
     Some(RtPlan { label, beams })
 }
@@ -411,79 +464,86 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
 fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
     let mut mlc_definition: Option<RtMlcDefinition> = None;
     if let Ok(elem) = obj.element(TAG_BEAM_LIMITING_DEVICE_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value() {
-            for item in seq.items() {
-                let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
-                let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
-                let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
-                if device_type.starts_with("MLC") && !boundaries.is_empty() && boundaries.len() > pair_count as usize {
-                    mlc_definition = Some(RtMlcDefinition {
-                        device_type,
-                        leaf_boundaries_mm: boundaries,
-                    });
-                    break;
-                }
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        for item in seq.items() {
+            let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
+            let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
+            let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
+            if device_type.starts_with("MLC")
+                && !boundaries.is_empty()
+                && boundaries.len() > pair_count as usize
+            {
+                mlc_definition = Some(RtMlcDefinition {
+                    device_type,
+                    leaf_boundaries_mm: boundaries,
+                });
+                break;
             }
         }
+    }
 
     let mut state = ControlPointState::default();
     let mut control_points = Vec::new();
 
     if let Ok(elem) = obj.element(TAG_CONTROL_POINT_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value() {
-            for item in seq.items() {
-                if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
-                    state.gantry_angle_deg = value;
-                }
-                {
-                    let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
-                    if !dir.is_empty() {
-                        state.gantry_rotation_direction = dir;
-                    }
-                }
-                if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
-                    state.collimator_angle_deg = value;
-                }
-                if let Some(value) = item_f32(item, TAG_PATIENT_SUPPORT_ANGLE) {
-                    state.patient_support_angle_deg = value;
-                }
-                if let Some(value) = item_vec3(item, TAG_ISOCENTER_POSITION) {
-                    state.isocenter_mm = Some(value);
-                }
-
-                if let Ok(device_pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ)
-                    && let DicomValue::Sequence(seq) = device_pos_elem.value() {
-                        for pos_item in seq.items() {
-                            let device_type = item_str(pos_item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
-                            let positions = item_float_values(pos_item, TAG_LEAF_JAW_POSITIONS);
-                            match device_type.as_str() {
-                                "X" | "ASYMX" if positions.len() >= 2 => {
-                                    state.jaws_x_mm = Some(sorted_pair(positions[0], positions[1]));
-                                }
-                                "Y" | "ASYMY" if positions.len() >= 2 => {
-                                    state.jaws_y_mm = Some(sorted_pair(positions[0], positions[1]));
-                                }
-                                _ if device_type.starts_with("MLC") && !positions.is_empty() => {
-                                    state.mlc_leaf_positions_mm = Some(positions);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                control_points.push(RtControlPoint {
-                    index: item_i32(item, TAG_CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32) as usize,
-                    gantry_angle_deg: state.gantry_angle_deg,
-                    gantry_rotation_direction: state.gantry_rotation_direction.clone(),
-                    collimator_angle_deg: state.collimator_angle_deg,
-                    patient_support_angle_deg: state.patient_support_angle_deg,
-                    isocenter_mm: state.isocenter_mm,
-                    jaws_x_mm: state.jaws_x_mm,
-                    jaws_y_mm: state.jaws_y_mm,
-                    mlc_leaf_positions_mm: state.mlc_leaf_positions_mm.clone(),
-                });
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        for item in seq.items() {
+            if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
+                state.gantry_angle_deg = value;
             }
+            {
+                let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
+                if !dir.is_empty() {
+                    state.gantry_rotation_direction = dir;
+                }
+            }
+            if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
+                state.collimator_angle_deg = value;
+            }
+            if let Some(value) = item_f32(item, TAG_PATIENT_SUPPORT_ANGLE) {
+                state.patient_support_angle_deg = value;
+            }
+            if let Some(value) = item_vec3(item, TAG_ISOCENTER_POSITION) {
+                state.isocenter_mm = Some(value);
+            }
+
+            if let Ok(device_pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ)
+                && let DicomValue::Sequence(seq) = device_pos_elem.value()
+            {
+                for pos_item in seq.items() {
+                    let device_type = item_str(pos_item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
+                    let positions = item_float_values(pos_item, TAG_LEAF_JAW_POSITIONS);
+                    match device_type.as_str() {
+                        "X" | "ASYMX" if positions.len() >= 2 => {
+                            state.jaws_x_mm = Some(sorted_pair(positions[0], positions[1]));
+                        }
+                        "Y" | "ASYMY" if positions.len() >= 2 => {
+                            state.jaws_y_mm = Some(sorted_pair(positions[0], positions[1]));
+                        }
+                        _ if device_type.starts_with("MLC") && !positions.is_empty() => {
+                            state.mlc_leaf_positions_mm = Some(positions);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            control_points.push(RtControlPoint {
+                index: item_i32(item, TAG_CONTROL_POINT_INDEX)
+                    .unwrap_or(control_points.len() as i32) as usize,
+                gantry_angle_deg: state.gantry_angle_deg,
+                gantry_rotation_direction: state.gantry_rotation_direction.clone(),
+                collimator_angle_deg: state.collimator_angle_deg,
+                patient_support_angle_deg: state.patient_support_angle_deg,
+                isocenter_mm: state.isocenter_mm,
+                jaws_x_mm: state.jaws_x_mm,
+                jaws_y_mm: state.jaws_y_mm,
+                mlc_leaf_positions_mm: state.mlc_leaf_positions_mm.clone(),
+            });
         }
+    }
 
     if control_points.is_empty() {
         return None;

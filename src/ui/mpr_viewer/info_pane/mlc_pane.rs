@@ -5,10 +5,12 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::super::MprViewer;
 use super::super::structure_cache;
 use super::super::types::PaneDirtyFlags;
-use super::{TEXT_SECONDARY, TAB_STROKE};
+use super::{TAB_STROKE, TEXT_SECONDARY};
 
 pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
-    let Some(rt_plan) = viewer.rt_plan.as_ref() else { return; };
+    let Some(rt_plan) = viewer.rt_plan.as_ref() else {
+        return;
+    };
     let beam_choices: Vec<(usize, String)> = rt_plan
         .beams
         .iter()
@@ -58,35 +60,61 @@ pub(super) fn render_mlc_view(
     use super::super::bev;
 
     let Some(vol) = viewer.volume.as_ref().map(Arc::clone) else {
-        ui.label(RichText::new("No image volume.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No image volume.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
     if viewer.rt_plan.is_none() {
-        ui.label(RichText::new("No RT Plan.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No RT Plan.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
 
     let Some(beam) = viewer.active_beam().cloned() else {
-        ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No beam selected.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
 
     let iop = viewer.iop_or_identity();
-    let cp_idx = viewer.bev_state.active_control_point
+    let cp_idx = viewer
+        .bev_state
+        .active_control_point
         .min(beam.control_points.len().saturating_sub(1));
     let cp = beam.control_points[cp_idx].clone();
     let iso_center = bev::beam_reference_isocenter(&beam, &vol, iop);
     let projection = bev::compute_bev_projection(&vol, iop, &cp, Some(iso_center), None);
 
     // Jaws: use current CP, fall back to first CP that has the data.
-    let jaws_x = cp.jaws_x_mm
+    let jaws_x = cp
+        .jaws_x_mm
         .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_x_mm));
-    let jaws_y = cp.jaws_y_mm
+    let jaws_y = cp
+        .jaws_y_mm
         .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_y_mm));
 
     // View extent driven by MLC boundaries and jaws.
-    let mlc_max = beam.mlc.as_ref()
-        .map(|m| m.leaf_boundaries_mm.iter().cloned().fold(0.0f32, |a, b| a.max(b.abs())))
+    let mlc_max = beam
+        .mlc
+        .as_ref()
+        .map(|m| {
+            m.leaf_boundaries_mm
+                .iter()
+                .cloned()
+                .fold(0.0f32, |a, b| a.max(b.abs()))
+        })
         .unwrap_or(100.0);
     let jaw_max = [
         jaws_x.map(|j| j[0].abs().max(j[1].abs())),
@@ -106,24 +134,28 @@ pub(super) fn render_mlc_view(
     let vol_origin = vol.origin;
     let iso = {
         let a = projection.iso_center_mm;
-        [a[0] - vol_origin[0], a[1] - vol_origin[1], a[2] - vol_origin[2]]
+        [
+            a[0] - vol_origin[0],
+            a[1] - vol_origin[1],
+            a[2] - vol_origin[2],
+        ]
     };
     // Pre-collimation beam-frame axes: anatomy is sampled in this frame so
     // structures appear in their natural orientation.  The BLD field aperture
     // (leaves / jaws) is then drawn rotated by the collimator angle so the
     // 45° BLD rotation is visually obvious.
     let right_beam = projection.right_beam;
-    let up_beam    = projection.up_beam;
-    let coll_deg   = projection.collimator_angle_deg;
-    let coll_rad   = coll_deg.to_radians();
-    let cos_c      = coll_rad.cos();
-    let sin_c      = coll_rad.sin();
+    let up_beam = projection.up_beam;
+    let coll_deg = projection.collimator_angle_deg;
+    let coll_rad = coll_deg.to_radians();
+    let cos_c = coll_rad.cos();
+    let sin_c = coll_rad.sin();
 
     // Snapshot beam/CP info for the overlay label.
-    let cp_count    = beam.control_points.len();
-    let gantry_deg  = cp.gantry_angle_deg;
+    let cp_count = beam.control_points.len();
+    let gantry_deg = cp.gantry_angle_deg;
     let support_deg = cp.patient_support_angle_deg;
-    let mlc_def     = beam.mlc.clone();
+    let mlc_def = beam.mlc.clone();
     let mlc_positions = cp.mlc_leaf_positions_mm.clone();
 
     // Allocate the full available content rect.
@@ -160,10 +192,11 @@ pub(super) fn render_mlc_view(
     let cy = rect.center().y;
 
     // Coordinate transforms: beam (u_mm, v_mm) ↔ screen pixels.
-    let to_screen = move |u_mm: f32, v_mm: f32| -> Pos2 {
-        Pos2::new(cx + u_mm * scale, cy - v_mm * scale)
-    };
-    let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let to_screen =
+        move |u_mm: f32, v_mm: f32| -> Pos2 { Pos2::new(cx + u_mm * scale, cy - v_mm * scale) };
+    let hover_pos = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|p| rect.contains(*p));
 
     // ── Structure contours: beam-plane cross-section from voxel volume ───────
     // Sample the 3-D occupancy mask on a 2-D grid in the beam's isocenter
@@ -174,7 +207,8 @@ pub(super) fn render_mlc_view(
         if !structure.visible {
             continue;
         }
-        let Some(mesh) = viewer.structure_masks
+        let Some(mesh) = viewer
+            .structure_masks
             .as_ref()
             .and_then(|m| m.per_structure.get(si))
             .and_then(|o| o.as_ref())
@@ -182,9 +216,8 @@ pub(super) fn render_mlc_view(
             continue;
         };
         let _ = view_extent;
-        for (a, b) in structure_cache::beam_plane_boundary_segments(
-            mesh, iso, right_beam, up_beam,
-        ) {
+        for (a, b) in structure_cache::beam_plane_boundary_segments(mesh, iso, right_beam, up_beam)
+        {
             painter.line_segment(
                 [to_screen(a[0], a[1]), to_screen(b[0], b[1])],
                 Stroke::new(1.5, structure.color),
@@ -193,10 +226,16 @@ pub(super) fn render_mlc_view(
     }
 
     let hovered_tooltip = crate::ui::mlc_view::paint_mlc_aperture(
-        &painter, rect, hover_pos,
-        jaws_x, jaws_y,
-        mlc_def.as_ref(), mlc_positions.as_deref(),
-        cos_c, sin_c, scale,
+        &painter,
+        rect,
+        hover_pos,
+        jaws_x,
+        jaws_y,
+        mlc_def.as_ref(),
+        mlc_positions.as_deref(),
+        cos_c,
+        sin_c,
+        scale,
         crate::ui::mlc_view::LeafStyle::Gradient,
         0.0, // outline_leaf_len: unused by the gradient style
     );
@@ -207,7 +246,11 @@ pub(super) fn render_mlc_view(
         Align2::LEFT_TOP,
         format!(
             "CP {}/{} | G:{:.1}° C:{:.1}° T:{:.1}°",
-            cp_idx + 1, cp_count, gantry_deg, coll_deg, support_deg
+            cp_idx + 1,
+            cp_count,
+            gantry_deg,
+            coll_deg,
+            support_deg
         ),
         FontId::monospace(10.0),
         Color32::from_gray(170),
@@ -215,11 +258,7 @@ pub(super) fn render_mlc_view(
 
     // ── Hover tooltip ─────────────────────────────────────────────────────────
     if let Some((pos, text)) = hovered_tooltip {
-        let galley = painter.layout_no_wrap(
-            text,
-            FontId::proportional(11.0),
-            Color32::WHITE,
-        );
+        let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), Color32::WHITE);
         let tl = Pos2::new(
             (pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
             (pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
@@ -249,12 +288,12 @@ pub(super) fn render_mlc_view(
             return (0.0f32, 0.0f32);
         }
         i.events.iter().fold((0.0, 0.0), |(c, p), e| match e {
-            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
-                (c + delta.y, p)
-            }
-            egui::Event::MouseWheel { delta, modifiers, .. } if !modifiers.ctrl => {
-                (c, p + delta.y)
-            }
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } if modifiers.ctrl => (c + delta.y, p),
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } if !modifiers.ctrl => (c, p + delta.y),
             _ => (c, p),
         })
     });

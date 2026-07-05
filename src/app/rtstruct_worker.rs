@@ -172,39 +172,38 @@ pub(super) fn load_rtstruct_into_mpr(
             }
         };
 
-        if !wl_sent
-            && let Some((wc, ww)) = decoded.window {
-                let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
-                wl_sent = true;
-            }
-        if !spacing_sent
-            && let Some(spacing_mm) = decoded.spacing_mm {
-                let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_idx, spacing_mm });
-                spacing_sent = true;
-            }
-        if !iop_sent
-            && let Some(iop) = decoded.iop {
-                let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
-                iop_for_origin = Some(iop);
-                iop_sent = true;
-            }
-        if !modality_sent
-            && let Some(m) = decoded.modality.clone() {
-                let _ = tx.send(TaskResult::SeriesViewerModality {
-                    tab_idx,
-                    modality: m,
-                });
-                modality_sent = true;
-            }
+        if !wl_sent && let Some((wc, ww)) = decoded.window {
+            let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
+            wl_sent = true;
+        }
+        if !spacing_sent && let Some(spacing_mm) = decoded.spacing_mm {
+            let _ = tx.send(TaskResult::SeriesViewerSpacing {
+                tab_idx,
+                spacing_mm,
+            });
+            spacing_sent = true;
+        }
+        if !iop_sent && let Some(iop) = decoded.iop {
+            let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
+            iop_for_origin = Some(iop);
+            iop_sent = true;
+        }
+        if !modality_sent && let Some(m) = decoded.modality.clone() {
+            let _ = tx.send(TaskResult::SeriesViewerModality {
+                tab_idx,
+                modality: m,
+            });
+            modality_sent = true;
+        }
 
         if !native_ref_sent && !img_ref.sop_instance_uid.is_empty() {
             let _ = tx.send(TaskResult::SeriesViewerNativeRef {
                 tab_idx,
-                study_uid:     study_uid.to_owned(),
-                series_uid:    img_ref.series_instance_uid.clone(),
-                sop_uid:       img_ref.sop_instance_uid.clone(),
+                study_uid: study_uid.to_owned(),
+                series_uid: img_ref.series_instance_uid.clone(),
+                sop_uid: img_ref.sop_instance_uid.clone(),
                 sop_class_uid: img_ref.sop_class_uid.clone(),
-                modality:      decoded.modality.clone().unwrap_or_default(),
+                modality: decoded.modality.clone().unwrap_or_default(),
             });
             native_ref_sent = true;
         }
@@ -260,15 +259,19 @@ pub(super) fn load_rtstruct_into_mpr(
         return;
     }
 
-    let origin_mm = choose_origin_mm(&parsed.referenced_images, &ref_image_positions, iop_for_origin)
-        .unwrap_or([0.0, 0.0, 0.0]);
-    let structures = materialize_structures(
-        parsed.structures,
-        &ref_image_geometry,
-        origin_mm,
-    );
+    let origin_mm = choose_origin_mm(
+        &parsed.referenced_images,
+        &ref_image_positions,
+        iop_for_origin,
+    )
+    .unwrap_or([0.0, 0.0, 0.0]);
+    let structures = materialize_structures(parsed.structures, &ref_image_geometry, origin_mm);
 
-    let _ = tx.send(TaskResult::RtStructContoursReady { tab_idx, structures, ss_label: parsed.ss_label });
+    let _ = tx.send(TaskResult::RtStructContoursReady {
+        tab_idx,
+        structures,
+        ss_label: parsed.ss_label,
+    });
     let _ = tx.send(TaskResult::SeriesViewerTotal {
         tab_idx,
         total: total_frames,
@@ -282,7 +285,8 @@ fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     let sampling_geometry = parse_sampling_geometry(obj);
     let roi_name_map = parse_roi_name_map(obj);
     let roi_type_map = parse_roi_type_map(obj);
-    let allow_unreferenced_contours = sampling_geometry.is_some() || has_roi_level_source_pixel_planes(obj);
+    let allow_unreferenced_contours =
+        sampling_geometry.is_some() || has_roi_level_source_pixel_planes(obj);
     let structures = parse_structures(
         obj,
         &roi_name_map,
@@ -290,7 +294,10 @@ fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
         sampling_geometry,
         allow_unreferenced_contours,
     );
-    let ss_label = obj.element_opt(TAG_STRUCTURE_SET_LABEL).ok().flatten()
+    let ss_label = obj
+        .element_opt(TAG_STRUCTURE_SET_LABEL)
+        .ok()
+        .flatten()
         .and_then(|e| e.to_str().ok())
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
@@ -309,9 +316,7 @@ fn parse_sampling_geometry(obj: &DefaultDicomObject) -> Option<SamplingGeometry>
     parse_sampling_geometry_from_item(obj)
 }
 
-fn parse_sampling_geometry_from_item(
-    item_with_seq: &InMemDicomObject,
-) -> Option<SamplingGeometry> {
+fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option<SamplingGeometry> {
     let elem = item_with_seq
         .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
         .ok()?;
@@ -525,10 +530,7 @@ fn parse_structures(
                     "ROI".to_owned()
                 }
             });
-        let interpreted_type = roi_type_map
-            .get(&roi_number)
-            .cloned()
-            .unwrap_or_default();
+        let interpreted_type = roi_type_map.get(&roi_number).cloned().unwrap_or_default();
 
         let roi_label = if interpreted_type.is_empty() {
             format!("{} (ROI #{roi_number})", name)
@@ -727,7 +729,11 @@ fn materialize_structures(
             sampling_geometry = structure
                 .contours
                 .iter()
-                .filter_map(|contour| image_geometry_by_sop.get(&contour.ref_sop_instance_uid).cloned())
+                .filter_map(|contour| {
+                    image_geometry_by_sop
+                        .get(&contour.ref_sop_instance_uid)
+                        .cloned()
+                })
                 .next()
                 .map(|geometry| shift_sampling_geometry(geometry, origin_mm));
         }
@@ -762,11 +768,13 @@ fn materialize_structures(
             let pts: Vec<[f32; 3]> = contour
                 .points_patient_mm
                 .into_iter()
-                .map(|p| [
-                    p[0] - origin_mm[0],
-                    p[1] - origin_mm[1],
-                    p[2] - origin_mm[2],
-                ])
+                .map(|p| {
+                    [
+                        p[0] - origin_mm[0],
+                        p[1] - origin_mm[1],
+                        p[2] - origin_mm[2],
+                    ]
+                })
                 .collect();
 
             if !pts.is_empty() {
@@ -807,7 +815,10 @@ fn materialize_structures(
     out
 }
 
-fn shift_sampling_geometry(mut geometry: SamplingGeometry, origin_mm: [f32; 3]) -> SamplingGeometry {
+fn shift_sampling_geometry(
+    mut geometry: SamplingGeometry,
+    origin_mm: [f32; 3],
+) -> SamplingGeometry {
     if let Some(pos) = geometry.image_position.as_mut() {
         pos[0] -= origin_mm[0];
         pos[1] -= origin_mm[1];

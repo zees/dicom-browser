@@ -1,12 +1,12 @@
 //! Attribute extraction helpers and debug-dump utilities.
 
-use dicom_core::{DataDictionary, Tag};
+use crate::backend::DicomAttribute;
+use crate::dicomhelper::private_attributes::{lookup_private_name, private_creator_tag};
 use dicom_core::header::Header;
+use dicom_core::{DataDictionary, Tag};
 use dicom_object::InMemDicomObject;
 use dicom_ul::pdu::PresentationContextNegotiated;
 use log::{debug, warn};
-use crate::backend::DicomAttribute;
-use crate::dicomhelper::private_attributes::{lookup_private_name, private_creator_tag};
 
 pub(super) fn get_str(obj: &InMemDicomObject, tag: Tag) -> String {
     obj.element(tag)
@@ -46,19 +46,23 @@ pub(super) fn collect_attributes(obj: &InMemDicomObject) -> Vec<DicomAttribute> 
 
 /// Find the transfer syntax for a given presentation context ID.
 pub(super) fn find_pc_ts(pcs: &[PresentationContextNegotiated], _pc_id: u8) -> Option<String> {
-    let result = pcs.iter()
+    let result = pcs
+        .iter()
         .find(|pc| pc.id == _pc_id)
         .map(|pc| pc.transfer_syntax.clone());
     debug!("find_pc_ts: pc_id={_pc_id} → {result:?}");
-    debug!("find_pc_ts: all negotiated PCs: {:?}",
-        pcs.iter().map(|pc| (pc.id, &pc.transfer_syntax)).collect::<Vec<_>>());
+    debug!(
+        "find_pc_ts: all negotiated PCs: {:?}",
+        pcs.iter()
+            .map(|pc| (pc.id, &pc.transfer_syntax))
+            .collect::<Vec<_>>()
+    );
     result
 }
 
 /// Stream through a raw dataset byte buffer and log every parsed element until
 /// the parser fails. Used to diagnose which attribute precedes a parse error.
 pub(super) fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
-    use std::io::BufReader;
     use dicom_encoding::TransferSyntaxIndex;
     use dicom_encoding::text::SpecificCharacterSet;
     use dicom_encoding::transfer_syntax::Codec;
@@ -66,6 +70,7 @@ pub(super) fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
     use dicom_parser::dataset::DataToken;
     use dicom_parser::dataset::read::Error as ReadError;
     use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+    use std::io::BufReader;
     use std::io::Cursor;
 
     let ts = match TransferSyntaxRegistry.get(ts_uid) {
@@ -83,13 +88,20 @@ pub(super) fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
                 Ok(DataToken::ElementHeader(hdr)) => {
                     debug!(
                         "{}({:04X},{:04X}) {:?} len={:?}",
-                        "  ".repeat(depth), hdr.tag.0, hdr.tag.1, hdr.vr, hdr.len
+                        "  ".repeat(depth),
+                        hdr.tag.0,
+                        hdr.tag.1,
+                        hdr.vr,
+                        hdr.len
                     );
                 }
                 Ok(DataToken::SequenceStart { tag, len }) => {
                     debug!(
                         "{}({:04X},{:04X}) SQ len={:?} {{",
-                        "  ".repeat(depth), tag.0, tag.1, len
+                        "  ".repeat(depth),
+                        tag.0,
+                        tag.1,
+                        len
                     );
                     depth += 1;
                 }
@@ -106,7 +118,10 @@ pub(super) fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
                     debug!("{}}} // ItemEnd", "  ".repeat(depth));
                 }
                 Ok(DataToken::PixelSequenceStart) => {
-                    debug!("{}(7FE0,0010) PixelSequenceStart — stopping", "  ".repeat(depth));
+                    debug!(
+                        "{}(7FE0,0010) PixelSequenceStart — stopping",
+                        "  ".repeat(depth)
+                    );
                     break;
                 }
                 Ok(_) => {} // PrimitiveValue, ItemValue, OffsetTable — skip
@@ -128,7 +143,9 @@ pub(super) fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
         }
         Codec::None | Codec::EncapsulatedPixelData(..) | Codec::Dataset(None) => {
             match DataSetReader::new_with_ts_cs(
-                BufReader::new(Cursor::new(bytes)), ts, SpecificCharacterSet::default(),
+                BufReader::new(Cursor::new(bytes)),
+                ts,
+                SpecificCharacterSet::default(),
             ) {
                 Ok(r) => drain(r),
                 Err(e) => warn!("log_dataset_elements: could not create parser: {e}"),
@@ -136,4 +153,3 @@ pub(super) fn log_dataset_elements_until_error(bytes: &[u8], ts_uid: &str) {
         }
     }
 }
-

@@ -62,9 +62,7 @@ impl PrivateDictionary {
         let offset = tag.1 & 0x00FF;
         let entries = self.by_group_offset.get(&(tag.0, offset))?;
         let creator = creator.trim();
-        entries
-            .iter()
-            .find(|a| a.private_creator_code == creator)
+        entries.iter().find(|a| a.private_creator_code == creator)
     }
 }
 
@@ -205,8 +203,14 @@ mod tests {
     #[test]
     fn private_creator_tag_points_at_block_declaration() {
         // Data element (0009,1001) is in block 0x10 → creator at (0009,0010).
-        assert_eq!(private_creator_tag(Tag(0x0009, 0x1001)), Tag(0x0009, 0x0010));
-        assert_eq!(private_creator_tag(Tag(0x0009, 0x7942)), Tag(0x0009, 0x0079));
+        assert_eq!(
+            private_creator_tag(Tag(0x0009, 0x1001)),
+            Tag(0x0009, 0x0010)
+        );
+        assert_eq!(
+            private_creator_tag(Tag(0x0009, 0x7942)),
+            Tag(0x0009, 0x0079)
+        );
     }
 
     #[test]
@@ -225,20 +229,35 @@ mod tests {
         dict.by_group_offset.insert(
             (0x0009, 0x01),
             vec![
-                attr("Subscription Parameter Sequence", "Brainlab-S1-SubscriptionParameters"),
-                attr("Video Clip URL Sequence", "Brainlab-S25-VideoClipCollection"),
+                attr(
+                    "Subscription Parameter Sequence",
+                    "Brainlab-S1-SubscriptionParameters",
+                ),
+                attr(
+                    "Video Clip URL Sequence",
+                    "Brainlab-S25-VideoClipCollection",
+                ),
             ],
         );
 
         // Any real block byte resolves to the same offset; the creator selects.
         let sub = dict.lookup(Tag(0x0009, 0x1001), "Brainlab-S1-SubscriptionParameters");
-        assert_eq!(sub.map(|a| a.name.as_str()), Some("Subscription Parameter Sequence"));
+        assert_eq!(
+            sub.map(|a| a.name.as_str()),
+            Some("Subscription Parameter Sequence")
+        );
 
         let vid = dict.lookup(Tag(0x0009, 0x7901), "Brainlab-S25-VideoClipCollection");
-        assert_eq!(vid.map(|a| a.name.as_str()), Some("Video Clip URL Sequence"));
+        assert_eq!(
+            vid.map(|a| a.name.as_str()),
+            Some("Video Clip URL Sequence")
+        );
 
         // Unknown creator (or an absent creator element) → no match, no guess.
-        assert!(dict.lookup(Tag(0x0009, 0x1001), "Some-Other-Creator").is_none());
+        assert!(
+            dict.lookup(Tag(0x0009, 0x1001), "Some-Other-Creator")
+                .is_none()
+        );
         assert!(dict.lookup(Tag(0x0009, 0x1001), "").is_none());
     }
 }

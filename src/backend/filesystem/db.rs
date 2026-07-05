@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use log::{error, info, warn};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
+use super::parser::{InstanceRecord, RefTuple};
 use crate::backend::BackendError;
 use crate::backend::references::InstanceReference;
-use super::parser::{InstanceRecord, RefTuple};
 
 // ---------------------------------------------------------------------------
 // Schema / connection
@@ -53,7 +53,10 @@ pub(super) fn recover_db_after_unclean_shutdown(db_path: &Path) -> Result<(), Ba
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB for recovery: {e}")))?;
     finalize_db_connection(conn)?;
-    info!("[FS] recovery: completed checkpoint+close for {:?}", db_path);
+    info!(
+        "[FS] recovery: completed checkpoint+close for {:?}",
+        db_path
+    );
     Ok(())
 }
 
@@ -114,14 +117,25 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     }
 
     for col in &[
-        "structure_set_label", "structure_set_name",
-        "structure_set_date",  "structure_set_time",
-        "rt_plan_label",       "rt_plan_name",
-        "rt_plan_description", "rt_plan_date", "rt_plan_time",
-        "plan_intent",         "treatment_site",
-        "content_date",        "content_time",
-        "dose_type",           "dose_comment",  "dose_summation_type",
-        "image_position_patient", "rows",        "columns",
+        "structure_set_label",
+        "structure_set_name",
+        "structure_set_date",
+        "structure_set_time",
+        "rt_plan_label",
+        "rt_plan_name",
+        "rt_plan_description",
+        "rt_plan_date",
+        "rt_plan_time",
+        "plan_intent",
+        "treatment_site",
+        "content_date",
+        "content_time",
+        "dose_type",
+        "dose_comment",
+        "dose_summation_type",
+        "image_position_patient",
+        "rows",
+        "columns",
     ] {
         match conn.execute(
             &format!("ALTER TABLE instances ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
@@ -311,14 +325,14 @@ pub(super) fn query_references(
     let refs = stmt
         .query_map(params![uid], |row| {
             Ok(InstanceReference {
-                from_sop_instance_uid:  row.get(0)?,
-                to_sop_instance_uid:    row.get(1)?,
-                to_sop_class_uid:       row.get(2)?,
-                to_study_instance_uid:  row.get(3)?,
+                from_sop_instance_uid: row.get(0)?,
+                to_sop_instance_uid: row.get(1)?,
+                to_sop_class_uid: row.get(2)?,
+                to_study_instance_uid: row.get(3)?,
                 to_series_instance_uid: row.get(4)?,
-                sequence_tag:           row.get(5)?,
-                sequence_name:          row.get(6)?,
-                available:              row.get::<_, bool>(7)?,
+                sequence_tag: row.get(5)?,
+                sequence_name: row.get(6)?,
+                available: row.get::<_, bool>(7)?,
             })
         })
         .map_err(|e| BackendError(e.to_string()))?
@@ -352,7 +366,9 @@ pub(super) fn store_references(
               to_study_instance_uid, to_series_instance_uid, \
               sequence_tag, sequence_name) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![from_uid, to_uid, to_class, to_study, to_series, seq_tag, seq_name],
+            params![
+                from_uid, to_uid, to_class, to_study, to_series, seq_tag, seq_name
+            ],
         ) {
             error!("[FS] reference INSERT failed: {e}");
         }
@@ -651,8 +667,7 @@ mod tests {
         let sep = std::path::MAIN_SEPARATOR;
         let old_path = format!("{sep}data{sep}A{sep}img.dcm");
         let new_path = format!("{sep}data{sep}B{sep}img.dcm");
-        let conn =
-            mem_db_with_rows(&[(old_path.as_str(), "1.2.3"), (new_path.as_str(), "1.2.3")]);
+        let conn = mem_db_with_rows(&[(old_path.as_str(), "1.2.3"), (new_path.as_str(), "1.2.3")]);
 
         let root_b = format!("{sep}data{sep}B");
         let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
@@ -732,20 +747,39 @@ mod tests {
         evict_stale_roots(&conn, now, max_age);
 
         let remaining_files: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT file_path FROM instances ORDER BY file_path").unwrap();
-            stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(|r| r.ok()).collect()
+            let mut stmt = conn
+                .prepare("SELECT file_path FROM instances ORDER BY file_path")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect()
         };
-        assert_eq!(remaining_files, vec![new_file], "only the fresh root's instances survive");
+        assert_eq!(
+            remaining_files,
+            vec![new_file],
+            "only the fresh root's instances survive"
+        );
 
         let remaining_refs: i64 = conn
             .query_row("SELECT COUNT(*) FROM instance_references", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(remaining_refs, 1, "orphaned references of the evicted root are gone");
+        assert_eq!(
+            remaining_refs, 1,
+            "orphaned references of the evicted root are gone"
+        );
 
         let remaining_roots: Vec<String> = {
             let mut stmt = conn.prepare("SELECT root_path FROM roots").unwrap();
-            stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(|r| r.ok()).collect()
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect()
         };
-        assert_eq!(remaining_roots, vec![root_new], "the evicted root row is removed");
+        assert_eq!(
+            remaining_roots,
+            vec![root_new],
+            "the evicted root row is removed"
+        );
     }
 }

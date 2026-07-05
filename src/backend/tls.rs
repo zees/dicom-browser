@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -69,10 +69,8 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
     }
 
     let existing = load_custom_certs().map_err(|e| e.to_string())?;
-    let existing_set: std::collections::HashSet<Vec<u8>> = existing
-        .into_iter()
-        .map(|c| c.as_ref().to_vec())
-        .collect();
+    let existing_set: std::collections::HashSet<Vec<u8>> =
+        existing.into_iter().map(|c| c.as_ref().to_vec()).collect();
 
     let mut blocks_to_append: Vec<String> = Vec::new();
     for cert in &certs {
@@ -97,9 +95,10 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
         .map_err(|e| format!("Open {}: {e}", bundle_path.display()))?;
 
     if let Ok(meta) = file.metadata()
-        && meta.len() > 0 {
-            file.write_all(b"\n").map_err(|e| e.to_string())?;
-        }
+        && meta.len() > 0
+    {
+        file.write_all(b"\n").map_err(|e| e.to_string())?;
+    }
 
     for block in &blocks_to_append {
         file.write_all(block.as_bytes())
@@ -171,7 +170,10 @@ fn build_pinned_client_config() -> Result<ClientConfig, String> {
 
     let pinned = load_pinned_fingerprints();
     if !pinned.is_empty() {
-        debug!("[TLS] loaded {} pinned certificate fingerprint(s)", pinned.len());
+        debug!(
+            "[TLS] loaded {} pinned certificate fingerprint(s)",
+            pinned.len()
+        );
     }
 
     let verifier = Arc::new(PinnedThenWebPkiVerifier { pinned, inner });
@@ -267,15 +269,15 @@ pub fn looks_like_certificate_error(message: &str) -> bool {
         || m.contains("cert")
 }
 
-    pub fn looks_like_tls_handshake_error(message: &str) -> bool {
-        let m = message.to_ascii_lowercase();
-        m.contains("tls")
+pub fn looks_like_tls_handshake_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("tls")
         || m.contains("handshake")
         || m.contains("negotiation")
         || m.contains("alert")
         || m.contains("peer closed")
         || m.contains("unexpected eof")
-    }
+}
 
 pub fn diagnose_https_certificate(url: &str) -> Result<CertDiagnostics, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -290,7 +292,10 @@ pub fn diagnose_https_certificate(url: &str) -> Result<CertDiagnostics, String> 
     fetch_server_certificate(&host, port, &host)
 }
 
-pub fn diagnose_dimse_certificate(address: &str, tls_server_name: Option<&str>) -> Result<CertDiagnostics, String> {
+pub fn diagnose_dimse_certificate(
+    address: &str,
+    tls_server_name: Option<&str>,
+) -> Result<CertDiagnostics, String> {
     let addr = address
         .strip_prefix("dimse://")
         .or_else(|| address.strip_prefix("dimses://"))
@@ -338,14 +343,13 @@ pub fn apply_dicomweb_dns_san_fallback(
         return Ok(None);
     };
 
-    let mut url = reqwest::Url::parse(address)
-        .map_err(|e| format!("Invalid DICOMweb URL {address}: {e}"))?;
+    let mut url =
+        reqwest::Url::parse(address).map_err(|e| format!("Invalid DICOMweb URL {address}: {e}"))?;
     if url.scheme() != "https" {
         return Ok(None);
     }
 
-    url
-        .set_host(Some(dns_name))
+    url.set_host(Some(dns_name))
         .map_err(|_| format!("Invalid DNS SAN host: {dns_name}"))?;
 
     let rewritten = url.to_string();
@@ -379,7 +383,10 @@ impl CertTrustResult {
     pub fn status_message(&self, success_suffix: &str) -> String {
         if self.can_proceed() {
             if self.imported > 0 {
-                format!("Trusted {} certificate(s) locally. {success_suffix}", self.imported)
+                format!(
+                    "Trusted {} certificate(s) locally. {success_suffix}",
+                    self.imported
+                )
             } else if self.address_rewritten {
                 format!("Applied hostname fallback from certificate SAN. {success_suffix}")
             } else if self.tls_server_name_updated {
@@ -399,7 +406,10 @@ impl CertTrustResult {
     }
 }
 
-pub fn apply_cert_trust(conn: config::Connection, diagnostics: &CertDiagnostics) -> CertTrustResult {
+pub fn apply_cert_trust(
+    conn: config::Connection,
+    diagnostics: &CertDiagnostics,
+) -> CertTrustResult {
     let mut imported = 0usize;
     let mut import_error: Option<String> = None;
     for cert in &diagnostics.cert_chain_der {
@@ -418,35 +428,34 @@ pub fn apply_cert_trust(conn: config::Connection, diagnostics: &CertDiagnostics)
     let mut address_rewritten = false;
 
     if let config::Connection::Dimse(cfg) = &mut updated {
-        let tls_name_empty = cfg.tls_server_name
+        let tls_name_empty = cfg
+            .tls_server_name
             .as_deref()
             .map(str::trim)
             .map(|s| s.is_empty())
             .unwrap_or(true);
         let host_is_ip = diagnostics.host.parse::<std::net::IpAddr>().is_ok();
-        if tls_name_empty && host_is_ip
-            && let Some(dns) = first_dns_san(&diagnostics.info.sans) {
-                cfg.tls_server_name = Some(dns.to_owned());
-                tls_server_name_updated = true;
-            }
+        if tls_name_empty
+            && host_is_ip
+            && let Some(dns) = first_dns_san(&diagnostics.info.sans)
+        {
+            cfg.tls_server_name = Some(dns.to_owned());
+            tls_server_name_updated = true;
+        }
     } else if let config::Connection::DicomWeb(cfg) = &mut updated {
-        if let Ok(Some(rewritten)) = apply_dicomweb_dns_san_fallback(
-            &cfg.address,
-            &diagnostics.host,
-            &diagnostics.info.sans,
-        ) {
+        if let Ok(Some(rewritten)) =
+            apply_dicomweb_dns_san_fallback(&cfg.address, &diagnostics.host, &diagnostics.info.sans)
+        {
             cfg.address = rewritten;
             address_rewritten = true;
         }
     } else if let config::Connection::Fhir(cfg) = &mut updated
-        && let Ok(Some(rewritten)) = apply_dicomweb_dns_san_fallback(
-            &cfg.address,
-            &diagnostics.host,
-            &diagnostics.info.sans,
-        ) {
-            cfg.address = rewritten;
-            address_rewritten = true;
-        }
+        && let Ok(Some(rewritten)) =
+            apply_dicomweb_dns_san_fallback(&cfg.address, &diagnostics.host, &diagnostics.info.sans)
+    {
+        cfg.address = rewritten;
+        address_rewritten = true;
+    }
 
     CertTrustResult {
         imported,
@@ -463,7 +472,11 @@ pub fn diagnose_connection_certificate(
 ) -> Option<CertDiagnostics> {
     match conn {
         config::Connection::DicomWeb(cfg) => {
-            let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+            let is_https = cfg
+                .address
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("https://");
             if is_https
                 || looks_like_certificate_error(error)
                 || looks_like_tls_handshake_error(error)
@@ -474,7 +487,11 @@ pub fn diagnose_connection_certificate(
             }
         }
         config::Connection::Fhir(cfg) => {
-            let is_https = cfg.address.trim_start().to_ascii_lowercase().starts_with("https://");
+            let is_https = cfg
+                .address
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("https://");
             if is_https
                 || looks_like_certificate_error(error)
                 || looks_like_tls_handshake_error(error)
@@ -502,8 +519,8 @@ pub fn diagnose_connection_certificate(
 }
 
 pub fn parse_cert_info(cert_der: &[u8]) -> Result<CertInfo, String> {
-    let (_, cert) = X509Certificate::from_der(cert_der)
-        .map_err(|e| format!("Parse certificate: {e}"))?;
+    let (_, cert) =
+        X509Certificate::from_der(cert_der).map_err(|e| format!("Parse certificate: {e}"))?;
 
     let subject = cert.subject().to_string();
     let issuer = cert.issuer().to_string();
@@ -525,7 +542,8 @@ pub fn parse_cert_info(cert_der: &[u8]) -> Result<CertInfo, String> {
                 GeneralName::DNSName(name) => sans.push(format!("DNS:{name}")),
                 GeneralName::IPAddress(bytes) => {
                     let ip = match bytes.len() {
-                        4 => std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string(),
+                        4 => std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
+                            .to_string(),
                         16 => {
                             let mut b = [0u8; 16];
                             b.copy_from_slice(bytes);
@@ -577,7 +595,11 @@ fn load_custom_certs() -> std::io::Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-fn fetch_server_certificate(host: &str, port: u16, server_name: &str) -> Result<CertDiagnostics, String> {
+fn fetch_server_certificate(
+    host: &str,
+    port: u16,
+    server_name: &str,
+) -> Result<CertDiagnostics, String> {
     let collected: Arc<Mutex<Option<Vec<Vec<u8>>>>> = Arc::new(Mutex::new(None));
     let verifier = Arc::new(CertCollector {
         collected: Arc::clone(&collected),
@@ -589,8 +611,8 @@ fn fetch_server_certificate(host: &str, port: u16, server_name: &str) -> Result<
         .with_no_client_auth();
 
     let addr = format!("{host}:{port}");
-    let mut stream = std::net::TcpStream::connect(&addr)
-        .map_err(|e| format!("Connect {addr}: {e}"))?;
+    let mut stream =
+        std::net::TcpStream::connect(&addr).map_err(|e| format!("Connect {addr}: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| format!("Set read timeout: {e}"))?;

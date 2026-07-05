@@ -99,9 +99,8 @@ fn show_query_attributes(
     let patient = &patients[pi];
 
     // Build sections to display (accumulated top-down)
-    let mut sections_raw: Vec<(&str, &Vec<DicomAttribute>)> = vec![
-        ("Patient Level", &patient.attributes),
-    ];
+    let mut sections_raw: Vec<(&str, &Vec<DicomAttribute>)> =
+        vec![("Patient Level", &patient.attributes)];
     if let Some(si) = selection.study_idx {
         let study = &patient.studies[si];
         sections_raw.push(("Study Level", &study.attributes));
@@ -123,17 +122,21 @@ fn show_query_attributes(
                 .iter()
                 .filter(|a| seen_tags.insert(a.tag.as_str()))
                 .collect();
-            if unique.is_empty() { None } else { Some((title, unique)) }
+            if unique.is_empty() {
+                None
+            } else {
+                Some((title, unique))
+            }
         })
         .collect();
 
     // Header row
     let level_str = match level {
-        SelectionLevel::Patient  => "Patient",
-        SelectionLevel::Study    => "Study",
-        SelectionLevel::Series   => "Series",
+        SelectionLevel::Patient => "Patient",
+        SelectionLevel::Study => "Study",
+        SelectionLevel::Series => "Series",
         SelectionLevel::Instance => "Instance",
-        SelectionLevel::None     => "",
+        SelectionLevel::None => "",
     };
     ui.horizontal(|ui| {
         ui.heading("DICOM Query Attributes");
@@ -165,12 +168,10 @@ fn show_query_attributes(
                 .hint_text("Search attributes…")
                 .desired_width(ui.available_width() - 64.0);
             let resp = ui.add(text_edit);
-            let enter_pressed = resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Search").clicked() || enter_pressed)
-                && !search.text.is_empty() {
-                    search_triggered = true;
-                }
+            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Search").clicked() || enter_pressed) && !search.text.is_empty() {
+                search_triggered = true;
+            }
         });
 
         if search.running {
@@ -184,7 +185,11 @@ fn show_query_attributes(
                             .color(Color32::from_gray(160)),
                     );
                 } else {
-                    ui.label(RichText::new("Searching…").small().color(Color32::from_gray(160)));
+                    ui.label(
+                        RichText::new("Searching…")
+                            .small()
+                            .color(Color32::from_gray(160)),
+                    );
                 }
                 ui.ctx().request_repaint();
             });
@@ -220,23 +225,28 @@ fn show_query_attributes(
                     .id_salt(format!("tbl_{}", section_title))
                     .striped(true)
                     .resizable(true)
-                    .vscroll(false)  // outer ScrollArea handles scrolling
+                    .vscroll(false) // outer ScrollArea handles scrolling
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(110.0).at_least(80.0))   // Tag
-                    .column(Column::initial(180.0).at_least(120.0))  // Name
-                    .column(Column::remainder().at_least(80.0))      // Value
+                    .column(Column::initial(110.0).at_least(80.0)) // Tag
+                    .column(Column::initial(180.0).at_least(120.0)) // Name
+                    .column(Column::remainder().at_least(80.0)) // Value
                     .header(22.0, |mut h: egui_extras::TableRow<'_, '_>| {
-                        h.col(|ui| { ui.strong("Tag"); });
-                        h.col(|ui| { ui.strong("Name"); });
-                        h.col(|ui| { ui.strong("Value"); });
+                        h.col(|ui| {
+                            ui.strong("Tag");
+                        });
+                        h.col(|ui| {
+                            ui.strong("Name");
+                        });
+                        h.col(|ui| {
+                            ui.strong("Value");
+                        });
                     })
                     .body(|mut body: egui_extras::TableBody<'_>| {
                         for attr in attrs.iter().copied() {
-                            let is_hit = !needle.is_empty() && (
-                                attr.tag.to_lowercase().contains(&needle)
+                            let is_hit = !needle.is_empty()
+                                && (attr.tag.to_lowercase().contains(&needle)
                                     || attr.name.to_lowercase().contains(&needle)
-                                    || attr.value.to_lowercase().contains(&needle)
-                            );
+                                    || attr.value.to_lowercase().contains(&needle));
 
                             body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
                                 row.col(|ui| {
@@ -252,14 +262,13 @@ fn show_query_attributes(
                                         let (tag_display, tag_truncated) =
                                             truncate_with_ellipsis(&attr.tag, TAG_MAX_CHARS);
                                         let resp = ui.label(
-                                            RichText::new(&tag_display)
-                                                .monospace()
-                                                .small()
-                                                .color(if is_hit {
+                                            RichText::new(&tag_display).monospace().small().color(
+                                                if is_hit {
                                                     SEARCH_HIT_COLOR
                                                 } else {
                                                     Color32::from_rgb(0x88, 0x78, 0x00)
-                                                }),
+                                                },
+                                            ),
                                         );
                                         if tag_truncated {
                                             resp.on_hover_text(&attr.tag);
@@ -283,7 +292,10 @@ fn show_query_attributes(
                                     let (value_display, value_truncated) =
                                         truncate_with_ellipsis(&attr.value, VALUE_MAX_CHARS);
                                     let text = if is_hit {
-                                        RichText::new(&value_display).monospace().small().color(SEARCH_HIT_COLOR)
+                                        RichText::new(&value_display)
+                                            .monospace()
+                                            .small()
+                                            .color(SEARCH_HIT_COLOR)
                                     } else {
                                         RichText::new(&value_display).monospace().small()
                                     };

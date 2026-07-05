@@ -203,11 +203,17 @@ impl SettingsDialog {
         if ui.button("Open Logs Folder").clicked() {
             let _ = std::fs::create_dir_all(&self.log_dir);
             #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(&self.log_dir).spawn();
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&self.log_dir)
+                .spawn();
             #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("explorer").arg(&self.log_dir).spawn();
+            let _ = std::process::Command::new("explorer")
+                .arg(&self.log_dir)
+                .spawn();
             #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&self.log_dir).spawn();
+            let _ = std::process::Command::new("open")
+                .arg(&self.log_dir)
+                .spawn();
         }
     }
 

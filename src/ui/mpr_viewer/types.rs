@@ -136,11 +136,11 @@ impl PaneDirtyFlags {
 // ── ViewportState ────────────────────────────────────────────────────────────
 
 pub(super) struct ViewportState {
-    pub(super) plane:   Plane,
-    pub(super) tex:     Option<TextureHandle>,
+    pub(super) plane: Plane,
+    pub(super) tex: Option<TextureHandle>,
     /// Set when a new slice image is needed.  Cleared once a background task
     /// is scheduled so we don't spawn duplicate tasks.
-    pub(super) dirty:   bool,
+    pub(super) dirty: bool,
     /// Receives the `ColorImage` produced by the background extraction task.
     /// The stale `tex` is kept visible until the new image arrives.
     pub(super) pending: Option<mpsc::Receiver<egui::ColorImage>>,
@@ -148,7 +148,12 @@ pub(super) struct ViewportState {
 
 impl ViewportState {
     pub(super) fn new(plane: Plane) -> Self {
-        Self { plane, tex: None, dirty: true, pending: None }
+        Self {
+            plane,
+            tex: None,
+            dirty: true,
+            pending: None,
+        }
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -164,8 +169,8 @@ impl ViewportState {
     /// Cancel any in-flight background task and clear the texture.
     /// Called only when the underlying volume is replaced.
     pub(super) fn reset(&mut self) {
-        self.tex     = None;
-        self.dirty   = true;
+        self.tex = None;
+        self.dirty = true;
         self.pending = None;
     }
 }
@@ -269,13 +274,13 @@ pub struct PendingVolumeMeta {
 /// an RT plan isocenter. Coordinates are in DICOM patient LPS millimetres.
 #[derive(Clone)]
 pub struct PointMarker {
-    pub x_mm:    f32,
-    pub y_mm:    f32,
-    pub z_mm:    f32,
-    pub hu:      f32,
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub z_mm: f32,
+    pub hu: f32,
     /// Dose value sampled from the first visible overlay at click time, if present.
     pub dose_gy: Option<f32>,
-    pub kind:    MarkerKind,
+    pub kind: MarkerKind,
 }
 
 // ── Geometry tools ───────────────────────────────────────────────────────────
@@ -314,6 +319,13 @@ pub enum AnglePhase {
 /// as `PointMarker` (i.e. voxel index × per-axis spacing).
 #[derive(Clone)]
 pub enum GeometryItem {
-    Distance { p1: [f32; 3], p2: [f32; 3] },
-    Angle { arm1: [f32; 3], apex: [f32; 3], arm2: [f32; 3] },
+    Distance {
+        p1: [f32; 3],
+        p2: [f32; 3],
+    },
+    Angle {
+        arm1: [f32; 3],
+        apex: [f32; 3],
+        arm2: [f32; 3],
+    },
 }

@@ -107,10 +107,26 @@ pub fn merge_nodes(left: &[AttrNode], right: &[AttrNode]) -> Vec<DiffRow> {
                             FieldStatus::Different
                         };
                         (
-                            if l.name == r.name { FieldStatus::Same } else { diff_kind },
-                            if l.vr == r.vr { FieldStatus::Same } else { diff_kind },
-                            if l.vm == r.vm { FieldStatus::Same } else { diff_kind },
-                            if l.value == r.value { FieldStatus::Same } else { diff_kind },
+                            if l.name == r.name {
+                                FieldStatus::Same
+                            } else {
+                                diff_kind
+                            },
+                            if l.vr == r.vr {
+                                FieldStatus::Same
+                            } else {
+                                diff_kind
+                            },
+                            if l.vm == r.vm {
+                                FieldStatus::Same
+                            } else {
+                                diff_kind
+                            },
+                            if l.value == r.value {
+                                FieldStatus::Same
+                            } else {
+                                diff_kind
+                            },
                         )
                     }
                     _ => (
@@ -121,8 +137,10 @@ pub fn merge_nodes(left: &[AttrNode], right: &[AttrNode]) -> Vec<DiffRow> {
                     ),
                 };
 
-            let left_children: &[AttrNode] = left_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
-            let right_children: &[AttrNode] = right_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
+            let left_children: &[AttrNode] =
+                left_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
+            let right_children: &[AttrNode] =
+                right_node.map(|n| n.children.as_slice()).unwrap_or(&[]);
             let children = merge_nodes(left_children, right_children);
 
             let mut name_status = name_status;
@@ -191,14 +209,17 @@ fn attr_value_from_node(node: &AttrNode) -> AttrValue {
             multiplicity,
             display,
         } => (vr.clone(), multiplicity.to_string(), display.clone()),
-        NodeValue::Sequence { item_count, display } => (
+        NodeValue::Sequence {
+            item_count,
+            display,
+        } => (
             "SQ".to_owned(),
             "1".to_owned(),
             if display.is_empty() {
                 format!("<Sequence: {item_count}>")
             } else {
                 display.clone()
-            }
+            },
         ),
         NodeValue::SequenceItem { index } => (
             "SQ".to_owned(),

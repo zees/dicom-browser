@@ -1,22 +1,22 @@
 //! C-GET SCU implementation (IMAGE-level and SERIES-level).
 
-use std::time::Duration;
+use super::BackendError;
+use super::DimseBackend;
+use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::attr::{find_pc_ts, get_str, get_u16, log_dataset_elements_until_error};
+use super::pdu::decode_implicit_le;
+use super::pdu::{
+    CF_C_STORE_RQ, IMPLICIT_VR_LE, RT_IMPLICIT_ONLY, STORAGE_CLASSES, STUDY_ROOT_GET,
+    build_cget_rq, build_cstore_rsp, collect_data_pdus, encode_dataset, parse_as_dcm_object,
+    parse_command_field_status, split_command_data,
+};
+use crate::backend::DicomBackend;
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info, warn};
-use super::DimseBackend;
-use super::BackendError;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
-use super::pdu::{
-    build_cget_rq, build_cstore_rsp, collect_data_pdus, encode_dataset,
-    parse_as_dcm_object, parse_command_field_status, split_command_data,
-    CF_C_STORE_RQ, IMPLICIT_VR_LE, RT_IMPLICIT_ONLY, STORAGE_CLASSES, STUDY_ROOT_GET,
-};
-use super::pdu::decode_implicit_le;
-use super::attr::{find_pc_ts, get_str, get_u16, log_dataset_elements_until_error};
-use crate::backend::DicomBackend;
+use std::time::Duration;
 
 impl DimseBackend {
     /// Perform a C-GET to retrieve one SOP instance. Returns an in-memory DICOM object.
@@ -99,7 +99,10 @@ impl DimseBackend {
         let mut result: Option<DefaultDicomObject> = None;
 
         'recv: loop {
-            match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
+            match assoc
+                .receive()
+                .map_err(|e| BackendError(format!("Receive: {e}")))?
+            {
                 Pdu::PData { data } => {
                     let (cmd_pdv, data_pdv) = split_command_data(data);
                     if let Some((cmd_pc_id, cmd_bytes)) = cmd_pdv {
@@ -122,17 +125,19 @@ impl DimseBackend {
 
                                 let store_data = match data_pdv {
                                     Some((_, d, true)) => d,
-                                    Some((_, initial, false)) => collect_data_pdus(&mut assoc, initial)?,
-                                    None if has_dataset => collect_data_pdus(&mut assoc, Vec::new())?,
+                                    Some((_, initial, false)) => {
+                                        collect_data_pdus(&mut assoc, initial)?
+                                    }
+                                    None if has_dataset => {
+                                        collect_data_pdus(&mut assoc, Vec::new())?
+                                    }
                                     None => Vec::new(),
                                 };
 
                                 debug!("C-GET sub-op dataset: {} bytes", store_data.len());
 
-                                let ts_from_pc = find_pc_ts(
-                                    assoc.presentation_contexts(),
-                                    cmd_pc_id,
-                                );
+                                let ts_from_pc =
+                                    find_pc_ts(assoc.presentation_contexts(), cmd_pc_id);
                                 let store_ts = ts_from_pc
                                     .as_deref()
                                     .unwrap_or_else(|| {
@@ -170,11 +175,16 @@ impl DimseBackend {
                                                  leading={:02X?}\n  \
                                                  trailing (last 32)={:02X?}",
                                                 store_data.len(),
-                                                store_data.get(..store_data.len().min(32)).unwrap_or(&[]),
+                                                store_data
+                                                    .get(..store_data.len().min(32))
+                                                    .unwrap_or(&[]),
                                                 store_data.get(tail_offset..).unwrap_or(&[]),
                                             );
                                             debug!("C-GET parse error — streaming element dump:");
-                                            log_dataset_elements_until_error(&store_data, &store_ts);
+                                            log_dataset_elements_until_error(
+                                                &store_data,
+                                                &store_ts,
+                                            );
                                         }
                                     }
                                 } else {
@@ -232,7 +242,10 @@ impl DimseBackend {
                     break 'recv;
                 }
                 pdu => {
-                    warn!("C-GET: unexpected PDU type, breaking: {:?}", std::mem::discriminant(&pdu));
+                    warn!(
+                        "C-GET: unexpected PDU type, breaking: {:?}",
+                        std::mem::discriminant(&pdu)
+                    );
                     break 'recv;
                 }
             }
@@ -322,7 +335,10 @@ impl DimseBackend {
         let mut t_first: Option<std::time::Duration> = None;
 
         'recv: loop {
-            match assoc.receive().map_err(|e| BackendError(format!("Receive: {e}")))? {
+            match assoc
+                .receive()
+                .map_err(|e| BackendError(format!("Receive: {e}")))?
+            {
                 Pdu::PData { data } => {
                     let (cmd_pdv, data_pdv) = split_command_data(data);
                     if let Some((cmd_pc_id, cmd_bytes)) = cmd_pdv {
@@ -342,16 +358,17 @@ impl DimseBackend {
 
                                 let store_data = match data_pdv {
                                     Some((_, d, true)) => d,
-                                    Some((_, initial, false)) => collect_data_pdus(&mut assoc, initial)?,
-                                    None if has_dataset => collect_data_pdus(&mut assoc, Vec::new())?,
+                                    Some((_, initial, false)) => {
+                                        collect_data_pdus(&mut assoc, initial)?
+                                    }
+                                    None if has_dataset => {
+                                        collect_data_pdus(&mut assoc, Vec::new())?
+                                    }
                                     None => Vec::new(),
                                 };
 
-                                let store_ts = find_pc_ts(
-                                    assoc.presentation_contexts(),
-                                    cmd_pc_id,
-                                )
-                                .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
+                                let store_ts = find_pc_ts(assoc.presentation_contexts(), cmd_pc_id)
+                                    .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
 
                                 match parse_as_dcm_object(
                                     &store_data,
@@ -424,10 +441,16 @@ impl DimseBackend {
         std::thread::yield_now();
 
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let first_ms = t_first.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(f64::NAN);
+        let first_ms = t_first
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(f64::NAN);
         info!(
             "C-GET series-get DONE: {instance_count} instances, first={first_ms:.0}ms, total={total_ms:.0}ms, avg={:.0}ms/instance",
-            if instance_count > 0 { total_ms / instance_count as f64 } else { f64::NAN },
+            if instance_count > 0 {
+                total_ms / instance_count as f64
+            } else {
+                f64::NAN
+            },
         );
 
         Ok(())
@@ -512,10 +535,16 @@ impl DimseBackend {
         }
 
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let first_ms = t_first.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(f64::NAN);
+        let first_ms = t_first
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(f64::NAN);
         info!(
             "C-GET parallel-get DONE: {received}/{total} instances, first={first_ms:.0}ms, total={total_ms:.0}ms, avg={:.0}ms/instance",
-            if received > 0 { total_ms / received as f64 } else { f64::NAN },
+            if received > 0 {
+                total_ms / received as f64
+            } else {
+                f64::NAN
+            },
         );
 
         Ok(())

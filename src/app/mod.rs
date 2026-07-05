@@ -1,5 +1,8 @@
 use log::{error, warn};
-use std::sync::{Arc, mpsc::{self, Receiver}};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver},
+};
 
 use eframe::CreationContext;
 
@@ -13,8 +16,8 @@ mod navigation;
 mod recent_dialog;
 mod recent_items;
 mod reg_worker;
-mod rtplan_worker;
 mod rt_bundle_worker;
+mod rtplan_worker;
 mod rtstruct_worker;
 mod search;
 mod series_worker;
@@ -30,8 +33,8 @@ mod zip_extract;
 
 pub(crate) use temp_dir::TempDirGuard;
 
-use crate::backend::{DicomBackend, Patient};
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
+use crate::backend::{DicomBackend, Patient};
 use crate::config::{AppSettings, Config};
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
@@ -44,9 +47,9 @@ use crate::ui::{
     tree_view::{SearchMarks, TreeSelection, TreeViewState},
 };
 
+use self::recent_items::RecentItemsStore;
 use self::search::SearchUiState;
 use self::types::{DiffSource, PendingNavigation, TaskResult, ViewerTab};
-use self::recent_items::RecentItemsStore;
 
 #[derive(Clone)]
 pub(super) struct TlsCertPromptState {
@@ -202,10 +205,7 @@ impl DicomBrowserApp {
             let egui_ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 for paths in ipc_rx {
-                    let _ = task_tx.send(TaskResult::ExternalOpenPaths {
-                        paths,
-                        focus: true,
-                    });
+                    let _ = task_tx.send(TaskResult::ExternalOpenPaths { paths, focus: true });
                     egui_ctx.request_repaint();
                 }
             });
@@ -265,7 +265,11 @@ impl DicomBrowserApp {
             attribute_lookup_dialog: AttributeLookupDialog::default(),
             get_updates_dialog: GetUpdatesDialog::default(),
             mpr_fullscreen: false,
-            splash_start: if skip_splash || AppSettings::load_or_default().disable_splash { None } else { Some(std::time::Instant::now()) },
+            splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
+                None
+            } else {
+                Some(std::time::Instant::now())
+            },
             logo_texture: {
                 let png_bytes = include_bytes!("../../icon/dicom_browser_logo.png");
                 if let Ok(img) = image::load_from_memory(png_bytes) {
@@ -280,7 +284,11 @@ impl DicomBrowserApp {
                         pixels,
                         source_size: egui::epaint::vec2(w as f32, h as f32),
                     };
-                    Some(cc.egui_ctx.load_texture("splash_logo", color_image, egui::TextureOptions::default()))
+                    Some(cc.egui_ctx.load_texture(
+                        "splash_logo",
+                        color_image,
+                        egui::TextureOptions::default(),
+                    ))
                 } else {
                     None
                 }
@@ -316,8 +324,9 @@ impl DicomBrowserApp {
 impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
         if let Some(backend) = self.backend.as_ref()
-            && let Err(e) = backend.shutdown() {
-                error!("[APP] backend shutdown failed: {e}");
-            }
+            && let Err(e) = backend.shutdown()
+        {
+            error!("[APP] backend shutdown failed: {e}");
+        }
     }
 }

@@ -10,13 +10,13 @@
 //!     peers (one association at a time), but it runs in parallel with querying.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
+use crate::app::TempDirGuard;
 use crate::backend::DicomBackend;
 use crate::ui::create_zip_tab::{InstanceSeed, SeriesSeed, ZipMsg};
-use crate::app::TempDirGuard;
 
 /// What to query / retrieve.
 pub enum ZipWorkerScope {
@@ -99,7 +99,13 @@ pub fn run_zip_worker(
                     break;
                 }
                 query_instances(
-                    &backend, &study_uid, &series_uid, &modality, &ui_tx, &ret_tx, &ctx,
+                    &backend,
+                    &study_uid,
+                    &series_uid,
+                    &modality,
+                    &ui_tx,
+                    &ret_tx,
+                    &ctx,
                 );
             }
         }
@@ -139,8 +145,8 @@ pub fn run_zip_worker(
                         }
                     }
                     Err(e) => {
-                        let _ = ui_tx
-                            .send(ZipMsg::QueryError(format!("Series for {study_uid}: {e}")));
+                        let _ =
+                            ui_tx.send(ZipMsg::QueryError(format!("Series for {study_uid}: {e}")));
                         ctx.request_repaint();
                     }
                 }
@@ -217,10 +223,15 @@ fn retrieve_one(
     let safe_name: String = item
         .sop_uid
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let dest = temp_dir.join(format!("{safe_name}.dcm"));
-    std::fs::copy(&src, &dest)
-        .map_err(|e| format!("copy to temp folder: {e}"))?;
+    std::fs::copy(&src, &dest).map_err(|e| format!("copy to temp folder: {e}"))?;
     Ok(dest)
 }

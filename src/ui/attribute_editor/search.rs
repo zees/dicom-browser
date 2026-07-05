@@ -1,7 +1,9 @@
-use egui::RichText;
-use crate::dicomhelper::dicom_file::AttrNode;
 use super::AttributeEditorDialog;
-use super::helpers::{collect_all_rows, expand_path_to_flat_idx, vis_row_for_flat_idx, node_matches_query};
+use super::helpers::{
+    collect_all_rows, expand_path_to_flat_idx, node_matches_query, vis_row_for_flat_idx,
+};
+use crate::dicomhelper::dicom_file::AttrNode;
+use egui::RichText;
 
 impl AttributeEditorDialog {
     pub(super) fn rebuild_search(&mut self) {
@@ -83,11 +85,13 @@ impl AttributeEditorDialog {
     }
 
     pub(super) fn show_search_bar(&mut self, ui: &mut egui::Ui) {
-        let (f3_next, f3_prev, ctrl_f) = ui.input(|i| (
-            i.key_pressed(egui::Key::F3) && !i.modifiers.shift,
-            i.key_pressed(egui::Key::F3) && i.modifiers.shift,
-            i.key_pressed(egui::Key::F) && i.modifiers.command,
-        ));
+        let (f3_next, f3_prev, ctrl_f) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::F3) && !i.modifiers.shift,
+                i.key_pressed(egui::Key::F3) && i.modifiers.shift,
+                i.key_pressed(egui::Key::F) && i.modifiers.command,
+            )
+        });
         let search_id = egui::Id::new("attr_search_edit");
         if ctrl_f {
             ui.ctx().memory_mut(|m| m.request_focus(search_id));
@@ -128,9 +132,7 @@ impl AttributeEditorDialog {
             }
             if !search_empty {
                 if has_matches {
-                    ui.label(
-                        RichText::new(format!("{} / {}", cursor + 1, match_count)).small(),
-                    );
+                    ui.label(RichText::new(format!("{} / {}", cursor + 1, match_count)).small());
                 } else {
                     ui.label(
                         RichText::new("No matches")

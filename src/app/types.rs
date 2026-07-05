@@ -1,20 +1,19 @@
 use dicom_object::DefaultDicomObject;
 
-use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::backend::references::InstanceReference;
+use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
     DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure,
 };
 use crate::ui::{
-    attribute_editor::AttributeEditorDialog,
-    create_zip_tab::CreateZipTab,
-    diff_viewer::DicomDiffViewer,
-    dose_ref_viewer::DoseRefViewer,
-    extract_data_tab::ExtractDataTab,
-    mpr_viewer::MprViewer,
-    sr_viewer::SrViewer,
+    attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab,
+    diff_viewer::DicomDiffViewer, dose_ref_viewer::DoseRefViewer, extract_data_tab::ExtractDataTab,
+    mpr_viewer::MprViewer, sr_viewer::SrViewer,
 };
 
+// Fields are hand-aligned into columns for readability; keep rustfmt off this
+// enum so the alignment survives.
+#[rustfmt::skip]
 pub(super) enum TaskResult {
     ExternalOpenPaths {
         paths: Vec<std::path::PathBuf>,

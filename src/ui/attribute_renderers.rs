@@ -48,7 +48,9 @@ pub struct RendererRegistry {
 impl RendererRegistry {
     /// Build the default registry with all built-in renderers pre-registered.
     pub fn new() -> Self {
-        let mut r = Self { renderers: Vec::new() };
+        let mut r = Self {
+            renderers: Vec::new(),
+        };
         r.register(Box::new(PnRenderer));
         r.register(Box::new(DtRenderer));
         r.register(Box::new(DaRenderer));
@@ -64,7 +66,8 @@ impl RendererRegistry {
     /// The registry re-sorts by priority after insertion.
     pub fn register(&mut self, renderer: Box<dyn AttributeRenderer>) {
         self.renderers.push(renderer);
-        self.renderers.sort_by_key(|b| std::cmp::Reverse(b.priority()));
+        self.renderers
+            .sort_by_key(|b| std::cmp::Reverse(b.priority()));
     }
 
     /// Find the highest-priority renderer that matches the attribute.
@@ -109,25 +112,33 @@ fn label_row(ui: &mut egui::Ui, label: &str, value: &str) {
 // Name groups separated by  '='  (alphabetic / ideographic / phonetic).
 // Multiple person values (VM > 1) separated by '\'.
 
-const PN_COMPONENT_LABELS: [&str; 5] =
-    ["Family Name", "Given Name", "Middle Name", "Prefix", "Suffix"];
+const PN_COMPONENT_LABELS: [&str; 5] = [
+    "Family Name",
+    "Given Name",
+    "Middle Name",
+    "Prefix",
+    "Suffix",
+];
 const PN_GROUP_LABELS: [&str; 3] = ["Alphabetic", "Ideographic", "Phonetic"];
 
 struct PnRenderer;
 
 impl AttributeRenderer for PnRenderer {
-    fn name(&self) -> &str { "Person Name" }
-    fn priority(&self) -> u32 { 10 }
-    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool { vr == "PN" }
+    fn name(&self) -> &str {
+        "Person Name"
+    }
+    fn priority(&self) -> u32 {
+        10
+    }
+    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool {
+        vr == "PN"
+    }
 
     fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
         let persons: Vec<&str> = value.split('\\').collect();
         for (person_idx, person_raw) in persons.iter().enumerate() {
             if persons.len() > 1 {
-                ui.label(
-                    egui::RichText::new(format!("Person {}", person_idx + 1))
-                        .strong(),
-                );
+                ui.label(egui::RichText::new(format!("Person {}", person_idx + 1)).strong());
                 ui.separator();
             }
             let groups: Vec<&str> = person_raw.split('=').collect();
@@ -166,9 +177,15 @@ impl AttributeRenderer for PnRenderer {
 struct DtRenderer;
 
 impl AttributeRenderer for DtRenderer {
-    fn name(&self) -> &str { "Date Time" }
-    fn priority(&self) -> u32 { 10 }
-    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool { vr == "DT" }
+    fn name(&self) -> &str {
+        "Date Time"
+    }
+    fn priority(&self) -> u32 {
+        10
+    }
+    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool {
+        vr == "DT"
+    }
 
     fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
         let values: Vec<&str> = value.split('\\').collect();
@@ -191,10 +208,10 @@ impl AttributeRenderer for DtRenderer {
 
 fn render_dt_grid(ui: &mut egui::Ui, v: &str) {
     let (dt, tz) = split_dt_timezone(v);
-    label_row(ui, "Year",   dt.get(0..4).unwrap_or(""));
-    label_row(ui, "Month",  dt.get(4..6).unwrap_or(""));
-    label_row(ui, "Day",    dt.get(6..8).unwrap_or(""));
-    label_row(ui, "Hour",   dt.get(8..10).unwrap_or(""));
+    label_row(ui, "Year", dt.get(0..4).unwrap_or(""));
+    label_row(ui, "Month", dt.get(4..6).unwrap_or(""));
+    label_row(ui, "Day", dt.get(6..8).unwrap_or(""));
+    label_row(ui, "Hour", dt.get(8..10).unwrap_or(""));
     label_row(ui, "Minute", dt.get(10..12).unwrap_or(""));
     label_row(ui, "Second", dt.get(12..14).unwrap_or(""));
     if let Some(dot) = dt.find('.') {
@@ -224,9 +241,15 @@ fn split_dt_timezone(v: &str) -> (&str, &str) {
 struct DaRenderer;
 
 impl AttributeRenderer for DaRenderer {
-    fn name(&self) -> &str { "Date" }
-    fn priority(&self) -> u32 { 10 }
-    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool { vr == "DA" }
+    fn name(&self) -> &str {
+        "Date"
+    }
+    fn priority(&self) -> u32 {
+        10
+    }
+    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool {
+        vr == "DA"
+    }
 
     fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
         let values: Vec<&str> = value.split('\\').collect();
@@ -239,9 +262,9 @@ impl AttributeRenderer for DaRenderer {
                 .spacing([16.0, 4.0])
                 .show(ui, |ui| {
                     let s = v.trim();
-                    label_row(ui, "Year",  s.get(0..4).unwrap_or(""));
+                    label_row(ui, "Year", s.get(0..4).unwrap_or(""));
                     label_row(ui, "Month", s.get(4..6).unwrap_or(""));
-                    label_row(ui, "Day",   s.get(6..8).unwrap_or(""));
+                    label_row(ui, "Day", s.get(6..8).unwrap_or(""));
                 });
             if i + 1 < values.len() {
                 ui.add_space(4.0);
@@ -258,9 +281,15 @@ impl AttributeRenderer for DaRenderer {
 struct TmRenderer;
 
 impl AttributeRenderer for TmRenderer {
-    fn name(&self) -> &str { "Time" }
-    fn priority(&self) -> u32 { 10 }
-    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool { vr == "TM" }
+    fn name(&self) -> &str {
+        "Time"
+    }
+    fn priority(&self) -> u32 {
+        10
+    }
+    fn matches(&self, _tag: &Tag, _keyword: &str, vr: &str) -> bool {
+        vr == "TM"
+    }
 
     fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
         let values: Vec<&str> = value.split('\\').collect();
@@ -273,7 +302,7 @@ impl AttributeRenderer for TmRenderer {
                 .spacing([16.0, 4.0])
                 .show(ui, |ui| {
                     let s = v.trim();
-                    label_row(ui, "Hour",   s.get(0..2).unwrap_or(""));
+                    label_row(ui, "Hour", s.get(0..2).unwrap_or(""));
                     label_row(ui, "Minute", s.get(2..4).unwrap_or(""));
                     label_row(ui, "Second", s.get(4..6).unwrap_or(""));
                     if let Some(dot) = s.find('.') {
@@ -304,8 +333,12 @@ impl AttributeRenderer for TmRenderer {
 struct ImageOrientationPatientRenderer;
 
 impl AttributeRenderer for ImageOrientationPatientRenderer {
-    fn name(&self) -> &str { "Image Orientation (Patient)" }
-    fn priority(&self) -> u32 { 20 }
+    fn name(&self) -> &str {
+        "Image Orientation (Patient)"
+    }
+    fn priority(&self) -> u32 {
+        20
+    }
 
     fn matches(&self, _tag: &Tag, keyword: &str, _vr: &str) -> bool {
         keyword == "ImageOrientationPatient"
@@ -394,8 +427,12 @@ impl AttributeRenderer for ImageOrientationPatientRenderer {
 struct FrameOfReferenceTransformationMatrixRenderer;
 
 impl AttributeRenderer for FrameOfReferenceTransformationMatrixRenderer {
-    fn name(&self) -> &str { "Frame of Reference Transformation Matrix" }
-    fn priority(&self) -> u32 { 30 }
+    fn name(&self) -> &str {
+        "Frame of Reference Transformation Matrix"
+    }
+    fn priority(&self) -> u32 {
+        30
+    }
 
     fn matches(&self, _tag: &Tag, keyword: &str, _vr: &str) -> bool {
         keyword == "FrameOfReferenceTransformationMatrix"
@@ -499,8 +536,12 @@ impl AttributeRenderer for FrameOfReferenceTransformationMatrixRenderer {
 struct PixelDataRenderer;
 
 impl AttributeRenderer for PixelDataRenderer {
-    fn name(&self) -> &str { "Pixel Data" }
-    fn priority(&self) -> u32 { 20 }
+    fn name(&self) -> &str {
+        "Pixel Data"
+    }
+    fn priority(&self) -> u32 {
+        20
+    }
     fn matches(&self, _tag: &Tag, keyword: &str, _vr: &str) -> bool {
         keyword == "PixelData"
     }
@@ -517,9 +558,15 @@ impl AttributeRenderer for PixelDataRenderer {
 pub struct RawRenderer;
 
 impl AttributeRenderer for RawRenderer {
-    fn name(&self) -> &str { "Raw" }
-    fn priority(&self) -> u32 { 0 }
-    fn matches(&self, _tag: &Tag, _keyword: &str, _vr: &str) -> bool { true }
+    fn name(&self) -> &str {
+        "Raw"
+    }
+    fn priority(&self) -> u32 {
+        0
+    }
+    fn matches(&self, _tag: &Tag, _keyword: &str, _vr: &str) -> bool {
+        true
+    }
 
     fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
         let mut v = value.to_owned();

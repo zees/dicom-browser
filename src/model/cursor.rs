@@ -27,21 +27,27 @@ impl Cursor3D {
     /// Centre the cursor in a volume of the given dimensions.
     pub fn centered(cols: u32, rows: u32, slices: usize) -> Self {
         Self {
-            x: cols  as f32 / 2.0,
-            y: rows   as f32 / 2.0,
+            x: cols as f32 / 2.0,
+            y: rows as f32 / 2.0,
             z: slices as f32 / 2.0,
         }
     }
 
     /// Clamp all components to valid voxel ranges.
     pub fn clamped(mut self, cols: u32, rows: u32, slices: usize) -> Self {
-        self.x = self.x.clamp(0.0, (cols  as f32 - 1.0).max(0.0));
-        self.y = self.y.clamp(0.0, (rows   as f32 - 1.0).max(0.0));
+        self.x = self.x.clamp(0.0, (cols as f32 - 1.0).max(0.0));
+        self.y = self.y.clamp(0.0, (rows as f32 - 1.0).max(0.0));
         self.z = self.z.clamp(0.0, (slices as f32 - 1.0).max(0.0));
         self
     }
 
-    pub fn axial_index(&self)    -> usize { self.z.round() as usize }
-    pub fn coronal_index(&self)  -> usize { self.y.round() as usize }
-    pub fn sagittal_index(&self) -> usize { self.x.round() as usize }
+    pub fn axial_index(&self) -> usize {
+        self.z.round() as usize
+    }
+    pub fn coronal_index(&self) -> usize {
+        self.y.round() as usize
+    }
+    pub fn sagittal_index(&self) -> usize {
+        self.x.round() as usize
+    }
 }

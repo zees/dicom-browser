@@ -5,8 +5,8 @@ use crate::config::TabBarPosition;
 use crate::model::extract_data::ExtractionRequest;
 use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::tab_strip::{
-    draw_baseline, paint_tab_shape, strip_frame, tab_palette, Orientation, TabPalette, CLOSE_SIZE,
-    PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TEXT_CLOSE_GAP,
+    CLOSE_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
+    TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_tab_shape, strip_frame, tab_palette,
 };
 
 // The per-area title tab and the loading spinner are part of the shared tab
@@ -180,9 +180,7 @@ fn show_active_tab_content(
                                 let progress = loaded as f32 / frame_total as f32;
                                 ui.add(
                                     egui::ProgressBar::new(progress)
-                                        .text(format!(
-                                            "Decoding: {loaded} / {frame_total} frames"
-                                        ))
+                                        .text(format!("Decoding: {loaded} / {frame_total} frames"))
                                         .animate(true),
                                 );
                             }
@@ -419,8 +417,10 @@ fn draw_one_tab(
     } else {
         pal.text_inactive
     };
-    let mut job =
-        LayoutJob::single_section(tab.label.clone(), TextFormat::simple(font.clone(), text_color));
+    let mut job = LayoutJob::single_section(
+        tab.label.clone(),
+        TextFormat::simple(font.clone(), text_color),
+    );
     job.wrap = TextWrapping::truncate_at_width(text_w);
     let galley = ui.painter().layout_job(job);
     let text_pos = Pos2::new(content_left, rect.center().y - galley.size().y / 2.0);
@@ -576,7 +576,10 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
 }
 
 fn tab_has_instance_menu(tab: &ViewerTab) -> bool {
-    matches!(tab.content, TabContent::Attribute { .. } | TabContent::StructuredReport { .. })
+    matches!(
+        tab.content,
+        TabContent::Attribute { .. } | TabContent::StructuredReport { .. }
+    )
 }
 
 fn tab_specialized_action(tab: &ViewerTab) -> Option<SpecializedViewAction> {
@@ -595,10 +598,7 @@ fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
         .enumerate()
         .filter_map(|(idx, tab)| match &tab.content {
             TabContent::Attribute { loading, path, .. } if !*loading => {
-                let detail = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
+                let detail = path.file_name().unwrap_or_default().to_string_lossy();
                 let label = if detail.is_empty() {
                     tab.label.clone()
                 } else {
@@ -606,11 +606,10 @@ fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
                 };
                 Some((idx, label))
             }
-            TabContent::StructuredReport { loading, sop_uid, .. } if !*loading => {
-                Some((idx, format!("{}: {}", tab.label, sop_uid)))
-            }
+            TabContent::StructuredReport {
+                loading, sop_uid, ..
+            } if !*loading => Some((idx, format!("{}: {}", tab.label, sop_uid))),
             _ => None,
         })
         .collect()
 }
-

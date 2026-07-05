@@ -5,8 +5,8 @@ use egui_extras::{Column, TableBuilder};
 
 use super::table_selection::{handle_cell, in_selection};
 use crate::model::extract_data::{
-    rows_to_csv, ExtractPreset, ExtractPresets, ExtractRow, ExtractionRequest, ExtractionScope,
-    SelectedTag,
+    ExtractPreset, ExtractPresets, ExtractRow, ExtractionRequest, ExtractionScope, SelectedTag,
+    rows_to_csv,
 };
 
 // ---------------------------------------------------------------------------
@@ -146,9 +146,7 @@ impl ExtractDataTab {
                 .id_salt("et_search_scroll")
                 .max_height(160.0)
                 .show(ui, |ui| {
-                    if self.search_results.is_empty()
-                        && self.search_query.trim().len() >= 2
-                    {
+                    if self.search_results.is_empty() && self.search_query.trim().len() >= 2 {
                         ui.label("No results.");
                         return;
                     }
@@ -158,8 +156,10 @@ impl ExtractDataTab {
                             if already {
                                 ui.label("✓");
                             } else if ui.small_button("+").clicked() {
-                                self.selected_tags
-                                    .push(SelectedTag { tag, name: name.clone() });
+                                self.selected_tags.push(SelectedTag {
+                                    tag,
+                                    name: name.clone(),
+                                });
                             }
                             ui.label(&name).on_hover_text(vr.to_string());
                         });
@@ -208,9 +208,7 @@ impl ExtractDataTab {
             {
                 let name = self.preset_name_input.trim().to_owned();
                 let tags = self.selected_tags.clone();
-                if let Some(existing) =
-                    self.presets.presets.iter_mut().find(|p| p.name == name)
-                {
+                if let Some(existing) = self.presets.presets.iter_mut().find(|p| p.name == name) {
                     existing.tags = tags;
                 } else {
                     self.presets.presets.push(ExtractPreset { name, tags });
@@ -228,7 +226,11 @@ impl ExtractDataTab {
                     {
                         self.selected_tags = preset.tags.clone();
                     }
-                    if ui.small_button("×").on_hover_text("Delete preset").clicked() {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Delete preset")
+                        .clicked()
+                    {
                         delete_idx = Some(i);
                     }
                 }
@@ -278,11 +280,9 @@ impl ExtractDataTab {
             None => {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        egui::RichText::new(
-                            "Select tags above and click Extract to see results.",
-                        )
-                        .italics()
-                        .color(egui::Color32::GRAY),
+                        egui::RichText::new("Select tags above and click Extract to see results.")
+                            .italics()
+                            .color(egui::Color32::GRAY),
                     );
                 });
             }
@@ -293,10 +293,7 @@ impl ExtractDataTab {
                 });
             }
             Some(ResultState::Error(e)) => {
-                ui.label(
-                    egui::RichText::new(format!("Error: {e}"))
-                        .color(egui::Color32::RED),
-                );
+                ui.label(egui::RichText::new(format!("Error: {e}")).color(egui::Color32::RED));
             }
             Some(ResultState::Done(_)) => {
                 self.show_results_table(ui);
@@ -334,10 +331,9 @@ impl ExtractDataTab {
             _ => return,
         };
 
-        if should_copy
-            && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
-                ctx.copy_text(copy_selection(rows, &self.tag_names, a, c));
-            }
+        if should_copy && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
+            ctx.copy_text(copy_selection(rows, &self.tag_names, a, c));
+        }
 
         // ── Toolbar ───────────────────────────────────────────────────────────
         ui.horizontal(|ui| {
@@ -381,8 +377,15 @@ impl ExtractDataTab {
                     let is_sel = in_selection(prev_anchor, prev_cursor, 0, 0);
                     let resp = ui.selectable_label(is_sel, "File");
                     handle_cell(
-                        &resp, ui, 0, 0, prev_drag_active, prev_anchor,
-                        &mut new_anchor, &mut new_cursor, &mut new_drag_active,
+                        &resp,
+                        ui,
+                        0,
+                        0,
+                        prev_drag_active,
+                        prev_anchor,
+                        &mut new_anchor,
+                        &mut new_cursor,
+                        &mut new_drag_active,
                     );
                 });
                 for (col_idx, (name, tag)) in self
@@ -398,8 +401,15 @@ impl ExtractDataTab {
                             .selectable_label(is_sel, name)
                             .on_hover_text(tag.as_str());
                         handle_cell(
-                            &resp, ui, 0, col, prev_drag_active, prev_anchor,
-                            &mut new_anchor, &mut new_cursor, &mut new_drag_active,
+                            &resp,
+                            ui,
+                            0,
+                            col,
+                            prev_drag_active,
+                            prev_anchor,
+                            &mut new_anchor,
+                            &mut new_cursor,
+                            &mut new_drag_active,
                         );
                     });
                 }
@@ -413,24 +423,30 @@ impl ExtractDataTab {
                     let row_coord = row_idx + 1;
                     body.row(18.0, |mut table_row| {
                         table_row.col(|ui| {
-                            let is_sel =
-                                in_selection(prev_anchor, prev_cursor, row_coord, 0);
+                            let is_sel = in_selection(prev_anchor, prev_cursor, row_coord, 0);
                             let resp = ui.selectable_label(
                                 is_sel,
                                 egui::RichText::new(&row.filename).monospace(),
                             );
                             handle_cell(
-                                &resp, ui, row_coord, 0, prev_drag_active,
-                                prev_anchor, &mut new_anchor, &mut new_cursor,
+                                &resp,
+                                ui,
+                                row_coord,
+                                0,
+                                prev_drag_active,
+                                prev_anchor,
+                                &mut new_anchor,
+                                &mut new_cursor,
                                 &mut new_drag_active,
                             );
                             resp.context_menu(|ui| {
                                 if ui.button("Copy selection").clicked() {
-                                    if let (Some(a), Some(c)) =
-                                        (prev_anchor, prev_cursor)
-                                    {
+                                    if let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
                                         ui.ctx().copy_text(copy_selection(
-                                            rows, &self.tag_names, a, c,
+                                            rows,
+                                            &self.tag_names,
+                                            a,
+                                            c,
                                         ));
                                     }
                                     ui.close();
@@ -440,23 +456,28 @@ impl ExtractDataTab {
                         for (col_idx, val) in row.values.iter().enumerate() {
                             let col = col_idx + 1;
                             table_row.col(|ui| {
-                                let is_sel = in_selection(
-                                    prev_anchor, prev_cursor, row_coord, col,
-                                );
+                                let is_sel = in_selection(prev_anchor, prev_cursor, row_coord, col);
                                 let resp = ui.selectable_label(is_sel, val.as_str());
                                 handle_cell(
-                                    &resp, ui, row_coord, col, prev_drag_active,
-                                    prev_anchor, &mut new_anchor, &mut new_cursor,
+                                    &resp,
+                                    ui,
+                                    row_coord,
+                                    col,
+                                    prev_drag_active,
+                                    prev_anchor,
+                                    &mut new_anchor,
+                                    &mut new_cursor,
                                     &mut new_drag_active,
                                 );
                                 let val_clone = val.clone();
                                 resp.context_menu(|ui| {
                                     if ui.button("Copy selection").clicked() {
-                                        if let (Some(a), Some(c)) =
-                                            (prev_anchor, prev_cursor)
-                                        {
+                                        if let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
                                             ui.ctx().copy_text(copy_selection(
-                                                rows, &self.tag_names, a, c,
+                                                rows,
+                                                &self.tag_names,
+                                                a,
+                                                c,
                                             ));
                                         } else {
                                             ui.ctx().copy_text(val_clone.clone());

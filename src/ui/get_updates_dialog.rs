@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{
+    Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc,
 };
 use std::thread;
 use std::time::Duration;
@@ -11,9 +12,9 @@ use log::{error, info};
 use serde_json::Value;
 
 use crate::backend::fhir::updates::{
-    create_subscription, delete_subscription, fetch_patient_blocking, format_human_name,
-    get_fhir_json, imaging_study_uid, run_webhook_server, series_modality, PatientFetchState,
-    UpdateEntry,
+    PatientFetchState, UpdateEntry, create_subscription, delete_subscription,
+    fetch_patient_blocking, format_human_name, get_fhir_json, imaging_study_uid,
+    run_webhook_server, series_modality,
 };
 use crate::config::{Connection, FhirConfig};
 
@@ -208,9 +209,9 @@ impl GetUpdatesDialog {
                         if ui.button("Check").clicked()
                             && let Some((_, _, cfg)) =
                                 fhir_connections.get(self.selected_fhir_idx).cloned()
-                            {
-                                self.check_capability(&cfg);
-                            }
+                        {
+                            self.check_capability(&cfg);
+                        }
                     });
                 }
                 ui.end_row();
@@ -261,17 +262,18 @@ impl GetUpdatesDialog {
                 );
                 if port_resp.changed()
                     && let Ok(port) = self.webhook_port.trim().parse::<u16>()
-                        && self.webhook_url.starts_with("http://localhost:") {
-                            self.webhook_url = format!("http://localhost:{port}/webhook/fhir");
-                        }
+                    && self.webhook_url.starts_with("http://localhost:")
+                {
+                    self.webhook_url = format!("http://localhost:{port}/webhook/fhir");
+                }
                 ui.end_row();
             });
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if !subscribed {
-                let patient_id_ok = !self.criteria_kind.needs_patient_id()
-                    || !self.patient_id.trim().is_empty();
+                let patient_id_ok =
+                    !self.criteria_kind.needs_patient_id() || !self.patient_id.trim().is_empty();
                 let can_subscribe = !fhir_connections.is_empty()
                     && patient_id_ok
                     && !self.webhook_url.trim().is_empty()
@@ -279,11 +281,10 @@ impl GetUpdatesDialog {
                 if ui
                     .add_enabled(can_subscribe, Button::new("Subscribe"))
                     .clicked()
-                    && let Some((_, _, cfg)) =
-                        fhir_connections.get(self.selected_fhir_idx).cloned()
-                    {
-                        self.start_subscription(&cfg);
-                    }
+                    && let Some((_, _, cfg)) = fhir_connections.get(self.selected_fhir_idx).cloned()
+                {
+                    self.start_subscription(&cfg);
+                }
             } else {
                 if ui.button("Unsubscribe").clicked() {
                     self.cancel_subscription();
@@ -331,21 +332,17 @@ impl GetUpdatesDialog {
                                 // anywhere on the row selects it, and the
                                 // shared `selected` flag paints the whole row
                                 // with the selection background.
-                                row_clicked |= ui
-                                    .selectable_label(selected, &entry.timestamp)
-                                    .clicked();
-                                row_clicked |= ui
-                                    .selectable_label(selected, &entry.method)
-                                    .clicked();
+                                row_clicked |=
+                                    ui.selectable_label(selected, &entry.timestamp).clicked();
+                                row_clicked |=
+                                    ui.selectable_label(selected, &entry.method).clicked();
                                 row_clicked |= ui
                                     .selectable_label(selected, &entry.resource_type)
                                     .clicked();
-                                row_clicked |= ui
-                                    .selectable_label(selected, &entry.resource_id)
-                                    .clicked();
-                                row_clicked |= ui
-                                    .selectable_label(selected, &entry.summary)
-                                    .clicked();
+                                row_clicked |=
+                                    ui.selectable_label(selected, &entry.resource_id).clicked();
+                                row_clicked |=
+                                    ui.selectable_label(selected, &entry.summary).clicked();
                                 ui.end_row();
                                 if row_clicked {
                                     clicked_row = Some(i);
@@ -532,8 +529,12 @@ impl GetUpdatesDialog {
     /// URL + token captured at Subscribe time; never re-fetches a hit.
     fn ensure_patient_for_selection(&mut self) {
         let Some(i) = self.selected_index else { return };
-        let Some(entry) = self.updates.get(i) else { return };
-        let Some(reference) = entry.patient_ref.clone() else { return };
+        let Some(entry) = self.updates.get(i) else {
+            return;
+        };
+        let Some(reference) = entry.patient_ref.clone() else {
+            return;
+        };
         if self.patient_cache.contains_key(&reference) {
             return;
         }
@@ -620,7 +621,9 @@ impl GetUpdatesDialog {
             None => {
                 let err = last_err.expect("bind retry loop must produce an error on failure");
                 error!("Failed to start webhook listener on port {port}: {err}");
-                return Err(format!("Cannot bind webhook listener on port {port}: {err}"));
+                return Err(format!(
+                    "Cannot bind webhook listener on port {port}: {err}"
+                ));
             }
         };
 
@@ -707,9 +710,10 @@ impl GetUpdatesDialog {
             for tag in tags {
                 if tag.get("system").and_then(Value::as_str)
                     == Some("https://hapifhir.io/fhir/CodeSystem/subscription-matching-strategy")
-                    && let Some(code) = tag.get("code").and_then(Value::as_str) {
-                        line.push_str(&format!(" — match: {code}"));
-                    }
+                    && let Some(code) = tag.get("code").and_then(Value::as_str)
+                {
+                    line.push_str(&format!(" — match: {code}"));
+                }
             }
         }
 
@@ -747,8 +751,7 @@ impl GetUpdatesDialog {
                     for res in resources {
                         if res.get("type").and_then(Value::as_str) == Some("Subscription") {
                             found_subscription = true;
-                            if let Some(inters) = res.get("interaction").and_then(Value::as_array)
-                            {
+                            if let Some(inters) = res.get("interaction").and_then(Value::as_array) {
                                 for i in inters {
                                     if let Some(code) = i.get("code").and_then(Value::as_str) {
                                         interactions.push(code.to_owned());
@@ -805,10 +808,7 @@ fn render_patient_details(ui: &mut Ui, patient: &Value) {
     }
     if let Some(identifiers) = patient.get("identifier").and_then(Value::as_array) {
         for ident in identifiers {
-            let system = ident
-                .get("system")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let system = ident.get("system").and_then(Value::as_str).unwrap_or("");
             let value = ident.get("value").and_then(Value::as_str).unwrap_or("");
             if value.is_empty() {
                 continue;

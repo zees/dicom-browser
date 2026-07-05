@@ -1,5 +1,5 @@
-pub mod dimse;
 pub mod dicomweb;
+pub mod dimse;
 pub mod fhir;
 pub mod filesystem;
 pub mod references;
@@ -9,15 +9,14 @@ pub mod trans_move;
 pub mod zip_writer;
 
 pub use send_rs::{
-    SendRsResult, SendRsScope, SendRsStatus,
-    new_transaction_uid, parse_send_result,
+    SendRsResult, SendRsScope, SendRsStatus, new_transaction_uid, parse_send_result,
 };
 
+use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use std::path::PathBuf;
-use dicom_object::{file::ReadPreamble, DefaultDicomObject, OpenFileOptions};
 use uuid::Uuid;
 
-use crate::config::{Connection, DimseConfig, DicomWebConfig, FileSystemConfig};
+use crate::config::{Connection, DicomWebConfig, DimseConfig, FileSystemConfig};
 
 // ---------------------------------------------------------------------------
 // Lazy-load state
@@ -38,8 +37,8 @@ pub enum LoadState {
 
 #[derive(Debug, Clone)]
 pub struct DicomAttribute {
-    pub tag: String,   // e.g. "(0010,0010)"
-    pub name: String,  // e.g. "Patient Name"
+    pub tag: String,  // e.g. "(0010,0010)"
+    pub name: String, // e.g. "Patient Name"
     pub value: String,
 }
 
@@ -146,11 +145,15 @@ impl std::fmt::Display for BackendError {
 }
 
 impl From<String> for BackendError {
-    fn from(s: String) -> Self { BackendError(s) }
+    fn from(s: String) -> Self {
+        BackendError(s)
+    }
 }
 
 impl From<&str> for BackendError {
-    fn from(s: &str) -> Self { BackendError(s.to_owned()) }
+    fn from(s: &str) -> Self {
+        BackendError(s.to_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,18 +182,18 @@ pub trait SendRsCapable: Send + Sync {
 pub struct CMovePushProgress {
     pub remaining: u16,
     pub completed: u16,
-    pub failed:    u16,
-    pub warning:   u16,
+    pub failed: u16,
+    pub warning: u16,
     /// Raw C-MOVE-RSP status word (0xFF00=Pending, 0x0000=Success, etc.).
     #[allow(dead_code)]
-    pub status:    u16,
+    pub status: u16,
 }
 
 /// Scope for a C-MOVE Push operation (external Move Destination).
 pub struct CMovePushScope {
-    pub study_uid:  String,
+    pub study_uid: String,
     pub series_uid: Option<String>,
-    pub sop_uid:    Option<String>,
+    pub sop_uid: Option<String>,
 }
 
 /// Implemented by backends that can issue a C-MOVE-RQ to an external AET
@@ -278,10 +281,14 @@ pub trait DicomBackend: Send + Sync {
         sop_class_uid: &str,
     ) -> Result<std::path::PathBuf, BackendError> {
         let obj = self.get_instance_object(
-            study_instance_uid, series_instance_uid, sop_instance_uid, sop_class_uid,
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
         )?;
         let path = std::env::temp_dir().join(format!("{}.dcm", Uuid::new_v4()));
-        obj.write_to_file(&path).map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
+        obj.write_to_file(&path)
+            .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
         Ok(path)
     }
 
@@ -339,11 +346,15 @@ pub trait DicomBackend: Send + Sync {
 
     /// Returns `Some` when this backend can act as a SEND-RS User Agent.
     /// Only DICOMweb backends implement this; DIMSE and FileSystem return `None`.
-    fn as_send_rs_capable(&self) -> Option<&dyn SendRsCapable> { None }
+    fn as_send_rs_capable(&self) -> Option<&dyn SendRsCapable> {
+        None
+    }
 
     /// Returns `Some` when this backend can issue a C-MOVE to an external AET.
     /// Only DIMSE backends implement this; DICOMweb and FileSystem return `None`.
-    fn as_cmove_push_capable(&self) -> Option<&dyn CMovePushCapable> { None }
+    fn as_cmove_push_capable(&self) -> Option<&dyn CMovePushCapable> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,18 +470,24 @@ pub fn resolve_address(input: &str, saved: &[Connection]) -> ResolvedAddress {
     match classify_address(addr) {
         AddressKind::DICOMweb => resolve_dicomweb(addr, saved),
         AddressKind::Dimse => resolve_dimse(addr, saved),
-        AddressKind::FileSystem if addr.starts_with("dicomfile://") => resolve_dicomfile(addr, saved),
+        AddressKind::FileSystem if addr.starts_with("dicomfile://") => {
+            resolve_dicomfile(addr, saved)
+        }
         AddressKind::FileSystem => resolve_filesystem(addr, saved),
     }
 }
 
 fn resolve_dicomweb(addr: &str, saved: &[Connection]) -> ResolvedAddress {
     let (base, nav_path) = split_base_and_navigation(addr);
-    let connection = saved.iter()
+    let connection = saved
+        .iter()
         .find(|c| c.address() == base)
         .cloned()
         .unwrap_or_else(|| Connection::DicomWeb(DicomWebConfig::new(base)));
-    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
+    ResolvedAddress {
+        connection,
+        target: parse_remote_navigation(nav_path),
+    }
 }
 
 fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
@@ -486,10 +503,9 @@ fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
         .find(|c| c.address() == base)
         .cloned()
         .map(|mut c| {
-            if use_tls
-                && let Connection::Dimse(cfg) = &mut c {
-                    cfg.use_tls = true;
-                }
+            if use_tls && let Connection::Dimse(cfg) = &mut c {
+                cfg.use_tls = true;
+            }
             c
         })
         .unwrap_or_else(|| {
@@ -497,7 +513,10 @@ fn resolve_dimse(addr: &str, saved: &[Connection]) -> ResolvedAddress {
             cfg.use_tls = use_tls;
             Connection::Dimse(cfg)
         });
-    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
+    ResolvedAddress {
+        connection,
+        target: parse_remote_navigation(nav_path),
+    }
 }
 
 fn resolve_dicomfile(addr: &str, saved: &[Connection]) -> ResolvedAddress {
@@ -508,7 +527,10 @@ fn resolve_dicomfile(addr: &str, saved: &[Connection]) -> ResolvedAddress {
         .find(|c| c.address() == base)
         .cloned()
         .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(base)));
-    ResolvedAddress { connection, target: parse_remote_navigation(nav_path) }
+    ResolvedAddress {
+        connection,
+        target: parse_remote_navigation(nav_path),
+    }
 }
 
 fn resolve_filesystem(addr: &str, saved: &[Connection]) -> ResolvedAddress {
@@ -519,21 +541,29 @@ fn resolve_filesystem(addr: &str, saved: &[Connection]) -> ResolvedAddress {
 
     if is_dir || (!is_file && slash_terminated) {
         let base = path.to_string_lossy().into_owned();
-        let connection = saved.iter()
+        let connection = saved
+            .iter()
             .find(|c| c.address() == base)
             .cloned()
             .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(base)));
-        ResolvedAddress { connection, target: NavigationTarget::LocalBrowse { path } }
+        ResolvedAddress {
+            connection,
+            target: NavigationTarget::LocalBrowse { path },
+        }
     } else {
         let root = path
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| addr.to_owned());
-        let connection = saved.iter()
+        let connection = saved
+            .iter()
             .find(|c| c.address() == root)
             .cloned()
             .unwrap_or_else(|| Connection::FileSystem(FileSystemConfig::new(root)));
-        ResolvedAddress { connection, target: NavigationTarget::LocalInstance { path } }
+        ResolvedAddress {
+            connection,
+            target: NavigationTarget::LocalInstance { path },
+        }
     }
 }
 
@@ -549,7 +579,10 @@ fn split_base_and_navigation(input: &str) -> (String, &str) {
 fn find_navigation_index(input: &str) -> Option<usize> {
     let lower = input.to_ascii_lowercase();
     let candidates = ["/study/", "/studies/", "/study", "/studies"];
-    candidates.into_iter().filter_map(|needle| lower.find(needle)).min()
+    candidates
+        .into_iter()
+        .filter_map(|needle| lower.find(needle))
+        .min()
 }
 
 fn parse_remote_navigation(path: &str) -> NavigationTarget {
@@ -648,10 +681,7 @@ pub fn is_spatial_reg(modality: &str) -> bool {
 }
 
 pub fn is_structured_report(modality: &str) -> bool {
-    matches!(
-        modality.to_uppercase().as_str(),
-        "SR" | "KO"
-    )
+    matches!(modality.to_uppercase().as_str(), "SR" | "KO")
 }
 
 /// Returns true for modalities that produce spatial image data
@@ -659,9 +689,25 @@ pub fn is_structured_report(modality: &str) -> bool {
 pub fn is_image_modality(modality: &str) -> bool {
     matches!(
         modality.to_uppercase().as_str(),
-        "CT" | "MR" | "PT" | "NM" | "CR" | "DX" | "XR" | "RG" | "RF"
-            | "MG" | "US" | "OT" | "SC" | "XA" | "XRF" | "ES" | "OP"
-            | "CBCT" | "PX" | "IO"
+        "CT" | "MR"
+            | "PT"
+            | "NM"
+            | "CR"
+            | "DX"
+            | "XR"
+            | "RG"
+            | "RF"
+            | "MG"
+            | "US"
+            | "OT"
+            | "SC"
+            | "XA"
+            | "XRF"
+            | "ES"
+            | "OP"
+            | "CBCT"
+            | "PX"
+            | "IO"
     )
 }
 
@@ -676,4 +722,3 @@ pub fn echo_connection(conn: &Connection) -> Result<String, String> {
         Connection::FileSystem(cfg) => filesystem::echo(cfg),
     }
 }
-

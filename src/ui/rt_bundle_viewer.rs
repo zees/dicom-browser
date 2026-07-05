@@ -1,6 +1,6 @@
 use egui::{Color32, RichText, Ui};
 
-use crate::model::{RtBundlePhase, RtBundleState, RtBundle};
+use crate::model::{RtBundle, RtBundlePhase, RtBundleState};
 use crate::ui::tree_view::TreeAction;
 
 // Accent colour matching the rest of the Structure View.
@@ -12,7 +12,11 @@ const GRAY: Color32 = Color32::from_gray(140);
 ///
 /// Returns `true` when the user clicks the "<- Back" button (caller should
 /// switch back to `StructureViewContent::QueryAttributes`).
-pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut Vec<TreeAction>) -> bool {
+pub fn show_rt_bundles(
+    ui: &mut Ui,
+    state: Option<&RtBundleState>,
+    actions: &mut Vec<TreeAction>,
+) -> bool {
     let mut back_clicked = false;
 
     // ── Header ──────────────────────────────────────────────────────────────
@@ -23,11 +27,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
                 back_clicked = true;
             }
             if let Some(state) = state {
-                ui.label(
-                    RichText::new(&state.scope_label)
-                        .small()
-                        .color(ACCENT),
-                );
+                ui.label(RichText::new(&state.scope_label).small().color(ACCENT));
             }
         });
     });
@@ -44,10 +44,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
     // ── Loading / error states ───────────────────────────────────────────────
     match &state.phase {
         RtBundlePhase::Error(msg) => {
-            ui.label(
-                RichText::new(format!("⚠ {msg}"))
-                    .color(Color32::from_rgb(200, 60, 60)),
-            );
+            ui.label(RichText::new(format!("⚠ {msg}")).color(Color32::from_rgb(200, 60, 60)));
             return back_clicked;
         }
         RtBundlePhase::Phase1InProgress if state.bundles.is_empty() => {
@@ -85,11 +82,20 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
             .show(ui, |ui| {
                 let mut sorted_indices: Vec<usize> = (0..state.bundles.len()).collect();
                 sorted_indices.sort_by(|&a, &b| {
-                    state.bundles[a].label.to_ascii_lowercase()
+                    state.bundles[a]
+                        .label
+                        .to_ascii_lowercase()
                         .cmp(&state.bundles[b].label.to_ascii_lowercase())
                 });
                 for idx in sorted_indices {
-                    show_bundle(ui, &state.bundles[idx], idx, phase2_pending, state.pi, actions);
+                    show_bundle(
+                        ui,
+                        &state.bundles[idx],
+                        idx,
+                        phase2_pending,
+                        state.pi,
+                        actions,
+                    );
                     ui.add_space(4.0);
                 }
 
@@ -116,13 +122,22 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
 // Per-bundle rendering
 // ---------------------------------------------------------------------------
 
-fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool, pi: usize, actions: &mut Vec<TreeAction>) {
+fn show_bundle(
+    ui: &mut Ui,
+    bundle: &RtBundle,
+    idx: usize,
+    phase2_pending: bool,
+    pi: usize,
+    actions: &mut Vec<TreeAction>,
+) {
     let has_all_three =
         bundle.plan.is_some() && bundle.structure_set.is_some() && !bundle.doses.is_empty();
 
     // Build the collapsing header title.
     let title_rich = if has_all_three {
-        RichText::new(format!("✓  {}", bundle.label)).color(GREEN_OK).strong()
+        RichText::new(format!("✓  {}", bundle.label))
+            .color(GREEN_OK)
+            .strong()
     } else {
         RichText::new(bundle.label.clone()).strong()
     };
@@ -134,17 +149,17 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
         let plan = bundle.plan.as_ref();
         Some(TreeAction::ViewRtDose {
             pi,
-            study_uid:    dose.study_uid.clone(),
-            series_uid:   dose.series_uid.clone(),
-            sop_uid:      dose.sop_uid.clone(),
+            study_uid: dose.study_uid.clone(),
+            series_uid: dose.series_uid.clone(),
+            sop_uid: dose.sop_uid.clone(),
             sop_class_uid: dose.sop_class_uid.clone(),
-            rtplan_study_uid:    plan.map(|p| p.study_uid.clone()),
-            rtplan_series_uid:   plan.map(|p| p.series_uid.clone()),
-            rtplan_sop_uid:      plan.map(|p| p.sop_uid.clone()),
+            rtplan_study_uid: plan.map(|p| p.study_uid.clone()),
+            rtplan_series_uid: plan.map(|p| p.series_uid.clone()),
+            rtplan_sop_uid: plan.map(|p| p.sop_uid.clone()),
             rtplan_sop_class_uid: plan.map(|p| p.sop_class_uid.clone()),
-            rtstruct_study_uid:    ss.map(|s| s.study_uid.clone()),
-            rtstruct_series_uid:   ss.map(|s| s.series_uid.clone()),
-            rtstruct_sop_uid:      ss.map(|s| s.sop_uid.clone()),
+            rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
+            rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
+            rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
         })
     } else if let Some(plan) = &bundle.plan {
@@ -155,29 +170,38 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
             series_uid: plan.series_uid.clone(),
             sop_uid: plan.sop_uid.clone(),
             sop_class_uid: plan.sop_class_uid.clone(),
-            rtstruct_study_uid:    ss.map(|s| s.study_uid.clone()),
-            rtstruct_series_uid:   ss.map(|s| s.series_uid.clone()),
-            rtstruct_sop_uid:      ss.map(|s| s.sop_uid.clone()),
+            rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
+            rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
+            rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
         })
-    } else { bundle.structure_set.as_ref().map(|ss| TreeAction::ViewRtStructureSetFromBundle {
-            pi,
-            study_uid: ss.study_uid.clone(),
-            series_uid: ss.series_uid.clone(),
-            sop_uid: ss.sop_uid.clone(),
-            sop_class_uid: ss.sop_class_uid.clone(),
-        }) };
+    } else {
+        bundle
+            .structure_set
+            .as_ref()
+            .map(|ss| TreeAction::ViewRtStructureSetFromBundle {
+                pi,
+                study_uid: ss.study_uid.clone(),
+                series_uid: ss.series_uid.clone(),
+                sop_uid: ss.sop_uid.clone(),
+                sop_class_uid: ss.sop_class_uid.clone(),
+            })
+    };
 
     let id = ui.make_persistent_id(("rt_bundle", idx));
-    let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     state
         .show_header(ui, |ui| {
             ui.strong(title_rich);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(action) = view_action
-                    && ui.add_enabled(!phase2_pending, egui::Button::new("View").small()).clicked() {
-                        actions.push(action);
-                    }
+                    && ui
+                        .add_enabled(!phase2_pending, egui::Button::new("View").small())
+                        .clicked()
+                {
+                    actions.push(action);
+                }
             });
         })
         .body(|ui| {
@@ -187,7 +211,11 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                     ui.label(RichText::new("Plan:").strong().color(ACCENT));
                     ui.label(&plan.plan_label);
                     if !plan.plan_name.is_empty() && plan.plan_name != plan.plan_label {
-                        ui.label(RichText::new(format!("({})", plan.plan_name)).color(GRAY).small());
+                        ui.label(
+                            RichText::new(format!("({})", plan.plan_name))
+                                .color(GRAY)
+                                .small(),
+                        );
                     }
                     ui.label(
                         RichText::new(format!(", {} beam(s)", plan.num_beams))
@@ -195,10 +223,13 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                             .color(GRAY),
                     );
                     ui.label(
-                        RichText::new(format!(", …{}", &plan.sop_uid[plan.sop_uid.len().saturating_sub(8)..]))
-                            .monospace()
-                            .small()
-                            .color(GRAY),
+                        RichText::new(format!(
+                            ", …{}",
+                            &plan.sop_uid[plan.sop_uid.len().saturating_sub(8)..]
+                        ))
+                        .monospace()
+                        .small()
+                        .color(GRAY),
                     );
                     if ui.small_button("Open").clicked() {
                         actions.push(TreeAction::OpenInstanceAttributesByUid {
@@ -224,10 +255,13 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                             .color(GRAY),
                     );
                     ui.label(
-                        RichText::new(format!(", …{}", &ss.sop_uid[ss.sop_uid.len().saturating_sub(8)..]))
-                            .monospace()
-                            .small()
-                            .color(GRAY),
+                        RichText::new(format!(
+                            ", …{}",
+                            &ss.sop_uid[ss.sop_uid.len().saturating_sub(8)..]
+                        ))
+                        .monospace()
+                        .small()
+                        .color(GRAY),
                     );
                     if ui.small_button("Open").clicked() {
                         actions.push(TreeAction::OpenInstanceAttributesByUid {
@@ -240,7 +274,12 @@ fn show_bundle(ui: &mut Ui, bundle: &RtBundle, idx: usize, phase2_pending: bool,
                         });
                     }
                 });
-            } else if bundle.plan.as_ref().and_then(|p| p.referenced_rtstruct_uid.as_ref()).is_some() {
+            } else if bundle
+                .plan
+                .as_ref()
+                .and_then(|p| p.referenced_rtstruct_uid.as_ref())
+                .is_some()
+            {
                 // Plan references a RTSTRUCT that wasn't found.
                 ui.label(
                     RichText::new("(referenced structure set not available)")

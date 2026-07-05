@@ -34,7 +34,10 @@ pub fn show_tls_cert_dialog(
             ui.label("Verify the fingerprint out-of-band before trusting this certificate.");
             ui.separator();
 
-            ui.label(format!("Endpoint: {}:{}", diagnostics.host, diagnostics.port));
+            ui.label(format!(
+                "Endpoint: {}:{}",
+                diagnostics.host, diagnostics.port
+            ));
 
             if diagnostics.info.is_self_signed {
                 ui.colored_label(

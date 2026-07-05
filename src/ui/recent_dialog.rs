@@ -91,16 +91,23 @@ pub fn show_recent_items_window(
                                 if response.double_clicked() && item.exists {
                                     activated = Some(idx);
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(&item.opened_at_label)
-                                            .small()
-                                            .color(Color32::from_gray(160)),
-                                    );
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&item.opened_at_label)
+                                                .small()
+                                                .color(Color32::from_gray(160)),
+                                        );
+                                    },
+                                );
                             });
                             if !item.subtitle.is_empty() {
-                                ui.label(RichText::new(&item.subtitle).small().color(Color32::from_gray(180)));
+                                ui.label(
+                                    RichText::new(&item.subtitle)
+                                        .small()
+                                        .color(Color32::from_gray(180)),
+                                );
                             }
                             ui.label(
                                 RichText::new(item.locator)
@@ -121,16 +128,20 @@ pub fn show_recent_items_window(
                 });
 
             if let Some(locator) = selected_locator.as_deref()
-                && let Some((idx, item)) = items.iter().enumerate().find(|(_, item)| item.locator == locator) {
-                    ui.separator();
-                    let can_open = item.exists;
-                    if ui
-                        .add_enabled(can_open, egui::Button::new("Open Selected"))
-                        .clicked()
-                    {
-                        activated = Some(idx);
-                    }
+                && let Some((idx, item)) = items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| item.locator == locator)
+            {
+                ui.separator();
+                let can_open = item.exists;
+                if ui
+                    .add_enabled(can_open, egui::Button::new("Open Selected"))
+                    .clicked()
+                {
+                    activated = Some(idx);
                 }
+            }
         });
 
     activated

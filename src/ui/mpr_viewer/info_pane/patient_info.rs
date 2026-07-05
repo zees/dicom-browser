@@ -1,23 +1,25 @@
 use egui::{Color32, RichText, Ui};
 
-use super::super::{format_dicom_date, format_patient_name, MprViewer};
+use super::super::geometry::{patient_to_voxel_unclamped, voxel_to_patient};
 use super::super::types::PaneDirtyFlags;
-use super::super::geometry::{voxel_to_patient, patient_to_voxel_unclamped};
-use super::{TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED};
+use super::super::{MprViewer, format_dicom_date, format_patient_name};
+use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     // Snapshot to avoid borrow conflicts when setting pending_open_instance.
     let instances: Vec<(String, String, String, String, String, String)> = viewer
         .loaded_instances
         .iter()
-        .map(|r| (
-            r.label.clone(),
-            r.modality.clone(),
-            r.study_uid.clone(),
-            r.series_uid.clone(),
-            r.sop_uid.clone(),
-            r.sop_class_uid.clone(),
-        ))
+        .map(|r| {
+            (
+                r.label.clone(),
+                r.modality.clone(),
+                r.study_uid.clone(),
+                r.series_uid.clone(),
+                r.sop_uid.clone(),
+                r.sop_class_uid.clone(),
+            )
+        })
         .collect();
 
     let mut open_idx: Option<usize> = None;
@@ -25,7 +27,12 @@ pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
         let tail = &sop_uid[sop_uid.len().saturating_sub(8)..];
         ui.horizontal(|ui| {
             ui.label(RichText::new(label).small().color(TEXT_PRIMARY));
-            ui.label(RichText::new(format!("…{tail}")).small().monospace().color(TEXT_MUTED));
+            ui.label(
+                RichText::new(format!("…{tail}"))
+                    .small()
+                    .monospace()
+                    .color(TEXT_MUTED),
+            );
             if ui.small_button("View").clicked() {
                 open_idx = Some(i);
             }
@@ -59,13 +66,16 @@ pub(super) fn format_dicom_time_hhmm(raw: &str) -> String {
 pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
     let p = &viewer.patient;
-    let has_patient_info = !p.name.is_empty()
-        || !p.id.is_empty()
-        || !p.birth_date.is_empty()
-        || !p.sex.is_empty();
+    let has_patient_info =
+        !p.name.is_empty() || !p.id.is_empty() || !p.birth_date.is_empty() || !p.sex.is_empty();
 
     if !has_patient_info && viewer.rt_bundle_info.is_none() {
-        ui.label(RichText::new("No patient metadata loaded.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No patient metadata loaded.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     }
 
@@ -75,7 +85,11 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
         .show(ui, |ui| {
             if !p.name.is_empty() {
                 ui.label(RichText::new("Name").color(dim).small());
-                ui.label(RichText::new(format_patient_name(&p.name)).small().color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new(format_patient_name(&p.name))
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.end_row();
             }
             if !p.id.is_empty() {
@@ -85,7 +99,11 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
             }
             if !p.birth_date.is_empty() {
                 ui.label(RichText::new("DOB").color(dim).small());
-                ui.label(RichText::new(format_dicom_date(&p.birth_date)).small().color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new(format_dicom_date(&p.birth_date))
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.end_row();
             }
             if !p.sex.is_empty() {
@@ -104,9 +122,9 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 let time_str = format_dicom_time_hhmm(&info.time);
                 let datetime = match (date_str.is_empty(), time_str.is_empty()) {
                     (false, false) => format!("{date_str} {time_str}"),
-                    (false, true)  => date_str,
-                    (true,  false) => time_str,
-                    (true,  true)  => String::new(),
+                    (false, true) => date_str,
+                    (true, false) => time_str,
+                    (true, true) => String::new(),
                 };
                 if !datetime.is_empty() {
                     ui.label(RichText::new("Date").color(dim).small());
@@ -121,9 +139,9 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 let time_str = format_dicom_time_hhmm(&viewer.series_time);
                 let datetime = match (date_str.is_empty(), time_str.is_empty()) {
                     (false, false) => format!("{date_str} {time_str}"),
-                    (false, true)  => date_str,
-                    (true,  false) => time_str,
-                    (true,  true)  => String::new(),
+                    (false, true) => date_str,
+                    (true, false) => time_str,
+                    (true, true) => String::new(),
                 };
                 if !datetime.is_empty() {
                     ui.label(RichText::new("Date").color(dim).small());
@@ -142,14 +160,26 @@ pub(super) fn show_cursor_coordinates(
     dirty: &mut PaneDirtyFlags,
 ) {
     let Some((nz, ny, nx)) = vol_dims else {
-        ui.label(RichText::new("No volume loaded.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No volume loaded.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
 
     let (dz, dy, dx) = spacing;
-    let iop    = viewer.iop_or_identity();
+    let iop = viewer.iop_or_identity();
     let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-    let lps = voxel_to_patient(iop, origin, spacing, viewer.cursor.x, viewer.cursor.y, viewer.cursor.z);
+    let lps = voxel_to_patient(
+        iop,
+        origin,
+        spacing,
+        viewer.cursor.x,
+        viewer.cursor.y,
+        viewer.cursor.z,
+    );
     let mut x_mm = lps[0];
     let mut y_mm = lps[1];
     let mut z_mm = lps[2];
@@ -159,29 +189,41 @@ pub(super) fn show_cursor_coordinates(
         ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
         ui.horizontal(|ui| {
             ui.label(RichText::new("X").color(TEXT_SECONDARY).small());
-            if ui.add(egui::DragValue::new(&mut x_mm).speed(step)).changed()
-                && let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm]) {
-                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
+            if ui
+                .add(egui::DragValue::new(&mut x_mm).speed(step))
+                .changed()
+                && let Some((vx, vy, vz)) =
+                    patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
+            {
+                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
             ui.label(RichText::new("Y").color(TEXT_SECONDARY).small());
-            if ui.add(egui::DragValue::new(&mut y_mm).speed(step)).changed()
-                && let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm]) {
-                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
+            if ui
+                .add(egui::DragValue::new(&mut y_mm).speed(step))
+                .changed()
+                && let Some((vx, vy, vz)) =
+                    patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
+            {
+                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
             ui.label(RichText::new("Z").color(TEXT_SECONDARY).small());
-            if ui.add(egui::DragValue::new(&mut z_mm).speed(step)).changed()
-                && let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm]) {
-                    viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                    viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                    viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                    dirty.mark_all();
-                }
+            if ui
+                .add(egui::DragValue::new(&mut z_mm).speed(step))
+                .changed()
+                && let Some((vx, vy, vz)) =
+                    patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
+            {
+                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+                dirty.mark_all();
+            }
         });
     });
 }

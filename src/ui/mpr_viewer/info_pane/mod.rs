@@ -4,34 +4,34 @@ use super::MprViewer;
 use super::types::{InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags};
 
 // Submodule declarations
-mod patient_info;
-mod dvh_pane;
+mod bev_pane;
 mod dose_wash;
-mod registration;
-mod roi_table;
+mod dvh_pane;
 mod geometry_pane;
 mod mlc_pane;
-mod bev_pane;
+mod patient_info;
+mod registration;
+mod roi_table;
 mod three_d_pane;
 
 // Re-export submodule functions used by this mod
-use patient_info::{show_patient_summary, show_loaded_instances, show_cursor_coordinates};
-use dvh_pane::render_dvh;
+use bev_pane::{render_bev_dummy, show_bev_meta_controls};
 use dose_wash::render_dose_wash;
+use dvh_pane::render_dvh;
+use geometry_pane::{render_geometry, render_geometry_compact};
+use mlc_pane::{render_mlc_view, show_mlc_beam_selector};
+use patient_info::{show_cursor_coordinates, show_loaded_instances, show_patient_summary};
 use registration::render_registration_overlay;
 use roi_table::{render_roi_table, render_roi_table_compact};
-use geometry_pane::{render_geometry, render_geometry_compact};
-use mlc_pane::{show_mlc_beam_selector, render_mlc_view};
-use bev_pane::{show_bev_meta_controls, render_bev_dummy};
-use three_d_pane::{show_threed_meta_controls, render_three_d};
+use three_d_pane::{render_three_d, show_threed_meta_controls};
 
 // Color constants — accessible from child modules via super::
- const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
- const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
- const TEXT_MUTED: Color32 = Color32::from_rgb(170, 170, 170);
- const TAB_ACTIVE_FILL: Color32 = Color32::from_rgb(54, 92, 138);
- const TAB_IDLE_FILL: Color32 = Color32::from_rgb(36, 36, 36);
- const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 240);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
+const TEXT_MUTED: Color32 = Color32::from_rgb(170, 170, 170);
+const TAB_ACTIVE_FILL: Color32 = Color32::from_rgb(54, 92, 138);
+const TAB_IDLE_FILL: Color32 = Color32::from_rgb(36, 36, 36);
+const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
 
 type RenderFn = fn(
     &mut MprViewer,
@@ -120,8 +120,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
 pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
     // ── View pane: must stay a visible View pane ─────────────────────────────
     let view_plugin = plugin_for(viewer.active_info_pane);
-    let view_valid = view_plugin.category == PaneCategory::View
-        && (view_plugin.is_visible)(viewer);
+    let view_valid = view_plugin.category == PaneCategory::View && (view_plugin.is_visible)(viewer);
     if !view_valid {
         if let Some(p) = INFO_PANES
             .iter()
@@ -139,9 +138,10 @@ pub(super) fn ensure_active_info_pane(viewer: &mut MprViewer) {
 
     // ── Meta pane: deactivate if it is no longer visible ─────────────────────
     if let Some(meta_kind) = viewer.active_meta_pane
-        && !(plugin_for(meta_kind).is_visible)(viewer) {
-            viewer.active_meta_pane = None;
-        }
+        && !(plugin_for(meta_kind).is_visible)(viewer)
+    {
+        viewer.active_meta_pane = None;
+    }
 }
 
 pub(super) fn show_info_sidebar(
@@ -162,7 +162,11 @@ pub(super) fn show_info_sidebar(
 
         if !viewer.loaded_instances.is_empty() {
             ui.separator();
-            ui.label(RichText::new("Loaded Instances").strong().color(TEXT_PRIMARY));
+            ui.label(
+                RichText::new("Loaded Instances")
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             ui.add_space(4.0);
             show_loaded_instances(viewer, ui);
         }
@@ -178,7 +182,11 @@ pub(super) fn show_info_sidebar(
         show_view_pane_buttons(viewer, ui);
 
         ui.separator();
-        ui.label(RichText::new("Meta Information").strong().color(TEXT_PRIMARY));
+        ui.label(
+            RichText::new("Meta Information")
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
         ui.add_space(4.0);
         show_meta_info_section(viewer, ui, vol_dims, spacing, dirty);
 
@@ -204,7 +212,11 @@ fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
                     .size(12.0)
                     .color(TEXT_PRIMARY);
                 let button = egui::Button::new(label)
-                    .fill(if selected { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+                    .fill(if selected {
+                        TAB_ACTIVE_FILL
+                    } else {
+                        TAB_IDLE_FILL
+                    })
                     .stroke(egui::Stroke::new(1.0, TAB_STROKE));
                 if ui.add_sized([btn_w, 22.0], button).clicked() {
                     viewer.active_info_pane = plugin.kind;
@@ -271,7 +283,11 @@ fn show_meta_info_section(
                 .size(12.0)
                 .color(TEXT_PRIMARY);
             let btn = egui::Button::new(label)
-                .fill(if active { TAB_ACTIVE_FILL } else { TAB_IDLE_FILL })
+                .fill(if active {
+                    TAB_ACTIVE_FILL
+                } else {
+                    TAB_IDLE_FILL
+                })
                 .stroke(egui::Stroke::new(1.0, TAB_STROKE));
             if ui.add(btn).clicked() {
                 viewer.active_meta_pane = if active { None } else { Some(plugin.kind) };
@@ -293,12 +309,10 @@ fn show_meta_info_section(
     egui::ScrollArea::vertical()
         .id_salt(("meta_pane_content", meta_plugin.label))
         .max_height(240.0)
-        .show(ui, |ui| {
-            match meta_kind {
-                InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, dirty),
-                InfoPaneKind::Markers  => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
-                _                      => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
-            }
+        .show(ui, |ui| match meta_kind {
+            InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, dirty),
+            InfoPaneKind::Markers => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
+            _ => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
         });
 }
 
@@ -443,7 +457,11 @@ fn pane_button_label(plugin: &InfoPanePlugin, viewer: &MprViewer) -> String {
         InfoPaneKind::RoiTable => format!("{} ({})", plugin.label, viewer.structures.len()),
         InfoPaneKind::Markers => {
             let n = viewer.markers.len() + viewer.geometry_items.len();
-            if n > 0 { format!("{} ({n})", plugin.label) } else { plugin.label.to_owned() }
+            if n > 0 {
+                format!("{} ({n})", plugin.label)
+            } else {
+                plugin.label.to_owned()
+            }
         }
         _ => plugin.label.to_owned(),
     }

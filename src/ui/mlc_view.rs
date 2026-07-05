@@ -65,7 +65,12 @@ impl MlcViewerDialog {
 
 pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
     if state.plan.beams.is_empty() {
-        ui.label(RichText::new("No beams in RT Plan.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No beams in RT Plan.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     }
 
@@ -219,14 +224,30 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .column(Column::initial(50.0).at_least(40.0)) // Gantry stop
                 .column(Column::initial(45.0).at_least(40.0)) // PSA
                 .header(22.0, |mut h| {
-                    h.col(|ui| { ui.strong("#"); });
-                    h.col(|ui| { ui.strong("Name"); });
-                    h.col(|ui| { ui.strong("Delivery"); });
-                    h.col(|ui| { ui.strong("Machine"); });
-                    h.col(|ui| { ui.strong("Tech."); });
-                    h.col(|ui| { ui.strong("G-start°"); });
-                    h.col(|ui| { ui.strong("G-stop°"); });
-                    h.col(|ui| { ui.strong("PSA°"); });
+                    h.col(|ui| {
+                        ui.strong("#");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Name");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Delivery");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Machine");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Tech.");
+                    });
+                    h.col(|ui| {
+                        ui.strong("G-start°");
+                    });
+                    h.col(|ui| {
+                        ui.strong("G-stop°");
+                    });
+                    h.col(|ui| {
+                        ui.strong("PSA°");
+                    });
                 })
                 .body(|mut body| {
                     for (i, beam) in state.plan.beams.iter().enumerate() {
@@ -253,14 +274,30 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
                         body.row(20.0, |mut row| {
                             row.set_selected(i == selected);
-                            row.col(|ui| { ui.label(RichText::new(beam.number.to_string()).small()); });
-                            row.col(|ui| { ui.label(RichText::new(name).small()); });
-                            row.col(|ui| { ui.label(RichText::new(&beam.treatment_delivery_type).small()); });
-                            row.col(|ui| { ui.label(RichText::new(&beam.treatment_machine_name).small()); });
-                            row.col(|ui| { ui.label(RichText::new(tech).small()); });
-                            row.col(|ui| { ui.label(RichText::new(g_start).small()); });
-                            row.col(|ui| { ui.label(RichText::new(g_stop).small()); });
-                            row.col(|ui| { ui.label(RichText::new(psa).small()); });
+                            row.col(|ui| {
+                                ui.label(RichText::new(beam.number.to_string()).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(name).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(&beam.treatment_delivery_type).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(&beam.treatment_machine_name).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(tech).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(g_start).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(g_stop).small());
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(psa).small());
+                            });
                             if row.response().clicked() {
                                 clicked = Some(i);
                             }
@@ -270,10 +307,11 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
         });
 
     if let Some(i) = clicked
-        && i != state.selected_beam {
-            state.selected_beam = i;
-            state.selected_cp = 0;
-        }
+        && i != state.selected_beam
+    {
+        state.selected_beam = i;
+        state.selected_cp = 0;
+    }
 }
 
 // ── Center pane: detail header + canvas ──────────────────────────────────────
@@ -313,7 +351,12 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
             format!("{} ({})", beam.name, beam.number)
         };
         let gantry_txt = if is_arc {
-            let dir = match cp.gantry_rotation_direction.trim().to_ascii_uppercase().as_str() {
+            let dir = match cp
+                .gantry_rotation_direction
+                .trim()
+                .to_ascii_uppercase()
+                .as_str()
+            {
                 "CW" => " CW",
                 "CC" | "CCW" => " CCW",
                 _ => "",
@@ -336,7 +379,11 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
                     detail_sep(ui);
                     detail_pair(ui, "CP", &cp_txt);
                     detail_sep(ui);
-                    detail_pair(ui, if is_arc { "Gantry (arc)" } else { "Gantry" }, &gantry_txt);
+                    detail_pair(
+                        ui,
+                        if is_arc { "Gantry (arc)" } else { "Gantry" },
+                        &gantry_txt,
+                    );
                     detail_sep(ui);
                     // Collimator, gated by a checkbox. When disabled the angle is
                     // shown as 0° with the real planned angle in parentheses, and
@@ -376,7 +423,11 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
         .and_then(|c| c.mlc_leaf_positions_mm.as_deref());
 
     // ── Leaf positions (Bank A / Bank B) ──────────────────────────────────────
-    ui.label(RichText::new("Leaf positions (mm)").small().color(TEXT_SECONDARY));
+    ui.label(
+        RichText::new("Leaf positions (mm)")
+            .small()
+            .color(TEXT_SECONDARY),
+    );
     ui.add_space(2.0);
 
     let jaw_block_h = 110.0;
@@ -398,9 +449,15 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
                     .column(Column::remainder().at_least(45.0))
                     .column(Column::remainder().at_least(45.0))
                     .header(20.0, |mut h| {
-                        h.col(|ui| { ui.strong("Leaf"); });
-                        h.col(|ui| { ui.strong("Bank A"); });
-                        h.col(|ui| { ui.strong("Bank B"); });
+                        h.col(|ui| {
+                            ui.strong("Leaf");
+                        });
+                        h.col(|ui| {
+                            ui.strong("Bank A");
+                        });
+                        h.col(|ui| {
+                            ui.strong("Bank B");
+                        });
                     })
                     .body(|mut body| {
                         for i in 0..pairs {
@@ -409,9 +466,17 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
                             let changed_a = leaf_changed(prev_positions, i, a);
                             let changed_b = leaf_changed(prev_positions, i + pairs, b);
                             body.row(18.0, |mut row| {
-                                row.col(|ui| { ui.label(RichText::new((i + 1).to_string()).small().monospace()); });
-                                row.col(|ui| { leaf_value_cell(ui, a, changed_a); });
-                                row.col(|ui| { leaf_value_cell(ui, b, changed_b); });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new((i + 1).to_string()).small().monospace(),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    leaf_value_cell(ui, a, changed_a);
+                                });
+                                row.col(|ui| {
+                                    leaf_value_cell(ui, b, changed_b);
+                                });
                             });
                         }
                     });
@@ -452,7 +517,10 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     // Rows are the jaw pairs (X, Y); columns are the two jaws of each pair.
     // Column "1"/"2" map to the IEC 61217 names X1/X2 and Y1/Y2.
-    let fmt = |v: Option<f32>| v.map(|x| format!("{:.1}", x)).unwrap_or_else(|| "—".to_owned());
+    let fmt = |v: Option<f32>| {
+        v.map(|x| format!("{:.1}", x))
+            .unwrap_or_else(|| "—".to_owned())
+    };
     TableBuilder::new(ui)
         .id_salt("mlc_jaw_table")
         .striped(true)
@@ -462,20 +530,38 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
         .column(Column::remainder().at_least(45.0))
         .column(Column::remainder().at_least(45.0))
         .header(20.0, |mut h| {
-            h.col(|ui| { ui.strong(""); });
-            h.col(|ui| { ui.strong("1"); });
-            h.col(|ui| { ui.strong("2"); });
+            h.col(|ui| {
+                ui.strong("");
+            });
+            h.col(|ui| {
+                ui.strong("1");
+            });
+            h.col(|ui| {
+                ui.strong("2");
+            });
         })
         .body(|mut body| {
             body.row(18.0, |mut row| {
-                row.col(|ui| { ui.label(RichText::new("X").small()); });
-                row.col(|ui| { ui.label(RichText::new(fmt(jaws_x.map(|j| j[0]))).small().monospace()); });
-                row.col(|ui| { ui.label(RichText::new(fmt(jaws_x.map(|j| j[1]))).small().monospace()); });
+                row.col(|ui| {
+                    ui.label(RichText::new("X").small());
+                });
+                row.col(|ui| {
+                    ui.label(RichText::new(fmt(jaws_x.map(|j| j[0]))).small().monospace());
+                });
+                row.col(|ui| {
+                    ui.label(RichText::new(fmt(jaws_x.map(|j| j[1]))).small().monospace());
+                });
             });
             body.row(18.0, |mut row| {
-                row.col(|ui| { ui.label(RichText::new("Y").small()); });
-                row.col(|ui| { ui.label(RichText::new(fmt(jaws_y.map(|j| j[0]))).small().monospace()); });
-                row.col(|ui| { ui.label(RichText::new(fmt(jaws_y.map(|j| j[1]))).small().monospace()); });
+                row.col(|ui| {
+                    ui.label(RichText::new("Y").small());
+                });
+                row.col(|ui| {
+                    ui.label(RichText::new(fmt(jaws_y.map(|j| j[0]))).small().monospace());
+                });
+                row.col(|ui| {
+                    ui.label(RichText::new(fmt(jaws_y.map(|j| j[1]))).small().monospace());
+                });
             });
         });
 }
@@ -503,7 +589,12 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
     let rt_plan = &state.plan;
 
     let Some(beam) = rt_plan.beams.get(state.selected_beam) else {
-        ui.label(RichText::new("No beam selected.").small().italics().color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("No beam selected.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
         return;
     };
 
@@ -512,14 +603,23 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
     let cp = &beam.control_points[cp_idx];
 
     // Jaws: current CP, fall back to first CP that has the data.
-    let jaws_x = cp.jaws_x_mm
+    let jaws_x = cp
+        .jaws_x_mm
         .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_x_mm));
-    let jaws_y = cp.jaws_y_mm
+    let jaws_y = cp
+        .jaws_y_mm
         .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_y_mm));
 
     // View extent driven by MLC boundaries and jaws.
-    let mlc_max = beam.mlc.as_ref()
-        .map(|m| m.leaf_boundaries_mm.iter().cloned().fold(0.0f32, |a, b| a.max(b.abs())))
+    let mlc_max = beam
+        .mlc
+        .as_ref()
+        .map(|m| {
+            m.leaf_boundaries_mm
+                .iter()
+                .cloned()
+                .fold(0.0f32, |a, b| a.max(b.abs()))
+        })
         .unwrap_or(100.0);
     let jaw_max = [
         jaws_x.map(|j| j[0].abs().max(j[1].abs())),
@@ -543,7 +643,11 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
     // Collimator angle derived directly from the control point — no volume needed.
     // When the user unchecks the collimator box, the aperture is drawn upright
     // (0°) regardless of the planned angle.
-    let coll_deg = if state.apply_collimator { cp.collimator_angle_deg } else { 0.0 };
+    let coll_deg = if state.apply_collimator {
+        cp.collimator_angle_deg
+    } else {
+        0.0
+    };
     let coll_rad = coll_deg.to_radians();
     let cos_c = coll_rad.cos();
     let sin_c = coll_rad.sin();
@@ -566,13 +670,21 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     painter.rect_filled(rect, 0.0, Color32::from_gray(8));
 
-    let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    let hover_pos = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|p| rect.contains(*p));
 
     let hovered_tooltip = paint_mlc_aperture(
-        &painter, rect, hover_pos,
-        jaws_x, jaws_y,
-        mlc_def, mlc_positions,
-        cos_c, sin_c, scale,
+        &painter,
+        rect,
+        hover_pos,
+        jaws_x,
+        jaws_y,
+        mlc_def,
+        mlc_positions,
+        cos_c,
+        sin_c,
+        scale,
         LeafStyle::Outline,
         outline_leaf_len,
     );
@@ -583,11 +695,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     // ── Hover tooltip ─────────────────────────────────────────────────────────
     if let Some((pos, text)) = hovered_tooltip {
-        let galley = painter.layout_no_wrap(
-            text,
-            FontId::proportional(11.0),
-            Color32::WHITE,
-        );
+        let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), Color32::WHITE);
         let tl = Pos2::new(
             (pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
             (pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
@@ -617,19 +725,18 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
             return (0.0f32, 0.0f32);
         }
         i.events.iter().fold((0.0, 0.0), |(c, p), e| match e {
-            egui::Event::MouseWheel { delta, modifiers, .. } if modifiers.ctrl => {
-                (c + delta.y, p)
-            }
-            egui::Event::MouseWheel { delta, modifiers, .. } if !modifiers.ctrl => {
-                (c, p + delta.y)
-            }
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } if modifiers.ctrl => (c + delta.y, p),
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } if !modifiers.ctrl => (c, p + delta.y),
             _ => (c, p),
         })
     });
     if plain_delta != 0.0 && cp_count > 1 {
         let step = if plain_delta > 0.0 { -1i32 } else { 1i32 };
-        let next = (state.selected_cp as i32 + step)
-            .clamp(0, (cp_count as i32) - 1) as usize;
+        let next = (state.selected_cp as i32 + step).clamp(0, (cp_count as i32) - 1) as usize;
         state.selected_cp = next;
         ui.ctx().request_repaint();
     }
@@ -676,19 +783,16 @@ pub(crate) fn paint_mlc_aperture(
     let cx = rect.center().x;
     let cy = rect.center().y;
 
-    let to_screen = move |u_mm: f32, v_mm: f32| -> Pos2 {
-        Pos2::new(cx + u_mm * scale, cy - v_mm * scale)
-    };
+    let to_screen =
+        move |u_mm: f32, v_mm: f32| -> Pos2 { Pos2::new(cx + u_mm * scale, cy - v_mm * scale) };
     let to_screen_bld = move |u_bld: f32, v_bld: f32| -> Pos2 {
         to_screen(u_bld * cos_c - v_bld * sin_c, u_bld * sin_c + v_bld * cos_c)
     };
-    let from_screen = move |pos: Pos2| -> (f32, f32) {
-        ((pos.x - cx) / scale, -(pos.y - cy) / scale)
-    };
-    let hover_uv_bld = hover_pos.map(from_screen).map(|(hu, hv)| (
-        hu * cos_c + hv * sin_c,
-        -hu * sin_c + hv * cos_c,
-    ));
+    let from_screen =
+        move |pos: Pos2| -> (f32, f32) { ((pos.x - cx) / scale, -(pos.y - cy) / scale) };
+    let hover_uv_bld = hover_pos
+        .map(from_screen)
+        .map(|(hu, hv)| (hu * cos_c + hv * sin_c, -hu * sin_c + hv * cos_c));
 
     // ── Jaws ─────────────────────────────────────────────────────────────────
     // Each jaw pair is drawn as the two field edges it defines, so plans that
@@ -716,18 +820,18 @@ pub(crate) fn paint_mlc_aperture(
     let mut hovered_tooltip: Option<(Pos2, String)> = None;
 
     if let (Some(mlc), Some(positions)) = (mlc_def, mlc_positions) {
-        let pairs   = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
+        let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
         let is_mlcy = mlc.device_type == "MLCY";
 
-        let leaf_fill           = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
-        let leaf_fill_hovered   = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
+        let leaf_fill = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
+        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
         let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
         // Hard-outline colors for the precision view: a light green shade behind
         // a brighter green border.
-        let outline_stroke         = Stroke::new(1.0, Color32::from_rgb(60, 190, 60));
+        let outline_stroke = Stroke::new(1.0, Color32::from_rgb(60, 190, 60));
         let outline_stroke_hovered = Stroke::new(1.75, Color32::from_rgb(140, 240, 140));
-        let outline_fill           = Color32::from_rgba_unmultiplied(130, 230, 130, 40);
-        let outline_fill_hovered   = Color32::from_rgba_unmultiplied(150, 240, 150, 70);
+        let outline_fill = Color32::from_rgba_unmultiplied(130, 230, 130, 40);
+        let outline_fill_hovered = Color32::from_rgba_unmultiplied(150, 240, 150, 70);
         let max_opening = (0..pairs)
             .filter(|&i| i + pairs < positions.len())
             .map(|i| positions[i + pairs] - positions[i])
@@ -737,27 +841,31 @@ pub(crate) fn paint_mlc_aperture(
 
         for leaf_idx in 0..pairs {
             let bank_b_idx = leaf_idx + pairs;
-            if bank_b_idx >= positions.len()
-                || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len()
-            {
+            if bank_b_idx >= positions.len() || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len() {
                 break;
             }
 
-            let b0    = mlc.leaf_boundaries_mm[leaf_idx];
-            let b1    = mlc.leaf_boundaries_mm[leaf_idx + 1];
+            let b0 = mlc.leaf_boundaries_mm[leaf_idx];
+            let b1 = mlc.leaf_boundaries_mm[leaf_idx + 1];
             let pos_a = positions[leaf_idx];
             let pos_b = positions[bank_b_idx];
 
             let hovered_a = hover_uv_bld
                 .map(|(hu, hv)| {
-                    if is_mlcy { hu >= b0 && hu <= b1 && hv <= pos_a }
-                    else        { hv >= b0 && hv <= b1 && hu <= pos_a }
+                    if is_mlcy {
+                        hu >= b0 && hu <= b1 && hv <= pos_a
+                    } else {
+                        hv >= b0 && hv <= b1 && hu <= pos_a
+                    }
                 })
                 .unwrap_or(false);
             let hovered_b = hover_uv_bld
                 .map(|(hu, hv)| {
-                    if is_mlcy { hu >= b0 && hu <= b1 && hv >= pos_b }
-                    else        { hv >= b0 && hv <= b1 && hu >= pos_b }
+                    if is_mlcy {
+                        hu >= b0 && hu <= b1 && hv >= pos_b
+                    } else {
+                        hv >= b0 && hv <= b1 && hu >= pos_b
+                    }
                 })
                 .unwrap_or(false);
 
@@ -765,9 +873,16 @@ pub(crate) fn paint_mlc_aperture(
             match style {
                 // Gradient mesh: transparent at far end, opaque at aperture tip.
                 LeafStyle::Gradient => {
-                    let (ax0, ay0, ax1, ay1) = if is_mlcy { (b0, pos_a - grad_len, b1, pos_a) }
-                                                else        { (pos_a - grad_len, b0, pos_a, b1) };
-                    let fill = if hovered_a { leaf_fill_hovered } else { leaf_fill };
+                    let (ax0, ay0, ax1, ay1) = if is_mlcy {
+                        (b0, pos_a - grad_len, b1, pos_a)
+                    } else {
+                        (pos_a - grad_len, b0, pos_a, b1)
+                    };
+                    let fill = if hovered_a {
+                        leaf_fill_hovered
+                    } else {
+                        leaf_fill
+                    };
                     let (c00, c10, c01, c11) = if is_mlcy {
                         (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
                     } else {
@@ -781,8 +896,11 @@ pub(crate) fn paint_mlc_aperture(
                     m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
                     painter.add(egui::Shape::Mesh(Arc::new(m)));
                     if hovered_a {
-                        let (e0, e1) = if is_mlcy { ((b0, pos_a), (b1, pos_a)) }
-                                       else        { ((pos_a, b0), (pos_a, b1)) };
+                        let (e0, e1) = if is_mlcy {
+                            ((b0, pos_a), (b1, pos_a))
+                        } else {
+                            ((pos_a, b0), (pos_a, b1))
+                        };
                         painter.line_segment(
                             [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
                             leaf_stroke_hovered,
@@ -791,15 +909,31 @@ pub(crate) fn paint_mlc_aperture(
                 }
                 // Light green shade with a border, open at the far end.
                 LeafStyle::Outline => {
-                    let stroke = if hovered_a { outline_stroke_hovered } else { outline_stroke };
-                    let fill = if hovered_a { outline_fill_hovered } else { outline_fill };
+                    let stroke = if hovered_a {
+                        outline_stroke_hovered
+                    } else {
+                        outline_stroke
+                    };
+                    let fill = if hovered_a {
+                        outline_fill_hovered
+                    } else {
+                        outline_fill
+                    };
                     let (tip, far) = (pos_a, pos_a - outline_leaf_len);
                     let pts = if is_mlcy {
-                        vec![to_screen_bld(b0, far), to_screen_bld(b0, tip),
-                             to_screen_bld(b1, tip), to_screen_bld(b1, far)]
+                        vec![
+                            to_screen_bld(b0, far),
+                            to_screen_bld(b0, tip),
+                            to_screen_bld(b1, tip),
+                            to_screen_bld(b1, far),
+                        ]
                     } else {
-                        vec![to_screen_bld(far, b0), to_screen_bld(tip, b0),
-                             to_screen_bld(tip, b1), to_screen_bld(far, b1)]
+                        vec![
+                            to_screen_bld(far, b0),
+                            to_screen_bld(tip, b0),
+                            to_screen_bld(tip, b1),
+                            to_screen_bld(far, b1),
+                        ]
                     };
                     painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
                     painter.add(egui::epaint::PathShape::line(pts, stroke));
@@ -810,9 +944,16 @@ pub(crate) fn paint_mlc_aperture(
             match style {
                 // Gradient mesh: opaque at aperture tip, transparent at far end.
                 LeafStyle::Gradient => {
-                    let (bx0, by0, bx1, by1) = if is_mlcy { (b0, pos_b, b1, pos_b + grad_len) }
-                                                 else        { (pos_b, b0, pos_b + grad_len, b1) };
-                    let fill = if hovered_b { leaf_fill_hovered } else { leaf_fill };
+                    let (bx0, by0, bx1, by1) = if is_mlcy {
+                        (b0, pos_b, b1, pos_b + grad_len)
+                    } else {
+                        (pos_b, b0, pos_b + grad_len, b1)
+                    };
+                    let fill = if hovered_b {
+                        leaf_fill_hovered
+                    } else {
+                        leaf_fill
+                    };
                     let (c00, c10, c01, c11) = if is_mlcy {
                         (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
                     } else {
@@ -826,8 +967,11 @@ pub(crate) fn paint_mlc_aperture(
                     m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
                     painter.add(egui::Shape::Mesh(Arc::new(m)));
                     if hovered_b {
-                        let (e0, e1) = if is_mlcy { ((b0, pos_b), (b1, pos_b)) }
-                                       else        { ((pos_b, b0), (pos_b, b1)) };
+                        let (e0, e1) = if is_mlcy {
+                            ((b0, pos_b), (b1, pos_b))
+                        } else {
+                            ((pos_b, b0), (pos_b, b1))
+                        };
                         painter.line_segment(
                             [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
                             leaf_stroke_hovered,
@@ -836,15 +980,31 @@ pub(crate) fn paint_mlc_aperture(
                 }
                 // Light green shade with a border, open at the far end.
                 LeafStyle::Outline => {
-                    let stroke = if hovered_b { outline_stroke_hovered } else { outline_stroke };
-                    let fill = if hovered_b { outline_fill_hovered } else { outline_fill };
+                    let stroke = if hovered_b {
+                        outline_stroke_hovered
+                    } else {
+                        outline_stroke
+                    };
+                    let fill = if hovered_b {
+                        outline_fill_hovered
+                    } else {
+                        outline_fill
+                    };
                     let (tip, far) = (pos_b, pos_b + outline_leaf_len);
                     let pts = if is_mlcy {
-                        vec![to_screen_bld(b0, far), to_screen_bld(b0, tip),
-                             to_screen_bld(b1, tip), to_screen_bld(b1, far)]
+                        vec![
+                            to_screen_bld(b0, far),
+                            to_screen_bld(b0, tip),
+                            to_screen_bld(b1, tip),
+                            to_screen_bld(b1, far),
+                        ]
                     } else {
-                        vec![to_screen_bld(far, b0), to_screen_bld(tip, b0),
-                             to_screen_bld(tip, b1), to_screen_bld(far, b1)]
+                        vec![
+                            to_screen_bld(far, b0),
+                            to_screen_bld(tip, b0),
+                            to_screen_bld(tip, b1),
+                            to_screen_bld(far, b1),
+                        ]
                     };
                     painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
                     painter.add(egui::epaint::PathShape::line(pts, stroke));
@@ -858,36 +1018,50 @@ pub(crate) fn paint_mlc_aperture(
                         format!("Leaf {} Bank A: {:.1} mm", leaf_idx + 1, pos_a),
                     ));
                 }
-            } else if hovered_b && hovered_tooltip.is_none()
-                && let Some(pos) = hover_pos {
-                    hovered_tooltip = Some((
-                        pos,
-                        format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
-                    ));
-                }
+            } else if hovered_b
+                && hovered_tooltip.is_none()
+                && let Some(pos) = hover_pos
+            {
+                hovered_tooltip = Some((
+                    pos,
+                    format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
+                ));
+            }
         }
     }
 
     // ── Isocenter crosshair ───────────────────────────────────────────────────
     {
-        let iso_s  = to_screen(0.0, 0.0);
+        let iso_s = to_screen(0.0, 0.0);
         let arm_px = rect.width().min(rect.height()) * 0.06;
         let gap_px = 7.0_f32;
-        let ch     = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
+        let ch = Stroke::new(1.5, Color32::from_rgb(255, 220, 0));
         painter.line_segment(
-            [Pos2::new(iso_s.x - arm_px, iso_s.y), Pos2::new(iso_s.x - gap_px, iso_s.y)],
+            [
+                Pos2::new(iso_s.x - arm_px, iso_s.y),
+                Pos2::new(iso_s.x - gap_px, iso_s.y),
+            ],
             ch,
         );
         painter.line_segment(
-            [Pos2::new(iso_s.x + gap_px, iso_s.y), Pos2::new(iso_s.x + arm_px, iso_s.y)],
+            [
+                Pos2::new(iso_s.x + gap_px, iso_s.y),
+                Pos2::new(iso_s.x + arm_px, iso_s.y),
+            ],
             ch,
         );
         painter.line_segment(
-            [Pos2::new(iso_s.x, iso_s.y - arm_px), Pos2::new(iso_s.x, iso_s.y - gap_px)],
+            [
+                Pos2::new(iso_s.x, iso_s.y - arm_px),
+                Pos2::new(iso_s.x, iso_s.y - gap_px),
+            ],
             ch,
         );
         painter.line_segment(
-            [Pos2::new(iso_s.x, iso_s.y + gap_px), Pos2::new(iso_s.x, iso_s.y + arm_px)],
+            [
+                Pos2::new(iso_s.x, iso_s.y + gap_px),
+                Pos2::new(iso_s.x, iso_s.y + arm_px),
+            ],
             ch,
         );
     }

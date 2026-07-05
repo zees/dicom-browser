@@ -17,7 +17,6 @@ pub struct AddressBar {
     settings_dialog: ConnectionSettingsDialog,
 }
 
-
 impl AddressBar {
     pub fn from_history(history: Vec<Connection>, last_address: String) -> Self {
         let mut history: Vec<Connection> = history
@@ -26,12 +25,18 @@ impl AddressBar {
             .collect();
 
         let current = if last_address.is_empty() {
-            history.first().map(|c| c.address().to_owned()).unwrap_or_default()
+            history
+                .first()
+                .map(|c| c.address().to_owned())
+                .unwrap_or_default()
         } else {
             if should_persist_in_server_history(&last_address) {
                 last_address
             } else {
-                history.first().map(|c| c.address().to_owned()).unwrap_or_default()
+                history
+                    .first()
+                    .map(|c| c.address().to_owned())
+                    .unwrap_or_default()
             }
         };
 
@@ -52,7 +57,11 @@ impl AddressBar {
 
     pub fn search_value(&self) -> Option<String> {
         let value = self.search.trim();
-        if value.is_empty() { None } else { Some(value.to_owned()) }
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_owned())
+        }
     }
 
     /// Returns `true` when the user confirms a connection.
@@ -63,7 +72,6 @@ impl AddressBar {
         let jwt_active = self.current_jwt_state();
 
         ui.horizontal(|ui| {
-
             // Kind badge
             /*
             let (badge_label, badge_color) = match classify_address(&self.editing) {
@@ -93,7 +101,8 @@ impl AddressBar {
             }
 
             if jwt_active {
-                ui.label(RichText::new("🪪")).on_hover_text("JWT authentication enabled");
+                ui.label(RichText::new("🪪"))
+                    .on_hover_text("JWT authentication enabled");
             }
 
             // History dropdown
@@ -158,7 +167,10 @@ impl AddressBar {
             self.current = self.editing.clone();
         }
 
-        if self.settings_dialog.show(ui.ctx(), &mut self.history, send_destinations) {
+        if self
+            .settings_dialog
+            .show(ui.ctx(), &mut self.history, send_destinations)
+        {
             self.settings_changed = true;
         }
 
@@ -166,17 +178,32 @@ impl AddressBar {
     }
 
     fn current_jwt_state(&self) -> bool {
-        self.history.iter().find_map(|conn| {
-            if conn.address() != self.editing {
-                return None;
-            }
-            match conn {
-                Connection::Dimse(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
-                Connection::DicomWeb(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
-                Connection::Fhir(cfg) => cfg.jwt_token.as_deref().filter(|t| !t.is_empty()).map(|_| true),
-                _ => None,
-            }
-        }).unwrap_or(false)
+        self.history
+            .iter()
+            .find_map(|conn| {
+                if conn.address() != self.editing {
+                    return None;
+                }
+                match conn {
+                    Connection::Dimse(cfg) => cfg
+                        .jwt_token
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .map(|_| true),
+                    Connection::DicomWeb(cfg) => cfg
+                        .jwt_token
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .map(|_| true),
+                    Connection::Fhir(cfg) => cfg
+                        .jwt_token
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .map(|_| true),
+                    _ => None,
+                }
+            })
+            .unwrap_or(false)
     }
 
     fn current_tls_state(&self) -> Option<(bool, &'static str)> {

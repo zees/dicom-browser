@@ -25,6 +25,9 @@ pub enum TransMoveTransport {
 // Worker → dialog channel types
 // ---------------------------------------------------------------------------
 
+// Fields are hand-aligned into columns for readability; keep rustfmt off this
+// enum so the alignment survives.
+#[rustfmt::skip]
 pub enum TransMoveUpdate {
     SeriesStart {
         label: String,

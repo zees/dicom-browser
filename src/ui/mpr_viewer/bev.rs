@@ -85,11 +85,7 @@ pub(super) fn beam_reference_isocenter(
         .unwrap_or_else(|| volume_center_patient_mm(vol, primary_iop))
 }
 
-pub(super) fn beam_extent_mm(
-    beam: &RtPlanBeam,
-    vol: &ImageVolume,
-    primary_iop: [f32; 6],
-) -> f32 {
+pub(super) fn beam_extent_mm(beam: &RtPlanBeam, vol: &ImageVolume, primary_iop: [f32; 6]) -> f32 {
     let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
     beam.control_points
         .iter()
@@ -194,7 +190,7 @@ pub(super) fn render_beam_plane_slice(
     );
     let iso = projection.iso_center_mm;
     let right = projection.right_beam;
-    let up    = projection.up_beam;
+    let up = projection.up_beam;
     let lower = wc - ww / 2.0;
     let range = ww.max(1.0);
 
@@ -298,7 +294,11 @@ fn volume_corners_patient_mm(vol: &ImageVolume, primary_iop: [f32; 6]) -> [[f32;
     ]
 }
 
-fn patient_to_voxel(primary_iop: [f32; 6], vol: &ImageVolume, patient_mm: [f32; 3]) -> Option<(f32, f32, f32)> {
+fn patient_to_voxel(
+    primary_iop: [f32; 6],
+    vol: &ImageVolume,
+    patient_mm: [f32; 3],
+) -> Option<(f32, f32, f32)> {
     let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
     let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
     let normal = cross3(col_dir, row_dir);
@@ -381,7 +381,13 @@ mod tests {
 
     #[test]
     fn beam_frame_axes_stay_orthonormal_for_cardinal_angles() {
-        for (gantry_deg, couch_deg) in [(0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0), (0.0, 90.0)] {
+        for (gantry_deg, couch_deg) in [
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (180.0, 0.0),
+            (270.0, 0.0),
+            (0.0, 90.0),
+        ] {
             let beam_dir = beam_direction(gantry_deg, couch_deg);
             let (right, up) = beam_frame_axes(beam_dir);
 
