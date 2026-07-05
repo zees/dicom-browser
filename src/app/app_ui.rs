@@ -338,7 +338,11 @@ impl eframe::App for DicomBrowserApp {
             let elapsed = start.elapsed();
             const SPLASH_DURATION: f32 = 3.0;
             if elapsed.as_secs_f32() < SPLASH_DURATION {
-                self.show_splash(ui, elapsed.as_secs_f32() / SPLASH_DURATION);
+                crate::ui::splash::show_splash(
+                    ui,
+                    elapsed.as_secs_f32() / SPLASH_DURATION,
+                    self.logo_texture.as_ref(),
+                );
                 ui.ctx().request_repaint();
                 return;
             } else {

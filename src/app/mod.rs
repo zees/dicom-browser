@@ -18,7 +18,6 @@ mod rt_bundle_worker;
 mod rtstruct_worker;
 mod search;
 mod series_worker;
-mod splash;
 mod tabs;
 mod task_handler;
 pub(crate) mod temp_dir;

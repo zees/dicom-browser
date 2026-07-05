@@ -1,0 +1,293 @@
+//! Reusable tab-strip visual toolkit — the app-agnostic drawing primitives for
+//! the tabbed viewer area and the per-area title tabs.
+//!
+//! Nothing here knows about `ViewerTab`/`TabContent`/`TabAction`; those live in
+//! `app::tabs`, which drives this toolkit. Keeping the pure rendering here lets
+//! the layering stay one-directional (`app` → `ui`).
+
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
+
+// ---------------------------------------------------------------------------
+// Tab-bar geometry / appearance
+// ---------------------------------------------------------------------------
+
+pub const TAB_HEIGHT: f32 = 26.0;
+pub const TAB_RADIUS: u8 = 6;
+/// Horizontal (top) layout only: clamp per-tab width so long labels elide
+/// rather than pushing everything off-screen.
+pub const TAB_MAX_WIDTH: f32 = 220.0;
+pub const TAB_MIN_WIDTH: f32 = 96.0;
+pub const PAD_LEFT: f32 = 9.0;
+pub const PAD_RIGHT: f32 = 7.0;
+pub const CLOSE_SIZE: f32 = 16.0;
+pub const TEXT_CLOSE_GAP: f32 = 5.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Orientation {
+    /// Tabs stacked vertically along the left edge; content is to the right.
+    Vertical,
+    /// Tabs laid out horizontally across the top; content is below.
+    Horizontal,
+}
+
+/// Frame for the tab-bar panel. The background matches the view so the strip
+/// blends edge-to-edge with the surrounding panel (no contrasting "shelf" patch
+/// that would leave a darker gutter where the parent panel's padding shows
+/// through); tabs read as tabs via their border and the baseline line instead.
+pub fn strip_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(ui.visuals().panel_fill)
+        .inner_margin(egui::Margin {
+            left: 4,
+            right: 0,
+            top: 4,
+            bottom: 0,
+        })
+}
+
+pub struct TabPalette {
+    pub active_fill: Color32,
+    pub inactive_fill: Color32,
+    pub hover_fill: Color32,
+    pub border: Color32,
+    pub text_active: Color32,
+    pub text_inactive: Color32,
+    pub close_idle: Color32,
+    pub close_hover_bg: Color32,
+    pub close_hover_fg: Color32,
+}
+
+pub fn tab_palette(ui: &egui::Ui) -> TabPalette {
+    let v = ui.visuals();
+    let dark = v.dark_mode;
+    TabPalette {
+        // Active tab matches the view background so it reads as "attached".
+        active_fill: v.panel_fill,
+        // Inactive tabs contrast away from the view (lighter in dark mode,
+        // darker in light mode) so they clearly sit behind the active one.
+        inactive_fill: if dark {
+            Color32::from_gray(46)
+        } else {
+            Color32::from_gray(223)
+        },
+        hover_fill: if dark {
+            Color32::from_gray(58)
+        } else {
+            Color32::from_gray(212)
+        },
+        border: if dark {
+            Color32::from_gray(72)
+        } else {
+            Color32::from_gray(174)
+        },
+        text_active: v.strong_text_color(),
+        text_inactive: v.weak_text_color(),
+        close_idle: v.weak_text_color(),
+        close_hover_bg: if dark {
+            Color32::from_gray(90)
+        } else {
+            Color32::from_gray(198)
+        },
+        close_hover_fg: Color32::from_rgb(230, 90, 90),
+    }
+}
+
+pub fn paint_tab_shape(
+    ui: &egui::Ui,
+    rect: Rect,
+    orientation: Orientation,
+    is_active: bool,
+    hovered: bool,
+    pal: &TabPalette,
+) {
+    let painter = ui.painter();
+    // Round the outer corners; keep the content-facing edge square.
+    let cr = match orientation {
+        Orientation::Vertical => CornerRadius {
+            nw: TAB_RADIUS,
+            sw: TAB_RADIUS,
+            ne: 0,
+            se: 0,
+        },
+        Orientation::Horizontal => CornerRadius {
+            nw: TAB_RADIUS,
+            ne: TAB_RADIUS,
+            sw: 0,
+            se: 0,
+        },
+    };
+    let fill = if is_active {
+        pal.active_fill
+    } else if hovered {
+        pal.hover_fill
+    } else {
+        pal.inactive_fill
+    };
+    painter.rect(rect, cr, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+
+    if is_active {
+        // Erase the border on the content-facing edge so the active tab
+        // merges into the view it belongs to.
+        let e = 1.5;
+        let erase = match orientation {
+            Orientation::Vertical => Rect::from_min_max(
+                Pos2::new(rect.right() - e, rect.top()),
+                Pos2::new(rect.right() + e, rect.bottom()),
+            ),
+            Orientation::Horizontal => Rect::from_min_max(
+                Pos2::new(rect.left(), rect.bottom() - e),
+                Pos2::new(rect.right(), rect.bottom() + e),
+            ),
+        };
+        painter.rect_filled(erase, 0.0, pal.active_fill);
+    }
+}
+
+/// Draw the line at the content-facing edge of the strip, skipping the span
+/// occupied by the active tab (which merges into the content instead).
+pub fn draw_baseline(
+    ui: &egui::Ui,
+    orientation: Orientation,
+    active_rect: Option<Rect>,
+    color: Color32,
+) {
+    let clip = ui.clip_rect();
+    let stroke = Stroke::new(1.0, color);
+    let painter = ui.painter();
+    match orientation {
+        Orientation::Horizontal => {
+            let y = active_rect.map_or(clip.bottom(), |r| r.bottom());
+            let (l, r) = (clip.left(), clip.right());
+            match active_rect {
+                Some(a) => {
+                    if a.left() > l {
+                        painter.hline(Rangef::new(l, a.left().min(r)), y, stroke);
+                    }
+                    if a.right() < r {
+                        painter.hline(Rangef::new(a.right().max(l), r), y, stroke);
+                    }
+                }
+                None => {
+                    painter.hline(Rangef::new(l, r), y, stroke);
+                }
+            }
+        }
+        Orientation::Vertical => {
+            let x = active_rect.map_or(clip.right(), |r| r.right());
+            let (t, b) = (clip.top(), clip.bottom());
+            match active_rect {
+                Some(a) => {
+                    if a.top() > t {
+                        painter.vline(x, Rangef::new(t, a.top().min(b)), stroke);
+                    }
+                    if a.bottom() < b {
+                        painter.vline(x, Rangef::new(a.bottom().max(t), b), stroke);
+                    }
+                }
+                None => {
+                    painter.vline(x, Rangef::new(t, b), stroke);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-area title tab
+// ---------------------------------------------------------------------------
+
+/// Draws a tab-styled title header attached to the top of one of the three
+/// main areas (Browser / Structure View / Viewer). It reuses the viewer tab's
+/// shape: a bordered, rounded-top tab that merges into the content below it via
+/// the baseline line, so the area reads as titled by an attached tab. There is
+/// no contrasting "shelf" behind it — a title tab is always the active tab, so
+/// its fill already matches the panel background. The ✕ hides the area (re-shown
+/// via the View menu). Returns `true` when the ✕ is clicked.
+pub fn area_title_tab(ui: &mut egui::Ui, label: &str) -> bool {
+    let pal = tab_palette(ui);
+    let font = FontId::proportional(13.0);
+    let mut close_clicked = false;
+
+    // A little breathing room above the tab.
+    ui.add_space(4.0);
+
+    let natural = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text_active)
+        .size()
+        .x;
+    let w = PAD_LEFT + natural + TEXT_CLOSE_GAP + CLOSE_SIZE + PAD_RIGHT;
+    let size = Vec2::new(w.clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH), TAB_HEIGHT);
+    let (rect, _body) = ui.allocate_exact_size(size, Sense::hover());
+
+    // Close-button hit area, registered so it wins clicks over the body.
+    let close_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - PAD_RIGHT - CLOSE_SIZE / 2.0, rect.center().y),
+        Vec2::splat(CLOSE_SIZE),
+    );
+    let close_resp = ui.interact(
+        close_rect,
+        ui.id().with(("area_close", label)),
+        Sense::click(),
+    );
+
+    // Always the "active" (attached) tab — its area is, by definition, shown.
+    paint_tab_shape(ui, rect, Orientation::Horizontal, true, false, &pal);
+
+    // Label, elided if it does not fit.
+    let content_left = rect.left() + PAD_LEFT;
+    let text_right = close_rect.left() - TEXT_CLOSE_GAP;
+    let text_w = (text_right - content_left).max(0.0);
+    let mut job = LayoutJob::single_section(
+        label.to_owned(),
+        TextFormat::simple(font.clone(), pal.text_active),
+    );
+    job.wrap = TextWrapping::truncate_at_width(text_w);
+    let galley = ui.painter().layout_job(job);
+    let text_pos = Pos2::new(content_left, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text_pos, galley, pal.text_active);
+
+    // Close glyph.
+    if close_resp.hovered() {
+        ui.painter()
+            .rect_filled(close_rect.shrink(1.5), 3.0, pal.close_hover_bg);
+    }
+    let close_col = if close_resp.hovered() {
+        pal.close_hover_fg
+    } else {
+        pal.close_idle
+    };
+    ui.painter().text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        "✕",
+        FontId::proportional(11.0),
+        close_col,
+    );
+    if close_resp.on_hover_text(format!("Hide {label}")).clicked() {
+        close_clicked = true;
+    }
+
+    // Border line across the content-facing edge, broken under the tab.
+    draw_baseline(ui, Orientation::Horizontal, Some(rect), pal.border);
+
+    close_clicked
+}
+
+/// A centered spinner with a caption — used while a tab's content is loading.
+pub fn show_loading_spinner(ui: &mut egui::Ui, msg: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Spinner::new().size(32.0));
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .italics()
+                    .color(egui::Color32::GRAY),
+            );
+        });
+    });
+}

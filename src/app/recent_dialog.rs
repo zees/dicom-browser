@@ -1,4 +1,4 @@
-use egui::{Color32, RichText};
+use crate::ui::recent_dialog::{RecentDialogState, RecentEntryView};
 
 use super::DicomBrowserApp;
 use super::recent_items::{RecentItem, RecentItemKind};
@@ -6,109 +6,54 @@ use super::recent_items::{RecentItem, RecentItemKind};
 impl DicomBrowserApp {
     pub(super) fn show_recent_items_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_recent_items_dialog;
-        let mut selected_item: Option<RecentItem> = None;
-        egui::Window::new("Open Recent")
-            .open(&mut open)
-            .default_size([720.0, 420.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Search:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.recent_items_search)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("File name, path, patient, ID, modality, UID"),
-                    );
-                });
-                ui.add_space(8.0);
 
-                let Some(store) = self.recent_items.as_ref() else {
-                    let message = self
-                        .recent_items_error
-                        .as_deref()
-                        .unwrap_or("Recent items are currently unavailable.");
-                    ui.label(RichText::new(message).color(Color32::from_rgb(200, 80, 80)));
-                    return;
-                };
+        // Resolve the current list (or an error/unavailable message) up front so
+        // the store borrow is released before we render. `resolved` owns the
+        // queried items; the view we hand to the UI only borrows from it.
+        let resolved = match self.recent_items.as_ref() {
+            None => Resolved::Unavailable(
+                self.recent_items_error
+                    .clone()
+                    .unwrap_or_else(|| "Recent items are currently unavailable.".to_owned()),
+            ),
+            Some(store) => match store.query(&self.recent_items_search, 100) {
+                Ok(items) => Resolved::Items(items),
+                Err(error) => Resolved::Error(error),
+            },
+        };
 
-                let items = match store.query(&self.recent_items_search, 100) {
-                    Ok(items) => items,
-                    Err(error) => {
-                        ui.label(RichText::new(error).color(Color32::from_rgb(200, 80, 80)));
-                        return;
-                    }
-                };
+        let state = match &resolved {
+            Resolved::Unavailable(message) => RecentDialogState::Unavailable(message),
+            Resolved::Error(error) => RecentDialogState::Error(error),
+            Resolved::Items(items) => RecentDialogState::Items(
+                items
+                    .iter()
+                    .map(|item| RecentEntryView {
+                        display_name: &item.display_name,
+                        details: item.details(),
+                        subtitle: item.subtitle(),
+                        locator: &item.locator,
+                        opened_at_label: item.opened_at_label(),
+                        exists: item.exists(),
+                    })
+                    .collect(),
+            ),
+        };
 
-                if items.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("No recent items found")
-                                .italics()
-                                .color(Color32::GRAY),
-                        );
-                    });
-                    return;
-                }
+        let activated = crate::ui::recent_dialog::show_recent_items_window(
+            ctx,
+            &mut open,
+            &mut self.recent_items_search,
+            &mut self.recent_items_selected,
+            state,
+        );
 
-                egui::ScrollArea::vertical()
-                    .id_salt("recent_items_scroll")
-                    .show(ui, |ui| {
-                        for item in &items {
-                            let selected = self.recent_items_selected.as_deref() == Some(item.locator.as_str());
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    let response = ui
-                                        .selectable_label(selected, &item.display_name)
-                                        .on_hover_text(item.details());
-                                    if response.clicked() {
-                                        self.recent_items_selected = Some(item.locator.clone());
-                                    }
-                                    if response.double_clicked() && item.exists() {
-                                        selected_item = Some(item.clone());
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(item.opened_at_label())
-                                                .small()
-                                                .color(Color32::from_gray(160)),
-                                        );
-                                    });
-                                });
-                                if !item.subtitle().is_empty() {
-                                    ui.label(RichText::new(item.subtitle()).small().color(Color32::from_gray(180)));
-                                }
-                                ui.label(
-                                    RichText::new(&item.locator)
-                                        .small()
-                                        .monospace()
-                                        .color(Color32::from_gray(140)),
-                                );
-                                if !item.exists() {
-                                    ui.label(
-                                        RichText::new("Missing")
-                                            .small()
-                                            .color(Color32::from_rgb(220, 140, 80)),
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-                        }
-                    });
-
-                if let Some(locator) = self.recent_items_selected.as_deref()
-                    && let Some(item) = items.iter().find(|item| item.locator == locator) {
-                        ui.separator();
-                        let can_open = item.exists();
-                        if ui
-                            .add_enabled(can_open, egui::Button::new("Open Selected"))
-                            .clicked()
-                        {
-                            selected_item = Some(item.clone());
-                        }
-                    }
-            });
         self.show_recent_items_dialog = open;
 
-        if let Some(item) = selected_item {
+        if let Some(idx) = activated
+            && let Resolved::Items(items) = &resolved
+            && let Some(item) = items.get(idx).cloned()
+        {
             self.open_recent_item(item);
             self.show_recent_items_dialog = false;
         }
@@ -131,4 +76,12 @@ impl DicomBrowserApp {
             }
         }
     }
+}
+
+/// Owns the resolved recent-items list (or message) for one frame so the store
+/// borrow is dropped before rendering; the UI view borrows from `Items`.
+enum Resolved {
+    Unavailable(String),
+    Error(String),
+    Items(Vec<RecentItem>),
 }
