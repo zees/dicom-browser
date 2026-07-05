@@ -13,15 +13,15 @@
 //! `.zip` archive at a location of their choosing.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 use egui::{Color32, RichText, Ui};
 
 use crate::app::TempDirGuard;
+use crate::backend::zip_writer::{run_zip, ZipEntry, ZipResult};
 
 // ---------------------------------------------------------------------------
 // Messages from the background worker (see app::create_zip_worker)
@@ -193,94 +193,14 @@ fn set_study_checked(st: &mut StudyNode, val: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Zip writing
+// Zip layout / status
 // ---------------------------------------------------------------------------
-
-/// Future de-identification mode. Today only `None` is wired up — the files are
-/// written into the archive verbatim. To add de-identification later, extend
-/// this enum and the `match` in [`load_for_zip`] (parse → strip PHI → re-serialize).
-enum DeidMode {
-    None,
-}
-
-/// Read the bytes that should go into the archive for one source file.
-///
-/// This is the seam for future de-identification: today it returns the file
-/// verbatim, but a future `DeidMode::Basic` arm could parse the object, remove
-/// patient-identifying attributes, and re-encode it before zipping.
-fn load_for_zip(source: &Path, mode: &DeidMode) -> std::io::Result<Vec<u8>> {
-    match mode {
-        DeidMode::None => std::fs::read(source),
-    }
-}
-
-struct ZipEntry {
-    archive_path: String,
-    source: PathBuf,
-}
-
-enum ZipResult {
-    Progress { done: usize, total: usize },
-    Done(PathBuf),
-    Error(String),
-}
 
 enum ZipStatus {
     Idle,
     Running { done: usize, total: usize },
     Done(PathBuf),
     Error(String),
-}
-
-fn run_zip(entries: Vec<ZipEntry>, dest: PathBuf, tx: Sender<ZipResult>, ctx: egui::Context) {
-    let total = entries.len();
-    let file = match std::fs::File::create(&dest) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tx.send(ZipResult::Error(format!("Create {}: {e}", dest.display())));
-            ctx.request_repaint();
-            return;
-        }
-    };
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-
-    for (idx, entry) in entries.into_iter().enumerate() {
-        let ZipEntry {
-            archive_path,
-            source,
-        } = entry;
-        let bytes = match load_for_zip(&source, &DeidMode::None) {
-            Ok(b) => b,
-            Err(e) => {
-                log::warn!("create_zip: skipping {}: {e}", source.display());
-                continue;
-            }
-        };
-        if let Err(e) = zip.start_file(archive_path.as_str(), opts) {
-            let _ = tx.send(ZipResult::Error(format!("Zip entry {archive_path}: {e}")));
-            ctx.request_repaint();
-            return;
-        }
-        if let Err(e) = zip.write_all(&bytes) {
-            let _ = tx.send(ZipResult::Error(format!("Write {archive_path}: {e}")));
-            ctx.request_repaint();
-            return;
-        }
-        let _ = tx.send(ZipResult::Progress { done: idx + 1, total });
-        ctx.request_repaint();
-    }
-
-    match zip.finish() {
-        Ok(_) => {
-            let _ = tx.send(ZipResult::Done(dest));
-        }
-        Err(e) => {
-            let _ = tx.send(ZipResult::Error(format!("Finalize archive: {e}")));
-        }
-    }
-    ctx.request_repaint();
 }
 
 /// Replace characters that are illegal in path components and trim trailing
@@ -1025,7 +945,7 @@ impl CreateZipTab {
         // sources stay on disk even if the tab is closed mid-zip.
         let guard = Arc::clone(&self.temp_guard);
         std::thread::spawn(move || {
-            run_zip(entries, dest, tx, ctx);
+            run_zip(entries, dest, tx, || ctx.request_repaint());
             drop(guard);
         });
     }

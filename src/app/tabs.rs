@@ -2,7 +2,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
 
 use crate::config::TabBarPosition;
-use crate::ui::extract_data_tab::ExtractionRequest;
+use crate::model::extract_data::ExtractionRequest;
 use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::tab_strip::{
     draw_baseline, paint_tab_shape, strip_frame, tab_palette, Orientation, TabPalette, CLOSE_SIZE,

@@ -5,6 +5,8 @@ pub mod filesystem;
 pub mod references;
 pub mod send_rs;
 pub mod tls;
+pub mod trans_move;
+pub mod zip_writer;
 
 pub use send_rs::{
     SendRsResult, SendRsScope, SendRsStatus,

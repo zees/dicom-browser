@@ -2,86 +2,12 @@ use std::sync::mpsc::Receiver;
 
 use egui::{ScrollArea, TextEdit};
 use egui_extras::{Column, TableBuilder};
-use serde::{Deserialize, Serialize};
 
 use super::table_selection::{handle_cell, in_selection};
-
-// ---------------------------------------------------------------------------
-// Persisted types (moved from extract_data_dialog.rs)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SelectedTag {
-    pub tag: String,  // "(GGGG,EEEE)"
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExtractPreset {
-    pub name: String,
-    pub tags: Vec<SelectedTag>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ExtractPresets {
-    pub presets: Vec<ExtractPreset>,
-}
-
-impl ExtractPresets {
-    fn path() -> std::path::PathBuf {
-        crate::config::config_dir().join("extract_presets.json")
-    }
-
-    pub fn load_or_default() -> Self {
-        let path = Self::path();
-        if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            Self::default()
-        }
-    }
-
-    pub fn save(&self) {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, s);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Scope (moved from extract_data_dialog.rs)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-pub enum ExtractionScope {
-    Study { pi: usize, si: usize },
-    Series { pi: usize, si: usize, ri: usize },
-}
-
-// ---------------------------------------------------------------------------
-// Row type produced by the worker (moved from extract_data_results.rs)
-// ---------------------------------------------------------------------------
-
-pub struct ExtractRow {
-    pub filename: String,
-    pub values: Vec<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Action returned to the caller when the user clicks Extract
-// ---------------------------------------------------------------------------
-
-pub struct ExtractionRequest {
-    pub scope: ExtractionScope,
-    pub tags: Vec<SelectedTag>,
-}
+use crate::model::extract_data::{
+    rows_to_csv, ExtractPreset, ExtractPresets, ExtractRow, ExtractionRequest, ExtractionScope,
+    SelectedTag,
+};
 
 // ---------------------------------------------------------------------------
 // Internal result state
@@ -594,6 +520,8 @@ fn copy_selection(
 // CSV export
 // ---------------------------------------------------------------------------
 
+/// Prompt for a destination via the native file dialog, then write the rows as
+/// CSV (serialization lives in `model::extract_data`).
 fn export_csv(tag_names: &[String], rows: &[ExtractRow]) {
     let Some(path) = rfd::FileDialog::new()
         .set_file_name("extract_data.csv")
@@ -602,29 +530,5 @@ fn export_csv(tag_names: &[String], rows: &[ExtractRow]) {
     else {
         return;
     };
-
-    let mut csv = String::new();
-    csv.push_str("File");
-    for name in tag_names {
-        csv.push(',');
-        csv.push_str(&csv_escape(name));
-    }
-    csv.push('\n');
-    for row in rows {
-        csv.push_str(&csv_escape(&row.filename));
-        for val in &row.values {
-            csv.push(',');
-            csv.push_str(&csv_escape(val));
-        }
-        csv.push('\n');
-    }
-    let _ = std::fs::write(path, csv);
-}
-
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_owned()
-    }
+    let _ = std::fs::write(path, rows_to_csv(tag_names, rows));
 }

@@ -7,11 +7,11 @@ use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::config::Connection;
-use crate::ui::trans_move_dialog::{
-    spawn_trans_move_worker, LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance,
-    TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveRequest,
-    TransMoveTransport,
+use crate::backend::trans_move::{
+    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveSeries,
+    TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveRequest, TransMoveTransport,
 };
+use crate::app::trans_move_worker::spawn_trans_move_worker;
 
 use super::DicomBrowserApp;
 use super::types::DiffSelection;

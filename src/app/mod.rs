@@ -23,6 +23,7 @@ mod task_handler;
 pub(crate) mod temp_dir;
 mod tls_prompt;
 mod trans_move;
+mod trans_move_worker;
 mod tree_actions;
 mod types;
 mod zip_extract;

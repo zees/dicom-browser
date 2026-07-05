@@ -1,4 +1,5 @@
 pub mod cursor;
+pub mod extract_data;
 pub mod image_volume;
 pub mod overlay;
 pub mod raw_frame;

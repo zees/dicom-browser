@@ -4,7 +4,7 @@ use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
 use crate::backend::DicomBackend;
-use crate::ui::extract_data_tab::ExtractRow;
+use crate::model::extract_data::ExtractRow;
 
 // ---------------------------------------------------------------------------
 // Scope input for the worker

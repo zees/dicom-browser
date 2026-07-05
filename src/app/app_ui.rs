@@ -122,7 +122,7 @@ impl DicomBrowserApp {
                                 self.status = format!("Opening Trans-Move for {}", selection.label);
                                 self.trans_move_dialog.open_for(
                                     spec,
-                                    crate::ui::trans_move_dialog::TransMoveSource::Backend(std::sync::Arc::clone(backend)),
+                                    crate::backend::trans_move::TransMoveSource::Backend(std::sync::Arc::clone(backend)),
                                     first_addr.as_deref(),
                                 );
                                 ctx.request_repaint();
@@ -288,7 +288,7 @@ impl DicomBrowserApp {
                 }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use std::sync::Arc;
-                    use crate::ui::extract_data_tab::ExtractionScope;
+                    use crate::model::extract_data::ExtractionScope;
                     use crate::app::extract_data_worker::{ScopeRequest, parse_tag_string, run_extraction};
 
                     let Some(backend) = self.backend.as_ref() else {
