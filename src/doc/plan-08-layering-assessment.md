@@ -1,11 +1,12 @@
 # Plan 08 — Layering / File-Separation Assessment
 
-Status: **assessment only** — no code has been moved. This document records where the
-`app` / `ui` / `model` boundaries have blurred and the recommended migration order, so the
-moves can be scheduled deliberately.
+Status: **steps 1–3 implemented** (see git history: `chore: initial refactoring`,
+`refactor: extract non-UI logic …`, `refactor: move FHIR update networking …`).
+Steps 4–5 remain as optional follow-ups. This document records where the
+`app` / `ui` / `model` boundaries had blurred, what moved, and what is left.
 
-See also `src/ui/doc/three-panel-architecture.md` for the narrower three-panel UI design;
-this document is the crate-wide layering view.
+See also `src/ui/doc/three-panel-architecture.md` for the narrower three-panel UI
+design; this document is the crate-wide layering view.
 
 ---
 
@@ -18,120 +19,115 @@ this document is the crate-wide layering view.
 | `app/` | Owns `DicomBrowserApp`, drives the `eframe::App` loop, routes `TaskResult`, spawns background workers, wires `ui` ↔ `backend` ↔ `model` | reusable widgets |
 | `ui/` | egui widgets / panels / dialogs / viewers | threads, sockets, DB, DICOM file parsing |
 
-The overall split is sound. The problems below are leaks across it, not a wrong structure.
+The overall split is sound; the problems below were leaks across it.
+
+**Dependency-direction note.** `ui` and `app` are sibling private modules under the
+crate root, so `ui` *can* name `pub(crate)` items in `app` (it already does — e.g.
+`crate::app::TempDirGuard`). What `ui` cannot see are `app`'s `pub(super)` types
+(`TabContent`, `ViewerTab`, `RecentItem`). Regardless of visibility, the cleaner
+direction is `ui → backend`/`model`/`dicomhelper`, so extracted logic was routed
+there rather than into `app` (workers that are only ever spawned *from* `app` are the
+exception — those went to `app`).
 
 ---
 
-## 2. `app/` — three UI files that belong in `ui/`
+## 2. `app/` → `ui/` — three UI files (DONE)
 
-These are pure egui rendering with no orchestration and should live under `src/ui/`.
+Pure rendering that lived in `app` now lives in `ui`; only app-state orchestration
+stayed behind.
 
-| File | Lines | Why it is UI |
+| Was | Now |
+|---|---|
+| `app/splash.rs` (`impl DicomBrowserApp`) | **`ui/splash.rs`** — free `show_splash(ui, progress, logo_texture)`; deleted from `app` |
+| `app/tabs.rs` (890 lines, mixed) | visual toolkit → **`ui/tab_strip.rs`** (geometry, palette, tab-shape, baseline, `area_title_tab`, `show_loading_spinner`); the `TabContent`/`TabAction` dispatch stays in `app/tabs.rs` |
+| `app/recent_dialog.rs` (mixed) | window rendering → **`ui/recent_dialog.rs`** (over a borrowed view model, returns the activated index); store query + `open_recent_item` orchestration stays in `app/recent_dialog.rs` |
+
+`tabs.rs` and `recent_dialog.rs` could not move wholesale because they render
+app-owned state (`TabContent`, `RecentItem`, both `pub(super)`); the reusable UI was
+extracted and a thin app-side dispatcher left behind.
+
+**Left in `app/` deliberately:** `app_ui.rs` (it *is* the `eframe::App::ui` entry
+point). `recent_items.rs` (SQLite store) is still a data/store candidate for
+`backend` — not moved.
+
+---
+
+## 3. `ui/` → `backend` / `dicomhelper` / `model` (DONE)
+
+Workers, parsers, and serialization that the dialogs called inline were moved to a
+layer `ui` may depend on. Actual landings (the doc's earlier "→ app" targets were
+revised per the dependency-direction note above):
+
+| Source (ui) | Extracted | Landed in |
 |---|---|---|
-| `src/app/tabs.rs` | 890 | Tab-strip geometry + custom egui painting (rects, labels, close buttons, elision). No orchestration. |
-| `src/app/splash.rs` | 241 | Splash-screen custom painting (CT gantry ring, logo, progress). |
-| `src/app/recent_dialog.rs` | 134 | The "Open Recent" egui `Window`. |
+| `diff_viewer.rs` | diff/merge algorithm + row model | **`dicomhelper/diff.rs`** |
+| `extract_data_tab.rs` | tag/scope/row model, presets, CSV serialization | **`model/extract_data.rs`** |
+| `create_zip_tab.rs` | zip-writing worker (`ZipEntry`/`ZipResult`/`run_zip`) | **`backend/zip_writer.rs`** (egui-free via a `notify` callback) |
+| `trans_move_dialog.rs` | transfer specs + `TransMoveUpdate` | **`backend/trans_move.rs`** |
+| `trans_move_dialog.rs` | the transfer worker (`run_*`, spawn) | **`app/trans_move_worker.rs`** (only ever spawned from `app`) |
+| `get_updates_dialog.rs` | webhook listener, Patient fetch, subscription CRUD, FHIR-JSON parsing | **`backend/fhir/updates.rs`** |
+| `connection_settings_dialog.rs` | echo-by-connection dispatch | **`backend::echo_connection`** |
 
-**Move note:** `tabs.rs` and `recent_dialog.rs` are written as `impl DicomBrowserApp`
-methods / use `super::` items, so this is not a pure `git mv`. Either keep them as free
-functions taking the state they need (as `tabs.rs` mostly already does via
-`show_instance_tabs`) or expose the needed `DicomBrowserApp` fields. Update the `mod`
-declarations in `src/app/mod.rs`, add `pub mod` entries in `src/ui/mod.rs`, and repoint the
-`use` paths.
+Line reductions: `trans_move_dialog.rs` 1153→499, `get_updates_dialog.rs` 1159→823,
+`diff_viewer.rs` 492→279.
 
-**Edge cases — leave in `app/`:**
-- `src/app/app_ui.rs` (815) renders the top menu bar / panels, but it *is* the
-  `eframe::App::ui` entry point and the `handle_tab_actions` dispatcher → belongs in `app/`.
-- `src/app/recent_items.rs` (355) is a SQLite (`rusqlite`) persistence store → really a
-  data/store concern. Candidate to move to `backend/` (or a new `store/` module). Lower
-  priority; it is app-private today and works fine where it is.
-
-Everything else in `app/` is correctly placed: `mod.rs`/`types.rs` (app state + the
-`TaskResult`/`TabContent` message plumbing), the `*_worker.rs` background DICOM-decode
-threads, and the wiring files (`tree_actions`, `task_handler`, `navigation`, `local_files`,
-`diff`, `trans_move`, `search`, `tls_prompt`, `temp_dir`, `zip_extract`).
+**Left in `ui/` deliberately (legitimate rendering / dialog-owned infra):**
+- `get_updates_dialog.rs` — the local socket *bind* + `WebhookServer` handle
+  (the dialog owns its listener's lifecycle); rendering of update details.
+- `connection_settings_dialog.rs` — thread-spawn + result → display-state
+  (`EchoState`/`CapabilitiesState`) mapping is normal async UI orchestration; the
+  actual echo/capabilities network calls were already in `backend`.
+- `create_zip_tab.rs` — `collect_entries`, `sanitize`, and the native save dialog
+  (archive layout is built from the tab's tree; the pure zip writing moved out).
+- `extract_data_tab.rs` — clipboard/table-selection and the native save dialog.
 
 ---
 
-## 3. `ui/` — non-UI logic that leaked in (the larger issue)
+## 4. `mpr_viewer/` compute (NOT DONE — follow-up)
 
-Several dialogs/tabs bury workers, parsers, or compute inside `ui/`. In most cases a sibling
-worker **already exists** in `app/`, so this is partly duplication.
-
-| File | Lines | Misplaced content | Target layer | Existing sibling |
-|---|---|---|---|---|
-| `src/ui/trans_move_dialog.rs` | 1153 | C-MOVE / STOW / local-send workers + transport/spec models | app + backend | `app/trans_move.rs` |
-| `src/ui/get_updates_dialog.rs` | 1159 | Embedded webhook HTTP server, blocking FHIR fetches, FHIR parsing | backend | `backend/fhir/` |
-| `src/ui/create_zip_tab.rs` | 1059 | Threaded zip worker, file IO, de-identification, filename sanitize | app | `app/create_zip_worker.rs` |
-| `src/ui/sr_viewer.rs` | 515 | Full SR DICOM parser + `SrDocument` / `SrNode` model | dicomhelper / model | — |
-| `src/ui/extract_data_tab.rs` | 630 | Extraction-request model, presets, CSV export | app / model | `app/extract_data_worker.rs` |
-| `src/ui/diff_viewer.rs` | 492 | Tree diff / merge algorithm | app / model | `app/diff.rs` |
-| `src/ui/connection_settings_dialog.rs` | 1011 | Echo / capabilities network state machines | backend / app | — |
-
-The two biggest offenders are `trans_move_dialog.rs` and `get_updates_dialog.rs`: each is
-> 1100 lines and mixes a full rendering surface with networking/threading that belongs
-outside `ui/`.
-
-### `mpr_viewer/` — keep the rendering, extract the math
-
-The MPR viewer is the heaviest feature and mixes GPU/egui rendering with pure compute.
-Keep `viewport_render.rs` and the `info_pane/*` panes (rendering); extract the compute:
+Keep `viewport_render.rs` and the `info_pane/*` panes; extract the compute to a
+`model/geometry`/`model/mesh` home:
 
 | File | Lines | Compute to extract |
 |---|---|---|
-| `ui/mpr_viewer/three_d.rs` | 1504 | Iso-surface extraction + Otsu thresholding (compute half; the wgpu paint half stays) |
-| `ui/mpr_viewer/structure_mesh.rs` | 1163 | SDF construction, marching tetrahedra, BVH build/traversal, ray-triangle (Möller–Trumbore) |
-| `ui/mpr_viewer/slice_extraction.rs` | 523 | Slice sampling + dose-wash compositing |
-| `ui/mpr_viewer/bev.rs` | 399 | Beam's-eye-view DRR projection |
-| `ui/mpr_viewer/dvh.rs` | 131 | Dose-volume-histogram computation |
-| `ui/mpr_viewer/geometry.rs` | 84 | Vector math (`dot3`/`cross3`/`voxel_to_patient`…) |
-| `ui/mpr_viewer/types.rs` | 319 | Mostly view-state structs — borderline; largely fine to leave |
+| `ui/mpr_viewer/three_d.rs` | 1504 | iso-surface extraction + Otsu thresholding (compute half; the wgpu paint half stays) |
+| `ui/mpr_viewer/structure_mesh.rs` | 1163 | SDF, marching tetrahedra, BVH, ray-triangle |
+| `ui/mpr_viewer/slice_extraction.rs` | 523 | slice sampling + dose-wash compositing |
+| `ui/mpr_viewer/bev.rs` | 399 | beam's-eye-view DRR projection |
+| `ui/mpr_viewer/dvh.rs` | 131 | dose-volume-histogram computation |
+| `ui/mpr_viewer/geometry.rs` | 84 | vector math (`dot3`/`cross3`/`voxel_to_patient`…) |
 
-Target: a compute/geometry home under `model/` (e.g. `model/geometry`, `model/mesh`),
-leaving `mpr_viewer/*` as thin rendering over it.
+Also still open: `sr_viewer.rs` carries a full SR DICOM parser + `SrDocument` model
+that belongs in `dicomhelper`/`model`.
 
----
+## 5. `model/` — minor couplings (NOT DONE — optional polish)
 
-## 4. `model/` — minor couplings (mostly fine, low priority)
-
-- `model/windowing.rs` (175) — `frame_to_color_image` / `hu_slice_to_color_image` emit
-  `egui::ColorImage` (presentation); `compute_auto_window` is legitimate model. Optional:
-  split the egui-emitting half into a presenter.
-- `model/rt_bundle.rs` (112) — `RtBundleState` / `RtBundlePhase` carry
-  app-orchestration/worker-progress state plus a `pi: usize` index into
-  `DicomBrowserApp::patients` → really app state, not domain data.
-- `model/overlay.rs` (96), `model/structures.rs` (137) — depend on `egui::Color32` for
-  display fields (`color`, `visible`). Acceptable; a strict model layer would avoid even
-  this, but it is only a value type.
-
-No `model/` file contains egui widget/panel rendering; the coupling is limited to color /
-image value types.
+- `model/windowing.rs` — `frame_to_color_image`/`hu_slice_to_color_image` emit
+  `egui::ColorImage`; optional split into a presenter.
+- `model/rt_bundle.rs` — `RtBundleState`/`RtBundlePhase` carry app state + a `pi`
+  index into `DicomBrowserApp::patients`.
+- `model/overlay.rs`, `model/structures.rs` — depend on `egui::Color32` for display
+  fields; acceptable.
 
 ---
 
-## 5. Recommended migration order
+## 6. Migration order — status
 
-1. **`app` → `ui` moves** (`tabs`, `splash`, `recent_dialog`) — safe, mechanical, and
-   directly answers the original concern. Do first.
-2. **`ui` → existing sibling workers** (`create_zip`, `trans_move`, `extract_data`, `diff`)
-   — deduplicate against the `app/*_worker.rs` files that already exist. Medium risk.
-3. **`ui` → `backend`** (`get_updates` webhook/FHIR, `connection_settings` echo/capabilities)
-   — networking out of dialogs. Medium risk.
-4. **`ui` → `model`** (`sr_viewer` parser, `mpr_viewer` compute) — largest effort; requires
-   splitting files. Do last.
-5. **`model` tidy** (`windowing` split, `RtBundleState` relocation) — optional polish.
-
-Each step should end with `cargo check` + `cargo clippy` clean and the app launching.
+1. **`app` → `ui`** (`splash`, `tabs`, `recent_dialog`) — ✅ done
+2. **`ui` → workers/model** (`create_zip`, `trans_move`, `extract_data`, `diff`) — ✅ done
+3. **`ui` → `backend`** (`get_updates` FHIR/webhook, `connection` echo) — ✅ done
+4. **`ui` → `model`** (`sr_viewer` parser, `mpr_viewer` compute) — ⬜ largest; do last
+5. **`model` tidy** (`windowing` split, `RtBundleState` relocation) — ⬜ optional polish
 
 ---
 
-## 6. Guardrail (convention, not yet enforced)
+## 7. Guardrail (convention, not yet enforced)
 
-After the moves, hold the boundary with a simple import checklist:
-
-- `ui/` files must not import `std::thread`, `std::net`, `rusqlite`, or
-  `dicom_object::open_file` (rendering only; hand off to a worker via a channel).
-- `model/` files must not import egui widget APIs (`Color32` / `ColorImage` value types
-  tolerated).
+- `ui/` files should not import `std::net`, `rusqlite`, or `dicom_object::open_file`,
+  and should not implement blocking HTTP or spawn transfer/zip/webhook workers —
+  hand off to a `backend`/`app` function. (Local UI concerns like a native file
+  dialog, clipboard, or a self-owned listener socket are fine.)
+- `model/` files should not import egui widget APIs (`Color32`/`ColorImage` value
+  types tolerated).
 
 Start as a documented checklist here; promote to a CI grep/lint later if it drifts.
