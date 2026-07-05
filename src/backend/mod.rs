@@ -72,6 +72,9 @@ pub struct Series {
     pub series_time: String,
     pub instances: Vec<Instance>,
     pub attributes: Vec<DicomAttribute>,
+    /// Server-reported instance count (NumberOfSeriesRelatedInstances, 0020,1209).
+    /// `None` when the source did not provide it.
+    pub number_of_series_related_instances: Option<usize>,
     /// Whether instance-level data has been fetched.
     pub load_state: LoadState,
 }
@@ -81,6 +84,9 @@ pub struct Study {
     pub study_instance_uid: String,
     pub study_date: String,
     pub study_description: String,
+    /// Populated from the study query but not shown in the tree label; kept as
+    /// part of the data model (also available via `attributes`).
+    #[allow(dead_code)]
     pub accession_number: String,
     pub series: Vec<Series>,
     pub attributes: Vec<DicomAttribute>,

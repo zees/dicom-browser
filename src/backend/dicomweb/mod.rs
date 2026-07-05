@@ -330,6 +330,10 @@ impl DicomBackend for DicomwebBackend {
                 series_time: get_tag_str(&ds, "00080031"),
                 instances: Vec::new(),
                 attributes: collect_attributes(&ds),
+                number_of_series_related_instances: get_tag_str(&ds, "00201209")
+                    .trim()
+                    .parse::<usize>()
+                    .ok(),
                 load_state: LoadState::NotLoaded,
             })
             .collect())

@@ -860,6 +860,7 @@ pub(super) fn group_into_patients(records: Vec<InstanceRecord>) -> Vec<Patient> 
                         &rec.series_description,
                     ),
                 ],
+                number_of_series_related_instances: None,
                 load_state: LoadState::NotLoaded,
             });
             idx

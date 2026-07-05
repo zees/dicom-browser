@@ -253,6 +253,13 @@ impl DicomBackend for DimseBackend {
                 series_time: get_str(&ds, tags::SERIES_TIME),
                 instances: Vec::new(),
                 attributes: collect_attributes(&ds),
+                number_of_series_related_instances: get_str(
+                    &ds,
+                    tags::NUMBER_OF_SERIES_RELATED_INSTANCES,
+                )
+                .trim()
+                .parse::<usize>()
+                .ok(),
                 load_state: LoadState::NotLoaded,
             });
         })
