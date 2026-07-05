@@ -703,6 +703,10 @@ impl DicomBackend for FhirBackend {
                 series_time: String::new(),
                 instances: Vec::new(),
                 attributes: series_attributes(&s),
+                number_of_series_related_instances: s
+                    .get("numberOfInstances")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
                 load_state: LoadState::NotLoaded,
             })
             .collect();

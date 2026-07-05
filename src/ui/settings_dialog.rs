@@ -1,12 +1,14 @@
 use egui::{ComboBox, Grid};
 
 use crate::config::{
-    AppSettings, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, TabBarPosition,
+    AppSettings, CFindCharacterSet, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
+    LogLevel, TabBarPosition,
 };
 
 #[derive(PartialEq)]
 enum Tab {
     General,
+    Query,
     Image,
     Contour,
     ThreeD,
@@ -30,6 +32,7 @@ pub struct SettingsDialog {
     show_bone_surface_changed: bool,
     disable_splash: bool,
     tab_bar_position: TabBarPosition,
+    cfind_charset: CFindCharacterSet,
 }
 
 impl Default for SettingsDialog {
@@ -52,6 +55,7 @@ impl Default for SettingsDialog {
             show_bone_surface_changed: false,
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
+            cfind_charset: CFindCharacterSet::default(),
         }
     }
 }
@@ -66,6 +70,7 @@ impl SettingsDialog {
         self.show_contour_vertices = s.show_contour_vertices;
         self.iso_smoothing = s.iso_smoothing;
         self.show_bone_surface = s.show_bone_surface;
+        self.cfind_charset = s.cfind_charset;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.image_interpolation_changed = false;
@@ -94,6 +99,7 @@ impl SettingsDialog {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.active_tab, Tab::General, "General");
+                    ui.selectable_value(&mut self.active_tab, Tab::Query, "Query");
                     ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
                     ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
                     ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
@@ -103,6 +109,7 @@ impl SettingsDialog {
 
                 match self.active_tab {
                     Tab::General => self.show_general_tab(ui),
+                    Tab::Query => self.show_query_tab(ui),
                     Tab::Image => self.show_image_tab(ui),
                     Tab::Contour => self.show_contour_tab(ui),
                     Tab::ThreeD => self.show_3d_tab(ui),
@@ -215,6 +222,44 @@ impl SettingsDialog {
                 .arg(&self.log_dir)
                 .spawn();
         }
+    }
+
+    fn show_query_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_query_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("C-FIND character set:");
+                let before = self.cfind_charset;
+                ComboBox::from_id_salt("cfind_charset_combo")
+                    .selected_text(self.cfind_charset.label())
+                    .show_ui(ui, |ui| {
+                        for v in [
+                            CFindCharacterSet::IsoIr192,
+                            CFindCharacterSet::IsoIr100,
+                            CFindCharacterSet::IsoIr101,
+                            CFindCharacterSet::IsoIr144,
+                            CFindCharacterSet::None,
+                        ] {
+                            ui.selectable_value(&mut self.cfind_charset, v, v.label());
+                        }
+                    });
+                if self.cfind_charset != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Declared via SpecificCharacterSet (0008,0005) in DIMSE C-FIND queries so \
+                 non-ASCII search terms (e.g. patient name) are interpreted correctly. \
+                 Choose \"Do not send\" for older archives that reject the attribute.",
+            )
+            .small()
+            .weak(),
+        );
     }
 
     fn show_image_tab(&mut self, ui: &mut egui::Ui) {
@@ -367,5 +412,9 @@ impl SettingsDialog {
 
     pub fn applied_tab_bar_position(&self) -> TabBarPosition {
         self.tab_bar_position
+    }
+
+    pub fn applied_cfind_charset(&self) -> CFindCharacterSet {
+        self.cfind_charset
     }
 }

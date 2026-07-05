@@ -351,6 +351,7 @@ impl DicomBackend for FilesystemBackend {
                         DicomAttribute::new("(0008,0060)", "Modality", &modality),
                         DicomAttribute::new("(0008,103E)", "SeriesDescription", &desc),
                     ],
+                    number_of_series_related_instances: None,
                     load_state: LoadState::NotLoaded,
                 })
                 .collect();

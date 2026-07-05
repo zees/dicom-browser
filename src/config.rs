@@ -223,6 +223,51 @@ impl IsoSurfaceSmoothing {
     }
 }
 
+/// Character set declared via SpecificCharacterSet (0008,0005) in outgoing
+/// DIMSE C-FIND query identifiers. It tells the SCP how the query's non-ASCII
+/// matching keys (e.g. a patient name search) are encoded, and how to encode
+/// the values it returns. `None` omits the attribute entirely, reproducing the
+/// legacy behaviour for archives that do not accept it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CFindCharacterSet {
+    /// ISO_IR 192 — Unicode in UTF-8. Modern default.
+    #[default]
+    IsoIr192,
+    /// ISO_IR 100 — Latin-1 (Western European).
+    IsoIr100,
+    /// ISO_IR 101 — Latin-2 (Central European).
+    IsoIr101,
+    /// ISO_IR 144 — Cyrillic.
+    IsoIr144,
+    /// Do not send SpecificCharacterSet — legacy 7-bit ASCII default repertoire.
+    None,
+}
+
+impl CFindCharacterSet {
+    /// The DICOM defined term for (0008,0005), or `None` when the attribute
+    /// should be omitted from the C-FIND identifier.
+    pub fn dicom_code(self) -> Option<&'static str> {
+        match self {
+            CFindCharacterSet::IsoIr192 => Some("ISO_IR 192"),
+            CFindCharacterSet::IsoIr100 => Some("ISO_IR 100"),
+            CFindCharacterSet::IsoIr101 => Some("ISO_IR 101"),
+            CFindCharacterSet::IsoIr144 => Some("ISO_IR 144"),
+            CFindCharacterSet::None => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CFindCharacterSet::IsoIr192 => "ISO_IR 192 — Unicode (UTF-8)",
+            CFindCharacterSet::IsoIr100 => "ISO_IR 100 — Latin-1 (Western European)",
+            CFindCharacterSet::IsoIr101 => "ISO_IR 101 — Latin-2 (Central European)",
+            CFindCharacterSet::IsoIr144 => "ISO_IR 144 — Cyrillic",
+            CFindCharacterSet::None => "Do not send (legacy 7-bit ASCII)",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DicomConnection trait
 // ---------------------------------------------------------------------------
@@ -643,6 +688,10 @@ pub struct AppSettings {
     /// Where the instance viewer's tab bar is placed relative to the views.
     #[serde(default)]
     pub tab_bar_position: TabBarPosition,
+    /// Character set declared in outgoing DIMSE C-FIND query identifiers via
+    /// SpecificCharacterSet (0008,0005). Defaults to ISO_IR 192 (UTF-8).
+    #[serde(default)]
+    pub cfind_charset: CFindCharacterSet,
 }
 
 fn default_show_bone_surface() -> bool {
@@ -660,6 +709,7 @@ impl Default for AppSettings {
             show_bone_surface: default_show_bone_surface(),
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
+            cfind_charset: CFindCharacterSet::default(),
         }
     }
 }

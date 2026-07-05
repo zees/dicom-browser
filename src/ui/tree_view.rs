@@ -253,6 +253,61 @@ impl TreeViewState {
 }
 
 // ---------------------------------------------------------------------------
+// Patient label formatting
+// ---------------------------------------------------------------------------
+
+/// Turn a DICOM PN value ("Family^Given^Middle^Prefix^Suffix") into a readable
+/// "Given Family" string, dropping the `^` component separators. Falls back to
+/// the raw value (trimmed of trailing separators) when it isn't in PN form.
+fn format_person_name(raw: &str) -> String {
+    let mut parts = raw.split('^');
+    let family = parts.next().unwrap_or("").trim();
+    let given = parts.next().unwrap_or("").trim();
+    match (family.is_empty(), given.is_empty()) {
+        (false, false) => format!("{family}, {given}"),
+        (false, true) => family.to_owned(),
+        (true, false) => given.to_owned(),
+        // No usable components – strip any leftover carets so they aren't shown.
+        (true, true) => raw.replace('^', " ").trim().to_owned(),
+    }
+}
+
+/// Format sex and birth date as a trailing label segment, e.g.
+/// " · M · 1985 March 12". Returns `None` when neither is available.
+fn format_sex_birth(sex: &str, birth_date: &str) -> Option<String> {
+    let mut segs: Vec<String> = Vec::new();
+    let sex = sex.trim();
+    if !sex.is_empty() {
+        segs.push(sex.to_owned());
+    }
+    if let Some(bd) = format_birth_date(birth_date) {
+        segs.push(bd);
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(format!(" · {}", segs.join(" · ")))
+    }
+}
+
+/// Format a DICOM DA value (YYYYMMDD) as "year, month-in-letters, day",
+/// e.g. "1985 March 12". Returns `None` if the value isn't a valid date.
+fn format_birth_date(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() != 8 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let year = &s[0..4];
+    let month: usize = s[4..6].parse().ok()?;
+    let day: usize = s[6..8].parse().ok()?;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "June", "July", "Aug", "Sept", "Oct", "Nov", "Dec",
+    ];
+    let month_name = MONTHS.get(month.checked_sub(1)?)?;
+    Some(format!("{day} {month_name} {year}"))
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -270,12 +325,34 @@ pub fn show_tree(
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
 
+    // Auto-query series instances: once a study is expanded and its series are
+    // listed, fetch each series' instances automatically (up to a limit), one at
+    // a time in tree order. `any_series_loading` is global and we issue at most
+    // one load per frame, which serialises the whole thing — a new instance query
+    // never starts while any (auto or user-initiated) is in flight.
+    const MAX_AUTO_QUERY_SERIES: usize = 20;
+    let any_series_loading = patients.iter().any(|p| {
+        p.studies.iter().any(|s| {
+            s.series
+                .iter()
+                .any(|se| se.load_state == LoadState::Loading)
+        })
+    });
+    let mut auto_query_issued = false;
+
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
         .show(ui, |ui| {
             for (pi, patient) in patients.iter().enumerate() {
                 // ── Patient row ──────────────────────────────────────────
-                let patient_label = format!("👤 {} [{}]", patient.patient_name, patient.patient_id);
+                let mut patient_label = format!(
+                    "👤 {} [{}]",
+                    format_person_name(&patient.patient_name),
+                    patient.patient_id
+                );
+                if let Some(extra) = format_sex_birth(&patient.sex, &patient.birth_date) {
+                    patient_label.push_str(&extra);
+                }
                 let patient_selected =
                     selection.patient_idx == Some(pi) && selection.study_idx.is_none();
 
@@ -348,10 +425,8 @@ pub fn show_tree(
                 let study_count = patient.studies.len();
                 for si in 0..study_count {
                     let study = &patient.studies[si];
-                    let study_label = format!(
-                        "📋 {} – {} ({})",
-                        study.study_date, study.study_description, study.accession_number
-                    );
+                    let study_label =
+                        format!("📋 {} – {}", study.study_date, study.study_description);
                     let study_selected = selection.patient_idx == Some(pi)
                         && selection.study_idx == Some(si)
                         && selection.series_idx.is_none();
@@ -456,15 +531,47 @@ pub fn show_tree(
 
                         // ── Series ───────────────────────────────────────────
                         let series_count = study.series.len();
+
+                        // Auto-query instances for the series of this study, one
+                        // at a time in tree order, once the study is fully loaded
+                        // (so the final series count is known) and small enough.
+                        if !any_series_loading
+                            && !auto_query_issued
+                            && study.load_state == LoadState::Loaded
+                            && series_count <= MAX_AUTO_QUERY_SERIES
+                            && let Some(ri) = (0..series_count)
+                                .find(|&ri| study.series[ri].load_state == LoadState::NotLoaded)
+                        {
+                            actions.push(TreeAction::LoadInstances(pi, si, ri));
+                            auto_query_issued = true;
+                        }
+
                         for ri in 0..series_count {
                             let series = &patient.studies[si].series[ri];
-                            let series_label = format!(
-                                "📁 [{}] {} – {} ({} img)",
-                                series.modality,
-                                series.series_number,
-                                series.series_description,
-                                series.instances.len()
-                            );
+                            // Once instances are loaded their count is authoritative;
+                            // before that, fall back to the server-reported count.
+                            // When neither is known, omit the count entirely rather
+                            // than showing a misleading "(0 …)".
+                            let instance_count = if series.load_state == LoadState::Loaded {
+                                Some(series.instances.len())
+                            } else {
+                                series.number_of_series_related_instances
+                            };
+                            let series_label = match instance_count {
+                                Some(n) => format!(
+                                    "📁 [{}] {} – {} ({} instances)",
+                                    series.modality,
+                                    series.series_number,
+                                    series.series_description,
+                                    n
+                                ),
+                                None => format!(
+                                    "📁 [{}] {} – {}",
+                                    series.modality,
+                                    series.series_number,
+                                    series.series_description
+                                ),
+                            };
                             let ser_selected = selection.patient_idx == Some(pi)
                                 && selection.study_idx == Some(si)
                                 && selection.series_idx == Some(ri)
