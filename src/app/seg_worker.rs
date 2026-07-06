@@ -54,10 +54,11 @@ const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
 const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
 const TAG_REFERENCED_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);
+const TAG_STUDIES_CONTAINING_SEQ: Tag = Tag(0x0008, 0x1200);
+const TAG_REFERENCED_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A);
+const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_DERIVATION_IMAGE_SEQ: Tag = Tag(0x0008, 0x9124);
-const TAG_SOURCE_IMAGE_SEQ: Tag = Tag(0x0008, 0x2112);
-const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 
 /// Guard against pathological grids (mirrors structure_mesh MAX_SDF_VOXELS).
 const MAX_MASK_VOXELS: usize = 64_000_000;
@@ -98,7 +99,7 @@ pub(super) fn load_seg_into_mpr(
 
     // ── 2. Parse every SEG instance into per-segment voxel masks ───────────
     let mut parsed_segments: Vec<ParsedSegment> = Vec::new();
-    let mut source_series: Vec<String> = Vec::new();
+    let mut source_series: Vec<SourceRef> = Vec::new();
     let mut series_description = String::new();
     for obj in &seg_objects {
         if series_description.is_empty() {
@@ -107,7 +108,7 @@ pub(super) fn load_seg_into_mpr(
         match parse_seg_instance(obj) {
             Ok(parsed) => {
                 for s in parsed.source_series_uids {
-                    if !s.is_empty() && !source_series.contains(&s) {
+                    if !source_series.contains(&s) {
                         source_series.push(s);
                     }
                 }
@@ -116,6 +117,8 @@ pub(super) fn load_seg_into_mpr(
             Err(e) => warn!("SEG: skipping instance: {e}"),
         }
     }
+    // Keep the global preference order (image series, most instances first).
+    source_series.sort_by(|a, b| b.image_like.cmp(&a.image_like).then(b.count.cmp(&a.count)));
 
     if parsed_segments.is_empty() {
         fail(
@@ -185,9 +188,22 @@ struct ParsedSegment {
     occupancy: Vec<bool>,
 }
 
+/// A candidate source image set the SEG derives from.
+#[derive(Clone, PartialEq, Debug)]
+struct SourceRef {
+    study_uid: String,
+    series_uid: String,
+    /// True when the referenced instances are image storage (CT/MR/PT/…) rather
+    /// than RT objects — the series we actually want as the background volume.
+    image_like: bool,
+    /// Number of referenced instances (slice count) — used to prefer the real
+    /// image volume over incidental single-instance references.
+    count: usize,
+}
+
 struct ParsedSegInstance {
     segments: Vec<ParsedSegment>,
-    source_series_uids: Vec<String>,
+    source_series_uids: Vec<SourceRef>,
 }
 
 // ── SEG instance parsing ─────────────────────────────────────────────────────────
@@ -283,7 +299,6 @@ fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegInstance, Str
         .filter(|v| *v > 0.0)
         .unwrap_or(1.0);
     let z0 = zs[0];
-    let nz = zs.len();
 
     // In-plane origin: the shared x/y of the axial frames (take the min-z frame).
     let anchor = frame_infos
@@ -296,31 +311,21 @@ fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegInstance, Str
         })
         .ok_or("no anchor frame")?;
 
-    // Pad the grid with a one-voxel empty border on every side so the
-    // reconstructed iso-surface closes even where a segment touches a frame
-    // edge, and so the distance transform always has an "outside" reference.
-    let (pnx, pny, pnz) = (cols + 2, rows + 2, nz + 2);
-    let total_voxels = nx_ny_nz(pnx, pny, pnz);
-    if total_voxels == 0 || total_voxels > MAX_MASK_VOXELS {
-        return Err(format!("segment grid too large ({total_voxels} voxels)"));
-    }
-    let origin_patient_mm = [anchor.ipp[0] - col_sp, anchor.ipp[1] - row_sp, z0 - dz];
+    // Frame plane → integer z index (0-based over the sorted distinct planes).
+    let plane_index = |z: f32| -> i32 { ((z - z0) / dz).round() as i32 };
 
-    let plane_index = |z: f32| -> usize {
-        // +1 for the padding offset; clamp inside the padded interior.
-        (((z - z0) / dz).round() as i64 + 1).clamp(1, pnz as i64 - 2) as usize
-    };
-
-    // One occupancy grid per referenced segment number.
+    // Collect occupied voxels per segment in integer (z, row, col) coordinates.
+    // SEG frames are typically stored at the full source-image resolution
+    // (e.g. 1024²) while a segment occupies a tiny region, so we crop each
+    // segment to its own bounding box rather than meshing the whole frame — the
+    // full grid would blow past the SDF voxel budget for a handful of voxels.
     use std::collections::BTreeMap;
-    let mut grids: BTreeMap<i32, Vec<bool>> = BTreeMap::new();
+    let mut seg_voxels: BTreeMap<i32, Vec<(i32, i32, i32)>> = BTreeMap::new();
 
     for (f, info) in frame_infos.iter().enumerate() {
         let Some(info) = info else { continue };
         let z = plane_index(info.ipp[2]);
-        let grid = grids
-            .entry(info.seg_num)
-            .or_insert_with(|| vec![false; total_voxels]);
+        let voxels = seg_voxels.entry(info.seg_num).or_default();
         for p in 0..frame_len {
             let occ = if fractional {
                 let byte_off = f * frame_len + p;
@@ -334,36 +339,77 @@ fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegInstance, Str
                     .unwrap_or(false)
             };
             if occ {
-                // Map source pixel (row, col) into the padded grid (+1, +1).
-                let row = p / cols;
-                let col = p % cols;
-                grid[z * pny * pnx + (row + 1) * pnx + (col + 1)] = true;
+                voxels.push((z, (p / cols) as i32, (p % cols) as i32));
             }
         }
     }
 
+    // One-voxel empty border so the iso-surface closes and the distance
+    // transform always has an "outside" reference voxel.
+    const MARGIN: i32 = 1;
     let mut segments = Vec::new();
-    for (seg_num, occupancy) in grids {
-        if !occupancy.iter().any(|&v| v) {
+    for (seg_num, voxels) in seg_voxels {
+        if voxels.is_empty() {
             continue;
         }
+        let mut lo = [i32::MAX; 3];
+        let mut hi = [i32::MIN; 3];
+        for &(z, r, c) in &voxels {
+            for (i, v) in [z, r, c].into_iter().enumerate() {
+                lo[i] = lo[i].min(v);
+                hi[i] = hi[i].max(v);
+            }
+        }
+        let z_lo = lo[0] - MARGIN;
+        let r_lo = lo[1] - MARGIN;
+        let c_lo = lo[2] - MARGIN;
+        let nz_c = (hi[0] - z_lo + 1 + MARGIN) as usize;
+        let ny_c = (hi[1] - r_lo + 1 + MARGIN) as usize;
+        let nx_c = (hi[2] - c_lo + 1 + MARGIN) as usize;
+        let total = nx_ny_nz(nx_c, ny_c, nz_c);
+        if total == 0 || total > MAX_MASK_VOXELS {
+            warn!("SEG: segment {seg_num} grid too large ({total} voxels) — skipping");
+            continue;
+        }
+
+        let mut occupancy = vec![false; total];
+        for &(z, r, c) in &voxels {
+            let zi = (z - z_lo) as usize;
+            let yi = (r - r_lo) as usize;
+            let xi = (c - c_lo) as usize;
+            occupancy[zi * ny_c * nx_c + yi * nx_c + xi] = true;
+        }
+
+        // Patient-mm centre of the cropped voxel (0,0,0). For axial frames the
+        // in-plane axes map col→x, row→y from the anchor frame's IPP.
+        let origin_patient_mm = [
+            anchor.ipp[0] + c_lo as f32 * col_sp,
+            anchor.ipp[1] + r_lo as f32 * row_sp,
+            z0 + z_lo as f32 * dz,
+        ];
+
         let (label, color) = segment_meta.get(&seg_num).cloned().unwrap_or_else(|| {
             (
                 format!("Segment {seg_num}"),
                 fallback_color(seg_num as usize),
             )
         });
+        debug!(
+            "SEG: segment {seg_num} '{label}' voxels={} dims=({nz_c},{ny_c},{nx_c}) spacing=({dz},{row_sp},{col_sp})",
+            voxels.len()
+        );
         segments.push(ParsedSegment {
             label,
             color,
             origin_patient_mm,
             spacing: (dz, row_sp, col_sp),
-            dims: (pnz, pny, pnx),
+            dims: (nz_c, ny_c, nx_c),
             occupancy,
         });
     }
 
-    let source_series_uids = parse_source_series(obj);
+    let seg_study_uid = prim_str(obj, TAG_STUDY_INSTANCE_UID);
+    let source_series_uids = parse_source_series(obj, &seg_study_uid);
 
     Ok(ParsedSegInstance {
         segments,
@@ -394,54 +440,101 @@ fn parse_segment_metadata(
     map
 }
 
-fn parse_source_series(obj: &DefaultDicomObject) -> Vec<String> {
-    let mut out = Vec::new();
-    // Preferred: top-level Referenced Series Sequence.
-    for item in sequence_items(obj, TAG_REFERENCED_SERIES_SEQ) {
-        let s = prim_str(&item, TAG_SERIES_INSTANCE_UID);
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
+/// Collect candidate source image sets. The SEG's source images are commonly in
+/// a *different* study than the SEG itself, referenced through the Studies
+/// Containing Other Referenced Instances Sequence (0008,1200) — each item of
+/// which carries its own Study Instance UID and a nested Referenced Series
+/// Sequence. A top-level Referenced Series Sequence (same study) is also honored.
+fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<SourceRef> {
+    let mut out: Vec<SourceRef> = Vec::new();
+
+    let mut collect = |study_uid: &str, series_item: &InMemDicomObject| {
+        let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID);
+        if series_uid.is_empty() {
+            return;
+        }
+        let ref_instances = sequence_items(series_item, TAG_REFERENCED_INSTANCE_SEQ);
+        let count = ref_instances.len();
+        let image_like = ref_instances
+            .first()
+            .map(|it| is_image_sop_class(&prim_str(it, TAG_REFERENCED_SOP_CLASS_UID)))
+            .unwrap_or(true);
+        let candidate = SourceRef {
+            study_uid: study_uid.to_owned(),
+            series_uid,
+            image_like,
+            count,
+        };
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+
+    // Top-level Referenced Series Sequence → same study as the SEG.
+    for series_item in sequence_items(obj, TAG_REFERENCED_SERIES_SEQ) {
+        collect(seg_study_uid, &series_item);
+    }
+    // Studies Containing Other Referenced Instances Sequence → per-study.
+    for study_item in sequence_items(obj, TAG_STUDIES_CONTAINING_SEQ) {
+        let study_uid = prim_str(&study_item, TAG_STUDY_INSTANCE_UID);
+        let study_uid = if study_uid.is_empty() {
+            seg_study_uid.to_owned()
+        } else {
+            study_uid
+        };
+        for series_item in sequence_items(&study_item, TAG_REFERENCED_SERIES_SEQ) {
+            collect(&study_uid, &series_item);
         }
     }
-    // Fallback signal: per-frame Derivation Image → Source Image references
-    // exist even when Referenced Series Sequence is absent; their presence is
-    // logged but series resolution then relies on same-study lookup.
-    if out.is_empty() {
-        let has_derivation = sequence_items(obj, TAG_PER_FRAME_FG_SEQ).iter().any(|it| {
-            seq_item0(it, TAG_DERIVATION_IMAGE_SEQ)
-                .and_then(|d| seq_item0(&d, TAG_SOURCE_IMAGE_SEQ))
-                .and_then(|s| {
-                    let u = prim_str(&s, TAG_REFERENCED_SOP_INSTANCE_UID);
-                    (!u.is_empty()).then_some(())
-                })
-                .is_some()
-        });
-        if has_derivation {
-            debug!("SEG: source images referenced only via Derivation Image Sequence");
-        }
-    }
+
+    // Prefer image series, then the one with the most referenced instances.
+    out.sort_by(|a, b| {
+        b.image_like
+            .cmp(&a.image_like)
+            .then(b.count.cmp(&a.count))
+    });
     out
+}
+
+/// True for standard image storage SOP classes (CT/MR/PT/…), false for RT
+/// objects (RTSTRUCT/RTPLAN/RTDOSE), SEG, SR, etc.
+fn is_image_sop_class(uid: &str) -> bool {
+    const NON_IMAGE: [&str; 6] = [
+        "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set
+        "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan
+        "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose
+        "1.2.840.10008.5.1.4.1.1.481.1", // RT Image
+        "1.2.840.10008.5.1.4.1.1.66.4",  // Segmentation
+        "1.2.840.10008.5.1.4.1.1.11.1",  // Grayscale Softcopy Presentation State
+    ];
+    uid.starts_with("1.2.840.10008.5.1.4.1.1.") && !NON_IMAGE.contains(&uid)
 }
 
 // ── Source volume resolution ─────────────────────────────────────────────────────
 
-/// Try each candidate source series in the same study; return the first that
-/// yields a decodable gray volume, plus that volume's origin (patient mm) and
-/// the source images' window (center, width) if present.
+/// Try each candidate source series (each with its own study UID, since SEG
+/// source images often live in a different study); return the first that yields
+/// a decodable gray volume, plus that volume's origin (patient mm) and the
+/// source images' window (center, width) if present.
 type SourceVolume = ([f32; 3], ImageVolume, Option<(f64, f64)>);
 fn load_source_volume(
     backend: &Arc<dyn DicomBackend>,
-    study_uid: &str,
-    source_series: &[String],
+    seg_study_uid: &str,
+    source_series: &[SourceRef],
 ) -> Option<SourceVolume> {
-    for series in source_series {
+    for candidate in source_series {
+        let study_uid = if candidate.study_uid.is_empty() {
+            seg_study_uid
+        } else {
+            candidate.study_uid.as_str()
+        };
         let mut frames: Vec<RawFrame> = Vec::new();
         let mut spacing_mm = None;
         let mut iop = None;
         let mut modality = None;
         let mut window = None;
 
-        let res = backend.get_series_objects(study_uid, series, &mut |obj| {
+        let res = backend.get_series_objects(study_uid, &candidate.series_uid, &mut |obj| {
             if let Ok(decoded) = decode_instance(obj) {
                 spacing_mm = spacing_mm.or(decoded.spacing_mm);
                 iop = iop.or(decoded.iop);
@@ -451,6 +544,10 @@ fn load_source_volume(
             }
         });
         if res.is_err() || frames.is_empty() {
+            debug!(
+                "SEG: source series {} (study {}) unresolved or empty",
+                candidate.series_uid, study_uid
+            );
             continue;
         }
 
@@ -468,22 +565,64 @@ fn load_source_volume(
     None
 }
 
-/// Build an empty (all-zero) volume that spans the union of all segment grids,
-/// used when the source image set cannot be resolved.
+/// Build an empty (all-zero) volume that spans the union of all segment
+/// bounding boxes in patient mm, used when the source image set cannot be
+/// resolved. Provides the MPR coordinate frame and slice extent so the user can
+/// still scroll to the segments.
 fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume {
     use ndarray::Array3;
-    // Use the largest single segment grid as the canvas (segments from one SEG
-    // instance share a grid; multi-instance SEGs fall back to the first).
-    let s = segments
-        .iter()
-        .max_by_key(|s| s.dims.0 * s.dims.1 * s.dims.2)
-        .expect("non-empty segments");
-    let (nz, ny, nx) = s.dims;
-    let data = Array3::<f32>::zeros([nz, ny, nx]);
+    const MAX_SYNTH_VOXELS: usize = 8_000_000;
+
+    // Union bounding box (patient mm) across all cropped segment grids.
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    // Finest spacing per axis so no segment is under-sampled.
+    let mut spacing = [f32::INFINITY; 3]; // [dx, dy, dz]
+    for s in segments {
+        let (nz, ny, nx) = s.dims;
+        let (dz, dy, dx) = s.spacing;
+        let o = s.origin_patient_mm;
+        let ext = [
+            (nx.saturating_sub(1)) as f32 * dx,
+            (ny.saturating_sub(1)) as f32 * dy,
+            (nz.saturating_sub(1)) as f32 * dz,
+        ];
+        for i in 0..3 {
+            lo[i] = lo[i].min(o[i]);
+            hi[i] = hi[i].max(o[i] + ext[i]);
+        }
+        spacing[0] = spacing[0].min(dx);
+        spacing[1] = spacing[1].min(dy);
+        spacing[2] = spacing[2].min(dz);
+    }
+    for v in &mut spacing {
+        if !v.is_finite() || *v <= 0.0 {
+            *v = 1.0;
+        }
+    }
+
+    // Grow the grid until it fits within the synth voxel budget, coarsening the
+    // spacing if a large multi-segment union would otherwise be too big.
+    let dims_for = |sp: [f32; 3]| -> [usize; 3] {
+        [
+            ((hi[0] - lo[0]) / sp[0]).ceil().max(1.0) as usize + 1,
+            ((hi[1] - lo[1]) / sp[1]).ceil().max(1.0) as usize + 1,
+            ((hi[2] - lo[2]) / sp[2]).ceil().max(1.0) as usize + 1,
+        ]
+    };
+    let mut sp = spacing;
+    let mut dims = dims_for(sp);
+    while dims[0] * dims[1] * dims[2] > MAX_SYNTH_VOXELS {
+        sp = [sp[0] * 2.0, sp[1] * 2.0, sp[2] * 2.0];
+        dims = dims_for(sp);
+    }
+
+    // ImageVolume layout is [nz, ny, nx]; spacing is (dz, dy, dx).
+    let data = Array3::<f32>::zeros([dims[2], dims[1], dims[0]]);
     ImageVolume {
         data,
-        spacing: s.spacing,
-        origin: s.origin_patient_mm,
+        spacing: (sp[2], sp[1], sp[0]),
+        origin: lo,
         iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
         modality: Some("SEG".to_owned()),
     }
@@ -726,5 +865,30 @@ mod tests {
         let a16 = ((128.0_f32 / 255.0) * 65535.0).round() as u16;
         let rgb = cielab_to_rgb(0, a16, a16);
         assert!(rgb.r() < 5 && rgb.g() < 5 && rgb.b() < 5, "got {rgb:?}");
+    }
+
+    // End-to-end decode check against a real SEG file. No-op unless
+    // SEG_TEST_FILE points at a DICOM SEG on disk, so it never runs in CI but is
+    // handy for validating against clinical data locally.
+    #[test]
+    fn parse_real_seg_file() {
+        let Ok(path) = std::env::var("SEG_TEST_FILE") else {
+            return;
+        };
+        let obj = dicom_object::open_file(&path).expect("open seg file");
+        let parsed = parse_seg_instance(&obj).expect("parse seg");
+        assert!(!parsed.segments.is_empty(), "no segments decoded");
+        for s in &parsed.segments {
+            let occ = s.occupancy.iter().filter(|&&v| v).count();
+            let (nz, ny, nx) = s.dims;
+            eprintln!(
+                "segment '{}' dims=({nz},{ny},{nx}) occupied={occ} origin={:?} spacing={:?}",
+                s.label, s.origin_patient_mm, s.spacing
+            );
+            assert!(occ > 0, "segment '{}' has no occupied voxels", s.label);
+            // Cropped grid must be small (bounding-box + margin), not full frame.
+            assert!(nx < 256 && ny < 256, "grid not cropped: ({nz},{ny},{nx})");
+        }
+        eprintln!("source series: {:?}", parsed.source_series_uids);
     }
 }
