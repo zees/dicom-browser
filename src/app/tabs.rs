@@ -60,6 +60,7 @@ pub(super) fn show_instance_tabs(
     }
 
     let mut close_idx: Option<usize> = None;
+    let mut close_others: Option<usize> = None;
     let mut clicked_tab: Option<usize> = None;
     let diff_targets = collect_diff_targets(tabs);
 
@@ -87,6 +88,7 @@ pub(super) fn show_instance_tabs(
                                 &diff_targets,
                                 &mut actions,
                                 &mut close_idx,
+                                &mut close_others,
                                 &mut clicked_tab,
                             );
                         });
@@ -109,6 +111,7 @@ pub(super) fn show_instance_tabs(
                                 &diff_targets,
                                 &mut actions,
                                 &mut close_idx,
+                                &mut close_others,
                                 &mut clicked_tab,
                             );
                         });
@@ -122,6 +125,13 @@ pub(super) fn show_instance_tabs(
             if !tabs.is_empty() && *active_tab >= tabs.len() {
                 *active_tab = tabs.len() - 1;
             }
+        }
+        if let Some(keep) = close_others
+            && keep < tabs.len()
+        {
+            tabs.swap(0, keep);
+            tabs.truncate(1);
+            *active_tab = 0;
         }
         if let Some(i) = clicked_tab {
             *active_tab = i;
@@ -305,11 +315,13 @@ fn draw_tab_strip(
     diff_targets: &[(usize, String)],
     actions: &mut Vec<TabAction>,
     close_idx: &mut Option<usize>,
+    close_others: &mut Option<usize>,
     clicked_tab: &mut Option<usize>,
 ) {
     let pal = tab_palette(ui);
     let font = FontId::proportional(13.0);
     let mut active_rect: Option<Rect> = None;
+    let tab_count = tabs.len();
 
     match orientation {
         Orientation::Horizontal => {
@@ -321,12 +333,14 @@ fn draw_tab_strip(
                         orientation,
                         i,
                         tab,
+                        tab_count,
                         active_tab == i,
                         &pal,
                         &font,
                         diff_targets,
                         actions,
                         close_idx,
+                        close_others,
                         clicked_tab,
                     );
                     if active_tab == i {
@@ -343,12 +357,14 @@ fn draw_tab_strip(
                     orientation,
                     i,
                     tab,
+                    tab_count,
                     active_tab == i,
                     &pal,
                     &font,
                     diff_targets,
                     actions,
                     close_idx,
+                    close_others,
                     clicked_tab,
                 );
                 if active_tab == i {
@@ -369,30 +385,42 @@ fn draw_one_tab(
     orientation: Orientation,
     i: usize,
     tab: &ViewerTab,
+    tab_count: usize,
     is_active: bool,
     pal: &TabPalette,
     font: &FontId,
     diff_targets: &[(usize, String)],
     actions: &mut Vec<TabAction>,
     close_idx: &mut Option<usize>,
+    close_others: &mut Option<usize>,
     clicked_tab: &mut Option<usize>,
 ) -> Rect {
     let loading = tab_is_loading(tab);
 
     // ---- size + allocate ----
-    let size = match orientation {
-        Orientation::Vertical => Vec2::new(ui.available_width(), TAB_HEIGHT),
-        Orientation::Horizontal => {
-            let natural = ui
-                .painter()
-                .layout_no_wrap(tab.label.clone(), font.clone(), pal.text_active)
-                .size()
-                .x;
-            let leading = if loading { CLOSE_SIZE } else { 0.0 };
-            let w = PAD_LEFT + leading + natural + TEXT_CLOSE_GAP + CLOSE_SIZE + PAD_RIGHT;
-            Vec2::new(w.clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH), TAB_HEIGHT)
+    // Size the tab to its label (plus padding / spinner / close button) with a
+    // maximum cap, so tabs are only as wide as they need to be rather than all
+    // sharing one fixed width. Vertical tabs additionally never exceed the
+    // sidebar width.
+    let natural = ui
+        .painter()
+        .layout_no_wrap(tab.label.clone(), font.clone(), pal.text_active)
+        .size()
+        .x;
+    let leading = if loading { CLOSE_SIZE } else { 0.0 };
+    let w = PAD_LEFT + leading + natural + TEXT_CLOSE_GAP + CLOSE_SIZE + PAD_RIGHT;
+    let (min, max) = match orientation {
+        // Sidebar tabs share a floor so the stacked column reads as a tidy list;
+        // they still cap at the panel width so long labels elide.
+        Orientation::Vertical => {
+            let max = TAB_MAX_WIDTH.min(ui.available_width());
+            (TAB_MIN_WIDTH.min(max), max)
         }
+        // Top tabs hug their label — no floor, so a short "CT" tab stays narrow
+        // instead of padding out to a fixed minimum; only the maximum is capped.
+        Orientation::Horizontal => (0.0, TAB_MAX_WIDTH),
     };
+    let size = Vec2::new(w.clamp(min, max), TAB_HEIGHT);
     let (rect, body_resp) = ui.allocate_exact_size(size, Sense::click());
 
     // Close-button hit area. Registered after the body so it wins the click
@@ -470,20 +498,32 @@ fn draw_one_tab(
     }
 
     // The old "..." menu actions now live on the tab's right-click menu.
-    tab_context_menu(&body_resp, i, tab, diff_targets, actions, close_idx);
+    tab_context_menu(
+        &body_resp,
+        i,
+        tab,
+        tab_count,
+        diff_targets,
+        actions,
+        close_idx,
+        close_others,
+    );
 
     rect
 }
 
 /// Right-click menu for a tab: the specialized/diff/trans-move actions that
 /// used to sit behind the inline "..." button, plus a Close entry.
+#[allow(clippy::too_many_arguments)]
 fn tab_context_menu(
     resp: &egui::Response,
     i: usize,
     tab: &ViewerTab,
+    tab_count: usize,
     diff_targets: &[(usize, String)],
     actions: &mut Vec<TabAction>,
     close_idx: &mut Option<usize>,
+    close_others: &mut Option<usize>,
 ) {
     let has_menu = tab_has_instance_menu(tab) && !tab_is_loading(tab);
     resp.context_menu(|ui| {
@@ -552,6 +592,13 @@ fn tab_context_menu(
             *close_idx = Some(i);
             ui.close();
         }
+        if ui
+            .add_enabled(tab_count > 1, egui::Button::new("Close all other tabs"))
+            .clicked()
+        {
+            *close_others = Some(i);
+            ui.close();
+        }
     });
 }
 
@@ -570,11 +617,16 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
 
 fn tab_hover_text(tab: &ViewerTab) -> String {
     match &tab.content {
-        TabContent::Attribute { path, .. } => path
+        // Instances opened from the tree (`ViewInstanceAttributes`) carry an empty
+        // `path` — the object is fetched through the backend rather than a known
+        // file, for every backend including the local filesystem one — so
+        // `file_name()` yields nothing there; fall back to the SOP UID rather than
+        // showing an empty tooltip. Only directly-opened local files have a path.
+        TabContent::Attribute { path, sop_uid, .. } => path
             .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sop_uid.clone()),
         TabContent::Mpr { series_uid, .. } => series_uid.clone(),
         TabContent::Diff {
             left_sop_uid,

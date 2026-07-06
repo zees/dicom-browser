@@ -111,11 +111,12 @@ impl DicomBrowserApp {
                     result,
                 } => {
                     match result {
-                        Ok(instances) => {
+                        Ok(mut instances) => {
                             let n = instances.len();
-                            self.patients[pi].studies[si].series[ri].instances = instances;
-                            self.patients[pi].studies[si].series[ri].load_state =
-                                crate::backend::LoadState::Loaded;
+                            let series = &mut self.patients[pi].studies[si].series[ri];
+                            crate::backend::sort_instances(&mut instances, &series.modality);
+                            series.instances = instances;
+                            series.load_state = crate::backend::LoadState::Loaded;
                             if search_gen.is_none() {
                                 self.status = format!("Loaded {n} instances");
                                 self.try_progress_pending_navigation(ui.ctx());
