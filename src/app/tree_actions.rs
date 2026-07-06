@@ -77,6 +77,21 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
+                    // A Segmentation series is not a plain image stack — decoding
+                    // its frames as images yields garbage. Route it to the SEG
+                    // viewer, which reconstructs the segments and opens the
+                    // underlying image set.
+                    if crate::backend::is_segmentation(
+                        &self.patients[pi].studies[si].series[ri].modality,
+                    ) {
+                        let study_uid =
+                            self.patients[pi].studies[si].study_instance_uid.clone();
+                        let series_uid = self.patients[pi].studies[si].series[ri]
+                            .series_instance_uid
+                            .clone();
+                        self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                        continue;
+                    }
                     let study = &self.patients[pi].studies[si];
                     let series = &study.series[ri];
                     let series_uid = series.series_instance_uid.clone();
