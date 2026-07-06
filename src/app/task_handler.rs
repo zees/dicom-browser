@@ -111,11 +111,12 @@ impl DicomBrowserApp {
                     result,
                 } => {
                     match result {
-                        Ok(instances) => {
+                        Ok(mut instances) => {
                             let n = instances.len();
-                            self.patients[pi].studies[si].series[ri].instances = instances;
-                            self.patients[pi].studies[si].series[ri].load_state =
-                                crate::backend::LoadState::Loaded;
+                            let series = &mut self.patients[pi].studies[si].series[ri];
+                            crate::backend::sort_instances(&mut instances, &series.modality);
+                            series.instances = instances;
+                            series.load_state = crate::backend::LoadState::Loaded;
                             if search_gen.is_none() {
                                 self.status = format!("Loaded {n} instances");
                                 self.try_progress_pending_navigation(ui.ctx());
@@ -567,6 +568,23 @@ impl DicomBrowserApp {
                 }
                 TaskResult::ZipExtractFailed { error } => {
                     self.status = format!("ZIP extraction failed: {error}");
+                }
+                TaskResult::DeleteSetReady { tab_idx, targets } => {
+                    let count = targets.len();
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Delete { viewer } = &mut tab.content
+                    {
+                        viewer.set_targets(targets);
+                    }
+                    self.status = format!("Delete: {count} instance(s) to review.");
+                }
+                TaskResult::DeleteDone { deleted, failed } => {
+                    self.status = if failed == 0 {
+                        format!("Deleted {deleted} instance(s).")
+                    } else {
+                        format!("Deleted {deleted} instance(s); {failed} failed.")
+                    };
+                    self.refresh_from_backend();
                 }
             }
         }

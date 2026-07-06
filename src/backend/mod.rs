@@ -1,3 +1,4 @@
+pub mod delete;
 pub mod dicomweb;
 pub mod dimse;
 pub mod fhir;
@@ -715,6 +716,87 @@ pub fn is_image_modality(modality: &str) -> bool {
             | "PX"
             | "IO"
     )
+}
+
+/// The parameter an imaging series' instances are ordered (and labelled) by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceSort {
+    /// ImagePositionPatient z-position (the slice position).
+    ImagePosition,
+    /// Instance Number.
+    InstanceNumber,
+    /// SOP Instance UID.
+    SopInstanceUid,
+}
+
+/// Extract the z-component (third value) of ImagePositionPatient (0020,0032)
+/// from an instance's attributes, if present and parseable. The value is stored
+/// as the DICOM multi-value string "x\y\z"; the z position is the third element.
+fn image_position_z(inst: &Instance) -> Option<f64> {
+    image_position_z_str(inst)?.parse::<f64>().ok()
+}
+
+/// The raw z-component string of ImagePositionPatient (0020,0032) for display,
+/// if present (see [`image_position_z`] for the format). Kept as the original
+/// string so the value shown matches the file exactly, without float rounding.
+pub fn image_position_z_str(inst: &Instance) -> Option<String> {
+    let ipp = inst.attributes.iter().find(|a| a.tag == "(0020,0032)")?;
+    let z = ipp.value.split('\\').nth(2)?.trim();
+    (!z.is_empty()).then(|| z.to_owned())
+}
+
+/// Decide which parameter the instances of a series should be ordered by.
+///
+/// Priority (see the module-level ordering rules):
+/// 1. [`InstanceSort::ImagePosition`] – image modality with a z-position on
+///    every instance.
+/// 2. [`InstanceSort::InstanceNumber`] – every instance has a numeric Instance
+///    Number.
+/// 3. [`InstanceSort::SopInstanceUid`] – fallback.
+pub fn instance_sort_key(modality: &str, instances: &[Instance]) -> InstanceSort {
+    if is_image_modality(modality)
+        && !instances.is_empty()
+        && instances.iter().all(|i| image_position_z(i).is_some())
+    {
+        InstanceSort::ImagePosition
+    } else if !instances.is_empty()
+        && instances
+            .iter()
+            .all(|i| i.instance_number.trim().parse::<i64>().is_ok())
+    {
+        InstanceSort::InstanceNumber
+    } else {
+        InstanceSort::SopInstanceUid
+    }
+}
+
+/// Order the instances of an imaging series for display in the tree, by the
+/// parameter chosen by [`instance_sort_key`]. SOP Instance UID is used as a
+/// stable tie-breaker within each ordering.
+///
+/// Only applied to image modalities (see [`is_image_modality`]); other series
+/// (e.g. RTSTRUCT/RTPLAN) keep the order the backend returned them in.
+pub fn sort_instances(instances: &mut [Instance], modality: &str) {
+    if !is_image_modality(modality) {
+        return;
+    }
+    match instance_sort_key(modality, instances) {
+        InstanceSort::ImagePosition => instances.sort_by(|a, b| {
+            image_position_z(a)
+                .partial_cmp(&image_position_z(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        }),
+        InstanceSort::InstanceNumber => instances.sort_by(|a, b| {
+            let na = a.instance_number.trim().parse::<i64>().unwrap_or(i64::MAX);
+            let nb = b.instance_number.trim().parse::<i64>().unwrap_or(i64::MAX);
+            na.cmp(&nb)
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        }),
+        InstanceSort::SopInstanceUid => {
+            instances.sort_by(|a, b| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        }
+    }
 }
 
 /// Run a connectivity check (C-ECHO for DIMSE, a probe request for the others)

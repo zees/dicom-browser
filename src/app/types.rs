@@ -1,12 +1,13 @@
 use dicom_object::DefaultDicomObject;
 
+use crate::backend::delete::DeleteTarget;
 use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
     DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure,
 };
 use crate::ui::{
-    attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab,
+    attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab, delete_tab::DeleteTab,
     diff_viewer::DicomDiffViewer, dose_ref_viewer::DoseRefViewer, extract_data_tab::ExtractDataTab,
     mpr_viewer::MprViewer, sr_viewer::SrViewer,
 };
@@ -235,6 +236,17 @@ pub(super) enum TaskResult {
     ZipExtractFailed {
         error: String,
     },
+    /// The delete set for a Delete / Delete-tree tab has been enumerated on a
+    /// background thread and is ready to seed the confirmation tree.
+    DeleteSetReady {
+        tab_idx: usize,
+        targets: Vec<DeleteTarget>,
+    },
+    /// A delete operation finished; the browser tree should be refreshed.
+    DeleteDone {
+        deleted: usize,
+        failed: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -342,6 +354,9 @@ pub(super) enum TabContent {
     },
     CreateZip {
         viewer: Box<CreateZipTab>,
+    },
+    Delete {
+        viewer: Box<DeleteTab>,
     },
     DoseReference {
         /// SOP Instance UID of the RT Plan – used for deduplication.

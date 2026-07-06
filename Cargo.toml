@@ -44,6 +44,7 @@ hex = "0.4"
 tiny_http = "0.12"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
+trash = "5"
 
 [target.'cfg(windows)'.build-dependencies]
 ico = "0.5.0"

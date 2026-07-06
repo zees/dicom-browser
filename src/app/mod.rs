@@ -8,6 +8,7 @@ use eframe::CreationContext;
 
 mod app_ui;
 mod create_zip_worker;
+mod delete_worker;
 mod diff;
 mod dose_worker;
 mod extract_data_worker;
@@ -33,6 +34,7 @@ mod zip_extract;
 
 pub(crate) use temp_dir::TempDirGuard;
 
+use crate::backend::delete::DeleteCapable;
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
 use crate::backend::{DicomBackend, Patient};
 use crate::config::{AppSettings, Config};
@@ -65,6 +67,9 @@ pub struct DicomBrowserApp {
     backend: Option<Arc<dyn DicomBackend>>,
     /// Only populated when the active backend is a FilesystemBackend.
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
+    /// Only populated when the active backend is a FilesystemBackend; enables the
+    /// Delete / Delete-tree commands.
+    delete_backend: Option<Arc<dyn DeleteCapable>>,
     /// Holds the extracted temp dir alive while a zip-backed backend is active.
     backend_zip_guard: Option<Arc<TempDirGuard>>,
     /// Cached reference data keyed by SOP Instance UID. Only populated for filesystem backend.
@@ -223,6 +228,7 @@ impl DicomBrowserApp {
             address_bar,
             backend: None,
             reference_backend: None,
+            delete_backend: None,
             backend_zip_guard: None,
             instance_refs: std::collections::HashMap::new(),
             patients,

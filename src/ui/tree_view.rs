@@ -212,6 +212,24 @@ pub enum TreeAction {
         ri: Option<usize>,
         ii: Option<usize>,
     },
+    /// User chose "Delete" on any hierarchy level (filesystem backend only).
+    /// `si`/`ri`/`ii` are `None` for levels above the chosen scope, selecting
+    /// the whole Patient / Study / Series / Instance respectively.
+    DeleteScope {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
+    /// User chose "Delete tree" on an instance (filesystem backend only):
+    /// delete the instance plus the transitive closure of its outgoing
+    /// references.
+    DeleteTree {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +432,18 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
+                        if has_ref_backend {
+                            ui.separator();
+                            if ui.button("Delete").clicked() {
+                                actions.push(TreeAction::DeleteScope {
+                                    pi,
+                                    si: None,
+                                    ri: None,
+                                    ii: None,
+                                });
+                                ui.close();
+                            }
+                        }
                     });
                 });
 
@@ -503,6 +533,18 @@ pub fn show_tree(
                                         ii: None,
                                     });
                                     ui.close();
+                                }
+                                if has_ref_backend {
+                                    ui.separator();
+                                    if ui.button("Delete").clicked() {
+                                        actions.push(TreeAction::DeleteScope {
+                                            pi,
+                                            si: Some(si),
+                                            ri: None,
+                                            ii: None,
+                                        });
+                                        ui.close();
+                                    }
                                 }
                             });
 
@@ -658,6 +700,18 @@ pub fn show_tree(
                                             });
                                             ui.close();
                                         }
+                                        if has_ref_backend {
+                                            ui.separator();
+                                            if ui.button("Delete").clicked() {
+                                                actions.push(TreeAction::DeleteScope {
+                                                    pi,
+                                                    si: Some(si),
+                                                    ri: Some(ri),
+                                                    ii: None,
+                                                });
+                                                ui.close();
+                                            }
+                                        }
                                     });
 
                                     let mut will_open = state.series_open[pi][si][ri];
@@ -686,16 +740,43 @@ pub fn show_tree(
 
                                 // ── Instances ────────────────────────────────────
                                 let inst_count = patient.studies[si].series[ri].instances.len();
+                                // Which parameter the instances are ordered by –
+                                // shown in each label. Only imaging series are
+                                // sorted, so other modalities keep the UID tail.
+                                let instance_sort = crate::backend::is_image_modality(
+                                    &series.modality,
+                                )
+                                .then(|| {
+                                    crate::backend::instance_sort_key(
+                                        &series.modality,
+                                        &series.instances,
+                                    )
+                                });
                                 for ii in 0..inst_count {
                                     let instance = &patient.studies[si].series[ri].instances[ii];
                                     let uid_tail = {
                                         let u = &instance.sop_instance_uid;
                                         &u[u.len().saturating_sub(8)..]
                                     };
-                                    let inst_label = format!(
-                                        "🖼 Instance #{} […{}]",
-                                        instance.instance_number, uid_tail
-                                    );
+                                    use crate::backend::InstanceSort;
+                                    let inst_label = match instance_sort {
+                                        // Sorted by slice position – show the z value.
+                                        Some(InstanceSort::ImagePosition) => format!(
+                                            "🖼 Instance #{} [z: {}]",
+                                            instance.instance_number,
+                                            crate::backend::image_position_z_str(instance)
+                                                .unwrap_or_default()
+                                        ),
+                                        // Sorted by Instance Number – already the label.
+                                        Some(InstanceSort::InstanceNumber) => {
+                                            format!("🖼 Instance #{}", instance.instance_number)
+                                        }
+                                        // Sorted by SOP Instance UID (or non-imaging) – show its tail.
+                                        Some(InstanceSort::SopInstanceUid) | None => format!(
+                                            "🖼 Instance #{} […{}]",
+                                            instance.instance_number, uid_tail
+                                        ),
+                                    };
                                     let inst_selected = selection.patient_idx == Some(pi)
                                         && selection.study_idx == Some(si)
                                         && selection.series_idx == Some(ri)
@@ -885,6 +966,27 @@ pub fn show_tree(
                                                     ii: Some(ii),
                                                 });
                                                 ui.close();
+                                            }
+                                            if has_ref_backend {
+                                                ui.separator();
+                                                if ui.button("Delete").clicked() {
+                                                    actions.push(TreeAction::DeleteScope {
+                                                        pi,
+                                                        si: Some(si),
+                                                        ri: Some(ri),
+                                                        ii: Some(ii),
+                                                    });
+                                                    ui.close();
+                                                }
+                                                if ui.button("Delete tree").clicked() {
+                                                    actions.push(TreeAction::DeleteTree {
+                                                        pi,
+                                                        si,
+                                                        ri,
+                                                        ii,
+                                                    });
+                                                    ui.close();
+                                                }
                                             }
                                         });
                                         if resp.clicked() {

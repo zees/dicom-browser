@@ -190,6 +190,25 @@ pub(super) fn finalize_db_connection(conn: Connection) -> Result<(), BackendErro
 // Read
 // ---------------------------------------------------------------------------
 
+/// The `instances` columns, in the exact order [`instance_from_row`] reads them.
+/// Shared by every `SELECT` that maps rows via `instance_from_row` so the column
+/// order can never drift out of sync with the row reader.
+pub(super) const INSTANCE_COLUMNS: &str = "file_path, patient_id, patient_name, \
+    patient_birth_date, patient_sex, study_instance_uid, study_date, study_description, \
+    accession_number, series_instance_uid, series_number, modality, series_description, \
+    sop_instance_uid, sop_class_uid, instance_number, structure_set_label, structure_set_name, \
+    structure_set_date, structure_set_time, rt_plan_label, rt_plan_name, rt_plan_description, \
+    rt_plan_date, rt_plan_time, plan_intent, treatment_site, content_date, content_time, \
+    dose_type, dose_comment, dose_summation_type, image_position_patient, rows, columns";
+
+/// `SELECT` body for outgoing references of a single SOP instance. Includes an
+/// `available` flag (`EXISTS` in `instances`). Bind `?1` to the from-SOP UID.
+pub(super) const REFERENCES_FROM_SQL: &str = "SELECT r.from_sop_instance_uid, \
+    r.to_sop_instance_uid, r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
+    r.sequence_tag, r.sequence_name, \
+    EXISTS(SELECT 1 FROM instances i WHERE i.sop_instance_uid = r.to_sop_instance_uid) \
+    FROM instance_references r WHERE r.from_sop_instance_uid = ?1";
+
 fn instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
     Ok(InstanceRecord {
         file_path: row.get(0)?,
@@ -292,26 +311,83 @@ pub(super) fn load_all_for_root(
 ) -> Result<Vec<InstanceRecord>, BackendError> {
     let (root_exact, root_prefix) = root_scope_params(root_path_str);
     let mut stmt = conn
-        .prepare(
-            &format!(
-                "SELECT file_path, patient_id, patient_name, patient_birth_date, patient_sex,
-                        study_instance_uid, study_date, study_description, accession_number,
-                        series_instance_uid, series_number, modality, series_description,
-                        sop_instance_uid, sop_class_uid, instance_number,
-                        structure_set_label, structure_set_name, structure_set_date, structure_set_time,
-                        rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
-                        plan_intent, treatment_site,
-                        content_date, content_time, dose_type, dose_comment, dose_summation_type,
-                        image_position_patient, rows, columns
-                 FROM instances
-                 WHERE {}
-                 ORDER BY file_path",
-                root_scope_sql()
-            ),
-        )
+        .prepare(&format!(
+            "SELECT {INSTANCE_COLUMNS} FROM instances WHERE {} ORDER BY file_path",
+            root_scope_sql()
+        ))
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let rows = stmt
         .query_map(params![root_exact, root_prefix], instance_from_row)
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Fetch the full record for a single SOP instance under the active root, if
+/// present. Used by the reference-closure walk to hydrate each visited node.
+pub(super) fn record_for_sop_in_root(
+    conn: &Connection,
+    sop_instance_uid: &str,
+    root_path_str: &str,
+) -> Result<Option<InstanceRecord>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    conn.query_row(
+        &format!(
+            "SELECT {INSTANCE_COLUMNS} FROM instances \
+             WHERE sop_instance_uid = ?1 AND (file_path = ?2 OR file_path LIKE ?3)"
+        ),
+        params![sop_instance_uid, root_exact, root_prefix],
+        instance_from_row,
+    )
+    .optional()
+    .map_err(|e| BackendError(format!("DB query failed: {e}")))
+}
+
+/// Return the SOP Instance UIDs of instances *present under the active root* that
+/// reference `sop_instance_uid` (its incoming references). Used by "Delete tree"
+/// to detect shared dependencies that are still needed by an instance outside the
+/// deletion set and must therefore be preserved. A reference row whose source
+/// instance is not locally present is ignored (it is dangling, not a live need).
+pub(super) fn referrers_in_root(
+    conn: &Connection,
+    sop_instance_uid: &str,
+    root_path_str: &str,
+) -> Result<Vec<String>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT r.from_sop_instance_uid \
+             FROM instance_references r \
+             JOIN instances i ON i.sop_instance_uid = r.from_sop_instance_uid \
+             WHERE r.to_sop_instance_uid = ?1 AND (i.file_path = ?2 OR i.file_path LIKE ?3)",
+        )
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map(params![sop_instance_uid, root_exact, root_prefix], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Fetch every record under a hierarchy `column = value` scope, restricted to the
+/// active root. `column` must be a fixed, code-controlled identifier (never user
+/// input) as it is interpolated directly into the SQL.
+pub(super) fn records_for_scope(
+    conn: &Connection,
+    column: &str,
+    value: &str,
+    root_path_str: &str,
+) -> Result<Vec<InstanceRecord>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {INSTANCE_COLUMNS} FROM instances \
+             WHERE {column} = ?1 AND (file_path = ?2 OR file_path LIKE ?3) \
+             ORDER BY study_instance_uid, series_instance_uid, instance_number, file_path"
+        ))
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map(params![value, root_exact, root_prefix], instance_from_row)
         .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
@@ -524,6 +600,83 @@ pub(super) fn evict_stale_roots(conn: &Connection, now: i64, max_age_secs: i64) 
         "[FS] eviction: removed {} stale root(s), {removed_instances} instance row(s)",
         stale.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+/// Chunk size for `IN (...)` deletes. Kept well below SQLite's default variable
+/// limit so the two extra root-scope parameters always fit alongside a chunk.
+const DELETE_CHUNK: usize = 400;
+
+/// Delete the given SOP instances from the index in a single transaction: their
+/// outgoing reference edges, then their `instances` rows (restricted to the
+/// active root). Incoming reference edges are intentionally left in place so a
+/// surviving referrer renders the target as unavailable rather than losing the
+/// edge. Returns the number of `instances` rows removed.
+pub(super) fn delete_sops_in_root_txn(
+    conn: &Connection,
+    sops: &[String],
+    root_path_str: &str,
+) -> Result<usize, BackendError> {
+    if sops.is_empty() {
+        return Ok(0);
+    }
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+
+    conn.execute_batch("BEGIN")
+        .map_err(|e| BackendError(format!("delete: BEGIN failed: {e}")))?;
+
+    let mut removed = 0usize;
+    let result: Result<(), BackendError> = (|| {
+        for chunk in sops.chunks(DELETE_CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+
+            // Outgoing reference edges keyed by these SOPs. Not root-scoped:
+            // `instance_references` rows carry no file_path.
+            let chunk_params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            conn.execute(
+                &format!(
+                    "DELETE FROM instance_references \
+                     WHERE from_sop_instance_uid IN ({placeholders})"
+                ),
+                chunk_params.as_slice(),
+            )
+            .map_err(|e| BackendError(format!("delete: reference delete failed: {e}")))?;
+
+            // Instance rows, restricted to the active root.
+            let inst_sql = format!(
+                "DELETE FROM instances WHERE sop_instance_uid IN ({placeholders}) \
+                 AND (file_path = ?{a} OR file_path LIKE ?{b})",
+                a = chunk.len() + 1,
+                b = chunk.len() + 2
+            );
+            let mut inst_params = chunk_params;
+            inst_params.push(&root_exact);
+            inst_params.push(&root_prefix);
+            removed += conn
+                .execute(&inst_sql, inst_params.as_slice())
+                .map_err(|e| BackendError(format!("delete: instance delete failed: {e}")))?;
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| BackendError(format!("delete: COMMIT failed: {e}")))?;
+            Ok(removed)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -780,6 +933,174 @@ mod tests {
             remaining_roots,
             vec![root_new],
             "the evicted root row is removed"
+        );
+    }
+
+    /// Minimal `InstanceRecord` with only the hierarchy identifiers set; every
+    /// other column is empty. Enough to exercise the scope/delete helpers.
+    fn rec(file: &str, patient: &str, study: &str, series: &str, sop: &str) -> InstanceRecord {
+        InstanceRecord {
+            file_path: file.to_owned(),
+            patient_id: patient.to_owned(),
+            patient_name: String::new(),
+            patient_birth_date: String::new(),
+            patient_sex: String::new(),
+            study_instance_uid: study.to_owned(),
+            study_date: String::new(),
+            study_description: String::new(),
+            accession_number: String::new(),
+            series_instance_uid: series.to_owned(),
+            series_number: String::new(),
+            modality: String::new(),
+            series_description: String::new(),
+            sop_instance_uid: sop.to_owned(),
+            sop_class_uid: String::new(),
+            instance_number: String::new(),
+            structure_set_label: String::new(),
+            structure_set_name: String::new(),
+            structure_set_date: String::new(),
+            structure_set_time: String::new(),
+            rt_plan_label: String::new(),
+            rt_plan_name: String::new(),
+            rt_plan_description: String::new(),
+            rt_plan_date: String::new(),
+            rt_plan_time: String::new(),
+            plan_intent: String::new(),
+            treatment_site: String::new(),
+            content_date: String::new(),
+            content_time: String::new(),
+            dose_type: String::new(),
+            dose_comment: String::new(),
+            dose_summation_type: String::new(),
+            image_position_patient: String::new(),
+            rows: String::new(),
+            columns: String::new(),
+        }
+    }
+
+    #[test]
+    fn records_for_scope_is_filtered_by_column_and_root() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_full_schema();
+        let root = format!("{sep}data{sep}R");
+        let other = format!("{sep}data{sep}Other");
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}a.dcm"), "p", "st", "se1", "s1"),
+            1,
+        );
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}b.dcm"), "p", "st", "se1", "s2"),
+            1,
+        );
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}c.dcm"), "p", "st", "se2", "s3"),
+            1,
+        );
+        // Same series UID but under a different root — must be excluded.
+        insert_instance(
+            &conn,
+            &rec(&format!("{other}{sep}d.dcm"), "p", "st", "se1", "s4"),
+            1,
+        );
+
+        let series = records_for_scope(&conn, "series_instance_uid", "se1", &root).unwrap();
+        let sops: Vec<String> = series.iter().map(|r| r.sop_instance_uid.clone()).collect();
+        assert_eq!(sops, vec!["s1", "s2"], "series scope, root-restricted");
+
+        let study = records_for_scope(&conn, "study_instance_uid", "st", &root).unwrap();
+        assert_eq!(
+            study.len(),
+            3,
+            "study scope covers both series under the root"
+        );
+    }
+
+    #[test]
+    fn referrers_in_root_lists_only_local_referrers() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_for_eviction();
+        let root = format!("{sep}data{sep}R");
+        conn.execute(
+            "INSERT INTO instances (file_path, sop_instance_uid) VALUES (?1,'struct'),(?2,'plan')",
+            params![
+                format!("{root}{sep}struct.dcm"),
+                format!("{root}{sep}plan.dcm")
+            ],
+        )
+        .unwrap();
+        // 'struct' is referenced by a local 'plan' and by a dangling 'ghost'
+        // (no such instance row). Only the local referrer must be reported.
+        conn.execute(
+            "INSERT INTO instance_references (from_sop_instance_uid, to_sop_instance_uid, sequence_tag) \
+             VALUES ('plan','struct','t'),('ghost','struct','t')",
+            [],
+        )
+        .unwrap();
+
+        let referrers = referrers_in_root(&conn, "struct", &root).unwrap();
+        assert_eq!(referrers, vec!["plan".to_owned()]);
+    }
+
+    #[test]
+    fn delete_sops_in_root_txn_is_root_scoped_and_keeps_incoming_refs() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_for_eviction();
+        let root_a = format!("{sep}data{sep}A");
+        let root_b = format!("{sep}data{sep}B");
+        // 'plan' exists under both roots (dataset copied); 'struct' only under A.
+        conn.execute(
+            "INSERT INTO instances (file_path, sop_instance_uid) VALUES \
+             (?1,'plan'),(?2,'plan'),(?3,'struct')",
+            params![
+                format!("{root_a}{sep}plan.dcm"),
+                format!("{root_b}{sep}plan.dcm"),
+                format!("{root_a}{sep}struct.dcm")
+            ],
+        )
+        .unwrap();
+        // Outgoing edge from 'plan', plus an incoming edge to 'struct' from an
+        // external 'dose' that is NOT being deleted.
+        conn.execute(
+            "INSERT INTO instance_references (from_sop_instance_uid, to_sop_instance_uid, sequence_tag) \
+             VALUES ('plan','struct','t'),('dose','struct','t')",
+            [],
+        )
+        .unwrap();
+
+        let removed = delete_sops_in_root_txn(&conn, &["plan".to_owned()], &root_a).unwrap();
+        assert_eq!(removed, 1, "only the root-A 'plan' instance row is deleted");
+
+        let plan_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM instances WHERE sop_instance_uid='plan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plan_rows, 1, "the root-B duplicate of 'plan' survives");
+
+        let plan_out: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM instance_references WHERE from_sop_instance_uid='plan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plan_out, 0, "outgoing edges of the deleted SOP are removed");
+
+        let dose_ref: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM instance_references WHERE from_sop_instance_uid='dose'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dose_ref, 1,
+            "incoming edge from an undeleted referrer survives"
         );
     }
 }
