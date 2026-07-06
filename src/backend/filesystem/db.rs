@@ -984,18 +984,38 @@ mod tests {
         let conn = mem_db_full_schema();
         let root = format!("{sep}data{sep}R");
         let other = format!("{sep}data{sep}Other");
-        insert_instance(&conn, &rec(&format!("{root}{sep}a.dcm"), "p", "st", "se1", "s1"), 1);
-        insert_instance(&conn, &rec(&format!("{root}{sep}b.dcm"), "p", "st", "se1", "s2"), 1);
-        insert_instance(&conn, &rec(&format!("{root}{sep}c.dcm"), "p", "st", "se2", "s3"), 1);
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}a.dcm"), "p", "st", "se1", "s1"),
+            1,
+        );
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}b.dcm"), "p", "st", "se1", "s2"),
+            1,
+        );
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}c.dcm"), "p", "st", "se2", "s3"),
+            1,
+        );
         // Same series UID but under a different root — must be excluded.
-        insert_instance(&conn, &rec(&format!("{other}{sep}d.dcm"), "p", "st", "se1", "s4"), 1);
+        insert_instance(
+            &conn,
+            &rec(&format!("{other}{sep}d.dcm"), "p", "st", "se1", "s4"),
+            1,
+        );
 
         let series = records_for_scope(&conn, "series_instance_uid", "se1", &root).unwrap();
         let sops: Vec<String> = series.iter().map(|r| r.sop_instance_uid.clone()).collect();
         assert_eq!(sops, vec!["s1", "s2"], "series scope, root-restricted");
 
         let study = records_for_scope(&conn, "study_instance_uid", "st", &root).unwrap();
-        assert_eq!(study.len(), 3, "study scope covers both series under the root");
+        assert_eq!(
+            study.len(),
+            3,
+            "study scope covers both series under the root"
+        );
     }
 
     #[test]
@@ -1078,6 +1098,9 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(dose_ref, 1, "incoming edge from an undeleted referrer survives");
+        assert_eq!(
+            dose_ref, 1,
+            "incoming edge from an undeleted referrer survives"
+        );
     }
 }

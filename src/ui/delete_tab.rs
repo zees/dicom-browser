@@ -190,7 +190,10 @@ impl DeleteTab {
     /// default; studies are expanded, series collapsed to keep large sets compact.
     pub fn set_targets(&mut self, targets: Vec<DeleteTarget>) {
         for t in targets {
-            let st = match self.studies.iter_mut().position(|s| s.study_uid == t.study_instance_uid)
+            let st = match self
+                .studies
+                .iter_mut()
+                .position(|s| s.study_uid == t.study_instance_uid)
             {
                 Some(idx) => &mut self.studies[idx],
                 None => {
@@ -584,11 +587,13 @@ impl DeleteTab {
                                             ))
                                             .color(WARN_COLOR),
                                         )
-                                        .on_hover_text(format!(
-                                            "{}\nStill referenced by data outside this tree — \
+                                        .on_hover_text(
+                                            format!(
+                                                "{}\nStill referenced by data outside this tree — \
                                              deleting it may corrupt that data.",
-                                            inst.sop_uid
-                                        ));
+                                                inst.sop_uid
+                                            ),
+                                        );
                                     } else {
                                         ui.label(format!(
                                             "🖼 #{} […{}]",

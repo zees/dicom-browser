@@ -743,13 +743,15 @@ pub fn show_tree(
                                 // Which parameter the instances are ordered by –
                                 // shown in each label. Only imaging series are
                                 // sorted, so other modalities keep the UID tail.
-                                let instance_sort =
-                                    crate::backend::is_image_modality(&series.modality).then(|| {
-                                        crate::backend::instance_sort_key(
-                                            &series.modality,
-                                            &series.instances,
-                                        )
-                                    });
+                                let instance_sort = crate::backend::is_image_modality(
+                                    &series.modality,
+                                )
+                                .then(|| {
+                                    crate::backend::instance_sort_key(
+                                        &series.modality,
+                                        &series.instances,
+                                    )
+                                });
                                 for ii in 0..inst_count {
                                     let instance = &patient.studies[si].series[ri].instances[ii];
                                     let uid_tail = {

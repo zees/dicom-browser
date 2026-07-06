@@ -1142,7 +1142,10 @@ impl DicomBrowserApp {
                 (
                     DeleteScope::Series(series.series_instance_uid.clone()),
                     format!("Series [{}] {}", series.modality, series.series_description),
-                    format!("Delete: [{}] {}", series.modality, series.series_description),
+                    format!(
+                        "Delete: [{}] {}",
+                        series.modality, series.series_description
+                    ),
                 )
             }
             (Some(si), _, _) => {

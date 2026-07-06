@@ -71,10 +71,7 @@ pub trait DeleteCapable: Send + Sync {
     /// Build the transitive closure of outgoing references starting at `sop_uid`
     /// (the instance itself plus everything it depends on, recursively), limited
     /// to instances present under the active root. Used by "Delete tree".
-    fn collect_reference_closure(
-        &self,
-        sop_uid: &str,
-    ) -> Result<Vec<DeleteTarget>, BackendError>;
+    fn collect_reference_closure(&self, sop_uid: &str) -> Result<Vec<DeleteTarget>, BackendError>;
 
     /// Enumerate every instance under `scope`, scoped to the active root. Used by
     /// the per-level "Delete" command.
