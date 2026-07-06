@@ -578,14 +578,24 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
     //
     // RT Plan only: read through TreatmentSite (3010,0077), the farthest field we index.
     // RT Plan files do not carry large contour payloads so the extra read depth is acceptable.
+    //
+    // RT Dose / RT Image: read through ReferencedStructureSetSequence (300C,0060), which is the
+    // farthest top-level reference sequence they carry (RT Dose also has ReferencedRTPlanSequence
+    // (300C,0002); RT Image has ReferencedRTPlanSequence). These sit past the default stop tag, so
+    // without extending the read depth their references are silently dropped. This stays before the
+    // pixel data (7FE0,0010), so the heavy payload is still skipped.
     const TAG_STOP_DEFAULT: Tag = Tag(0x3006, 0x0011); // just past (3006,0010)
     const TAG_STOP_RTPLAN: Tag = Tag(0x3010, 0x0078); // just past TreatmentSite (3010,0077)
+    const TAG_STOP_RTREF: Tag = Tag(0x300C, 0x0061); // just past ReferencedStructureSetSequence (300C,0060)
 
     // Quick first-pass read: Modality is at (0008,0060); stop just past it.
     let stop_tag = {
         let peek = open_until(path, Tag(0x0008, 0x0061))?;
-        if is_rtplan(&get_str(&peek, TAG_MODALITY)) {
+        let modality = get_str(&peek, TAG_MODALITY);
+        if is_rtplan(&modality) {
             TAG_STOP_RTPLAN
+        } else if is_rtdose(&modality) || is_rtimage(&modality) {
+            TAG_STOP_RTREF
         } else {
             TAG_STOP_DEFAULT
         }
