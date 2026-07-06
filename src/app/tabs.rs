@@ -30,6 +30,10 @@ pub(super) enum TabAction {
         tab_idx: usize,
         request: ExtractionRequest,
     },
+    StartDelete {
+        tab_idx: usize,
+        sop_uids: Vec<String>,
+    },
     /// Open an attribute-viewer tab for an instance identified by its UIDs.
     /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
     OpenInstanceByUid(LoadedInstanceRef),
@@ -269,6 +273,14 @@ fn show_active_tab_content(
             }
             TabContent::CreateZip { viewer } => {
                 viewer.show_inline(ui);
+            }
+            TabContent::Delete { viewer } => {
+                if let Some(sop_uids) = viewer.show_inline(ui) {
+                    actions.push(TabAction::StartDelete {
+                        tab_idx: active,
+                        sop_uids,
+                    });
+                }
             }
             TabContent::DoseReference { loading: true, .. } => {
                 show_loading_spinner(ui, "Loading dose references...");
@@ -551,6 +563,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::StructuredReport { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
+        TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
     }
 }
@@ -571,6 +584,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
+        TabContent::Delete { viewer } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
     }
 }

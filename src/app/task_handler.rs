@@ -568,6 +568,23 @@ impl DicomBrowserApp {
                 TaskResult::ZipExtractFailed { error } => {
                     self.status = format!("ZIP extraction failed: {error}");
                 }
+                TaskResult::DeleteSetReady { tab_idx, targets } => {
+                    let count = targets.len();
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Delete { viewer } = &mut tab.content
+                    {
+                        viewer.set_targets(targets);
+                    }
+                    self.status = format!("Delete: {count} instance(s) to review.");
+                }
+                TaskResult::DeleteDone { deleted, failed } => {
+                    self.status = if failed == 0 {
+                        format!("Deleted {deleted} instance(s).")
+                    } else {
+                        format!("Deleted {deleted} instance(s); {failed} failed.")
+                    };
+                    self.refresh_from_backend();
+                }
             }
         }
         // Avoid rendering all streamed updates in one frame when producers are

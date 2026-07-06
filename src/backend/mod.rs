@@ -1,3 +1,4 @@
+pub mod delete;
 pub mod dicomweb;
 pub mod dimse;
 pub mod fhir;

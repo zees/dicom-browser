@@ -1,6 +1,7 @@
 use log::error;
 use std::sync::Arc;
 
+use crate::backend::delete::DeleteCapable;
 use crate::backend::dicomweb::DicomwebBackend;
 use crate::backend::dimse::DimseBackend;
 use crate::backend::fhir::FhirBackend;
@@ -55,6 +56,7 @@ impl DicomBrowserApp {
         self.backend_zip_guard = None;
 
         self.reference_backend = None;
+        self.delete_backend = None;
         self.instance_refs.clear();
         let recent_kind = match &resolved.connection {
             Connection::Dimse(_) | Connection::DicomWeb(_) | Connection::Fhir(_) => {
@@ -70,6 +72,7 @@ impl DicomBrowserApp {
                 let db_path = config::config_dir().join("filesystem_cache.db");
                 let fs = Arc::new(FilesystemBackend::new(cfg, db_path));
                 self.reference_backend = Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>);
+                self.delete_backend = Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>);
                 Some(fs as Arc<dyn DicomBackend>)
             }
         };

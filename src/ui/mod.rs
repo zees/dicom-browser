@@ -4,6 +4,7 @@ pub mod attribute_lookup_dialog;
 pub mod attribute_renderers;
 pub mod connection_settings_dialog;
 pub mod create_zip_tab;
+pub mod delete_tab;
 pub mod diff_viewer;
 pub mod dose_ref_viewer;
 pub mod extract_data_tab;

@@ -212,6 +212,24 @@ pub enum TreeAction {
         ri: Option<usize>,
         ii: Option<usize>,
     },
+    /// User chose "Delete" on any hierarchy level (filesystem backend only).
+    /// `si`/`ri`/`ii` are `None` for levels above the chosen scope, selecting
+    /// the whole Patient / Study / Series / Instance respectively.
+    DeleteScope {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
+    /// User chose "Delete tree" on an instance (filesystem backend only):
+    /// delete the instance plus the transitive closure of its outgoing
+    /// references.
+    DeleteTree {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +432,18 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
+                        if has_ref_backend {
+                            ui.separator();
+                            if ui.button("Delete").clicked() {
+                                actions.push(TreeAction::DeleteScope {
+                                    pi,
+                                    si: None,
+                                    ri: None,
+                                    ii: None,
+                                });
+                                ui.close();
+                            }
+                        }
                     });
                 });
 
@@ -503,6 +533,18 @@ pub fn show_tree(
                                         ii: None,
                                     });
                                     ui.close();
+                                }
+                                if has_ref_backend {
+                                    ui.separator();
+                                    if ui.button("Delete").clicked() {
+                                        actions.push(TreeAction::DeleteScope {
+                                            pi,
+                                            si: Some(si),
+                                            ri: None,
+                                            ii: None,
+                                        });
+                                        ui.close();
+                                    }
                                 }
                             });
 
@@ -657,6 +699,18 @@ pub fn show_tree(
                                                 ii: None,
                                             });
                                             ui.close();
+                                        }
+                                        if has_ref_backend {
+                                            ui.separator();
+                                            if ui.button("Delete").clicked() {
+                                                actions.push(TreeAction::DeleteScope {
+                                                    pi,
+                                                    si: Some(si),
+                                                    ri: Some(ri),
+                                                    ii: None,
+                                                });
+                                                ui.close();
+                                            }
                                         }
                                     });
 
@@ -885,6 +939,27 @@ pub fn show_tree(
                                                     ii: Some(ii),
                                                 });
                                                 ui.close();
+                                            }
+                                            if has_ref_backend {
+                                                ui.separator();
+                                                if ui.button("Delete").clicked() {
+                                                    actions.push(TreeAction::DeleteScope {
+                                                        pi,
+                                                        si: Some(si),
+                                                        ri: Some(ri),
+                                                        ii: Some(ii),
+                                                    });
+                                                    ui.close();
+                                                }
+                                                if ui.button("Delete tree").clicked() {
+                                                    actions.push(TreeAction::DeleteTree {
+                                                        pi,
+                                                        si,
+                                                        ri,
+                                                        ii,
+                                                    });
+                                                    ui.close();
+                                                }
                                             }
                                         });
                                         if resp.clicked() {

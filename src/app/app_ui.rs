@@ -362,6 +362,27 @@ impl DicomBrowserApp {
                         run_extraction(backend, scope_req, parsed_tags, tx, ctx_clone);
                     });
                 }
+                TabAction::StartDelete { tab_idx, sop_uids } => {
+                    use crate::app::delete_worker::run_delete_worker;
+                    use std::sync::Arc;
+
+                    let Some(delete_backend) = self.delete_backend.as_ref() else {
+                        self.status = "Delete: no filesystem backend.".to_owned();
+                        continue;
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    if let Some(super::types::TabContent::Delete { viewer }) =
+                        self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                    {
+                        viewer.receive_results(rx);
+                    }
+                    let delete_backend = Arc::clone(delete_backend);
+                    let task_tx = self.task_tx.clone();
+                    let ctx_clone = ctx.clone();
+                    std::thread::spawn(move || {
+                        run_delete_worker(delete_backend, sop_uids, tx, task_tx, ctx_clone);
+                    });
+                }
             }
         }
     }

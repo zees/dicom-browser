@@ -1,7 +1,7 @@
 mod db;
 mod parser;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, params};
@@ -12,15 +12,18 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, trace, warn};
 
+use super::delete::{DeleteCapable, DeleteReport, DeleteScope, DeleteTarget};
 use super::references::{InstanceReference, ReferenceQueryable};
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, StudyQuery,
 };
 use crate::config::FileSystemConfig;
 use db::{
-    ROOT_MAX_AGE_SECS, evict_stale_roots, file_path_for_sop_in_root, finalize_db_connection,
-    insert_instance, load_all_for_root, load_file_mtimes_for_root, open_db, query_references,
-    recover_db_after_unclean_shutdown, root_scope_params, stamp_root, store_references,
+    REFERENCES_FROM_SQL, ROOT_MAX_AGE_SECS, delete_sops_in_root_txn, evict_stale_roots,
+    file_path_for_sop_in_root, finalize_db_connection, insert_instance, load_all_for_root,
+    load_file_mtimes_for_root, open_db, query_references, record_for_sop_in_root, records_for_scope,
+    recover_db_after_unclean_shutdown, referrers_in_root, root_scope_params, stamp_root,
+    store_references,
 };
 use parser::{
     InstanceRecord, file_mtime, group_into_patients, instance_attributes_from_record, now_unix,
@@ -527,19 +530,7 @@ impl DicomBackend for FilesystemBackend {
 
 impl ReferenceQueryable for FilesystemBackend {
     fn references_from(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
-        self.with_db_connection(|conn| {
-            query_references(
-                conn,
-                "SELECT r.from_sop_instance_uid, r.to_sop_instance_uid, \
-                        r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
-                        r.sequence_tag, r.sequence_name, \
-                        EXISTS(SELECT 1 FROM instances i \
-                               WHERE i.sop_instance_uid = r.to_sop_instance_uid) \
-                 FROM instance_references r \
-                 WHERE r.from_sop_instance_uid = ?1",
-                sop_uid,
-            )
-        })
+        self.with_db_connection(|conn| query_references(conn, REFERENCES_FROM_SQL, sop_uid))
     }
 
     fn references_to(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
@@ -579,5 +570,299 @@ impl ReferenceQueryable for FilesystemBackend {
                 .map_err(|e| BackendError(e.to_string()))?;
             Ok(result)
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeleteCapable implementation
+// ---------------------------------------------------------------------------
+
+fn delete_target_from_record(rec: InstanceRecord) -> DeleteTarget {
+    DeleteTarget {
+        patient_id: rec.patient_id,
+        patient_name: rec.patient_name,
+        study_instance_uid: rec.study_instance_uid,
+        study_date: rec.study_date,
+        study_description: rec.study_description,
+        series_instance_uid: rec.series_instance_uid,
+        modality: rec.modality,
+        series_description: rec.series_description,
+        sop_instance_uid: rec.sop_instance_uid,
+        sop_class_uid: rec.sop_class_uid,
+        instance_number: rec.instance_number,
+        file_path: rec.file_path,
+        shared: false,
+    }
+}
+
+impl FilesystemBackend {
+    /// The active root as the normalized string used for DB path scoping.
+    fn root_path_str(&self) -> String {
+        normalize_path_sep(self.root_path.to_string_lossy().into_owned())
+    }
+}
+
+impl DeleteCapable for FilesystemBackend {
+    fn collect_reference_closure(&self, sop_uid: &str) -> Result<Vec<DeleteTarget>, BackendError> {
+        let root = self.root_path_str();
+        self.with_db_connection(|conn| {
+            // ── 1. Build the outgoing-reference closure under the active root ──
+            let mut targets = Vec::new();
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut queue: VecDeque<String> = VecDeque::new();
+            visited.insert(sop_uid.to_owned());
+            queue.push_back(sop_uid.to_owned());
+
+            while let Some(sop) = queue.pop_front() {
+                // Only instances present under the active root can be deleted.
+                // A node absent here (e.g. referenced but not local, or living
+                // under a different root) is skipped entirely — we neither
+                // delete it nor traverse through it.
+                let Some(rec) = record_for_sop_in_root(conn, &sop, &root)? else {
+                    continue;
+                };
+                targets.push(delete_target_from_record(rec));
+
+                for edge in query_references(conn, REFERENCES_FROM_SQL, &sop)? {
+                    if edge.available && visited.insert(edge.to_sop_instance_uid.clone()) {
+                        queue.push_back(edge.to_sop_instance_uid);
+                    }
+                }
+            }
+
+            // ── 2. Flag dependencies that are still needed elsewhere ──────────
+            // A dependency is "shared" if any instance outside the deletion set
+            // references it (i.e. it belongs to another tree too); deleting it
+            // would leave that other tree dangling. The selected instance itself
+            // is never flagged — it is the explicit target, and its own consumers
+            // (e.g. an RT Dose pointing at a deleted RT Plan) do not veto that
+            // choice. Flagging cascades: once a node is treated as kept, whatever
+            // it in turn depends on is still needed, so we iterate to a fixpoint.
+            // Shared targets are still returned (and shown), just de-selected by
+            // default so the user can consciously override the warning.
+            let root_sop = sop_uid.to_owned();
+            let mut deletable: HashSet<String> =
+                targets.iter().map(|t| t.sop_instance_uid.clone()).collect();
+
+            // Precompute each candidate's local referrers once (no DB work in the
+            // fixpoint loop).
+            let mut referrers: HashMap<String, Vec<String>> = HashMap::new();
+            for sop in &deletable {
+                referrers.insert(sop.clone(), referrers_in_root(conn, sop, &root)?);
+            }
+
+            loop {
+                let keep: Vec<String> = deletable
+                    .iter()
+                    .filter(|sop| **sop != root_sop)
+                    .filter(|sop| {
+                        referrers
+                            .get(*sop)
+                            .is_some_and(|refs| refs.iter().any(|r| !deletable.contains(r)))
+                    })
+                    .cloned()
+                    .collect();
+                if keep.is_empty() {
+                    break;
+                }
+                for sop in keep {
+                    deletable.remove(&sop);
+                }
+            }
+
+            for t in &mut targets {
+                t.shared = !deletable.contains(&t.sop_instance_uid);
+            }
+            Ok(targets)
+        })
+    }
+
+    fn collect_scope(&self, scope: &DeleteScope) -> Result<Vec<DeleteTarget>, BackendError> {
+        let (column, value): (&str, &str) = match scope {
+            DeleteScope::Patient(id) => ("patient_id", id),
+            DeleteScope::Study(uid) => ("study_instance_uid", uid),
+            DeleteScope::Series(uid) => ("series_instance_uid", uid),
+            DeleteScope::Instance(uid) => ("sop_instance_uid", uid),
+        };
+        let root = self.root_path_str();
+        self.with_db_connection(|conn| {
+            Ok(records_for_scope(conn, column, value, &root)?
+                .into_iter()
+                .map(delete_target_from_record)
+                .collect())
+        })
+    }
+
+    fn delete_instances(
+        &self,
+        sop_uids: &[String],
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<DeleteReport, BackendError> {
+        let root = self.root_path_str();
+        let total = sop_uids.len();
+        self.with_db_connection(|conn| {
+            let mut report = DeleteReport::default();
+            let mut to_purge: Vec<String> = Vec::new();
+
+            for (idx, sop) in sop_uids.iter().enumerate() {
+                match file_path_for_sop_in_root(conn, sop, &root)? {
+                    Some(path) => match trash::delete(&path) {
+                        Ok(()) => {
+                            report.deleted.push(sop.clone());
+                            to_purge.push(sop.clone());
+                        }
+                        Err(e) => {
+                            // A file that already vanished is fine — let the row go.
+                            if std::path::Path::new(&path).exists() {
+                                warn!("[FS] delete: trashing {path} failed: {e}");
+                                report.failed.push((sop.clone(), e.to_string()));
+                            } else {
+                                report.deleted.push(sop.clone());
+                                to_purge.push(sop.clone());
+                            }
+                        }
+                    },
+                    // No file under this root: nothing on disk, but purge any
+                    // stray index/reference rows keyed by this SOP.
+                    None => {
+                        report.deleted.push(sop.clone());
+                        to_purge.push(sop.clone());
+                    }
+                }
+                on_progress(idx + 1, total);
+            }
+
+            delete_sops_in_root_txn(conn, &to_purge, &root)?;
+            Ok(report)
+        })
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::FilesystemBackend;
+    use super::db::{finalize_db_connection, open_db};
+    use crate::backend::delete::{DeleteCapable, DeleteTarget};
+    use crate::config::FileSystemConfig;
+    use rusqlite::params;
+    use std::path::{Path, PathBuf};
+    use uuid::Uuid;
+
+    fn temp_env() -> (PathBuf, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("dcmb-del-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cache.db");
+        let root = dir.to_string_lossy().into_owned();
+        (dir, db, root)
+    }
+
+    /// Seed instances (under `root`) and their outgoing reference edges.
+    fn seed(db: &Path, root: &str, sops: &[&str], refs: &[(&str, &str)]) {
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = open_db(db).unwrap();
+        for sop in sops {
+            conn.execute(
+                "INSERT INTO instances (file_path, file_mtime, patient_id, patient_name, \
+                 patient_birth_date, patient_sex, study_instance_uid, study_date, \
+                 study_description, accession_number, series_instance_uid, series_number, \
+                 modality, series_description, sop_instance_uid, sop_class_uid, instance_number) \
+                 VALUES (?1,0,'p','n','','','st','','','','se','','CT','',?2,'','')",
+                params![format!("{root}{sep}{sop}.dcm"), sop],
+            )
+            .unwrap();
+        }
+        for (from, to) in refs {
+            conn.execute(
+                "INSERT INTO instance_references (from_sop_instance_uid, to_sop_instance_uid, \
+                 to_sop_class_uid, sequence_tag, sequence_name) VALUES (?1,?2,'','t','seq')",
+                params![from, to],
+            )
+            .unwrap();
+        }
+        finalize_db_connection(conn).unwrap();
+    }
+
+    /// Sorted `(sop, shared)` pairs from a closure result.
+    fn sorted_flags(targets: Vec<DeleteTarget>) -> Vec<(String, bool)> {
+        let mut v: Vec<(String, bool)> = targets
+            .into_iter()
+            .map(|t| (t.sop_instance_uid, t.shared))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn backend(root: &str, db: &Path) -> FilesystemBackend {
+        FilesystemBackend::new(
+            FileSystemConfig {
+                name: None,
+                address: root.to_owned(),
+            },
+            db.to_owned(),
+        )
+    }
+
+    #[test]
+    fn closure_deletes_exclusive_tree() {
+        // plan → structset → ct, nothing shared: the whole tree is deletable and
+        // nothing is flagged as shared.
+        let (dir, db, root) = temp_env();
+        seed(
+            &db,
+            &root,
+            &["plan", "structset", "ct"],
+            &[("plan", "structset"), ("structset", "ct")],
+        );
+        let flags = sorted_flags(backend(&root, &db).collect_reference_closure("plan").unwrap());
+        assert_eq!(
+            flags,
+            vec![
+                ("ct".to_owned(), false),
+                ("plan".to_owned(), false),
+                ("structset".to_owned(), false),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closure_flags_shared_dependency() {
+        // Two plans share a structure set (and its CT). Deleting planA's tree
+        // still lists the shared structset + ct, but flags them as shared (so the
+        // UI de-selects them) because planB still needs them. planA is not shared.
+        let (dir, db, root) = temp_env();
+        seed(
+            &db,
+            &root,
+            &["planA", "planB", "structset", "ct"],
+            &[
+                ("planA", "structset"),
+                ("planB", "structset"),
+                ("structset", "ct"),
+            ],
+        );
+        let flags = sorted_flags(backend(&root, &db).collect_reference_closure("planA").unwrap());
+        assert_eq!(
+            flags,
+            vec![
+                ("ct".to_owned(), true),
+                ("planA".to_owned(), false),
+                ("structset".to_owned(), true),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closure_terminates_on_reference_cycle() {
+        // a ↔ b cycle: the walk must terminate and return both nodes, unshared.
+        let (dir, db, root) = temp_env();
+        seed(&db, &root, &["a", "b"], &[("a", "b"), ("b", "a")]);
+        let flags = sorted_flags(backend(&root, &db).collect_reference_closure("a").unwrap());
+        assert_eq!(
+            flags,
+            vec![("a".to_owned(), false), ("b".to_owned(), false)]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
