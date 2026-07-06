@@ -36,6 +36,17 @@ impl DicomBrowserApp {
             return;
         };
 
+        // Re-derive the search scope from the current tree selection so a search
+        // always matches what the panel displays, not the (possibly stale) scope
+        // captured when the panel was first opened.
+        let Some(pi) = self.selection.patient_idx else {
+            return; // nothing selected — nothing to search
+        };
+        self.search.scope_pi = pi;
+        self.search.scope_si = self.selection.study_idx;
+        self.search.scope_ri = self.selection.series_idx;
+        self.search.scope_ii = self.selection.instance_idx;
+
         self.search.running = true;
         self.search.generation += 1;
         self.search.pending = 0;
