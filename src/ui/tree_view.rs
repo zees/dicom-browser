@@ -740,16 +740,41 @@ pub fn show_tree(
 
                                 // ── Instances ────────────────────────────────────
                                 let inst_count = patient.studies[si].series[ri].instances.len();
+                                // Which parameter the instances are ordered by –
+                                // shown in each label. Only imaging series are
+                                // sorted, so other modalities keep the UID tail.
+                                let instance_sort =
+                                    crate::backend::is_image_modality(&series.modality).then(|| {
+                                        crate::backend::instance_sort_key(
+                                            &series.modality,
+                                            &series.instances,
+                                        )
+                                    });
                                 for ii in 0..inst_count {
                                     let instance = &patient.studies[si].series[ri].instances[ii];
                                     let uid_tail = {
                                         let u = &instance.sop_instance_uid;
                                         &u[u.len().saturating_sub(8)..]
                                     };
-                                    let inst_label = format!(
-                                        "🖼 Instance #{} […{}]",
-                                        instance.instance_number, uid_tail
-                                    );
+                                    use crate::backend::InstanceSort;
+                                    let inst_label = match instance_sort {
+                                        // Sorted by slice position – show the z value.
+                                        Some(InstanceSort::ImagePosition) => format!(
+                                            "🖼 Instance #{} [z: {}]",
+                                            instance.instance_number,
+                                            crate::backend::image_position_z_str(instance)
+                                                .unwrap_or_default()
+                                        ),
+                                        // Sorted by Instance Number – already the label.
+                                        Some(InstanceSort::InstanceNumber) => {
+                                            format!("🖼 Instance #{}", instance.instance_number)
+                                        }
+                                        // Sorted by SOP Instance UID (or non-imaging) – show its tail.
+                                        Some(InstanceSort::SopInstanceUid) | None => format!(
+                                            "🖼 Instance #{} […{}]",
+                                            instance.instance_number, uid_tail
+                                        ),
+                                    };
                                     let inst_selected = selection.patient_idx == Some(pi)
                                         && selection.study_idx == Some(si)
                                         && selection.series_idx == Some(ri)
