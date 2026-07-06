@@ -163,7 +163,10 @@ pub(super) fn load_seg_into_mpr(
         structures,
         label,
     });
-    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    // NB: do not send `SeriesViewerDone` — that drives the streaming-frame
+    // finalization path, which would rebuild the volume from the (empty) frame
+    // inbox and leave the tab spinner stuck. `MprVolumeReady` already cleared
+    // the loading flag.
     ctx.request_repaint();
 }
 
