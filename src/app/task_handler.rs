@@ -349,16 +349,16 @@ impl DicomBrowserApp {
                         viewer.slice_sop_uids = sop_uids;
                     }
                 }
-                TaskResult::RtStructContoursReady {
+                TaskResult::Structures3DReady {
                     tab_idx,
                     structures,
-                    ss_label,
+                    label,
                 } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
                         && let TabContent::Mpr { viewer, .. } = &mut tab.content
                     {
-                        if !ss_label.is_empty() {
-                            tab.label = ss_label;
+                        if !label.is_empty() {
+                            tab.label = label;
                         }
                         viewer.set_structures(structures);
                     }

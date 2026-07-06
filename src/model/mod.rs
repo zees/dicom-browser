@@ -18,6 +18,7 @@ pub use rt_bundle::{RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanIn
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam};
 pub use structures::{
-    ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
+    ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource, SegMask,
+    Structure3D, StructureGeometry,
 };
 pub use windowing::{compute_auto_window, frame_to_color_image, hu_slice_to_color_image};

@@ -687,6 +687,10 @@ pub fn is_spatial_reg(modality: &str) -> bool {
     modality.eq_ignore_ascii_case("REG")
 }
 
+pub fn is_segmentation(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("SEG")
+}
+
 pub fn is_structured_report(modality: &str) -> bool {
     matches!(modality.to_uppercase().as_str(), "SR" | "KO")
 }

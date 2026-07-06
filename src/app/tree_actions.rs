@@ -15,6 +15,7 @@ use super::DicomBrowserApp;
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::reg_worker::load_registration;
 use super::rtstruct_worker::load_rtstruct_into_mpr;
+use super::seg_worker::load_seg_into_mpr;
 use super::series_worker::decode_series_frames;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
@@ -342,6 +343,20 @@ impl DicomBrowserApp {
                         sop_class_uid,
                         true,
                     );
+                }
+                TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
+                    if self.backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient = &self.patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
+                    let (study_uid, series_uid) = (
+                        study.study_instance_uid.clone(),
+                        series.series_instance_uid.clone(),
+                    );
+                    self.open_seg_viewer(ui, pi, study_uid, series_uid);
                 }
                 TreeAction::ViewRtStructureSetFromBundle {
                     pi,
@@ -1413,6 +1428,58 @@ impl DicomBrowserApp {
                 tx,
                 ctx,
             );
+        });
+
+        tab_idx
+    }
+
+    /// Open (or focus) a Segmentation (SEG) MPR viewer tab: opens the resolved
+    /// source images as the background volume and overlays all segments from
+    /// every SEG instance in the series as 3D objects.
+    fn open_seg_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+    ) -> usize {
+        let tab_series_uid = format!("SEG:{series_uid}");
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            self.show_structure_view = false;
+            return idx;
+        }
+
+        let patient = &self.patients[pi];
+        let viewer = MprViewer::new(patient_info_of(patient));
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "SEG".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer: Box::new(viewer),
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+        self.show_structure_view = false;
+
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            load_seg_into_mpr(backend, study_uid, series_uid, tab_idx, tx, ctx);
         });
 
         tab_idx

@@ -21,6 +21,7 @@ mod rt_bundle_worker;
 mod rtplan_worker;
 mod rtstruct_worker;
 mod search;
+mod seg_worker;
 mod series_worker;
 mod tabs;
 mod task_handler;
