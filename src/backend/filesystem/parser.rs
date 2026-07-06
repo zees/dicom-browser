@@ -8,7 +8,7 @@ use dicom_object::{OpenFileOptions, file::ReadPreamble};
 
 use crate::backend::{
     DicomAttribute, Instance, LoadState, Patient, Series, Study, StudyQuery, is_image_modality,
-    is_rtdose, is_rtimage, is_rtplan, is_rtstruct, is_spatial_reg,
+    is_rtdose, is_rtimage, is_rtplan, is_rtstruct, is_spatial_reg, is_structured_report,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,6 +79,9 @@ const TAG_SERIES_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000E); // SeriesInstanceU
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0); // BeamSequence
 const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
 const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042); // ReferencedReferenceImageSequence
+// Structured Report (SR/KO) content tree
+const TAG_CONTENT_SEQ: Tag = Tag(0x0040, 0xA730); // ContentSequence (recursive)
+const TAG_REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199); // ReferencedSOPSequence (within a content item)
 
 // ---------------------------------------------------------------------------
 // Internal record (maps 1:1 to a DB row)
@@ -486,6 +489,75 @@ fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTu
     result
 }
 
+/// Extract references from a Structured Report (SR/KO) by recursively walking the
+/// Content Sequence (0040,A730) tree. Any content item may carry a Referenced SOP
+/// Sequence (0008,1199) holding Referenced SOP Class/Instance UID pairs — typically
+/// IMAGE, COMPOSITE or WAVEFORM content items, and the KO document's own referenced
+/// objects. Study/series UIDs are not carried in the content tree and are left empty.
+fn extract_sr_content_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTuple> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result: Vec<RefTuple> = Vec::new();
+
+    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
+        item.element(tag)
+            .ok()
+            .and_then(|e| match e.value() {
+                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Pull Referenced SOP Class/Instance UID pairs from a Referenced SOP Sequence
+    /// (0008,1199) held directly by `item`.
+    fn collect_ref_sop(
+        item: &dicom_object::mem::InMemDicomObject,
+        seen: &mut HashSet<String>,
+        result: &mut Vec<RefTuple>,
+    ) {
+        let Ok(elem) = item.element(TAG_REF_SOP_SEQ) else {
+            return;
+        };
+        let DicomValue::Sequence(seq) = elem.value() else {
+            return;
+        };
+        for ref_item in seq.items() {
+            let sop_uid = prim_str(ref_item, TAG_REF_SOP_INSTANCE_UID);
+            if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                continue;
+            }
+            let class_uid = prim_str(ref_item, TAG_REF_SOP_CLASS_UID);
+            result.push((sop_uid, class_uid, String::new(), String::new()));
+        }
+    }
+
+    /// Recursively walk a Content Sequence's items, collecting references from each
+    /// item and descending into any nested Content Sequence.
+    fn walk(
+        items: &[dicom_object::mem::InMemDicomObject],
+        seen: &mut HashSet<String>,
+        result: &mut Vec<RefTuple>,
+    ) {
+        for item in items {
+            collect_ref_sop(item, seen, result);
+            if let Ok(child_elem) = item.element(TAG_CONTENT_SEQ)
+                && let DicomValue::Sequence(child_seq) = child_elem.value()
+            {
+                walk(child_seq.items(), seen, result);
+            }
+        }
+    }
+
+    if let Ok(root_elem) = obj.element(TAG_CONTENT_SEQ)
+        && let DicomValue::Sequence(root_seq) = root_elem.value()
+    {
+        walk(root_seq.items(), &mut seen, &mut result);
+    }
+
+    result
+}
+
 /// Extract references from the General Reference Module, falling back to the
 /// Common Instance Reference Module if the General Reference Module yields nothing.
 /// Extract references from the General Reference Module AND the Common Instance
@@ -705,11 +777,19 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
             extract_spatial_reg_refs(&obj),
         ));
     }
+    if is_structured_report(&record.modality) {
+        references.push((
+            "(0040,A730)".into(),
+            "ContentSequence".into(),
+            extract_sr_content_refs(&obj),
+        ));
+    }
     let is_known = is_rtstruct(&record.modality)
         || is_rtplan(&record.modality)
         || is_rtdose(&record.modality)
         || is_rtimage(&record.modality)
-        || is_spatial_reg(&record.modality);
+        || is_spatial_reg(&record.modality)
+        || is_structured_report(&record.modality);
     if !is_known {
         let refs = extract_general_or_common_refs(&obj);
         if !refs.is_empty() {
