@@ -189,10 +189,15 @@ impl DicomBrowserApp {
                 }
                 TreeAction::OpenSearch { pi, si, ri, ii } => {
                     self.search.active = true;
-                    self.search.scope_pi = pi;
-                    self.search.scope_si = si;
-                    self.search.scope_ri = ri;
-                    self.search.scope_ii = ii;
+                    // Select the node the search was opened on so both the displayed
+                    // attributes and the search scope (derived from the selection at
+                    // search time) reflect it.
+                    self.selection = TreeSelection {
+                        patient_idx: Some(pi),
+                        study_idx: si,
+                        series_idx: ri,
+                        instance_idx: ii,
+                    };
                     self.show_structure_view = true;
                     self.structure_view_content = StructureViewContent::QueryAttributes;
                 }
