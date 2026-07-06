@@ -660,20 +660,25 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
     const TAG_STOP_RTPLAN: Tag = Tag(0x3010, 0x0078); // just past TreatmentSite (3010,0077)
     const TAG_STOP_RTREF: Tag = Tag(0x300C, 0x0061); // just past ReferencedStructureSetSequence (300C,0060)
 
-    // Quick first-pass read: Modality is at (0008,0060); stop just past it.
-    let stop_tag = {
-        let peek = open_until(path, Tag(0x0008, 0x0061))?;
-        let modality = get_str(&peek, TAG_MODALITY);
-        if is_rtplan(&modality) {
-            TAG_STOP_RTPLAN
-        } else if is_rtdose(&modality) || is_rtimage(&modality) {
-            TAG_STOP_RTREF
-        } else {
-            TAG_STOP_DEFAULT
-        }
-    };
+    // Read once to the default depth. Modality (0008,0060) sits far before TAG_STOP_DEFAULT,
+    // so this single read already tells us the modality — and for every modality except
+    // RT Plan / RT Dose / RT Image (which need deeper reference sequences), the default depth
+    // is also the correct final depth. Crucially this keeps RTSTRUCT stopped before its heavy
+    // contour/ROI sequences (3006,0020+). Only the three RT modalities that carry references
+    // past the default stop pay for a second, deeper read below.
+    let mut obj = open_until(path, TAG_STOP_DEFAULT)?;
 
-    let obj = open_until(path, stop_tag)?;
+    let modality = get_str(&obj, TAG_MODALITY);
+    let deeper_stop = if is_rtplan(&modality) {
+        Some(TAG_STOP_RTPLAN)
+    } else if is_rtdose(&modality) || is_rtimage(&modality) {
+        Some(TAG_STOP_RTREF)
+    } else {
+        None
+    };
+    if let Some(stop_tag) = deeper_stop {
+        obj = open_until(path, stop_tag)?;
+    }
 
     let record = InstanceRecord {
         file_path: path_str.to_owned(),
