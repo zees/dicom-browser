@@ -8,7 +8,8 @@ use egui::Color32;
 
 use crate::backend::DicomBackend;
 use crate::model::{
-    ContourSamplingMetadata, RtStructure, SamplingGeometry, SamplingGeometrySource,
+    ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource,
+    Structure3D, StructureGeometry,
 };
 
 use super::series_worker::decode_instance;
@@ -267,10 +268,10 @@ pub(super) fn load_rtstruct_into_mpr(
     .unwrap_or([0.0, 0.0, 0.0]);
     let structures = materialize_structures(parsed.structures, &ref_image_geometry, origin_mm);
 
-    let _ = tx.send(TaskResult::RtStructContoursReady {
+    let _ = tx.send(TaskResult::Structures3DReady {
         tab_idx,
         structures,
-        ss_label: parsed.ss_label,
+        label: parsed.ss_label,
     });
     let _ = tx.send(TaskResult::SeriesViewerTotal {
         tab_idx,
@@ -717,7 +718,7 @@ fn materialize_structures(
     parsed: Vec<ParsedStructure>,
     image_geometry_by_sop: &HashMap<String, SamplingGeometry>,
     origin_mm: [f32; 3],
-) -> Vec<RtStructure> {
+) -> Vec<Structure3D> {
     let mut out = Vec::new();
 
     for structure in parsed {
@@ -796,14 +797,16 @@ fn materialize_structures(
         }
 
         if !contours_local.is_empty() {
-            out.push(RtStructure {
+            out.push(Structure3D {
                 name: structure.name,
                 interpreted_type: structure.interpreted_type,
                 color: structure.color,
                 visible: true,
-                sampling_geometry,
-                contours: contours_local,
-                contour_sampling,
+                geometry: StructureGeometry::Contours(ContourGeometry {
+                    sampling_geometry,
+                    contours: contours_local,
+                    contour_sampling,
+                }),
             });
         } else {
             warn!(

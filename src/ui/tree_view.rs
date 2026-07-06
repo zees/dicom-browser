@@ -114,6 +114,9 @@ pub enum TreeAction {
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
+    /// User selected "View Segmentation" on a SEG instance. Opens the whole
+    /// SEG series (all instances) plus the resolved source images in MPR.
+    ViewSegmentation(usize, usize, usize, usize),
     /// User selected "View MLC Leaves" on an RTPLAN instance.
     ViewMlcLeaves {
         pi: usize,
@@ -841,6 +844,15 @@ pub fn show_tree(
                                             if crate::backend::is_rtstruct(&series.modality) {
                                                 if ui.button("View RT Structure Set").clicked() {
                                                     actions.push(TreeAction::ViewRtStructureSet(
+                                                        pi, si, ri, ii,
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if crate::backend::is_segmentation(&series.modality) {
+                                                if ui.button("View Segmentation").clicked() {
+                                                    actions.push(TreeAction::ViewSegmentation(
                                                         pi, si, ri, ii,
                                                     ));
                                                     ui.close();

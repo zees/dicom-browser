@@ -4,7 +4,9 @@ use log::debug;
 use std::sync::{Arc, mpsc};
 
 use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
-use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, RtStructure};
+use crate::model::{
+    Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D, StructureGeometry,
+};
 
 mod bev;
 mod dvh;
@@ -134,7 +136,7 @@ pub struct MprViewer {
     /// Dose-wash / PET / secondary-volume overlays.
     pub overlays: Vec<OverlayLayer>,
     /// RT structure contours (not yet rendered).
-    pub structures: Vec<RtStructure>,
+    pub structures: Vec<Structure3D>,
     structure_masks: Option<StructureMaskCache>,
     structure_masks_dirty: bool,
     structure_masks_pending: Option<mpsc::Receiver<StructureBuildMsg>>,
@@ -494,19 +496,27 @@ impl MprViewer {
         }
     }
 
-    pub fn set_structures(&mut self, structures: Vec<RtStructure>) {
+    pub fn set_structures(&mut self, structures: Vec<Structure3D>) {
         self.structures = structures;
         for (i, s) in self.structures.iter().enumerate() {
             let (z_min, z_max) = structure_z_range_mm(s).unwrap_or((0.0, 0.0));
-            debug!(
-                "RTSTRUCT ROI[{i}] '{}' contours={} z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
-                s.name,
-                s.contours.len(),
-                s.sampling_geometry
-                    .as_ref()
-                    .and_then(|sp| sp.image_orientation),
-                s.sampling_geometry.as_ref().and_then(|sp| sp.slice_spacing),
-            );
+            match &s.geometry {
+                StructureGeometry::Contours(cg) => debug!(
+                    "3D structure[{i}] '{}' (contours={}) z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
+                    s.name,
+                    cg.contours.len(),
+                    cg.sampling_geometry
+                        .as_ref()
+                        .and_then(|sp| sp.image_orientation),
+                    cg.sampling_geometry
+                        .as_ref()
+                        .and_then(|sp| sp.slice_spacing),
+                ),
+                StructureGeometry::VoxelMask(mask) => debug!(
+                    "3D structure[{i}] '{}' (seg mask dims={:?} spacing={:?}) z_range_mm=[{z_min:.3},{z_max:.3}]",
+                    s.name, mask.dims, mask.spacing,
+                ),
+            }
         }
         self.structure_visibility_touched = vec![false; self.structures.len()];
         self.structure_deferred_large = vec![false; self.structures.len()];

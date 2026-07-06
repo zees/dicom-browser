@@ -1047,3 +1047,82 @@ fn wildcard_match_inner(p: &[char], v: &[char]) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod ko_ref_tests {
+    use super::*;
+    use dicom_core::value::DataSetSequence;
+    use dicom_core::{DataElement, VR};
+    use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    fn ref_sop_item(class_uid: &str, inst_uid: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_REF_SOP_CLASS_UID, VR::UI, class_uid),
+            DataElement::new(TAG_REF_SOP_INSTANCE_UID, VR::UI, inst_uid),
+        ])
+    }
+
+    fn content_item(value_type: &str, class_uid: &str, inst_uid: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(Tag(0x0040, 0xA040), VR::CS, value_type),
+            DataElement::new(
+                TAG_REF_SOP_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(vec![ref_sop_item(
+                    class_uid, inst_uid,
+                )])),
+            ),
+        ])
+    }
+
+    #[test]
+    fn ko_real_file_refs() {
+        let path = "/mnt/data/dcm/1.2.276.0.20.1.4.92.176525121514.35684.1758801056.252962.0.dcm";
+        let obj = dicom_object::open_file(path).unwrap();
+        let refs = extract_sr_content_refs(&obj);
+        eprintln!("extract_sr_content_refs -> {} refs", refs.len());
+        for r in refs.iter().take(3) {
+            eprintln!("  {} ({})", r.0, r.1);
+        }
+        let parsed = super::parse_dicom_file(std::path::Path::new(path), path);
+        match &parsed {
+            Some(p) => {
+                eprintln!("modality = {}", p.record.modality);
+                for (tag, name, list) in &p.references {
+                    eprintln!("  {tag} {name}: {} refs", list.len());
+                }
+            }
+            None => eprintln!("parse_dicom_file returned None"),
+        }
+    }
+
+    #[test]
+    fn ko_collects_image_and_composite_refs() {
+        // Root KO content sequence with one IMAGE and one COMPOSITE content item.
+        let content_seq = DataSetSequence::from(vec![
+            content_item("IMAGE", "1.2.840.10008.5.1.4.1.1.2", "1.11.image"),
+            content_item("COMPOSITE", "1.2.840.10008.5.1.4.1.1.481.3", "1.22.composite"),
+        ]);
+        let inner = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_CONTENT_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(content_seq),
+        )]);
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.88.59")
+            .media_storage_sop_instance_uid("1.0.ko")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        let obj = inner.with_exact_meta(meta);
+
+        let refs = extract_sr_content_refs(&obj);
+        let uids: Vec<&str> = refs.iter().map(|r| r.0.as_str()).collect();
+        eprintln!("collected refs: {uids:?}");
+        assert!(uids.contains(&"1.11.image"), "IMAGE ref missing: {uids:?}");
+        assert!(
+            uids.contains(&"1.22.composite"),
+            "COMPOSITE ref missing: {uids:?}"
+        );
+    }
+}

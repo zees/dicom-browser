@@ -4,7 +4,7 @@ use crate::backend::delete::DeleteTarget;
 use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
-    DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, RtStructure,
+    DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, Structure3D,
 };
 use crate::ui::{
     attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab, delete_tab::DeleteTab,
@@ -137,12 +137,14 @@ pub(super) enum TaskResult {
         tab_idx:  usize,
         sop_uids: Vec<String>,
     },
-    /// Parsed RTSTRUCT contours, converted into MPR-local millimetres.
-    RtStructContoursReady {
+    /// Parsed 3D structures (RTSTRUCT contours or SEG voxel masks), converted
+    /// into MPR-local millimetres and ready to reconstruct as meshes.
+    Structures3DReady {
         tab_idx: usize,
-        structures: Vec<RtStructure>,
-        /// StructureSetLabel (3006,0002); empty when absent.
-        ss_label: String,
+        structures: Vec<Structure3D>,
+        /// Display label for the tab (StructureSetLabel / SEG series desc);
+        /// empty when absent.
+        label: String,
     },
     /// RT Dose pixel grid decoded and ready to display as a dose-wash overlay.
     DoseOverlayReady {

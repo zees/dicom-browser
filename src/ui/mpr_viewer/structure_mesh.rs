@@ -9,6 +9,8 @@
 
 use rayon::prelude::*;
 
+use crate::model::SegMask;
+
 use super::geometry::{cross3, dot3};
 use super::types::{Plane, ResolvedContourSampling};
 
@@ -61,6 +63,18 @@ pub(super) fn build_structure_mesh(
     ct_spacing: (f32, f32, f32),
 ) -> Option<StructureMesh> {
     let sdf = build_sdf(resolved, ct_spacing)?;
+    mesh_from_sdf(sdf)
+}
+
+/// Build a smoothed triangle mesh for one DICOM Segmentation segment from its
+/// binary voxel occupancy grid.
+pub(super) fn build_structure_mesh_from_mask(mask: &SegMask) -> Option<StructureMesh> {
+    let sdf = build_sdf_from_mask(mask)?;
+    mesh_from_sdf(sdf)
+}
+
+/// Shared tail of the mesh pipeline: iso-surface extraction, AABB, BVH, volume.
+fn mesh_from_sdf(sdf: SignedDistanceField) -> Option<StructureMesh> {
     let (vertices, triangles) = marching_tetrahedra(&sdf);
     if triangles.is_empty() {
         return None;
@@ -366,6 +380,160 @@ fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
             }
         });
     out
+}
+
+// ── SDF construction from a binary voxel mask ────────────────────────────────
+
+/// Build a signed-distance field from a DICOM Segmentation binary occupancy
+/// grid. Negative inside the segment, positive outside; the zero level sits on
+/// the occupied/empty voxel boundary. Uses an exact anisotropic Euclidean
+/// distance transform so coronal / sagittal reslices come out smooth rather
+/// than stair-stepped.
+fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField> {
+    let (nz, ny, nx) = mask.dims;
+    let (dz, dy, dx) = mask.spacing;
+    if nx < 2 || ny < 2 || nz < 2 || dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return None;
+    }
+    let n = nx.saturating_mul(ny).saturating_mul(nz);
+    if n == 0 || n > MAX_SDF_VOXELS {
+        return None;
+    }
+    if !mask.occupancy.iter().any(|&v| v) {
+        return None;
+    }
+
+    // d_out: distance to the nearest occupied voxel (0 inside).
+    // d_in:  distance to the nearest empty voxel (0 outside).
+    // sdf = d_out - d_in  → negative inside, positive outside, zero at boundary.
+    let d_out = euclidean_distance_transform(&mask.occupancy, mask.dims, mask.spacing, true);
+    let d_in = euclidean_distance_transform(&mask.occupancy, mask.dims, mask.spacing, false);
+
+    let mut data: Vec<f32> = d_out
+        .iter()
+        .zip(d_in.iter())
+        .map(|(&o, &i)| o - i)
+        .collect();
+
+    // Match the contour pipeline: apply a light box blur when the grid is
+    // coarse to soften the reconstructed surface.
+    let dims = [nx, ny, nz];
+    if dx > 1.0 || dy > 1.0 || dz > 1.0 {
+        data = box_blur_3d(&data, dims);
+    }
+
+    Some(SignedDistanceField {
+        origin: mask.origin_mm,
+        spacing: [dx, dy, dz],
+        dims,
+        data,
+    })
+}
+
+/// Exact anisotropic Euclidean distance transform (Felzenszwalb & Huttenlocher,
+/// separable 1D parabola transform per axis). Returns per-voxel distance in mm
+/// to the nearest *feature* voxel, where a feature is a voxel whose occupancy
+/// equals `feature_occupied`. Voxel layout matches `SignedDistanceField`:
+/// `index = z * ny * nx + y * nx + x`.
+fn euclidean_distance_transform(
+    occupancy: &[bool],
+    dims: (usize, usize, usize),
+    spacing: (f32, f32, f32),
+    feature_occupied: bool,
+) -> Vec<f32> {
+    let (nz, ny, nx) = dims;
+    let (dz, dy, dx) = spacing;
+    // Sentinel for "no feature reached yet" — large but finite so that the
+    // 1D transform arithmetic never produces NaN (INF − INF).
+    const LARGE: f32 = 1.0e18;
+
+    let mut g: Vec<f32> = occupancy
+        .iter()
+        .map(|&occ| if occ == feature_occupied { 0.0 } else { LARGE })
+        .collect();
+
+    // Pass 1 — along x (contiguous rows of length nx).
+    g.par_chunks_mut(nx).for_each(|row| {
+        let f = row.to_vec();
+        dt_1d(&f, dx * dx, row);
+    });
+
+    // Pass 2 — along y (columns of length ny, stride nx, within each z slice).
+    g.par_chunks_mut(nx * ny).for_each(|slice| {
+        let mut f = vec![0.0f32; ny];
+        let mut out = vec![0.0f32; ny];
+        for x in 0..nx {
+            for y in 0..ny {
+                f[y] = slice[y * nx + x];
+            }
+            dt_1d(&f, dy * dy, &mut out);
+            for y in 0..ny {
+                slice[y * nx + x] = out[y];
+            }
+        }
+    });
+
+    // Pass 3 — along z (columns of length nz, stride nx*ny across slices).
+    let slice_stride = nx * ny;
+    let mut f = vec![0.0f32; nz];
+    let mut out = vec![0.0f32; nz];
+    for y in 0..ny {
+        for x in 0..nx {
+            let base = y * nx + x;
+            for z in 0..nz {
+                f[z] = g[z * slice_stride + base];
+            }
+            dt_1d(&f, dz * dz, &mut out);
+            for z in 0..nz {
+                g[z * slice_stride + base] = out[z];
+            }
+        }
+    }
+
+    // g now holds squared anisotropic distances.
+    g.iter_mut().for_each(|v| *v = v.max(0.0).sqrt());
+    g
+}
+
+/// 1D squared-distance transform: `out[p] = min_q ( w·(p−q)² + f[q] )`.
+/// `w` is the squared axis spacing (mm²). Feature positions carry `f[q] = 0`.
+fn dt_1d(f: &[f32], w: f32, out: &mut [f32]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let sq = |i: usize| (i as f32) * (i as f32);
+    // v: indices of parabolas in the lower envelope; z: envelope boundaries.
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0f32; n + 1];
+    let mut k: usize = 0;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..n {
+        loop {
+            let vk = v[k];
+            let s =
+                ((f[q] + w * sq(q)) - (f[vk] + w * sq(vk))) / (2.0 * w * (q as f32 - vk as f32));
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+    k = 0;
+    for (q, o) in out.iter_mut().enumerate() {
+        while z[k + 1] < q as f32 {
+            k += 1;
+        }
+        let vk = v[k];
+        *o = w * (q as f32 - vk as f32) * (q as f32 - vk as f32) + f[vk];
+    }
 }
 
 // ── Marching tetrahedra ──────────────────────────────────────────────────────
@@ -1225,6 +1393,93 @@ mod tests {
             mesh.voxel_mm3,
             expected,
             ratio,
+        );
+    }
+
+    /// Fill a padded occupancy grid with a solid sphere and check the SEG
+    /// voxel-mask reconstruction recovers a mesh with ~correct volume — the
+    /// counterpart to `sphere_mesh_volume_within_five_percent` for the SEG path.
+    fn synthetic_sphere_mask(radius: f32, spacing: (f32, f32, f32)) -> SegMask {
+        let (dz, dy, dx) = spacing;
+        // Grid comfortably brackets the sphere, centred, with an empty border.
+        let nx = (2.0 * radius / dx).ceil() as usize + 5;
+        let ny = (2.0 * radius / dy).ceil() as usize + 5;
+        let nz = (2.0 * radius / dz).ceil() as usize + 5;
+        let origin = [0.0f32, 0.0, 0.0];
+        let center = [
+            origin[0] + (nx as f32 - 1.0) * 0.5 * dx,
+            origin[1] + (ny as f32 - 1.0) * 0.5 * dy,
+            origin[2] + (nz as f32 - 1.0) * 0.5 * dz,
+        ];
+        let mut occupancy = vec![false; nx * ny * nz];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let p = [
+                        origin[0] + x as f32 * dx,
+                        origin[1] + y as f32 * dy,
+                        origin[2] + z as f32 * dz,
+                    ];
+                    let d2 = (p[0] - center[0]).powi(2)
+                        + (p[1] - center[1]).powi(2)
+                        + (p[2] - center[2]).powi(2);
+                    if d2 <= radius * radius {
+                        occupancy[z * ny * nx + y * nx + x] = true;
+                    }
+                }
+            }
+        }
+        SegMask {
+            origin_mm: origin,
+            spacing,
+            dims: (nz, ny, nx),
+            occupancy,
+        }
+    }
+
+    #[test]
+    fn seg_mask_sphere_volume_within_ten_percent() {
+        let radius = 20.0;
+        let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let mesh = build_structure_mesh_from_mask(&mask).expect("seg sphere mesh");
+
+        let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
+        let ratio = mesh.voxel_mm3 / expected;
+        // Slightly looser than the contour path: voxelizing a sphere onto a
+        // 1 mm grid quantizes the boundary before reconstruction.
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "seg mask mesh volume {} mm³ outside 10% of analytical {} mm³ (ratio {})",
+            mesh.voxel_mm3,
+            expected,
+            ratio,
+        );
+    }
+
+    #[test]
+    fn seg_mask_sphere_axial_slice_is_near_circle() {
+        let radius = 20.0;
+        let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let (nz, ny, nx) = mask.dims;
+        let center = [
+            (nx as f32 - 1.0) * 0.5,
+            (ny as f32 - 1.0) * 0.5,
+            (nz as f32 - 1.0) * 0.5,
+        ];
+        let mesh = build_structure_mesh_from_mask(&mask).expect("seg sphere mesh");
+        let segments = intersect_mesh_with_axis_plane(&mesh, Plane::Axial, center[2]);
+        assert!(!segments.is_empty(), "axial seg slice produced no segments");
+
+        let mut max_dev: f32 = 0.0;
+        for (a, b) in &segments {
+            for p in [a, b] {
+                let d = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2)).sqrt();
+                max_dev = max_dev.max((d - radius).abs());
+            }
+        }
+        assert!(
+            max_dev < 2.5,
+            "axial seg slice max radial deviation {max_dev} mm > 2.5",
         );
     }
 }

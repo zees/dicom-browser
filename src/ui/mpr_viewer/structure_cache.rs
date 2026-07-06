@@ -15,7 +15,7 @@ use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use rayon::prelude::*;
 
 use crate::config::ContourDisplay;
-use crate::model::{Cursor3D, RtStructure, SamplingGeometry};
+use crate::model::{ContourGeometry, Cursor3D, SamplingGeometry, Structure3D, StructureGeometry};
 
 use super::geometry::{cross3, dot3, normalize3};
 use super::structure_mesh::{
@@ -52,7 +52,7 @@ fn map_plane_mm_to_screen(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_structure_overlays(
     painter: &egui::Painter,
-    structures: &[RtStructure],
+    structures: &[Structure3D],
     structure_masks: Option<&StructureMaskCache>,
     plane: Plane,
     cursor: Cursor3D,
@@ -94,17 +94,24 @@ pub(super) fn draw_structure_overlays(
             continue;
         }
 
+        // Raw mode and the geometric fallback are contour-only. SEG voxel-mask
+        // structures always render through their reconstructed mesh; until it
+        // is ready they simply draw nothing.
         let segments_mm: Vec<([f32; 2], [f32; 2])> =
             if matches!(contour_display, ContourDisplay::Raw) {
-                raw_contour_segments(structure, plane, plane_mm, (dz, dy, dx))
-            } else if let Some(cache) = structure_masks {
-                if let Some(mesh) = cache.per_structure.get(si).and_then(|c| c.as_ref()) {
-                    intersect_mesh_with_axis_plane(mesh, plane, plane_mm)
-                } else {
-                    fallback_intersect_segments(structure, plane, cursor, (dz, dy, dx))
-                }
+                structure
+                    .contour_geometry()
+                    .map(|cg| raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx)))
+                    .unwrap_or_default()
+            } else if let Some(mesh) = structure_masks
+                .and_then(|cache| cache.per_structure.get(si))
+                .and_then(|c| c.as_ref())
+            {
+                intersect_mesh_with_axis_plane(mesh, plane, plane_mm)
+            } else if let Some(cg) = structure.contour_geometry() {
+                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx))
             } else {
-                fallback_intersect_segments(structure, plane, cursor, (dz, dy, dx))
+                Vec::new()
             };
 
         let screen_segments: Vec<[Pos2; 2]> = segments_mm
@@ -197,7 +204,7 @@ pub(super) fn draw_structure_overlays(
 }
 
 fn fallback_intersect_segments(
-    structure: &RtStructure,
+    cg: &ContourGeometry,
     plane: Plane,
     cursor: Cursor3D,
     (dz, dy, dx): (f32, f32, f32),
@@ -208,9 +215,9 @@ fn fallback_intersect_segments(
         Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
     };
     let polylines_mm = match plane {
-        Plane::Axial => structure.intersect_axial(slice_mm, tolerance_mm),
-        Plane::Coronal => structure.intersect_coronal(slice_mm, tolerance_mm),
-        Plane::Sagittal => structure.intersect_sagittal(slice_mm, tolerance_mm),
+        Plane::Axial => cg.intersect_axial(slice_mm, tolerance_mm),
+        Plane::Coronal => cg.intersect_coronal(slice_mm, tolerance_mm),
+        Plane::Sagittal => cg.intersect_sagittal(slice_mm, tolerance_mm),
     };
     let mut out = Vec::new();
     for poly in polylines_mm {
@@ -328,7 +335,7 @@ fn draw_roi_hover_tooltip(
 #[allow(clippy::too_many_arguments)]
 fn draw_raw_vertex_dots_and_tooltip(
     painter: &egui::Painter,
-    structures: &[RtStructure],
+    structures: &[Structure3D],
     plane: Plane,
     plane_mm: f32,
     spacing: (f32, f32, f32),
@@ -351,7 +358,10 @@ fn draw_raw_vertex_dots_and_tooltip(
         if !structure.visible {
             continue;
         }
-        for vertex in raw_contour_vertices(structure, plane, plane_mm, spacing) {
+        let Some(cg) = structure.contour_geometry() else {
+            continue;
+        };
+        for vertex in raw_contour_vertices(cg, plane, plane_mm, spacing) {
             let in_plane = project_3d_to_view_plane(vertex, plane);
             let screen =
                 map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
@@ -505,23 +515,23 @@ fn project_3d_to_view_plane(p: [f32; 3], plane: Plane) -> [f32; 2] {
 }
 
 fn raw_contour_vertices(
-    structure: &RtStructure,
+    cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
     (dz, _dy, _dx): (f32, f32, f32),
 ) -> Vec<[f32; 3]> {
     match plane {
-        Plane::Axial => raw_axial_vertices(structure, plane_mm, dz),
-        Plane::Coronal => raw_perpendicular_vertices(structure, plane_mm, 1),
-        Plane::Sagittal => raw_perpendicular_vertices(structure, plane_mm, 0),
+        Plane::Axial => raw_axial_vertices(cg, plane_mm, dz),
+        Plane::Coronal => raw_perpendicular_vertices(cg, plane_mm, 1),
+        Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, 0),
     }
 }
 
-fn raw_axial_vertices(structure: &RtStructure, z_mm: f32, slice_spacing_mm: f32) -> Vec<[f32; 3]> {
+fn raw_axial_vertices(cg: &ContourGeometry, z_mm: f32, slice_spacing_mm: f32) -> Vec<[f32; 3]> {
     let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut best_contour: Option<&Vec<[f32; 3]>> = None;
     let mut best_dist = f32::INFINITY;
-    for contour in &structure.contours {
+    for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
@@ -539,12 +549,12 @@ fn raw_axial_vertices(structure: &RtStructure, z_mm: f32, slice_spacing_mm: f32)
 }
 
 fn raw_perpendicular_vertices(
-    structure: &RtStructure,
+    cg: &ContourGeometry,
     plane_mm: f32,
     fixed_axis: usize,
 ) -> Vec<[f32; 3]> {
     let mut out = Vec::new();
-    for contour in &structure.contours {
+    for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
@@ -563,7 +573,7 @@ fn raw_perpendicular_vertices(
 // contour plane itself.
 
 fn raw_contour_segments(
-    structure: &RtStructure,
+    cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
     (dz, _dy, _dx): (f32, f32, f32),
@@ -572,21 +582,21 @@ fn raw_contour_segments(
         // Axial uses dz to size the snap tolerance. Coronal / sagittal pull
         // their in-plane coordinates straight from the contour data, so they
         // don't need dy / dx.
-        Plane::Axial => raw_axial_segments(structure, plane_mm, dz),
-        Plane::Coronal => raw_perpendicular_segments(structure, plane_mm, 1),
-        Plane::Sagittal => raw_perpendicular_segments(structure, plane_mm, 0),
+        Plane::Axial => raw_axial_segments(cg, plane_mm, dz),
+        Plane::Coronal => raw_perpendicular_segments(cg, plane_mm, 1),
+        Plane::Sagittal => raw_perpendicular_segments(cg, plane_mm, 0),
     }
 }
 
 fn raw_axial_segments(
-    structure: &RtStructure,
+    cg: &ContourGeometry,
     z_mm: f32,
     slice_spacing_mm: f32,
 ) -> Vec<([f32; 2], [f32; 2])> {
     let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut best_contour: Option<&Vec<[f32; 3]>> = None;
     let mut best_dist = f32::INFINITY;
-    for contour in &structure.contours {
+    for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
@@ -616,7 +626,7 @@ fn raw_axial_segments(
 /// the contour plane between paired crossings, and bridge adjacent contour
 /// planes with straight lines.
 fn raw_perpendicular_segments(
-    structure: &RtStructure,
+    cg: &ContourGeometry,
     plane_mm: f32,
     fixed_axis: usize,
 ) -> Vec<([f32; 2], [f32; 2])> {
@@ -624,7 +634,7 @@ fn raw_perpendicular_segments(
 
     // Per contour plane: (z, sorted_in_plane_coords).
     let mut per_contour: Vec<(f32, Vec<f32>)> = Vec::new();
-    for contour in &structure.contours {
+    for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
@@ -699,7 +709,7 @@ fn contour_crossings_at(contour: &[[f32; 3]], axis: usize, plane_mm: f32) -> Vec
 // ── Structure mesh build pipeline ────────────────────────────────────────────
 
 pub(super) fn build_structure_slice_cache_with_progress(
-    structures: &[RtStructure],
+    structures: &[Structure3D],
     build_flags: &[bool],
     dims: (usize, usize, usize),
     spacing: (f32, f32, f32),
@@ -725,18 +735,21 @@ pub(super) fn build_structure_slice_cache_with_progress(
                     return;
                 }
 
-                let resolved = resolve_contour_sampling(structure);
-                if resolved.is_empty() {
-                    let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = tx_local.send(StructureBuildMsg::Progress {
-                        generation,
-                        done: completed,
-                        total,
-                    });
-                    return;
-                }
+                let mesh = match &structure.geometry {
+                    StructureGeometry::Contours(cg) => {
+                        let resolved = resolve_contour_sampling(cg);
+                        if resolved.is_empty() {
+                            None
+                        } else {
+                            structure_mesh::build_structure_mesh(&resolved, spacing)
+                        }
+                    }
+                    StructureGeometry::VoxelMask(mask) => {
+                        structure_mesh::build_structure_mesh_from_mask(mask)
+                    }
+                };
 
-                if let Some(mesh) = structure_mesh::build_structure_mesh(&resolved, spacing) {
+                if let Some(mesh) = mesh {
                     let _ = tx_local.send(StructureBuildMsg::RoiReady {
                         generation,
                         index: idx,
@@ -757,29 +770,26 @@ pub(super) fn build_structure_slice_cache_with_progress(
 
 // ── Contour resolution (geometry-aware sampling) ─────────────────────────────
 
-fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampling> {
+fn resolve_contour_sampling(cg: &ContourGeometry) -> Vec<ResolvedContourSampling> {
     let mut resolved = Vec::new();
 
-    for (contour_index, points_mm) in structure.contours.iter().enumerate() {
-        let Some(geometry) = structure
-            .effective_sampling_geometry(contour_index)
-            .cloned()
-        else {
+    for (contour_index, points_mm) in cg.contours.iter().enumerate() {
+        let Some(geometry) = cg.effective_sampling_geometry(contour_index).cloned() else {
             continue;
         };
         if points_mm.len() < 3 {
             continue;
         }
 
-        let Some(plane_offset_mm) = structure
+        let Some(plane_offset_mm) = cg
             .contour_sampling
             .get(contour_index)
             .and_then(|meta| meta.plane_offset_mm)
             .or_else(|| compute_contour_plane_offset_mm(points_mm, &geometry))
         else {
             debug!(
-                "RTSTRUCT: contour resolution skipped for '{}' contour={} due to incomplete sampling geometry",
-                structure.name, contour_index,
+                "RTSTRUCT: contour resolution skipped for contour={} due to incomplete sampling geometry",
+                contour_index,
             );
             continue;
         };
@@ -788,8 +798,8 @@ fn resolve_contour_sampling(structure: &RtStructure) -> Vec<ResolvedContourSampl
             && normal_span_mm > 0.5
         {
             debug!(
-                "RTSTRUCT: contour plane residual for '{}' contour={} is {:.6} mm",
-                structure.name, contour_index, normal_span_mm,
+                "RTSTRUCT: contour plane residual for contour={} is {:.6} mm",
+                contour_index, normal_span_mm,
             );
         }
 
@@ -846,12 +856,23 @@ fn sampling_geometry_normal(geometry: &SamplingGeometry) -> Option<[f32; 3]> {
 // ── Structure geometry estimates ─────────────────────────────────────────────
 
 pub(super) fn estimate_structure_voxel_volume(
-    structure: &RtStructure,
+    structure: &Structure3D,
     (dz, dy, dx): (f32, f32, f32),
 ) -> usize {
     if dz <= 0.0 || dy <= 0.0 || dx <= 0.0 {
         return 0;
     }
+
+    // Voxel-mask structures already carry a grid: its total voxel count is the
+    // reconstruction cost proxy the contour path estimates from a bounding box.
+    let cg = match &structure.geometry {
+        StructureGeometry::Contours(cg) => cg,
+        StructureGeometry::VoxelMask(mask) => {
+            let (nz, ny, nx) = mask.dims;
+            return nx.saturating_mul(ny).saturating_mul(nz);
+        }
+    };
+
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut min_z = f32::INFINITY;
@@ -859,7 +880,7 @@ pub(super) fn estimate_structure_voxel_volume(
     let mut max_y = f32::NEG_INFINITY;
     let mut max_z = f32::NEG_INFINITY;
 
-    for contour in &structure.contours {
+    for contour in &cg.contours {
         for point in contour {
             min_x = min_x.min(point[0]);
             min_y = min_y.min(point[1]);
@@ -886,19 +907,10 @@ pub(super) fn estimate_structure_voxel_volume(
     sx.saturating_mul(sy).saturating_mul(sz)
 }
 
-pub(super) fn structure_z_range_mm(structure: &RtStructure) -> Option<(f32, f32)> {
-    let mut z_min = f32::INFINITY;
-    let mut z_max = f32::NEG_INFINITY;
-    for contour in &structure.contours {
-        for p in contour {
-            z_min = z_min.min(p[2]);
-            z_max = z_max.max(p[2]);
-        }
-    }
-    if z_min.is_finite() && z_max.is_finite() {
-        Some((z_min, z_max))
-    } else {
-        None
+pub(super) fn structure_z_range_mm(structure: &Structure3D) -> Option<(f32, f32)> {
+    match &structure.geometry {
+        StructureGeometry::Contours(cg) => cg.z_range_mm(),
+        StructureGeometry::VoxelMask(mask) => mask.z_range_mm(),
     }
 }
 
