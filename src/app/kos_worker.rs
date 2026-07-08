@@ -16,6 +16,10 @@
 // KOS object. A minimal KOS lacking that sequence falls back to the SR content
 // tree (0040,A730 → ReferencedSOPSequence), whose SOP UIDs are then resolved to
 // Study/Series via the local reference index.
+//
+// A KOS may reference *other* KOS instances, so not everything referenced is
+// directly loadable — nested KOS documents are expanded transitively (with a
+// cycle guard) down to their concrete image / SEG / RT leaves.
 // ---------------------------------------------------------------------------
 
 use log::{debug, warn};
@@ -54,6 +58,7 @@ const SOP_RTSTRUCT: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const SOP_RTDOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
 const SOP_REG_SPATIAL: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
+const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59"; // Key Object Selection Document
 
 /// One SOP instance referenced by the KOS, with as much hierarchy context as we
 /// could resolve. `study_uid`/`series_uid` may be empty when only the content
@@ -80,6 +85,10 @@ fn classify(sop_class_uid: &str) -> RefKind {
         SOP_RTSTRUCT => RefKind::RtStruct,
         SOP_RTDOSE => RefKind::RtDose,
         SOP_REG_SPATIAL | SOP_REG_DEFORMABLE => RefKind::Skip,
+        // A nested KOS is expanded during reference collection, never loaded
+        // directly; guard here too since `is_image_sop_class` would otherwise
+        // treat the KOS storage class as an image.
+        SOP_KOS => RefKind::Skip,
         other if is_image_sop_class(other) => RefKind::Image,
         _ => RefKind::Skip,
     }
@@ -110,7 +119,14 @@ pub(super) fn load_kos_into_mpr(
         };
 
     // ── 2. Extract & classify the referenced instances ─────────────────────
-    let refs = extract_references(&kos_obj, &sop_uid, reference_backend.as_deref());
+    // Nested KOS references are expanded transitively down to their leaves.
+    let refs = collect_references(
+        &backend,
+        reference_backend.as_deref(),
+        &kos_obj,
+        &sop_uid,
+        &study_uid,
+    );
     if refs.is_empty() {
         fail(
             &tx,
@@ -402,9 +418,83 @@ fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_idx: usize, erro
 
 // ── Reference extraction ────────────────────────────────────────────────────────
 
-/// Resolve the KOS's referenced instances. Prefers the self-contained hierarchy
-/// in CurrentRequestedProcedureEvidenceSequence (0040,A375); falls back to the
-/// content-tree SOP references resolved against the local index.
+/// Resolve every SOP instance the KOS transitively references, following nested
+/// Key Object Selection documents — a KOS may reference other KOS instances, so
+/// not everything referenced is directly loadable. Nested KOS documents are
+/// expanded in place (their own references are collected) and are never returned
+/// as loadable leaves. A visited set guards against reference cycles and
+/// duplicate work; leaves are de-duplicated by SOP Instance UID.
+fn collect_references(
+    backend: &Arc<dyn DicomBackend>,
+    ref_backend: Option<&dyn ReferenceQueryable>,
+    root_obj: &DefaultDicomObject,
+    root_sop_uid: &str,
+    fallback_study_uid: &str,
+) -> Vec<KosRef> {
+    let mut result: Vec<KosRef> = Vec::new();
+    let mut seen_sop: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut visited_kos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    visited_kos.insert(root_sop_uid.to_owned());
+
+    // Nested KOS references still to be expanded.
+    let mut pending: Vec<KosRef> = Vec::new();
+
+    ingest(
+        extract_references(root_obj, root_sop_uid, ref_backend),
+        &mut result,
+        &mut seen_sop,
+        &mut visited_kos,
+        &mut pending,
+    );
+
+    while let Some(kref) = pending.pop() {
+        let (study, series, sop, class) = ref_uids(&kref, fallback_study_uid);
+        if series.is_empty() {
+            warn!("KOS: cannot expand nested KOS {sop} without a series UID");
+            continue;
+        }
+        let nested = match backend.get_instance_object(&study, &series, &sop, &class) {
+            Ok(o) => o,
+            Err(e) => {
+                warn!("KOS: nested KOS {sop} unavailable: {e}");
+                continue;
+            }
+        };
+        ingest(
+            extract_references(&nested, &sop, ref_backend),
+            &mut result,
+            &mut seen_sop,
+            &mut visited_kos,
+            &mut pending,
+        );
+    }
+
+    result
+}
+
+/// Sort a freshly-extracted batch of references: nested KOS documents go onto the
+/// expansion queue (once each), everything else onto the de-duplicated result.
+fn ingest(
+    refs: Vec<KosRef>,
+    result: &mut Vec<KosRef>,
+    seen_sop: &mut std::collections::HashSet<String>,
+    visited_kos: &mut std::collections::HashSet<String>,
+    pending: &mut Vec<KosRef>,
+) {
+    for r in refs {
+        if r.sop_class_uid == SOP_KOS {
+            if visited_kos.insert(r.sop_uid.clone()) {
+                pending.push(r);
+            }
+        } else if seen_sop.insert(r.sop_uid.clone()) {
+            result.push(r);
+        }
+    }
+}
+
+/// Resolve a single object's referenced instances. Prefers the self-contained
+/// hierarchy in CurrentRequestedProcedureEvidenceSequence (0040,A375); falls back
+/// to the content-tree SOP references resolved against the local index.
 fn extract_references(
     obj: &DefaultDicomObject,
     kos_sop_uid: &str,
@@ -539,7 +629,6 @@ mod tests {
     use dicom_object::FileMetaTableBuilder;
 
     const SOP_CT: &str = "1.2.840.10008.5.1.4.1.1.2";
-    const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59";
 
     fn ui(tag: Tag, val: &str) -> DataElement<InMemDicomObject> {
         DataElement::new(tag, VR::UI, val)
@@ -626,6 +715,42 @@ mod tests {
         assert_eq!(refs[0].sop_uid, "1.img.2");
         assert!(refs[0].study_uid.is_empty());
         assert!(refs[0].series_uid.is_empty());
+    }
+
+    #[test]
+    fn nested_kos_is_not_classified_as_image() {
+        // Regression: the KOS storage class matches `is_image_sop_class`, so it
+        // must be special-cased to Skip rather than decoded as an image.
+        assert!(matches!(classify(SOP_KOS), RefKind::Skip));
+    }
+
+    #[test]
+    fn ingest_queues_nested_kos_and_keeps_leaves() {
+        let batch = vec![
+            KosRef {
+                sop_uid: "1.img".to_owned(),
+                sop_class_uid: SOP_CT.to_owned(),
+                study_uid: "1.st".to_owned(),
+                series_uid: "1.se".to_owned(),
+            },
+            KosRef {
+                sop_uid: "1.nested.ko".to_owned(),
+                sop_class_uid: SOP_KOS.to_owned(),
+                study_uid: "1.st".to_owned(),
+                series_uid: "1.se.ko".to_owned(),
+            },
+        ];
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        ingest(batch, &mut result, &mut seen, &mut visited, &mut pending);
+
+        // The image is a loadable leaf; the nested KOS is queued for expansion.
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].sop_uid, "1.img");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].sop_uid, "1.nested.ko");
     }
 
     #[test]
