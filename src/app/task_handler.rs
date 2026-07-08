@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::backend::references::RefsLoadState;
 use crate::model::RtBundlePhase;
 use crate::ui::diff_viewer::DicomDiffViewer;
-use crate::ui::mpr_viewer::LoadedInstanceRef;
+use crate::ui::mpr_viewer::{BaseImageSet, LoadedInstanceRef};
 
 use super::DicomBrowserApp;
 use super::series_worker::decode_series_frames;
@@ -472,6 +472,25 @@ impl DicomBrowserApp {
                         viewer.apply_reg_overlay(volume, iop, reg_matrix, reg_matrix_inv, wc, ww);
                     }
                     self.status = "Registration overlay ready".to_owned();
+                }
+                TaskResult::BaseImageSetsReady { tab_idx, sets } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
+                    {
+                        let sets: Vec<BaseImageSet> = sets
+                            .into_iter()
+                            .map(|m| BaseImageSet {
+                                label: m.label,
+                                volume: Arc::new(m.volume),
+                                iop: m.iop,
+                                to_ref_inv: m.to_ref_inv,
+                                wc: m.wc,
+                                ww: m.ww,
+                                placeable: m.placeable,
+                            })
+                            .collect();
+                        viewer.set_alt_base_sets(sets);
+                    }
                 }
                 TaskResult::RegViewerError { tab_idx, error } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {

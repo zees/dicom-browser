@@ -196,7 +196,7 @@ pub(super) struct ParsedSegment {
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct SourceRef {
     study_uid: String,
-    series_uid: String,
+    pub(super) series_uid: String,
     /// True when the referenced instances are image storage (CT/MR/PT/…) rather
     /// than RT objects — the series we actually want as the background volume.
     image_like: bool,

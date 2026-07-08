@@ -27,7 +27,9 @@ pub fn three_d_ensure_renderer(render_state: &eframe::egui_wgpu::RenderState) {
 }
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
-use slice_extraction::{DoseOverlayParams, RegOverlayParams, extract_slice_image};
+use slice_extraction::{
+    BaseOverrideParams, DoseOverlayParams, RegOverlayParams, extract_slice_image,
+};
 use structure_cache::structure_z_range_mm;
 use types::{
     BevRenderMsg, BevState, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
@@ -76,6 +78,21 @@ pub use types::{
 /// dose-wash overlays or RT contour structures become available they can be
 /// pushed into these collections without changing the viewer's core
 /// architecture.
+/// An alternate background image set that can be swapped in behind the fixed
+/// overlays. Displayed by reslicing `volume` onto the reference grid through
+/// `to_ref_inv` (reference-patient → this-set-patient).
+pub struct BaseImageSet {
+    pub label: String,
+    pub volume: Arc<ImageVolume>,
+    pub iop: [f32; 6],
+    pub to_ref_inv: [[f32; 4]; 4],
+    pub wc: f64,
+    pub ww: f64,
+    /// False when no registration relates this set to the overlay frame; the
+    /// selector shows it disabled.
+    pub placeable: bool,
+}
+
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
     frames: Vec<RawFrame>,
@@ -214,6 +231,17 @@ pub struct MprViewer {
     pub reg_secondary_wc: f64,
     pub reg_secondary_ww: f64,
 
+    // ── Alternate background image sets (registration base swap) ──────────────
+    /// Other referenced image sets that can be swapped into the background. The
+    /// native (canvas) volume is `selected_base == 0`; alternates are indexed
+    /// `1..=alt_bases.len()`.
+    pub alt_bases: Vec<BaseImageSet>,
+    /// 0 = native `self.volume`; `k` = `alt_bases[k-1]`.
+    pub selected_base: usize,
+    /// Native window/level, saved when switching to an alternate so it can be
+    /// restored on return.
+    native_wl: Option<(f64, f64)>,
+
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
 
@@ -330,6 +358,9 @@ impl MprViewer {
             reg_show_secondary: true,
             reg_secondary_wc: 128.0,
             reg_secondary_ww: 256.0,
+            alt_bases: Vec::new(),
+            selected_base: 0,
+            native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default()
@@ -491,6 +522,47 @@ impl MprViewer {
         self.reg_matrix_inv = Some(reg_matrix_inv);
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
+        for vp in &mut self.viewports {
+            vp.invalidate();
+        }
+    }
+
+    /// Attach the alternate background image sets for this tab (registration base
+    /// swap). Resets the selection to the native volume.
+    pub fn set_alt_base_sets(&mut self, sets: Vec<BaseImageSet>) {
+        self.alt_bases = sets;
+        self.selected_base = 0;
+    }
+
+    /// Switch the displayed background to base index `idx` (0 = native volume,
+    /// `k` = `alt_bases[k-1]`). Overlays and the reference grid are unchanged;
+    /// only the background pixels and window/level swap. Unplaceable alternates
+    /// are ignored.
+    pub fn select_base(&mut self, idx: usize) {
+        if idx == self.selected_base {
+            return;
+        }
+        if idx > 0 {
+            let Some(alt) = self.alt_bases.get(idx - 1) else {
+                return;
+            };
+            if !alt.placeable {
+                return;
+            }
+            // Save the (possibly user-adjusted) native W/L before leaving it.
+            if self.selected_base == 0 {
+                self.native_wl = Some((self.window_center, self.window_width));
+            }
+            self.window_center = alt.wc;
+            self.window_width = alt.ww;
+        } else {
+            // Returning to native: restore its saved W/L.
+            if let Some((wc, ww)) = self.native_wl {
+                self.window_center = wc;
+                self.window_width = ww;
+            }
+        }
+        self.selected_base = idx;
         for vp in &mut self.viewports {
             vp.invalidate();
         }
@@ -1026,6 +1098,19 @@ impl MprViewer {
                     dose_stops: Arc::new(o.dose_stops.clone()),
                 });
             let dose_arc: Arc<Option<DoseOverlayParams>> = Arc::new(dose_snapshot);
+
+            // Base-image override: when an alternate set is selected, its pixels
+            // fill the background (resampled onto the reference grid).
+            let base_snapshot: Option<BaseOverrideParams> = (self.selected_base > 0)
+                .then(|| self.alt_bases.get(self.selected_base - 1))
+                .flatten()
+                .filter(|b| b.placeable)
+                .map(|b| BaseOverrideParams {
+                    volume: Arc::clone(&b.volume),
+                    iop: b.iop,
+                    matrix_inv: b.to_ref_inv,
+                });
+            let base_arc: Arc<Option<BaseOverrideParams>> = Arc::new(base_snapshot);
             let zoom = self.zoom;
 
             let mut any_pending = false;
@@ -1051,6 +1136,7 @@ impl MprViewer {
                     let ctx2 = ctx.clone();
                     let ov_arc = Arc::clone(&overlay_arc);
                     let dose_arc = Arc::clone(&dose_arc);
+                    let base_arc = Arc::clone(&base_arc);
                     rayon::spawn(move || {
                         let img = extract_slice_image(
                             &vol,
@@ -1062,6 +1148,7 @@ impl MprViewer {
                             zoom,
                             ov_arc.as_ref().as_ref(),
                             dose_arc.as_ref().as_ref(),
+                            base_arc.as_ref().as_ref(),
                         );
                         let _ = tx.send(img);
                         ctx2.request_repaint();

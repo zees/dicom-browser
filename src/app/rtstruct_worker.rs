@@ -142,6 +142,9 @@ pub(super) struct DecodedRefImages {
     pub ref_image_geometry: HashMap<String, SamplingGeometry>,
     pub origin_mm: [f32; 3],
     pub total_frames: usize,
+    /// FrameOfReferenceUID (0020,0052) of the decoded images, if present. Used to
+    /// place other image sets relative to this one in a registration graph.
+    pub frame_of_reference_uid: Option<String>,
 }
 
 /// Retrieve and decode a set of referenced image instances, streaming their
@@ -171,6 +174,7 @@ pub(super) fn decode_reference_images(
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
+    let mut frame_of_reference_uid: Option<String> = None;
 
     #[allow(clippy::explicit_counter_loop)]
     for (fallback_order, img_ref) in referenced_images.iter().enumerate() {
@@ -211,6 +215,15 @@ pub(super) fn decode_reference_images(
                 return None;
             }
         };
+
+        if frame_of_reference_uid.is_none() {
+            frame_of_reference_uid = img_obj
+                .element_opt(Tag(0x0020, 0x0052))
+                .ok()
+                .flatten()
+                .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty());
+        }
 
         let decoded = match decode_instance(img_obj) {
             Ok(d) => d,
@@ -322,6 +335,7 @@ pub(super) fn decode_reference_images(
         ref_image_geometry,
         origin_mm,
         total_frames,
+        frame_of_reference_uid,
     })
 }
 

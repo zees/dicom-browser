@@ -171,6 +171,13 @@ pub(super) fn show_info_sidebar(
             show_loaded_instances(viewer, ui);
         }
 
+        if !viewer.alt_bases.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Base Image").strong().color(TEXT_PRIMARY));
+            ui.add_space(4.0);
+            show_base_image_selector(viewer, ui);
+        }
+
         ui.separator();
         ui.label(RichText::new("Center").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
@@ -192,6 +199,60 @@ pub(super) fn show_info_sidebar(
 
         ui.style_mut().visuals.override_text_color = None;
     });
+}
+
+/// Drop-down to swap the background image set among the KOS's registered image
+/// sets. Overlays stay fixed; only the underlying images (and W/L) change. Sets
+/// with no registration path to the overlay frame are shown disabled.
+fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui) {
+    let native_label = {
+        let modality = viewer
+            .volume
+            .as_ref()
+            .and_then(|v| v.modality.clone())
+            .unwrap_or_else(|| "image".to_owned());
+        format!("Native — {modality}")
+    };
+    let selected_text = if viewer.selected_base == 0 {
+        native_label.clone()
+    } else {
+        viewer
+            .alt_bases
+            .get(viewer.selected_base - 1)
+            .map(|b| b.label.clone())
+            .unwrap_or_else(|| native_label.clone())
+    };
+
+    let mut new_sel: Option<usize> = None;
+    egui::ComboBox::from_id_salt("mpr_base_image")
+        .selected_text(selected_text)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(viewer.selected_base == 0, &native_label)
+                .clicked()
+            {
+                new_sel = Some(0);
+            }
+            for (i, base) in viewer.alt_bases.iter().enumerate() {
+                let idx = i + 1;
+                if base.placeable {
+                    if ui
+                        .selectable_label(viewer.selected_base == idx, &base.label)
+                        .clicked()
+                    {
+                        new_sel = Some(idx);
+                    }
+                } else {
+                    ui.add_enabled(false, egui::Button::selectable(false, &base.label))
+                        .on_disabled_hover_text("No registration to the current structures");
+                }
+            }
+        });
+
+    if let Some(idx) = new_sel {
+        viewer.select_base(idx);
+    }
 }
 
 fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {

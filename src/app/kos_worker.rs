@@ -33,6 +33,8 @@ use crate::backend::references::ReferenceQueryable;
 use crate::model::Structure3D;
 
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
+use super::for_graph::{ForGraph, RegItem, identity4, parse_registration_items};
+use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{
     ReferencedImage, decode_reference_images, materialize_structures, parse_rtstruct,
 };
@@ -40,7 +42,7 @@ use super::seg_worker::{
     is_image_sop_class, load_source_volume, materialize_segments, parse_seg_instance,
     synthesize_empty_volume,
 };
-use super::types::TaskResult;
+use super::types::{BaseImageSetMsg, TaskResult};
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
 const TAG_EVIDENCE_SEQ: Tag = Tag(0x0040, 0xA375); // CurrentRequestedProcedureEvidenceSequence
@@ -76,6 +78,9 @@ enum RefKind {
     Seg,
     RtStruct,
     RtDose,
+    /// Spatial Registration — used to place image sets relative to the overlays,
+    /// not rendered directly.
+    Reg,
     Skip,
 }
 
@@ -84,7 +89,9 @@ fn classify(sop_class_uid: &str) -> RefKind {
         SOP_SEG => RefKind::Seg,
         SOP_RTSTRUCT => RefKind::RtStruct,
         SOP_RTDOSE => RefKind::RtDose,
-        SOP_REG_SPATIAL | SOP_REG_DEFORMABLE => RefKind::Skip,
+        SOP_REG_SPATIAL => RefKind::Reg,
+        // Deformable registration cannot be expressed as a single 4×4 matrix — skip.
+        SOP_REG_DEFORMABLE => RefKind::Skip,
         // A nested KOS is expanded during reference collection, never loaded
         // directly; guard here too since `is_image_sop_class` would otherwise
         // treat the KOS storage class as an image.
@@ -141,6 +148,7 @@ pub(super) fn load_kos_into_mpr(
     let mut seg_refs: Vec<KosRef> = Vec::new();
     let mut struct_refs: Vec<KosRef> = Vec::new();
     let mut dose_refs: Vec<KosRef> = Vec::new();
+    let mut reg_refs: Vec<KosRef> = Vec::new();
     for r in refs {
         match classify(&r.sop_class_uid) {
             RefKind::Image => {
@@ -160,6 +168,7 @@ pub(super) fn load_kos_into_mpr(
             RefKind::Seg => seg_refs.push(r),
             RefKind::RtStruct => struct_refs.push(r),
             RefKind::RtDose => dose_refs.push(r),
+            RefKind::Reg => reg_refs.push(r),
             RefKind::Skip => debug!("KOS: ignoring reference {} ({})", r.sop_uid, r.sop_class_uid),
         }
     }
@@ -185,11 +194,22 @@ pub(super) fn load_kos_into_mpr(
         .map(|obj| parse_rtstruct(&obj))
         .collect();
 
-    // ── 4. Build the background volume ─────────────────────────────────────
+    // ── 4. Group images by series & pick the canvas (overlay-frame) set ─────
+    // A KOS can reference several image sets in different frames of reference;
+    // the canvas is the one the overlays were defined on (an RTSTRUCT/SEG source
+    // series), else the set with the most images. Only its images become the
+    // background volume; the others are offered as swappable alternates.
+    let image_groups = group_images_by_series(&images);
+    let ref_group_idx = choose_reference_group(&image_groups, &struct_parsed, &seg_parsed);
+    let reference_images: Vec<ReferencedImage> = ref_group_idx
+        .map(|i| image_groups[i].refs.clone())
+        .unwrap_or_default();
+
+    // ── 5. Build the background (canvas) volume ────────────────────────────
     let background = build_background(
         &backend,
         &study_uid,
-        &images,
+        &reference_images,
         &struct_parsed,
         &seg_parsed,
         &dose_refs,
@@ -202,7 +222,7 @@ pub(super) fn load_kos_into_mpr(
         return;
     };
 
-    // ── 5. Materialize overlaid structures (SEG + RTSTRUCT) ─────────────────
+    // ── 6. Materialize overlaid structures (SEG + RTSTRUCT) ─────────────────
     let mut structures: Vec<Structure3D> = Vec::new();
     for parsed in seg_parsed {
         structures.extend(materialize_segments(parsed.segments, bg.origin_mm));
@@ -223,7 +243,7 @@ pub(super) fn load_kos_into_mpr(
         });
     }
 
-    // ── 6. Finalize the streamed volume (if any) ───────────────────────────
+    // ── 7. Finalize the streamed volume (if any) ───────────────────────────
     if bg.streamed {
         let _ = tx.send(TaskResult::SeriesViewerTotal {
             tab_idx,
@@ -232,7 +252,7 @@ pub(super) fn load_kos_into_mpr(
         let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
     }
 
-    // ── 7. Dose overlays ───────────────────────────────────────────────────
+    // ── 8. Dose overlays ───────────────────────────────────────────────────
     // Skip the dose already consumed as the primary volume, if any.
     for r in &dose_refs {
         if bg.primary_dose_sop.as_deref() == Some(r.sop_uid.as_str()) {
@@ -249,6 +269,26 @@ pub(super) fn load_kos_into_mpr(
             tx.clone(),
             ctx.clone(),
         );
+    }
+
+    // ── 9. Alternate background image sets (registration swap) ─────────────
+    // Build the other referenced image series as swappable bases, placed under
+    // the fixed overlays via the referenced REG objects. Done last: the canvas
+    // is already on screen, so this progressively enriches the tab.
+    if let Some(ri) = ref_group_idx
+        && image_groups.len() > 1
+    {
+        let alt = build_alt_bases(
+            &backend,
+            &study_uid,
+            &image_groups,
+            ri,
+            bg.reference_for_uid.as_deref(),
+            &reg_refs,
+        );
+        if !alt.is_empty() {
+            let _ = tx.send(TaskResult::BaseImageSetsReady { tab_idx, sets: alt });
+        }
     }
 
     ctx.request_repaint();
@@ -270,6 +310,9 @@ struct Background {
     /// SOP UID of a dose instance already loaded as the primary volume, so the
     /// dose-overlay pass skips it.
     primary_dose_sop: Option<String>,
+    /// Frame of Reference UID of the canvas volume, used to place alternate image
+    /// sets relative to it. `None` when unknown (e.g. synthesized fallback).
+    reference_for_uid: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,6 +338,7 @@ fn build_background(
             streamed: true,
             total_frames: decoded.total_frames,
             primary_dose_sop: None,
+            reference_for_uid: decoded.frame_of_reference_uid,
         });
     }
 
@@ -311,6 +355,7 @@ fn build_background(
             streamed: true,
             total_frames: decoded.total_frames,
             primary_dose_sop: None,
+            reference_for_uid: decoded.frame_of_reference_uid,
         });
     }
 
@@ -330,6 +375,7 @@ fn build_background(
                     streamed: false,
                     total_frames: 0,
                     primary_dose_sop: None,
+                    reference_for_uid: None,
                 });
             }
         }
@@ -348,6 +394,7 @@ fn build_background(
                 streamed: false,
                 total_frames: 0,
                 primary_dose_sop: None,
+                reference_for_uid: None,
             });
         }
     }
@@ -371,6 +418,7 @@ fn build_background(
             streamed: false,
             total_frames: 0,
             primary_dose_sop: Some(first.sop_uid.clone()),
+            reference_for_uid: None,
         });
     }
 
@@ -381,6 +429,135 @@ fn build_background(
         "KOS references no viewable image, segmentation, structure set, or dose.".to_owned(),
     );
     None
+}
+
+// ── Alternate image sets (registration swap) ────────────────────────────────────
+
+/// Referenced image instances grouped by their series.
+struct ImageGroup {
+    study_uid: String,
+    series_uid: String,
+    refs: Vec<ReferencedImage>,
+}
+
+/// Group referenced images by SeriesInstanceUID, preserving first-seen order.
+fn group_images_by_series(images: &[ReferencedImage]) -> Vec<ImageGroup> {
+    let mut groups: Vec<ImageGroup> = Vec::new();
+    for img in images {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.series_uid == img.series_instance_uid)
+        {
+            g.refs.push(img.clone());
+        } else {
+            groups.push(ImageGroup {
+                study_uid: img.study_instance_uid.clone(),
+                series_uid: img.series_instance_uid.clone(),
+                refs: vec![img.clone()],
+            });
+        }
+    }
+    groups
+}
+
+/// Choose the canvas image set: the group the overlays were defined on (a series
+/// referenced by an RTSTRUCT or a SEG source), else the group with the most
+/// images. Returns `None` when there are no image groups.
+fn choose_reference_group(
+    groups: &[ImageGroup],
+    struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
+    seg_parsed: &[super::seg_worker::ParsedSegInstance],
+) -> Option<usize> {
+    if groups.is_empty() {
+        return None;
+    }
+    let mut overlay_series: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for p in struct_parsed {
+        for ri in &p.referenced_images {
+            overlay_series.insert(ri.series_instance_uid.as_str());
+        }
+    }
+    for p in seg_parsed {
+        for s in &p.source_series_uids {
+            overlay_series.insert(s.series_uid.as_str());
+        }
+    }
+    if let Some(idx) = groups
+        .iter()
+        .position(|g| overlay_series.contains(g.series_uid.as_str()))
+    {
+        return Some(idx);
+    }
+    // Fall back to the group with the most images.
+    groups
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, g)| g.refs.len())
+        .map(|(i, _)| i)
+}
+
+/// Build the non-canvas image series into swappable base sets, each placed under
+/// the fixed overlays via the registration graph. Sets whose frame of reference
+/// has no path to the canvas are still returned but flagged `placeable = false`
+/// (the selector greys them out).
+fn build_alt_bases(
+    backend: &Arc<dyn DicomBackend>,
+    fallback_study_uid: &str,
+    groups: &[ImageGroup],
+    ref_idx: usize,
+    ref_for_uid: Option<&str>,
+    reg_refs: &[KosRef],
+) -> Vec<BaseImageSetMsg> {
+    // Parse all referenced REG objects into a frame-of-reference graph.
+    let regs: Vec<Vec<RegItem>> = reg_refs
+        .iter()
+        .filter_map(|r| fetch_object(backend, r, fallback_study_uid))
+        .map(|obj| parse_registration_items(&obj))
+        .filter(|items| !items.is_empty())
+        .collect();
+    let graph = ForGraph::from_regs(&regs);
+
+    let mut out = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        if i == ref_idx {
+            continue;
+        }
+        let study = if g.study_uid.is_empty() {
+            fallback_study_uid
+        } else {
+            g.study_uid.as_str()
+        };
+        let sv = match build_series_volume(Arc::clone(backend), study, &g.series_uid) {
+            Ok(sv) => sv,
+            Err(e) => {
+                warn!("KOS: skipping alternate image set {}: {e}", g.series_uid);
+                continue;
+            }
+        };
+
+        // Reference-patient → this-set-patient transform (identity when the two
+        // share a frame of reference; None when unreachable → not placeable).
+        let (to_ref_inv, placeable) = match (ref_for_uid, sv.frame_of_reference_uid.as_deref()) {
+            (Some(rf), Some(sf)) => match graph.transform_between(rf, sf) {
+                Some(m) => (m, true),
+                None => (identity4(), false),
+            },
+            _ => (identity4(), false),
+        };
+
+        let modality = sv.volume.modality.clone().unwrap_or_else(|| "IMG".to_owned());
+        let label = format!("{modality} ({} img)", sv.volume.n_slices());
+        out.push(BaseImageSetMsg {
+            label,
+            volume: sv.volume,
+            iop: sv.iop,
+            to_ref_inv,
+            wc: sv.wc,
+            ww: sv.ww,
+            placeable,
+        });
+    }
+    out
 }
 
 // ── Object retrieval helpers ────────────────────────────────────────────────────
@@ -689,12 +866,10 @@ mod tests {
         assert_eq!(img.study_uid, "1.study");
         assert_eq!(img.series_uid, "1.series.ct");
         assert!(matches!(classify(&img.sop_class_uid), RefKind::Image));
-        assert!(matches!(
-            classify(SOP_RTSTRUCT),
-            RefKind::RtStruct
-        ));
-        // REG is deferred: classified as Skip.
-        assert!(matches!(classify(SOP_REG_SPATIAL), RefKind::Skip));
+        assert!(matches!(classify(SOP_RTSTRUCT), RefKind::RtStruct));
+        // Spatial REG is used to place image sets; deformable REG is skipped.
+        assert!(matches!(classify(SOP_REG_SPATIAL), RefKind::Reg));
+        assert!(matches!(classify(SOP_REG_DEFORMABLE), RefKind::Skip));
     }
 
     #[test]
