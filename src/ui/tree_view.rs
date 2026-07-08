@@ -117,6 +117,15 @@ pub enum TreeAction {
     /// User selected "View Segmentation" on a SEG instance. Opens the whole
     /// SEG series (all instances) plus the resolved source images in MPR.
     ViewSegmentation(usize, usize, usize, usize),
+    /// User selected "View" on a Key Object Selection (KO) instance. Resolves
+    /// the KOS references and composites them (images + SEG + RTSTRUCT + RTDOSE)
+    /// into a single MPR viewer tab.
+    ViewKeyObjectSelection {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
     /// User selected "View MLC Leaves" on an RTPLAN instance.
     ViewMlcLeaves {
         pi: usize,
@@ -876,6 +885,22 @@ pub fn show_tree(
                                                         ri,
                                                         ii,
                                                     });
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            // "View" on a Key Object Selection: composite its
+                                            // referenced content into an MPR viewer tab.
+                                            if crate::backend::is_kos(&series.modality) {
+                                                if ui.button("View").clicked() {
+                                                    actions.push(
+                                                        TreeAction::ViewKeyObjectSelection {
+                                                            pi,
+                                                            si,
+                                                            ri,
+                                                            ii,
+                                                        },
+                                                    );
                                                     ui.close();
                                                 }
                                                 ui.separator();
