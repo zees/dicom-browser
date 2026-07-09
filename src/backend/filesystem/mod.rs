@@ -3,12 +3,13 @@ mod parser;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
 
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use dicom_object::DefaultDicomObject;
+use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 
 use log::{debug, error, info, trace, warn};
 
@@ -22,7 +23,8 @@ use crate::config::FileSystemConfig;
 use db::{
     REFERENCES_FROM_SQL, ROOT_MAX_AGE_SECS, delete_sops_in_root_txn, evict_stale_roots,
     file_path_for_sop_in_root, finalize_db_connection, insert_instance, load_all_for_root,
-    load_file_mtimes_for_root, open_db, query_references, record_for_sop_in_root,
+    load_file_mtimes_for_root, open_db, paths_for_series_in_root, query_references,
+    record_for_sop_in_root,
     records_for_scope, recover_db_after_unclean_shutdown, referrers_in_root, root_scope_params,
     stamp_root, store_references,
 };
@@ -221,6 +223,28 @@ impl FilesystemBackend {
         );
         load_all_for_root(conn, &root_path_str)
     }
+}
+
+/// Number of parallel reader threads used by `get_series_objects`. Bounded so a
+/// large series does not oversubscribe the machine, while still overlapping disk
+/// reads and DICOM parsing across cores.
+fn fs_series_read_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+/// Open a full Part-10 object (including pixel data) for series retrieval,
+/// mirroring the read semantics of the default `get_instance_object`. Returns
+/// `None` (after logging) on a file that has vanished or fails to parse, so one
+/// bad instance does not abort the whole series.
+fn open_series_object(path: &std::path::Path) -> Option<DefaultDicomObject> {
+    OpenFileOptions::new()
+        .read_preamble(ReadPreamble::Auto)
+        .open_file(path)
+        .map_err(|e| warn!("FS get_series_objects: read {} failed: {e}", path.display()))
+        .ok()
 }
 
 /// Parse a DICOM file, persist its references and record, and return the record.
@@ -485,6 +509,71 @@ impl DicomBackend for FilesystemBackend {
 
             Ok(path)
         })
+    }
+
+    fn get_series_objects(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        // Resolve every instance's on-disk path in a single DB round-trip, then
+        // read and parse the files across a small worker pool. The default trait
+        // implementation retrieves one instance at a time — a fresh DB connection
+        // plus a full sequential parse per file — which is the dominant cost when
+        // loading a large image series from disk. Parsed objects stream back to
+        // `on_instance` as soon as each file is ready, so the caller's decode
+        // pipeline overlaps with the reads still in flight.
+        let root = self.root_path_str();
+        let entries = self.with_db_connection(|conn| {
+            paths_for_series_in_root(conn, study_instance_uid, series_instance_uid, &root)
+        })?;
+        debug!(
+            "FS get_series_objects: series={series_instance_uid}, {} instance(s)",
+            entries.len()
+        );
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        // Work queue of file paths, drained by the reader threads.
+        let (work_tx, work_rx) = mpsc::channel::<String>();
+        for (_sop, path) in entries {
+            let _ = work_tx.send(path);
+        }
+        drop(work_tx);
+        let work_rx = Arc::new(Mutex::new(work_rx));
+
+        // Parsed objects flow back here in completion order.
+        let (obj_tx, obj_rx) = mpsc::channel::<DefaultDicomObject>();
+
+        for _ in 0..fs_series_read_workers() {
+            let work_rx = Arc::clone(&work_rx);
+            let obj_tx = obj_tx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let path = {
+                        let guard = work_rx.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(path) = path else { return };
+                    if let Some(obj) = open_series_object(std::path::Path::new(&path)) {
+                        // Consumer gone (caller stopped early) → stop working.
+                        if obj_tx.send(obj).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        drop(obj_tx);
+
+        // Forward to the caller on this thread as objects arrive. The loop ends
+        // once every worker has finished and dropped its sender.
+        for obj in obj_rx {
+            on_instance(obj);
+        }
+        Ok(())
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {

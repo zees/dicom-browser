@@ -305,6 +305,37 @@ pub(super) fn file_path_for_sop_in_root(
     .map_err(|e| BackendError(format!("DB query failed: {e}")))
 }
 
+/// Resolve `(sop_instance_uid, file_path)` for every instance in a series,
+/// scoped to the active root. Lets the filesystem backend read a whole series
+/// in a single DB round-trip instead of one path lookup per instance.
+pub(super) fn paths_for_series_in_root(
+    conn: &Connection,
+    study_instance_uid: &str,
+    series_instance_uid: &str,
+    root_path_str: &str,
+) -> Result<Vec<(String, String)>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    let mut stmt = conn
+        .prepare(
+            "SELECT sop_instance_uid, file_path FROM instances \
+             WHERE study_instance_uid = ?1 AND series_instance_uid = ?2 \
+               AND (file_path = ?3 OR file_path LIKE ?4)",
+        )
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map(
+            params![
+                study_instance_uid,
+                series_instance_uid,
+                root_exact,
+                root_prefix
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 pub(super) fn load_all_for_root(
     conn: &Connection,
     root_path_str: &str,
