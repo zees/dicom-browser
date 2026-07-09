@@ -527,7 +527,9 @@ impl eframe::App for DicomBrowserApp {
             s.disable_splash = self.settings_dialog.applied_disable_splash();
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
+            s.query_timeout_secs = self.settings_dialog.applied_query_timeout_secs();
             self.tab_bar_position = s.tab_bar_position;
+            self.query_timeout_secs = s.query_timeout_secs;
             if s.disable_splash {
                 self.splash_start = None;
             }
@@ -806,6 +808,45 @@ impl eframe::App for DicomBrowserApp {
                         }
                         ui.ctx().request_repaint();
                     }
+
+                    // Empty-state hint: connected without querying, or the last
+                    // query timed out. Both ask the user to search.
+                    if !self.loading_patients && self.patients.is_empty() {
+                        match &self.browse_hint {
+                            crate::app::types::BrowseHint::Available(msg) => {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format!("✓ Archive is available ({msg})."))
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Enter a Patient Name or Patient ID above, then press \
+                                         Connect to search.",
+                                    )
+                                    .weak(),
+                                );
+                            }
+                            crate::app::types::BrowseHint::TimedOut(secs) => {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ The query took longer than {secs} s and was cancelled."
+                                    ))
+                                    .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                                    .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Please search for a specific Patient Name or Patient ID.",
+                                    )
+                                    .weak(),
+                                );
+                            }
+                            crate::app::types::BrowseHint::None => {}
+                        }
+                    }
+
                     let open_attribute_files: Vec<(String, String)> = self
                         .instance_tabs
                         .iter()

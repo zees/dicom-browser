@@ -284,6 +284,13 @@ pub trait DicomConnection {
     }
 }
 
+/// Default for the per-connection "Query on Connect" flag: query immediately
+/// after connecting. When `false`, connecting only verifies availability
+/// (C-ECHO / probe) and the user is prompted to search for a patient.
+fn default_query_on_connect() -> bool {
+    true
+}
+
 // ---------------------------------------------------------------------------
 // DICOMWeb connection
 // ---------------------------------------------------------------------------
@@ -296,6 +303,10 @@ pub struct DicomWebConfig {
     /// JWT token sent as `Authorization: Bearer <token>` on every HTTP request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_token: Option<String>,
+    /// Query the archive immediately after connecting. When `false`, connecting
+    /// only checks availability and prompts the user to search.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
 }
 
 impl DicomWebConfig {
@@ -304,6 +315,7 @@ impl DicomWebConfig {
             name: None,
             address: address.into(),
             jwt_token: None,
+            query_on_connect: default_query_on_connect(),
         }
     }
 }
@@ -334,6 +346,10 @@ pub struct FhirConfig {
     pub address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_token: Option<String>,
+    /// Query the archive immediately after connecting. When `false`, connecting
+    /// only checks availability and prompts the user to search.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
 }
 
 impl FhirConfig {
@@ -342,6 +358,7 @@ impl FhirConfig {
             name: None,
             address: address.into(),
             jwt_token: None,
+            query_on_connect: default_query_on_connect(),
         }
     }
 }
@@ -364,6 +381,10 @@ pub struct FileSystemConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub address: String,
+    /// Scan the folder immediately after connecting. When `false`, connecting
+    /// only checks the folder is reachable and prompts the user to search.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
 }
 
 impl FileSystemConfig {
@@ -371,6 +392,7 @@ impl FileSystemConfig {
         Self {
             name: None,
             address: address.into(),
+            query_on_connect: default_query_on_connect(),
         }
     }
 }
@@ -414,6 +436,12 @@ pub struct DimseConfig {
     pub use_tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
+
+    // --- Behaviour ---
+    /// Query the archive immediately after connecting. When `false`, connecting
+    /// issues a C-ECHO and prompts the user to search for a patient.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
 
     // --- Expert settings ---
     pub calling_ae_title: String,
@@ -460,6 +488,7 @@ impl Default for DimseConfig {
             jwt_token: None,
             use_tls: false,
             tls_server_name: None,
+            query_on_connect: default_query_on_connect(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,
@@ -508,6 +537,16 @@ impl Connection {
             Connection::DicomWeb(c) => c.name(),
             Connection::Fhir(c) => c.name(),
             Connection::FileSystem(c) => c.name(),
+        }
+    }
+
+    /// Whether the archive should be queried immediately after connecting.
+    pub fn query_on_connect(&self) -> bool {
+        match self {
+            Connection::Dimse(c) => c.query_on_connect,
+            Connection::DicomWeb(c) => c.query_on_connect,
+            Connection::Fhir(c) => c.query_on_connect,
+            Connection::FileSystem(c) => c.query_on_connect,
         }
     }
 
@@ -692,10 +731,18 @@ pub struct AppSettings {
     /// SpecificCharacterSet (0008,0005). Defaults to ISO_IR 192 (UTF-8).
     #[serde(default)]
     pub cfind_charset: CFindCharacterSet,
+    /// Maximum time (seconds) to wait for a top-level patient/study query before
+    /// it is cancelled. Applies to every backend. `0` disables the timeout.
+    #[serde(default = "default_query_timeout_secs")]
+    pub query_timeout_secs: u64,
 }
 
 fn default_show_bone_surface() -> bool {
     true
+}
+
+fn default_query_timeout_secs() -> u64 {
+    10
 }
 
 impl Default for AppSettings {
@@ -710,6 +757,7 @@ impl Default for AppSettings {
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
+            query_timeout_secs: default_query_timeout_secs(),
         }
     }
 }

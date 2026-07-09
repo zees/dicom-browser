@@ -109,6 +109,18 @@ pub struct DicomBrowserApp {
     loading_patients: bool,
     // Filesystem scan progress: (processed files, total files, parsed files)
     patients_load_progress: Option<(usize, usize, usize)>,
+    // Maximum seconds a top-level query may run before it is cancelled
+    // (0 = no timeout). Mirrors AppSettings::query_timeout_secs.
+    query_timeout_secs: u64,
+    // Bumped on each top-level query; a result whose generation no longer
+    // matches is discarded (superseded or timed out).
+    query_generation: u64,
+    // When the in-flight top-level query should be abandoned (if a timeout is set).
+    query_deadline: Option<std::time::Instant>,
+    // Cancellation handle for the in-flight top-level query.
+    query_cancel: Option<crate::backend::QueryCancel>,
+    // Message shown in the empty browser tree (timeout / connect-without-query).
+    browse_hint: crate::app::types::BrowseHint,
 
     // Status bar message
     status: String,
@@ -248,6 +260,11 @@ impl DicomBrowserApp {
             pending_done: std::collections::HashSet::new(),
             loading_patients: false,
             patients_load_progress: None,
+            query_timeout_secs: AppSettings::load_or_default().query_timeout_secs,
+            query_generation: 0,
+            query_deadline: None,
+            query_cancel: None,
+            browse_hint: crate::app::types::BrowseHint::None,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {

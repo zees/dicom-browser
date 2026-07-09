@@ -26,8 +26,8 @@ use super::dicomweb::{
     http::{build_http_client, https_mismatch_hint, reqwest_error_chain},
 };
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
+    Study, StudyQuery,
 };
 use crate::config::{DicomWebConfig, FhirConfig};
 
@@ -71,6 +71,17 @@ impl FhirBackend {
     /// Issue a GET against the FHIR base URL with the supplied suffix and
     /// query params, returning the parsed JSON body.
     fn get_json(&self, suffix: &str, params: &[(String, String)]) -> Result<Value, BackendError> {
+        self.get_json_timed(suffix, params, None)
+    }
+
+    /// [`Self::get_json`] with an optional per-request timeout override (used to
+    /// bound the top-level query to the "Query Time-Out" deadline).
+    fn get_json_timed(
+        &self,
+        suffix: &str,
+        params: &[(String, String)],
+        timeout: Option<Duration>,
+    ) -> Result<Value, BackendError> {
         let url = self.endpoint(suffix);
         let mut request_url = reqwest::Url::parse(&url)
             .map_err(|e| BackendError(format!("Invalid FHIR URL {url}: {e}")))?;
@@ -81,10 +92,14 @@ impl FhirBackend {
             }
         }
         debug!("FHIR GET {request_url}");
-        let resp = self
+        let mut request = self
             .client
             .get(request_url.clone())
-            .header("Accept", "application/fhir+json")
+            .header("Accept", "application/fhir+json");
+        if let Some(t) = timeout {
+            request = request.timeout(t);
+        }
+        let resp = request
             .send()
             .map_err(|e| {
                 error!("FHIR request failed for {request_url}: {e}");
@@ -111,11 +126,17 @@ impl FhirBackend {
 
     /// Issue a GET against an absolute URL, returning the parsed JSON body.
     fn get_json_url(&self, url: &str) -> Result<Value, BackendError> {
+        self.get_json_url_timed(url, None)
+    }
+
+    /// [`Self::get_json_url`] with an optional per-request timeout override.
+    fn get_json_url_timed(&self, url: &str, timeout: Option<Duration>) -> Result<Value, BackendError> {
         debug!("FHIR GET {url}");
-        let resp = self
-            .client
-            .get(url)
-            .header("Accept", "application/fhir+json")
+        let mut request = self.client.get(url).header("Accept", "application/fhir+json");
+        if let Some(t) = timeout {
+            request = request.timeout(t);
+        }
+        let resp = request
             .send()
             .map_err(|e| {
                 BackendError(format!(
@@ -348,6 +369,7 @@ impl FhirBackend {
             name: None,
             address: url,
             jwt_token: self.jwt_token.clone(),
+            query_on_connect: true,
         }))
     }
 
@@ -448,6 +470,15 @@ impl DicomBackend for FhirBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        self.query_studies_cancellable(query, &QueryCancel::none(), &mut |_, _, _| {})
+    }
+
+    fn query_studies_cancellable(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+        _on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
         debug!("FHIR query_studies: {}", self.base_url);
         if query.study_description.is_some() {
             // No standard FHIR search parameter for StudyDescription; skip it
@@ -530,7 +561,8 @@ impl DicomBackend for FhirBackend {
         };
 
         if query_terms.is_empty() {
-            let bundle = self.get_json("ImagingStudy", &common_params)?;
+            cancel.check()?;
+            let bundle = self.get_json_timed("ImagingStudy", &common_params, cancel.remaining())?;
             process_bundle(
                 bundle,
                 &mut studies_collected,
@@ -540,9 +572,10 @@ impl DicomBackend for FhirBackend {
             );
         } else {
             for (k, v) in query_terms {
+                cancel.check()?;
                 let mut params = common_params.clone();
                 params.push((k, v));
-                let bundle = self.get_json("ImagingStudy", &params)?;
+                let bundle = self.get_json_timed("ImagingStudy", &params, cancel.remaining())?;
                 process_bundle(
                     bundle,
                     &mut studies_collected,
@@ -568,12 +601,13 @@ impl DicomBackend for FhirBackend {
                 .into_iter()
                 .collect();
             for reference in unique_refs {
+                cancel.check()?;
                 let url = if reference.starts_with("http://") || reference.starts_with("https://") {
                     reference.clone()
                 } else {
                     self.endpoint(&reference)
                 };
-                match self.get_json_url(&url) {
+                match self.get_json_url_timed(&url, cancel.remaining()) {
                     Ok(patient) => {
                         let id = patient
                             .get("id")

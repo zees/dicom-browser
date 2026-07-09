@@ -15,7 +15,8 @@ use log::{debug, error, info, trace, warn};
 use super::delete::{DeleteCapable, DeleteReport, DeleteScope, DeleteTarget};
 use super::references::{InstanceReference, ReferenceQueryable};
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, StudyQuery,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
+    StudyQuery,
 };
 use crate::config::FileSystemConfig;
 use db::{
@@ -109,6 +110,7 @@ impl FilesystemBackend {
     fn scan_and_sync(
         &self,
         conn: &rusqlite::Connection,
+        cancel: &QueryCancel,
         on_progress: &mut dyn FnMut(FsScanProgress),
     ) -> Result<Vec<InstanceRecord>, BackendError> {
         info!("FS scan_and_sync: root={:?}", self.root_path);
@@ -123,12 +125,17 @@ impl FilesystemBackend {
 
         // Collect all files on disk: normalized path → mtime
         let mut disk_files: HashMap<String, i64> = HashMap::new();
-        for entry in WalkDir::new(&self.root_path)
+        for (i, entry) in WalkDir::new(&self.root_path)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
+            .enumerate()
         {
+            // Check for a query timeout every so often during enumeration.
+            if i % 256 == 0 {
+                cancel.check()?;
+            }
             let path = entry.path();
             let path_str = normalize_path_sep(path.to_string_lossy().into_owned());
             let mtime = file_mtime(path).unwrap_or(0);
@@ -189,6 +196,9 @@ impl FilesystemBackend {
         // Parse and cache new or modified files (non-DICOM files return None and are skipped)
         let mut parsed = 0usize;
         for (idx, path_str) in to_process.iter().enumerate() {
+            if idx % 64 == 0 {
+                cancel.check()?;
+            }
             let path = std::path::Path::new(path_str);
             let mtime = disk_files[path_str];
             match parse_and_cache(conn, path, path_str, mtime) {
@@ -251,7 +261,7 @@ impl DicomBackend for FilesystemBackend {
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
         debug!("FS query_studies: root={:?}", self.root_path);
         self.with_db_connection(|conn| {
-            let records = self.scan_and_sync(conn, &mut |_| {})?;
+            let records = self.scan_and_sync(conn, &QueryCancel::none(), &mut |_| {})?;
             debug!("FS query_studies: {} records after scan", records.len());
 
             let filtered: Vec<InstanceRecord> = records
@@ -280,9 +290,18 @@ impl DicomBackend for FilesystemBackend {
         query: &StudyQuery,
         on_progress: &mut dyn FnMut(usize, usize, usize),
     ) -> Result<Vec<Patient>, BackendError> {
+        self.query_studies_cancellable(query, &QueryCancel::none(), on_progress)
+    }
+
+    fn query_studies_cancellable(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+        on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
         debug!("FS query_studies_with_progress: root={:?}", self.root_path);
         self.with_db_connection(|conn| {
-            let records = self.scan_and_sync(conn, &mut |p| {
+            let records = self.scan_and_sync(conn, cancel, &mut |p| {
                 on_progress(p.processed, p.total, p.parsed);
             })?;
             debug!(
@@ -797,6 +816,7 @@ mod delete_tests {
             FileSystemConfig {
                 name: None,
                 address: root.to_owned(),
+                query_on_connect: true,
             },
             db.to_owned(),
         )
