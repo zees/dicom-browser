@@ -854,6 +854,24 @@ impl DicomBackend for FhirBackend {
         )
     }
 
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+        stop_tag: dicom_core::Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        let backend = self.dicomweb_for_study(study_instance_uid)?;
+        backend.get_instance_object_until(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+            stop_tag,
+        )
+    }
+
     fn get_series_objects(
         &self,
         study_instance_uid: &str,

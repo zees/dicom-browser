@@ -467,6 +467,27 @@ impl DicomBackend for DicomwebBackend {
             .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
     }
 
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        _sop_class_uid: &str,
+        stop_tag: dicom_core::Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        // WADO-RS retrieves the whole instance, so the network transfer is not reduced;
+        // parsing only up to `stop_tag` still avoids decoding and allocating the heavy
+        // trailing payload (e.g. RT Dose pixel data) into the in-memory object.
+        debug!("WADO-RS get_instance_until: sop={sop_instance_uid} stop={stop_tag}");
+        let bytes =
+            self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
+        OpenFileOptions::new()
+            .read_preamble(ReadPreamble::Auto)
+            .read_until(stop_tag)
+            .from_reader(std::io::Cursor::new(bytes))
+            .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+    }
+
     fn get_series_objects(
         &self,
         study_instance_uid: &str,

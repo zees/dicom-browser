@@ -406,6 +406,36 @@ pub trait DicomBackend: Send + Sync {
             .map_err(|e| BackendError(e.to_string()))
     }
 
+    /// Retrieve a single SOP instance parsed only up to `stop_tag` (exclusive).
+    ///
+    /// This is a lightweight variant of [`get_instance_object`](Self::get_instance_object)
+    /// for callers that only need header-level attributes and reference sequences and
+    /// want to avoid materialising heavy trailing payloads (RT Dose pixel data, RT
+    /// Structure Set contour sequences, image pixel data). `stop_tag` follows
+    /// `dicom-object`'s `read_until` semantics: reading ends at the first root-dataset
+    /// element whose tag is `>= stop_tag`, and that element is excluded.
+    ///
+    /// The default implementation ignores `stop_tag` and reads the full object, which
+    /// is correct for backends that cannot bound the read (e.g. DIMSE C-GET, which
+    /// always transfers the whole instance). Backends that read from a seekable/local
+    /// source (filesystem) or already hold the bytes (DICOMweb) override this to skip
+    /// parsing the trailing payload.
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+        _stop_tag: dicom_core::Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        self.get_instance_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )
+    }
+
     /// Retrieve all instances in a series as parsed DICOM objects.
     /// The default implementation calls `get_instance_object` per instance.
     /// Backends with series-level retrieval (DIMSE) override `get_series_objects` directly.

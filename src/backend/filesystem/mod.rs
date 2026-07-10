@@ -511,6 +511,37 @@ impl DicomBackend for FilesystemBackend {
         })
     }
 
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+        stop_tag: dicom_core::Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        // Resolve the on-disk path exactly as the full read does, then parse only up
+        // to `stop_tag`. Reading from local disk we can genuinely stop early and never
+        // touch the trailing payload (e.g. RT Dose pixel data), so this is where the
+        // partial read pays off the most. Try Part-10 (Auto) first and fall back to a
+        // preamble-less dataset, mirroring the filesystem indexer's `open_until`.
+        let path = self.get_instance(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        OpenFileOptions::new()
+            .read_until(stop_tag)
+            .open_file(&path)
+            .or_else(|_| {
+                OpenFileOptions::new()
+                    .read_preamble(ReadPreamble::Never)
+                    .read_until(stop_tag)
+                    .open_file(&path)
+            })
+            .map_err(|e| BackendError(e.to_string()))
+    }
+
     fn get_series_objects(
         &self,
         study_instance_uid: &str,
