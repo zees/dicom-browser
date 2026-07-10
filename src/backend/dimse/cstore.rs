@@ -68,7 +68,9 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
 
         let msg_id = 1u16;
-        let chunk_size = (self.config.max_pdu_length as usize)
+        // Chunk by the peer's negotiated max PDU length (minus PDV overhead),
+        // not our own config value — the two sides need not match.
+        let chunk_size = (assoc.acceptor_max_pdu_length() as usize)
             .saturating_sub(6)
             .max(512);
         debug!(
@@ -152,8 +154,10 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("C-STORE: re-encode dataset: {e}")))?;
 
         let msg_id = 1u16;
-        let chunk_size = (self.config.max_pdu_length as usize)
-            .saturating_sub(32)
+        // Chunk by the peer's negotiated max PDU length (minus PDV overhead),
+        // not our own config value — the two sides need not match.
+        let chunk_size = (assoc.acceptor_max_pdu_length() as usize)
+            .saturating_sub(6)
             .max(512);
         debug!(
             "C-STORE (object) dataset encoded: {} bytes, chunk_size={chunk_size}",

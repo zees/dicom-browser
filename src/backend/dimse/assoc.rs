@@ -19,6 +19,14 @@ impl DimseClientAssociation {
         }
     }
 
+    /// Maximum PDU length the peer declared it can receive (A-ASSOCIATE-AC).
+    pub(super) fn acceptor_max_pdu_length(&self) -> u32 {
+        match self {
+            DimseClientAssociation::Plain(a) => a.acceptor_max_pdu_length(),
+            DimseClientAssociation::Tls(a) => a.acceptor_max_pdu_length(),
+        }
+    }
+
     pub(super) fn send(&mut self, pdu: &Pdu) -> Result<(), String> {
         match self {
             DimseClientAssociation::Plain(a) => a.send(pdu).map_err(|e| e.to_string()),

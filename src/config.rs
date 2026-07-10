@@ -492,7 +492,7 @@ impl Default for DimseConfig {
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,
-            max_pdu_length: 65_536,
+            max_pdu_length: 262_144,
             transfer_pdu_length: 0,
             max_associations: Self::default_max_associations(),
         }

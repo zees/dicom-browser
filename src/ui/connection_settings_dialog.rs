@@ -233,7 +233,7 @@ impl EntryEditBuffer {
                 calling_ae_title: self.calling_ae_title.trim().to_owned(),
                 connection_timeout_secs: self.connection_timeout_secs.trim().parse().unwrap_or(10),
                 response_timeout_secs: self.response_timeout_secs.trim().parse().unwrap_or(0),
-                max_pdu_length: self.max_pdu_length.trim().parse().unwrap_or(65_536),
+                max_pdu_length: self.max_pdu_length.trim().parse().unwrap_or(262_144),
                 transfer_pdu_length: self.transfer_pdu_length.trim().parse().unwrap_or(0),
                 max_associations: self.max_associations.trim().parse().unwrap_or(10),
             }),
