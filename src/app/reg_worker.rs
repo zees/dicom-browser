@@ -62,6 +62,7 @@ struct RegInstanceResult {
     image_position: Option<[f32; 3]>,
     image_orientation: Option<[f32; 6]>,
     modality: Option<String>,
+    frame_of_reference_uid: Option<String>,
 }
 
 /// Parsed item from the DICOM Registration Sequence.
@@ -362,12 +363,22 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
         .filter(|s| !s.is_empty());
 
+    // FrameOfReferenceUID (0020,0052) — needed to place this series in a
+    // registration graph relative to other image sets.
+    let frame_of_reference_uid = obj
+        .element_opt(Tag(0x0020, 0x0052))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty());
+
     Ok(RegInstanceResult {
         frames,
         spacing_mm: Some((dz, row_spacing, col_spacing)),
         image_position,
         image_orientation,
         modality,
+        frame_of_reference_uid,
     })
 }
 
@@ -470,6 +481,43 @@ fn build_reg_volume_spatial(
     })?;
 
     Ok((volume, iop))
+}
+
+// ---------------------------------------------------------------------------
+// Shared image-set volume builder (reused by the KOS multi-image viewer)
+// ---------------------------------------------------------------------------
+
+/// A fully-built image series volume plus the metadata needed to place it in a
+/// registration graph and display it.
+pub(super) struct SeriesVolume {
+    pub volume: ImageVolume,
+    pub iop: [f32; 6],
+    pub frame_of_reference_uid: Option<String>,
+    pub wc: f64,
+    pub ww: f64,
+}
+
+/// Fetch, spatially sort, and build an [`ImageVolume`] for one image series,
+/// capturing its Frame of Reference UID and an auto window/level. Shares the
+/// same decode + spatial-sort path as the registration secondary series.
+pub(super) fn build_series_volume(
+    backend: Arc<dyn DicomBackend>,
+    study_uid: &str,
+    series_uid: &str,
+) -> Result<SeriesVolume, String> {
+    let instances = decode_reg_series(backend, study_uid, series_uid)?;
+    let frame_of_reference_uid = instances
+        .iter()
+        .find_map(|r| r.frame_of_reference_uid.clone());
+    let (volume, iop) = build_reg_volume_spatial("image set", instances)?;
+    let (wc, ww) = auto_window_from_volume(&volume);
+    Ok(SeriesVolume {
+        volume,
+        iop,
+        frame_of_reference_uid,
+        wc,
+        ww,
+    })
 }
 
 // ---------------------------------------------------------------------------

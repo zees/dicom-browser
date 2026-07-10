@@ -810,6 +810,12 @@ pub fn is_structured_report(modality: &str) -> bool {
     matches!(modality.to_uppercase().as_str(), "SR" | "KO")
 }
 
+/// Key Object Selection Document (modality "KO"). A subset of the structured
+/// report family that curates references to other SOP instances.
+pub fn is_kos(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("KO")
+}
+
 /// Returns true for modalities that produce spatial image data
 /// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
 pub fn is_image_modality(modality: &str) -> bool {

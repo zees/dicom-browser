@@ -221,6 +221,14 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         error: String,
     },
+    /// Alternate background image sets for a KOS composite tab. The native
+    /// (overlay-frame) volume is index 0 (the current `self.volume`); these are
+    /// the other referenced image sets the user can swap in via the base-image
+    /// selector. Each carries the transform placing it under the fixed overlays.
+    BaseImageSetsReady {
+        tab_idx: usize,
+        sets:    Vec<BaseImageSetMsg>,
+    },
     /// Intermediate status message while loading.
     RegViewerStatus {
         tab_idx: usize,
@@ -260,6 +268,23 @@ pub(super) enum TaskResult {
         deleted: usize,
         failed: usize,
     },
+}
+
+/// One alternate background image set for a KOS composite tab, carried from the
+/// worker to the viewer. The volume is displayed by reslicing it onto the fixed
+/// reference grid through `to_ref_inv`.
+pub struct BaseImageSetMsg {
+    /// Short label for the selector, e.g. `"MR (208 img)"`.
+    pub label: String,
+    pub volume: ImageVolume,
+    pub iop: [f32; 6],
+    /// Reference-patient → this-set-patient transform (per-pixel lookup, row-major).
+    pub to_ref_inv: [[f32; 4]; 4],
+    pub wc: f64,
+    pub ww: f64,
+    /// False when no registration path relates this set to the overlay frame; the
+    /// selector shows it greyed out.
+    pub placeable: bool,
 }
 
 /// Message shown in the (otherwise empty) browser tree to explain why no

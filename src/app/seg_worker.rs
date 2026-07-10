@@ -179,7 +179,8 @@ fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_idx: usize, erro
 
 /// One segment decoded off a single SEG instance, in patient-space geometry
 /// (not yet shifted to the MPR-local origin).
-struct ParsedSegment {
+#[derive(Clone)]
+pub(super) struct ParsedSegment {
     label: String,
     color: Color32,
     /// Grid origin (centre of voxel (0,0,0)) in patient mm.
@@ -193,9 +194,9 @@ struct ParsedSegment {
 
 /// A candidate source image set the SEG derives from.
 #[derive(Clone, PartialEq, Debug)]
-struct SourceRef {
+pub(super) struct SourceRef {
     study_uid: String,
-    series_uid: String,
+    pub(super) series_uid: String,
     /// True when the referenced instances are image storage (CT/MR/PT/…) rather
     /// than RT objects — the series we actually want as the background volume.
     image_like: bool,
@@ -204,14 +205,14 @@ struct SourceRef {
     count: usize,
 }
 
-struct ParsedSegInstance {
-    segments: Vec<ParsedSegment>,
-    source_series_uids: Vec<SourceRef>,
+pub(super) struct ParsedSegInstance {
+    pub(super) segments: Vec<ParsedSegment>,
+    pub(super) source_series_uids: Vec<SourceRef>,
 }
 
 // ── SEG instance parsing ─────────────────────────────────────────────────────────
 
-fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegInstance, String> {
+pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegInstance, String> {
     let rows = int_at(obj, TAG_ROWS).ok_or("missing Rows")? as usize;
     let cols = int_at(obj, TAG_COLS).ok_or("missing Columns")? as usize;
     let nframes = int_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1) as usize;
@@ -501,7 +502,7 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
 
 /// True for standard image storage SOP classes (CT/MR/PT/…), false for RT
 /// objects (RTSTRUCT/RTPLAN/RTDOSE), SEG, SR, etc.
-fn is_image_sop_class(uid: &str) -> bool {
+pub(super) fn is_image_sop_class(uid: &str) -> bool {
     const NON_IMAGE: [&str; 6] = [
         "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set
         "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan
@@ -520,7 +521,7 @@ fn is_image_sop_class(uid: &str) -> bool {
 /// a decodable gray volume, plus that volume's origin (patient mm) and the
 /// source images' window (center, width) if present.
 type SourceVolume = ([f32; 3], ImageVolume, Option<(f64, f64)>);
-fn load_source_volume(
+pub(super) fn load_source_volume(
     backend: &Arc<dyn DicomBackend>,
     seg_study_uid: &str,
     source_series: &[SourceRef],
@@ -572,7 +573,7 @@ fn load_source_volume(
 /// bounding boxes in patient mm, used when the source image set cannot be
 /// resolved. Provides the MPR coordinate frame and slice extent so the user can
 /// still scroll to the segments.
-fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume {
+pub(super) fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume {
     use ndarray::Array3;
     const MAX_SYNTH_VOXELS: usize = 8_000_000;
 
@@ -633,7 +634,10 @@ fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume {
 
 // ── Materialization to MPR-local structures ──────────────────────────────────────
 
-fn materialize_segments(parsed: Vec<ParsedSegment>, volume_origin: [f32; 3]) -> Vec<Structure3D> {
+pub(super) fn materialize_segments(
+    parsed: Vec<ParsedSegment>,
+    volume_origin: [f32; 3],
+) -> Vec<Structure3D> {
     parsed
         .into_iter()
         .map(|seg| {

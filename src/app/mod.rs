@@ -12,6 +12,8 @@ mod delete_worker;
 mod diff;
 mod dose_worker;
 mod extract_data_worker;
+mod for_graph;
+mod kos_worker;
 mod local_files;
 mod navigation;
 mod recent_dialog;

@@ -41,11 +41,11 @@ const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
 const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
 #[derive(Clone)]
-struct ReferencedImage {
-    sop_instance_uid: String,
-    sop_class_uid: String,
-    study_instance_uid: String,
-    series_instance_uid: String,
+pub(super) struct ReferencedImage {
+    pub(super) sop_instance_uid: String,
+    pub(super) sop_class_uid: String,
+    pub(super) study_instance_uid: String,
+    pub(super) series_instance_uid: String,
 }
 
 struct ParsedContour {
@@ -54,7 +54,7 @@ struct ParsedContour {
     points_patient_mm: Vec<[f32; 3]>,
 }
 
-struct ParsedStructure {
+pub(super) struct ParsedStructure {
     name: String,
     interpreted_type: String,
     color: Color32,
@@ -62,10 +62,10 @@ struct ParsedStructure {
     contours: Vec<ParsedContour>,
 }
 
-struct ParsedRtStruct {
-    referenced_images: Vec<ReferencedImage>,
-    structures: Vec<ParsedStructure>,
-    ss_label: String,
+pub(super) struct ParsedRtStruct {
+    pub(super) referenced_images: Vec<ReferencedImage>,
+    pub(super) structures: Vec<ParsedStructure>,
+    pub(super) ss_label: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,7 +106,64 @@ pub(super) fn load_rtstruct_into_mpr(
         return;
     }
 
-    let total_instances = parsed.referenced_images.len();
+    let Some(decoded) = decode_reference_images(
+        &backend,
+        &parsed.referenced_images,
+        &rtstruct_study_uid,
+        tab_idx,
+        &tx,
+        &ctx,
+    ) else {
+        return;
+    };
+
+    let structures = materialize_structures(
+        parsed.structures,
+        &decoded.ref_image_geometry,
+        decoded.origin_mm,
+    );
+
+    let _ = tx.send(TaskResult::Structures3DReady {
+        tab_idx,
+        structures,
+        label: parsed.ss_label,
+    });
+    let _ = tx.send(TaskResult::SeriesViewerTotal {
+        tab_idx,
+        total: decoded.total_frames,
+    });
+    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    ctx.request_repaint();
+}
+
+/// Per-SOP sampling geometry plus the derived volume origin, produced by
+/// [`decode_reference_images`].
+pub(super) struct DecodedRefImages {
+    pub ref_image_geometry: HashMap<String, SamplingGeometry>,
+    pub origin_mm: [f32; 3],
+    pub total_frames: usize,
+    /// FrameOfReferenceUID (0020,0052) of the decoded images, if present. Used to
+    /// place other image sets relative to this one in a registration graph.
+    pub frame_of_reference_uid: Option<String>,
+}
+
+/// Retrieve and decode a set of referenced image instances, streaming their
+/// frames to the given MPR tab (via `SeriesViewerFrame` and the accompanying
+/// WL / spacing / IOP / modality / native-ref / progress messages) and
+/// collecting the per-SOP [`SamplingGeometry`] and the volume origin.
+///
+/// Shared by the RTSTRUCT viewer and the KOS composite viewer. Sends a
+/// `SeriesViewerError` and returns `None` on a fatal error (a missing referenced
+/// series UID, a retrieval/decoding failure, or no decodable frames at all).
+pub(super) fn decode_reference_images(
+    backend: &Arc<dyn DicomBackend>,
+    referenced_images: &[ReferencedImage],
+    fallback_study_uid: &str,
+    tab_idx: usize,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) -> Option<DecodedRefImages> {
+    let total_instances = referenced_images.len();
     let mut total_frames = 0usize;
     let mut retrieved = 0usize;
     let mut wl_sent = false;
@@ -117,11 +174,12 @@ pub(super) fn load_rtstruct_into_mpr(
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
+    let mut frame_of_reference_uid: Option<String> = None;
 
     #[allow(clippy::explicit_counter_loop)]
-    for (fallback_order, img_ref) in parsed.referenced_images.iter().enumerate() {
+    for (fallback_order, img_ref) in referenced_images.iter().enumerate() {
         let study_uid = if img_ref.study_instance_uid.is_empty() {
-            rtstruct_study_uid.as_str()
+            fallback_study_uid
         } else {
             img_ref.study_instance_uid.as_str()
         };
@@ -135,7 +193,7 @@ pub(super) fn load_rtstruct_into_mpr(
                 ),
             });
             ctx.request_repaint();
-            return;
+            return None;
         }
 
         let img_obj = match backend.get_instance_object(
@@ -154,9 +212,18 @@ pub(super) fn load_rtstruct_into_mpr(
                     ),
                 });
                 ctx.request_repaint();
-                return;
+                return None;
             }
         };
+
+        if frame_of_reference_uid.is_none() {
+            frame_of_reference_uid = img_obj
+                .element_opt(Tag(0x0020, 0x0052))
+                .ok()
+                .flatten()
+                .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty());
+        }
 
         let decoded = match decode_instance(img_obj) {
             Ok(d) => d,
@@ -169,7 +236,7 @@ pub(super) fn load_rtstruct_into_mpr(
                     ),
                 });
                 ctx.request_repaint();
-                return;
+                return None;
             }
         };
 
@@ -257,31 +324,22 @@ pub(super) fn load_rtstruct_into_mpr(
             error: "Referenced image set contains no decodable frames.".to_owned(),
         });
         ctx.request_repaint();
-        return;
+        return None;
     }
 
-    let origin_mm = choose_origin_mm(
-        &parsed.referenced_images,
-        &ref_image_positions,
-        iop_for_origin,
-    )
-    .unwrap_or([0.0, 0.0, 0.0]);
-    let structures = materialize_structures(parsed.structures, &ref_image_geometry, origin_mm);
+    let origin_mm =
+        choose_origin_mm(referenced_images, &ref_image_positions, iop_for_origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
 
-    let _ = tx.send(TaskResult::Structures3DReady {
-        tab_idx,
-        structures,
-        label: parsed.ss_label,
-    });
-    let _ = tx.send(TaskResult::SeriesViewerTotal {
-        tab_idx,
-        total: total_frames,
-    });
-    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
-    ctx.request_repaint();
+    Some(DecodedRefImages {
+        ref_image_geometry,
+        origin_mm,
+        total_frames,
+        frame_of_reference_uid,
+    })
 }
 
-fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
+pub(super) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     let referenced_images = parse_referenced_images(obj);
     let sampling_geometry = parse_sampling_geometry(obj);
     let roi_name_map = parse_roi_name_map(obj);
@@ -714,7 +772,7 @@ fn slice_normal_from_iop(iop: [f32; 6]) -> [f32; 3] {
     ]
 }
 
-fn materialize_structures(
+pub(super) fn materialize_structures(
     parsed: Vec<ParsedStructure>,
     image_geometry_by_sop: &HashMap<String, SamplingGeometry>,
     origin_mm: [f32; 3],
