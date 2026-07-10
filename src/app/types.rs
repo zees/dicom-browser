@@ -28,7 +28,18 @@ pub(super) enum TaskResult {
     },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
+        /// Generation of the top-level query this result belongs to. A result
+        /// whose generation no longer matches the app's is stale (superseded or
+        /// timed out) and is discarded.
+        query_gen: u64,
         result: Result<Vec<Patient>, BackendError>,
+    },
+    /// Result of a "connect without querying" availability probe (C-ECHO / HTTP
+    /// probe / folder check). Carries the query generation so a stale probe is
+    /// ignored.
+    AvailabilityChecked {
+        query_gen: u64,
+        result: Result<String, String>,
     },
     SeriesStreamItem {
         pi: usize,
@@ -274,6 +285,19 @@ pub struct BaseImageSetMsg {
     /// False when no registration path relates this set to the overlay frame; the
     /// selector shows it greyed out.
     pub placeable: bool,
+}
+
+/// Message shown in the (otherwise empty) browser tree to explain why no
+/// patients are listed. Both non-error states ask the user to search.
+#[derive(Clone, PartialEq)]
+pub(super) enum BrowseHint {
+    /// Normal browsing — show the tree (or nothing) as usual.
+    None,
+    /// Connected without querying (per-connection "Query on Connect" is off);
+    /// the archive responded to the availability probe.
+    Available(String),
+    /// The last top-level query exceeded the configured "Query Time-Out".
+    TimedOut(u64),
 }
 
 #[derive(Clone)]

@@ -8,7 +8,7 @@ use crate::backend::fhir::FhirBackend;
 use crate::backend::filesystem::FilesystemBackend;
 use crate::backend::references::ReferenceQueryable;
 use crate::backend::{
-    DicomBackend, LoadState, NavigationTarget, StudyQuery, looks_like_address_input,
+    DicomBackend, LoadState, NavigationTarget, QueryCancel, StudyQuery, looks_like_address_input,
     resolve_address,
 };
 use crate::config::{self, Config, Connection};
@@ -18,8 +18,8 @@ use crate::ui::tree_view::{TreeSelection, TreeViewState};
 use super::DicomBrowserApp;
 use super::recent_items::RecentItemKind;
 use super::types::{
-    DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent, TaskResult,
-    ViewerTab,
+    BrowseHint, DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
+    TaskResult, ViewerTab,
 };
 
 impl DicomBrowserApp {
@@ -58,6 +58,10 @@ impl DicomBrowserApp {
         self.reference_backend = None;
         self.delete_backend = None;
         self.instance_refs.clear();
+        // Capture the connection (for a possible availability probe) and its
+        // "Query on Connect" preference before the value is moved into the backend.
+        let connection_for_probe = resolved.connection.clone();
+        let query_on_connect = resolved.connection.query_on_connect();
         let recent_kind = match &resolved.connection {
             Connection::Dimse(_) | Connection::DicomWeb(_) | Connection::Fhir(_) => {
                 RecentItemKind::ServerAddress
@@ -129,8 +133,45 @@ impl DicomBrowserApp {
         }
 
         if self.backend.is_some() {
-            self.refresh_from_backend();
+            // A new connection supersedes any query/echo still in flight, so the
+            // in-flight guard in refresh_from_backend must not block it.
+            self.loading_patients = false;
+            // Query immediately when the connection is configured to, when the
+            // user supplied a search term, or when a deep-link target must be
+            // resolved. Otherwise only verify the archive is reachable and ask
+            // the user to search.
+            let has_search = self.address_bar.search_value().is_some();
+            if query_on_connect || has_search || self.pending_navigation.is_some() {
+                self.refresh_from_backend();
+            } else {
+                self.verify_availability_without_query(connection_for_probe);
+            }
         }
+    }
+
+    /// Connect-without-querying: verify the archive is reachable (C-ECHO for
+    /// DIMSE, an HTTP probe for DICOMweb/FHIR, a folder check for the filesystem)
+    /// and prompt the user to search instead of listing every patient.
+    pub(super) fn verify_availability_without_query(&mut self, connection: Connection) {
+        self.patients = Vec::new();
+        self.tree_state = TreeViewState::from_patients(&self.patients);
+        self.selection = TreeSelection::default();
+        self.patients_load_progress = None;
+        self.query_deadline = None;
+        self.query_cancel = None;
+        self.browse_hint = BrowseHint::None;
+        self.query_generation += 1;
+        let query_gen = self.query_generation;
+        // Reuse the loading flag purely to drive per-frame repaints so the probe
+        // result is drained promptly; it is cleared when the result arrives.
+        self.loading_patients = true;
+        self.status = "Checking archive availability…".to_owned();
+
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::backend::echo_connection(&connection);
+            let _ = tx.send(TaskResult::AvailabilityChecked { query_gen, result });
+        });
     }
 
     pub(super) fn persist_address_history(&self) {
@@ -160,6 +201,14 @@ impl DicomBrowserApp {
         self.selection = TreeSelection::default();
         self.loading_patients = true;
         self.patients_load_progress = None;
+        self.browse_hint = BrowseHint::None;
+        self.query_generation += 1;
+        let query_gen = self.query_generation;
+        // A fresh cancellation handle bounds this query to the configured
+        // timeout; the UI watchdog also uses `query_deadline` to show the hint.
+        let cancel = QueryCancel::with_timeout(self.query_timeout_secs);
+        self.query_deadline = cancel.deadline();
+        self.query_cancel = Some(cancel.clone());
         let search_value = self.address_bar.search_value().map(|v| {
             if v.starts_with('*') && v.ends_with('*') {
                 v
@@ -184,14 +233,14 @@ impl DicomBrowserApp {
             };
             let tx_progress = tx.clone();
             let result =
-                backend.query_studies_with_progress(&query, &mut |processed, total, parsed| {
+                backend.query_studies_cancellable(&query, &cancel, &mut |processed, total, parsed| {
                     let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
                         processed,
                         total,
                         parsed,
                     });
                 });
-            let _ = tx.send(TaskResult::PatientsLoaded { result });
+            let _ = tx.send(TaskResult::PatientsLoaded { query_gen, result });
         });
     }
 

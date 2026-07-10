@@ -14,9 +14,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, SendRsCapable,
-    SendRsResult, SendRsScope, Series, Study, StudyQuery, is_image_modality, is_rtdose, is_rtplan,
-    is_rtstruct, parse_send_result,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
+    SendRsCapable, SendRsResult, SendRsScope, Series, Study, StudyQuery, is_image_modality,
+    is_rtdose, is_rtplan, is_rtstruct, parse_send_result,
 };
 use crate::config::DicomWebConfig;
 use http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
@@ -89,6 +89,17 @@ impl DicomwebBackend {
         suffix: &str,
         params: &[(String, String)],
     ) -> Result<Vec<Value>, BackendError> {
+        self.send_json_query_timed(suffix, params, None)
+    }
+
+    /// [`Self::send_json_query`] with an optional per-request timeout override
+    /// (used to bound the top-level query to the "Query Time-Out" deadline).
+    fn send_json_query_timed(
+        &self,
+        suffix: &str,
+        params: &[(String, String)],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Vec<Value>, BackendError> {
         let url = self.endpoint(suffix);
         let mut request_url = reqwest::Url::parse(&url)
             .map_err(|e| BackendError(format!("Invalid DICOMweb URL {url}: {e}")))?;
@@ -99,7 +110,11 @@ impl DicomwebBackend {
             }
         }
         debug!("QIDO-RS GET {request_url}");
-        let resp = self.client.get(request_url.clone()).send().map_err(|e| {
+        let mut request = self.client.get(request_url.clone());
+        if let Some(t) = timeout {
+            request = request.timeout(t);
+        }
+        let resp = request.send().map_err(|e| {
             error!("QIDO-RS request failed for {request_url}: {e}");
             BackendError(format!(
                 "DICOMweb request failed for {url}: {e}{}",
@@ -122,6 +137,125 @@ impl DicomwebBackend {
         })?;
         debug!("QIDO-RS {request_url} → {} results", results.len());
         Ok(results)
+    }
+
+    /// Shared QIDO-RS study query for both the plain and cancellable entry
+    /// points. Each request is bounded to `cancel.remaining()` and the cancel
+    /// flag is checked before every call so the query aborts at the deadline.
+    fn query_studies_impl(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+    ) -> Result<Vec<Patient>, BackendError> {
+        debug!("QIDO-RS query_studies: {}", self.base_url);
+        let mut common_params: Vec<(String, String)> = Vec::new();
+        if let Some(v) = query.date_range() {
+            common_params.push(("StudyDate".to_owned(), v));
+        }
+        if let Some(v) = &query.modality {
+            common_params.push(("ModalitiesInStudy".to_owned(), v.clone()));
+        }
+        if let Some(v) = &query.accession_number {
+            common_params.push(("AccessionNumber".to_owned(), v.clone()));
+        }
+        if let Some(v) = &query.study_description {
+            common_params.push(("StudyDescription".to_owned(), v.clone()));
+        }
+
+        let name_term = query
+            .patient_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let id_term = query
+            .patient_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        // Some servers do not support combining PatientName and PatientID as
+        // an AND query for broad searches, so run them as separate calls.
+        let query_terms: Vec<(String, String)> = match (name_term, id_term) {
+            (Some(name), Some(id)) => vec![
+                ("PatientName".to_owned(), name),
+                ("PatientID".to_owned(), id),
+            ],
+            (Some(term), None) => vec![
+                ("PatientName".to_owned(), term.clone()),
+                ("PatientID".to_owned(), term),
+            ],
+            (None, Some(id)) => vec![("PatientID".to_owned(), id)],
+            (None, None) => Vec::new(),
+        };
+
+        let mut datasets: Vec<Value> = Vec::new();
+        let mut seen_study_uids: HashSet<String> = HashSet::new();
+
+        if query_terms.is_empty() {
+            cancel.check()?;
+            datasets = self.send_json_query_timed("studies", &common_params, cancel.remaining())?;
+        } else {
+            for (key, value) in query_terms {
+                cancel.check()?;
+                let mut params = common_params.clone();
+                params.push((key, value));
+
+                for ds in self.send_json_query_timed("studies", &params, cancel.remaining())? {
+                    let study_uid = get_tag_str(&ds, "0020000D");
+                    if study_uid.is_empty() || seen_study_uids.insert(study_uid) {
+                        datasets.push(ds);
+                    }
+                }
+            }
+        }
+
+        let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
+
+        for ds in datasets {
+            let patient_id = get_tag_str(&ds, "00100020");
+            let patient_name = get_tag_str(&ds, "00100010");
+            let birth_date = get_tag_str(&ds, "00100030");
+            let sex = get_tag_str(&ds, "00100040");
+
+            let study = Study {
+                study_instance_uid: get_tag_str(&ds, "0020000D"),
+                study_date: get_tag_str(&ds, "00080020"),
+                study_description: get_tag_str(&ds, "00081030"),
+                accession_number: get_tag_str(&ds, "00080050"),
+                series: Vec::new(),
+                attributes: collect_attributes(&ds),
+                load_state: LoadState::NotLoaded,
+            };
+
+            let key = if patient_id.is_empty() {
+                patient_name.clone()
+            } else {
+                patient_id.clone()
+            };
+
+            grouped
+                .entry(key)
+                .and_modify(|p| p.studies.push(study.clone()))
+                .or_insert_with(|| Patient {
+                    patient_id: patient_id.clone(),
+                    patient_name: patient_name.clone(),
+                    birth_date: birth_date.clone(),
+                    sex: sex.clone(),
+                    studies: vec![study],
+                    attributes: vec![
+                        DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
+                        DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
+                        DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
+                        DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
+                    ],
+                });
+        }
+
+        let patients: Vec<Patient> = grouped.into_values().collect();
+        info!("QIDO-RS query_studies: {} patient(s) found", patients.len());
+        Ok(patients)
     }
 }
 
@@ -202,113 +336,16 @@ impl DicomBackend for DicomwebBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        debug!("QIDO-RS query_studies: {}", self.base_url);
-        let mut common_params: Vec<(String, String)> = Vec::new();
-        if let Some(v) = query.date_range() {
-            common_params.push(("StudyDate".to_owned(), v));
-        }
-        if let Some(v) = &query.modality {
-            common_params.push(("ModalitiesInStudy".to_owned(), v.clone()));
-        }
-        if let Some(v) = &query.accession_number {
-            common_params.push(("AccessionNumber".to_owned(), v.clone()));
-        }
-        if let Some(v) = &query.study_description {
-            common_params.push(("StudyDescription".to_owned(), v.clone()));
-        }
+        self.query_studies_impl(query, &QueryCancel::none())
+    }
 
-        let name_term = query
-            .patient_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let id_term = query
-            .patient_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        // Some servers do not support combining PatientName and PatientID as
-        // an AND query for broad searches, so run them as separate calls.
-        let query_terms: Vec<(String, String)> = match (name_term, id_term) {
-            (Some(name), Some(id)) => vec![
-                ("PatientName".to_owned(), name),
-                ("PatientID".to_owned(), id),
-            ],
-            (Some(term), None) => vec![
-                ("PatientName".to_owned(), term.clone()),
-                ("PatientID".to_owned(), term),
-            ],
-            (None, Some(id)) => vec![("PatientID".to_owned(), id)],
-            (None, None) => Vec::new(),
-        };
-
-        let mut datasets: Vec<Value> = Vec::new();
-        let mut seen_study_uids: HashSet<String> = HashSet::new();
-
-        if query_terms.is_empty() {
-            datasets = self.send_json_query("studies", &common_params)?;
-        } else {
-            for (key, value) in query_terms {
-                let mut params = common_params.clone();
-                params.push((key, value));
-
-                for ds in self.send_json_query("studies", &params)? {
-                    let study_uid = get_tag_str(&ds, "0020000D");
-                    if study_uid.is_empty() || seen_study_uids.insert(study_uid) {
-                        datasets.push(ds);
-                    }
-                }
-            }
-        }
-
-        let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
-
-        for ds in datasets {
-            let patient_id = get_tag_str(&ds, "00100020");
-            let patient_name = get_tag_str(&ds, "00100010");
-            let birth_date = get_tag_str(&ds, "00100030");
-            let sex = get_tag_str(&ds, "00100040");
-
-            let study = Study {
-                study_instance_uid: get_tag_str(&ds, "0020000D"),
-                study_date: get_tag_str(&ds, "00080020"),
-                study_description: get_tag_str(&ds, "00081030"),
-                accession_number: get_tag_str(&ds, "00080050"),
-                series: Vec::new(),
-                attributes: collect_attributes(&ds),
-                load_state: LoadState::NotLoaded,
-            };
-
-            let key = if patient_id.is_empty() {
-                patient_name.clone()
-            } else {
-                patient_id.clone()
-            };
-
-            grouped
-                .entry(key)
-                .and_modify(|p| p.studies.push(study.clone()))
-                .or_insert_with(|| Patient {
-                    patient_id: patient_id.clone(),
-                    patient_name: patient_name.clone(),
-                    birth_date: birth_date.clone(),
-                    sex: sex.clone(),
-                    studies: vec![study],
-                    attributes: vec![
-                        DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
-                        DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
-                        DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
-                        DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
-                    ],
-                });
-        }
-
-        let patients: Vec<Patient> = grouped.into_values().collect();
-        info!("QIDO-RS query_studies: {} patient(s) found", patients.len());
-        Ok(patients)
+    fn query_studies_cancellable(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+        _on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
+        self.query_studies_impl(query, cancel)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
@@ -426,6 +463,27 @@ impl DicomBackend for DicomwebBackend {
             self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
         OpenFileOptions::new()
             .read_preamble(ReadPreamble::Auto)
+            .from_reader(std::io::Cursor::new(bytes))
+            .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+    }
+
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        _sop_class_uid: &str,
+        stop_tag: dicom_core::Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        // WADO-RS retrieves the whole instance, so the network transfer is not reduced;
+        // parsing only up to `stop_tag` still avoids decoding and allocating the heavy
+        // trailing payload (e.g. RT Dose pixel data) into the in-memory object.
+        debug!("WADO-RS get_instance_until: sop={sop_instance_uid} stop={stop_tag}");
+        let bytes =
+            self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
+        OpenFileOptions::new()
+            .read_preamble(ReadPreamble::Auto)
+            .read_until(stop_tag)
             .from_reader(std::io::Cursor::new(bytes))
             .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
     }

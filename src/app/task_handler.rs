@@ -7,7 +7,7 @@ use crate::ui::mpr_viewer::{BaseImageSet, LoadedInstanceRef};
 
 use super::DicomBrowserApp;
 use super::series_worker::decode_series_frames;
-use super::types::{TabContent, TaskResult};
+use super::types::{BrowseHint, TabContent, TaskResult};
 
 fn patient_sort_key(value: &str) -> String {
     value.trim().to_lowercase()
@@ -17,6 +17,35 @@ impl DicomBrowserApp {
     /// Drain the background task channel, release buffered frames, and finalize
     /// completed series/MPR tabs.  Call once per frame at the start of `ui()`.
     pub(super) fn process_background_results(&mut self, ui: &mut egui::Ui) {
+        // ── Top-level query time-out watchdog ─────────────────────────────────
+        // Cancel a top-level query that has run past its deadline and show the
+        // "search for a specific patient" hint. The backend also self-aborts at
+        // roughly the same instant; bumping the generation discards its result.
+        if self.loading_patients
+            && let Some(deadline) = self.query_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            if let Some(cancel) = self.query_cancel.take() {
+                cancel.cancel();
+            }
+            self.loading_patients = false;
+            self.patients_load_progress = None;
+            self.query_deadline = None;
+            self.query_generation += 1;
+            self.browse_hint = BrowseHint::TimedOut(self.query_timeout_secs);
+            self.status = format!(
+                "Query timed out after {}s — search for a specific patient name or ID",
+                self.query_timeout_secs
+            );
+        }
+        // While a query or availability probe is in flight, keep frames coming so
+        // the deadline is checked and results are drained even when the tree
+        // spinner is not on screen (e.g. the browser panel is hidden).
+        if self.loading_patients {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+
         // ── Drain task results ────────────────────────────────────────────────
         const MAX_TASK_RESULTS_PER_FRAME: usize = 32;
         let mut processed = 0usize;
@@ -39,6 +68,9 @@ impl DicomBrowserApp {
                     total,
                     parsed,
                 } => {
+                    if !self.loading_patients {
+                        continue; // late progress from a cancelled/timed-out scan
+                    }
                     self.patients_load_progress = Some((processed, total, parsed));
                     if total > 0 {
                         self.status = format!(
@@ -46,9 +78,16 @@ impl DicomBrowserApp {
                         );
                     }
                 }
-                TaskResult::PatientsLoaded { result } => {
+                TaskResult::PatientsLoaded { query_gen, result } => {
+                    if query_gen != self.query_generation {
+                        // Superseded or already timed out — discard.
+                        continue;
+                    }
                     self.loading_patients = false;
                     self.patients_load_progress = None;
+                    self.query_deadline = None;
+                    self.query_cancel = None;
+                    self.browse_hint = BrowseHint::None;
                     match result {
                         Ok(mut patients) => {
                             patients.sort_by(|left, right| {
@@ -76,6 +115,26 @@ impl DicomBrowserApp {
                                 self.status = format!("Error: {e}");
                             }
                             self.pending_navigation = None;
+                        }
+                    }
+                }
+                TaskResult::AvailabilityChecked { query_gen, result } => {
+                    if query_gen != self.query_generation {
+                        continue; // superseded by a newer connect/query
+                    }
+                    self.loading_patients = false;
+                    self.patients_load_progress = None;
+                    match result {
+                        Ok(msg) => {
+                            self.browse_hint = BrowseHint::Available(msg);
+                            self.status =
+                                format!("Connected (not queried): {}", self.address_bar.current);
+                        }
+                        Err(e) => {
+                            self.browse_hint = BrowseHint::None;
+                            if !self.try_open_tls_prompt_for_current_error(&e) {
+                                self.status = format!("Connection check failed: {e}");
+                            }
                         }
                     }
                 }

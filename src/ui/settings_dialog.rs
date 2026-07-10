@@ -33,6 +33,9 @@ pub struct SettingsDialog {
     disable_splash: bool,
     tab_bar_position: TabBarPosition,
     cfind_charset: CFindCharacterSet,
+    /// Last valid parsed value; `query_timeout_text` is the editable buffer.
+    query_timeout_secs: u64,
+    query_timeout_text: String,
 }
 
 impl Default for SettingsDialog {
@@ -56,6 +59,8 @@ impl Default for SettingsDialog {
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
+            query_timeout_secs: 10,
+            query_timeout_text: "10".to_owned(),
         }
     }
 }
@@ -71,6 +76,8 @@ impl SettingsDialog {
         self.iso_smoothing = s.iso_smoothing;
         self.show_bone_surface = s.show_bone_surface;
         self.cfind_charset = s.cfind_charset;
+        self.query_timeout_secs = s.query_timeout_secs;
+        self.query_timeout_text = s.query_timeout_secs.to_string();
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.image_interpolation_changed = false;
@@ -229,6 +236,19 @@ impl SettingsDialog {
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
+                ui.label("Query time-out (s):");
+                let before = self.query_timeout_text.clone();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.query_timeout_text).desired_width(60.0),
+                );
+                if self.query_timeout_text != before {
+                    if let Ok(v) = self.query_timeout_text.trim().parse::<u64>() {
+                        self.query_timeout_secs = v;
+                    }
+                    self.dirty = true;
+                }
+                ui.end_row();
+
                 ui.label("C-FIND character set:");
                 let before = self.cfind_charset;
                 ComboBox::from_id_salt("cfind_charset_combo")
@@ -253,8 +273,18 @@ impl SettingsDialog {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Declared via SpecificCharacterSet (0008,0005) in DIMSE C-FIND queries so \
-                 non-ASCII search terms (e.g. patient name) are interpreted correctly. \
+                "A query that runs longer than the time-out is cancelled on any backend, and \
+                 you are asked to search for a specific patient name or ID. Use 0 to disable \
+                 the time-out.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Character set is declared via SpecificCharacterSet (0008,0005) in DIMSE C-FIND \
+                 queries so non-ASCII search terms (e.g. patient name) are interpreted correctly. \
                  Choose \"Do not send\" for older archives that reject the attribute.",
             )
             .small()
@@ -416,5 +446,9 @@ impl SettingsDialog {
 
     pub fn applied_cfind_charset(&self) -> CFindCharacterSet {
         self.cfind_charset
+    }
+
+    pub fn applied_query_timeout_secs(&self) -> u64 {
+        self.query_timeout_secs
     }
 }

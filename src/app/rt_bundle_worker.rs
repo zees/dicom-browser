@@ -29,6 +29,32 @@ const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
 const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
 const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const TAG_PLAN_OVERVIEW_SEQ: Tag = Tag(0x300C, 0x0116); // RTDOSE Plan Overview Sequence
+
+// ---------------------------------------------------------------------------
+// Partial-read stop tags
+// ---------------------------------------------------------------------------
+//
+// Discovery only needs a handful of header-level attributes and reference sequences
+// from each instance, never the trailing payload. These stop tags are passed to
+// `DicomBackend::get_instance_object_until`, whose `read_until` semantics stop at the
+// first root element with tag `>= stop_tag` and exclude it. Each stop tag is chosen to
+// include everything read below while skipping the heavy payload that follows.
+
+/// RTSTRUCT: read through Structure Set ROI Sequence (3006,0020, used for the ROI
+/// count) and Referenced Frame of Reference Sequence (3006,0010, the referenced
+/// images), stopping before ROI Contour Sequence (3006,0039) — the large contour data.
+const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0039);
+
+/// RTPLAN: read through Referenced Structure Set Sequence (300C,0060). This also
+/// covers Beam Sequence (300A,00B0), needed for the beam count. RT Plans carry no
+/// bulk pixel payload, so the modest extra depth is acceptable.
+const TAG_STOP_RTPLAN: Tag = Tag(0x300C, 0x0061);
+
+/// RTDOSE: read through Plan Overview Sequence (300C,0116) — the farthest reference
+/// sequence we consult, which may nest a Referenced Structure Set Sequence — stopping
+/// well before Pixel Data (7FE0,0010).
+const TAG_STOP_RTDOSE: Tag = Tag(0x300C, 0x0117);
 
 // ---------------------------------------------------------------------------
 // Internal lookup table
@@ -77,6 +103,43 @@ fn first_ref_sop_uid(obj: &DefaultDicomObject, seq_tag: Tag) -> Option<String> {
             _ => None,
         })?;
     if uid.is_empty() { None } else { Some(uid) }
+}
+
+/// Extract the referenced RT Structure Set UID nested inside the Plan Overview
+/// Sequence (300C,0116): each item may carry a Referenced Structure Set Sequence
+/// (300C,0060) whose first item holds the Referenced SOP Instance UID (0008,1155).
+///
+/// Newer composite RT Dose objects place the structure-set link here instead of (or
+/// in addition to) the top-level Referenced Structure Set Sequence, so this is used
+/// as a fallback when the top-level reference is absent. Returns the first non-empty
+/// UID found across the Plan Overview items.
+fn plan_overview_ref_rtstruct_uid(obj: &DefaultDicomObject) -> Option<String> {
+    let elem = obj.element(TAG_PLAN_OVERVIEW_SEQ).ok()?;
+    let DicomValue::Sequence(po_seq) = elem.value() else {
+        return None;
+    };
+    for po_item in po_seq.items() {
+        let Ok(ss_elem) = po_item.element(TAG_REF_STRUCT_SET_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(ss_seq) = ss_elem.value() else {
+            continue;
+        };
+        for ss_item in ss_seq.items() {
+            let uid = ss_item
+                .element(TAG_REF_SOP_INSTANCE_UID)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if !uid.is_empty() {
+                return Some(uid);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -138,7 +201,13 @@ fn fetch_rtstruct(
     lookup: &RtInstanceLookup,
 ) -> Option<RtStructInfo> {
     let (study_uid, series_uid, sop_class_uid, _) = lookup.get(sop_uid)?;
-    match backend.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
+    match backend.get_instance_object_until(
+        study_uid,
+        series_uid,
+        sop_uid,
+        sop_class_uid,
+        TAG_STOP_RTSTRUCT,
+    ) {
         Ok(obj) => {
             let ss_label = prim_str(&obj, TAG_STRUCT_SET_LABEL);
             let ss_date = prim_str(&obj, TAG_STRUCT_SET_DATE);
@@ -156,7 +225,7 @@ fn fetch_rtstruct(
             })
         }
         Err(e) => {
-            error!("[rt_bundle_worker] get_instance_object RTSTRUCT {sop_uid} failed: {e}");
+            error!("[rt_bundle_worker] get_instance_object_until RTSTRUCT {sop_uid} failed: {e}");
             None
         }
     }
@@ -234,7 +303,13 @@ pub(super) fn run_rt_bundle_worker(
         let Some((study_uid, series_uid, sop_class_uid, _)) = lookup.get(sop_uid) else {
             continue;
         };
-        match backend.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
+        match backend.get_instance_object_until(
+            study_uid,
+            series_uid,
+            sop_uid,
+            sop_class_uid,
+            TAG_STOP_RTPLAN,
+        ) {
             Ok(obj) => {
                 let plan_label = prim_str(&obj, TAG_RT_PLAN_LABEL);
                 let plan_name = prim_str(&obj, TAG_RT_PLAN_NAME);
@@ -256,7 +331,7 @@ pub(super) fn run_rt_bundle_worker(
                 });
             }
             Err(e) => {
-                error!("[rt_bundle_worker] get_instance_object RTPLAN {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] get_instance_object_until RTPLAN {sop_uid} failed: {e}");
             }
         }
     }
@@ -359,13 +434,23 @@ pub(super) fn run_rt_bundle_worker(
         let Some((study_uid, series_uid, sop_class_uid, _)) = lookup.get(sop_uid) else {
             continue;
         };
-        match backend.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
+        match backend.get_instance_object_until(
+            study_uid,
+            series_uid,
+            sop_uid,
+            sop_class_uid,
+            TAG_STOP_RTDOSE,
+        ) {
             Ok(obj) => {
                 let dose_comment = prim_str(&obj, TAG_DOSE_COMMENT);
                 let dose_type = prim_str(&obj, TAG_DOSE_TYPE);
                 let dose_summation_type = prim_str(&obj, TAG_DOSE_SUMMATION_TYPE);
                 let referenced_plan_uid = first_ref_sop_uid(&obj, TAG_REF_RT_PLAN_SEQ);
-                let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ);
+                // Prefer the top-level Referenced Structure Set Sequence; fall back to a
+                // structure-set reference nested in the Plan Overview Sequence (newer
+                // composite doses carry the link there).
+                let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ)
+                    .or_else(|| plan_overview_ref_rtstruct_uid(&obj));
 
                 let dose = RtDoseInfo {
                     sop_uid: sop_uid.clone(),
@@ -444,11 +529,72 @@ pub(super) fn run_rt_bundle_worker(
                 }
             }
             Err(e) => {
-                error!("[rt_bundle_worker] get_instance_object RTDOSE {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] get_instance_object_until RTDOSE {sop_uid} failed: {e}");
             }
         }
     }
 
     let _ = tx.send(TaskResult::RtBundlesPhase2 { bundles });
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::value::DataSetSequence;
+    use dicom_core::{DataElement, VR};
+    use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    fn ref_ss_item(inst_uid: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_SOP_INSTANCE_UID,
+            VR::UI,
+            inst_uid,
+        )])
+    }
+
+    /// Wrap a root `InMemDicomObject` in the minimal file meta needed for a
+    /// `DefaultDicomObject`.
+    fn with_meta(inner: InMemDicomObject) -> DefaultDicomObject {
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.2") // RT Dose
+            .media_storage_sop_instance_uid("1.0.dose")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        inner.with_exact_meta(meta)
+    }
+
+    /// A Plan Overview Sequence item carrying a nested Referenced Structure Set
+    /// Sequence yields its Referenced SOP Instance UID.
+    #[test]
+    fn plan_overview_yields_nested_rtstruct_uid() {
+        let po_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_STRUCT_SET_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![ref_ss_item("1.2.3.rtstruct")])),
+        )]);
+        let root = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_PLAN_OVERVIEW_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![po_item])),
+        )]);
+        let obj = with_meta(root);
+
+        assert_eq!(
+            plan_overview_ref_rtstruct_uid(&obj).as_deref(),
+            Some("1.2.3.rtstruct")
+        );
+    }
+
+    /// No Plan Overview Sequence (or no nested reference) yields `None`.
+    #[test]
+    fn plan_overview_absent_yields_none() {
+        let obj = with_meta(InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_DOSE_TYPE,
+            VR::CS,
+            "PHYSICAL",
+        )]));
+        assert_eq!(plan_overview_ref_rtstruct_uid(&obj), None);
+    }
 }

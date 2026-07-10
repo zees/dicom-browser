@@ -56,6 +56,7 @@ pub(super) const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
 // Reference sequences (RT chain)
 const TAG_REF_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
 const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002); // RTDOSE → RTPLAN
+const TAG_PLAN_OVERVIEW_SEQ: Tag = Tag(0x300C, 0x0116); // RTDOSE Plan Overview Sequence (may nest a struct-set ref)
 const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 // RTSTRUCT → image references (nested 4 levels deep)
@@ -390,6 +391,57 @@ fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<Re
     result
 }
 
+/// Extract references nested inside an RT Dose's Plan Overview Sequence (300C,0116).
+///
+/// Each Plan Overview item may carry a Referenced Structure Set Sequence (300C,0060)
+/// and/or a Referenced Image Sequence (0008,1140), each holding Referenced SOP
+/// Class/Instance UID pairs. Newer composite doses place the structure-set link here
+/// instead of (or in addition to) the top-level Referenced Structure Set Sequence.
+/// Study/series UIDs are not carried at this level and are left empty; results are
+/// deduplicated by referenced SOP Instance UID.
+fn extract_plan_overview_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTuple> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result: Vec<RefTuple> = Vec::new();
+
+    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
+        item.element(tag)
+            .ok()
+            .and_then(|e| match e.value() {
+                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    let Ok(po_elem) = obj.element(TAG_PLAN_OVERVIEW_SEQ) else {
+        return result;
+    };
+    let DicomValue::Sequence(po_seq) = po_elem.value() else {
+        return result;
+    };
+
+    for po_item in po_seq.items() {
+        for nested_tag in &[TAG_REF_STRUCTURE_SET_SEQ, TAG_REF_IMAGE_SEQ] {
+            let Ok(nested_elem) = po_item.element(*nested_tag) else {
+                continue;
+            };
+            let DicomValue::Sequence(nested_seq) = nested_elem.value() else {
+                continue;
+            };
+            for ref_item in nested_seq.items() {
+                let sop_uid = prim_str(ref_item, TAG_REF_SOP_INSTANCE_UID);
+                if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                    continue;
+                }
+                let class_uid = prim_str(ref_item, TAG_REF_SOP_CLASS_UID);
+                result.push((sop_uid, class_uid, String::new(), String::new()));
+            }
+        }
+    }
+    result
+}
+
 /// Extract RTIMAGE references from an RTPLAN via BeamSequence (300A,00B0).
 /// Study/series UIDs are not available in these sequences and are left empty.
 fn extract_rtplan_image_refs(
@@ -651,14 +703,20 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
     // RT Plan only: read through TreatmentSite (3010,0077), the farthest field we index.
     // RT Plan files do not carry large contour payloads so the extra read depth is acceptable.
     //
-    // RT Dose / RT Image: read through ReferencedStructureSetSequence (300C,0060), which is the
-    // farthest top-level reference sequence they carry (RT Dose also has ReferencedRTPlanSequence
-    // (300C,0002); RT Image has ReferencedRTPlanSequence). These sit past the default stop tag, so
-    // without extending the read depth their references are silently dropped. This stays before the
-    // pixel data (7FE0,0010), so the heavy payload is still skipped.
+    // RT Image: read through ReferencedStructureSetSequence (300C,0060), the farthest top-level
+    // reference sequence it carries (RT Image also has ReferencedRTPlanSequence (300C,0002)).
+    //
+    // RT Dose: read through PlanOverviewSequence (300C,0116). Besides the top-level
+    // ReferencedRTPlanSequence (300C,0002) and ReferencedStructureSetSequence (300C,0060), newer
+    // composite doses nest a ReferencedStructureSetSequence inside PlanOverviewSequence; without
+    // reaching it those references are silently dropped.
+    //
+    // All of these sit past the default stop tag but before the pixel data (7FE0,0010), so the
+    // heavy payload is still skipped.
     const TAG_STOP_DEFAULT: Tag = Tag(0x3006, 0x0011); // just past (3006,0010)
     const TAG_STOP_RTPLAN: Tag = Tag(0x3010, 0x0078); // just past TreatmentSite (3010,0077)
     const TAG_STOP_RTREF: Tag = Tag(0x300C, 0x0061); // just past ReferencedStructureSetSequence (300C,0060)
+    const TAG_STOP_RTDOSE: Tag = Tag(0x300C, 0x0117); // just past PlanOverviewSequence (300C,0116)
 
     // Read once to the default depth. Modality (0008,0060) sits far before TAG_STOP_DEFAULT,
     // so this single read already tells us the modality — and for every modality except
@@ -671,7 +729,9 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
     let modality = get_str(&obj, TAG_MODALITY);
     let deeper_stop = if is_rtplan(&modality) {
         Some(TAG_STOP_RTPLAN)
-    } else if is_rtdose(&modality) || is_rtimage(&modality) {
+    } else if is_rtdose(&modality) {
+        Some(TAG_STOP_RTDOSE)
+    } else if is_rtimage(&modality) {
         Some(TAG_STOP_RTREF)
     } else {
         None
@@ -766,6 +826,11 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
             "(0008,1140)".into(),
             "ReferencedImageSequence".into(),
             extract_common_instance_refs(&obj),
+        ));
+        references.push((
+            "(300C,0116)".into(),
+            "PlanOverviewSequence".into(),
+            extract_plan_overview_refs(&obj),
         ));
     }
     if is_rtimage(&record.modality) {
@@ -1124,5 +1189,36 @@ mod ko_ref_tests {
             uids.contains(&"1.22.composite"),
             "COMPOSITE ref missing: {uids:?}"
         );
+    }
+
+    #[test]
+    fn plan_overview_nested_struct_set_ref_extracted() {
+        // Plan Overview Sequence (300C,0116) → item → Referenced Structure Set
+        // Sequence (300C,0060) → item → Referenced SOP Instance UID.
+        let ss_seq = DataSetSequence::from(vec![ref_sop_item(
+            "1.2.840.10008.5.1.4.1.1.481.3",
+            "1.22.rtstruct",
+        )]);
+        let po_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_STRUCTURE_SET_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(ss_seq),
+        )]);
+        let root = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_PLAN_OVERVIEW_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![po_item])),
+        )]);
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.2") // RT Dose
+            .media_storage_sop_instance_uid("1.0.dose")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        let obj = root.with_exact_meta(meta);
+
+        let refs = extract_plan_overview_refs(&obj);
+        let uids: Vec<&str> = refs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(uids, vec!["1.22.rtstruct"]);
     }
 }
