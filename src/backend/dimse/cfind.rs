@@ -7,6 +7,7 @@ use super::pdu::{
     build_cfind_rq, collect_data_pdus, decode_dataset, encode_dataset, parse_status,
     split_command_data,
 };
+use crate::backend::QueryCancel;
 use dicom_object::InMemDicomObject;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{error, warn};
@@ -19,8 +20,21 @@ impl DimseBackend {
         sop_class_uid: &str,
         identifier: InMemDicomObject,
     ) -> Result<Vec<InMemDicomObject>, BackendError> {
+        self.do_cfind_cancellable(sop_class_uid, identifier, &QueryCancel::none())
+    }
+
+    /// Cancellable [`Self::do_cfind`]: bounds the query by the timeout carried in
+    /// `cancel` and aborts the association when it fires.
+    pub(super) fn do_cfind_cancellable(
+        &self,
+        sop_class_uid: &str,
+        identifier: InMemDicomObject,
+        cancel: &QueryCancel,
+    ) -> Result<Vec<InMemDicomObject>, BackendError> {
         let mut results = Vec::new();
-        self.do_cfind_stream(sop_class_uid, identifier, &mut |obj| results.push(obj))?;
+        self.do_cfind_stream_cancellable(sop_class_uid, identifier, cancel, &mut |obj| {
+            results.push(obj)
+        })?;
         Ok(results)
     }
 
@@ -32,6 +46,28 @@ impl DimseBackend {
         identifier: InMemDicomObject,
         on_dataset: &mut dyn FnMut(InMemDicomObject),
     ) -> Result<(), BackendError> {
+        self.do_cfind_stream_cancellable(sop_class_uid, identifier, &QueryCancel::none(), on_dataset)
+    }
+
+    /// Cancellable [`Self::do_cfind_stream`].
+    ///
+    /// When `cancel` carries a deadline, the association's socket read timeout is
+    /// bounded to the remaining budget (so a hung archive unblocks at the
+    /// deadline) and the receive loop checks the cancel flag before each read
+    /// (so a fast-streaming archive is still cut off once the deadline passes).
+    pub(super) fn do_cfind_stream_cancellable(
+        &self,
+        sop_class_uid: &str,
+        identifier: InMemDicomObject,
+        cancel: &QueryCancel,
+        on_dataset: &mut dyn FnMut(InMemDicomObject),
+    ) -> Result<(), BackendError> {
+        // A deadline bounds the socket read; otherwise keep the configured
+        // response timeout (0 = block indefinitely).
+        let read_timeout_secs = match cancel.remaining() {
+            Some(d) => d.as_secs().max(1),
+            None => self.config.response_timeout_secs,
+        };
         let _permit = self.acquire_assoc_permit();
         let mut assoc = establish_dimse_assoc(
             with_read_timeout(
@@ -39,7 +75,7 @@ impl DimseBackend {
                     .with_abstract_syntax(sop_class_uid)
                     .max_pdu_length(self.config.max_pdu_length)
                     .write_timeout(Duration::from_secs(self.config.connection_timeout_secs)),
-                self.config.response_timeout_secs,
+                read_timeout_secs,
             ),
             &self.config,
             "C-FIND",
@@ -75,6 +111,12 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("Send C-FIND-RQ: {e}")))?;
 
         'recv: loop {
+            // Cut off a fast-streaming archive once the deadline passes (the
+            // socket read timeout only bounds an *idle* connection).
+            if cancel.is_cancelled() {
+                let _ = assoc.abort();
+                return Err(BackendError("Query cancelled (timed out)".to_owned()));
+            }
             match assoc
                 .receive()
                 .map_err(|e| BackendError(format!("Receive: {e}")))?

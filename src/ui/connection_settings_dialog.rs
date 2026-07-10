@@ -98,6 +98,8 @@ struct EntryEditBuffer {
     kind: ConnectionKind,
     name: String,
     address: String,
+    // Query the archive immediately on connect (all kinds).
+    query_on_connect: bool,
     // Authentication
     jwt_token: String,
     // DIMSE — retrieval method
@@ -124,6 +126,7 @@ impl Default for EntryEditBuffer {
             kind: ConnectionKind::Dimse,
             name: String::new(),
             address: String::new(),
+            query_on_connect: defaults.query_on_connect,
             jwt_token: String::new(),
             retrieve_method: RetrieveMethod::default(),
             retrieve_mode: RetrieveMode::default(),
@@ -149,6 +152,7 @@ impl EntryEditBuffer {
         };
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
+        buf.query_on_connect = c.query_on_connect();
         if let Connection::DicomWeb(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
         }
@@ -196,19 +200,24 @@ impl EntryEditBuffer {
                 name,
                 address,
                 jwt_token,
+                query_on_connect: self.query_on_connect,
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
                 name,
                 address,
                 jwt_token,
+                query_on_connect: self.query_on_connect,
             }),
-            ConnectionKind::FileSystem => {
-                Connection::FileSystem(FileSystemConfig { name, address })
-            }
+            ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig {
+                name,
+                address,
+                query_on_connect: self.query_on_connect,
+            }),
             ConnectionKind::Dimse => Connection::Dimse(DimseConfig {
                 name,
                 address,
                 jwt_token,
+                query_on_connect: self.query_on_connect,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
                 move_aet: {
@@ -571,6 +580,17 @@ impl ConnectionSettingsDialog {
                     );
                     ui.end_row();
 
+                    ui.label("Query on connect:");
+                    ui.checkbox(
+                        &mut self.buffer.query_on_connect,
+                        "Query immediately after connecting",
+                    )
+                    .on_hover_text(
+                        "When off, connecting only checks that the archive is reachable and \
+                         prompts you to search for a patient name or ID.",
+                    );
+                    ui.end_row();
+
                     if self.buffer.kind != ConnectionKind::FileSystem {
                         ui.label("JWT token\n(optional):");
                         ui.add(
@@ -762,6 +782,7 @@ impl ConnectionSettingsDialog {
                     let t = self.buffer.jwt_token.trim().to_owned();
                     if t.is_empty() { None } else { Some(t) }
                 },
+                query_on_connect: self.buffer.query_on_connect,
             };
             self.spawn_capabilities(i, cfg);
             self.capabilities_dialog_idx = Some(i);

@@ -18,8 +18,8 @@ use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, Series, Study,
-    StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
+    Study, StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
 use assoc::aet_implied_port;
@@ -139,16 +139,14 @@ impl DimseBackend {
             sem: Arc::clone(&self.assoc_sem),
         }
     }
-}
 
-// ── DicomBackend implementation ──────────────────────────────────────────────
-
-impl DicomBackend for DimseBackend {
-    fn name(&self) -> &str {
-        &self.config.address
-    }
-
-    fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+    /// Shared Study-Root C-FIND body for both the plain and cancellable
+    /// `query_studies` entry points.
+    fn query_studies_impl(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+    ) -> Result<Vec<Patient>, BackendError> {
         let mut elements = vec![
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"),
             DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, ""),
@@ -191,7 +189,7 @@ impl DicomBackend for DimseBackend {
         elements.extend(cfind_charset_element());
 
         let id_obj = InMemDicomObject::from_element_iter(elements);
-        let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
+        let datasets = self.do_cfind_cancellable(STUDY_ROOT_FIND, id_obj, cancel)?;
 
         let mut patients: Vec<Patient> = Vec::new();
         for ds in datasets {
@@ -233,6 +231,27 @@ impl DicomBackend for DimseBackend {
             }
         }
         Ok(patients)
+    }
+}
+
+// ── DicomBackend implementation ──────────────────────────────────────────────
+
+impl DicomBackend for DimseBackend {
+    fn name(&self) -> &str {
+        &self.config.address
+    }
+
+    fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        self.query_studies_impl(query, &QueryCancel::none())
+    }
+
+    fn query_studies_cancellable(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+        _on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
+        self.query_studies_impl(query, cancel)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {

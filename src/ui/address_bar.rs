@@ -126,8 +126,10 @@ impl AddressBar {
                 .show_ui(ui, |ui| {
                     for conn in self.history.clone() {
                         let sel = conn.address() == self.editing;
-                        if ui.selectable_label(sel, conn.display_label()).clicked() {
+                        // Picking a different connection connects to it immediately.
+                        if ui.selectable_label(sel, conn.display_label()).clicked() && !sel {
                             self.editing = conn.address().to_owned();
+                            confirmed = true;
                         }
                     }
                 });
@@ -141,24 +143,16 @@ impl AddressBar {
                 self.settings_dialog.open = true;
             }
 
-            let field_width = ((ui.available_width() - 90.0) / 2.0).max(120.0);
-
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.editing)
-                    .desired_width(field_width)
-                    .hint_text("AET@host:port  |  http://...  |  /path/to/folder"),
+            let search_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(220.0)
+                    .hint_text("Search for Patient Name or ID..."),
             );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 confirmed = true;
             }
 
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(field_width)
-                    .hint_text("Search for Patient Name or ID..."),
-            );
-
-            if ui.button("🔍 Connect").clicked() {
+            if ui.button("🔍 Search").clicked() {
                 confirmed = true;
             }
         });
