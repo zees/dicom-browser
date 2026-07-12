@@ -332,19 +332,6 @@ pub(super) fn composite_dose_overlay(
     let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
     let normal = cross3(col_dir, row_dir);
 
-    // Dose geometry.
-    let d_iop = dose.iop;
-    let d_col_dir = [d_iop[0], d_iop[1], d_iop[2]];
-    let d_row_dir = [d_iop[3], d_iop[4], d_iop[5]];
-    let d_normal = cross3(d_col_dir, d_row_dir);
-    let (d_dz, d_dy, d_dx) = dose.volume.spacing;
-    let d_origin = dose.volume.origin;
-
-    let (d_min, d_max) = dose.display_range;
-    let d_range = (d_max - d_min).max(1e-6);
-    let alpha = dose.alpha;
-    let colormap = dose.colormap;
-
     image
         .pixels
         .par_iter_mut()
@@ -361,69 +348,98 @@ pub(super) fn composite_dose_overlay(
             };
 
             // Primary voxel → patient coordinates.
-            let px = p_origin[0]
-                + xv as f32 * dx * col_dir[0]
-                + yv as f32 * dy * row_dir[0]
-                + zv as f32 * dz * normal[0];
-            let py = p_origin[1]
-                + xv as f32 * dx * col_dir[1]
-                + yv as f32 * dy * row_dir[1]
-                + zv as f32 * dz * normal[1];
-            let pz = p_origin[2]
-                + xv as f32 * dx * col_dir[2]
-                + yv as f32 * dy * row_dir[2]
-                + zv as f32 * dz * normal[2];
+            let patient_mm = [
+                p_origin[0]
+                    + xv as f32 * dx * col_dir[0]
+                    + yv as f32 * dy * row_dir[0]
+                    + zv as f32 * dz * normal[0],
+                p_origin[1]
+                    + xv as f32 * dx * col_dir[1]
+                    + yv as f32 * dy * row_dir[1]
+                    + zv as f32 * dz * normal[1],
+                p_origin[2]
+                    + xv as f32 * dx * col_dir[2]
+                    + yv as f32 * dy * row_dir[2]
+                    + zv as f32 * dz * normal[2],
+            ];
 
-            // Patient coordinates → dose voxel indices.
-            let off = [px - d_origin[0], py - d_origin[1], pz - d_origin[2]];
-            let dc = dot3(off, d_col_dir) / d_dx;
-            let dr = dot3(off, d_row_dir) / d_dy;
-            let dz_f = dot3(off, d_normal) / d_dz;
-
-            // Sample only if within dose grid bounds.
-            // Trilinear needs a 1-voxel margin for its z1/r1/c1 neighbours; nearest does not.
-            let nz = dose.volume.n_slices() as f32;
-            let nr = dose.volume.rows() as f32;
-            let nc = dose.volume.cols() as f32;
-            let margin = match mode {
-                DoseSamplingMode::Trilinear => 1.0,
-                DoseSamplingMode::NearestNeighbor => 0.0,
-            };
-            if dz_f < 0.0
-                || dz_f >= nz - margin
-                || dr < 0.0
-                || dr >= nr - margin
-                || dc < 0.0
-                || dc >= nc - margin
-            {
-                return;
-            }
-
-            let val = match mode {
-                DoseSamplingMode::NearestNeighbor => {
-                    dose_sample_nearest(&dose.volume, dz_f, dr, dc)
-                }
-                DoseSamplingMode::Trilinear => dose_sample_trilinear(&dose.volume, dz_f, dr, dc),
-            };
-
-            // Pixels below the minimum display threshold are transparent.
-            if val < d_min {
-                return;
-            }
-
-            let color = if !dose.dose_stops.is_empty() {
-                interpolate_dose_stop_color(val, &dose.dose_stops, alpha)
-            } else {
-                let t = ((val - d_min) / d_range).clamp(0.0, 1.0);
-                colormap.map(t, alpha)
-            };
-
-            if color.a() == 0 {
-                return;
-            }
-
-            *pixel = blend_dose_pixel(*pixel, color);
+            *pixel = composite_dose_wash_pixel(*pixel, dose, patient_mm, mode);
         });
+}
+
+/// Composite a single dose-wash pixel over `base` for the patient-space point
+/// `patient_mm`. Mirrors the per-pixel math in [`composite_dose_overlay`] but
+/// works for an arbitrary sample point, so callers rendering planes that are not
+/// axis-aligned — e.g. the MLC beam-plane view — can reuse the same dose colour
+/// mapping. Returns `base` unchanged when the point falls outside the dose grid
+/// or below the display threshold.
+pub(super) fn composite_dose_wash_pixel(
+    base: egui::Color32,
+    dose: &DoseOverlayParams,
+    patient_mm: [f32; 3],
+    mode: DoseSamplingMode,
+) -> egui::Color32 {
+    // Dose geometry.
+    let d_iop = dose.iop;
+    let d_col_dir = [d_iop[0], d_iop[1], d_iop[2]];
+    let d_row_dir = [d_iop[3], d_iop[4], d_iop[5]];
+    let d_normal = cross3(d_col_dir, d_row_dir);
+    let (d_dz, d_dy, d_dx) = dose.volume.spacing;
+    let d_origin = dose.volume.origin;
+
+    // Patient coordinates → dose voxel indices.
+    let off = [
+        patient_mm[0] - d_origin[0],
+        patient_mm[1] - d_origin[1],
+        patient_mm[2] - d_origin[2],
+    ];
+    let dc = dot3(off, d_col_dir) / d_dx;
+    let dr = dot3(off, d_row_dir) / d_dy;
+    let dz_f = dot3(off, d_normal) / d_dz;
+
+    // Sample only if within dose grid bounds.
+    // Trilinear needs a 1-voxel margin for its z1/r1/c1 neighbours; nearest does not.
+    let nz = dose.volume.n_slices() as f32;
+    let nr = dose.volume.rows() as f32;
+    let nc = dose.volume.cols() as f32;
+    let margin = match mode {
+        DoseSamplingMode::Trilinear => 1.0,
+        DoseSamplingMode::NearestNeighbor => 0.0,
+    };
+    if dz_f < 0.0
+        || dz_f >= nz - margin
+        || dr < 0.0
+        || dr >= nr - margin
+        || dc < 0.0
+        || dc >= nc - margin
+    {
+        return base;
+    }
+
+    let val = match mode {
+        DoseSamplingMode::NearestNeighbor => dose_sample_nearest(&dose.volume, dz_f, dr, dc),
+        DoseSamplingMode::Trilinear => dose_sample_trilinear(&dose.volume, dz_f, dr, dc),
+    };
+
+    // Pixels below the minimum display threshold are transparent.
+    let (d_min, d_max) = dose.display_range;
+    if val < d_min {
+        return base;
+    }
+    let d_range = (d_max - d_min).max(1e-6);
+
+    let color = if !dose.dose_stops.is_empty() {
+        interpolate_dose_stop_color(val, &dose.dose_stops, dose.alpha)
+    } else {
+        let t = ((val - d_min) / d_range).clamp(0.0, 1.0);
+        dose.colormap.map(t, dose.alpha)
+    };
+
+    if color.a() == 0 {
+        return base;
+    }
+
+    blend_dose_pixel(base, color)
 }
 
 /// Linearly interpolate an RGBA colour from the configured dose-wash stops.

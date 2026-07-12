@@ -169,6 +169,10 @@ pub(super) fn render_bev_image(
 /// (`right_beam` / `up_beam`), without any MIP.  The result is a square image
 /// whose axes align with the non-collimated beam frame so it registers directly
 /// with structure contours drawn the same way in the MLC view.
+///
+/// When `dose` is `Some`, the dose grid is reconstructed in the *same* beam
+/// plane and blended over the CT as a colour wash, matching the dose overlay
+/// shown in the axial/coronal/sagittal views.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_beam_plane_slice(
     vol: &ImageVolume,
@@ -179,7 +183,10 @@ pub(super) fn render_beam_plane_slice(
     ww: f64,
     size_px: usize,
     extent_mm: f32,
+    dose: Option<&super::slice_extraction::DoseOverlayParams>,
 ) -> egui::ColorImage {
+    use super::slice_extraction::{DoseSamplingMode, composite_dose_wash_pixel};
+
     let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
     let projection = compute_bev_projection(
         vol,
@@ -202,12 +209,25 @@ pub(super) fn render_beam_plane_slice(
             let u = (((col as f32 + 0.5) / size_px as f32) * 2.0 - 1.0) * extent_mm;
             let v = (1.0 - ((row as f32 + 0.5) / size_px as f32) * 2.0) * extent_mm;
             let patient_mm = add3(iso, add3(scale3(right, u), scale3(up, v)));
-            let Some((zf, yf, xf)) = patient_to_voxel(primary_iop, vol, patient_mm) else {
-                return egui::Color32::BLACK;
+            // CT background: mid-grey window, black outside the volume.
+            let base = match patient_to_voxel(primary_iop, vol, patient_mm) {
+                Some((zf, yf, xf)) => {
+                    let hu = sample_trilinear(vol, zf, yf, xf) as f64;
+                    let norm = ((hu - lower) / range).clamp(0.0, 1.0) as f32;
+                    egui::Color32::from_gray((norm * 255.0) as u8)
+                }
+                None => egui::Color32::BLACK,
             };
-            let hu = sample_trilinear(vol, zf, yf, xf) as f64;
-            let norm = ((hu - lower) / range).clamp(0.0, 1.0) as f32;
-            egui::Color32::from_gray((norm * 255.0) as u8)
+            // Dose wash reconstructed in the same plane, blended over the CT.
+            match dose {
+                Some(d) => composite_dose_wash_pixel(
+                    base,
+                    d,
+                    patient_mm,
+                    DoseSamplingMode::NearestNeighbor,
+                ),
+                None => base,
+            }
         })
         .collect();
 

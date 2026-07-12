@@ -74,6 +74,10 @@ pub(super) struct BevState {
     pub(super) beam_plane_dirty: bool,
     pub(super) beam_plane_size_px: usize,
     pub(super) beam_plane_extent_mm: f32,
+    /// Signature of the dose overlay baked into `beam_plane_tex`; used to
+    /// re-render the beam-plane slice when the dose wash changes (show/hide,
+    /// alpha, display range, or the underlying dose volume).
+    pub(super) beam_plane_dose_sig: u64,
 }
 
 impl BevState {
@@ -96,6 +100,7 @@ impl BevState {
             beam_plane_dirty: true,
             beam_plane_size_px: 0,
             beam_plane_extent_mm: 0.0,
+            beam_plane_dose_sig: 0,
         }
     }
 
@@ -122,6 +127,7 @@ impl BevState {
         self.beam_plane_dirty = true;
         self.beam_plane_size_px = 0;
         self.beam_plane_extent_mm = 0.0;
+        self.beam_plane_dose_sig = 0;
     }
 }
 
