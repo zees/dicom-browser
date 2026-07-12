@@ -589,12 +589,23 @@ pub fn show_tree(
                         // Auto-query instances for the series of this study, one
                         // at a time in tree order, once the study is fully loaded
                         // (so the final series count is known) and small enough.
+                        //
+                        // Only fetch series whose instance count is not already
+                        // known from the series-level query (NumberOfSeriesRelated-
+                        // Instances, 0020,1209). When the server reports that count
+                        // the tree label uses it directly, so eagerly retrieving the
+                        // instances just to display the count is wasted traffic — on
+                        // a DICOMweb→DIMSE gateway each such query escalates to a
+                        // per-series retrieval. Series without a reported count still
+                        // fall back to an instance query.
                         if !any_series_loading
                             && !auto_query_issued
                             && study.load_state == LoadState::Loaded
                             && series_count <= MAX_AUTO_QUERY_SERIES
-                            && let Some(ri) = (0..series_count)
-                                .find(|&ri| study.series[ri].load_state == LoadState::NotLoaded)
+                            && let Some(ri) = (0..series_count).find(|&ri| {
+                                study.series[ri].load_state == LoadState::NotLoaded
+                                    && study.series[ri].number_of_series_related_instances.is_none()
+                            })
                         {
                             actions.push(TreeAction::LoadInstances(pi, si, ri));
                             auto_query_issued = true;
