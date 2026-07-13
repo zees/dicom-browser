@@ -669,7 +669,7 @@ impl DicomBackend for FilesystemBackend {
 
 impl ReferenceQueryable for FilesystemBackend {
     fn references_from(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
-        self.with_db_connection(|conn| query_references(conn, REFERENCES_FROM_SQL, sop_uid))
+        self.with_db_connection(|conn| query_references(conn, REFERENCES_FROM_SQL, sop_uid, true))
     }
 
     fn references_to(&self, sop_uid: &str) -> Result<Vec<InstanceReference>, BackendError> {
@@ -684,11 +684,13 @@ impl ReferenceQueryable for FilesystemBackend {
                         COALESCE(i.study_instance_uid, ''), \
                         COALESCE(i.series_instance_uid, ''), \
                         r.sequence_tag, r.sequence_name, \
-                        (i.sop_instance_uid IS NOT NULL) \
+                        (i.sop_instance_uid IS NOT NULL), \
+                        COALESCE(i.modality, '') \
                  FROM instance_references r \
                  LEFT JOIN instances i ON i.sop_instance_uid = r.from_sop_instance_uid \
                  WHERE r.to_sop_instance_uid = ?1",
                 sop_uid,
+                false,
             )
         })
     }
@@ -762,7 +764,7 @@ impl DeleteCapable for FilesystemBackend {
                 };
                 targets.push(delete_target_from_record(rec));
 
-                for edge in query_references(conn, REFERENCES_FROM_SQL, &sop)? {
+                for edge in query_references(conn, REFERENCES_FROM_SQL, &sop, true)? {
                     if edge.available && visited.insert(edge.to_sop_instance_uid.clone()) {
                         queue.push_back(edge.to_sop_instance_uid);
                     }

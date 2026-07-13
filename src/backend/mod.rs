@@ -816,6 +816,36 @@ pub fn is_kos(modality: &str) -> bool {
     modality.eq_ignore_ascii_case("KO")
 }
 
+/// Best-effort mapping of a SOP Class UID to a DICOM modality string, used as a
+/// fallback label for referenced instances that are not present in the local
+/// index (so their real Modality attribute is unavailable). Returns an empty
+/// string for unrecognized classes.
+pub fn modality_from_sop_class_uid(sop_class_uid: &str) -> &'static str {
+    match sop_class_uid {
+        "1.2.840.10008.5.1.4.1.1.2" | "1.2.840.10008.5.1.4.1.1.2.1" => "CT",
+        "1.2.840.10008.5.1.4.1.1.4" | "1.2.840.10008.5.1.4.1.1.4.1" => "MR",
+        "1.2.840.10008.5.1.4.1.1.128" | "1.2.840.10008.5.1.4.1.1.130" => "PT",
+        "1.2.840.10008.5.1.4.1.1.20" => "NM",
+        "1.2.840.10008.5.1.4.1.1.6.1" | "1.2.840.10008.5.1.4.1.1.6.2" => "US",
+        "1.2.840.10008.5.1.4.1.1.1" => "CR",
+        "1.2.840.10008.5.1.4.1.1.1.1" | "1.2.840.10008.5.1.4.1.1.1.1.1" => "DX",
+        "1.2.840.10008.5.1.4.1.1.1.2" | "1.2.840.10008.5.1.4.1.1.1.2.1" => "MG",
+        "1.2.840.10008.5.1.4.1.1.12.1" | "1.2.840.10008.5.1.4.1.1.12.1.1" => "XA",
+        "1.2.840.10008.5.1.4.1.1.12.2" | "1.2.840.10008.5.1.4.1.1.12.2.1" => "RF",
+        "1.2.840.10008.5.1.4.1.1.7" => "SC",
+        "1.2.840.10008.5.1.4.1.1.481.3" => "RTSTRUCT",
+        "1.2.840.10008.5.1.4.1.1.481.5" => "RTPLAN",
+        "1.2.840.10008.5.1.4.1.1.481.2" => "RTDOSE",
+        "1.2.840.10008.5.1.4.1.1.481.1" => "RTIMAGE",
+        "1.2.840.10008.5.1.4.1.1.66.4" => "SEG",
+        "1.2.840.10008.5.1.4.1.1.66.1" | "1.2.840.10008.5.1.4.1.1.66.3" => "REG",
+        "1.2.840.10008.5.1.4.1.1.88.59" => "KO",
+        "1.2.840.10008.5.1.4.1.1.11.1" => "PR",
+        uid if uid.starts_with("1.2.840.10008.5.1.4.1.1.88.") => "SR",
+        _ => "",
+    }
+}
+
 /// Returns true for modalities that produce spatial image data
 /// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
 pub fn is_image_modality(modality: &str) -> bool {

@@ -206,8 +206,10 @@ pub(super) const INSTANCE_COLUMNS: &str = "file_path, patient_id, patient_name, 
 pub(super) const REFERENCES_FROM_SQL: &str = "SELECT r.from_sop_instance_uid, \
     r.to_sop_instance_uid, r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
     r.sequence_tag, r.sequence_name, \
-    EXISTS(SELECT 1 FROM instances i WHERE i.sop_instance_uid = r.to_sop_instance_uid) \
-    FROM instance_references r WHERE r.from_sop_instance_uid = ?1";
+    (i.sop_instance_uid IS NOT NULL), COALESCE(i.modality, '') \
+    FROM instance_references r \
+    LEFT JOIN instances i ON i.sop_instance_uid = r.to_sop_instance_uid \
+    WHERE r.from_sop_instance_uid = ?1";
 
 fn instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
     Ok(InstanceRecord {
@@ -427,19 +429,32 @@ pub(super) fn query_references(
     conn: &Connection,
     sql: &str,
     uid: &str,
+    // Whether an empty endpoint modality may be derived from `to_sop_class_uid`.
+    // Only valid for outgoing references, where that class UID describes the
+    // endpoint; for incoming references it describes the queried instance itself.
+    derive_modality_fallback: bool,
 ) -> Result<Vec<InstanceReference>, BackendError> {
     let mut stmt = conn.prepare(sql).map_err(|e| BackendError(e.to_string()))?;
     let refs = stmt
         .query_map(params![uid], |row| {
+            let to_sop_class_uid: String = row.get(2)?;
+            // The indexed modality of the endpoint instance, empty when it is not
+            // present locally; optionally derived from the SOP Class UID.
+            let mut modality: String = row.get(8)?;
+            if modality.is_empty() && derive_modality_fallback {
+                modality =
+                    crate::backend::modality_from_sop_class_uid(&to_sop_class_uid).to_owned();
+            }
             Ok(InstanceReference {
                 from_sop_instance_uid: row.get(0)?,
                 to_sop_instance_uid: row.get(1)?,
-                to_sop_class_uid: row.get(2)?,
+                to_sop_class_uid,
                 to_study_instance_uid: row.get(3)?,
                 to_series_instance_uid: row.get(4)?,
                 sequence_tag: row.get(5)?,
                 sequence_name: row.get(6)?,
                 available: row.get::<_, bool>(7)?,
+                modality,
             })
         })
         .map_err(|e| BackendError(e.to_string()))?

@@ -22,6 +22,11 @@ pub struct InstanceReference {
     /// `true` if the referenced instance exists in the local DB; `false` if it is
     /// known only through this reference (i.e. not locally available).
     pub available: bool,
+    /// Modality of the endpoint instance at the *other* end of this reference
+    /// (the target for outgoing references, the referrer for incoming ones).
+    /// Taken from the local index when available; otherwise derived from the SOP
+    /// Class UID, and empty when neither is known.
+    pub modality: String,
 }
 
 /// Load state for per-instance reference data.

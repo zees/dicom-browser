@@ -1125,7 +1125,13 @@ fn show_instance_references(
                         let uid_tail = refr.to_sop_instance_uid
                             [refr.to_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
-                        let label = format!("{} -> …{}", refr.sequence_name, uid_tail);
+                        let modality = if refr.modality.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", refr.modality)
+                        };
+                        let label =
+                            format!("{} -> …{}{}", refr.sequence_name, uid_tail, modality);
                         let color = if refr.available {
                             AVAILABLE_COLOR
                         } else {
@@ -1168,7 +1174,13 @@ fn show_instance_references(
                         let uid_tail = refr.from_sop_instance_uid
                             [refr.from_sop_instance_uid.len().saturating_sub(8)..]
                             .to_owned();
-                        let label = format!("{} <- …{}", refr.sequence_name, uid_tail);
+                        let modality = if refr.modality.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", refr.modality)
+                        };
+                        let label =
+                            format!("{} <- …{}{}", refr.sequence_name, uid_tail, modality);
                         let color = if refr.available {
                             AVAILABLE_COLOR
                         } else {
