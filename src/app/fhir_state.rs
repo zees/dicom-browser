@@ -28,7 +28,8 @@ use serde_json::Value;
 
 use crate::backend::fhir::updates::{
     PatientFetchState, SubscriptionInfo, UpdateEntry, create_subscription, delete_subscription,
-    fetch_patient_blocking, get_fhir_json, list_subscriptions, run_webhook_server,
+    fetch_patient_blocking, get_fhir_json, list_subscriptions, reactivate_subscription,
+    run_webhook_server,
 };
 use crate::config::FhirConfig;
 
@@ -37,6 +38,26 @@ struct WebhookServer {
     shutdown: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
 }
+
+/// One of *our* subscriptions, wherever it lives. Carries the server it's on
+/// (plus token) so it can be renewed and its patients fetched independently of
+/// the browsing backend. This is the cross-server notification inbox's model.
+#[derive(Clone)]
+pub struct MonitoredSub {
+    pub server_base: String,
+    pub token: Option<String>,
+    pub info: SubscriptionInfo,
+}
+
+impl MonitoredSub {
+    pub fn local_id(&self) -> Option<String> {
+        self.info.local_id()
+    }
+}
+
+/// Result of discovering our subscriptions on one server, delivered from the
+/// background startup sweep to the main thread.
+type DiscoveryMsg = (String, Vec<MonitoredSub>);
 
 pub struct FhirState {
     /// Stable per-install id embedded in every webhook path.
@@ -52,23 +73,31 @@ pub struct FhirState {
     webhook_server: Option<WebhookServer>,
     update_rx: Option<mpsc::Receiver<(String, UpdateEntry)>>,
 
-    /// Last fetched subscription list for the selected server.
+    /// Last fetched subscription list for the *management dialog's* selected
+    /// server (may include other clients' subscriptions when "Show all" is on).
     pub subscriptions: Vec<SubscriptionInfo>,
     /// FHIR base URL the current `subscriptions` were fetched from.
     pub subscriptions_base: String,
 
+    /// Our subscriptions across *all* servers — the cross-server inbox that
+    /// drives the notifications tree, independent of the browsing backend.
+    /// Populated by the startup sweep and kept current by dialog refreshes.
+    pub monitored: Vec<MonitoredSub>,
+
     /// Received notifications keyed by our local subscription id (the trailing
     /// webhook path segment). Retained in memory only.
     pub notifications: HashMap<String, Vec<UpdateEntry>>,
-
-    /// FHIR base + token last used, for on-demand Patient lookups.
-    fhir_address: String,
-    jwt_token: Option<String>,
+    /// Notifications received but not yet seen in the Notifications view.
+    unread: usize,
 
     /// Patient resources fetched on demand for the details panel.
     pub patient_cache: HashMap<String, PatientFetchState>,
     patient_tx: mpsc::Sender<(String, PatientFetchState)>,
     patient_rx: mpsc::Receiver<(String, PatientFetchState)>,
+
+    /// Background startup-discovery results (per server).
+    discovery_tx: mpsc::Sender<DiscoveryMsg>,
+    discovery_rx: mpsc::Receiver<DiscoveryMsg>,
 
     /// Last operation status/diagnostic, shown in the management dialog.
     pub status: String,
@@ -83,6 +112,7 @@ impl Drop for FhirState {
 impl FhirState {
     pub fn new(client_id: String, bind_port: u16) -> Self {
         let (patient_tx, patient_rx) = mpsc::channel();
+        let (discovery_tx, discovery_rx) = mpsc::channel();
         Self {
             client_id,
             bind_port,
@@ -90,35 +120,70 @@ impl FhirState {
             update_rx: None,
             subscriptions: Vec::new(),
             subscriptions_base: String::new(),
+            monitored: Vec::new(),
             notifications: HashMap::new(),
-            fhir_address: String::new(),
-            jwt_token: None,
+            unread: 0,
             patient_cache: HashMap::new(),
             patient_tx,
             patient_rx,
+            discovery_tx,
+            discovery_rx,
             status: String::new(),
         }
     }
 
-    /// Drain the background channels once per frame, routing notifications to
-    /// their subscription bucket and patient fetches to the cache. Must run
-    /// every frame regardless of which UI surface (if any) is visible, so no
-    /// notification is dropped while the tab/dialog is closed.
-    pub fn pump(&mut self, ctx: &egui::Context) {
+    pub fn unread(&self) -> usize {
+        self.unread
+    }
+
+    /// Mark all received notifications as seen (called when the Notifications
+    /// view is shown).
+    pub fn mark_read(&mut self) {
+        self.unread = 0;
+    }
+
+    /// Drain the background channels once per frame: apply startup-discovery
+    /// results, route notifications to their subscription bucket, and resolve
+    /// patient fetches. Must run every frame regardless of which UI surface (if
+    /// any) is visible, so no notification is dropped while the tab/dialog is
+    /// closed. Returns a short arrival label for the newest notification this
+    /// frame (for the status bar), or `None`.
+    #[must_use]
+    pub fn pump(&mut self, ctx: &egui::Context) -> Option<String> {
         let mut changed = false;
+
+        // Startup discovery results (may bind the listener).
+        let discovered: Vec<DiscoveryMsg> = self.discovery_rx.try_iter().collect();
+        for (server_base, subs) in discovered {
+            self.apply_discovery(server_base, subs);
+            changed = true;
+        }
+
+        // Incoming notifications.
+        let mut new_count = 0usize;
+        let mut last_label: Option<String> = None;
         if let Some(rx) = &self.update_rx {
             while let Ok((local_id, entry)) = rx.try_recv() {
+                last_label = Some(notification_label(&entry));
+                new_count += 1;
                 self.notifications.entry(local_id).or_default().push(entry);
-                changed = true;
             }
         }
+        if new_count > 0 {
+            self.unread += new_count;
+            changed = true;
+        }
+
+        // Patient fetches.
         while let Ok((reference, state)) = self.patient_rx.try_recv() {
             self.patient_cache.insert(reference, state);
             changed = true;
         }
+
         if changed {
             ctx.request_repaint();
         }
+        last_label.map(|l| format!("FHIR: {l}"))
     }
 
     /// The server-reachable callback base for `cfg`: its configured
@@ -143,6 +208,43 @@ impl FhirState {
     /// Total received notifications across all subscriptions (for badges).
     pub fn notification_count(&self) -> usize {
         self.notifications.values().map(Vec::len).sum()
+    }
+
+    // -- Cross-server discovery (independent of the browsing backend) -------
+
+    /// Kick off the background startup sweep: for each configured FHIR
+    /// connection, discover our subscriptions and reactivate any the server
+    /// marked error/off. Runs off the UI thread so an unreachable server can't
+    /// stall startup; results arrive via `discovery_rx` and are applied in
+    /// `pump`.
+    pub fn begin_startup_discovery(&self, connections: Vec<FhirConfig>) {
+        if connections.is_empty() {
+            return;
+        }
+        let client_id = self.client_id.clone();
+        let tx = self.discovery_tx.clone();
+        thread::spawn(move || {
+            for cfg in connections {
+                let base = cfg.address.trim_end_matches('/').to_owned();
+                let subs = discover_server(&base, cfg.jwt_token.as_deref(), &client_id, true);
+                if !subs.is_empty() {
+                    let _ = tx.send((base, subs));
+                }
+            }
+        });
+    }
+
+    /// Replace `server_base`'s slice of the monitored set with `subs`, then bind
+    /// the shared listener if we now monitor anything.
+    fn apply_discovery(&mut self, server_base: String, subs: Vec<MonitoredSub>) {
+        self.monitored.retain(|m| m.server_base != server_base);
+        self.monitored.extend(subs);
+        if !self.monitored.is_empty()
+            && let Err(msg) = self.ensure_listener(self.bind_port)
+        {
+            error!("{msg}");
+            self.status = msg;
+        }
     }
 
     // -- Lifecycle: webhook listener ---------------------------------------
@@ -240,20 +342,29 @@ impl FhirState {
         }
     }
 
-    /// Re-fetch the subscription list from `cfg` and, if any belong to us,
-    /// (re)bind the listener so notifications resume — e.g. after a restart.
+    /// Re-fetch the subscription list from `cfg` for the management dialog, and
+    /// refresh this server's slice of the cross-server monitored set (binding the
+    /// listener if any are ours). Does not reactivate — that's the startup
+    /// sweep's job.
     pub fn refresh_list(&mut self, cfg: &FhirConfig) {
         let base = cfg.address.trim_end_matches('/').to_owned();
-        self.fhir_address = base.clone();
-        self.jwt_token = cfg.jwt_token.clone();
 
         match list_subscriptions(&base, cfg.jwt_token.as_deref()) {
             Ok(list) => {
-                let ours = list.iter().filter(|s| s.is_ours(&self.client_id)).count();
+                let ours: Vec<MonitoredSub> = list
+                    .iter()
+                    .filter(|s| s.is_ours(&self.client_id))
+                    .cloned()
+                    .map(|info| MonitoredSub {
+                        server_base: base.clone(),
+                        token: cfg.jwt_token.clone(),
+                        info,
+                    })
+                    .collect();
                 info!(
                     "FHIR subscription list [{base}]: {} total, {} ours (client_id={})",
                     list.len(),
-                    ours,
+                    ours.len(),
                     self.client_id
                 );
                 // Per-subscription detail exposes the exact endpoint the server
@@ -268,15 +379,11 @@ impl FhirState {
                         s.endpoint
                     );
                 }
+                let total = list.len();
                 self.subscriptions = list;
-                self.subscriptions_base = base;
-                if ours > 0
-                    && let Err(msg) = self.ensure_listener(self.bind_port)
-                {
-                    self.status = msg;
-                    return;
-                }
-                self.status = format!("{} subscription(s) on server.", self.subscriptions.len());
+                self.subscriptions_base = base.clone();
+                self.apply_discovery(base, ours);
+                self.status = format!("{total} subscription(s) on server.");
             }
             Err(e) => {
                 error!("FHIR subscription list failed: {e}");
@@ -401,16 +508,17 @@ impl FhirState {
 
     // -- Patient details ----------------------------------------------------
 
-    /// Spawn a one-shot Patient fetch for `reference` if not already cached.
-    pub fn ensure_patient(&mut self, reference: &str) {
-        if self.patient_cache.contains_key(reference) || self.fhir_address.is_empty() {
+    /// Spawn a one-shot Patient fetch for `reference` from `base` (the server of
+    /// the subscription the notification came from), if not already cached.
+    pub fn ensure_patient(&mut self, base: &str, token: Option<&str>, reference: &str) {
+        if base.is_empty() || self.patient_cache.contains_key(reference) {
             return;
         }
         self.patient_cache
             .insert(reference.to_owned(), PatientFetchState::Loading);
 
-        let base = self.fhir_address.clone();
-        let token = self.jwt_token.clone();
+        let base = base.to_owned();
+        let token = token.map(str::to_owned);
         let tx = self.patient_tx.clone();
         let reference = reference.to_owned();
         thread::spawn(move || {
@@ -418,4 +526,68 @@ impl FhirState {
             let _ = tx.send((reference, result));
         });
     }
+
+    /// The server base + token for the subscription with `local_id`, if we
+    /// monitor it. Used to fetch a notification's patient from the right server.
+    pub fn server_for_local_id(&self, local_id: &str) -> Option<(String, Option<String>)> {
+        self.monitored
+            .iter()
+            .find(|m| m.local_id().as_deref() == Some(local_id))
+            .map(|m| (m.server_base.clone(), m.token.clone()))
+    }
+}
+
+/// A short human label for a just-arrived notification, for the status bar.
+fn notification_label(entry: &UpdateEntry) -> String {
+    let action = if entry.method.is_empty() {
+        "change"
+    } else {
+        entry.method.as_str()
+    };
+    if !entry.summary.is_empty() {
+        format!("{} {action} — {}", entry.resource_type, entry.summary)
+    } else if !entry.resource_id.is_empty() {
+        format!("{} {} {action}", entry.resource_type, entry.resource_id)
+    } else {
+        format!("{} {action}", entry.resource_type)
+    }
+}
+
+/// Query one FHIR server for our subscriptions, optionally reactivating any the
+/// server marked `error`/`off`. Blocking/pure — safe to call off the UI thread.
+/// Returns empty if the server is unreachable or has none of ours.
+fn discover_server(
+    base: &str,
+    token: Option<&str>,
+    client_id: &str,
+    reactivate: bool,
+) -> Vec<MonitoredSub> {
+    let list = match list_subscriptions(base, token) {
+        Ok(l) => l,
+        Err(e) => {
+            debug!("FHIR discovery: skipping {base} ({e})");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for mut info in list.into_iter().filter(|s| s.is_ours(client_id)) {
+        if reactivate && matches!(info.status.as_str(), "error" | "off") {
+            match reactivate_subscription(&info.url, token) {
+                Ok(()) => {
+                    info!(
+                        "FHIR: reactivated subscription {} (was {})",
+                        info.url, info.status
+                    );
+                    info.status = "requested".to_owned();
+                }
+                Err(e) => error!("FHIR: reactivate {} failed: {e}", info.url),
+            }
+        }
+        out.push(MonitoredSub {
+            server_base: base.to_owned(),
+            token: token.map(str::to_owned),
+            info,
+        });
+    }
+    out
 }

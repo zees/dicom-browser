@@ -409,9 +409,30 @@ impl eframe::App for DicomBrowserApp {
 
         self.handle_os_drop(ui.ctx());
         self.process_background_results(ui);
+
+        // One-time background sweep of all configured FHIR servers: discover our
+        // subscriptions and reactivate any the server dropped, so the webhook is
+        // ready independently of which backend we're browsing.
+        if !self.fhir_startup_done {
+            self.fhir_startup_done = true;
+            let fhir_conns: Vec<crate::config::FhirConfig> = self
+                .address_bar
+                .history
+                .iter()
+                .filter_map(|c| match c {
+                    crate::config::Connection::Fhir(cfg) => Some(cfg.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.fhir_state.begin_startup_discovery(fhir_conns);
+        }
+
         // Drain FHIR webhook/patient channels every frame so notifications are
-        // never dropped while the dialog/tab is closed.
-        self.fhir_state.pump(ui.ctx());
+        // never dropped while the dialog/tab is closed. A returned label means a
+        // new notification arrived — surface it in the status bar.
+        if let Some(msg) = self.fhir_state.pump(ui.ctx()) {
+            self.status = msg;
+        }
 
         // ── Sync MPR fullscreen state from the active viewer ──────────────────
         // Read what the viewer decided last frame, then update the OS viewport.
@@ -622,6 +643,8 @@ impl eframe::App for DicomBrowserApp {
             // ----------------------------------------------------------------
             // Status bar (bottom)
             // ----------------------------------------------------------------
+            let unread = self.fhir_state.unread();
+            let mut open_notifs = false;
             egui::Panel::bottom("status_bar")
                 .min_size(24.0)
                 .show(ui, |ui| {
@@ -642,9 +665,24 @@ impl eframe::App for DicomBrowserApp {
                                 .small()
                                 .color(Color32::from_gray(120)),
                             );
+                            // Unread FHIR notifications badge — click to open the
+                            // Notifications view (independent of any backend).
+                            if unread > 0 {
+                                ui.add_space(12.0);
+                                if ui
+                                    .button(RichText::new(format!("🔔 {unread} FHIR")).small())
+                                    .on_hover_text("New FHIR notifications — click to view")
+                                    .clicked()
+                                {
+                                    open_notifs = true;
+                                }
+                            }
                         });
                     });
                 });
+            if open_notifs {
+                self.open_fhir_notifications();
+            }
 
             // ----------------------------------------------------------------
             // Right panels — added furthest-right first.

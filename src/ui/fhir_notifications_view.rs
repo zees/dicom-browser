@@ -23,6 +23,9 @@ pub struct FhirNotificationsView {
 
 impl FhirNotificationsView {
     pub fn show(&mut self, ui: &mut Ui, fhir: &mut FhirState) {
+        // Viewing the tab clears the unread badge.
+        fhir.mark_read();
+
         ui.horizontal(|ui| {
             ui.heading("FHIR Notifications");
             ui.add_space(8.0);
@@ -33,7 +36,7 @@ impl FhirNotificationsView {
         });
         ui.separator();
 
-        if fhir.subscriptions.is_empty() && fhir.notifications.is_empty() {
+        if fhir.monitored.is_empty() && fhir.notifications.is_empty() {
             ui.add_space(8.0);
             ui.label(
                 RichText::new("No subscriptions. Open Tools ▸ FHIR Subscriptions to create one.")
@@ -43,22 +46,18 @@ impl FhirNotificationsView {
             return;
         }
 
-        // Build the display order: each of our subscriptions, followed by any
-        // orphan notification buckets (received for a local id no current
-        // subscription maps to — e.g. a stale list) so nothing is hidden.
+        // Build the display order: each of our monitored subscriptions (across
+        // all servers), followed by any orphan notification buckets (received
+        // for a local id no current subscription maps to) so nothing is hidden.
         let mut known_ids: Vec<String> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
-        for sub in fhir
-            .subscriptions
-            .iter()
-            .filter(|s| s.is_ours(&fhir.client_id))
-        {
+        for sub in &fhir.monitored {
             let local_id = sub.local_id().unwrap_or_default();
             known_ids.push(local_id.clone());
             rows.push(Row {
                 local_id,
-                title: subscription_title(&sub.criteria, &sub.status),
-                resource_type: sub.resource_type().to_owned(),
+                title: subscription_title(&sub.info.criteria, &sub.info.status),
+                resource_type: sub.info.resource_type().to_owned(),
             });
         }
         for (local_id, entries) in &fhir.notifications {
@@ -131,14 +130,17 @@ impl FhirNotificationsView {
 
         // Kick off any needed Patient fetch for the selection (scoped borrow to
         // clone the reference, then the &mut call), before rendering details.
+        // The patient is fetched from the server that owns the subscription.
         if let Some((lid, idx)) = self.selected.clone() {
             let patient_ref = fhir
                 .notifications
                 .get(&lid)
                 .and_then(|v| v.get(idx))
                 .and_then(|e| e.patient_ref.clone());
-            if let Some(reference) = patient_ref {
-                fhir.ensure_patient(&reference);
+            if let Some(reference) = patient_ref
+                && let Some((base, token)) = fhir.server_for_local_id(&lid)
+            {
+                fhir.ensure_patient(&base, token.as_deref(), &reference);
             }
         }
 

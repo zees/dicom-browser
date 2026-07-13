@@ -176,6 +176,8 @@ pub struct DicomBrowserApp {
     // subscriptions, received notifications). Read by both the management dialog
     // and the notifications tree tab.
     pub(super) fhir_state: crate::app::fhir_state::FhirState,
+    // Whether the one-time startup FHIR-subscription discovery sweep has run.
+    fhir_startup_done: bool,
 
     // True while an MPR viewer is covering the full window (no panels, no title bar).
     mpr_fullscreen: bool,
@@ -300,6 +302,7 @@ impl DicomBrowserApp {
                 let client_id = s.ensure_client_id();
                 crate::app::fhir_state::FhirState::new(client_id, s.webhook_bind_port)
             },
+            fhir_startup_done: false,
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
                 None

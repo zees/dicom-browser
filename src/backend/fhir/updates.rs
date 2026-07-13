@@ -306,6 +306,36 @@ pub fn delete_subscription(url: &str, token: Option<&str>) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
+/// Reactivate a subscription that the server marked `error`/`off`: GET the
+/// resource, set its `status` back to `requested`, and PUT it. The server
+/// re-runs activation and resumes delivery. Best-effort — errors are returned
+/// for logging, not shown to the user.
+pub fn reactivate_subscription(url: &str, token: Option<&str>) -> Result<(), String> {
+    let mut body = get_fhir_json(url, token)?;
+    match body.as_object_mut() {
+        Some(obj) => {
+            obj.insert("status".to_owned(), Value::String("requested".to_owned()));
+        }
+        None => return Err("subscription resource was not a JSON object".to_owned()),
+    }
+
+    let client = build_http_client(Duration::from_secs(15), token);
+    match client
+        .put(url)
+        .header("Content-Type", "application/fhir+json")
+        .json(&body)
+        .send()
+    {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().unwrap_or_default();
+            Err(format!("HTTP {status} — {text}"))
+        }
+        Err(e) => Err(reqwest_error_chain(&e)),
+    }
+}
+
 /// GET all `Subscription` resources from the server and summarize them for the
 /// management table. Returns every subscription the server exposes; the caller
 /// filters to "ours" via [`SubscriptionInfo::is_ours`] unless "Show all" is set.
