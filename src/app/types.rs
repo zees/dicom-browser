@@ -415,6 +415,11 @@ pub(super) enum TabContent {
         viewer: Box<DoseRefViewer>,
         loading: bool,
     },
+    /// FHIR subscription notifications tree. Singleton — reads its data from the
+    /// app's shared `FhirState`, so it holds only view state.
+    FhirNotifications {
+        viewer: Box<crate::ui::fhir_notifications_view::FhirNotificationsView>,
+    },
 }
 
 pub(super) struct ViewerTab {

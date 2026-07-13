@@ -85,8 +85,7 @@ impl DicomBrowserApp {
                     if crate::backend::is_segmentation(
                         &self.patients[pi].studies[si].series[ri].modality,
                     ) {
-                        let study_uid =
-                            self.patients[pi].studies[si].study_instance_uid.clone();
+                        let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
                         let series_uid = self.patients[pi].studies[si].series[ri]
                             .series_instance_uid
                             .clone();
@@ -966,8 +965,74 @@ impl DicomBrowserApp {
                 TreeAction::DeleteTree { pi, si, ri, ii } => {
                     self.handle_delete_tree(pi, si, ri, ii, ui);
                 }
+                TreeAction::CreateNotification { pi, si } => {
+                    self.handle_create_notification(pi, si);
+                }
             }
         }
+    }
+
+    /// The `FhirConfig` for the currently-active connection, if it is a FHIR
+    /// connection. Used both to gate the "Create Notification" menu item and to
+    /// resolve the target server for the created subscription.
+    pub(super) fn active_fhir_config(&self) -> Option<crate::config::FhirConfig> {
+        // Only when a backend is actually connected.
+        self.backend.as_ref()?;
+        let resolved =
+            crate::backend::resolve_address(&self.address_bar.current, &self.address_bar.history);
+        match resolved.connection {
+            crate::config::Connection::Fhir(cfg) => Some(cfg),
+            _ => None,
+        }
+    }
+
+    /// Create a FHIR Subscription scoped to a specific patient (`si == None`) or
+    /// a specific study (`si == Some`), reusing the webhook base/port/client-id
+    /// defaults held in `fhir_state` (the same ones the FHIR Subscriptions
+    /// dialog uses). Targets by DICOM identifier because tree nodes carry the
+    /// DICOM PatientID / Study Instance UID, not the FHIR logical id.
+    fn handle_create_notification(&mut self, pi: usize, si: Option<usize>) {
+        let Some(cfg) = self.active_fhir_config() else {
+            self.status = "Create Notification requires an active FHIR connection.".to_owned();
+            return;
+        };
+        let Some(patient) = self.patients.get(pi) else {
+            return;
+        };
+
+        let (criteria, scope) = match si {
+            None => {
+                let pid = patient.patient_id.trim();
+                if pid.is_empty() {
+                    self.status = "Cannot subscribe: patient has no identifier.".to_owned();
+                    return;
+                }
+                (
+                    format!("Patient?identifier={pid}"),
+                    format!("Patient {pid}"),
+                )
+            }
+            Some(si) => {
+                let Some(study) = patient.studies.get(si) else {
+                    return;
+                };
+                let uid = study.study_instance_uid.trim();
+                if uid.is_empty() {
+                    self.status = "Cannot subscribe: study has no Study Instance UID.".to_owned();
+                    return;
+                }
+                // FHIR token search `system|value`; mirrors how the FHIR backend
+                // already queries ImagingStudy by DICOM UID.
+                (
+                    format!("ImagingStudy?identifier=urn:dicom:uid|{uid}"),
+                    format!("Study {uid}"),
+                )
+            }
+        };
+
+        self.fhir_state.create(&cfg, &criteria);
+        // Surface the create result (from fhir_state.status) in the main status bar.
+        self.status = format!("{} [{scope}]", self.fhir_state.status);
     }
 
     /// Open a "Create Zip file…" tab for the selected scope and spawn the
@@ -1645,6 +1710,31 @@ impl DicomBrowserApp {
 
     /// Open (or focus) an in-pane DoseReference Viewer tab for an RT Plan and
     /// spawn the background parse. Returns the tab index.
+    /// Open (or focus) the FHIR notifications tree tab. Singleton — its data
+    /// lives in the shared `fhir_state`, so the tab only carries view state.
+    pub(super) fn open_fhir_notifications(&mut self) {
+        if let Some(idx) = self
+            .instance_tabs
+            .iter()
+            .position(|t| matches!(&t.content, TabContent::FhirNotifications { .. }))
+        {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return;
+        }
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "FHIR".to_owned(),
+            content: TabContent::FhirNotifications {
+                viewer: Box::new(
+                    crate::ui::fhir_notifications_view::FhirNotificationsView::default(),
+                ),
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+    }
+
     pub(super) fn open_dose_ref_viewer(
         &mut self,
         ctx: &egui::Context,

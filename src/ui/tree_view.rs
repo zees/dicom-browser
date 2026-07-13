@@ -242,6 +242,10 @@ pub enum TreeAction {
         ri: usize,
         ii: usize,
     },
+    /// User chose "Create Notification" on a Patient or Study node (FHIR
+    /// backend only): create a FHIR Subscription scoped to that patient/study.
+    /// `si` is `None` for patient scope, `Some(si)` for a single study.
+    CreateNotification { pi: usize, si: Option<usize> },
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +356,7 @@ pub fn show_tree(
     search_marks: &SearchMarks,
     instance_refs: &HashMap<String, InstanceReferences>,
     has_ref_backend: bool,
+    has_fhir_backend: bool,
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
 
@@ -423,6 +428,10 @@ pub fn show_tree(
                         }
                         if ui.button("View RT Data").clicked() {
                             actions.push(TreeAction::ViewRtData { pi, si: None });
+                            ui.close();
+                        }
+                        if has_fhir_backend && ui.button("Create Notification").clicked() {
+                            actions.push(TreeAction::CreateNotification { pi, si: None });
                             ui.close();
                         }
                         ui.separator();
@@ -511,6 +520,11 @@ pub fn show_tree(
                                 }
                                 if ui.button("View RT Data").clicked() {
                                     actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
+                                    ui.close();
+                                }
+                                if has_fhir_backend && ui.button("Create Notification").clicked() {
+                                    actions
+                                        .push(TreeAction::CreateNotification { pi, si: Some(si) });
                                     ui.close();
                                 }
                                 ui.separator();
@@ -604,7 +618,9 @@ pub fn show_tree(
                             && series_count <= MAX_AUTO_QUERY_SERIES
                             && let Some(ri) = (0..series_count).find(|&ri| {
                                 study.series[ri].load_state == LoadState::NotLoaded
-                                    && study.series[ri].number_of_series_related_instances.is_none()
+                                    && study.series[ri]
+                                        .number_of_series_related_instances
+                                        .is_none()
                             })
                         {
                             actions.push(TreeAction::LoadInstances(pi, si, ri));
@@ -1141,8 +1157,7 @@ fn show_instance_references(
                         } else {
                             format!(" [{}]", refr.modality)
                         };
-                        let label =
-                            format!("{} -> …{}{}", refr.sequence_name, uid_tail, modality);
+                        let label = format!("{} -> …{}{}", refr.sequence_name, uid_tail, modality);
                         let color = if refr.available {
                             AVAILABLE_COLOR
                         } else {
@@ -1190,8 +1205,7 @@ fn show_instance_references(
                         } else {
                             format!(" [{}]", refr.modality)
                         };
-                        let label =
-                            format!("{} <- …{}{}", refr.sequence_name, uid_tail, modality);
+                        let label = format!("{} <- …{}{}", refr.sequence_name, uid_tail, modality);
                         let color = if refr.available {
                             AVAILABLE_COLOR
                         } else {

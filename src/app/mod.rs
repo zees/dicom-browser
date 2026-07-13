@@ -12,6 +12,7 @@ mod delete_worker;
 mod diff;
 mod dose_worker;
 mod extract_data_worker;
+pub(crate) mod fhir_state;
 mod for_graph;
 mod kos_worker;
 mod local_files;
@@ -45,7 +46,7 @@ use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
     address_bar::AddressBar,
     attribute_lookup_dialog::AttributeLookupDialog,
-    get_updates_dialog::GetUpdatesDialog,
+    fhir_subscriptions_dialog::FhirSubscriptionsDialog,
     settings_dialog::SettingsDialog,
     structure_view::StructureViewContent,
     trans_move_dialog::TransMoveDialog,
@@ -169,8 +170,12 @@ pub struct DicomBrowserApp {
     // Lookup Attribute dialog.
     attribute_lookup_dialog: AttributeLookupDialog,
 
-    // FHIR subscription dialog.
-    get_updates_dialog: GetUpdatesDialog,
+    // FHIR subscription management dialog.
+    fhir_subscriptions_dialog: FhirSubscriptionsDialog,
+    // Shared FHIR subscription/notification state (webhook listener, fetched
+    // subscriptions, received notifications). Read by both the management dialog
+    // and the notifications tree tab.
+    pub(super) fhir_state: crate::app::fhir_state::FhirState,
 
     // True while an MPR viewer is covering the full window (no panels, no title bar).
     mpr_fullscreen: bool,
@@ -289,7 +294,11 @@ impl DicomBrowserApp {
             recent_items_selected: None,
             send_destinations,
             attribute_lookup_dialog: AttributeLookupDialog::default(),
-            get_updates_dialog: GetUpdatesDialog::default(),
+            fhir_subscriptions_dialog: FhirSubscriptionsDialog::default(),
+            fhir_state: crate::app::fhir_state::FhirState::new({
+                let mut s = AppSettings::load_or_default();
+                s.ensure_client_id()
+            }),
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
                 None

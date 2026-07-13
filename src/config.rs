@@ -735,6 +735,13 @@ pub struct AppSettings {
     /// it is cancelled. Applies to every backend. `0` disables the timeout.
     #[serde(default = "default_query_timeout_secs")]
     pub query_timeout_secs: u64,
+    /// Stable per-install identifier embedded in FHIR subscription webhook paths
+    /// (`.../webhook/fhir/{client_id}/{sub_id}`). Lets us recognize which
+    /// server-side subscriptions belong to this client regardless of host/port.
+    /// Empty until first use; [`AppSettings::ensure_client_id`] fills and
+    /// persists it.
+    #[serde(default)]
+    pub client_id: String,
 }
 
 fn default_show_bone_surface() -> bool {
@@ -758,11 +765,23 @@ impl Default for AppSettings {
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
             query_timeout_secs: default_query_timeout_secs(),
+            client_id: String::new(),
         }
     }
 }
 
 impl AppSettings {
+    /// Return the stable client id, generating and persisting a fresh UUID on
+    /// first use. Called once at startup so FHIR subscription webhook paths have
+    /// a stable identifier across restarts.
+    pub fn ensure_client_id(&mut self) -> String {
+        if self.client_id.is_empty() {
+            self.client_id = uuid::Uuid::new_v4().to_string();
+            let _ = self.save();
+        }
+        self.client_id.clone()
+    }
+
     pub fn load_or_default() -> Self {
         let path = settings_path();
         if path.exists() {
