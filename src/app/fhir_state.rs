@@ -23,7 +23,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use log::{error, info};
+use log::{debug, error, info};
 use serde_json::Value;
 
 use crate::backend::fhir::updates::{
@@ -221,13 +221,17 @@ impl FhirState {
         let webhook_url = self.webhook_url_for(&local_id);
         let base = cfg.address.trim_end_matches('/').to_owned();
 
+        info!(
+            "FHIR subscription create: POST {base}/Subscription criteria={criteria} endpoint={webhook_url}"
+        );
         match create_subscription(&base, cfg.jwt_token.as_deref(), criteria, &webhook_url) {
-            Ok(_location) => {
+            Ok(location) => {
                 self.status = format!("Subscribed ({criteria})");
-                info!("FHIR subscription created, criteria={criteria}");
+                info!("FHIR subscription created at {location}");
                 self.refresh_list(cfg);
             }
             Err(e) => {
+                error!("FHIR subscription create failed: {e}");
                 self.status = format!("Subscribe failed: {e}");
             }
         }
@@ -243,6 +247,24 @@ impl FhirState {
         match list_subscriptions(&base, cfg.jwt_token.as_deref()) {
             Ok(list) => {
                 let ours = list.iter().filter(|s| s.is_ours(&self.client_id)).count();
+                info!(
+                    "FHIR subscription list: {} total, {} ours (client_id={})",
+                    list.len(),
+                    ours,
+                    self.client_id
+                );
+                // Per-subscription detail exposes the exact endpoint the server
+                // stored — the usual reason "ours" filtering hides them (e.g. the
+                // server rewrote the endpoint, or an R5 shape parsed empty).
+                for s in &list {
+                    debug!(
+                        "  sub: status={} ours={} criteria={:?} endpoint={:?}",
+                        s.status,
+                        s.is_ours(&self.client_id),
+                        s.criteria,
+                        s.endpoint
+                    );
+                }
                 self.subscriptions = list;
                 self.subscriptions_base = base;
                 if ours > 0
@@ -255,6 +277,7 @@ impl FhirState {
                 self.status = format!("{} subscription(s) on server.", self.subscriptions.len());
             }
             Err(e) => {
+                error!("FHIR subscription list failed: {e}");
                 self.status = format!("List failed: {e}");
             }
         }

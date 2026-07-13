@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use log::{error, info};
+use log::{debug, error, info};
 use serde_json::Value;
 
 use crate::backend::dicomweb::http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
@@ -58,11 +58,7 @@ impl SubscriptionInfo {
     /// The resource type named by the criteria (`ImagingStudy?...` →
     /// `ImagingStudy`). Empty when the criteria is malformed.
     pub fn resource_type(&self) -> &str {
-        self.criteria
-            .split(['?', '/'])
-            .next()
-            .unwrap_or("")
-            .trim()
+        self.criteria.split(['?', '/']).next().unwrap_or("").trim()
     }
 
     /// Our locally-generated subscription id, recovered from the endpoint path
@@ -313,13 +309,31 @@ pub fn delete_subscription(url: &str, token: Option<&str>) -> Result<(), String>
 /// GET all `Subscription` resources from the server and summarize them for the
 /// management table. Returns every subscription the server exposes; the caller
 /// filters to "ours" via [`SubscriptionInfo::is_ours`] unless "Show all" is set.
-pub fn list_subscriptions(base: &str, token: Option<&str>) -> Result<Vec<SubscriptionInfo>, String> {
+pub fn list_subscriptions(
+    base: &str,
+    token: Option<&str>,
+) -> Result<Vec<SubscriptionInfo>, String> {
     let base = base.trim_end_matches('/');
     // Ask for a generous page; most servers cap this but it avoids paging for
     // the common case of a handful of subscriptions.
     let url = format!("{base}/Subscription?_count=200");
+    debug!("FHIR GET {url}");
     let bundle = get_fhir_json(&url, token)?;
-    Ok(parse_subscription_bundle(&bundle, base))
+    let entry_count = bundle
+        .get("entry")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let bundle_total = bundle.get("total").and_then(Value::as_u64);
+    let parsed = parse_subscription_bundle(&bundle, base);
+    // A gap between Bundle entries and parsed Subscriptions means entries were
+    // present but not recognized as R4 `Subscription` resources (e.g. an R5
+    // shape, or OperationOutcome entries) — the usual HAPI-vs-gateway divergence.
+    debug!(
+        "FHIR Subscription list: bundle.total={bundle_total:?} entries={entry_count} parsed={}",
+        parsed.len()
+    );
+    Ok(parsed)
 }
 
 /// Parse a `Bundle` of `Subscription` resources into display summaries. Pure —
@@ -613,6 +627,8 @@ mod tests {
 
     #[test]
     fn parse_bundle_empty_when_no_entries() {
-        assert!(parse_subscription_bundle(&json!({"resourceType": "Bundle"}), "http://b").is_empty());
+        assert!(
+            parse_subscription_bundle(&json!({"resourceType": "Bundle"}), "http://b").is_empty()
+        );
     }
 }
