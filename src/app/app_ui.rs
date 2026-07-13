@@ -535,8 +535,11 @@ impl eframe::App for DicomBrowserApp {
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
             s.query_timeout_secs = self.settings_dialog.applied_query_timeout_secs();
+            s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
             self.tab_bar_position = s.tab_bar_position;
             self.query_timeout_secs = s.query_timeout_secs;
+            // Apply the new webhook port live; it rebinds on the next create/refresh.
+            self.fhir_state.bind_port = s.webhook_bind_port;
             if s.disable_splash {
                 self.splash_start = None;
             }
@@ -604,10 +607,12 @@ impl eframe::App for DicomBrowserApp {
         }
 
         self.attribute_lookup_dialog.show(ui.ctx());
+        let active_fhir_addr = self.active_fhir_config().map(|c| c.address);
         if self.fhir_subscriptions_dialog.show(
             ui.ctx(),
             &mut self.fhir_state,
             &self.address_bar.history,
+            active_fhir_addr.as_deref(),
         ) {
             self.open_fhir_notifications();
         }

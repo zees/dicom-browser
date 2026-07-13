@@ -492,11 +492,7 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
     }
 
     // Prefer image series, then the one with the most referenced instances.
-    out.sort_by(|a, b| {
-        b.image_like
-            .cmp(&a.image_like)
-            .then(b.count.cmp(&a.count))
-    });
+    out.sort_by(|a, b| b.image_like.cmp(&a.image_like).then(b.count.cmp(&a.count)));
     out
 }
 

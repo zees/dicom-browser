@@ -102,6 +102,8 @@ struct EntryEditBuffer {
     query_on_connect: bool,
     // Authentication
     jwt_token: String,
+    // FHIR — server-reachable callback base URL for subscription webhooks.
+    webhook_callback_url: String,
     // DIMSE — retrieval method
     retrieve_method: RetrieveMethod,
     retrieve_mode: RetrieveMode,
@@ -128,6 +130,7 @@ impl Default for EntryEditBuffer {
             address: String::new(),
             query_on_connect: defaults.query_on_connect,
             jwt_token: String::new(),
+            webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
             retrieve_mode: RetrieveMode::default(),
             move_aet: String::new(),
@@ -158,6 +161,7 @@ impl EntryEditBuffer {
         }
         if let Connection::Fhir(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
+            buf.webhook_callback_url = d.webhook_callback_url.clone().unwrap_or_default();
         }
         if let Connection::Dimse(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
@@ -207,6 +211,10 @@ impl EntryEditBuffer {
                 address,
                 jwt_token,
                 query_on_connect: self.query_on_connect,
+                webhook_callback_url: {
+                    let u = self.webhook_callback_url.trim().to_owned();
+                    if u.is_empty() { None } else { Some(u) }
+                },
             }),
             ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig {
                 name,
@@ -598,6 +606,22 @@ impl ConnectionSettingsDialog {
                                 .password(true)
                                 .hint_text("Bearer token for authentication")
                                 .desired_width(280.0),
+                        );
+                        ui.end_row();
+                    }
+
+                    if self.buffer.kind == ConnectionKind::Fhir {
+                        ui.label("Webhook callback\nURL (optional):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.buffer.webhook_callback_url)
+                                .hint_text("http://this-host:9090")
+                                .desired_width(280.0),
+                        )
+                        .on_hover_text(
+                            "Base URL this server should use to reach THIS app for FHIR \
+                             subscription notifications (scheme + host + port). The \
+                             /webhook/fhir/… path is added automatically. Leave empty to \
+                             default to http://localhost:{listener port}.",
                         );
                         ui.end_row();
                     }

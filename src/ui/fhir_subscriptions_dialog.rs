@@ -60,6 +60,10 @@ pub struct FhirSubscriptionsDialog {
     /// Refresh the list from the server on the next frame (set when opened or
     /// when the selected server changes).
     needs_refresh: bool,
+    /// On the next frame, pre-select the currently-active connection instead of
+    /// leaving the default index 0. Set when the dialog is opened so it targets
+    /// the server you're connected to rather than the first one in history.
+    sync_to_active: bool,
 }
 
 impl Default for FhirSubscriptionsDialog {
@@ -71,6 +75,7 @@ impl Default for FhirSubscriptionsDialog {
             patient_id: String::new(),
             show_all: false,
             needs_refresh: false,
+            sync_to_active: false,
         }
     }
 }
@@ -86,15 +91,19 @@ impl FhirSubscriptionsDialog {
     pub fn open(&mut self) {
         self.open = true;
         self.needs_refresh = true;
+        self.sync_to_active = true;
     }
 
     /// Render the dialog. Returns `true` if the user asked to open the
-    /// notifications view.
+    /// notifications view. `active_address` is the FHIR base URL of the
+    /// currently-connected server (if any), used to pre-select the right server
+    /// when the dialog opens.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         fhir: &mut FhirState,
         connections: &[Connection],
+        active_address: Option<&str>,
     ) -> bool {
         if !self.open {
             return false;
@@ -111,6 +120,22 @@ impl FhirSubscriptionsDialog {
                 }
             })
             .collect();
+
+        // On open, target the server we're actually connected to rather than the
+        // first FHIR connection in history.
+        if self.sync_to_active {
+            self.sync_to_active = false;
+            if let Some(active) = active_address {
+                let norm = |s: &str| s.trim().trim_end_matches('/').to_owned();
+                let active = norm(active);
+                if let Some(idx) = fhir_connections
+                    .iter()
+                    .position(|(_, cfg)| norm(&cfg.address) == active)
+                {
+                    self.selected_fhir_idx = idx;
+                }
+            }
+        }
 
         if self.selected_fhir_idx >= fhir_connections.len() {
             self.selected_fhir_idx = 0;
@@ -152,7 +177,7 @@ impl FhirSubscriptionsDialog {
     ) -> bool {
         let mut open_notifications = false;
 
-        // -- Server + webhook config -----------------------------------------
+        // -- Server selection ------------------------------------------------
         Grid::new("fhir_sub_config")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -192,23 +217,28 @@ impl FhirSubscriptionsDialog {
                 }
                 ui.end_row();
 
-                ui.label("Local port:");
-                let port_resp =
-                    ui.add(TextEdit::singleline(&mut fhir.bind_port).desired_width(80.0));
-                if port_resp.changed()
-                    && let Ok(port) = fhir.bind_port.trim().parse::<u16>()
-                    && fhir.public_base.starts_with("http://localhost:")
-                {
-                    fhir.public_base = format!("http://localhost:{port}");
+                // The webhook callback address is configured per FHIR connection
+                // (Connection Settings); the listener port is a General Setting.
+                ui.label("Webhook:");
+                match selected_cfg {
+                    Some(cfg) => {
+                        let callback = cfg
+                            .webhook_callback_url
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_owned())
+                            .unwrap_or_else(|| {
+                                format!("http://localhost:{} (default)", fhir.bind_port)
+                            });
+                        ui.label(callback).on_hover_text(
+                            "Set per connection in Connection Settings; listener port in \
+                             Settings ▸ General.",
+                        );
+                    }
+                    None => {
+                        ui.label("—");
+                    }
                 }
-                ui.end_row();
-
-                ui.label("Webhook base URL:");
-                ui.add(
-                    TextEdit::singleline(&mut fhir.public_base)
-                        .hint_text("http://host:port")
-                        .desired_width(360.0),
-                );
                 ui.end_row();
             });
 
@@ -252,10 +282,7 @@ impl FhirSubscriptionsDialog {
 
         let patient_id_ok =
             !self.criteria_kind.needs_patient_id() || !self.patient_id.trim().is_empty();
-        let can_create = selected_cfg.is_some()
-            && patient_id_ok
-            && !fhir.public_base.trim().is_empty()
-            && fhir.bind_port.trim().parse::<u16>().is_ok();
+        let can_create = selected_cfg.is_some() && patient_id_ok;
         if ui.add_enabled(can_create, Button::new("Create")).clicked()
             && let Some(cfg) = selected_cfg
         {

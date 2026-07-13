@@ -42,13 +42,10 @@ pub struct FhirState {
     /// Stable per-install id embedded in every webhook path.
     pub client_id: String,
 
-    /// Local port the webhook listener binds (string for direct text editing).
-    pub bind_port: String,
-    /// Server-reachable base URL the `channel.endpoint` is built from. The
-    /// routing path `/webhook/fhir/{client_id}/{local_id}` is appended
-    /// automatically. For a local dev server this matches the bind port; behind
-    /// NAT the user points it at the externally reachable host.
-    pub public_base: String,
+    /// Local TCP port the single shared webhook listener binds. App-level (from
+    /// settings). The server-reachable *host* is configured per FHIR connection
+    /// (`FhirConfig::webhook_callback_url`), since it varies by network topology.
+    pub bind_port: u16,
 
     /// Webhook listener resources. Lives independently of any single
     /// subscription — one listener serves them all, differentiated by path.
@@ -84,12 +81,11 @@ impl Drop for FhirState {
 }
 
 impl FhirState {
-    pub fn new(client_id: String) -> Self {
+    pub fn new(client_id: String, bind_port: u16) -> Self {
         let (patient_tx, patient_rx) = mpsc::channel();
         Self {
             client_id,
-            bind_port: "9090".to_owned(),
-            public_base: "http://localhost:9090".to_owned(),
+            bind_port,
             webhook_server: None,
             update_rx: None,
             subscriptions: Vec::new(),
@@ -125,9 +121,22 @@ impl FhirState {
         }
     }
 
-    /// The `channel.endpoint` URL for a given local subscription id.
-    fn webhook_url_for(&self, local_id: &str) -> String {
-        let base = self.public_base.trim().trim_end_matches('/');
+    /// The server-reachable callback base for `cfg`: its configured
+    /// `webhook_callback_url`, or `http://localhost:{bind_port}` as a fallback
+    /// for local development.
+    fn callback_base(&self, cfg: &FhirConfig) -> String {
+        cfg.webhook_callback_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("http://localhost:{}", self.bind_port))
+    }
+
+    /// The `channel.endpoint` URL for a given local subscription id, built from
+    /// the connection's callback base plus our routing path.
+    fn webhook_url_for(&self, callback_base: &str, local_id: &str) -> String {
+        let base = callback_base.trim().trim_end_matches('/');
         format!("{base}/webhook/fhir/{}/{}", self.client_id, local_id)
     }
 
@@ -205,20 +214,14 @@ impl FhirState {
     /// fresh local id, ensures the listener is up, POSTs, then refreshes the
     /// list. Blocking (mirrors the app's other one-shot FHIR calls).
     pub fn create(&mut self, cfg: &FhirConfig, criteria: &str) {
-        let port: u16 = match self.bind_port.trim().parse() {
-            Ok(p) => p,
-            Err(_) => {
-                self.status = "Invalid local port number.".to_owned();
-                return;
-            }
-        };
-        if let Err(msg) = self.ensure_listener(port) {
+        if let Err(msg) = self.ensure_listener(self.bind_port) {
             self.status = msg;
             return;
         }
 
         let local_id = uuid::Uuid::new_v4().to_string();
-        let webhook_url = self.webhook_url_for(&local_id);
+        let callback_base = self.callback_base(cfg);
+        let webhook_url = self.webhook_url_for(&callback_base, &local_id);
         let base = cfg.address.trim_end_matches('/').to_owned();
 
         info!(
@@ -248,7 +251,7 @@ impl FhirState {
             Ok(list) => {
                 let ours = list.iter().filter(|s| s.is_ours(&self.client_id)).count();
                 info!(
-                    "FHIR subscription list: {} total, {} ours (client_id={})",
+                    "FHIR subscription list [{base}]: {} total, {} ours (client_id={})",
                     list.len(),
                     ours,
                     self.client_id
@@ -268,8 +271,7 @@ impl FhirState {
                 self.subscriptions = list;
                 self.subscriptions_base = base;
                 if ours > 0
-                    && let Ok(port) = self.bind_port.trim().parse::<u16>()
-                    && let Err(msg) = self.ensure_listener(port)
+                    && let Err(msg) = self.ensure_listener(self.bind_port)
                 {
                     self.status = msg;
                     return;

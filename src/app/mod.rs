@@ -295,10 +295,11 @@ impl DicomBrowserApp {
             send_destinations,
             attribute_lookup_dialog: AttributeLookupDialog::default(),
             fhir_subscriptions_dialog: FhirSubscriptionsDialog::default(),
-            fhir_state: crate::app::fhir_state::FhirState::new({
+            fhir_state: {
                 let mut s = AppSettings::load_or_default();
-                s.ensure_client_id()
-            }),
+                let client_id = s.ensure_client_id();
+                crate::app::fhir_state::FhirState::new(client_id, s.webhook_bind_port)
+            },
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
                 None
