@@ -184,6 +184,11 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         overview: DoseReferenceOverview,
     },
+    /// A fetched FHIR resource (ImagingStudy) is ready for its viewer tab.
+    FhirResourceReady {
+        tab_idx: usize,
+        result: Result<serde_json::Value, String>,
+    },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {
         sop_uid: String,
@@ -419,6 +424,14 @@ pub(super) enum TabContent {
     /// app's shared `FhirState`, so it holds only view state.
     FhirNotifications {
         viewer: Box<crate::ui::fhir_notifications_view::FhirNotificationsView>,
+    },
+    /// A single FHIR resource (the ImagingStudy for a study), fetched from the
+    /// server and shown as formatted header + raw JSON.
+    FhirResource {
+        /// StudyInstanceUID – used for deduplication.
+        study_uid: String,
+        viewer: Box<crate::ui::fhir_resource_view::FhirResourceView>,
+        loading: bool,
     },
 }
 

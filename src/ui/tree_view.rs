@@ -246,6 +246,9 @@ pub enum TreeAction {
     /// backend only): create a FHIR Subscription scoped to that patient/study.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
     CreateNotification { pi: usize, si: Option<usize> },
+    /// User chose "View ImagingStudy" on a Study node (FHIR backend only): open
+    /// the FHIR ImagingStudy resource in a viewer tab.
+    ViewImagingStudy { pi: usize, si: usize },
 }
 
 // ---------------------------------------------------------------------------
@@ -522,10 +525,18 @@ pub fn show_tree(
                                     actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
                                     ui.close();
                                 }
-                                if has_fhir_backend && ui.button("Create Notification").clicked() {
-                                    actions
-                                        .push(TreeAction::CreateNotification { pi, si: Some(si) });
-                                    ui.close();
+                                if has_fhir_backend {
+                                    if ui.button("View ImagingStudy").clicked() {
+                                        actions.push(TreeAction::ViewImagingStudy { pi, si });
+                                        ui.close();
+                                    }
+                                    if ui.button("Create Notification").clicked() {
+                                        actions.push(TreeAction::CreateNotification {
+                                            pi,
+                                            si: Some(si),
+                                        });
+                                        ui.close();
+                                    }
                                 }
                                 ui.separator();
                                 if ui.button("Trans-Move…").clicked() {

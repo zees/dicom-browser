@@ -303,6 +303,12 @@ fn show_active_tab_content(
             TabContent::FhirNotifications { viewer } => {
                 viewer.show(ui, fhir);
             }
+            TabContent::FhirResource { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching ImagingStudy...");
+            }
+            TabContent::FhirResource { viewer, .. } => {
+                viewer.show(ui);
+            }
         }
     }
 }
@@ -618,6 +624,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
         TabContent::FhirNotifications { .. } => false,
+        TabContent::FhirResource { loading, .. } => *loading,
     }
 }
 
@@ -645,6 +652,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         TabContent::Delete { viewer } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
         TabContent::FhirNotifications { .. } => "FHIR notifications".to_owned(),
+        TabContent::FhirResource { study_uid, .. } => study_uid.clone(),
     }
 }
 

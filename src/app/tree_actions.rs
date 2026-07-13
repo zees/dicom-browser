@@ -968,6 +968,19 @@ impl DicomBrowserApp {
                 TreeAction::CreateNotification { pi, si } => {
                     self.handle_create_notification(pi, si);
                 }
+                TreeAction::ViewImagingStudy { pi, si } => {
+                    if let Some(uid) = self
+                        .patients
+                        .get(pi)
+                        .and_then(|p| p.studies.get(si))
+                        .map(|s| s.study_instance_uid.clone())
+                        .filter(|u| !u.is_empty())
+                    {
+                        self.open_fhir_imaging_study(ui.ctx(), uid);
+                    } else {
+                        self.status = "Study has no Study Instance UID.".to_owned();
+                    }
+                }
             }
         }
     }
@@ -1735,6 +1748,48 @@ impl DicomBrowserApp {
         self.show_viewer = true;
     }
 
+    /// Open (or focus) a tab showing the FHIR `ImagingStudy` resource for
+    /// `study_uid`, fetched asynchronously from the active FHIR server.
+    pub(super) fn open_fhir_imaging_study(&mut self, ctx: &egui::Context, study_uid: String) {
+        if let Some(idx) = self.instance_tabs.iter().position(|t| {
+            matches!(&t.content, TabContent::FhirResource { study_uid: u, .. } if *u == study_uid)
+        }) {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return;
+        }
+        let Some(cfg) = self.active_fhir_config() else {
+            self.status = "View ImagingStudy requires an active FHIR connection.".to_owned();
+            return;
+        };
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "ImagingStudy".to_owned(),
+            content: TabContent::FhirResource {
+                study_uid: study_uid.clone(),
+                viewer: Box::new(crate::ui::fhir_resource_view::FhirResourceView::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let base = cfg.address.trim_end_matches('/').to_owned();
+        let token = cfg.jwt_token.clone();
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // Fetch by DICOM Study UID token search — the same identifier the FHIR
+            // backend uses to resolve studies.
+            let url = format!("{base}/ImagingStudy?identifier=urn:dicom:uid|{study_uid}");
+            let result = crate::backend::fhir::updates::get_fhir_json(&url, token.as_deref())
+                .and_then(|bundle| extract_imaging_study(&bundle, &study_uid));
+            let _ = tx.send(TaskResult::FhirResourceReady { tab_idx, result });
+            ctx.request_repaint();
+        });
+    }
+
     pub(super) fn open_dose_ref_viewer(
         &mut self,
         ctx: &egui::Context,
@@ -2137,4 +2192,33 @@ impl DicomBrowserApp {
             );
         });
     }
+}
+
+/// Pull the `ImagingStudy` resource matching `uid` out of a search-result
+/// `Bundle`; prefer an exact StudyInstanceUID match, else fall back to the first
+/// ImagingStudy in the bundle.
+fn extract_imaging_study(
+    bundle: &serde_json::Value,
+    uid: &str,
+) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let Some(entries) = bundle.get("entry").and_then(Value::as_array) else {
+        return Err(format!("ImagingStudy {uid} not found (empty response)."));
+    };
+    let mut first: Option<Value> = None;
+    for e in entries {
+        let Some(res) = e.get("resource") else {
+            continue;
+        };
+        if res.get("resourceType").and_then(Value::as_str) != Some("ImagingStudy") {
+            continue;
+        }
+        if crate::backend::fhir::updates::imaging_study_uid(res).as_deref() == Some(uid) {
+            return Ok(res.clone());
+        }
+        if first.is_none() {
+            first = Some(res.clone());
+        }
+    }
+    first.ok_or_else(|| format!("ImagingStudy with StudyInstanceUID {uid} not found."))
 }

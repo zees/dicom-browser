@@ -9,6 +9,7 @@ pub mod diff_viewer;
 pub mod dose_ref_viewer;
 pub mod extract_data_tab;
 pub mod fhir_notifications_view;
+pub mod fhir_resource_view;
 pub mod fhir_subscriptions_dialog;
 pub mod mlc_view;
 pub mod mpr_viewer;
