@@ -471,6 +471,28 @@ impl DicomBrowserApp {
                     }
                     self.status = "Dose references ready".to_owned();
                 }
+                TaskResult::FhirResourceReady { tab_idx, result } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::FhirResource {
+                            viewer, loading, ..
+                        } = &mut tab.content
+                    {
+                        match result {
+                            Ok(resource) => {
+                                viewer.set_resource(resource);
+                                if let Some(label) = viewer.tab_label() {
+                                    tab.label = label;
+                                }
+                                self.status = "ImagingStudy loaded".to_owned();
+                            }
+                            Err(e) => {
+                                viewer.set_error(e.clone());
+                                self.status = format!("ImagingStudy load failed: {e}");
+                            }
+                        }
+                        *loading = false;
+                    }
+                }
                 TaskResult::ReferencesLoaded { sop_uid, result } => {
                     let entry = self.instance_refs.entry(sop_uid).or_default();
                     match result {

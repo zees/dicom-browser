@@ -45,6 +45,7 @@ pub(super) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
     position: TabBarPosition,
+    fhir: &mut crate::app::fhir_state::FhirState,
     ui: &mut egui::Ui,
 ) -> Vec<TabAction> {
     let mut actions = Vec::new();
@@ -136,7 +137,7 @@ pub(super) fn show_instance_tabs(
         if let Some(i) = clicked_tab {
             *active_tab = i;
         }
-        show_active_tab_content(tabs, *active_tab, ui, &mut actions);
+        show_active_tab_content(tabs, *active_tab, fhir, ui, &mut actions);
     });
 
     actions
@@ -146,6 +147,7 @@ pub(super) fn show_instance_tabs(
 fn show_active_tab_content(
     tabs: &mut [ViewerTab],
     active: usize,
+    fhir: &mut crate::app::fhir_state::FhirState,
     ui: &mut egui::Ui,
     actions: &mut Vec<TabAction>,
 ) {
@@ -296,6 +298,15 @@ fn show_active_tab_content(
                 show_loading_spinner(ui, "Loading dose references...");
             }
             TabContent::DoseReference { viewer, .. } => {
+                viewer.show(ui);
+            }
+            TabContent::FhirNotifications { viewer } => {
+                viewer.show(ui, fhir);
+            }
+            TabContent::FhirResource { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching ImagingStudy...");
+            }
+            TabContent::FhirResource { viewer, .. } => {
                 viewer.show(ui);
             }
         }
@@ -612,6 +623,8 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::CreateZip { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
+        TabContent::FhirNotifications { .. } => false,
+        TabContent::FhirResource { loading, .. } => *loading,
     }
 }
 
@@ -638,6 +651,8 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Delete { viewer } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
+        TabContent::FhirNotifications { .. } => "FHIR notifications".to_owned(),
+        TabContent::FhirResource { study_uid, .. } => study_uid.clone(),
     }
 }
 

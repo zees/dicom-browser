@@ -36,6 +36,10 @@ pub struct SettingsDialog {
     /// Last valid parsed value; `query_timeout_text` is the editable buffer.
     query_timeout_secs: u64,
     query_timeout_text: String,
+    /// Local port for the FHIR subscription webhook listener. `_text` is the
+    /// editable buffer; `webhook_bind_port` holds the last valid parse.
+    webhook_bind_port: u16,
+    webhook_bind_port_text: String,
 }
 
 impl Default for SettingsDialog {
@@ -61,6 +65,8 @@ impl Default for SettingsDialog {
             cfind_charset: CFindCharacterSet::default(),
             query_timeout_secs: 10,
             query_timeout_text: "10".to_owned(),
+            webhook_bind_port: 9090,
+            webhook_bind_port_text: "9090".to_owned(),
         }
     }
 }
@@ -78,6 +84,8 @@ impl SettingsDialog {
         self.cfind_charset = s.cfind_charset;
         self.query_timeout_secs = s.query_timeout_secs;
         self.query_timeout_text = s.query_timeout_secs.to_string();
+        self.webhook_bind_port = s.webhook_bind_port;
+        self.webhook_bind_port_text = s.webhook_bind_port.to_string();
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.image_interpolation_changed = false;
@@ -174,6 +182,25 @@ impl SettingsDialog {
                         }
                     });
                 if self.tab_bar_position != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("FHIR webhook port:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.webhook_bind_port_text)
+                        .desired_width(80.0),
+                );
+                resp.on_hover_text(
+                    "Local TCP port the FHIR subscription webhook listener binds. One \
+                     listener serves all servers; each FHIR connection sets its own \
+                     reachable callback URL.",
+                );
+                if let Ok(p) = self.webhook_bind_port_text.trim().parse::<u16>()
+                    && p != 0
+                    && p != self.webhook_bind_port
+                {
+                    self.webhook_bind_port = p;
                     self.dirty = true;
                 }
                 ui.end_row();
@@ -450,5 +477,9 @@ impl SettingsDialog {
 
     pub fn applied_query_timeout_secs(&self) -> u64 {
         self.query_timeout_secs
+    }
+
+    pub fn applied_webhook_bind_port(&self) -> u16 {
+        self.webhook_bind_port
     }
 }

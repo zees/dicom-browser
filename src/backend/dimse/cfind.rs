@@ -46,7 +46,12 @@ impl DimseBackend {
         identifier: InMemDicomObject,
         on_dataset: &mut dyn FnMut(InMemDicomObject),
     ) -> Result<(), BackendError> {
-        self.do_cfind_stream_cancellable(sop_class_uid, identifier, &QueryCancel::none(), on_dataset)
+        self.do_cfind_stream_cancellable(
+            sop_class_uid,
+            identifier,
+            &QueryCancel::none(),
+            on_dataset,
+        )
     }
 
     /// Cancellable [`Self::do_cfind_stream`].

@@ -410,6 +410,30 @@ impl eframe::App for DicomBrowserApp {
         self.handle_os_drop(ui.ctx());
         self.process_background_results(ui);
 
+        // One-time background sweep of all configured FHIR servers: discover our
+        // subscriptions and reactivate any the server dropped, so the webhook is
+        // ready independently of which backend we're browsing.
+        if !self.fhir_startup_done {
+            self.fhir_startup_done = true;
+            let fhir_conns: Vec<crate::config::FhirConfig> = self
+                .address_bar
+                .history
+                .iter()
+                .filter_map(|c| match c {
+                    crate::config::Connection::Fhir(cfg) => Some(cfg.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.fhir_state.begin_startup_discovery(fhir_conns);
+        }
+
+        // Drain FHIR webhook/patient channels every frame so notifications are
+        // never dropped while the dialog/tab is closed. A returned label means a
+        // new notification arrived — surface it in the status bar.
+        if let Some(msg) = self.fhir_state.pump(ui.ctx()) {
+            self.status = msg;
+        }
+
         // ── Sync MPR fullscreen state from the active viewer ──────────────────
         // Read what the viewer decided last frame, then update the OS viewport.
         let viewer_wants_fullscreen = self
@@ -471,7 +495,11 @@ impl eframe::App for DicomBrowserApp {
                             ui.close();
                         }
                         if ui.button("FHIR Subscriptions...").clicked() {
-                            self.get_updates_dialog.open();
+                            self.fhir_subscriptions_dialog.open();
+                            ui.close();
+                        }
+                        if ui.button("FHIR Notifications").clicked() {
+                            self.open_fhir_notifications();
                             ui.close();
                         }
                     });
@@ -528,8 +556,11 @@ impl eframe::App for DicomBrowserApp {
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
             s.query_timeout_secs = self.settings_dialog.applied_query_timeout_secs();
+            s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
             self.tab_bar_position = s.tab_bar_position;
             self.query_timeout_secs = s.query_timeout_secs;
+            // Apply the new webhook port live; it rebinds on the next create/refresh.
+            self.fhir_state.bind_port = s.webhook_bind_port;
             if s.disable_splash {
                 self.splash_start = None;
             }
@@ -597,14 +628,23 @@ impl eframe::App for DicomBrowserApp {
         }
 
         self.attribute_lookup_dialog.show(ui.ctx());
-        self.get_updates_dialog
-            .show(ui.ctx(), &self.address_bar.history);
+        let active_fhir_addr = self.active_fhir_config().map(|c| c.address);
+        if self.fhir_subscriptions_dialog.show(
+            ui.ctx(),
+            &mut self.fhir_state,
+            &self.address_bar.history,
+            active_fhir_addr.as_deref(),
+        ) {
+            self.open_fhir_notifications();
+        }
         self.show_tls_cert_prompt(ui.ctx());
 
         if !self.mpr_fullscreen {
             // ----------------------------------------------------------------
             // Status bar (bottom)
             // ----------------------------------------------------------------
+            let unread = self.fhir_state.unread();
+            let mut open_notifs = false;
             egui::Panel::bottom("status_bar")
                 .min_size(24.0)
                 .show(ui, |ui| {
@@ -625,9 +665,24 @@ impl eframe::App for DicomBrowserApp {
                                 .small()
                                 .color(Color32::from_gray(120)),
                             );
+                            // Unread FHIR notifications badge — click to open the
+                            // Notifications view (independent of any backend).
+                            if unread > 0 {
+                                ui.add_space(12.0);
+                                if ui
+                                    .button(RichText::new(format!("🔔 {unread} FHIR")).small())
+                                    .on_hover_text("New FHIR notifications — click to view")
+                                    .clicked()
+                                {
+                                    open_notifs = true;
+                                }
+                            }
                         });
                     });
                 });
+            if open_notifs {
+                self.open_fhir_notifications();
+            }
 
             // ----------------------------------------------------------------
             // Right panels — added furthest-right first.
@@ -666,6 +721,7 @@ impl eframe::App for DicomBrowserApp {
                             &mut self.instance_tabs,
                             &mut self.active_tab,
                             self.tab_bar_position,
+                            &mut self.fhir_state,
                             ui,
                         );
                         self.handle_tab_actions(actions, ui.ctx());
@@ -877,6 +933,8 @@ impl eframe::App for DicomBrowserApp {
                             }
                         })
                         .collect();
+                    let has_ref_backend = self.reference_backend.is_some();
+                    let has_fhir_backend = self.active_fhir_config().is_some();
                     let actions = tree_view::show_tree(
                         ui,
                         &self.patients,
@@ -885,7 +943,8 @@ impl eframe::App for DicomBrowserApp {
                         &open_attribute_files,
                         &self.search_marks,
                         &self.instance_refs,
-                        self.reference_backend.is_some(),
+                        has_ref_backend,
+                        has_fhir_backend,
                     );
                     self.handle_tree_actions(actions, ui);
                 } else if self.show_viewer {
@@ -897,6 +956,7 @@ impl eframe::App for DicomBrowserApp {
                         &mut self.instance_tabs,
                         &mut self.active_tab,
                         self.tab_bar_position,
+                        &mut self.fhir_state,
                         ui,
                     );
                     self.handle_tab_actions(actions, ui.ctx());

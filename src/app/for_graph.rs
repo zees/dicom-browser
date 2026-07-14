@@ -269,12 +269,24 @@ mod tests {
         // REG1 relates A(fixed) and B(+10x); REG2 relates B(fixed) and C(+5y).
         let regs = vec![
             vec![
-                RegItem { for_uid: "A".into(), matrix: identity4() },
-                RegItem { for_uid: "B".into(), matrix: translation(10.0, 0.0, 0.0) },
+                RegItem {
+                    for_uid: "A".into(),
+                    matrix: identity4(),
+                },
+                RegItem {
+                    for_uid: "B".into(),
+                    matrix: translation(10.0, 0.0, 0.0),
+                },
             ],
             vec![
-                RegItem { for_uid: "B".into(), matrix: identity4() },
-                RegItem { for_uid: "C".into(), matrix: translation(0.0, 5.0, 0.0) },
+                RegItem {
+                    for_uid: "B".into(),
+                    matrix: identity4(),
+                },
+                RegItem {
+                    for_uid: "C".into(),
+                    matrix: translation(0.0, 5.0, 0.0),
+                },
             ],
         ];
         let g = ForGraph::from_regs(&regs);
@@ -286,8 +298,14 @@ mod tests {
     #[test]
     fn unconnected_frame_returns_none() {
         let regs = vec![vec![
-            RegItem { for_uid: "A".into(), matrix: identity4() },
-            RegItem { for_uid: "B".into(), matrix: translation(10.0, 0.0, 0.0) },
+            RegItem {
+                for_uid: "A".into(),
+                matrix: identity4(),
+            },
+            RegItem {
+                for_uid: "B".into(),
+                matrix: translation(10.0, 0.0, 0.0),
+            },
         ]];
         let g = ForGraph::from_regs(&regs);
         assert!(g.transform_between("A", "Z").is_none());
