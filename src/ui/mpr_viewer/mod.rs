@@ -935,8 +935,11 @@ impl MprViewer {
         // Dose wash: snapshot the first visible overlay so it can be reconstructed
         // in the beam plane alongside the CT. Re-render the slice when the dose
         // changes (show/hide, alpha, display range, or the dose volume itself).
-        let dose_snapshot: Option<DoseOverlayParams> =
-            self.overlays.iter().find(|o| o.visible).map(|o| DoseOverlayParams {
+        let dose_snapshot: Option<DoseOverlayParams> = self
+            .overlays
+            .iter()
+            .find(|o| o.visible)
+            .map(|o| DoseOverlayParams {
                 volume: Arc::clone(&o.volume),
                 iop: o.iop,
                 alpha: o.alpha,

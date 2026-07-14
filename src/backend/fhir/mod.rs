@@ -13,7 +13,7 @@
 pub mod updates;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dicom_object::DefaultDicomObject;
@@ -42,6 +42,10 @@ pub struct FhirBackend {
     studies_cache: Mutex<HashMap<String, Value>>,
     /// Resolved DICOMweb base URL per StudyInstanceUID.
     endpoint_cache: Mutex<HashMap<String, String>>,
+    /// One reusable DICOMweb backend per resolved endpoint URL, so the HTTP/TLS
+    /// client (and its warm connection pool) is built once per endpoint instead
+    /// of once per retrieval.
+    dicomweb_cache: Mutex<HashMap<String, Arc<DicomwebBackend>>>,
     /// Whether the server advertises `ImagingStudy:subject` in searchInclude.
     /// Probed lazily from /metadata on the first query.
     include_supported: Mutex<Option<bool>>,
@@ -56,6 +60,7 @@ impl FhirBackend {
             client,
             studies_cache: Mutex::new(HashMap::new()),
             endpoint_cache: Mutex::new(HashMap::new()),
+            dicomweb_cache: Mutex::new(HashMap::new()),
             include_supported: Mutex::new(None),
         }
     }
@@ -344,12 +349,14 @@ impl FhirBackend {
         http_fallback
     }
 
-    /// Build a transient DicomwebBackend pointed at the resolved retrieval
-    /// endpoint, sharing this backend's JWT token.
+    /// Return the DicomwebBackend for the study's resolved retrieval endpoint,
+    /// sharing this backend's JWT token. Backends are cached per endpoint URL
+    /// so the HTTP/TLS client and its connection pool are reused across
+    /// retrievals.
     fn dicomweb_for_study(
         &self,
         study_instance_uid: &str,
-    ) -> Result<DicomwebBackend, BackendError> {
+    ) -> Result<Arc<DicomwebBackend>, BackendError> {
         let url = {
             let cache = self.endpoint_cache.lock().expect("endpoint cache poisoned");
             cache.get(study_instance_uid).cloned()
@@ -368,12 +375,18 @@ impl FhirBackend {
                     )))?
             }
         };
-        Ok(DicomwebBackend::new(DicomWebConfig {
+        let mut cache = self.dicomweb_cache.lock().expect("dicomweb cache poisoned");
+        if let Some(backend) = cache.get(&url) {
+            return Ok(Arc::clone(backend));
+        }
+        let backend = Arc::new(DicomwebBackend::new(DicomWebConfig {
             name: None,
-            address: url,
+            address: url.clone(),
             jwt_token: self.jwt_token.clone(),
             query_on_connect: true,
-        }))
+        }));
+        cache.insert(url, Arc::clone(&backend));
+        Ok(backend)
     }
 
     /// Fetch (or re-fetch) the ImagingStudy resource for the given DICOM UID,
@@ -1192,4 +1205,39 @@ fn strip_dicom_uid_prefix(s: &str) -> String {
         .or_else(|| s.strip_prefix("urn:dicom:uid:"))
         .unwrap_or(s)
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FhirConfig;
+
+    /// Studies resolving to the same endpoint URL must share one cached
+    /// `DicomwebBackend` (and thus one HTTP/TLS client); a different endpoint
+    /// gets its own.
+    #[test]
+    fn dicomweb_backend_is_cached_per_endpoint() {
+        let backend = FhirBackend::new(FhirConfig::new("http://fhir.example/fhir"));
+        {
+            let mut cache = backend.endpoint_cache.lock().unwrap();
+            cache.insert("1.2.3".to_owned(), "http://pacs.example/wado".to_owned());
+            cache.insert("4.5.6".to_owned(), "http://pacs.example/wado".to_owned());
+            cache.insert("7.8.9".to_owned(), "http://other.example/wado".to_owned());
+        }
+
+        let a1 = backend.dicomweb_for_study("1.2.3").unwrap();
+        let a2 = backend.dicomweb_for_study("1.2.3").unwrap();
+        let b = backend.dicomweb_for_study("4.5.6").unwrap();
+        let c = backend.dicomweb_for_study("7.8.9").unwrap();
+
+        assert!(Arc::ptr_eq(&a1, &a2), "same study must reuse the backend");
+        assert!(
+            Arc::ptr_eq(&a1, &b),
+            "studies sharing an endpoint must reuse the backend"
+        );
+        assert!(
+            !Arc::ptr_eq(&a1, &c),
+            "distinct endpoints must get distinct backends"
+        );
+    }
 }
