@@ -327,9 +327,8 @@ pub(super) fn decode_reference_images(
         return None;
     }
 
-    let origin_mm =
-        choose_origin_mm(referenced_images, &ref_image_positions, iop_for_origin)
-            .unwrap_or([0.0, 0.0, 0.0]);
+    let origin_mm = choose_origin_mm(referenced_images, &ref_image_positions, iop_for_origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
 
     Some(DecodedRefImages {
         ref_image_geometry,

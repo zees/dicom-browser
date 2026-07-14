@@ -350,6 +350,14 @@ pub struct FhirConfig {
     /// only checks availability and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Base URL this server should use to reach *this* application's webhook for
+    /// FHIR subscription notifications (scheme + host + port, e.g.
+    /// `http://192.168.1.50:9090`). The `/webhook/fhir/{client_id}/{sub_id}` path
+    /// is appended automatically. When empty, defaults to
+    /// `http://localhost:{webhook_bind_port}`. Per-connection because network
+    /// reachability of this client differs per server (LAN / NAT / proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_callback_url: Option<String>,
 }
 
 impl FhirConfig {
@@ -359,6 +367,7 @@ impl FhirConfig {
             address: address.into(),
             jwt_token: None,
             query_on_connect: default_query_on_connect(),
+            webhook_callback_url: None,
         }
     }
 }
@@ -735,6 +744,22 @@ pub struct AppSettings {
     /// it is cancelled. Applies to every backend. `0` disables the timeout.
     #[serde(default = "default_query_timeout_secs")]
     pub query_timeout_secs: u64,
+    /// Stable per-install identifier embedded in FHIR subscription webhook paths
+    /// (`.../webhook/fhir/{client_id}/{sub_id}`). Lets us recognize which
+    /// server-side subscriptions belong to this client regardless of host/port.
+    /// Empty until first use; [`AppSettings::ensure_client_id`] fills and
+    /// persists it.
+    #[serde(default)]
+    pub client_id: String,
+    /// Local TCP port the single FHIR webhook listener binds. One listener
+    /// serves every subscription across all servers (routed by URL path); the
+    /// server-reachable host is configured per FHIR connection.
+    #[serde(default = "default_webhook_bind_port")]
+    pub webhook_bind_port: u16,
+}
+
+fn default_webhook_bind_port() -> u16 {
+    9090
 }
 
 fn default_show_bone_surface() -> bool {
@@ -758,11 +783,24 @@ impl Default for AppSettings {
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
             query_timeout_secs: default_query_timeout_secs(),
+            client_id: String::new(),
+            webhook_bind_port: default_webhook_bind_port(),
         }
     }
 }
 
 impl AppSettings {
+    /// Return the stable client id, generating and persisting a fresh UUID on
+    /// first use. Called once at startup so FHIR subscription webhook paths have
+    /// a stable identifier across restarts.
+    pub fn ensure_client_id(&mut self) -> String {
+        if self.client_id.is_empty() {
+            self.client_id = uuid::Uuid::new_v4().to_string();
+            let _ = self.save();
+        }
+        self.client_id.clone()
+    }
+
     pub fn load_or_default() -> Self {
         let path = settings_path();
         if path.exists() {

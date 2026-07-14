@@ -232,14 +232,17 @@ impl DicomBrowserApp {
                 ..StudyQuery::default()
             };
             let tx_progress = tx.clone();
-            let result =
-                backend.query_studies_cancellable(&query, &cancel, &mut |processed, total, parsed| {
+            let result = backend.query_studies_cancellable(
+                &query,
+                &cancel,
+                &mut |processed, total, parsed| {
                     let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
                         processed,
                         total,
                         parsed,
                     });
-                });
+                },
+            );
             let _ = tx.send(TaskResult::PatientsLoaded { query_gen, result });
         });
     }

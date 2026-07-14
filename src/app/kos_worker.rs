@@ -169,7 +169,10 @@ pub(super) fn load_kos_into_mpr(
             RefKind::RtStruct => struct_refs.push(r),
             RefKind::RtDose => dose_refs.push(r),
             RefKind::Reg => reg_refs.push(r),
-            RefKind::Skip => debug!("KOS: ignoring reference {} ({})", r.sop_uid, r.sop_class_uid),
+            RefKind::Skip => debug!(
+                "KOS: ignoring reference {} ({})",
+                r.sop_uid, r.sop_class_uid
+            ),
         }
     }
 
@@ -545,7 +548,11 @@ fn build_alt_bases(
             _ => (identity4(), false),
         };
 
-        let modality = sv.volume.modality.clone().unwrap_or_else(|| "IMG".to_owned());
+        let modality = sv
+            .volume
+            .modality
+            .clone()
+            .unwrap_or_else(|| "IMG".to_owned());
         let label = format!("{modality} ({} img)", sv.volume.n_slices());
         out.push(BaseImageSetMsg {
             label,
@@ -570,7 +577,12 @@ fn ref_uids(r: &KosRef, fallback_study: &str) -> (String, String, String, String
     } else {
         r.study_uid.clone()
     };
-    (study, r.series_uid.clone(), r.sop_uid.clone(), r.sop_class_uid.clone())
+    (
+        study,
+        r.series_uid.clone(),
+        r.sop_uid.clone(),
+        r.sop_class_uid.clone(),
+    )
 }
 
 fn fetch_object(

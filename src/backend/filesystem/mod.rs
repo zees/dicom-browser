@@ -24,9 +24,8 @@ use db::{
     REFERENCES_FROM_SQL, ROOT_MAX_AGE_SECS, delete_sops_in_root_txn, evict_stale_roots,
     file_path_for_sop_in_root, finalize_db_connection, insert_instance, load_all_for_root,
     load_file_mtimes_for_root, open_db, paths_for_series_in_root, query_references,
-    record_for_sop_in_root,
-    records_for_scope, recover_db_after_unclean_shutdown, referrers_in_root, root_scope_params,
-    stamp_root, store_references,
+    record_for_sop_in_root, records_for_scope, recover_db_after_unclean_shutdown,
+    referrers_in_root, root_scope_params, stamp_root, store_references,
 };
 use parser::{
     InstanceRecord, file_mtime, group_into_patients, instance_attributes_from_record, now_unix,
