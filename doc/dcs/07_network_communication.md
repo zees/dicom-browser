@@ -20,7 +20,7 @@
 
 #### 7.2.1.1 Sequencing of Real-World Activities
 
-The SCU processes one DIMSE operation per association. Multiple concurrent associations are supported up to `max_associations` via a counting semaphore. The overall sequence for each operation is:
+The SCU processes one DIMSE operation per association, except for Trans-Move direct sends, where one association carries up to `cstore_chunk_size` C-STORE operations (see 5.2.5.1). Multiple concurrent associations are supported up to `max_associations` via a counting semaphore. The overall sequence for each operation is:
 
 1. Acquire a semaphore permit.
 2. Open a TCP connection to the remote SCP.

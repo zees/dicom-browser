@@ -42,7 +42,8 @@ pub fn echo(config: &DimseConfig) -> Result<(), String> {
         config,
         "C-ECHO",
     )
-    .map_err(|e: BackendError| {
+    .map_err(|e| {
+        let e = BackendError::from(e);
         error!("DIMSE C-ECHO: association failed: {}", e.0);
         e.0
     })?;

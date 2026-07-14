@@ -36,6 +36,7 @@ Uses the same association parameters as all DIMSE services (see 6.2.7). No separ
 | Max PDU length | `max_pdu_length` | integer | `65536` | Maximum PDU receive size in bytes |
 | Transfer PDU length | `transfer_pdu_length` | integer | `0` | Max PDU size for retrieval associations (0 = use `max_pdu_length`) |
 | Max associations | `max_associations` | integer | `10` | Max concurrent outbound associations (default 100 per UI display, stored as 10) |
+| C-STORE batch size | `cstore_chunk_size` | integer | `25` | Max C-STORE operations sent per association in Trans-Move direct sends |
 | JWT token | `jwt_token` | string | — | Bearer token for User Identity Negotiation |
 | Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations |
 | TLS server name | `tls_server_name` | string | — | SNI hostname for DICOM-TLS (derived from address host when absent) |

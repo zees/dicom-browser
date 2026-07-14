@@ -1,7 +1,22 @@
 # Plan 10 — Batched, parallel C-STORE for trans-move (send)
 
-Status: **not started** (⬜). Backend + app-worker change. No public trait break;
-adds one backend method and reworks the Direct-mode send worker.
+Status: **implemented** (✅, 2026-07-14). Backend + app-worker change. No public
+trait break; adds `store_shard` / `store_parallelism` / `store_chunk_size` to
+`DicomBackend` (all with defaults) and reworks the Direct-mode send worker into
+the shard engine described below. Decisions taken on the open questions in §11:
+
+1. RT ordering is **always on** (no setting).
+2. `dicom-ul` **does** expose the A-ASSOCIATE-RJ result structurally
+   (`Error::Rejected { association_rj.result }`), so §6.1/§6.2 are implemented
+   structurally in `assoc.rs` (`EstablishClass` + `classify_rejection` /
+   `classify_connect_io`); the retrieve-side string heuristic moved to
+   `backend::is_retryable_transfer_error`.
+3. Backend-source retrieval is **just-in-time** per instance while the store
+   association is open (no pipelining), with the pre-existing retry ladder.
+4. Chunk size default **25** (`cstore_chunk_size`, Expert settings).
+5. `SeriesStart` is emitted **per phase** (label = series label, or
+   "<phase> — N series" plus one log line per series); the dialog renders it
+   unchanged as the current progress group.
 
 Today every instance sent to a DIMSE target opens its **own** association, sends a
 single C-STORE, and aborts. This plan replaces that with a **shard-per-association**

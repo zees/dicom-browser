@@ -119,6 +119,7 @@ struct EntryEditBuffer {
     max_pdu_length: String,
     transfer_pdu_length: String,
     max_associations: String,
+    cstore_chunk_size: String,
 }
 
 impl Default for EntryEditBuffer {
@@ -143,6 +144,7 @@ impl Default for EntryEditBuffer {
             max_pdu_length: defaults.max_pdu_length.to_string(),
             transfer_pdu_length: defaults.transfer_pdu_length.to_string(),
             max_associations: defaults.max_associations.to_string(),
+            cstore_chunk_size: defaults.cstore_chunk_size.to_string(),
         }
     }
 }
@@ -177,6 +179,7 @@ impl EntryEditBuffer {
             buf.max_pdu_length = d.max_pdu_length.to_string();
             buf.transfer_pdu_length = d.transfer_pdu_length.to_string();
             buf.max_associations = d.max_associations.to_string();
+            buf.cstore_chunk_size = d.cstore_chunk_size.to_string();
         }
         buf
     }
@@ -244,6 +247,7 @@ impl EntryEditBuffer {
                 max_pdu_length: self.max_pdu_length.trim().parse().unwrap_or(262_144),
                 transfer_pdu_length: self.transfer_pdu_length.trim().parse().unwrap_or(0),
                 max_associations: self.max_associations.trim().parse().unwrap_or(10),
+                cstore_chunk_size: self.cstore_chunk_size.trim().parse().unwrap_or(25),
             }),
         }
     }
@@ -749,6 +753,10 @@ impl ConnectionSettingsDialog {
 
                                 ui.label("Max associations:");
                                 ui.text_edit_singleline(&mut self.buffer.max_associations);
+                                ui.end_row();
+
+                                ui.label("C-STORE batch size\n(instances/association):");
+                                ui.text_edit_singleline(&mut self.buffer.cstore_chunk_size);
                                 ui.end_row();
                             });
                     });
