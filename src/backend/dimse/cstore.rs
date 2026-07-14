@@ -101,7 +101,12 @@ impl DimseBackend {
         receive_cstore_rsp(&mut assoc, &sop_instance_uid)?;
 
         info!("C-STORE complete: sop_instance={sop_instance_uid}");
-        let _ = assoc.abort();
+        // Graceful teardown: A-RELEASE-RQ / A-RELEASE-RP, not A-ABORT. Aborting
+        // after a successful C-STORE-RSP is protocol-unclean and makes the SCP
+        // log a spurious "association aborted by peer" WARN per instance.
+        if let Err(e) = assoc.release() {
+            debug!("C-STORE release failed (data already stored): {e}");
+        }
         Ok(())
     }
 
@@ -187,7 +192,12 @@ impl DimseBackend {
         receive_cstore_rsp(&mut assoc, &sop_instance_uid)?;
 
         info!("C-STORE (object) complete: sop_instance={sop_instance_uid}");
-        let _ = assoc.abort();
+        // Graceful teardown: A-RELEASE-RQ / A-RELEASE-RP, not A-ABORT. Aborting
+        // after a successful C-STORE-RSP is protocol-unclean and makes the SCP
+        // log a spurious "association aborted by peer" WARN per instance.
+        if let Err(e) = assoc.release() {
+            debug!("C-STORE (object) release failed (data already stored): {e}");
+        }
         Ok(())
     }
 }
