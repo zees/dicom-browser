@@ -7,9 +7,10 @@
 // the segments to the viewer as source-agnostic `Structure3D { VoxelMask }`
 // objects that reconstruct into the same smoothed 3D meshes as RTSTRUCT ROIs.
 //
-// Only axial (approximately identity ImageOrientationPatient) frames are
-// reconstructed accurately — the dominant case for clinical SEG objects and
-// consistent with the RTSTRUCT contour pipeline's axial assumption.
+// Each frame's pixels are resampled through its ImageOrientationPatient onto a
+// patient-axis-aligned grid, so every axis-aligned orientation (HFS/FFS/HFP/
+// FFP/decubitus) is placed exactly; truly oblique frames are reconstructed
+// approximately (see the `is_axial` guard).
 // ---------------------------------------------------------------------------
 
 use log::{debug, warn};
@@ -288,47 +289,40 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     if !is_axial(iop) {
         debug!("SEG: non-axial ImageOrientationPatient {iop:?} — reconstruction is approximate");
     }
+    let col_dir = [iop[0], iop[1], iop[2]];
+    let row_dir = [iop[3], iop[4], iop[5]];
 
-    // Reconstruct along the patient z axis (axial assumption). Group frames by
-    // distinct z (ImagePositionPatient[2]) to size the slice stack.
-    let mut zs: Vec<f32> = frame_infos.iter().flatten().map(|fi| fi.ipp[2]).collect();
-    if zs.is_empty() {
-        return Err("no frame plane positions".to_owned());
-    }
-    zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    zs.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
-    let dz = slice_sp_hint
-        .filter(|v| *v > 0.0)
-        .or_else(|| (zs.len() >= 2).then(|| (zs[1] - zs[0]).abs()))
-        .filter(|v| *v > 0.0)
-        .unwrap_or(1.0);
-    let z0 = zs[0];
-
-    // In-plane origin: the shared x/y of the axial frames (take the min-z frame).
-    let anchor = frame_infos
+    // Slice spacing: prefer the explicit hint, else the gap between the two
+    // nearest distinct frame planes measured along the frame normal.
+    let normal = slice_normal(iop);
+    let mut ws: Vec<f32> = frame_infos
         .iter()
         .flatten()
-        .min_by(|a, b| {
-            a.ipp[2]
-                .partial_cmp(&b.ipp[2])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .ok_or("no anchor frame")?;
+        .map(|fi| dot(fi.ipp, normal))
+        .collect();
+    if ws.is_empty() {
+        return Err("no frame plane positions".to_owned());
+    }
+    ws.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ws.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+    let dz = slice_sp_hint
+        .filter(|v| *v > 0.0)
+        .or_else(|| (ws.len() >= 2).then(|| (ws[1] - ws[0]).abs()))
+        .filter(|v| *v > 0.0)
+        .unwrap_or(1.0);
 
-    // Frame plane → integer z index (0-based over the sorted distinct planes).
-    let plane_index = |z: f32| -> i32 { ((z - z0) / dz).round() as i32 };
-
-    // Collect occupied voxels per segment in integer (z, row, col) coordinates.
-    // SEG frames are typically stored at the full source-image resolution
-    // (e.g. 1024²) while a segment occupies a tiny region, so we crop each
-    // segment to its own bounding box rather than meshing the whole frame — the
-    // full grid would blow past the SDF voxel budget for a handful of voxels.
+    // Collect each occupied voxel's true patient position per segment,
+    // honouring the frame IOP (so e.g. FFS `col_dir = −x` is placed, not
+    // mirrored). SEG frames are typically stored at the full source-image
+    // resolution (e.g. 1024²) while a segment occupies a tiny region, so we
+    // keep only the occupied voxels and grid each segment to its own bounding
+    // box below — the full grid would blow past the SDF voxel budget for a
+    // handful of voxels.
     use std::collections::BTreeMap;
-    let mut seg_voxels: BTreeMap<i32, Vec<(i32, i32, i32)>> = BTreeMap::new();
+    let mut seg_voxels: BTreeMap<i32, Vec<[f32; 3]>> = BTreeMap::new();
 
     for (f, info) in frame_infos.iter().enumerate() {
         let Some(info) = info else { continue };
-        let z = plane_index(info.ipp[2]);
         let voxels = seg_voxels.entry(info.seg_num).or_default();
         for p in 0..frame_len {
             let occ = if fractional {
@@ -343,54 +337,25 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
                     .unwrap_or(false)
             };
             if occ {
-                voxels.push((z, (p / cols) as i32, (p % cols) as i32));
+                let r = (p / cols) as f32;
+                let c = (p % cols) as f32;
+                voxels.push(voxel_patient_mm(
+                    info.ipp, col_dir, row_dir, row_sp, col_sp, r, c,
+                ));
             }
         }
     }
 
-    // One-voxel empty border so the iso-surface closes and the distance
-    // transform always has an "outside" reference voxel.
-    const MARGIN: i32 = 1;
+    let spacing_xyz = axis_aligned_spacing(iop, row_sp, col_sp, dz);
     let mut segments = Vec::new();
     for (seg_num, voxels) in seg_voxels {
         if voxels.is_empty() {
             continue;
         }
-        let mut lo = [i32::MAX; 3];
-        let mut hi = [i32::MIN; 3];
-        for &(z, r, c) in &voxels {
-            for (i, v) in [z, r, c].into_iter().enumerate() {
-                lo[i] = lo[i].min(v);
-                hi[i] = hi[i].max(v);
-            }
-        }
-        let z_lo = lo[0] - MARGIN;
-        let r_lo = lo[1] - MARGIN;
-        let c_lo = lo[2] - MARGIN;
-        let nz_c = (hi[0] - z_lo + 1 + MARGIN) as usize;
-        let ny_c = (hi[1] - r_lo + 1 + MARGIN) as usize;
-        let nx_c = (hi[2] - c_lo + 1 + MARGIN) as usize;
-        let total = nx_ny_nz(nx_c, ny_c, nz_c);
-        if total == 0 || total > MAX_MASK_VOXELS {
-            warn!("SEG: segment {seg_num} grid too large ({total} voxels) — skipping");
+        let Some(grid) = build_axis_aligned_grid(&voxels, spacing_xyz) else {
+            warn!("SEG: segment {seg_num} grid too large or degenerate — skipping");
             continue;
-        }
-
-        let mut occupancy = vec![false; total];
-        for &(z, r, c) in &voxels {
-            let zi = (z - z_lo) as usize;
-            let yi = (r - r_lo) as usize;
-            let xi = (c - c_lo) as usize;
-            occupancy[zi * ny_c * nx_c + yi * nx_c + xi] = true;
-        }
-
-        // Patient-mm centre of the cropped voxel (0,0,0). For axial frames the
-        // in-plane axes map col→x, row→y from the anchor frame's IPP.
-        let origin_patient_mm = [
-            anchor.ipp[0] + c_lo as f32 * col_sp,
-            anchor.ipp[1] + r_lo as f32 * row_sp,
-            z0 + z_lo as f32 * dz,
-        ];
+        };
 
         let (label, color) = segment_meta.get(&seg_num).cloned().unwrap_or_else(|| {
             (
@@ -399,16 +364,18 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
             )
         });
         debug!(
-            "SEG: segment {seg_num} '{label}' voxels={} dims=({nz_c},{ny_c},{nx_c}) spacing=({dz},{row_sp},{col_sp})",
-            voxels.len()
+            "SEG: segment {seg_num} '{label}' voxels={} dims={:?} spacing_xyz={spacing_xyz:?} origin={:?}",
+            voxels.len(),
+            grid.dims,
+            grid.origin_patient_mm,
         );
         segments.push(ParsedSegment {
             label,
             color,
-            origin_patient_mm,
-            spacing: (dz, row_sp, col_sp),
-            dims: (nz_c, ny_c, nx_c),
-            occupancy,
+            origin_patient_mm: grid.origin_patient_mm,
+            spacing: (spacing_xyz[2], spacing_xyz[1], spacing_xyz[0]),
+            dims: grid.dims,
+            occupancy: grid.occupancy,
         });
     }
 
@@ -418,6 +385,127 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     Ok(ParsedSegInstance {
         segments,
         source_series_uids,
+    })
+}
+
+// ── Patient-axis-aligned voxel placement ─────────────────────────────────────
+
+/// Patient-mm centre of the pixel at (row `r`, column `c`) of a frame located
+/// at `ipp`, per PS3.3 C.7.6.2.1.1: `ipp + c·col_sp·col_dir + r·row_sp·row_dir`.
+fn voxel_patient_mm(
+    ipp: [f32; 3],
+    col_dir: [f32; 3],
+    row_dir: [f32; 3],
+    row_sp: f32,
+    col_sp: f32,
+    r: f32,
+    c: f32,
+) -> [f32; 3] {
+    [
+        ipp[0] + c * col_sp * col_dir[0] + r * row_sp * row_dir[0],
+        ipp[1] + c * col_sp * col_dir[1] + r * row_sp * row_dir[1],
+        ipp[2] + c * col_sp * col_dir[2] + r * row_sp * row_dir[2],
+    ]
+}
+
+/// Grid spacing per patient axis `[x, y, z]`: the column / row / slice
+/// spacings are each assigned to the patient axis their direction cosine is
+/// (near-)aligned with. Exact for axis-aligned orientations; an approximation
+/// for oblique frames. Falls back to the canonical col→x, row→y, slice→z
+/// assignment on a degenerate IOP.
+fn axis_aligned_spacing(iop: [f32; 6], row_sp: f32, col_sp: f32, slice_sp: f32) -> [f32; 3] {
+    let argmax = |v: [f32; 3]| -> usize {
+        let a = [v[0].abs(), v[1].abs(), v[2].abs()];
+        if a[0] >= a[1] && a[0] >= a[2] {
+            0
+        } else if a[1] >= a[2] {
+            1
+        } else {
+            2
+        }
+    };
+    let mut sp = [0.0f32; 3];
+    sp[argmax([iop[0], iop[1], iop[2]])] = col_sp;
+    sp[argmax([iop[3], iop[4], iop[5]])] = row_sp;
+    sp[argmax(slice_normal(iop))] = slice_sp;
+    if sp.iter().all(|&v| v > 0.0) {
+        sp
+    } else {
+        [col_sp, row_sp, slice_sp]
+    }
+}
+
+/// A segment's occupancy resampled onto a patient-axis-aligned grid.
+struct AxisAlignedGrid {
+    /// Patient-mm centre of voxel (0,0,0): the minimum occupied patient corner
+    /// minus the one-voxel margin.
+    origin_patient_mm: [f32; 3],
+    /// (nz, ny, nx).
+    dims: (usize, usize, usize),
+    occupancy: Vec<bool>,
+}
+
+/// Resample occupied voxel centres (patient mm) onto a patient-axis-aligned
+/// grid: origin at the per-axis minimum, voxel index `round((p − origin) /
+/// spacing)`. Increasing index therefore always means increasing patient
+/// coordinate regardless of the source frame orientation — a sign-flipped axis
+/// (e.g. FFS `col_dir = −x`) simply reverses the index order. Returns `None`
+/// for empty/degenerate input or a grid beyond the voxel budget.
+fn build_axis_aligned_grid(voxels: &[[f32; 3]], spacing_xyz: [f32; 3]) -> Option<AxisAlignedGrid> {
+    // One-voxel empty border so the iso-surface closes and the distance
+    // transform always has an "outside" reference voxel.
+    const MARGIN: usize = 1;
+    // NaN spacings must fail this check too, hence the negated `>`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if voxels.is_empty() || spacing_xyz.iter().any(|&s| !(s > 0.0)) {
+        return None;
+    }
+
+    let mut lo = [f32::INFINITY; 3];
+    for v in voxels {
+        for i in 0..3 {
+            lo[i] = lo[i].min(v[i]);
+        }
+    }
+    if lo.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    let index_of = |v: &[f32; 3]| -> [usize; 3] {
+        let mut idx = [0usize; 3];
+        for i in 0..3 {
+            idx[i] = ((v[i] - lo[i]) / spacing_xyz[i]).round().max(0.0) as usize + MARGIN;
+        }
+        idx
+    };
+
+    let mut hi = [0usize; 3];
+    for v in voxels {
+        let idx = index_of(v);
+        for i in 0..3 {
+            hi[i] = hi[i].max(idx[i]);
+        }
+    }
+    let (nx, ny, nz) = (hi[0] + 1 + MARGIN, hi[1] + 1 + MARGIN, hi[2] + 1 + MARGIN);
+    let total = nx_ny_nz(nx, ny, nz);
+    if total == 0 || total > MAX_MASK_VOXELS {
+        return None;
+    }
+
+    let mut occupancy = vec![false; total];
+    for v in voxels {
+        let [xi, yi, zi] = index_of(v);
+        occupancy[zi * ny * nx + yi * nx + xi] = true;
+    }
+
+    Some(AxisAlignedGrid {
+        origin_patient_mm: [
+            lo[0] - MARGIN as f32 * spacing_xyz[0],
+            lo[1] - MARGIN as f32 * spacing_xyz[1],
+            lo[2] - MARGIN as f32 * spacing_xyz[2],
+        ],
+        dims: (nz, ny, nx),
+        occupancy,
     })
 }
 
@@ -868,6 +956,62 @@ mod tests {
         let a16 = ((128.0_f32 / 255.0) * 65535.0).round() as u16;
         let rgb = cielab_to_rgb(0, a16, a16);
         assert!(rgb.r() < 5 && rgb.g() < 5 && rgb.b() < 5, "got {rgb:?}");
+    }
+
+    #[test]
+    fn voxel_patient_mm_follows_iop() {
+        let ipp = [100.0, 20.0, 5.0];
+        // FFS: columns advance along −x.
+        let p = voxel_patient_mm(ipp, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 2.0, 0.5, 3.0, 4.0);
+        assert_eq!(p, [100.0 - 4.0 * 0.5, 20.0 + 3.0 * 2.0, 5.0]);
+    }
+
+    #[test]
+    fn axis_aligned_spacing_assigns_by_direction() {
+        // HFS: col→x, row→y, slice→z.
+        let hfs = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        assert_eq!(axis_aligned_spacing(hfs, 2.0, 0.5, 3.0), [0.5, 2.0, 3.0]);
+        // FFS: signs don't matter, only the axis each cosine lies on.
+        let ffs = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        assert_eq!(axis_aligned_spacing(ffs, 2.0, 0.5, 3.0), [0.5, 2.0, 3.0]);
+        // Decubitus-like: columns along +y, rows along +x.
+        let dec = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+        assert_eq!(axis_aligned_spacing(dec, 2.0, 0.5, 3.0), [2.0, 0.5, 3.0]);
+    }
+
+    /// FFS frames (`col_dir = −x`, `normal = −z`) must resample onto a grid
+    /// where increasing index means increasing patient coordinate, with the
+    /// origin at the minimum patient corner — not mirrored.
+    #[test]
+    fn ffs_frames_resample_to_patient_axis_grid() {
+        let iop = [-1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let col_dir = [iop[0], iop[1], iop[2]];
+        let row_dir = [iop[3], iop[4], iop[5]];
+        let (row_sp, col_sp, dz) = (1.0, 1.0, 2.0);
+        let voxels = vec![
+            // frame at z = 10: pixel (r 0, c 0) → [50, 20, 10]
+            voxel_patient_mm([50.0, 20.0, 10.0], col_dir, row_dir, row_sp, col_sp, 0.0, 0.0),
+            // frame at z = 10: pixel (r 1, c 2) → [48, 21, 10]
+            voxel_patient_mm([50.0, 20.0, 10.0], col_dir, row_dir, row_sp, col_sp, 1.0, 2.0),
+            // frame at z = 8: pixel (r 0, c 0) → [50, 20, 8]
+            voxel_patient_mm([50.0, 20.0, 8.0], col_dir, row_dir, row_sp, col_sp, 0.0, 0.0),
+        ];
+        let sp = axis_aligned_spacing(iop, row_sp, col_sp, dz);
+        assert_eq!(sp, [1.0, 1.0, 2.0]);
+
+        let grid = build_axis_aligned_grid(&voxels, sp).expect("grid");
+        // Min patient corner [48, 20, 8] minus the one-voxel margin.
+        assert_eq!(grid.origin_patient_mm, [47.0, 19.0, 6.0]);
+        let (nz, ny, nx) = grid.dims;
+        assert_eq!((nz, ny, nx), (4, 4, 5));
+
+        // Column 2 (patient x = 48) lands at the *low* x index, column 0
+        // (x = 50) at the high one — the FFS mirror undone.
+        let at = |z: usize, y: usize, x: usize| grid.occupancy[z * ny * nx + y * nx + x];
+        assert!(at(2, 1, 3), "[50,20,10] should sit at (z2, y1, x3)");
+        assert!(at(2, 2, 1), "[48,21,10] should sit at (z2, y2, x1)");
+        assert!(at(1, 1, 3), "[50,20,8] should sit at (z1, y1, x3)");
+        assert_eq!(grid.occupancy.iter().filter(|&&v| v).count(), 3);
     }
 
     // End-to-end decode check against a real SEG file. No-op unless

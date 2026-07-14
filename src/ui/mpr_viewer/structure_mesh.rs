@@ -12,7 +12,9 @@ use rayon::prelude::*;
 use crate::model::SegMask;
 
 use super::geometry::{cross3, dot3};
-use super::types::{Plane, ResolvedContourSampling};
+#[cfg(test)]
+use super::types::Plane;
+use super::types::ResolvedContourSampling;
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -884,6 +886,12 @@ fn bvh_recurse(build: &mut BvhBuild, items: &mut [BvhTri]) -> i32 {
 
 /// Slice the mesh with an axis-aligned plane `axis = plane_mm` and return the
 /// resulting set of 2D line segments in the corresponding view plane.
+///
+/// The render path slices through `intersect_mesh_with_oblique_plane` with an
+/// IOP-derived basis for every orientation; this axis-aligned variant is kept
+/// as the independent reference implementation the tests pin the oblique
+/// slicer against.
+#[cfg(test)]
 pub(super) fn intersect_mesh_with_axis_plane(
     mesh: &StructureMesh,
     plane: Plane,
@@ -1114,6 +1122,7 @@ fn iterate_leaf_triangles(
 
 /// Axis-aligned plane intersection with a triangle.
 /// Returns one segment in the in-plane 2D coordinates, or None if no crossing.
+#[cfg(test)]
 fn triangle_axis_intersection(
     tri: [[f32; 3]; 3],
     axis: usize,
@@ -1481,5 +1490,61 @@ mod tests {
             max_dev < 2.5,
             "axial seg slice max radial deviation {max_dev} mm > 2.5",
         );
+    }
+
+    /// The structure overlay renders through the oblique slicer for every
+    /// orientation, so an identity-IOP (canonical) basis must reproduce the
+    /// axis-plane slicer exactly — the HFS regression pin.
+    #[test]
+    fn oblique_slice_with_canonical_basis_matches_axis_slice() {
+        let center = [50.0, 60.0, 70.0];
+        let resolved = synthetic_sphere(center, 20.0, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        let axis = intersect_mesh_with_axis_plane(&mesh, Plane::Axial, center[2]);
+        let oblique = intersect_mesh_with_oblique_plane(
+            &mesh,
+            [0.0, 0.0, center[2]],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert_eq!(axis.len(), oblique.len());
+        for ((a0, a1), (b0, b1)) in axis.iter().zip(oblique.iter()) {
+            for (a, b) in [(a0, b0), (a1, b1)] {
+                assert!(
+                    (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4,
+                    "axis {a:?} vs oblique {b:?}"
+                );
+            }
+        }
+    }
+
+    /// FFS axial basis (`fixed = −z`, `u = −x`): slicing the sphere with the
+    /// projected plane offset must land the circle at the mirrored-correct
+    /// voxel-grid coordinates.
+    #[test]
+    fn ffs_basis_slice_of_sphere_is_mirrored_circle() {
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        // iso = fixed · plane_mm with fixed = [0,0,−1], plane_mm = −center.z.
+        let segments = intersect_mesh_with_oblique_plane(
+            &mesh,
+            [0.0, 0.0, center[2]],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!(!segments.is_empty(), "FFS basis slice produced no segments");
+
+        let (cu, cv) = (-center[0], center[1]);
+        for p in segment_endpoints_2d(&segments) {
+            let d = ((p[0] - cu).powi(2) + (p[1] - cv).powi(2)).sqrt();
+            assert!(
+                (d - radius).abs() < 2.0,
+                "point {p:?} not on the mirrored circle around ({cu}, {cv})"
+            );
+        }
     }
 }
