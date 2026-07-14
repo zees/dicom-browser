@@ -1166,7 +1166,11 @@ mod ko_ref_tests {
         // Root KO content sequence with one IMAGE and one COMPOSITE content item.
         let content_seq = DataSetSequence::from(vec![
             content_item("IMAGE", "1.2.840.10008.5.1.4.1.1.2", "1.11.image"),
-            content_item("COMPOSITE", "1.2.840.10008.5.1.4.1.1.481.3", "1.22.composite"),
+            content_item(
+                "COMPOSITE",
+                "1.2.840.10008.5.1.4.1.1.481.3",
+                "1.22.composite",
+            ),
         ]);
         let inner = InMemDicomObject::from_element_iter(vec![DataElement::new(
             TAG_CONTENT_SEQ,
