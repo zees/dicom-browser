@@ -99,15 +99,13 @@ impl FhirBackend {
         if let Some(t) = timeout {
             request = request.timeout(t);
         }
-        let resp = request
-            .send()
-            .map_err(|e| {
-                error!("FHIR request failed for {request_url}: {e}");
-                BackendError(format!(
-                    "FHIR request failed for {url}: {e}{}",
-                    https_mismatch_hint(&url, &e)
-                ))
-            })?;
+        let resp = request.send().map_err(|e| {
+            error!("FHIR request failed for {request_url}: {e}");
+            BackendError(format!(
+                "FHIR request failed for {url}: {e}{}",
+                https_mismatch_hint(&url, &e)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -130,20 +128,25 @@ impl FhirBackend {
     }
 
     /// [`Self::get_json_url`] with an optional per-request timeout override.
-    fn get_json_url_timed(&self, url: &str, timeout: Option<Duration>) -> Result<Value, BackendError> {
+    fn get_json_url_timed(
+        &self,
+        url: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Value, BackendError> {
         debug!("FHIR GET {url}");
-        let mut request = self.client.get(url).header("Accept", "application/fhir+json");
+        let mut request = self
+            .client
+            .get(url)
+            .header("Accept", "application/fhir+json");
         if let Some(t) = timeout {
             request = request.timeout(t);
         }
-        let resp = request
-            .send()
-            .map_err(|e| {
-                BackendError(format!(
-                    "FHIR request failed for {url}: {e}{}",
-                    https_mismatch_hint(url, &e)
-                ))
-            })?;
+        let resp = request.send().map_err(|e| {
+            BackendError(format!(
+                "FHIR request failed for {url}: {e}{}",
+                https_mismatch_hint(url, &e)
+            ))
+        })?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
@@ -467,6 +470,10 @@ pub fn echo(config: &FhirConfig) -> Result<String, String> {
 impl DicomBackend for FhirBackend {
     fn name(&self) -> &str {
         &self.base_url
+    }
+
+    fn fhir_imaging_study(&self, study_instance_uid: &str) -> Option<Value> {
+        self.cached_imaging_study(study_instance_uid)
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {

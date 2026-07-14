@@ -1749,7 +1749,9 @@ impl DicomBrowserApp {
     }
 
     /// Open (or focus) a tab showing the FHIR `ImagingStudy` resource for
-    /// `study_uid`, fetched asynchronously from the active FHIR server.
+    /// `study_uid`. Uses the resource already cached by the FHIR backend when the
+    /// tree was listed (no network, works on any server); only falls back to a
+    /// per-study query if it isn't cached.
     pub(super) fn open_fhir_imaging_study(&mut self, ctx: &egui::Context, study_uid: String) {
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::FhirResource { study_uid: u, .. } if *u == study_uid)
@@ -1758,8 +1760,37 @@ impl DicomBrowserApp {
             self.show_viewer = true;
             return;
         }
+
+        // Preferred path: the raw ImagingStudy is already cached in the backend
+        // from when the study tree was populated. Open the tab fully loaded.
+        if let Some(resource) = self
+            .backend
+            .as_ref()
+            .and_then(|b| b.fhir_imaging_study(&study_uid))
+        {
+            let mut viewer = crate::ui::fhir_resource_view::FhirResourceView::default();
+            viewer.set_resource(resource);
+            let label = viewer
+                .tab_label()
+                .unwrap_or_else(|| "ImagingStudy".to_owned());
+            let tab_idx = self.instance_tabs.len();
+            self.instance_tabs.push(ViewerTab {
+                label,
+                content: TabContent::FhirResource {
+                    study_uid,
+                    viewer: Box::new(viewer),
+                    loading: false,
+                },
+            });
+            self.active_tab = tab_idx;
+            self.show_viewer = true;
+            return;
+        }
+
+        // Fallback: not cached — fetch it from the active FHIR connection async.
         let Some(cfg) = self.active_fhir_config() else {
-            self.status = "View ImagingStudy requires an active FHIR connection.".to_owned();
+            self.status =
+                "View ImagingStudy: study not cached and no active FHIR connection.".to_owned();
             return;
         };
 
@@ -1780,8 +1811,6 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // Fetch by DICOM Study UID token search — the same identifier the FHIR
-            // backend uses to resolve studies.
             let url = format!("{base}/ImagingStudy?identifier=urn:dicom:uid|{study_uid}");
             let result = crate::backend::fhir::updates::get_fhir_json(&url, token.as_deref())
                 .and_then(|bundle| extract_imaging_study(&bundle, &study_uid));

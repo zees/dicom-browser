@@ -63,8 +63,7 @@ impl QueryCancel {
 
     /// `true` once cancelled explicitly or the deadline has elapsed.
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
-            || self.deadline.is_some_and(|dl| Instant::now() >= dl)
+        self.flag.load(Ordering::Relaxed) || self.deadline.is_some_and(|dl| Instant::now() >= dl)
     }
 
     /// The instant this query should be abandoned, if a timeout was set.
@@ -475,6 +474,13 @@ pub trait DicomBackend: Send + Sync {
     /// Returns `Some` when this backend can issue a C-MOVE to an external AET.
     /// Only DIMSE backends implement this; DICOMweb and FileSystem return `None`.
     fn as_cmove_push_capable(&self) -> Option<&dyn CMovePushCapable> {
+        None
+    }
+
+    /// Raw FHIR `ImagingStudy` resource for a study, from this backend's cache
+    /// (populated when the study tree was listed). Only the FHIR backend returns
+    /// `Some`; others return `None`. Cache-only — performs no network I/O.
+    fn fhir_imaging_study(&self, _study_instance_uid: &str) -> Option<serde_json::Value> {
         None
     }
 }
