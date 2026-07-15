@@ -1,0 +1,68 @@
+# dicom-browser
+
+Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.35
+(immediate-mode GUI, wgpu), dicom-rs 0.10 for DICOM. Single crate, one binary.
+
+## Architecture
+
+Immediate-mode UI on the main thread; anything slow runs on worker threads that send
+`TaskResult` messages (`src/app/types.rs`) back over an `mpsc` channel and call
+`ctx.request_repaint()`. The UI drains them in `src/app/task_handler.rs`. Never block
+the UI thread on network/disk.
+
+- `src/app/` — application logic and the workers (`*_worker.rs`: series, rtstruct,
+  seg, kos, dose, reg, rtplan, trans_move, …). `tree_actions.rs` maps tree context-menu
+  actions to workers; `tabs.rs` owns the tab system.
+- `src/backend/` — `DicomBackend` trait (`mod.rs`) with DIMSE, DICOMweb, filesystem,
+  and FHIR implementations. Workers only talk to `Arc<dyn DicomBackend>`.
+  `references.rs`: `ReferenceQueryable` resolves SOP→study/series from the local index.
+  The filesystem backend keeps a SQLite index (`filesystem_cache.db`, schema in
+  `filesystem/db.rs`).
+- `src/model/` — UI-independent data model: `ImageVolume`, `Structure3D`
+  (`structures.rs`), overlays, RT plan/bundle, windowing.
+- `src/ui/` — egui views. `mpr_viewer/` is the MPR viewer (viewports, slice
+  extraction, structure cache/masks/mesh, DVH, 3D, BEV, `info_pane/` for the
+  ROI/DVH/markers/… panes — most panes have a full and a compact sidebar renderer).
+- `src/dicomhelper/` — DICOM file/diff/SOP-class utilities.
+- `src/config.rs` — `config_dir()`: `%APPDATA%\dicom_browser` (Windows),
+  `~/.config/dicom_browser` (Linux). Holds `connections.toml`, `logs/`,
+  `filesystem_cache.db`.
+- `src/doc/` — implementation plans (`plan-NN-*.md`); `doc/` — user documentation.
+
+## Invariants (bugs live here)
+
+- **Structure index `i` is identity.** `MprViewer.structures[i]` is keyed by position
+  into parallel side-arrays (`structure_dvh_selected`, `structure_volume_mm3`,
+  `structure_deferred_large`, `structure_visibility_touched`, DVH cache, structure
+  mask cache). Never reorder, renumber, or filter `structures` without updating every
+  consumer; UI-level grouping/sorting must be display-only and keep addressing by the
+  stored index.
+- **Two coordinate frames.** DICOM data is in patient mm; the MPR viewer works in
+  MPR-local mm = patient mm − `origin_mm` (the volume origin). The `materialize_*`
+  functions in the workers do the shift exactly once. Mixing frames or double-shifting
+  is the classic geometry bug.
+- **`ImageVolume`/`SegMask` layout** is `[nz, ny, nx]` with `spacing = (dz, dy, dx)`;
+  SEG masks are resampled onto patient-axis-aligned grids (increasing index =
+  increasing patient coordinate, regardless of source IOP).
+- **`Structure3D.geometry`** is either `Contours` (RTSTRUCT) or `VoxelMask` (SEG);
+  downstream code must handle both — they reconstruct into the same mesh type.
+- Workers signal completion carefully: streamed-frame paths need
+  `SeriesViewerTotal`/`SeriesViewerDone`; in-memory volumes use `MprVolumeReady` and
+  must NOT send `SeriesViewerDone` (it would rebuild from an empty frame inbox).
+
+## Conventions
+
+- DICOM tags as `const TAG_*: Tag = Tag(0xGGGG, 0xEEEE);` per file; read via the local
+  `prim_str`/`sequence_items`/`int_at` helper pattern. Parse leniently: missing/bad
+  attributes degrade with a `warn!`/`debug!` log, they don't panic.
+- egui: mutate state only after closures return (snapshot + deferred-changes pattern)
+  to avoid borrow conflicts; stable widget ids via `id_salt`/`make_persistent_id`.
+
+## Workflow
+
+- Verify with `cargo build`, `cargo clippy --all-targets`, `cargo test`.
+  Two `backend::filesystem` tests fail on the Windows machine only (fixtures live at
+  `/mnt/data/dcm/` on the Linux machine) — pre-existing, not a regression.
+- GUI changes are verified **manually by the user** — give a test checklist, don't
+  automate the GUI. See `.claude/skills/`: `verify` (protocol), `run` (launching),
+  `find-test-data` (locating datasets in the filesystem index).
