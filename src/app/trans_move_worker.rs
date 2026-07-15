@@ -5,6 +5,8 @@
 //! and may use `egui::Context` for repaint requests. The data types it operates
 //! on are shared with the dialog and live in `backend::trans_move`.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -336,18 +338,35 @@ fn build_shards(
                         series.instances.clone()
                     };
 
+                    // A local-file source (filesystem backend) resolves every
+                    // instance's on-disk path in one index query; the shard
+                    // workers then open the files directly instead of going
+                    // through one backend retrieve (with its own DB round-trip)
+                    // per instance. Remote backends return None and keep the
+                    // just-in-time retrieve path.
+                    let local_paths: Option<HashMap<String, PathBuf>> = src
+                        .local_series_paths(&study.study_uid, &series.series_uid)
+                        .map(|v| v.into_iter().collect());
+
                     let items: Vec<(String, ShardInstance)> = instances
                         .into_iter()
                         .map(|i| {
+                            let instance_ref = match local_paths
+                                .as_ref()
+                                .and_then(|paths| paths.get(&i.sop_uid))
+                            {
+                                Some(path) => InstanceRef::Path(path.clone()),
+                                None => InstanceRef::Remote {
+                                    study_uid: study.study_uid.clone(),
+                                    series_uid: series.series_uid.clone(),
+                                    sop_uid: i.sop_uid,
+                                    sop_class_uid: i.sop_class_uid.clone(),
+                                },
+                            };
                             (
-                                i.sop_class_uid.clone(),
+                                i.sop_class_uid,
                                 ShardInstance {
-                                    instance_ref: InstanceRef::Remote {
-                                        study_uid: study.study_uid.clone(),
-                                        series_uid: series.series_uid.clone(),
-                                        sop_uid: i.sop_uid,
-                                        sop_class_uid: i.sop_class_uid,
-                                    },
+                                    instance_ref,
                                     instance_number: i.instance_number,
                                 },
                             )

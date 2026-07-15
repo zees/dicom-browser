@@ -3,7 +3,7 @@ mod parser;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Once, mpsc};
 
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
@@ -21,15 +21,16 @@ use super::{
 };
 use crate::config::FileSystemConfig;
 use db::{
-    REFERENCES_FROM_SQL, ROOT_MAX_AGE_SECS, delete_sops_in_root_txn, evict_stale_roots,
-    file_path_for_sop_in_root, finalize_db_connection, insert_instance, load_all_for_root,
-    load_file_mtimes_for_root, open_db, paths_for_series_in_root, query_references,
-    record_for_sop_in_root, records_for_scope, recover_db_after_unclean_shutdown,
-    referrers_in_root, root_scope_params, stamp_root, store_references,
+    REFERENCES_FROM_SQL, ROOT_MAX_AGE_SECS, close_db_connection, delete_sops_in_root_txn,
+    evict_stale_roots, file_path_for_sop_in_root, finalize_db_connection, insert_instance,
+    load_all_for_root, load_file_mtimes_for_root, migrate_db_schema, open_db,
+    paths_for_series_in_root, query_references, record_for_sop_in_root, records_for_scope,
+    recover_db_after_unclean_shutdown, referrers_in_root, root_scope_params, stamp_root,
+    store_references,
 };
 use parser::{
-    InstanceRecord, file_mtime, group_into_patients, instance_attributes_from_record, now_unix,
-    parse_dicom_file, record_matches_query,
+    InstanceRecord, ParsedInstance, file_mtime, group_into_patients,
+    instance_attributes_from_record, now_unix, parse_dicom_file, record_matches_query,
 };
 
 // ---------------------------------------------------------------------------
@@ -64,6 +65,10 @@ pub fn echo(config: &FileSystemConfig) -> Result<String, String> {
 pub struct FilesystemBackend {
     root_path: PathBuf,
     db_path: PathBuf,
+    /// Guards the one-time schema maintenance pass (`migrate_db_schema`): it
+    /// runs on the first backend call — always a worker thread — so per-call
+    /// connection opens stay cheap and the UI thread never pays for ANALYZE.
+    schema_init: Once,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +87,7 @@ impl FilesystemBackend {
         Self {
             root_path: PathBuf::from(&config.address),
             db_path,
+            schema_init: Once::new(),
         }
     }
 
@@ -90,8 +96,9 @@ impl FilesystemBackend {
         op: impl FnOnce(&rusqlite::Connection) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
         let conn = open_db(&self.db_path)?;
+        self.schema_init.call_once(|| migrate_db_schema(&conn));
         let op_result = op(&conn);
-        let close_result = finalize_db_connection(conn);
+        let close_result = close_db_connection(conn);
 
         let value = match op_result {
             Ok(v) => v,
@@ -194,26 +201,86 @@ impl FilesystemBackend {
                 .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
         }
 
-        // Parse and cache new or modified files (non-DICOM files return None and are skipped)
-        let mut parsed = 0usize;
-        for (idx, path_str) in to_process.iter().enumerate() {
-            if idx % 64 == 0 {
-                cancel.check()?;
+        // Parse new or modified files on a small worker pool (pure file I/O +
+        // decode), while all DB writes stay on this thread — SQLite has a
+        // single writer. Inserts are batched into chunked transactions so the
+        // scan does not pay one commit per file; a chunk commits every
+        // `SCAN_TXN_CHUNK` files so a cancelled scan keeps most of its work.
+        // Non-DICOM files parse to None and are skipped.
+        const SCAN_TXN_CHUNK: usize = 512;
+        let txn = |sql: &str| {
+            if let Err(e) = conn.execute_batch(sql) {
+                warn!("[FS] scan: {sql} failed (non-fatal): {e}");
             }
-            let path = std::path::Path::new(path_str);
-            let mtime = disk_files[path_str];
-            match parse_and_cache(conn, path, path_str, mtime) {
-                Some(rec) => {
-                    trace!("FS parsed: sop={} path={path_str}", rec.sop_instance_uid);
+        };
+
+        let (work_tx, work_rx) = mpsc::channel::<String>();
+        for path_str in &to_process {
+            let _ = work_tx.send(path_str.clone());
+        }
+        drop(work_tx);
+        let work_rx = Arc::new(Mutex::new(work_rx));
+
+        let (res_tx, res_rx) = mpsc::channel::<(String, Option<ParsedInstance>)>();
+        for _ in 0..fs_series_read_workers() {
+            let work_rx = Arc::clone(&work_rx);
+            let res_tx = res_tx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let path_str = {
+                        let guard = work_rx.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(path_str) = path_str else { return };
+                    let result = parse_dicom_file(std::path::Path::new(&path_str), &path_str);
+                    // Consumer gone (scan cancelled) → stop working.
+                    if res_tx.send((path_str, result)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(res_tx);
+
+        let mut parsed = 0usize;
+        let mut processed = 0usize;
+        let mut cancelled: Option<BackendError> = None;
+        txn("BEGIN");
+        while let Ok((path_str, result)) = res_rx.recv() {
+            processed += 1;
+            if processed.is_multiple_of(64)
+                && let Err(e) = cancel.check()
+            {
+                cancelled = Some(e);
+                break;
+            }
+            match result {
+                Some(p) => {
+                    for (seq_tag, seq_name, refs) in &p.references {
+                        store_references(conn, &p.record.sop_instance_uid, refs, seq_tag, seq_name);
+                    }
+                    insert_instance(conn, &p.record, disk_files[&path_str]);
+                    trace!("FS parsed: sop={} path={path_str}", p.record.sop_instance_uid);
                     parsed += 1;
                 }
                 None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),
             }
             on_progress(FsScanProgress {
-                processed: idx + 1,
+                processed,
                 total,
                 parsed,
             });
+            if processed.is_multiple_of(SCAN_TXN_CHUNK) {
+                txn("COMMIT");
+                txn("BEGIN");
+            }
+        }
+        // Unblock the workers before committing, then persist what was parsed
+        // so far — also on cancellation, so the next scan resumes from here.
+        drop(res_rx);
+        txn("COMMIT");
+        if let Some(e) = cancelled {
+            return Err(e);
         }
 
         info!(
@@ -246,27 +313,6 @@ fn open_series_object(path: &std::path::Path) -> Option<DefaultDicomObject> {
         .ok()
 }
 
-/// Parse a DICOM file, persist its references and record, and return the record.
-fn parse_and_cache(
-    conn: &rusqlite::Connection,
-    path: &std::path::Path,
-    path_str: &str,
-    mtime: i64,
-) -> Option<InstanceRecord> {
-    let parsed = parse_dicom_file(path, path_str)?;
-    for (seq_tag, seq_name, refs) in &parsed.references {
-        store_references(
-            conn,
-            &parsed.record.sop_instance_uid,
-            refs,
-            seq_tag,
-            seq_name,
-        );
-    }
-    insert_instance(conn, &parsed.record, mtime);
-    Some(parsed.record)
-}
-
 // ---------------------------------------------------------------------------
 // DicomBackend implementation
 // ---------------------------------------------------------------------------
@@ -278,7 +324,10 @@ impl DicomBackend for FilesystemBackend {
 
     fn shutdown(&self) -> Result<(), BackendError> {
         // Open/close once so SQLite can checkpoint and remove sidecar files.
-        self.with_db_connection(|_| Ok(()))
+        // This is the only place the WAL is checkpointed — per-call closes
+        // deliberately skip it (see `close_db_connection`).
+        let conn = open_db(&self.db_path)?;
+        finalize_db_connection(conn)
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
@@ -604,6 +653,31 @@ impl DicomBackend for FilesystemBackend {
             on_instance(obj);
         }
         Ok(())
+    }
+
+    fn local_series_paths(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> Option<Vec<(String, PathBuf)>> {
+        let root = self.root_path_str();
+        match self.with_db_connection(|conn| {
+            paths_for_series_in_root(conn, study_instance_uid, series_instance_uid, &root)
+        }) {
+            Ok(entries) => Some(
+                entries
+                    .into_iter()
+                    .map(|(sop, path)| (sop, PathBuf::from(path)))
+                    .collect(),
+            ),
+            Err(e) => {
+                warn!(
+                    "FS local_series_paths: {e}; falling back to per-instance retrieval \
+                     for series {series_instance_uid}"
+                );
+                None
+            }
+        }
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {

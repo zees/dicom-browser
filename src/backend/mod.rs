@@ -501,6 +501,22 @@ pub trait DicomBackend: Send + Sync {
         Ok(())
     }
 
+    /// Resolve on-disk Part-10 file paths for every instance of a series, as
+    /// `(sop_instance_uid, path)` pairs, when this backend stores its
+    /// instances as local files. Returns `None` for remote backends (DIMSE,
+    /// DICOMweb, FHIR); callers then retrieve instances through
+    /// [`get_instance_object`](Self::get_instance_object) instead. The
+    /// filesystem backend overrides this so bulk senders (trans-move) can
+    /// resolve a whole series in one index query and open the files directly,
+    /// rather than paying one DB round-trip per instance.
+    fn local_series_paths(
+        &self,
+        _study_instance_uid: &str,
+        _series_instance_uid: &str,
+    ) -> Option<Vec<(String, PathBuf)>> {
+        None
+    }
+
     /// Store a single SOP instance (C-STORE / STOW-RS / file copy depending on backend).
     /// `file_path` points to a DICOM Part-10 file on disk.
     #[allow(dead_code)]

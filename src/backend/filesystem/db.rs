@@ -67,8 +67,14 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
     }
     let conn = Connection::open(db_path)
         .map_err(|e| BackendError(format!("Cannot open SQLite DB: {e}")))?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-        .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
+    // WAL is persistent in the DB file; synchronous and busy_timeout are
+    // per-connection. The busy timeout makes concurrent connections (shard
+    // workers, parallel scans) wait for the single writer instead of failing
+    // immediately with SQLITE_BUSY.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+    )
+    .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS instances (
             file_path             TEXT PRIMARY KEY,
@@ -105,7 +111,15 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
         );",
     )
     .map_err(|e| BackendError(format!("Cannot init DB schema: {e}")))?;
+    Ok(conn)
+}
 
+/// One-time schema maintenance: column migrations, secondary indexes, and
+/// query-planner statistics. Runs once per backend instance — NOT per
+/// connection: the path-separator UPDATE and ANALYZE both scan the entire DB,
+/// which is far too expensive for the open-per-call connection model.
+/// Best-effort throughout, matching the write helpers below.
+pub(super) fn migrate_db_schema(conn: &Connection) {
     // Migrate instance_references: add study/series columns if absent.
     for col in &["to_study_instance_uid", "to_series_instance_uid"] {
         match conn.execute(
@@ -168,18 +182,39 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, BackendError> {
             Err(e) => warn!("[FS] migration: path separator normalization failed (non-fatal): {e}"),
         }
     }
+    // Secondary indexes for the hot lookups: SOP → path (trans-move, viewers,
+    // reference resolution), study+series → instances (series/instance
+    // queries), and incoming references. Without these every lookup is a full
+    // table scan of the shared cache DB.
+    if let Err(e) = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_instances_sop
+             ON instances(sop_instance_uid);
+         CREATE INDEX IF NOT EXISTS idx_instances_study_series
+             ON instances(study_instance_uid, series_instance_uid);
+         CREATE INDEX IF NOT EXISTS idx_references_to
+             ON instance_references(to_sop_instance_uid);",
+    ) {
+        warn!("[FS] index creation failed (non-fatal): {e}");
+    }
     // Update query-planner statistics so index scans are chosen correctly.
     if let Err(e) = conn.execute_batch("ANALYZE") {
         warn!("[FS] ANALYZE failed (non-fatal): {e}");
     }
-    Ok(conn)
 }
 
+/// Checkpoint the WAL into the main DB file and close. Used at shutdown and
+/// startup recovery only — a TRUNCATE checkpoint takes an exclusive lock and
+/// fsyncs, so per-call closes use [`close_db_connection`] instead.
 pub(super) fn finalize_db_connection(conn: Connection) -> Result<(), BackendError> {
     if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
         warn!("[FS] finalize: wal_checkpoint(TRUNCATE) failed (non-fatal): {e}");
     }
+    close_db_connection(conn)
+}
 
+/// Close a per-call connection without checkpointing; the WAL is checkpointed
+/// once at shutdown via [`finalize_db_connection`].
+pub(super) fn close_db_connection(conn: Connection) -> Result<(), BackendError> {
     match conn.close() {
         Ok(()) => Ok(()),
         Err((_conn, e)) => Err(BackendError(format!("Cannot close SQLite DB: {e}"))),
