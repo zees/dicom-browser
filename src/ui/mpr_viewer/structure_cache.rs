@@ -283,7 +283,8 @@ fn fallback_intersect_segments(
         Plane::Coronal => (cursor.y * dy, dy.max(0.5)),
         Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
     };
-    let polylines_mm = cg.intersect_plane_basis(basis.fixed, basis.u, basis.v, slice_mm, tolerance_mm);
+    let polylines_mm =
+        cg.intersect_plane_basis(basis.fixed, basis.u, basis.v, slice_mm, tolerance_mm);
     let mut out = Vec::new();
     for poly in polylines_mm {
         if poly.len() < 2 {
@@ -1093,7 +1094,10 @@ mod tests {
         let basis = PlaneBasis::for_plane(Plane::Coronal, Some(FFS_IOP));
         // Coronal fixed axis = row_dir = +y; slice through the rectangles.
         let segs = raw_contour_segments(&cg, Plane::Coronal, 25.0, (2.0, 1.0, 1.0), &basis);
-        assert!(!segs.is_empty(), "FFS coronal slice must cross the contours");
+        assert!(
+            !segs.is_empty(),
+            "FFS coronal slice must cross the contours"
+        );
         for (a, b) in &segs {
             for p in [a, b] {
                 assert!((10.0..=30.0).contains(&p[0]), "u = −x, got {p:?}");

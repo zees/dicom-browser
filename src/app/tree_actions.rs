@@ -464,8 +464,8 @@ impl DicomBrowserApp {
                         },
                     ];
                     let plan_sop = sop_uid.clone();
-                    let tab_idx = self
-                        .open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
+                    let tab_idx =
+                        self.open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
                     self.spawn_rtplan_load(
                         ui,
                         study_uid,

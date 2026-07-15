@@ -1006,11 +1006,35 @@ mod tests {
         let (row_sp, col_sp, dz) = (1.0, 1.0, 2.0);
         let voxels = vec![
             // frame at z = 10: pixel (r 0, c 0) → [50, 20, 10]
-            voxel_patient_mm([50.0, 20.0, 10.0], col_dir, row_dir, row_sp, col_sp, 0.0, 0.0),
+            voxel_patient_mm(
+                [50.0, 20.0, 10.0],
+                col_dir,
+                row_dir,
+                row_sp,
+                col_sp,
+                0.0,
+                0.0,
+            ),
             // frame at z = 10: pixel (r 1, c 2) → [48, 21, 10]
-            voxel_patient_mm([50.0, 20.0, 10.0], col_dir, row_dir, row_sp, col_sp, 1.0, 2.0),
+            voxel_patient_mm(
+                [50.0, 20.0, 10.0],
+                col_dir,
+                row_dir,
+                row_sp,
+                col_sp,
+                1.0,
+                2.0,
+            ),
             // frame at z = 8: pixel (r 0, c 0) → [50, 20, 8]
-            voxel_patient_mm([50.0, 20.0, 8.0], col_dir, row_dir, row_sp, col_sp, 0.0, 0.0),
+            voxel_patient_mm(
+                [50.0, 20.0, 8.0],
+                col_dir,
+                row_dir,
+                row_sp,
+                col_sp,
+                0.0,
+                0.0,
+            ),
         ];
         let sp = axis_aligned_spacing(iop, row_sp, col_sp, dz);
         assert_eq!(sp, [1.0, 1.0, 2.0]);
