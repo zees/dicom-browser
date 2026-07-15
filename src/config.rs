@@ -25,6 +25,7 @@ pub static MANUFACTURER_ROOT_UIDS: &[(&str, &str)] = &[
     ("Agfa", "1.2.124.113532"),
     ("Siemens (ECMA)", "1.3.12.2.1107"),
     ("Philips", "1.3.46.670589"),
+    ("United Imaging", "1.2.156.112605"),
     ("DICOM Standard", "1.2.840.10008"),
     ("Brainlab", "1.2.276.0.20"),
     ("Varian", "1.2.246.352"),
