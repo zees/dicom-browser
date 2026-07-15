@@ -7,7 +7,7 @@
 // (`draw_structure_overlays`, `beam_plane_boundary_segments`).
 // ---------------------------------------------------------------------------
 
-use log::debug;
+use log::{debug, warn};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
@@ -821,6 +821,12 @@ pub(super) fn build_structure_slice_cache_with_progress(
                         index: idx,
                         mesh,
                     });
+                } else {
+                    warn!(
+                        "structure mesh build produced no mesh for '{}' (index {idx}) — the MPR \
+                         overlay stays on the raw per-contour fallback for this ROI",
+                        structure.name,
+                    );
                 }
 
                 let completed = done.fetch_add(1, Ordering::Relaxed) + 1;

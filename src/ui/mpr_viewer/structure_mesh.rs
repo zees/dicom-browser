@@ -7,6 +7,7 @@
 // removing the stair-step appearance of contours in coronal / sagittal views.
 // ---------------------------------------------------------------------------
 
+use log::warn;
 use rayon::prelude::*;
 
 use crate::model::SegMask;
@@ -105,6 +106,16 @@ fn build_sdf(
     resolved: &[ResolvedContourSampling],
     ct_spacing: (f32, f32, f32),
 ) -> Option<SignedDistanceField> {
+    build_sdf_with_budget(resolved, ct_spacing, MAX_SDF_VOXELS)
+}
+
+/// `build_sdf` with an explicit voxel budget so tests can exercise the
+/// grid-coarsening path without allocating multi-million-voxel grids.
+fn build_sdf_with_budget(
+    resolved: &[ResolvedContourSampling],
+    ct_spacing: (f32, f32, f32),
+    max_voxels: usize,
+) -> Option<SignedDistanceField> {
     if resolved.is_empty() {
         return None;
     }
@@ -149,14 +160,37 @@ fn build_sdf(
         ]
     };
 
+    let voxel_count =
+        |d: [usize; 3]| -> usize { d[0].saturating_mul(d[1]).saturating_mul(d[2]) };
     let mut dims = dims_for(spacing);
-    let voxel_count = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]);
-    if voxel_count > MAX_SDF_VOXELS {
+    // First fallback: give up the half-z oversampling.
+    if voxel_count(dims) > max_voxels {
         spacing = [dx, dy, dz];
         dims = dims_for(spacing);
-        if dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_SDF_VOXELS {
+    }
+    // Still over budget (large ROIs like BODY / External): coarsen the grid
+    // isotropically until it fits. A lower-resolution — but closed and
+    // correctly placed — mesh beats dropping the mesh entirely and leaving
+    // the overlay on the per-contour fallback (which draws as disconnected
+    // "layers" in coronal / sagittal) forever.
+    if voxel_count(dims) > max_voxels {
+        let requested = voxel_count(dims);
+        for _ in 0..16 {
+            if voxel_count(dims) <= max_voxels {
+                break;
+            }
+            let factor = ((voxel_count(dims) as f64 / max_voxels as f64).cbrt() as f32).max(1.05);
+            spacing = [spacing[0] * factor, spacing[1] * factor, spacing[2] * factor];
+            dims = dims_for(spacing);
+        }
+        if voxel_count(dims) > max_voxels {
             return None;
         }
+        warn!(
+            "structure mesh: SDF grid needs {requested} voxels (budget {max_voxels}) — coarsened to \
+             spacing ({:.2},{:.2},{:.2}) mm, grid ({},{},{})",
+            spacing[0], spacing[1], spacing[2], dims[0], dims[1], dims[2],
+        );
     }
 
     let origin = lo;
@@ -398,18 +432,71 @@ fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField> {
         return None;
     }
     let n = nx.saturating_mul(ny).saturating_mul(nz);
-    if n == 0 || n > MAX_SDF_VOXELS {
+    if n == 0 {
         return None;
     }
     if !mask.occupancy.iter().any(|&v| v) {
         return None;
     }
 
+    // Grids over the SDF budget (SEG parsing admits up to MAX_MASK_VOXELS,
+    // far above it) are downsampled instead of dropped: a coarser — but
+    // closed and correctly placed — mesh beats silently rendering nothing.
+    // A downsampled voxel is occupied when any source voxel in its block is
+    // (slight dilation, but thin segments survive).
+    let mut step = 1usize;
+    while nz
+        .div_ceil(step)
+        .saturating_mul(ny.div_ceil(step))
+        .saturating_mul(nx.div_ceil(step))
+        > MAX_SDF_VOXELS
+    {
+        step += 1;
+    }
+    let mut occupancy: std::borrow::Cow<'_, [bool]> =
+        std::borrow::Cow::Borrowed(&mask.occupancy[..]);
+    let mut dims = mask.dims;
+    let mut spacing = mask.spacing;
+    let mut origin = mask.origin_mm;
+    if step > 1 {
+        warn!(
+            "SEG mesh: occupancy grid {n} voxels exceeds SDF budget {MAX_SDF_VOXELS} — \
+             downsampling by {step}"
+        );
+        let (snz, sny, snx) = (nz.div_ceil(step), ny.div_ceil(step), nx.div_ceil(step));
+        let mut occ = vec![false; snz * sny * snx];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    if mask.occupancy[z * ny * nx + y * nx + x] {
+                        occ[(z / step) * sny * snx + (y / step) * snx + (x / step)] = true;
+                    }
+                }
+            }
+        }
+        // Downsampled voxel (0,0,0) covers source block [0, step)³, so its
+        // centre sits half a block further from the mask origin.
+        let half = (step - 1) as f32 * 0.5;
+        occupancy = std::borrow::Cow::Owned(occ);
+        dims = (snz, sny, snx);
+        spacing = (dz * step as f32, dy * step as f32, dx * step as f32);
+        origin = [
+            mask.origin_mm[0] + half * dx,
+            mask.origin_mm[1] + half * dy,
+            mask.origin_mm[2] + half * dz,
+        ];
+    }
+    let (nz, ny, nx) = dims;
+    let (dz, dy, dx) = spacing;
+    if nx < 2 || ny < 2 || nz < 2 {
+        return None;
+    }
+
     // d_out: distance to the nearest occupied voxel (0 inside).
     // d_in:  distance to the nearest empty voxel (0 outside).
     // sdf = d_out - d_in  → negative inside, positive outside, zero at boundary.
-    let d_out = euclidean_distance_transform(&mask.occupancy, mask.dims, mask.spacing, true);
-    let d_in = euclidean_distance_transform(&mask.occupancy, mask.dims, mask.spacing, false);
+    let d_out = euclidean_distance_transform(&occupancy, dims, spacing, true);
+    let d_in = euclidean_distance_transform(&occupancy, dims, spacing, false);
 
     let mut data: Vec<f32> = d_out
         .iter()
@@ -425,7 +512,7 @@ fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField> {
     }
 
     Some(SignedDistanceField {
-        origin: mask.origin_mm,
+        origin,
         spacing: [dx, dy, dz],
         dims,
         data,
@@ -1546,5 +1633,67 @@ mod tests {
                 "point {p:?} not on the mirrored circle around ({cu}, {cv})"
             );
         }
+    }
+
+    /// A contour set whose SDF grid exceeds the voxel budget must yield a
+    /// coarsened mesh instead of `None` (the old behaviour silently dropped
+    /// the mesh, leaving large ROIs like BODY on the layered per-contour
+    /// fallback forever).
+    #[test]
+    fn oversized_sdf_grid_coarsens_instead_of_failing() {
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+
+        // This sphere needs a ~48×48×24 grid at full (2,1,1) mm spacing —
+        // well past a 20k budget, which the old code answered with None.
+        let sdf = build_sdf_with_budget(&resolved, (2.0, 1.0, 1.0), 20_000)
+            .expect("coarsened SDF must build");
+        assert!(
+            sdf.dims[0] * sdf.dims[1] * sdf.dims[2] <= 20_000,
+            "coarsened grid {:?} still over budget",
+            sdf.dims
+        );
+
+        let mesh = mesh_from_sdf(sdf).expect("mesh from coarsened SDF");
+        for (ax, &expected) in center.iter().enumerate() {
+            let c = (mesh.aabb_min[ax] + mesh.aabb_max[ax]) * 0.5;
+            assert!(
+                (c - expected).abs() < 3.0,
+                "axis {ax}: coarsened mesh centre {c} not near {expected}"
+            );
+        }
+    }
+
+    /// A SEG occupancy grid above the SDF budget must be downsampled into a
+    /// usable mesh rather than silently rendering nothing.
+    #[test]
+    fn oversized_seg_mask_downsamples_instead_of_failing() {
+        let radius = 90.0;
+        // ~185³ ≈ 6.3M voxels > MAX_SDF_VOXELS → downsample step 2.
+        let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let (nz, ny, nx) = mask.dims;
+        assert!(nx * ny * nz > MAX_SDF_VOXELS, "test mask must exceed budget");
+
+        let mesh = build_structure_mesh_from_mask(&mask).expect("downsampled SEG mesh");
+        let (dz, dy, dx) = mask.spacing;
+        let center = [
+            mask.origin_mm[0] + (nx as f32 - 1.0) * 0.5 * dx,
+            mask.origin_mm[1] + (ny as f32 - 1.0) * 0.5 * dy,
+            mask.origin_mm[2] + (nz as f32 - 1.0) * 0.5 * dz,
+        ];
+        for (ax, &expected) in center.iter().enumerate() {
+            let c = (mesh.aabb_min[ax] + mesh.aabb_max[ax]) * 0.5;
+            assert!(
+                (c - expected).abs() < 3.0,
+                "axis {ax}: downsampled mesh centre {c} not near {expected}"
+            );
+        }
+        let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
+        let ratio = mesh.voxel_mm3 / expected;
+        assert!(
+            (0.85..=1.15).contains(&ratio),
+            "downsampled mesh volume ratio {ratio} outside 15% of analytical"
+        );
     }
 }
