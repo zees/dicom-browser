@@ -50,7 +50,6 @@ impl DicomBrowserApp {
         ) {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -84,7 +83,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
-        self.show_structure_view = false;
     }
 
     pub(super) fn open_local_structured_report_file(&mut self, path: std::path::PathBuf) {
@@ -105,7 +103,6 @@ impl DicomBrowserApp {
         }) {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -131,7 +128,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
-        self.show_structure_view = false;
     }
 
     /// Open the DoseReference viewer for an RT Plan loaded from disk. Mirrors
@@ -149,7 +145,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return idx;
         }
 
@@ -164,7 +159,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();

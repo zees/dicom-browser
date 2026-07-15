@@ -354,7 +354,6 @@ impl DicomBrowserApp {
         right_path: std::path::PathBuf,
     ) {
         self.show_browser = false;
-        self.show_structure_view = false;
         self.show_viewer = true;
         self.open_local_diff_files(left_path, right_path);
     }
