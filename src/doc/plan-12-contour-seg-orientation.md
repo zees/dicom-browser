@@ -1,6 +1,7 @@
 # Plan 12 — Correct contour / SEG overlay rendering for non-HFS orientations
 
-Status: **not started** (⬜). UI-render + SEG-materialize change. No public API break;
+Status: **implemented** (✅, 2026-07-14; §2 optional fast-path not added — the oblique
+slicer's BVH straddle cull covers it). UI-render + SEG-materialize change. No public API break;
 no change to how contours/meshes are stored (they stay in patient-local mm), only to
 how the overlay is *sliced and projected to screen*, plus how a SEG mask is *placed*.
 

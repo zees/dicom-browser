@@ -107,7 +107,6 @@ impl DicomBrowserApp {
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
                         self.show_viewer = true;
-                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -148,7 +147,6 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = tab_idx;
                     self.show_viewer = true;
-                    self.show_structure_view = false;
 
                     let study_uid = study.study_instance_uid.clone();
                     let tx = self.task_tx.clone();
@@ -356,7 +354,6 @@ impl DicomBrowserApp {
                         series_uid,
                         sop_uid,
                         sop_class_uid,
-                        true,
                     );
                 }
                 TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
@@ -417,7 +414,6 @@ impl DicomBrowserApp {
                         series_uid,
                         sop_uid,
                         sop_class_uid,
-                        false,
                     );
                     self.set_loaded_instances(tab_idx, vec![inst]);
                     self.set_rt_bundle_display_info(tab_idx, None, None, Some(&ss_sop));
@@ -469,7 +465,7 @@ impl DicomBrowserApp {
                     ];
                     let plan_sop = sop_uid.clone();
                     let tab_idx = self
-                        .open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls, false);
+                        .open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
                     self.spawn_rtplan_load(
                         ui,
                         study_uid,
@@ -547,9 +543,8 @@ impl DicomBrowserApp {
                             let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
 
                             // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT images.
-                            let tab_idx = self.open_rtstruct_viewer(
-                                ui, pi, ss_study, ss_series, ss_sop, ss_cls, false,
-                            );
+                            let tab_idx = self
+                                .open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
                             // Thread 2: dose overlay — starts in parallel with thread 1.
                             let tx = self.task_tx.clone();
                             let ctx = ui.ctx().clone();
@@ -685,7 +680,6 @@ impl DicomBrowserApp {
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
                         self.show_viewer = true;
-                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -708,7 +702,6 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = tab_idx;
                     self.show_viewer = true;
-                    self.show_structure_view = false;
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
@@ -748,7 +741,6 @@ impl DicomBrowserApp {
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
                         self.show_viewer = true;
-                        self.show_structure_view = false;
                         continue;
                     }
 
@@ -780,7 +772,6 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = tab_idx;
                     self.show_viewer = true;
-                    self.show_structure_view = false;
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
@@ -934,7 +925,6 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = self.instance_tabs.len() - 1;
                     self.show_viewer = true;
-                    self.show_structure_view = false;
                 }
                 TreeAction::ExtractDataSeries { pi, si, ri } => {
                     let series = &self.patients[pi].studies[si].series[ri];
@@ -954,7 +944,6 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = self.instance_tabs.len() - 1;
                     self.show_viewer = true;
-                    self.show_structure_view = false;
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
@@ -1226,7 +1215,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let backend = Arc::clone(self.backend.as_ref().unwrap());
         let ctx = ui.ctx().clone();
@@ -1355,7 +1343,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
-        self.show_structure_view = false;
         let tab_idx = self.active_tab;
 
         let delete_backend = Arc::clone(delete_backend);
@@ -1478,7 +1465,6 @@ impl DicomBrowserApp {
 
     /// Open (or focus) an RTSTRUCT MPR viewer tab, spawn the loading thread,
     /// and return the tab index so callers can attach additional overlays.
-    #[allow(clippy::too_many_arguments)]
     fn open_rtstruct_viewer(
         &mut self,
         ui: &mut egui::Ui,
@@ -1487,7 +1473,6 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
-        close_structure_view: bool,
     ) -> usize {
         let tab_series_uid = format!("RTSTRUCT:{sop_uid}");
         let already_open = self.instance_tabs.iter().position(
@@ -1496,9 +1481,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            if close_structure_view {
-                self.show_structure_view = false;
-            }
             return idx;
         }
 
@@ -1521,9 +1503,6 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        if close_structure_view {
-            self.show_structure_view = false;
-        }
 
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
@@ -1561,7 +1540,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return idx;
         }
 
@@ -1584,7 +1562,6 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
@@ -1615,7 +1592,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return idx;
         }
 
@@ -1638,7 +1614,6 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
@@ -1833,7 +1808,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return idx;
         }
 
@@ -1848,7 +1822,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
@@ -2038,7 +2011,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -2072,7 +2044,6 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
@@ -2117,7 +2088,6 @@ impl DicomBrowserApp {
         }) {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -2134,7 +2104,6 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
@@ -2180,7 +2149,6 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -2201,7 +2169,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();

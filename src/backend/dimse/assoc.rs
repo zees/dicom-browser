@@ -107,23 +107,82 @@ pub(super) fn dimse_server_name(config: &DimseConfig, connect_address: &str) -> 
         })
 }
 
+/// Whether an association-establish failure is worth retrying (PS3.8 §9.3.4:
+/// A-ASSOCIATE-RJ result 2 rejected-transient, or TCP-level congestion signs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EstablishClass {
+    Transient,
+    Permanent,
+}
+
+/// Establish failure carrying its retryability classification. Converts into a
+/// plain [`BackendError`] via `?` for callers that don't reschedule.
+pub(super) struct EstablishError {
+    pub class: EstablishClass,
+    pub error: BackendError,
+}
+
+impl From<EstablishError> for BackendError {
+    fn from(e: EstablishError) -> Self {
+        e.error
+    }
+}
+
+/// Classify a dicom-ul establish error: an A-ASSOCIATE-RJ with result
+/// rejected-transient (temporary congestion / local limit exceeded) and
+/// connect-phase TCP refusals/resets/timeouts are transient — the target may
+/// simply be out of association slots right now. Everything else is permanent.
+fn classify_establish_error(e: &dicom_ul::association::Error) -> EstablishClass {
+    use dicom_ul::association::Error as UlError;
+    match e {
+        UlError::Rejected { association_rj, .. } => classify_rejection(association_rj),
+        UlError::Connect { source, .. } => classify_connect_io(source.kind()),
+        _ => EstablishClass::Permanent,
+    }
+}
+
+fn classify_rejection(rj: &dicom_ul::pdu::AssociationRJ) -> EstablishClass {
+    if rj.result == dicom_ul::pdu::AssociationRJResult::Transient {
+        EstablishClass::Transient
+    } else {
+        EstablishClass::Permanent
+    }
+}
+
+fn classify_connect_io(kind: std::io::ErrorKind) -> EstablishClass {
+    match kind {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::TimedOut
+        | std::io::ErrorKind::WouldBlock => EstablishClass::Transient,
+        _ => EstablishClass::Permanent,
+    }
+}
+
 pub(super) fn establish_dimse_assoc(
     opts: ClientAssociationOptions,
     config: &DimseConfig,
     operation: &str,
-) -> Result<DimseClientAssociation, BackendError> {
+) -> Result<DimseClientAssociation, EstablishError> {
+    let permanent = |error: BackendError| EstablishError {
+        class: EstablishClass::Permanent,
+        error,
+    };
     let connect_address = normalize_dimse_connect_address(&config.address);
     if is_dimse_tls_enabled(config) {
         let server_name = dimse_server_name(config, &connect_address).ok_or_else(|| {
             error!("{operation}: missing TLS server name for {connect_address}");
-            BackendError(format!("{operation}: missing TLS server name"))
+            permanent(BackendError(format!(
+                "{operation}: missing TLS server name"
+            )))
         })?;
         debug!(
             "{operation}: establishing TLS association to {connect_address} (server_name={server_name})"
         );
         let tls_config = tls::build_rustls_client_config().map_err(|e| {
             error!("{operation}: build TLS config failed: {e}");
-            BackendError(format!("{operation}: build TLS config: {e}"))
+            permanent(BackendError(format!("{operation}: build TLS config: {e}")))
         })?;
         let assoc = opts
             .tls_config(tls_config)
@@ -133,7 +192,10 @@ pub(super) fn establish_dimse_assoc(
                 error!(
                     "{operation}: TLS association to {connect_address} (server_name={server_name}) failed: {e}"
                 );
-                BackendError(format!("{operation} association failed: {e}"))
+                EstablishError {
+                    class: classify_establish_error(&e),
+                    error: BackendError(format!("{operation} association failed: {e}")),
+                }
             })?;
         debug!("{operation}: TLS association established to {connect_address}");
         Ok(DimseClientAssociation::Tls(Box::new(assoc)))
@@ -142,7 +204,10 @@ pub(super) fn establish_dimse_assoc(
         let assoc = opts.establish_with(&connect_address).map_err(|e| {
             let hint = dimse_tls_mismatch_hint(&e.to_string());
             error!("{operation}: plain association to {connect_address} failed: {e}{hint}");
-            BackendError(format!("{operation} association failed: {e}{hint}"))
+            EstablishError {
+                class: classify_establish_error(&e),
+                error: BackendError(format!("{operation} association failed: {e}{hint}")),
+            }
         })?;
         debug!("{operation}: plain association established to {connect_address}");
         Ok(DimseClientAssociation::Plain(assoc))
@@ -193,4 +258,53 @@ pub(super) fn aet_implied_port(aet: &str) -> Option<u16> {
         return None;
     }
     digits.parse::<u16>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_ul::pdu::{
+        AssociationRJ, AssociationRJResult, AssociationRJServiceProviderPresentationReason,
+        AssociationRJServiceUserReason, AssociationRJSource,
+    };
+
+    #[test]
+    fn transient_rejection_is_retryable() {
+        // PS3.8 §9.3.4: rejected-transient / temporary-congestion — the SCP is
+        // momentarily out of association slots; the shard must be rescheduled.
+        let rj = AssociationRJ {
+            result: AssociationRJResult::Transient,
+            source: AssociationRJSource::ServiceProviderPresentation(
+                AssociationRJServiceProviderPresentationReason::TemporaryCongestion,
+            ),
+        };
+        assert_eq!(classify_rejection(&rj), EstablishClass::Transient);
+    }
+
+    #[test]
+    fn permanent_rejection_is_not_retryable() {
+        let rj = AssociationRJ {
+            result: AssociationRJResult::Permanent,
+            source: AssociationRJSource::ServiceUser(
+                AssociationRJServiceUserReason::CalledAETitleNotRecognized,
+            ),
+        };
+        assert_eq!(classify_rejection(&rj), EstablishClass::Permanent);
+    }
+
+    #[test]
+    fn connect_errors_classify_by_kind() {
+        assert_eq!(
+            classify_connect_io(std::io::ErrorKind::ConnectionRefused),
+            EstablishClass::Transient
+        );
+        assert_eq!(
+            classify_connect_io(std::io::ErrorKind::TimedOut),
+            EstablishClass::Transient
+        );
+        assert_eq!(
+            classify_connect_io(std::io::ErrorKind::PermissionDenied),
+            EstablishClass::Permanent
+        );
+    }
 }

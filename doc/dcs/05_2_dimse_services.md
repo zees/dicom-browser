@@ -23,15 +23,23 @@ Not implemented.
 The browser acts as Storage SCU in two situations:
 
 1. **C-GET sub-operations:** after a C-GET-RSP (Pending) is received, the remote SCP sends C-STORE-RQ sub-operations back on the same association. The browser accepts these and responds with C-STORE-RSP. No separate association is initiated.
-2. **Trans-Move (direct store):** when copying from any backend to a DIMSE destination, each retrieved instance is sent to the remote PACS via a new C-STORE-RQ association.
+2. **Trans-Move (direct store):** when copying from any backend or from local files to a DIMSE destination, instances are sent to the remote PACS in batches: each association carries up to `cstore_chunk_size` C-STORE operations of one Storage SOP class (with incrementing MessageID), and up to `max_associations` such associations run concurrently. The association is closed with A-RELEASE after the last C-STORE-RSP.
 
-**Proposed SOP Classes (for outbound C-STORE associations):** the specific Storage SOP class of the instance being stored. See 9 for the supported SOP class list.
+**Proposed SOP Classes (for outbound C-STORE associations):** the specific Storage SOP class of the instances in the batch (one presentation context per association). See 9 for the supported SOP class list.
 
-**Transfer Syntaxes Proposed:** Implicit VR Little Endian (1.2.840.10008.1.2), Explicit VR Little Endian (1.2.840.10008.1.2.1). For RT-specific SOP classes (RT Plan, RT Dose, RT Structure Set), only Implicit VR Little Endian is proposed, as many clinical RT systems do not support Explicit VR for these objects.
+**Transfer Syntaxes Proposed:** the transfer syntax the instances are already encoded in (for local files, batches are split so all instances of an association share one transfer syntax; for backend sources, the syntax of the first retrieved instance is proposed).
 
 #### 5.2.5.1.1 Transcoding of Transfer Syntaxes
 
 The browser re-encodes the dataset in the transfer syntax accepted for the negotiated presentation context. Transcoding between Implicit VR Little Endian and Explicit VR Little Endian is supported. Compressed transfer syntaxes are not transcoded; if the dataset's original transfer syntax is not accepted by the remote SCP, the C-STORE operation fails.
+
+#### 5.2.5.1.2 Send Ordering of RT Objects
+
+Within one Trans-Move transfer, instances are sent in four strictly ordered phases: all image series first, then RT Structure Sets, then RT Plans (including RT Ion Plans), then RT Doses. Each phase completes (all C-STORE-RSPs received) before the next starts, so an SCP that validates referential integrity on ingest never receives an RT object before the objects it references.
+
+#### 5.2.5.1.3 Association Backpressure
+
+If the remote SCP rejects an outbound Storage association with A-ASSOCIATE-RJ result *rejected-transient* (PS3.8 §9.3.4), or the TCP connection is refused, reset, or times out during establishment, the batch is rescheduled with exponential backoff (up to 15 retries) instead of failing its instances. Permanent rejections fail the batch immediately.
 
 ### 5.2.5.2 Transient SCP of the Storage SOP Classes (C-MOVE sub-operations)
 

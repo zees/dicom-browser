@@ -462,6 +462,9 @@ pub struct DimseConfig {
     pub transfer_pdu_length: u32,
     #[serde(default = "DimseConfig::default_max_associations")]
     pub max_associations: usize,
+    /// Instances sent per C-STORE association in Direct-mode sends (plan-10).
+    #[serde(default = "DimseConfig::default_cstore_chunk_size")]
+    pub cstore_chunk_size: usize,
 }
 
 impl DimseConfig {
@@ -474,6 +477,10 @@ impl DimseConfig {
 
     fn default_max_associations() -> usize {
         10
+    }
+
+    fn default_cstore_chunk_size() -> usize {
+        25
     }
 
     pub fn effective_transfer_pdu_length(&self) -> u32 {
@@ -504,6 +511,7 @@ impl Default for DimseConfig {
             max_pdu_length: 262_144,
             transfer_pdu_length: 0,
             max_associations: Self::default_max_associations(),
+            cstore_chunk_size: Self::default_cstore_chunk_size(),
         }
     }
 }

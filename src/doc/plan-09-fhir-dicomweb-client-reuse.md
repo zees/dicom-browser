@@ -1,6 +1,6 @@
 # Plan 09 — Reuse a single DICOMweb backend for FHIR retrieval
 
-Status: **not started** (⬜). Backend-layer fix, no UI or public-API surface change.
+Status: **implemented** (✅, §3 including the §5.1 unit test; §6 follow-up not done). Backend-layer fix, no UI or public-API surface change.
 
 The FHIR backend does not retrieve pixel data itself — it delegates every
 retrieval to a DICOMweb endpoint discovered via `ImagingStudy.endpoint`. Today it
@@ -190,7 +190,7 @@ complete story.
 
 | # | File | Change | Status |
 |---|---|---|---|
-| 1 | `backend/fhir/mod.rs` | add `dicomweb_cache: Mutex<HashMap<String, Arc<DicomwebBackend>>>` field + init | ⬜ |
-| 2 | `backend/fhir/mod.rs` | `dicomweb_for_study` → returns cached `Arc<DicomwebBackend>` | ⬜ |
-| 3 | `backend/fhir/mod.rs` | `use std::sync::Arc;` | ⬜ |
+| 1 | `backend/fhir/mod.rs` | add `dicomweb_cache: Mutex<HashMap<String, Arc<DicomwebBackend>>>` field + init | ✅ |
+| 2 | `backend/fhir/mod.rs` | `dicomweb_for_study` → returns cached `Arc<DicomwebBackend>` | ✅ |
+| 3 | `backend/fhir/mod.rs` | `use std::sync::Arc;` | ✅ |
 | 4 | (optional) `backend/tls.rs` | memoise `ClientConfig` process-wide + reset on cert import/clear | ⬜ |

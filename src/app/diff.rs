@@ -93,7 +93,6 @@ impl DicomBrowserApp {
         }) {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -117,7 +116,6 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        self.show_structure_view = false;
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
@@ -174,7 +172,6 @@ impl DicomBrowserApp {
         }) {
             self.active_tab = idx;
             self.show_viewer = true;
-            self.show_structure_view = false;
             return;
         }
 
@@ -192,7 +189,6 @@ impl DicomBrowserApp {
                 });
                 self.active_tab = self.instance_tabs.len() - 1;
                 self.show_viewer = true;
-                self.show_structure_view = false;
                 self.status = format!(
                     "Opened diff: {} vs {}",
                     left_path.display(),

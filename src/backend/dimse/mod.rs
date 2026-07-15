@@ -419,6 +419,26 @@ impl DicomBackend for DimseBackend {
         self.do_cstore_object(obj)
     }
 
+    fn store_shard(
+        &self,
+        sop_class_uid: &str,
+        proposed_ts: &[String],
+        items: &mut dyn Iterator<Item = crate::backend::StoreItem>,
+        on_result: &mut dyn FnMut(crate::backend::StoreOutcome),
+    ) -> Result<(), crate::backend::StoreShardError> {
+        self.do_cstore_shard(sop_class_uid, proposed_ts, items, on_result)
+    }
+
+    fn store_parallelism(&self) -> usize {
+        // One shard = one association, so the pool and the association
+        // semaphore share `max_associations` as the single limit.
+        self.config.max_associations.max(1)
+    }
+
+    fn store_chunk_size(&self) -> usize {
+        self.config.cstore_chunk_size.max(1)
+    }
+
     fn as_cmove_push_capable(&self) -> Option<&dyn crate::backend::CMovePushCapable> {
         Some(self)
     }

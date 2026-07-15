@@ -137,6 +137,107 @@ impl TransMoveSource {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shards — the unit of work of the batched Direct-mode send (plan-10)
+// ---------------------------------------------------------------------------
+
+/// How a shard instance's DICOM object is obtained at send time.
+#[derive(Clone, Debug)]
+pub enum InstanceRef {
+    /// Local Part-10 file, opened just before the C-STORE.
+    Path(PathBuf),
+    /// Retrieved just-in-time from the source backend.
+    Remote {
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ShardInstance {
+    pub instance_ref: InstanceRef,
+    /// InstanceNumber, for progress display only.
+    pub instance_number: String,
+}
+
+/// A batch of instances of one SOP class sent over one association.
+#[derive(Clone, Debug)]
+pub struct Shard {
+    pub series_label: String,
+    /// Homogeneous within a shard — one presentation context per association.
+    pub sop_class_uid: String,
+    /// Transfer syntax to propose, when known up front (local files).
+    /// `None` = the store side derives it from the first retrieved object.
+    pub transfer_syntax: Option<String>,
+    /// Send-order phase (see [`order_rank_for_sop_class`]).
+    pub order_rank: u8,
+    pub instances: Vec<ShardInstance>,
+}
+
+/// Send-order phase for an SOP class: images first, then the RT reference
+/// chain in reverse dependency order (RTDose → RTPlan → RTStruct → images),
+/// so an SCP that validates references on ingest never sees a dangling one.
+pub fn order_rank_for_sop_class(sop_class_uid: &str) -> u8 {
+    match sop_class_uid.trim() {
+        "1.2.840.10008.5.1.4.1.1.481.3" => 1, // RT Structure Set Storage
+        "1.2.840.10008.5.1.4.1.1.481.5" => 2, // RT Plan Storage
+        "1.2.840.10008.5.1.4.1.1.481.8" => 2, // RT Ion Plan Storage
+        "1.2.840.10008.5.1.4.1.1.481.2" => 3, // RT Dose Storage
+        _ => 0,
+    }
+}
+
+/// Human-readable name of a send phase, used as the progress-group label.
+pub fn phase_label(rank: u8) -> &'static str {
+    match rank {
+        1 => "RT Structure Sets",
+        2 => "RT Plans",
+        3 => "RT Doses",
+        _ => "Images",
+    }
+}
+
+/// Split one series' instances into shards: group by SOP class UID (a shard
+/// is homogeneous so it negotiates a single presentation context), then chunk
+/// each group into contiguous batches of at most `chunk_size`.
+///
+/// Grouping preserves first-seen SOP-class order and instance order within a
+/// group, so a normal single-SOP-class series yields shards in input order.
+pub fn chunk_into_shards(
+    series_label: &str,
+    transfer_syntax: Option<&str>,
+    instances: Vec<(String, ShardInstance)>, // (sop_class_uid, instance)
+    chunk_size: usize,
+) -> Vec<Shard> {
+    let chunk_size = chunk_size.max(1);
+    let mut groups: Vec<(String, Vec<ShardInstance>)> = Vec::new();
+    for (sop_class_uid, inst) in instances {
+        match groups.iter_mut().find(|(sc, _)| *sc == sop_class_uid) {
+            Some((_, list)) => list.push(inst),
+            None => groups.push((sop_class_uid, vec![inst])),
+        }
+    }
+    let mut shards = Vec::new();
+    for (sop_class_uid, group) in groups {
+        let order_rank = order_rank_for_sop_class(&sop_class_uid);
+        let mut rest = group;
+        while !rest.is_empty() {
+            let tail = rest.split_off(rest.len().min(chunk_size));
+            shards.push(Shard {
+                series_label: series_label.to_owned(),
+                sop_class_uid: sop_class_uid.clone(),
+                transfer_syntax: transfer_syntax.map(str::to_owned),
+                order_rank,
+                instances: rest,
+            });
+            rest = tail;
+        }
+    }
+    shards
+}
+
 /// Returned by the dialog's `show()` when the user presses Send.
 pub struct TransMoveRequest {
     pub spec: TransMoveSpec,
@@ -144,4 +245,94 @@ pub struct TransMoveRequest {
     /// Target address string (non-empty only for Direct mode).
     pub target_address: String,
     pub transport: TransMoveTransport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const RTSTRUCT: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+    const RTPLAN: &str = "1.2.840.10008.5.1.4.1.1.481.5";
+    const RTION: &str = "1.2.840.10008.5.1.4.1.1.481.8";
+    const RTDOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
+
+    fn inst(n: usize) -> ShardInstance {
+        ShardInstance {
+            instance_ref: InstanceRef::Remote {
+                study_uid: "1.2.3".to_owned(),
+                series_uid: "1.2.3.4".to_owned(),
+                sop_uid: format!("1.2.3.4.{n}"),
+                sop_class_uid: CT.to_owned(),
+            },
+            instance_number: n.to_string(),
+        }
+    }
+
+    #[test]
+    fn order_rank_images_then_rt_chain() {
+        assert_eq!(order_rank_for_sop_class(CT), 0);
+        assert_eq!(order_rank_for_sop_class(RTSTRUCT), 1);
+        assert_eq!(order_rank_for_sop_class(RTPLAN), 2);
+        assert_eq!(order_rank_for_sop_class(RTION), 2);
+        assert_eq!(order_rank_for_sop_class(RTDOSE), 3);
+        assert_eq!(order_rank_for_sop_class("1.2.840.10008.5.1.4.1.1.4"), 0);
+    }
+
+    #[test]
+    fn chunking_splits_at_chunk_size_and_preserves_order() {
+        let items: Vec<(String, ShardInstance)> =
+            (1..=120).map(|n| (CT.to_owned(), inst(n))).collect();
+        let shards = chunk_into_shards("CT", Some("1.2.840.10008.1.2.1"), items, 50);
+        assert_eq!(shards.len(), 3);
+        assert_eq!(shards[0].instances.len(), 50);
+        assert_eq!(shards[1].instances.len(), 50);
+        assert_eq!(shards[2].instances.len(), 20);
+        assert_eq!(shards[0].instances[0].instance_number, "1");
+        assert_eq!(shards[1].instances[0].instance_number, "51");
+        assert_eq!(shards[2].instances[19].instance_number, "120");
+        assert!(shards.iter().all(|s| s.sop_class_uid == CT));
+        assert!(shards.iter().all(|s| s.order_rank == 0));
+        assert!(
+            shards
+                .iter()
+                .all(|s| s.transfer_syntax.as_deref() == Some("1.2.840.10008.1.2.1"))
+        );
+    }
+
+    #[test]
+    fn single_instance_rt_series_yields_one_shard() {
+        let items = vec![(RTPLAN.to_owned(), inst(1))];
+        let shards = chunk_into_shards("RTPlan", None, items, 25);
+        assert_eq!(shards.len(), 1);
+        assert_eq!(shards[0].order_rank, 2);
+        assert_eq!(shards[0].instances.len(), 1);
+        assert_eq!(shards[0].transfer_syntax, None);
+    }
+
+    #[test]
+    fn mixed_sop_class_series_shards_stay_homogeneous() {
+        // A (pathological) series mixing CT and RTDose instances must split
+        // into per-SOP-class shards with their own order ranks.
+        let items = vec![
+            (CT.to_owned(), inst(1)),
+            (RTDOSE.to_owned(), inst(2)),
+            (CT.to_owned(), inst(3)),
+        ];
+        let shards = chunk_into_shards("mixed", None, items, 25);
+        assert_eq!(shards.len(), 2);
+        let ct_shard = shards.iter().find(|s| s.sop_class_uid == CT).unwrap();
+        let dose_shard = shards.iter().find(|s| s.sop_class_uid == RTDOSE).unwrap();
+        assert_eq!(ct_shard.instances.len(), 2);
+        assert_eq!(ct_shard.order_rank, 0);
+        assert_eq!(dose_shard.instances.len(), 1);
+        assert_eq!(dose_shard.order_rank, 3);
+    }
+
+    #[test]
+    fn zero_chunk_size_is_clamped() {
+        let items = vec![(CT.to_owned(), inst(1)), (CT.to_owned(), inst(2))];
+        let shards = chunk_into_shards("CT", None, items, 0);
+        assert_eq!(shards.len(), 2);
+    }
 }

@@ -66,7 +66,13 @@ impl ContourGeometry {
     /// Returns a list of 2-D closed polylines in `(x_mm, y_mm)` image
     /// coordinates, ready to draw on the axial viewport.
     pub fn intersect_axial(&self, z_mm: f32, tolerance_mm: f32) -> Vec<Vec<[f32; 2]>> {
-        plane_intersection(self.contours.iter(), 2, 0, 1, z_mm, tolerance_mm)
+        self.intersect_plane_basis(
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            z_mm,
+            tolerance_mm,
+        )
     }
 
     /// Find the intersection of this structure's contours with a coronal
@@ -74,7 +80,13 @@ impl ContourGeometry {
     ///
     /// Returns 2-D polylines in `(x_mm, z_mm)` coordinates.
     pub fn intersect_coronal(&self, y_mm: f32, tolerance_mm: f32) -> Vec<Vec<[f32; 2]>> {
-        plane_intersection(self.contours.iter(), 1, 0, 2, y_mm, tolerance_mm)
+        self.intersect_plane_basis(
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            y_mm,
+            tolerance_mm,
+        )
     }
 
     /// Find the intersection of this structure's contours with a sagittal
@@ -82,7 +94,40 @@ impl ContourGeometry {
     ///
     /// Returns 2-D polylines in `(y_mm, z_mm)` coordinates.
     pub fn intersect_sagittal(&self, x_mm: f32, tolerance_mm: f32) -> Vec<Vec<[f32; 2]>> {
-        plane_intersection(self.contours.iter(), 0, 1, 2, x_mm, tolerance_mm)
+        self.intersect_plane_basis(
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            x_mm,
+            tolerance_mm,
+        )
+    }
+
+    /// Find the intersection of this structure's contours with the plane
+    /// `dot(p, fixed_axis) == plane_val` (within `tolerance_mm`), returning
+    /// 2-D polylines projected onto `(u_axis, v_axis)`.
+    ///
+    /// With canonical patient axes this reproduces `intersect_axial` /
+    /// `intersect_coronal` / `intersect_sagittal`; passing a basis derived
+    /// from the image volume's `ImageOrientationPatient` projects the contours
+    /// into the voxel-grid mm space the MPR viewports draw in (needed for
+    /// non-HFS orientations such as FFS).
+    pub fn intersect_plane_basis(
+        &self,
+        fixed_axis: [f32; 3],
+        u_axis: [f32; 3],
+        v_axis: [f32; 3],
+        plane_val: f32,
+        tolerance_mm: f32,
+    ) -> Vec<Vec<[f32; 2]>> {
+        plane_intersection(
+            self.contours.iter(),
+            fixed_axis,
+            u_axis,
+            v_axis,
+            plane_val,
+            tolerance_mm,
+        )
     }
 
     /// Z-extent (in MPR-local mm) spanned by all contour points.
@@ -101,14 +146,18 @@ impl ContourGeometry {
 
 /// Voxel-mask geometry from a DICOM Segmentation (SEG) segment.
 ///
-/// A binary occupancy volume on an axis-aligned regular grid.  Voxel `(z, y, x)`
-/// is occupied iff `occupancy[z * ny * nx + y * nx + x]` is true, and its centre
-/// in MPR-local millimetres is
+/// A binary occupancy volume on a **patient-axis-aligned** regular grid: by
+/// construction (`seg_worker` resamples each frame's pixels through its
+/// `ImageOrientationPatient`), increasing voxel index means increasing patient
+/// coordinate on every axis, with `origin_mm` at the minimum patient corner.
+/// Voxel `(z, y, x)` is occupied iff `occupancy[z * ny * nx + y * nx + x]` is
+/// true, and its centre in MPR-local millimetres is
 /// `origin_mm + [x * dx, y * dy, z * dz]` (with `spacing = (dz, dy, dx)`).
 ///
-/// Like the RTSTRUCT contour pipeline, the reconstruction assumes axial
-/// (approximately identity `ImageOrientationPatient`) frames — the dominant
-/// case for clinical SEG objects.
+/// The in-plane axes and their spacings are derived from the frame IOP, so any
+/// axis-aligned orientation (HFS/FFS/HFP/FFP/decubitus) is placed exactly;
+/// truly oblique SEG frames are resampled approximately (see the `is_axial`
+/// guard in `seg_worker`).
 #[derive(Clone)]
 pub struct SegMask {
     /// MPR-local mm position of the centre of voxel `(0, 0, 0)`.
@@ -169,6 +218,23 @@ pub enum StructureGeometry {
     VoxelMask(SegMask),
 }
 
+/// Provenance of a [`Structure3D`]: which DICOM object/series it was decoded
+/// from. Used by the ROI table to group structures per source when a viewer
+/// composites more than one (e.g. a KOS referencing a SEG series plus an RT
+/// Structure Set). Display-only — no consumer keys data off it.
+#[derive(Clone, Default)]
+pub struct StructureSource {
+    /// Originating DICOM modality, e.g. "RTSTRUCT" or "SEG". Empty when unknown.
+    pub modality: String,
+    /// Human-readable name of the source object (RT Structure Set Label / SEG
+    /// series description); shown as a tooltip to disambiguate sources sharing a
+    /// modality. May be empty.
+    pub label: String,
+    /// Stable grouping key — structures sharing this key came from the same
+    /// source object/series. RTSTRUCT → SOP Instance UID; SEG → Series Instance UID.
+    pub key: String,
+}
+
 /// A single source-agnostic 3D structure shown in the MPR viewer.
 #[derive(Clone)]
 pub struct Structure3D {
@@ -177,6 +243,7 @@ pub struct Structure3D {
     pub color: Color32,
     pub visible: bool,
     pub geometry: StructureGeometry,
+    pub source: StructureSource,
 }
 
 impl Structure3D {
@@ -199,16 +266,20 @@ impl Structure3D {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 /// Generic plane-intersection helper.
 ///
-/// `axis` — the coordinate index (0=X, 1=Y, 2=Z) of the slicing axis.
-/// `u`, `v` — the two in-plane axes to keep.
-/// `plane_val` — the coordinate value of the plane.
+/// `fixed_axis` — the slicing axis; the plane is `dot(p, fixed_axis) == plane_val`.
+/// `u_axis`, `v_axis` — the two in-plane axes to project onto.
 fn plane_intersection<'a>(
     contours: impl Iterator<Item = &'a Vec<[f32; 3]>>,
-    axis: usize,
-    u: usize,
-    v: usize,
+    fixed_axis: [f32; 3],
+    u_axis: [f32; 3],
+    v_axis: [f32; 3],
     plane_val: f32,
     tolerance_mm: f32,
 ) -> Vec<Vec<[f32; 2]>> {
@@ -225,18 +296,21 @@ fn plane_intersection<'a>(
         for i in 0..n {
             let a = contour[i];
             let b = contour[(i + 1) % n];
-            let da = a[axis] - plane_val;
-            let db = b[axis] - plane_val;
+            let da = dot3(a, fixed_axis) - plane_val;
+            let db = dot3(b, fixed_axis) - plane_val;
 
             if da.abs() <= tolerance_mm {
-                pts.push([a[u], a[v]]);
+                pts.push([dot3(a, u_axis), dot3(a, v_axis)]);
                 continue;
             }
             if (da < 0.0) != (db < 0.0) {
-                // Edge crosses the plane — linearly interpolate.
+                // Edge crosses the plane — linearly interpolate (projection is
+                // linear, so interpolating the projected coordinates is exact).
                 let t = da / (da - db);
-                let pu = a[u] + t * (b[u] - a[u]);
-                let pv = a[v] + t * (b[v] - a[v]);
+                let au = dot3(a, u_axis);
+                let av = dot3(a, v_axis);
+                let pu = au + t * (dot3(b, u_axis) - au);
+                let pv = av + t * (dot3(b, v_axis) - av);
                 pts.push([pu, pv]);
             }
         }

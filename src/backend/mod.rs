@@ -232,6 +232,50 @@ impl From<&str> for BackendError {
 }
 
 // ---------------------------------------------------------------------------
+// Batched store (plan-10) — shard-level store types
+// ---------------------------------------------------------------------------
+
+/// One instance queued for a batched store ([`DicomBackend::store_shard`]).
+pub struct StoreItem {
+    /// InstanceNumber, echoed back in [`StoreOutcome`] for progress display.
+    pub number: String,
+    /// The object to store, or the error message if fetching it failed
+    /// (the store side reports it as a per-instance failure and moves on).
+    pub object: Result<DefaultDicomObject, String>,
+}
+
+/// Per-instance result reported by [`DicomBackend::store_shard`].
+#[derive(Debug)]
+pub struct StoreOutcome {
+    pub number: String,
+    /// `None` = stored successfully.
+    pub error: Option<String>,
+}
+
+/// Shard-level failure of [`DicomBackend::store_shard`].
+pub enum StoreShardError {
+    /// Transient failure to open the store channel (e.g. A-ASSOCIATE-RJ
+    /// rejected-transient because the target is momentarily out of association
+    /// slots). Guaranteed to be returned before any [`StoreOutcome`] was
+    /// reported, so the caller may retry the whole shard after a backoff.
+    Retryable(String),
+    /// Hard failure; instances not yet reported through `on_result` were not
+    /// stored and will not be by retrying.
+    Fatal(BackendError),
+}
+
+/// Heuristic for retrying instance transfers on association-level errors
+/// stringified by lower layers (e.g. the source PACS momentarily out of
+/// association slots during a just-in-time retrieve).
+pub fn is_retryable_transfer_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("association")
+        || m.contains("connection refused")
+        || m.contains("connection reset")
+        || m.contains("timed out")
+}
+
+// ---------------------------------------------------------------------------
 // Push-capable traits
 // ---------------------------------------------------------------------------
 
@@ -464,6 +508,46 @@ pub trait DicomBackend: Send + Sync {
 
     /// Store a single SOP instance from an in-memory DICOM object (no disk I/O).
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError>;
+
+    /// Store a batch of instances of one SOP class, reporting a [`StoreOutcome`]
+    /// per instance as it completes. The DIMSE backend overrides this to send
+    /// all instances over a single association (one presentation context for
+    /// `sop_class_uid`, proposing `proposed_ts` when non-empty); the default
+    /// falls back to one `store_instance_object` call per instance.
+    fn store_shard(
+        &self,
+        _sop_class_uid: &str,
+        _proposed_ts: &[String],
+        items: &mut dyn Iterator<Item = StoreItem>,
+        on_result: &mut dyn FnMut(StoreOutcome),
+    ) -> Result<(), StoreShardError> {
+        for item in items {
+            let error = match item.object {
+                Ok(obj) => self
+                    .store_instance_object(&obj)
+                    .err()
+                    .map(|e| format!("store: {e}")),
+                Err(e) => Some(e),
+            };
+            on_result(StoreOutcome {
+                number: item.number,
+                error,
+            });
+        }
+        Ok(())
+    }
+
+    /// How many `store_shard` calls may usefully run in parallel against this
+    /// target. The DIMSE backend returns its `max_associations` so the shard
+    /// pool and the association semaphore share one limit.
+    fn store_parallelism(&self) -> usize {
+        8
+    }
+
+    /// Preferred number of instances per store shard.
+    fn store_chunk_size(&self) -> usize {
+        25
+    }
 
     /// Returns `Some` when this backend can act as a SEND-RS User Agent.
     /// Only DICOMweb backends implement this; DIMSE and FileSystem return `None`.

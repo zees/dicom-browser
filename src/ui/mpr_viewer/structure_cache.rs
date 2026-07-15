@@ -17,10 +17,8 @@ use rayon::prelude::*;
 use crate::config::ContourDisplay;
 use crate::model::{ContourGeometry, Cursor3D, SamplingGeometry, Structure3D, StructureGeometry};
 
-use super::geometry::{cross3, dot3, normalize3};
-use super::structure_mesh::{
-    self, StructureMesh, intersect_mesh_with_axis_plane, intersect_mesh_with_oblique_plane,
-};
+use super::geometry::{cross3, dot3, normalize3, scale3};
+use super::structure_mesh::{self, StructureMesh, intersect_mesh_with_oblique_plane};
 use super::types::{Plane, ResolvedContourSampling, StructureBuildMsg, StructureMaskCache};
 
 // ── Screen coordinate helper ─────────────────────────────────────────────────
@@ -36,6 +34,65 @@ fn map_plane_mm_to_screen(
 ) -> Pos2 {
     let v_mm = if v_flip { phys_h - v_mm_raw } else { v_mm_raw };
     Pos2::new(origin.x + u_mm * scale, origin.y + v_mm * scale)
+}
+
+// ── Per-viewport slicing basis ───────────────────────────────────────────────
+
+/// The three patient-space axes a viewport slices and projects along.
+///
+/// Structures are stored in patient-local mm (patient LPS minus the volume
+/// origin), while the base image is drawn in voxel-grid mm (`vx·dx`, `vy·dy`,
+/// `vz·dz` along the IOP axes). Projecting a patient-local point onto these
+/// axes — `u = dot(p, u_axis)`, `v = dot(p, v_axis)`, offset `dot(p, fixed)` —
+/// lands it in the same voxel-grid mm space, so the overlay lines up with the
+/// image for any axis-aligned Patient Position (HFS/FFS/HFP/FFP/decubitus).
+/// For an identity IOP this reduces to the canonical patient axes.
+#[derive(Clone, Copy)]
+pub(super) struct PlaneBasis {
+    /// Axis the slice plane is fixed along; the plane offset is `dot(p, fixed)`.
+    pub fixed: [f32; 3],
+    /// Screen-u (horizontal) axis.
+    pub u: [f32; 3],
+    /// Screen-v (vertical, before `v_flip`) axis.
+    pub v: [f32; 3],
+}
+
+impl PlaneBasis {
+    pub(super) fn for_plane(plane: Plane, iop: Option<[f32; 6]>) -> Self {
+        let iop = iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let col_dir = normalize3([iop[0], iop[1], iop[2]]);
+        let row_dir = normalize3([iop[3], iop[4], iop[5]]);
+        let normal = normalize3(cross3(col_dir, row_dir));
+        // Degenerate IOP (collinear direction cosines) — fall back to identity.
+        let (col_dir, row_dir, normal) = if dot3(normal, normal) < 0.5 {
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+        } else {
+            (col_dir, row_dir, normal)
+        };
+        match plane {
+            Plane::Axial => Self {
+                fixed: normal,
+                u: col_dir,
+                v: row_dir,
+            },
+            Plane::Coronal => Self {
+                fixed: row_dir,
+                u: col_dir,
+                v: normal,
+            },
+            Plane::Sagittal => Self {
+                fixed: col_dir,
+                u: row_dir,
+                v: normal,
+            },
+        }
+    }
+}
+
+/// Project a patient-local mm point onto the viewport's in-plane axes.
+#[inline]
+fn project_uv(p: [f32; 3], basis: &PlaneBasis) -> [f32; 2] {
+    [dot3(p, basis.u), dot3(p, basis.v)]
 }
 
 // ── Structure overlay rendering ──────────────────────────────────────────────
@@ -58,7 +115,7 @@ pub(super) fn draw_structure_overlays(
     cursor: Cursor3D,
     _target_dims: (usize, usize, usize),
     (dz, dy, dx): (f32, f32, f32),
-    _target_iop: Option<[f32; 6]>,
+    target_iop: Option<[f32; 6]>,
     origin: Pos2,
     scale: f32,
     v_flip: bool,
@@ -73,11 +130,13 @@ pub(super) fn draw_structure_overlays(
         return None;
     }
 
+    // Voxel-grid offset of the current slice along the viewport's fixed axis.
     let plane_mm = match plane {
         Plane::Axial => cursor.z * dz,
         Plane::Coronal => cursor.y * dy,
         Plane::Sagittal => cursor.x * dx,
     };
+    let basis = PlaneBasis::for_plane(plane, target_iop);
 
     let to_screen =
         |a: [f32; 2]| -> Pos2 { map_plane_mm_to_screen(a[0], a[1], origin, scale, v_flip, phys_h) };
@@ -101,15 +160,23 @@ pub(super) fn draw_structure_overlays(
             if matches!(contour_display, ContourDisplay::Raw) {
                 structure
                     .contour_geometry()
-                    .map(|cg| raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx)))
+                    .map(|cg| raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx), &basis))
                     .unwrap_or_default()
             } else if let Some(mesh) = structure_masks
                 .and_then(|cache| cache.per_structure.get(si))
                 .and_then(|c| c.as_ref())
             {
-                intersect_mesh_with_axis_plane(mesh, plane, plane_mm)
+                // The plane through `fixed·plane_mm` spanned by (u, v): its
+                // returned coordinates are already voxel-grid mm, identical to
+                // the axis-plane slice when the IOP is identity.
+                intersect_mesh_with_oblique_plane(
+                    mesh,
+                    scale3(basis.fixed, plane_mm),
+                    basis.u,
+                    basis.v,
+                )
             } else if let Some(cg) = structure.contour_geometry() {
-                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx))
+                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis)
             } else {
                 Vec::new()
             };
@@ -175,6 +242,7 @@ pub(super) fn draw_structure_overlays(
                 plane,
                 plane_mm,
                 (dz, dy, dx),
+                &basis,
                 origin,
                 scale,
                 v_flip,
@@ -208,17 +276,14 @@ fn fallback_intersect_segments(
     plane: Plane,
     cursor: Cursor3D,
     (dz, dy, dx): (f32, f32, f32),
+    basis: &PlaneBasis,
 ) -> Vec<([f32; 2], [f32; 2])> {
     let (slice_mm, tolerance_mm) = match plane {
         Plane::Axial => (cursor.z * dz, dz.max(0.5)),
         Plane::Coronal => (cursor.y * dy, dy.max(0.5)),
         Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
     };
-    let polylines_mm = match plane {
-        Plane::Axial => cg.intersect_axial(slice_mm, tolerance_mm),
-        Plane::Coronal => cg.intersect_coronal(slice_mm, tolerance_mm),
-        Plane::Sagittal => cg.intersect_sagittal(slice_mm, tolerance_mm),
-    };
+    let polylines_mm = cg.intersect_plane_basis(basis.fixed, basis.u, basis.v, slice_mm, tolerance_mm);
     let mut out = Vec::new();
     for poly in polylines_mm {
         if poly.len() < 2 {
@@ -339,6 +404,7 @@ fn draw_raw_vertex_dots_and_tooltip(
     plane: Plane,
     plane_mm: f32,
     spacing: (f32, f32, f32),
+    basis: &PlaneBasis,
     origin: Pos2,
     scale: f32,
     v_flip: bool,
@@ -361,8 +427,8 @@ fn draw_raw_vertex_dots_and_tooltip(
         let Some(cg) = structure.contour_geometry() else {
             continue;
         };
-        for vertex in raw_contour_vertices(cg, plane, plane_mm, spacing) {
-            let in_plane = project_3d_to_view_plane(vertex, plane);
+        for vertex in raw_contour_vertices(cg, plane, plane_mm, spacing, basis) {
+            let in_plane = project_uv(vertex, basis);
             let screen =
                 map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
             painter.circle_filled(screen, DOT_RADIUS, structure.color);
@@ -383,7 +449,7 @@ fn draw_raw_vertex_dots_and_tooltip(
     let hp = hover_pos?;
 
     // Highlight the hovered vertex.
-    let in_plane = project_3d_to_view_plane(vertex, plane);
+    let in_plane = project_uv(vertex, basis);
     let dot_screen =
         map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
     painter.circle_stroke(
@@ -505,29 +571,25 @@ fn draw_vertex_with_roi_tooltip(
     }
 }
 
-#[inline]
-fn project_3d_to_view_plane(p: [f32; 3], plane: Plane) -> [f32; 2] {
-    match plane {
-        Plane::Axial => [p[0], p[1]],
-        Plane::Coronal => [p[0], p[2]],
-        Plane::Sagittal => [p[1], p[2]],
-    }
-}
-
 fn raw_contour_vertices(
     cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
     (dz, _dy, _dx): (f32, f32, f32),
+    basis: &PlaneBasis,
 ) -> Vec<[f32; 3]> {
     match plane {
-        Plane::Axial => raw_axial_vertices(cg, plane_mm, dz),
-        Plane::Coronal => raw_perpendicular_vertices(cg, plane_mm, 1),
-        Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, 0),
+        Plane::Axial => raw_axial_vertices(cg, plane_mm, dz, basis),
+        Plane::Coronal | Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, basis),
     }
 }
 
-fn raw_axial_vertices(cg: &ContourGeometry, z_mm: f32, slice_spacing_mm: f32) -> Vec<[f32; 3]> {
+fn raw_axial_vertices(
+    cg: &ContourGeometry,
+    plane_mm: f32,
+    slice_spacing_mm: f32,
+    basis: &PlaneBasis,
+) -> Vec<[f32; 3]> {
     let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut best_contour: Option<&Vec<[f32; 3]>> = None;
     let mut best_dist = f32::INFINITY;
@@ -535,8 +597,8 @@ fn raw_axial_vertices(cg: &ContourGeometry, z_mm: f32, slice_spacing_mm: f32) ->
         if contour.len() < 3 {
             continue;
         }
-        let z = contour_mean_z(contour);
-        let d = (z - z_mm).abs();
+        let w = contour_mean_proj(contour, basis.fixed);
+        let d = (w - plane_mm).abs();
         if d < best_dist && d <= tolerance {
             best_dist = d;
             best_contour = Some(contour);
@@ -551,47 +613,49 @@ fn raw_axial_vertices(cg: &ContourGeometry, z_mm: f32, slice_spacing_mm: f32) ->
 fn raw_perpendicular_vertices(
     cg: &ContourGeometry,
     plane_mm: f32,
-    fixed_axis: usize,
+    basis: &PlaneBasis,
 ) -> Vec<[f32; 3]> {
     let mut out = Vec::new();
     for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
-        out.extend(contour_crossings_at(contour, fixed_axis, plane_mm));
+        out.extend(contour_crossings_at(contour, basis.fixed, plane_mm));
     }
     out
 }
 
 // ── Raw RTSS contour rendering ───────────────────────────────────────────────
 //
-// Smoothing is bypassed. In axial we snap to the nearest contour z (within ½
-// CT slice spacing) and draw the recorded polygon edges; outside that
-// tolerance we draw nothing. In coronal / sagittal we intersect each contour
-// polygon with the cutting plane and bridge adjacent contour planes with
-// straight line segments, plus a "rib" between paired crossings at each
-// contour plane itself.
+// Smoothing is bypassed. In axial we snap to the nearest contour plane (within
+// ½ CT slice spacing along the viewport's fixed axis) and draw the recorded
+// polygon edges; outside that tolerance we draw nothing. In coronal / sagittal
+// we intersect each contour polygon with the cutting plane and bridge adjacent
+// contour planes with straight line segments, plus a "rib" between paired
+// crossings at each contour plane itself. All coordinates are projected onto
+// the viewport's `PlaneBasis` axes.
 
 fn raw_contour_segments(
     cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
     (dz, _dy, _dx): (f32, f32, f32),
+    basis: &PlaneBasis,
 ) -> Vec<([f32; 2], [f32; 2])> {
     match plane {
         // Axial uses dz to size the snap tolerance. Coronal / sagittal pull
         // their in-plane coordinates straight from the contour data, so they
         // don't need dy / dx.
-        Plane::Axial => raw_axial_segments(cg, plane_mm, dz),
-        Plane::Coronal => raw_perpendicular_segments(cg, plane_mm, 1),
-        Plane::Sagittal => raw_perpendicular_segments(cg, plane_mm, 0),
+        Plane::Axial => raw_axial_segments(cg, plane_mm, dz, basis),
+        Plane::Coronal | Plane::Sagittal => raw_perpendicular_segments(cg, plane_mm, basis),
     }
 }
 
 fn raw_axial_segments(
     cg: &ContourGeometry,
-    z_mm: f32,
+    plane_mm: f32,
     slice_spacing_mm: f32,
+    basis: &PlaneBasis,
 ) -> Vec<([f32; 2], [f32; 2])> {
     let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut best_contour: Option<&Vec<[f32; 3]>> = None;
@@ -600,8 +664,8 @@ fn raw_axial_segments(
         if contour.len() < 3 {
             continue;
         }
-        let z = contour_mean_z(contour);
-        let d = (z - z_mm).abs();
+        let w = contour_mean_proj(contour, basis.fixed);
+        let d = (w - plane_mm).abs();
         if d < best_dist && d <= tolerance {
             best_dist = d;
             best_contour = Some(contour);
@@ -616,34 +680,33 @@ fn raw_axial_segments(
     for i in 0..n {
         let a = contour[i];
         let b = contour[(i + 1) % n];
-        out.push(([a[0], a[1]], [b[0], b[1]]));
+        out.push((project_uv(a, basis), project_uv(b, basis)));
     }
     out
 }
 
-/// For coronal (`fixed_axis = 1`) or sagittal (`fixed_axis = 0`) slices, find
-/// each contour's polygon crossings with the cutting plane, draw a "rib" at
-/// the contour plane between paired crossings, and bridge adjacent contour
-/// planes with straight lines.
+/// For coronal or sagittal slices, find each contour's polygon crossings with
+/// the cutting plane (`basis.fixed = plane_mm`), draw a "rib" at the contour
+/// plane between paired crossings, and bridge adjacent contour planes with
+/// straight lines. In-plane coordinates come from `basis.u`; the contour-plane
+/// height from `basis.v` (the volume normal).
 fn raw_perpendicular_segments(
     cg: &ContourGeometry,
     plane_mm: f32,
-    fixed_axis: usize,
+    basis: &PlaneBasis,
 ) -> Vec<([f32; 2], [f32; 2])> {
-    let in_plane_axis = if fixed_axis == 0 { 1 } else { 0 };
-
-    // Per contour plane: (z, sorted_in_plane_coords).
+    // Per contour plane: (height along basis.v, sorted in-plane u coords).
     let mut per_contour: Vec<(f32, Vec<f32>)> = Vec::new();
     for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
-        let crossings = contour_crossings_at(contour, fixed_axis, plane_mm);
+        let crossings = contour_crossings_at(contour, basis.fixed, plane_mm);
         if crossings.is_empty() {
             continue;
         }
-        let z = contour_mean_z(contour);
-        let mut xs: Vec<f32> = crossings.into_iter().map(|p| p[in_plane_axis]).collect();
+        let z = contour_mean_proj(contour, basis.v);
+        let mut xs: Vec<f32> = crossings.into_iter().map(|p| dot3(p, basis.u)).collect();
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         per_contour.push((z, xs));
     }
@@ -673,26 +736,28 @@ fn raw_perpendicular_segments(
     out
 }
 
-fn contour_mean_z(contour: &[[f32; 3]]) -> f32 {
-    let sum: f32 = contour.iter().map(|p| p[2]).sum();
+/// Mean projection of a contour's points onto `axis` (mm).
+fn contour_mean_proj(contour: &[[f32; 3]], axis: [f32; 3]) -> f32 {
+    let sum: f32 = contour.iter().map(|p| dot3(*p, axis)).sum();
     sum / contour.len() as f32
 }
 
-/// Edges of `contour` crossing `axis == plane_mm`. For an axial contour each
-/// crossing is a 3D point on the polygon boundary at the slice plane.
-fn contour_crossings_at(contour: &[[f32; 3]], axis: usize, plane_mm: f32) -> Vec<[f32; 3]> {
+/// Edges of `contour` crossing the plane `dot(p, axis) == plane_mm`. For an
+/// axial contour each crossing is a 3D point on the polygon boundary at the
+/// slice plane.
+fn contour_crossings_at(contour: &[[f32; 3]], axis: [f32; 3], plane_mm: f32) -> Vec<[f32; 3]> {
     let n = contour.len();
     let mut out = Vec::new();
     for i in 0..n {
         let a = contour[i];
         let b = contour[(i + 1) % n];
-        let da = a[axis] - plane_mm;
-        let db = b[axis] - plane_mm;
+        let da = dot3(a, axis) - plane_mm;
+        let db = dot3(b, axis) - plane_mm;
         // Skip edges that lie fully on the same side or fully on the plane.
         if da * db > 0.0 {
             continue;
         }
-        let denom = a[axis] - b[axis];
+        let denom = da - db;
         if denom.abs() < 1e-6 {
             continue;
         }
@@ -926,4 +991,133 @@ pub(super) fn beam_plane_boundary_segments(
     up: [f32; 3],
 ) -> Vec<([f32; 2], [f32; 2])> {
     intersect_mesh_with_oblique_plane(mesh, iso, right, up)
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ContourSamplingMetadata;
+
+    const FFS_IOP: [f32; 6] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// Axis-parallel rectangle contour in patient-local mm at height `z`.
+    fn rect_contour(x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> Vec<[f32; 3]> {
+        vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+    }
+
+    fn contour_geometry(contours: Vec<Vec<[f32; 3]>>) -> ContourGeometry {
+        ContourGeometry {
+            sampling_geometry: None,
+            contour_sampling: vec![ContourSamplingMetadata::default(); contours.len()],
+            contours,
+        }
+    }
+
+    #[test]
+    fn plane_basis_identity_matches_canonical_axes() {
+        for (plane, fixed, u, v) in [
+            (
+                Plane::Axial,
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                Plane::Coronal,
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ),
+            (
+                Plane::Sagittal,
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ),
+        ] {
+            let b = PlaneBasis::for_plane(plane, None);
+            assert_eq!(b.fixed, fixed);
+            assert_eq!(b.u, u);
+            assert_eq!(b.v, v);
+        }
+    }
+
+    /// Regression pin for HFS: identity IOP must reproduce the historical
+    /// index-based projection exactly.
+    #[test]
+    fn identity_axial_raw_segments_unchanged() {
+        let cg = contour_geometry(vec![rect_contour(10.0, 30.0, 20.0, 40.0, 14.0)]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, (2.0, 1.0, 1.0), &basis);
+        assert_eq!(segs.len(), 4);
+        for (a, b) in &segs {
+            for p in [a, b] {
+                assert!(
+                    (10.0..=30.0).contains(&p[0]) && (20.0..=40.0).contains(&p[1]),
+                    "identity projection moved a vertex: {p:?}"
+                );
+            }
+        }
+    }
+
+    /// FFS (`col_dir = −x`, `normal = −z`): the volume origin sits at the
+    /// max-x / max-z patient corner, so patient-local contours have x ≤ 0 and
+    /// z ≤ 0 while the slice offset `cursor.z · dz` is ≥ 0. The old identity
+    /// mapping drew nothing here; the basis projection must find the contour
+    /// and mirror u = −x into voxel-grid mm.
+    #[test]
+    fn ffs_axial_raw_segments_present_and_mirrored() {
+        let cg = contour_geometry(vec![rect_contour(-30.0, -10.0, 20.0, 40.0, -14.0)]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, Some(FFS_IOP));
+        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, (2.0, 1.0, 1.0), &basis);
+        assert_eq!(segs.len(), 4, "FFS axial slice must find the contour");
+        for (a, b) in &segs {
+            for p in [a, b] {
+                assert!(
+                    (10.0..=30.0).contains(&p[0]),
+                    "u = −x must be mirrored, got {p:?}"
+                );
+                assert!((20.0..=40.0).contains(&p[1]), "v = y unchanged, got {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ffs_coronal_raw_segments_mirrored_in_u_and_v() {
+        let cg = contour_geometry(vec![
+            rect_contour(-30.0, -10.0, 20.0, 40.0, -10.0),
+            rect_contour(-30.0, -10.0, 20.0, 40.0, -12.0),
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, Some(FFS_IOP));
+        // Coronal fixed axis = row_dir = +y; slice through the rectangles.
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 25.0, (2.0, 1.0, 1.0), &basis);
+        assert!(!segs.is_empty(), "FFS coronal slice must cross the contours");
+        for (a, b) in &segs {
+            for p in [a, b] {
+                assert!((10.0..=30.0).contains(&p[0]), "u = −x, got {p:?}");
+                assert!((10.0..=12.0).contains(&p[1]), "v = −z, got {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ffs_fallback_segments_present_and_mirrored() {
+        let cg = contour_geometry(vec![rect_contour(-30.0, -10.0, 20.0, 40.0, -14.0)]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, Some(FFS_IOP));
+        // cursor.z = 7 slices × dz 2 mm → voxel-grid plane at 14 mm, which the
+        // FFS basis maps to patient-local z = −14.
+        let cursor = Cursor3D::new(0.0, 0.0, 7.0);
+        let segs = fallback_intersect_segments(&cg, Plane::Axial, cursor, (2.0, 1.0, 1.0), &basis);
+        assert!(!segs.is_empty(), "FFS fallback slice must find the contour");
+        for (a, b) in &segs {
+            for p in [a, b] {
+                assert!(
+                    (10.0..=30.0).contains(&p[0]) && (20.0..=40.0).contains(&p[1]),
+                    "fallback vertex off the mirrored rectangle: {p:?}"
+                );
+            }
+        }
+    }
 }

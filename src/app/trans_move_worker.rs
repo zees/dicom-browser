@@ -12,14 +12,15 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use dicom_object::open_file as dicom_open_file;
+use dicom_object::{DefaultDicomObject, open_file as dicom_open_file};
 
 use crate::backend::trans_move::{
-    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveSeries,
-    TransMoveSource, TransMoveSpec, TransMoveTransport, TransMoveUpdate,
+    InstanceRef, Shard, ShardInstance, TransMoveInstance, TransMoveSeries, TransMoveSource,
+    TransMoveSpec, TransMoveTransport, TransMoveUpdate, chunk_into_shards, phase_label,
 };
 use crate::backend::{
-    CMovePushScope, DicomBackend, Instance, SendRsScope, SendRsStatus, Series, new_transaction_uid,
+    BackendError, CMovePushScope, DicomBackend, Instance, SendRsScope, SendRsStatus, Series,
+    StoreItem, StoreOutcome, StoreShardError, is_retryable_transfer_error, new_transaction_uid,
 };
 
 /// Spawn the trans-move worker on a new thread.
@@ -75,14 +76,9 @@ fn run_trans_move(
     ctx: egui::Context,
 ) {
     match transport {
-        TransMoveTransport::Direct => match source {
-            TransMoveSource::Backend(src) => {
-                run_backend_trans_move(src, target.unwrap(), spec, cancel, tx, ctx);
-            }
-            TransMoveSource::LocalFiles(series_list) => {
-                run_local_send(target.unwrap(), series_list, cancel, tx, ctx);
-            }
-        },
+        TransMoveTransport::Direct => {
+            run_direct_send(source, target.unwrap(), spec, cancel, tx, ctx);
+        }
         TransMoveTransport::CMovePush { destination_aet } => {
             if let TransMoveSource::Backend(src) = source {
                 run_cmove_push(src, spec, destination_aet, cancel, tx, ctx);
@@ -97,39 +93,52 @@ fn run_trans_move(
 }
 
 // ---------------------------------------------------------------------------
-// Direct mode worker
+// Direct mode worker — batched, parallel shard engine (plan-10)
+//
+// The transfer is split into shards (≤ chunk_size instances of one SOP class,
+// one association each), grouped into ordered phases (images → RTStruct →
+// RTPlan → RTDose) with a barrier between phases, and each phase is drained by
+// a pool of `store_parallelism` workers sharing one queue.
 // ---------------------------------------------------------------------------
 
-fn transfer_instance_from_backend(
+/// Backoff ladder shared by the just-in-time retrieve retry and the shard
+/// reschedule on a transient association rejection.
+const RETRY_DELAYS_MS: &[u64] = &[
+    500, 1_000, 2_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000,
+    4_000,
+];
+
+struct InstResult {
+    number: String,
+    error: Option<String>,
+}
+
+/// Retrieve one instance from the source backend, retrying transient
+/// association-level failures (source PACS momentarily out of slots).
+fn retrieve_with_retry(
     source: &dyn DicomBackend,
-    target: &dyn DicomBackend,
     study_uid: &str,
     series_uid: &str,
-    inst: &TransMoveInstance,
+    sop_uid: &str,
+    sop_class_uid: &str,
     cancel: &AtomicBool,
-) -> Result<(), String> {
-    let delays_ms: &[u64] = &[
-        500, 1_000, 2_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 4_000,
-        4_000, 4_000,
-    ];
+) -> Result<DefaultDicomObject, String> {
     let mut last_err = String::new();
-    for (attempt, &wait_ms) in std::iter::once(&0u64).chain(delays_ms.iter()).enumerate() {
+    for (attempt, &wait_ms) in std::iter::once(&0u64)
+        .chain(RETRY_DELAYS_MS.iter())
+        .enumerate()
+    {
         if attempt > 0 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".to_owned());
             }
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
-        match source.get_instance_object(study_uid, series_uid, &inst.sop_uid, &inst.sop_class_uid)
-        {
-            Ok(obj) => {
-                return target
-                    .store_instance_object(&obj)
-                    .map_err(|e| format!("store: {e}"));
-            }
+        match source.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
+            Ok(obj) => return Ok(obj),
             Err(e) => {
                 last_err = e.to_string();
-                if !last_err.contains("association") {
+                if !is_retryable_transfer_error(&last_err) {
                     break;
                 }
             }
@@ -138,19 +147,271 @@ fn transfer_instance_from_backend(
     Err(format!("retrieve: {last_err}"))
 }
 
-fn transfer_local_instance(
-    target: &dyn DicomBackend,
-    inst: &LocalTransMoveInstance,
-) -> Result<(), String> {
-    let obj =
-        dicom_open_file(&inst.path).map_err(|e| format!("open {}: {e}", inst.path.display()))?;
-    target
-        .store_instance_object(&obj)
-        .map_err(|e| format!("store: {e}"))
+/// Materialise one shard instance into a [`StoreItem`] just before its C-STORE.
+fn fetch_shard_item(
+    source: Option<&Arc<dyn DicomBackend>>,
+    si: &ShardInstance,
+    cancel: &AtomicBool,
+) -> StoreItem {
+    let object = if cancel.load(Ordering::Relaxed) {
+        Err("cancelled".to_owned())
+    } else {
+        match &si.instance_ref {
+            InstanceRef::Path(path) => {
+                dicom_open_file(path).map_err(|e| format!("open {}: {e}", path.display()))
+            }
+            InstanceRef::Remote {
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            } => {
+                let source = source.expect("remote shard instance without a source backend");
+                retrieve_with_retry(
+                    &**source,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    cancel,
+                )
+            }
+        }
+    };
+    StoreItem {
+        number: si.instance_number.clone(),
+        object,
+    }
 }
 
-fn run_backend_trans_move(
-    source: Arc<dyn DicomBackend>,
+/// Send one shard, rescheduling it with exponential backoff while the target
+/// rejects the association transiently (`StoreShardError::Retryable` is only
+/// returned before any per-instance outcome, so a retry never double-counts).
+fn run_shard(
+    source: Option<&Arc<dyn DicomBackend>>,
+    target: &dyn DicomBackend,
+    shard: &Shard,
+    cancel: &AtomicBool,
+    res_tx: &Sender<InstResult>,
+) {
+    let proposed_ts: Vec<String> = shard.transfer_syntax.iter().cloned().collect();
+    let mut last_err = String::new();
+    for (attempt, &wait_ms) in std::iter::once(&0u64)
+        .chain(RETRY_DELAYS_MS.iter())
+        .enumerate()
+    {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            last_err = "cancelled".to_owned();
+            break;
+        }
+
+        let mut reported = 0usize;
+        let mut items = shard
+            .instances
+            .iter()
+            .map(|si| fetch_shard_item(source, si, cancel));
+        let result = target.store_shard(
+            &shard.sop_class_uid,
+            &proposed_ts,
+            &mut items,
+            &mut |o: StoreOutcome| {
+                reported += 1;
+                let _ = res_tx.send(InstResult {
+                    number: o.number,
+                    error: o.error,
+                });
+            },
+        );
+        match result {
+            Ok(()) => return,
+            Err(StoreShardError::Retryable(e)) if reported == 0 => {
+                // Target momentarily out of association slots — reschedule.
+                last_err = e;
+            }
+            Err(StoreShardError::Retryable(e)) | Err(StoreShardError::Fatal(BackendError(e))) => {
+                // Hard failure mid-shard: instances not yet reported were not
+                // stored; account for them here.
+                for si in shard.instances.iter().skip(reported) {
+                    let _ = res_tx.send(InstResult {
+                        number: si.instance_number.clone(),
+                        error: Some(format!("store: {e}")),
+                    });
+                }
+                return;
+            }
+        }
+    }
+    // Backoff ladder exhausted (or cancelled) without opening an association.
+    let error = if last_err == "cancelled" {
+        last_err
+    } else {
+        format!("store: {last_err}")
+    };
+    for si in &shard.instances {
+        let _ = res_tx.send(InstResult {
+            number: si.instance_number.clone(),
+            error: Some(error.clone()),
+        });
+    }
+}
+
+/// Read SOP Class UID and transfer syntax from a local file's meta header
+/// without parsing the dataset body.
+fn read_local_meta(path: &std::path::Path) -> Result<(String, String), String> {
+    use dicom_object::OpenFileOptions;
+    let obj = OpenFileOptions::new()
+        .read_until(dicom_core::Tag(0x0008, 0x0000))
+        .open_file(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = obj.meta();
+    Ok((
+        meta.media_storage_sop_class_uid().trim().to_owned(),
+        meta.transfer_syntax().trim().to_owned(),
+    ))
+}
+
+/// Build all shards for the transfer, reporting query/parse failures as they
+/// are found. Returns the shards plus the number of instances already failed.
+fn build_shards(
+    source: &TransMoveSource,
+    spec: &TransMoveSpec,
+    chunk_size: usize,
+    cancel: &AtomicBool,
+    tx: &Sender<TransMoveUpdate>,
+    ctx: &egui::Context,
+) -> (Vec<Shard>, usize) {
+    let mut shards: Vec<Shard> = Vec::new();
+    let mut failed = 0usize;
+
+    match source {
+        TransMoveSource::Backend(src) => {
+            'studies: for study in &spec.studies {
+                if cancel.load(Ordering::Relaxed) {
+                    break 'studies;
+                }
+                let series_list: Vec<TransMoveSeries> = if study.series.is_empty() {
+                    match src.query_series(&study.study_uid) {
+                        Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
+                        Err(e) => {
+                            let _ = tx.send(TransMoveUpdate::Log {
+                                message: format!(
+                                    "Error querying series for {}: {e}",
+                                    study.study_uid
+                                ),
+                                is_error: true,
+                            });
+                            ctx.request_repaint();
+                            failed += 1;
+                            continue 'studies;
+                        }
+                    }
+                } else {
+                    study.series.clone()
+                };
+
+                for series in &series_list {
+                    if cancel.load(Ordering::Relaxed) {
+                        break 'studies;
+                    }
+                    let instances: Vec<TransMoveInstance> = if series.instances.is_empty() {
+                        match src.query_instances(&study.study_uid, &series.series_uid, "") {
+                            Ok(vec) => vec.into_iter().map(instance_to_spec).collect(),
+                            Err(e) => {
+                                let _ = tx.send(TransMoveUpdate::Log {
+                                    message: format!(
+                                        "Error querying instances for series {}: {e}",
+                                        series.series_uid
+                                    ),
+                                    is_error: true,
+                                });
+                                ctx.request_repaint();
+                                failed += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        series.instances.clone()
+                    };
+
+                    let items: Vec<(String, ShardInstance)> = instances
+                        .into_iter()
+                        .map(|i| {
+                            (
+                                i.sop_class_uid.clone(),
+                                ShardInstance {
+                                    instance_ref: InstanceRef::Remote {
+                                        study_uid: study.study_uid.clone(),
+                                        series_uid: series.series_uid.clone(),
+                                        sop_uid: i.sop_uid,
+                                        sop_class_uid: i.sop_class_uid,
+                                    },
+                                    instance_number: i.instance_number,
+                                },
+                            )
+                        })
+                        .collect();
+                    shards.extend(chunk_into_shards(
+                        &series.series_label,
+                        None,
+                        items,
+                        chunk_size,
+                    ));
+                }
+            }
+        }
+        TransMoveSource::LocalFiles(series_list) => {
+            'series: for series in series_list {
+                if cancel.load(Ordering::Relaxed) {
+                    break 'series;
+                }
+                // Sub-group by transfer syntax so each shard stays homogeneous
+                // and negotiates the files' actual encoding (plan-10 §7).
+                let mut ts_groups: Vec<(String, Vec<(String, ShardInstance)>)> = Vec::new();
+                for inst in &series.instances {
+                    match read_local_meta(&inst.path) {
+                        Ok((sop_class_uid, ts)) => {
+                            let item = (
+                                sop_class_uid,
+                                ShardInstance {
+                                    instance_ref: InstanceRef::Path(inst.path.clone()),
+                                    instance_number: inst.instance_number.clone(),
+                                },
+                            );
+                            match ts_groups.iter_mut().find(|(t, _)| *t == ts) {
+                                Some((_, list)) => list.push(item),
+                                None => ts_groups.push((ts, vec![item])),
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(TransMoveUpdate::Log {
+                                message: format!("  ✗ #{}: {e}", inst.instance_number),
+                                is_error: true,
+                            });
+                            ctx.request_repaint();
+                            failed += 1;
+                        }
+                    }
+                }
+                for (ts, items) in ts_groups {
+                    shards.extend(chunk_into_shards(
+                        &series.series_label,
+                        Some(&ts),
+                        items,
+                        chunk_size,
+                    ));
+                }
+            }
+        }
+    }
+
+    (shards, failed)
+}
+
+fn run_direct_send(
+    source: TransMoveSource,
     target: Arc<dyn DicomBackend>,
     spec: TransMoveSpec,
     cancel: Arc<AtomicBool>,
@@ -160,186 +421,106 @@ fn run_backend_trans_move(
     let mut total_done = 0usize;
     let mut total_errors = 0usize;
 
-    'studies: for study in &spec.studies {
-        if cancel.load(Ordering::Relaxed) {
-            break 'studies;
-        }
+    let chunk_size = target.store_chunk_size().max(1);
+    let (shards, failed) = build_shards(&source, &spec, chunk_size, &cancel, &tx, &ctx);
+    total_errors += failed;
 
-        let series_list: Vec<TransMoveSeries> = if study.series.is_empty() {
-            match source.query_series(&study.study_uid) {
-                Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
-                Err(e) => {
-                    let _ = tx.send(TransMoveUpdate::Log {
-                        message: format!("Error querying series for {}: {e}", study.study_uid),
-                        is_error: true,
-                    });
-                    ctx.request_repaint();
-                    total_errors += 1;
-                    continue 'studies;
-                }
-            }
-        } else {
-            study.series.clone()
-        };
+    let source_backend: Option<Arc<dyn DicomBackend>> = match &source {
+        TransMoveSource::Backend(b) => Some(Arc::clone(b)),
+        TransMoveSource::LocalFiles(_) => None,
+    };
 
-        for series in &series_list {
-            if cancel.load(Ordering::Relaxed) {
-                break 'studies;
-            }
-
-            let instances: Vec<TransMoveInstance> = if series.instances.is_empty() {
-                match source.query_instances(&study.study_uid, &series.series_uid, "") {
-                    Ok(vec) => vec.into_iter().map(instance_to_spec).collect(),
-                    Err(e) => {
-                        let _ = tx.send(TransMoveUpdate::Log {
-                            message: format!(
-                                "Error querying instances for series {}: {e}",
-                                series.series_uid
-                            ),
-                            is_error: true,
-                        });
-                        ctx.request_repaint();
-                        total_errors += 1;
-                        continue;
-                    }
-                }
-            } else {
-                series.instances.clone()
-            };
-
-            let total_in_series = instances.len();
-            let _ = tx.send(TransMoveUpdate::SeriesStart {
-                label: series.series_label.clone(),
-                total: total_in_series,
-            });
-            ctx.request_repaint();
-
-            struct InstResult {
-                number: String,
-                error: Option<String>,
-            }
-
-            let workers = 8usize.min(total_in_series.max(1));
-            let (inst_tx, inst_rx) = mpsc::channel::<TransMoveInstance>();
-            let inst_rx = Arc::new(Mutex::new(inst_rx));
-            let (res_tx, res_rx) = mpsc::channel::<InstResult>();
-
-            for _ in 0..workers {
-                let inst_rx = Arc::clone(&inst_rx);
-                let res_tx = res_tx.clone();
-                let source = Arc::clone(&source);
-                let target = Arc::clone(&target);
-                let study_uid = study.study_uid.clone();
-                let series_uid = series.series_uid.clone();
-                let cancel = Arc::clone(&cancel);
-                std::thread::spawn(move || {
-                    loop {
-                        let inst = { inst_rx.lock().unwrap().recv() };
-                        let inst = match inst {
-                            Ok(i) => i,
-                            Err(_) => return,
-                        };
-                        let error = if cancel.load(Ordering::Relaxed) {
-                            Some("cancelled".to_owned())
-                        } else {
-                            transfer_instance_from_backend(
-                                &*source,
-                                &*target,
-                                &study_uid,
-                                &series_uid,
-                                &inst,
-                                &cancel,
-                            )
-                            .err()
-                        };
-                        let _ = res_tx.send(InstResult {
-                            number: inst.instance_number,
-                            error,
-                        });
-                    }
-                });
-            }
-            drop(res_tx);
-
-            for inst in instances {
-                let _ = inst_tx.send(inst);
-            }
-            drop(inst_tx);
-
-            let mut done_in_series = 0usize;
-            #[allow(clippy::explicit_counter_loop)]
-            for res in res_rx {
-                done_in_series += 1;
-                let is_error = res.error.is_some();
-                if is_error {
-                    total_errors += 1;
-                } else {
-                    total_done += 1;
-                }
-                let _ = tx.send(TransMoveUpdate::InstanceDone {
-                    number: res.number,
-                    done_in_series,
-                    total_in_series,
-                    is_error,
-                    message: res.error.unwrap_or_default(),
-                });
-                ctx.request_repaint();
-            }
-
-            if cancel.load(Ordering::Relaxed) {
-                break 'studies;
-            }
-        }
+    // Group shards into ordered phases; the barrier between phases guarantees
+    // that all images arrive before RTStruct, before RTPlan, before RTDose.
+    let mut phases: [Vec<Shard>; 4] = Default::default();
+    for s in shards {
+        phases[s.order_rank.min(3) as usize].push(s);
     }
 
-    let _ = tx.send(TransMoveUpdate::Done {
-        total_done,
-        total_errors,
-    });
-    ctx.request_repaint();
-}
-
-fn run_local_send(
-    target: Arc<dyn DicomBackend>,
-    series_list: Vec<LocalTransMoveSeries>,
-    cancel: Arc<AtomicBool>,
-    tx: Sender<TransMoveUpdate>,
-    ctx: egui::Context,
-) {
-    let mut total_done = 0usize;
-    let mut total_errors = 0usize;
-
-    for series in &series_list {
+    for (rank, phase) in phases.into_iter().enumerate() {
+        if phase.is_empty() {
+            continue;
+        }
         if cancel.load(Ordering::Relaxed) {
             break;
         }
 
-        let total_in_series = series.instances.len();
+        let phase_total: usize = phase.iter().map(|s| s.instances.len()).sum();
+        let mut series_labels: Vec<&str> = Vec::new();
+        for s in &phase {
+            if !series_labels.contains(&s.series_label.as_str()) {
+                series_labels.push(&s.series_label);
+            }
+        }
+        let label = if series_labels.len() == 1 {
+            series_labels[0].to_owned()
+        } else {
+            format!(
+                "{} — {} series",
+                phase_label(rank as u8),
+                series_labels.len()
+            )
+        };
         let _ = tx.send(TransMoveUpdate::SeriesStart {
-            label: series.series_label.clone(),
-            total: total_in_series,
+            label,
+            total: phase_total,
         });
+        if series_labels.len() > 1 {
+            for l in &series_labels {
+                let _ = tx.send(TransMoveUpdate::Log {
+                    message: format!("  • {l}"),
+                    is_error: false,
+                });
+            }
+        }
         ctx.request_repaint();
 
-        for (index, inst) in series.instances.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
+        // One queue drained by a pool of `store_parallelism` workers; each
+        // shard occupies one association, so the pool size and the backend's
+        // association semaphore share the same limit.
+        let pool = target.store_parallelism().max(1).min(phase.len());
+        let (shard_tx, shard_rx) = mpsc::channel::<Shard>();
+        let shard_rx = Arc::new(Mutex::new(shard_rx));
+        let (res_tx, res_rx) = mpsc::channel::<InstResult>();
 
-            let error = transfer_local_instance(&*target, inst).err();
-            let is_error = error.is_some();
+        for _ in 0..pool {
+            let shard_rx = Arc::clone(&shard_rx);
+            let res_tx = res_tx.clone();
+            let source = source_backend.clone();
+            let target = Arc::clone(&target);
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                loop {
+                    let shard = { shard_rx.lock().unwrap().recv() };
+                    let Ok(shard) = shard else { return };
+                    run_shard(source.as_ref(), &*target, &shard, &cancel, &res_tx);
+                }
+            });
+        }
+        for s in phase {
+            let _ = shard_tx.send(s);
+        }
+        drop(shard_tx);
+        drop(res_tx);
+
+        // Draining `res_rx` until every worker hangs up doubles as the phase
+        // barrier: the next phase starts only after all shards reported.
+        let mut done_in_phase = 0usize;
+        #[allow(clippy::explicit_counter_loop)] // counter starts at 1, not 0
+        for res in res_rx {
+            done_in_phase += 1;
+            let is_error = res.error.is_some();
             if is_error {
                 total_errors += 1;
             } else {
                 total_done += 1;
             }
-
             let _ = tx.send(TransMoveUpdate::InstanceDone {
-                number: inst.instance_number.clone(),
-                done_in_series: index + 1,
-                total_in_series,
+                number: res.number,
+                done_in_series: done_in_phase,
+                total_in_series: phase_total,
                 is_error,
-                message: error.unwrap_or_default(),
+                message: res.error.unwrap_or_default(),
             });
             ctx.request_repaint();
         }
@@ -634,5 +815,159 @@ fn instance_to_spec(i: Instance) -> TransMoveInstance {
         sop_uid: i.sop_instance_uid,
         sop_class_uid: i.sop_class_uid,
         instance_number: i.instance_number,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::dimse::DimseBackend;
+    use crate::backend::trans_move::{LocalTransMoveInstance, LocalTransMoveSeries};
+    use crate::config::DimseConfig;
+    use dicom_core::{DataElement, VR};
+    use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+    use std::path::PathBuf;
+
+    const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
+
+    fn write_object(dir: &std::path::Path, sop_class: &str, n: usize) -> PathBuf {
+        static UID_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = UID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sop_uid = format!("1.2.826.0.1.3680043.9.8888.{unique}.{n}");
+        let root = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(dicom_dictionary_std::tags::SOP_CLASS_UID, VR::UI, sop_class),
+            DataElement::new(
+                dicom_dictionary_std::tags::SOP_INSTANCE_UID,
+                VR::UI,
+                sop_uid.as_str(),
+            ),
+            DataElement::new(
+                dicom_dictionary_std::tags::PATIENT_ID,
+                VR::LO,
+                "ENGINE-TEST",
+            ),
+            DataElement::new(
+                dicom_dictionary_std::tags::INSTANCE_NUMBER,
+                VR::IS,
+                n.to_string(),
+            ),
+        ]);
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid(sop_class)
+            .media_storage_sop_instance_uid(sop_uid.as_str())
+            .transfer_syntax(EXPLICIT_VR_LE)
+            .build()
+            .unwrap();
+        let path = dir.join(format!("{sop_uid}.dcm"));
+        root.with_exact_meta(meta).write_to_file(&path).unwrap();
+        path
+    }
+
+    /// End-to-end test of the whole shard engine (local files → phases → pool
+    /// → DIMSE target) against dcmtk's `storescp` (must be on PATH):
+    /// `cargo test direct_send_engine_orders_rt_objects -- --ignored`
+    #[test]
+    #[ignore = "requires dcmtk storescp on PATH"]
+    fn direct_send_engine_orders_rt_objects() {
+        const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+        const RTSTRUCT: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+        const RTPLAN: &str = "1.2.840.10008.5.1.4.1.1.481.5";
+        const RTDOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
+
+        let base = std::env::temp_dir().join(format!("shard-engine-test-{}", std::process::id()));
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut scp = std::process::Command::new("storescp")
+            .arg("--output-directory")
+            .arg(&out_dir)
+            .arg(port.to_string())
+            .spawn()
+            .expect("spawn storescp");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "storescp did not start"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let series = |label: &str, sop_class: &str, count: usize| LocalTransMoveSeries {
+            series_label: label.to_owned(),
+            instances: (1..=count)
+                .map(|n| LocalTransMoveInstance {
+                    path: write_object(&src_dir, sop_class, n),
+                    instance_number: n.to_string(),
+                })
+                .collect(),
+        };
+        // RT objects listed first on purpose: the engine must still send them
+        // after the images.
+        let source = TransMoveSource::LocalFiles(vec![
+            series("RTDose", RTDOSE, 1),
+            series("RTPlan", RTPLAN, 1),
+            series("RTStruct", RTSTRUCT, 1),
+            series("CT", CT, 4),
+        ]);
+        let target: Arc<dyn DicomBackend> = Arc::new(DimseBackend::new(DimseConfig::new(format!(
+            "STORESCP@127.0.0.1:{port}"
+        ))));
+
+        let (tx, rx) = mpsc::channel::<TransMoveUpdate>();
+        run_direct_send(
+            source,
+            target,
+            TransMoveSpec {
+                studies: Vec::new(),
+                source_label: String::new(),
+            },
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            egui::Context::default(),
+        );
+
+        let mut phase_labels: Vec<String> = Vec::new();
+        let mut done = 0usize;
+        let mut errors = 0usize;
+        let mut totals = (0usize, 0usize);
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                TransMoveUpdate::SeriesStart { label, .. } => phase_labels.push(label),
+                TransMoveUpdate::InstanceDone {
+                    is_error, message, ..
+                } => {
+                    if is_error {
+                        errors += 1;
+                        eprintln!("instance error: {message}");
+                    } else {
+                        done += 1;
+                    }
+                }
+                TransMoveUpdate::Done {
+                    total_done,
+                    total_errors,
+                } => totals = (total_done, total_errors),
+                _ => {}
+            }
+        }
+
+        let stored: Vec<_> = std::fs::read_dir(&out_dir).unwrap().collect();
+        scp.kill().ok();
+        scp.wait().ok();
+        std::fs::remove_dir_all(&base).ok();
+
+        assert_eq!(errors, 0);
+        assert_eq!(done, 7);
+        assert_eq!(totals, (7, 0));
+        assert_eq!(stored.len(), 7, "expected 7 files stored by storescp");
+        // One phase per rank, in RT dependency order regardless of input order.
+        assert_eq!(phase_labels, vec!["CT", "RTStruct", "RTPlan", "RTDose"]);
     }
 }

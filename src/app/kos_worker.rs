@@ -30,7 +30,7 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
 use crate::backend::DicomBackend;
 use crate::backend::references::ReferenceQueryable;
-use crate::model::Structure3D;
+use crate::model::{Structure3D, StructureSource};
 
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::for_graph::{ForGraph, RegItem, identity4, parse_registration_items};
@@ -226,15 +226,39 @@ pub(super) fn load_kos_into_mpr(
     };
 
     // ── 6. Materialize overlaid structures (SEG + RTSTRUCT) ─────────────────
+    // Each parsed object stamps its structures with a source descriptor so the
+    // ROI table can group them per origin. Grouping keys: SEG series UID (so
+    // several instances of one SEG series merge), RTSTRUCT SOP UID (each
+    // structure set is its own group). A synthetic per-loop key stands in for
+    // an unresolved UID so distinct sources never accidentally merge.
     let mut structures: Vec<Structure3D> = Vec::new();
-    for parsed in seg_parsed {
-        structures.extend(materialize_segments(parsed.segments, bg.origin_mm));
+    for (i, parsed) in seg_parsed.into_iter().enumerate() {
+        let source = StructureSource {
+            modality: "SEG".to_owned(),
+            label: parsed.series_description.clone(),
+            key: if parsed.series_uid.is_empty() {
+                format!("seg-{i}")
+            } else {
+                parsed.series_uid.clone()
+            },
+        };
+        structures.extend(materialize_segments(parsed.segments, bg.origin_mm, &source));
     }
-    for parsed in struct_parsed {
+    for (i, parsed) in struct_parsed.into_iter().enumerate() {
+        let source = StructureSource {
+            modality: "RTSTRUCT".to_owned(),
+            label: parsed.ss_label.clone(),
+            key: if parsed.sop_uid.is_empty() {
+                format!("rtstruct-{i}")
+            } else {
+                parsed.sop_uid.clone()
+            },
+        };
         structures.extend(materialize_structures(
             parsed.structures,
             &bg.ref_image_geometry,
             bg.origin_mm,
+            &source,
         ));
     }
     if !structures.is_empty() {
