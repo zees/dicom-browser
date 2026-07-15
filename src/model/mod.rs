@@ -19,6 +19,6 @@ pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOve
 pub use rt_plan::{RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam};
 pub use structures::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource, SegMask,
-    Structure3D, StructureGeometry,
+    Structure3D, StructureGeometry, StructureSource,
 };
 pub use windowing::{compute_auto_window, frame_to_color_image, hu_slice_to_color_image};

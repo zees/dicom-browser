@@ -218,6 +218,23 @@ pub enum StructureGeometry {
     VoxelMask(SegMask),
 }
 
+/// Provenance of a [`Structure3D`]: which DICOM object/series it was decoded
+/// from. Used by the ROI table to group structures per source when a viewer
+/// composites more than one (e.g. a KOS referencing a SEG series plus an RT
+/// Structure Set). Display-only — no consumer keys data off it.
+#[derive(Clone, Default)]
+pub struct StructureSource {
+    /// Originating DICOM modality, e.g. "RTSTRUCT" or "SEG". Empty when unknown.
+    pub modality: String,
+    /// Human-readable name of the source object (RT Structure Set Label / SEG
+    /// series description); shown as a tooltip to disambiguate sources sharing a
+    /// modality. May be empty.
+    pub label: String,
+    /// Stable grouping key — structures sharing this key came from the same
+    /// source object/series. RTSTRUCT → SOP Instance UID; SEG → Series Instance UID.
+    pub key: String,
+}
+
 /// A single source-agnostic 3D structure shown in the MPR viewer.
 #[derive(Clone)]
 pub struct Structure3D {
@@ -226,6 +243,7 @@ pub struct Structure3D {
     pub color: Color32,
     pub visible: bool,
     pub geometry: StructureGeometry,
+    pub source: StructureSource,
 }
 
 impl Structure3D {

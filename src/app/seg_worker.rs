@@ -21,7 +21,9 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
 use crate::backend::DicomBackend;
-use crate::model::{ImageVolume, RawFrame, SegMask, Structure3D, StructureGeometry};
+use crate::model::{
+    ImageVolume, RawFrame, SegMask, Structure3D, StructureGeometry, StructureSource,
+};
 
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
@@ -152,7 +154,12 @@ pub(super) fn load_seg_into_mpr(
     let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
 
     // ── 4. Materialize source-agnostic structures ──────────────────────────
-    let structures = materialize_segments(parsed_segments, volume_origin);
+    let source = StructureSource {
+        modality: "SEG".to_owned(),
+        label: series_description.clone(),
+        key: series_uid.clone(),
+    };
+    let structures = materialize_segments(parsed_segments, volume_origin, &source);
 
     let label = if series_description.is_empty() {
         "SEG".to_owned()
@@ -209,6 +216,11 @@ pub(super) struct SourceRef {
 pub(super) struct ParsedSegInstance {
     pub(super) segments: Vec<ParsedSegment>,
     pub(super) source_series_uids: Vec<SourceRef>,
+    /// Series Instance UID (0020,000E) of the SEG instance itself — the grouping
+    /// key for segments, so multiple instances of one SEG series form one group.
+    pub(super) series_uid: String,
+    /// Series Description (0008,103E) of the SEG instance, if any.
+    pub(super) series_description: String,
 }
 
 // ── SEG instance parsing ─────────────────────────────────────────────────────────
@@ -385,6 +397,8 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     Ok(ParsedSegInstance {
         segments,
         source_series_uids,
+        series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
+        series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
     })
 }
 
@@ -721,6 +735,7 @@ pub(super) fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume
 pub(super) fn materialize_segments(
     parsed: Vec<ParsedSegment>,
     volume_origin: [f32; 3],
+    source: &StructureSource,
 ) -> Vec<Structure3D> {
     parsed
         .into_iter()
@@ -741,6 +756,7 @@ pub(super) fn materialize_segments(
                     dims: seg.dims,
                     occupancy: seg.occupancy,
                 }),
+                source: source.clone(),
             }
         })
         .collect()

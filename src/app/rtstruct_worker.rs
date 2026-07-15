@@ -9,7 +9,7 @@ use egui::Color32;
 use crate::backend::DicomBackend;
 use crate::model::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource,
-    Structure3D, StructureGeometry,
+    Structure3D, StructureGeometry, StructureSource,
 };
 
 use super::series_worker::decode_instance;
@@ -33,6 +33,7 @@ const TAG_REF_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
 const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
 const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
 const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
@@ -66,6 +67,9 @@ pub(super) struct ParsedRtStruct {
     pub(super) referenced_images: Vec<ReferencedImage>,
     pub(super) structures: Vec<ParsedStructure>,
     pub(super) ss_label: String,
+    /// SOP Instance UID (0008,0018) of the RTSTRUCT object — the grouping key
+    /// for structures originating from this structure set.
+    pub(super) sop_uid: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,10 +121,16 @@ pub(super) fn load_rtstruct_into_mpr(
         return;
     };
 
+    let source = StructureSource {
+        modality: "RTSTRUCT".to_owned(),
+        label: parsed.ss_label.clone(),
+        key: rtstruct_sop_uid.clone(),
+    };
     let structures = materialize_structures(
         parsed.structures,
         &decoded.ref_image_geometry,
         decoded.origin_mm,
+        &source,
     );
 
     let _ = tx.send(TaskResult::Structures3DReady {
@@ -360,10 +370,13 @@ pub(super) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
 
+    let sop_uid = prim_str(obj, TAG_SOP_INSTANCE_UID);
+
     ParsedRtStruct {
         referenced_images,
         structures,
         ss_label,
+        sop_uid,
     }
 }
 
@@ -775,6 +788,7 @@ pub(super) fn materialize_structures(
     parsed: Vec<ParsedStructure>,
     image_geometry_by_sop: &HashMap<String, SamplingGeometry>,
     origin_mm: [f32; 3],
+    source: &StructureSource,
 ) -> Vec<Structure3D> {
     let mut out = Vec::new();
 
@@ -864,6 +878,7 @@ pub(super) fn materialize_structures(
                     contours: contours_local,
                     contour_sampling,
                 }),
+                source: source.clone(),
             });
         } else {
             warn!(
