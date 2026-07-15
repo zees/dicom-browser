@@ -1,5 +1,6 @@
 //! DICOMweb backend using QIDO-RS for queries and WADO-RS for retrieval.
 
+mod delete;
 pub(crate) mod http;
 mod json;
 

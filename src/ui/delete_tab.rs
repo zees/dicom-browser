@@ -1,18 +1,29 @@
 //! "Delete" / "Delete tree" confirmation tab.
 //!
-//! Opened from the tree-view context menu (filesystem backend only). It shows
-//! the instances that would be removed as a prunable tri-state checkbox tree.
-//! The set is enumerated on a background thread — either the hierarchy scope of
-//! the selected node, or the transitive reference closure of a selected
-//! instance — and delivered via [`DeleteTab::set_targets`]. The user prunes the
-//! selection and presses **Delete selected**, which moves the checked instances'
-//! files to the OS recycle bin and removes their index rows.
+//! Opened from the tree-view context menu (filesystem and DICOMweb backends).
+//! It shows the instances that would be removed as a prunable tri-state
+//! checkbox tree. The set is enumerated on a background thread — either the
+//! hierarchy scope of the selected node, or the transitive reference closure
+//! of a selected instance (filesystem only) — and delivered via
+//! [`DeleteTab::set_targets`]. The user prunes the selection and presses
+//! **Delete selected**; what that physically does (recycle bin vs. permanent
+//! server-side delete) depends on the backend's [`RemovalMode`].
 
+use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 
 use egui::{Color32, RichText, Ui};
 
-use crate::backend::delete::DeleteTarget;
+use crate::backend::delete::{CoverLevel, DeleteTarget, RemovalMode};
+
+/// Everything the delete worker needs once the user confirms: the checked
+/// targets, the full enumerated set they were selected from (for coalescing
+/// per-level requests), and the scope's cover ceiling.
+pub struct ConfirmedDelete {
+    pub checked: Vec<DeleteTarget>,
+    pub all: Vec<DeleteTarget>,
+    pub max_cover: CoverLevel,
+}
 
 /// Colour for shared-reference warnings (amber).
 const WARN_COLOR: Color32 = Color32::from_rgb(230, 160, 70);
@@ -166,6 +177,11 @@ pub struct DeleteTab {
     patient_name: String,
     patient_id: String,
     studies: Vec<StudyNode>,
+    /// The enumerated delete set as delivered by the backend; the checkbox
+    /// tree addresses into it by SOP Instance UID.
+    targets: Vec<DeleteTarget>,
+    removal_mode: RemovalMode,
+    max_cover: CoverLevel,
 
     /// True until the delete set has been enumerated on the worker thread.
     computing: bool,
@@ -174,12 +190,21 @@ pub struct DeleteTab {
 }
 
 impl DeleteTab {
-    pub fn new(context_label: String, patient_name: String, patient_id: String) -> Self {
+    pub fn new(
+        context_label: String,
+        patient_name: String,
+        patient_id: String,
+        removal_mode: RemovalMode,
+        max_cover: CoverLevel,
+    ) -> Self {
         Self {
             context_label,
             patient_name,
             patient_id,
             studies: Vec::new(),
+            targets: Vec::new(),
+            removal_mode,
+            max_cover,
             computing: true,
             delete_state: DeleteState::Idle,
             rx: None,
@@ -189,7 +214,7 @@ impl DeleteTab {
     /// Populate the tree from the enumerated delete set. Everything is checked by
     /// default; studies are expanded, series collapsed to keep large sets compact.
     pub fn set_targets(&mut self, targets: Vec<DeleteTarget>) {
-        for t in targets {
+        for t in &targets {
             let st = match self
                 .studies
                 .iter_mut()
@@ -199,8 +224,8 @@ impl DeleteTab {
                 None => {
                     self.studies.push(StudyNode {
                         study_uid: t.study_instance_uid.clone(),
-                        date: t.study_date,
-                        description: t.study_description,
+                        date: t.study_date.clone(),
+                        description: t.study_description.clone(),
                         series: Vec::new(),
                         open: true,
                     });
@@ -216,8 +241,8 @@ impl DeleteTab {
                 None => {
                     st.series.push(SeriesNode {
                         series_uid: t.series_instance_uid.clone(),
-                        modality: t.modality,
-                        description: t.series_description,
+                        modality: t.modality.clone(),
+                        description: t.series_description.clone(),
                         instances: Vec::new(),
                         open: false,
                     });
@@ -230,12 +255,13 @@ impl DeleteTab {
             // Shared dependencies are shown but de-selected by default so the
             // user must consciously opt in to a potentially corrupting delete.
             s.instances.push(InstanceNode {
-                sop_uid: t.sop_instance_uid,
-                instance_number: t.instance_number,
+                sop_uid: t.sop_instance_uid.clone(),
+                instance_number: t.instance_number.clone(),
                 checked: !t.shared,
                 shared: t.shared,
             });
         }
+        self.targets = targets;
         self.computing = false;
     }
 
@@ -318,25 +344,32 @@ impl DeleteTab {
         (total, checked)
     }
 
-    fn collect_checked(&self) -> Vec<String> {
-        let mut out = Vec::new();
+    /// The checked subset of the enumerated targets. Consumes each SOP UID
+    /// once so duplicates in `targets` cannot inflate the delete set.
+    fn collect_checked(&self) -> Vec<DeleteTarget> {
+        let mut checked_sops: HashSet<&str> = HashSet::new();
         for st in &self.studies {
             for s in &st.series {
                 for i in &s.instances {
                     if i.checked {
-                        out.push(i.sop_uid.clone());
+                        checked_sops.insert(i.sop_uid.as_str());
                     }
                 }
             }
         }
-        out
+        self.targets
+            .iter()
+            .filter(|t| checked_sops.remove(t.sop_instance_uid.as_str()))
+            .cloned()
+            .collect()
     }
 
     // ── Rendering ─────────────────────────────────────────────────────────
 
-    /// Render the tab. Returns the checked SOP UIDs when the user confirms the
-    /// deletion (the caller then spawns the delete worker); `None` otherwise.
-    pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<Vec<String>> {
+    /// Render the tab. Returns the confirmed delete request when the user
+    /// presses **Delete selected** (the caller then spawns the delete worker);
+    /// `None` otherwise.
+    pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<ConfirmedDelete> {
         self.poll(ui.ctx());
 
         ui.horizontal(|ui| {
@@ -356,7 +389,7 @@ impl DeleteTab {
 
         let (total, checked) = self.counts();
         let editable = matches!(self.delete_state, DeleteState::Idle);
-        let mut confirmed: Option<Vec<String>> = None;
+        let mut confirmed: Option<ConfirmedDelete> = None;
 
         // ── Action toolbar ─────────────────────────────────────────────────
         ui.horizontal(|ui| {
@@ -373,19 +406,30 @@ impl DeleteTab {
                     "Select at least one instance"
                 });
             if resp.clicked() {
-                let sops = self.collect_checked();
+                let checked_targets = self.collect_checked();
                 self.delete_state = DeleteState::Running {
                     done: 0,
-                    total: sops.len(),
+                    total: checked_targets.len(),
                 };
-                confirmed = Some(sops);
+                confirmed = Some(ConfirmedDelete {
+                    checked: checked_targets,
+                    all: self.targets.clone(),
+                    max_cover: self.max_cover,
+                });
             }
             ui.separator();
             ui.label(format!("Selected: {checked} / {total} instance(s)"));
         });
 
+        let notice = match self.removal_mode {
+            RemovalMode::RecycleBin => "Selected instances are moved to the Recycle Bin.",
+            RemovalMode::RemoteArchive => {
+                "Selected instances are permanently deleted from the server — \
+                 this cannot be undone."
+            }
+        };
         ui.label(
-            RichText::new("Selected instances are moved to the Recycle Bin.")
+            RichText::new(notice)
                 .italics()
                 .color(Color32::from_rgb(180, 180, 120)),
         );
@@ -428,14 +472,19 @@ impl DeleteTab {
             }
             DeleteState::Done { deleted, failed } => {
                 if *failed == 0 {
-                    ui.label(
-                        RichText::new(format!("✔ Moved {deleted} instance(s) to the Recycle Bin."))
-                            .color(Color32::from_rgb(120, 200, 120)),
-                    );
+                    let msg = match self.removal_mode {
+                        RemovalMode::RecycleBin => {
+                            format!("✔ Moved {deleted} instance(s) to the Recycle Bin.")
+                        }
+                        RemovalMode::RemoteArchive => {
+                            format!("✔ Deleted {deleted} instance(s) from the server.")
+                        }
+                    };
+                    ui.label(RichText::new(msg).color(Color32::from_rgb(120, 200, 120)));
                 } else {
                     ui.label(
                         RichText::new(format!(
-                            "Moved {deleted} instance(s); {failed} could not be deleted."
+                            "Deleted {deleted} instance(s); {failed} could not be deleted."
                         ))
                         .color(Color32::from_rgb(220, 180, 80)),
                     );

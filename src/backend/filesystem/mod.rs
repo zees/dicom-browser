@@ -892,11 +892,13 @@ impl DeleteCapable for FilesystemBackend {
     }
 
     fn collect_scope(&self, scope: &DeleteScope) -> Result<Vec<DeleteTarget>, BackendError> {
+        // The local index is keyed by each level's own UID; parent UIDs in the
+        // scope are only needed by remote backends.
         let (column, value): (&str, &str) = match scope {
             DeleteScope::Patient(id) => ("patient_id", id),
-            DeleteScope::Study(uid) => ("study_instance_uid", uid),
-            DeleteScope::Series(uid) => ("series_instance_uid", uid),
-            DeleteScope::Instance(uid) => ("sop_instance_uid", uid),
+            DeleteScope::Study { study_uid } => ("study_instance_uid", study_uid),
+            DeleteScope::Series { series_uid, .. } => ("series_instance_uid", series_uid),
+            DeleteScope::Instance { sop_uid, .. } => ("sop_instance_uid", sop_uid),
         };
         let root = self.root_path_str();
         self.with_db_connection(|conn| {
@@ -909,16 +911,19 @@ impl DeleteCapable for FilesystemBackend {
 
     fn delete_instances(
         &self,
-        sop_uids: &[String],
+        checked: &[DeleteTarget],
+        _all: &[DeleteTarget],
+        _max_cover: crate::backend::delete::CoverLevel,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<DeleteReport, BackendError> {
         let root = self.root_path_str();
-        let total = sop_uids.len();
+        let total = checked.len();
         self.with_db_connection(|conn| {
             let mut report = DeleteReport::default();
             let mut to_purge: Vec<String> = Vec::new();
 
-            for (idx, sop) in sop_uids.iter().enumerate() {
+            for (idx, target) in checked.iter().enumerate() {
+                let sop = &target.sop_instance_uid;
                 match file_path_for_sop_in_root(conn, sop, &root)? {
                     Some(path) => match trash::delete(&path) {
                         Ok(()) => {
@@ -949,6 +954,10 @@ impl DeleteCapable for FilesystemBackend {
             delete_sops_in_root_txn(conn, &to_purge, &root)?;
             Ok(report)
         })
+    }
+
+    fn removal_mode(&self) -> crate::backend::delete::RemovalMode {
+        crate::backend::delete::RemovalMode::RecycleBin
     }
 }
 

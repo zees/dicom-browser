@@ -362,12 +362,12 @@ impl DicomBrowserApp {
                         run_extraction(backend, scope_req, parsed_tags, tx, ctx_clone);
                     });
                 }
-                TabAction::StartDelete { tab_idx, sop_uids } => {
+                TabAction::StartDelete { tab_idx, request } => {
                     use crate::app::delete_worker::run_delete_worker;
                     use std::sync::Arc;
 
                     let Some(delete_backend) = self.delete_backend.as_ref() else {
-                        self.status = "Delete: no filesystem backend.".to_owned();
+                        self.status = "Delete: no delete-capable backend.".to_owned();
                         continue;
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -380,7 +380,7 @@ impl DicomBrowserApp {
                     let task_tx = self.task_tx.clone();
                     let ctx_clone = ctx.clone();
                     std::thread::spawn(move || {
-                        run_delete_worker(delete_backend, sop_uids, tx, task_tx, ctx_clone);
+                        run_delete_worker(delete_backend, request, tx, task_tx, ctx_clone);
                     });
                 }
             }
@@ -934,6 +934,7 @@ impl eframe::App for DicomBrowserApp {
                         })
                         .collect();
                     let has_ref_backend = self.reference_backend.is_some();
+                    let has_delete_backend = self.delete_backend.is_some();
                     let has_fhir_backend = self.active_fhir_config().is_some();
                     let actions = tree_view::show_tree(
                         ui,
@@ -944,6 +945,7 @@ impl eframe::App for DicomBrowserApp {
                         &self.search_marks,
                         &self.instance_refs,
                         has_ref_backend,
+                        has_delete_backend,
                         has_fhir_backend,
                     );
                     self.handle_tree_actions(actions, ui);

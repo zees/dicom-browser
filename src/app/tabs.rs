@@ -32,7 +32,7 @@ pub(super) enum TabAction {
     },
     StartDelete {
         tab_idx: usize,
-        sop_uids: Vec<String>,
+        request: crate::ui::delete_tab::ConfirmedDelete,
     },
     /// Open an attribute-viewer tab for an instance identified by its UIDs.
     /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
@@ -287,10 +287,10 @@ fn show_active_tab_content(
                 viewer.show_inline(ui);
             }
             TabContent::Delete { viewer } => {
-                if let Some(sop_uids) = viewer.show_inline(ui) {
+                if let Some(request) = viewer.show_inline(ui) {
                     actions.push(TabAction::StartDelete {
                         tab_idx: active,
-                        sop_uids,
+                        request,
                     });
                 }
             }

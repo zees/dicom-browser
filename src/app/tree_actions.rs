@@ -1240,10 +1240,15 @@ impl DicomBrowserApp {
         let patient_id = patient.patient_id.clone();
         let (scope, context_label, tab_label) = match (si, ri, ii) {
             (Some(si), Some(ri), Some(ii)) => {
-                let series = &patient.studies[si].series[ri];
+                let study = &patient.studies[si];
+                let series = &study.series[ri];
                 let inst = &series.instances[ii];
                 (
-                    DeleteScope::Instance(inst.sop_instance_uid.clone()),
+                    DeleteScope::Instance {
+                        study_uid: study.study_instance_uid.clone(),
+                        series_uid: series.series_instance_uid.clone(),
+                        sop_uid: inst.sop_instance_uid.clone(),
+                    },
                     format!(
                         "Instance #{} of [{}] {}",
                         inst.instance_number, series.modality, series.series_description
@@ -1252,9 +1257,13 @@ impl DicomBrowserApp {
                 )
             }
             (Some(si), Some(ri), None) => {
-                let series = &patient.studies[si].series[ri];
+                let study = &patient.studies[si];
+                let series = &study.series[ri];
                 (
-                    DeleteScope::Series(series.series_instance_uid.clone()),
+                    DeleteScope::Series {
+                        study_uid: study.study_instance_uid.clone(),
+                        series_uid: series.series_instance_uid.clone(),
+                    },
                     format!("Series [{}] {}", series.modality, series.series_description),
                     format!(
                         "Delete: [{}] {}",
@@ -1265,7 +1274,9 @@ impl DicomBrowserApp {
             (Some(si), _, _) => {
                 let study = &patient.studies[si];
                 (
-                    DeleteScope::Study(study.study_instance_uid.clone()),
+                    DeleteScope::Study {
+                        study_uid: study.study_instance_uid.clone(),
+                    },
                     format!("Study {} – {}", study.study_date, study.study_description),
                     format!("Delete: {}", study.study_description),
                 )
@@ -1329,12 +1340,26 @@ impl DicomBrowserApp {
         patient_id: String,
         ui: &mut egui::Ui,
     ) {
+        use crate::backend::delete::CoverLevel;
+
         let Some(delete_backend) = self.delete_backend.as_ref() else {
-            self.status = "Delete is only available for filesystem backends.".to_owned();
+            self.status = "Delete is not available for this backend.".to_owned();
             return;
         };
 
-        let tab = crate::ui::delete_tab::DeleteTab::new(context_label, patient_name, patient_id);
+        let max_cover = match &request {
+            DeleteRequest::Scope(scope) => scope.max_cover(),
+            // A reference closure is an arbitrary instance set; never coalesce
+            // it into series/study-level requests (filesystem-only anyway).
+            DeleteRequest::ReferenceTree(_) => CoverLevel::Instance,
+        };
+        let tab = crate::ui::delete_tab::DeleteTab::new(
+            context_label,
+            patient_name,
+            patient_id,
+            delete_backend.removal_mode(),
+            max_cover,
+        );
         self.instance_tabs.push(ViewerTab {
             label: tab_label,
             content: TabContent::Delete {

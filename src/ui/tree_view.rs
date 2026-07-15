@@ -359,6 +359,7 @@ pub fn show_tree(
     search_marks: &SearchMarks,
     instance_refs: &HashMap<String, InstanceReferences>,
     has_ref_backend: bool,
+    has_delete_backend: bool,
     has_fhir_backend: bool,
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
@@ -456,7 +457,7 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
-                        if has_ref_backend {
+                        if has_delete_backend {
                             ui.separator();
                             if ui.button("Delete").clicked() {
                                 actions.push(TreeAction::DeleteScope {
@@ -571,7 +572,7 @@ pub fn show_tree(
                                     });
                                     ui.close();
                                 }
-                                if has_ref_backend {
+                                if has_delete_backend {
                                     ui.separator();
                                     if ui.button("Delete").clicked() {
                                         actions.push(TreeAction::DeleteScope {
@@ -750,7 +751,7 @@ pub fn show_tree(
                                             });
                                             ui.close();
                                         }
-                                        if has_ref_backend {
+                                        if has_delete_backend {
                                             ui.separator();
                                             if ui.button("Delete").clicked() {
                                                 actions.push(TreeAction::DeleteScope {
@@ -1042,7 +1043,7 @@ pub fn show_tree(
                                                 });
                                                 ui.close();
                                             }
-                                            if has_ref_backend {
+                                            if has_delete_backend {
                                                 ui.separator();
                                                 if ui.button("Delete").clicked() {
                                                     actions.push(TreeAction::DeleteScope {
@@ -1053,7 +1054,11 @@ pub fn show_tree(
                                                     });
                                                     ui.close();
                                                 }
-                                                if ui.button("Delete tree").clicked() {
+                                                // Delete tree needs the local
+                                                // reference index (filesystem only).
+                                                if has_ref_backend
+                                                    && ui.button("Delete tree").clicked()
+                                                {
                                                     actions.push(TreeAction::DeleteTree {
                                                         pi,
                                                         si,

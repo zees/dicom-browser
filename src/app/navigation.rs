@@ -70,7 +70,13 @@ impl DicomBrowserApp {
         };
         self.backend = match resolved.connection {
             Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
-            Connection::DicomWeb(cfg) => Some(Arc::new(DicomwebBackend::new(cfg))),
+            Connection::DicomWeb(cfg) => {
+                let dw = Arc::new(DicomwebBackend::new(cfg));
+                // Non-standard DICOMweb DELETE extension; servers without it
+                // answer 405, which the delete tab surfaces as a failure.
+                self.delete_backend = Some(Arc::clone(&dw) as Arc<dyn DeleteCapable>);
+                Some(dw as Arc<dyn DicomBackend>)
+            }
             Connection::Fhir(cfg) => Some(Arc::new(FhirBackend::new(cfg))),
             Connection::FileSystem(cfg) => {
                 let db_path = config::config_dir().join("filesystem_cache.db");
