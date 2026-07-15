@@ -175,6 +175,9 @@ fn build_iso_surfaces(
     );
     let (dz, dy, dx) = volume.spacing;
     let origin = volume.origin;
+    // Voxel-index → patient-LPS basis. Identity when IOP is absent, which
+    // reproduces the historical axis-aligned placement.
+    let iop = volume.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
     // Pick a downsample factor that keeps the working grid below MAX_ISO_VOXELS.
     let mut step: usize = 1;
@@ -205,7 +208,7 @@ fn build_iso_surfaces(
     let dims = [sx, sy, sz];
     info!(
         "[3D] iso-build start: vol=({nx}x{ny}x{nz}) downsample_step={step} -> grid=({sx}x{sy}x{sz}) \
-         spacing_mm=({:.2},{:.2},{:.2}) origin_mm=({:.2},{:.2},{:.2}) blur_passes={blur_passes} strategy={strategy:?}",
+         spacing_mm=({:.2},{:.2},{:.2}) origin_mm=({:.2},{:.2},{:.2}) iop={iop:?} blur_passes={blur_passes} strategy={strategy:?}",
         spacing[0], spacing[1], spacing[2], origin[0], origin[1], origin[2],
     );
     // Optional pre-blur of the volume before iso-surfacing. Each 3×3×3
@@ -222,8 +225,8 @@ fn build_iso_surfaces(
             // CT: calibrated HU thresholds — skin is the body envelope
             // (translucent) and bone is the cortical/trabecular bone surface
             // (opaque cream) sitting *inside* the body.
-            let skin = extract_iso_mesh(&data, dims, spacing, origin, SKIN_THRESHOLD_HU);
-            let bone = extract_iso_mesh(&data, dims, spacing, origin, BONE_THRESHOLD_HU);
+            let skin = extract_iso_mesh(&data, dims, spacing, origin, iop, SKIN_THRESHOLD_HU);
+            let bone = extract_iso_mesh(&data, dims, spacing, origin, iop, BONE_THRESHOLD_HU);
             info!(
                 "[3D] iso-build (CT): skin_thr={SKIN_THRESHOLD_HU} bone_thr={BONE_THRESHOLD_HU} \
                  skin_verts={} bone_verts={}",
@@ -242,7 +245,7 @@ fn build_iso_surfaces(
             // in inconsistent places. For now we render *only* the outer
             // body envelope (translucent skin material) and leave it at that.
             let thr = otsu_threshold(&data);
-            let envelope = extract_iso_mesh(&data, dims, spacing, origin, thr);
+            let envelope = extract_iso_mesh(&data, dims, spacing, origin, iop, thr);
             info!(
                 "[3D] iso-build (Otsu): body-envelope thr={thr:.2} verts={}",
                 envelope.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
@@ -407,12 +410,26 @@ fn extract_iso_mesh(
     dims: [usize; 3],
     spacing: [f32; 3],
     origin: [f32; 3],
+    iop: [f32; 6],
     threshold: f32,
 ) -> Option<SurfaceMesh> {
     let [nx, ny, nz] = dims;
     if nx < 2 || ny < 2 || nz < 2 {
         return None;
     }
+
+    // Voxel-index → patient-LPS basis (same convention as
+    // geometry::voxel_to_patient): iop[0..3] is the direction of increasing
+    // column index, iop[3..6] of increasing row index. (col, row, normal) is
+    // right-handed by construction, so triangle winding is preserved.
+    let col_dir = normalize([iop[0], iop[1], iop[2]]);
+    let row_dir = normalize([iop[3], iop[4], iop[5]]);
+    let plane_normal = cross(col_dir, row_dir);
+    let (col_dir, row_dir, plane_normal) = if dot(plane_normal, plane_normal) < 0.5 {
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+    } else {
+        (col_dir, row_dir, plane_normal)
+    };
 
     // Marching tetrahedra: each cube split into 6 tets around the (0,0,0)↔(1,1,1)
     // diagonal. Identical decomposition to structure_mesh::marching_tetrahedra,
@@ -452,10 +469,13 @@ fn extract_iso_mesh(
                         let ii = i + di as usize;
                         let jj = j + dj as usize;
                         let kk = k + dk as usize;
+                        let u = ii as f32 * spacing[0];
+                        let v = jj as f32 * spacing[1];
+                        let w = kk as f32 * spacing[2];
                         corner_pos[c] = [
-                            origin[0] + ii as f32 * spacing[0],
-                            origin[1] + jj as f32 * spacing[1],
-                            origin[2] + kk as f32 * spacing[2],
+                            origin[0] + u * col_dir[0] + v * row_dir[0] + w * plane_normal[0],
+                            origin[1] + u * col_dir[1] + v * row_dir[1] + w * plane_normal[1],
+                            origin[2] + u * col_dir[2] + v * row_dir[2] + w * plane_normal[2],
                         ];
                         // threshold-shifted so the iso-surface is at s = 0.
                         corner_val[c] = data[kk * nx * ny + jj * nx + ii] - threshold;
@@ -1444,7 +1464,7 @@ pub(super) fn build_view_proj(
         target[1] + radius * el.cos() * az.cos(),
         target[2] + radius * el.sin(),
     ];
-    let up = [0.0, 0.0, 1.0]; // patient superior is +z in voxel space here.
+    let up = [0.0, 0.0, 1.0]; // patient superior is +z in patient LPS.
     let view = look_at_rh(cam, target, up);
     let near = (radius * 0.02).max(1.0);
     let far = (radius * 4.0).max(near + 1.0);
@@ -1554,5 +1574,69 @@ pub(super) fn structure_to_surface_with_offset(
         vertices,
         normals,
         indices,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ImageVolume;
+    use ndarray::Array3;
+
+    /// Synthetic CT: air background (−1000 HU) with a 0-HU sphere — above the
+    /// skin threshold, below bone — centred on voxel index (12, 12, 12).
+    fn sphere_volume(iop: Option<[f32; 6]>) -> ImageVolume {
+        let n = 24usize;
+        let c = 12.0f32;
+        let r = 6.0f32;
+        let mut data = Array3::from_elem((n, n, n), -1000.0f32);
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let d2 = (x as f32 - c).powi(2)
+                        + (y as f32 - c).powi(2)
+                        + (z as f32 - c).powi(2);
+                    if d2 <= r * r {
+                        data[[z, y, x]] = 0.0;
+                    }
+                }
+            }
+        }
+        ImageVolume {
+            data,
+            spacing: (1.0, 1.0, 1.0),
+            origin: [10.0, 20.0, 30.0],
+            iop,
+            modality: Some("CT".to_owned()),
+        }
+    }
+
+    fn assert_center_near(actual: [f32; 3], expected: [f32; 3]) {
+        for ax in 0..3 {
+            assert!(
+                (actual[ax] - expected[ax]).abs() < 1.0,
+                "axis {ax}: iso-surface centre {actual:?} not at expected {expected:?}"
+            );
+        }
+    }
+
+    /// HFS regression pin: identity IOP keeps the historical placement
+    /// `origin + index · spacing`.
+    #[test]
+    fn iso_surface_center_identity_iop() {
+        let vol = sphere_volume(None);
+        let result = build_iso_surfaces(&vol, 1, 0, IsoStrategy::Ct);
+        assert!(result.skin.is_some(), "skin surface missing");
+        assert_center_near(result.center_mm, [22.0, 32.0, 42.0]);
+    }
+
+    /// FFS IOP (col → −x, normal → −z): the surface must land at the true
+    /// patient position `origin + (−12, +12, −12)`, not the mirrored one.
+    #[test]
+    fn iso_surface_center_ffs_iop() {
+        let vol = sphere_volume(Some([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
+        let result = build_iso_surfaces(&vol, 1, 0, IsoStrategy::Ct);
+        assert!(result.skin.is_some(), "skin surface missing");
+        assert_center_near(result.center_mm, [-2.0, 32.0, 18.0]);
     }
 }

@@ -163,14 +163,18 @@ pub(super) fn render_three_d(
     }
 
     // ── Sync camera target to cursor so 2D panning moves the 3D scene ──────────
+    // The 3D scene lives in true patient LPS, so project the voxel cursor
+    // through the IOP basis (identity fallback matches axis-aligned volumes).
     {
-        let (dz, dy, dx) = volume.spacing;
-        let o = volume.origin;
-        viewer.three_d_state.target = [
-            o[0] + viewer.cursor.x * dx,
-            o[1] + viewer.cursor.y * dy,
-            o[2] + viewer.cursor.z * dz,
-        ];
+        let iop = volume.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        viewer.three_d_state.target = super::super::geometry::voxel_to_patient(
+            iop,
+            volume.origin,
+            volume.spacing,
+            viewer.cursor.x,
+            viewer.cursor.y,
+            viewer.cursor.z,
+        );
     }
 
     // ── Camera matrices for this frame ──────────────────────────────────────

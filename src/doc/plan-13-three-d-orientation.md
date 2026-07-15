@@ -1,6 +1,7 @@
 # Plan 13 — Correct 3D-view placement of CT surfaces vs structures for non-HFS orientations
 
-Status: **not started** (⬜). Follow-up to `plan-12-contour-seg-orientation.md`, which
+Status: **implemented** (✅, 2026-07-15; awaiting manual GUI verification).
+Follow-up to `plan-12-contour-seg-orientation.md`, which
 fixed the 2D MPR overlays. The 3D pane has the same identity-IOP assumption, but on
 the **opposite side**: there it is the CT skin/bone surface (and the camera target)
 that is misplaced, while the structure meshes are already correct.
