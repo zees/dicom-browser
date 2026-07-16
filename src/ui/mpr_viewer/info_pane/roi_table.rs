@@ -41,6 +41,38 @@ fn group_header_text(group: &SourceGroup) -> &str {
     }
 }
 
+/// Header row of a source group: a tri-state visibility checkbox toggling all
+/// ROIs of the source at once, followed by the modality label (source name as
+/// hover tooltip). Shared by the compact and grid renderers.
+fn group_header_contents(
+    ui: &mut Ui,
+    group: &SourceGroup,
+    snapshots: &[RowSnapshot],
+    vis_changes: &mut [Option<bool>],
+) {
+    let all_visible = group.indices.iter().all(|&i| snapshots[i].visible);
+    let any_visible = group.indices.iter().any(|&i| snapshots[i].visible);
+    let mut v = all_visible;
+    if ui
+        .add(egui::Checkbox::new(&mut v, "").indeterminate(any_visible && !all_visible))
+        .on_hover_text("Show or hide all ROIs of this source")
+        .changed()
+    {
+        for &i in &group.indices {
+            vis_changes[i] = Some(v);
+        }
+    }
+    let resp = ui.label(
+        RichText::new(group_header_text(group))
+            .small()
+            .strong()
+            .color(TEXT_PRIMARY),
+    );
+    if !group.label.is_empty() {
+        resp.on_hover_text(&group.label);
+    }
+}
+
 /// Display data extracted up-front so the egui closures below don't need to
 /// borrow `viewer` while it is also borrowed by mutation vecs.
 struct RowSnapshot {
@@ -197,15 +229,7 @@ pub(super) fn render_roi_table_compact(
             let id = ui.make_persistent_id(("roi_group_compact", group.key.as_str()));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
                 .show_header(ui, |ui| {
-                    let resp = ui.label(
-                        RichText::new(group_header_text(group))
-                            .small()
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    if !group.label.is_empty() {
-                        resp.on_hover_text(&group.label);
-                    }
+                    group_header_contents(ui, group, &snapshots, &mut vis_changes);
                 })
                 .body(|ui| {
                     for &i in &group.indices {
@@ -328,27 +352,21 @@ pub(super) fn render_roi_table(
         // Multiple sources: one collapsed top-level entry per source, headed by
         // its modality, with the source's own name as a hover tooltip.
         for group in &groups {
-            let response = egui::CollapsingHeader::new(
-                RichText::new(group_header_text(group))
-                    .small()
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            )
-            .id_salt(("roi_group", group.key.as_str()))
-            .default_open(false)
-            .show(ui, |ui| {
-                grid_roi_rows(
-                    ui,
-                    ("roi_rows", group.key.as_str()),
-                    &group.indices,
-                    &snapshots,
-                    &mut vis_changes,
-                    &mut dvh_changes,
-                );
-            });
-            if !group.label.is_empty() {
-                response.header_response.on_hover_text(&group.label);
-            }
+            let id = ui.make_persistent_id(("roi_group", group.key.as_str()));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                .show_header(ui, |ui| {
+                    group_header_contents(ui, group, &snapshots, &mut vis_changes);
+                })
+                .body(|ui| {
+                    grid_roi_rows(
+                        ui,
+                        ("roi_rows", group.key.as_str()),
+                        &group.indices,
+                        &snapshots,
+                        &mut vis_changes,
+                        &mut dvh_changes,
+                    );
+                });
         }
     }
 
