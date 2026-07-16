@@ -152,6 +152,12 @@ impl DicomBrowserApp {
             })
         };
 
+        // Patient-level attributes only live on the patient node for backends
+        // that don't repeat them in every study response (e.g. filesystem).
+        if attrs_match(&self.patients[pi].attributes) {
+            self.search_marks.patients.insert(pi);
+        }
+
         let si_range: Vec<usize> = match scope_si {
             Some(si) => vec![si],
             None => (0..self.patients[pi].studies.len()).collect(),
@@ -197,7 +203,8 @@ impl DicomBrowserApp {
 
         let total = self.search_marks.instances.len()
             + self.search_marks.series.len()
-            + self.search_marks.studies.len();
+            + self.search_marks.studies.len()
+            + self.search_marks.patients.len();
         self.status = format!(
             "Search complete: {} node(s) matched \"{}\"",
             total, self.search.text
