@@ -506,16 +506,18 @@ impl eframe::App for DicomBrowserApp {
                             }
                             ui.close();
                         }
-                        if ui.button("Open Recent...").clicked() {
-                            self.show_recent_items_dialog = true;
-                            ui.close();
-                        }
                         if ui.button("Open Folder...").clicked() {
                             if let Some(path) = FileDialog::new().pick_folder() {
                                 self.process_local_paths(vec![path]);
                             }
                             ui.close();
                         }
+                        ui.separator();
+                        if ui.button("Open Recent...").clicked() {
+                            self.show_recent_items_dialog = true;
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Settings...").clicked() {
                             self.settings_dialog
                                 .open_with_settings(&AppSettings::load_or_default());
@@ -537,6 +539,8 @@ impl eframe::App for DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
+                    });
+                    ui.menu_button("FHIR", |ui| {
                         if ui.button("FHIR Subscriptions...").clicked() {
                             self.fhir_subscriptions_dialog.open();
                             ui.close();
