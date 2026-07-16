@@ -91,7 +91,9 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::DoseWash,
         label: "Dose",
         category: PaneCategory::Meta,
-        is_visible: |viewer| !viewer.overlays.is_empty(),
+        // Visible with a dose overlay, or whenever the bundle offers a dose
+        // selection (covers dose-only tabs and the not-yet-decided state).
+        is_visible: |viewer| !viewer.overlays.is_empty() || viewer.rt_dose_selection.is_some(),
         render: render_dose_wash,
     },
     InfoPanePlugin {

@@ -12,9 +12,12 @@ pub mod windowing;
 // Convenient re-exports used throughout the crate.
 pub use cursor::Cursor3D;
 pub use image_volume::ImageVolume;
-pub use overlay::{Colormap, DoseColorStop, OverlayLayer};
+pub use overlay::{Colormap, DecodedDose, DoseColorStop, OverlayLayer};
 pub use raw_frame::RawFrame;
-pub use rt_bundle::{RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo};
+pub use rt_bundle::{
+    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo,
+    classify_plan_doses, extents_identical, extents_overlap,
+};
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam};
 pub use structures::{

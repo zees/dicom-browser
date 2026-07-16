@@ -322,6 +322,49 @@ impl DicomBrowserApp {
                     }
                     self.status = "Loading dose references…".to_owned();
                 }
+                TabAction::ApplyRtDoseSelection { tab_idx, indices } => {
+                    let Some(backend) = self.backend.as_ref().map(std::sync::Arc::clone) else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let TabContent::Mpr { viewer, .. } = &tab.content else {
+                        continue;
+                    };
+                    let Some(sel) = viewer.rt_dose_selection.as_ref() else {
+                        continue;
+                    };
+                    // Resolve indices → dose infos; pass along cached grids so
+                    // already-decoded doses are not fetched again.
+                    let selection: Vec<(usize, crate::model::RtDoseInfo)> = indices
+                        .iter()
+                        .filter_map(|&i| sel.available.get(i).map(|d| (i, d.clone())))
+                        .collect();
+                    if selection.is_empty() {
+                        continue;
+                    }
+                    let cached: std::collections::HashMap<String, crate::model::DecodedDose> =
+                        selection
+                            .iter()
+                            .filter_map(|(_, d)| {
+                                viewer
+                                    .dose_grid_cache
+                                    .get(&d.sop_uid)
+                                    .map(|g| (d.sop_uid.clone(), g.clone()))
+                            })
+                            .collect();
+                    let as_primary = sel.as_primary;
+                    let tx = self.task_tx.clone();
+                    let ctx2 = ctx.clone();
+                    std::thread::spawn(move || {
+                        super::dose_worker::load_dose_selection(
+                            backend, selection, cached, as_primary, tab_idx, tx, ctx2,
+                        );
+                    });
+                    self.status = "Loading dose selection…".to_owned();
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
                         ScopeRequest, parse_tag_string, run_extraction,

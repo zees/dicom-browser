@@ -71,6 +71,21 @@ pub struct DoseColorStop {
 }
 
 // ---------------------------------------------------------------------------
+// Decoded dose grid
+// ---------------------------------------------------------------------------
+
+/// A decoded RT Dose pixel grid plus the spatial metadata needed to place or
+/// sum it. Cached per MPR tab so re-selecting doses never re-downloads.
+#[derive(Clone)]
+pub struct DecodedDose {
+    pub volume: Arc<ImageVolume>,
+    /// ImageOrientationPatient: `[row_x, row_y, row_z, col_x, col_y, col_z]`.
+    pub iop: [f32; 6],
+    /// Maximum dose value in the grid (Gy).
+    pub max_gy: f32,
+}
+
+// ---------------------------------------------------------------------------
 // Overlay layer
 // ---------------------------------------------------------------------------
 

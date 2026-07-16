@@ -437,6 +437,37 @@ impl DicomBrowserApp {
                     }
                     self.status = "Dose overlay ready".to_owned();
                 }
+                TaskResult::DoseSelectionReady {
+                    tab_idx,
+                    overlay,
+                    decoded,
+                    shown_indices,
+                    label,
+                } => {
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
+                    {
+                        for (sop_uid, grid) in decoded {
+                            viewer.dose_grid_cache.insert(sop_uid, grid);
+                        }
+                        // Overlay mode replaces the dose wash in place; primary
+                        // mode delivered the volume via `MprVolumeReady`.
+                        if let Some(overlay) = overlay {
+                            viewer.set_dose_overlay(*overlay);
+                        }
+                        if let Some(sel) = viewer.rt_dose_selection.as_mut() {
+                            for (i, flag) in sel.shown.iter_mut().enumerate() {
+                                *flag = shown_indices.contains(&i);
+                            }
+                            sel.staged = sel.shown.clone();
+                            sel.loading = false;
+                        }
+                        if !label.is_empty() {
+                            tab.label = label;
+                        }
+                    }
+                    self.status = "Dose selection applied".to_owned();
+                }
                 TaskResult::RtTabLabel { tab_idx, label } => {
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
                         && !label.is_empty()

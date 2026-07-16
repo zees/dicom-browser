@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::app::TempDirGuard;
 use crate::backend::references::RefsLoadState;
 use crate::backend::{self, LoadState};
-use crate::model::{RtBundlePhase, RtBundleState};
+use crate::model::{RtBundlePhase, RtBundleState, RtDoseInfo};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::create_zip_tab::{CreateZipTab, ZipMsg};
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
@@ -12,7 +12,7 @@ use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
-use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
+use super::dose_worker::load_dose_selection;
 use super::kos_worker::load_kos_into_mpr;
 use super::reg_worker::load_registration;
 use super::rtstruct_worker::load_rtstruct_into_mpr;
@@ -483,6 +483,7 @@ impl DicomBrowserApp {
                     series_uid,
                     sop_uid,
                     sop_class_uid,
+                    initial_dose_sop_uids,
                     rtplan_study_uid,
                     rtplan_series_uid,
                     rtplan_sop_uid,
@@ -496,163 +497,170 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    match (
-                        rtstruct_study_uid,
-                        rtstruct_series_uid,
-                        rtstruct_sop_uid,
-                        rtstruct_sop_class_uid,
-                    ) {
-                        (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) => {
-                            // Build loaded instance list before moving the UIDs into closures.
-                            let mut instances = vec![
-                                LoadedInstanceRef {
-                                    label: "RTSTRUCT".to_owned(),
-                                    modality: "RTSTRUCT".to_owned(),
-                                    study_uid: ss_study.clone(),
-                                    series_uid: ss_series.clone(),
-                                    sop_uid: ss_sop.clone(),
-                                    sop_class_uid: ss_cls.clone(),
-                                },
-                                LoadedInstanceRef {
-                                    label: "RTDOSE".to_owned(),
-                                    modality: "RTDOSE".to_owned(),
-                                    study_uid: study_uid.clone(),
-                                    series_uid: series_uid.clone(),
-                                    sop_uid: sop_uid.clone(),
-                                    sop_class_uid: sop_class_uid.clone(),
-                                },
-                            ];
-                            if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
-                                rtplan_study_uid.as_ref(),
-                                rtplan_series_uid.as_ref(),
-                                rtplan_sop_uid.as_ref(),
-                                rtplan_sop_class_uid.as_ref(),
-                            ) {
-                                instances.push(LoadedInstanceRef {
-                                    label: "RTPLAN".to_owned(),
-                                    modality: "RTPLAN".to_owned(),
-                                    study_uid: ps.clone(),
-                                    series_uid: pr.clone(),
-                                    sop_uid: pp.clone(),
-                                    sop_class_uid: pc.clone(),
-                                });
-                            }
 
-                            // Capture UIDs for bundle lookup before moves.
-                            let dose_sop_for_lookup = sop_uid.clone();
-                            let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
-
-                            // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT images.
-                            let tab_idx = self
-                                .open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
-                            // Thread 2: dose overlay — starts in parallel with thread 1.
-                            let tx = self.task_tx.clone();
-                            let ctx = ui.ctx().clone();
-                            let backend = Arc::clone(self.backend.as_ref().unwrap());
-                            std::thread::spawn(move || {
-                                load_dose_overlay(
-                                    backend,
-                                    study_uid,
-                                    series_uid,
-                                    sop_uid,
-                                    sop_class_uid,
-                                    tab_idx,
-                                    tx,
-                                    ctx,
-                                );
-                            });
-                            if let (
-                                Some(plan_study),
-                                Some(plan_series),
-                                Some(plan_sop),
-                                Some(plan_cls),
-                            ) = (
-                                rtplan_study_uid,
-                                rtplan_series_uid,
-                                rtplan_sop_uid,
-                                rtplan_sop_class_uid,
-                            ) {
-                                self.spawn_rtplan_load(
-                                    ui,
-                                    plan_study,
-                                    plan_series,
-                                    plan_sop,
-                                    plan_cls,
-                                    tab_idx,
-                                );
-                            }
-                            self.set_loaded_instances(tab_idx, instances);
-                            self.set_rt_bundle_display_info(
-                                tab_idx,
-                                plan_sop_for_lookup.as_deref(),
-                                Some(&dose_sop_for_lookup),
-                                None,
-                            );
-                        }
-                        _ => {
-                            // Dose-only bundle: load dose as the primary MPR volume.
-                            let mut instances = vec![LoadedInstanceRef {
-                                label: "RTDOSE".to_owned(),
-                                modality: "RTDOSE".to_owned(),
+                    // Resolve the owning bundle's full dose list — it feeds the
+                    // dose selection UI and the initial load. When the bundle
+                    // is not found (should not happen — the action originates
+                    // from the bundle panel), fall back to the anchor dose.
+                    let bundle_doses: Vec<RtDoseInfo> = self
+                        .rt_bundle_state
+                        .as_ref()
+                        .and_then(|st| {
+                            st.bundles
+                                .iter()
+                                .find(|b| b.doses.iter().any(|d| d.sop_uid == sop_uid))
+                        })
+                        .map(|b| b.doses.clone())
+                        .unwrap_or_else(|| {
+                            vec![RtDoseInfo {
+                                sop_uid: sop_uid.clone(),
                                 study_uid: study_uid.clone(),
                                 series_uid: series_uid.clone(),
-                                sop_uid: sop_uid.clone(),
                                 sop_class_uid: sop_class_uid.clone(),
-                            }];
-                            if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
-                                rtplan_study_uid.as_ref(),
-                                rtplan_series_uid.as_ref(),
-                                rtplan_sop_uid.as_ref(),
-                                rtplan_sop_class_uid.as_ref(),
-                            ) {
-                                instances.push(LoadedInstanceRef {
-                                    label: "RTPLAN".to_owned(),
-                                    modality: "RTPLAN".to_owned(),
-                                    study_uid: ps.clone(),
-                                    series_uid: pr.clone(),
-                                    sop_uid: pp.clone(),
-                                    sop_class_uid: pc.clone(),
-                                });
-                            }
-                            let dose_sop_for_lookup = sop_uid.clone();
-                            let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
+                                dose_comment: String::new(),
+                                dose_type: String::new(),
+                                dose_summation_type: String::new(),
+                                referenced_plan_uid: None,
+                                referenced_rtstruct_uid: None,
+                                referenced_beam_number: None,
+                                frame_of_reference_uid: String::new(),
+                                extent_mm: None,
+                            }]
+                        });
+                    // Indices + infos of the doses to load initially. Empty =
+                    // ambiguous topology; nothing loads and the dialog opens.
+                    let initial_selection: Vec<(usize, RtDoseInfo)> = bundle_doses
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| {
+                            initial_dose_sop_uids.contains(&d.sop_uid)
+                                || (initial_dose_sop_uids.is_empty()
+                                    && bundle_doses.len() == 1
+                                    && d.sop_uid == sop_uid)
+                        })
+                        .map(|(i, d)| (i, d.clone()))
+                        .collect();
 
-                            let tab_idx = self.open_dose_viewer(
-                                ui,
-                                pi,
-                                study_uid,
-                                series_uid,
-                                sop_uid,
-                                sop_class_uid,
-                            );
-                            if let (
-                                Some(plan_study),
-                                Some(plan_series),
-                                Some(plan_sop),
-                                Some(plan_cls),
-                            ) = (
-                                rtplan_study_uid,
-                                rtplan_series_uid,
-                                rtplan_sop_uid,
-                                rtplan_sop_class_uid,
-                            ) {
-                                self.spawn_rtplan_load(
-                                    ui,
-                                    plan_study,
-                                    plan_series,
-                                    plan_sop,
-                                    plan_cls,
-                                    tab_idx,
-                                );
-                            }
-                            self.set_loaded_instances(tab_idx, instances);
-                            self.set_rt_bundle_display_info(
+                    let has_rtstruct = matches!(
+                        (
+                            &rtstruct_study_uid,
+                            &rtstruct_series_uid,
+                            &rtstruct_sop_uid,
+                            &rtstruct_sop_class_uid,
+                        ),
+                        (Some(_), Some(_), Some(_), Some(_))
+                    );
+
+                    // Loaded-instances sidebar list (anchor dose + optional
+                    // RTSTRUCT / RTPLAN), built before the UIDs are moved.
+                    let mut instances = Vec::new();
+                    if has_rtstruct {
+                        instances.push(LoadedInstanceRef {
+                            label: "RTSTRUCT".to_owned(),
+                            modality: "RTSTRUCT".to_owned(),
+                            study_uid: rtstruct_study_uid.clone().unwrap(),
+                            series_uid: rtstruct_series_uid.clone().unwrap(),
+                            sop_uid: rtstruct_sop_uid.clone().unwrap(),
+                            sop_class_uid: rtstruct_sop_class_uid.clone().unwrap(),
+                        });
+                    }
+                    instances.push(LoadedInstanceRef {
+                        label: "RTDOSE".to_owned(),
+                        modality: "RTDOSE".to_owned(),
+                        study_uid: study_uid.clone(),
+                        series_uid: series_uid.clone(),
+                        sop_uid: sop_uid.clone(),
+                        sop_class_uid: sop_class_uid.clone(),
+                    });
+                    if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
+                        rtplan_study_uid.as_ref(),
+                        rtplan_series_uid.as_ref(),
+                        rtplan_sop_uid.as_ref(),
+                        rtplan_sop_class_uid.as_ref(),
+                    ) {
+                        instances.push(LoadedInstanceRef {
+                            label: "RTPLAN".to_owned(),
+                            modality: "RTPLAN".to_owned(),
+                            study_uid: ps.clone(),
+                            series_uid: pr.clone(),
+                            sop_uid: pp.clone(),
+                            sop_class_uid: pc.clone(),
+                        });
+                    }
+
+                    // Capture UIDs for bundle lookup before moves.
+                    let dose_sop_for_lookup = sop_uid.clone();
+                    let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
+                    let as_primary = !has_rtstruct;
+
+                    let tab_idx = if has_rtstruct {
+                        // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT.
+                        self.open_rtstruct_viewer(
+                            ui,
+                            pi,
+                            rtstruct_study_uid.unwrap(),
+                            rtstruct_series_uid.unwrap(),
+                            rtstruct_sop_uid.unwrap(),
+                            rtstruct_sop_class_uid.unwrap(),
+                        )
+                    } else {
+                        // Dose-only bundle: the dose becomes the primary volume.
+                        self.open_dose_viewer(pi, sop_uid.clone(), !initial_selection.is_empty())
+                    };
+
+                    // Thread 2: the initial dose set — in parallel with the
+                    // RTSTRUCT/CT thread. Nothing to spawn when the topology is
+                    // ambiguous; the selection dialog opens instead.
+                    if !initial_selection.is_empty() {
+                        let tx = self.task_tx.clone();
+                        let ctx = ui.ctx().clone();
+                        let backend = Arc::clone(self.backend.as_ref().unwrap());
+                        let selection = initial_selection;
+                        std::thread::spawn(move || {
+                            load_dose_selection(
+                                backend,
+                                selection,
+                                std::collections::HashMap::new(),
+                                as_primary,
                                 tab_idx,
-                                plan_sop_for_lookup.as_deref(),
-                                Some(&dose_sop_for_lookup),
-                                None,
+                                tx,
+                                ctx,
                             );
-                        }
+                        });
+                    }
+
+                    if let (Some(plan_study), Some(plan_series), Some(plan_sop), Some(plan_cls)) = (
+                        rtplan_study_uid,
+                        rtplan_series_uid,
+                        rtplan_sop_uid,
+                        rtplan_sop_class_uid,
+                    ) {
+                        self.spawn_rtplan_load(
+                            ui,
+                            plan_study,
+                            plan_series,
+                            plan_sop,
+                            plan_cls,
+                            tab_idx,
+                        );
+                    }
+                    self.set_loaded_instances(tab_idx, instances);
+                    self.set_rt_bundle_display_info(
+                        tab_idx,
+                        plan_sop_for_lookup.as_deref(),
+                        Some(&dose_sop_for_lookup),
+                        None,
+                    );
+                    // Install the dose list for the selection UI (no-op when
+                    // the bundle has fewer than two doses).
+                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
+                    {
+                        viewer.init_dose_selection(
+                            bundle_doses,
+                            &initial_dose_sop_uids,
+                            as_primary,
+                        );
                     }
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
@@ -1661,17 +1669,10 @@ impl DicomBrowserApp {
         tab_idx
     }
 
-    /// Open an RTDOSE-only MPR viewer tab (no RTSTRUCT in bundle).
-    /// The dose volume is loaded as the primary MPR volume.
-    fn open_dose_viewer(
-        &mut self,
-        ui: &mut egui::Ui,
-        pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
-    ) -> usize {
+    /// Open an RTDOSE-only MPR viewer tab (no RTSTRUCT in bundle). The caller
+    /// spawns the dose load (`load_dose_selection`); `loading` is false when
+    /// nothing is loaded yet because the dose choice is ambiguous.
+    fn open_dose_viewer(&mut self, pi: usize, sop_uid: String, loading: bool) -> usize {
         let tab_series_uid = format!("RTDOSE:{sop_uid}");
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
@@ -1691,7 +1692,7 @@ impl DicomBrowserApp {
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
                 viewer: Box::new(viewer),
-                loading: true,
+                loading,
                 total_frames: 0,
                 retrieved_instances: 0,
                 total_instances: 0,
@@ -1701,22 +1702,6 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
-
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
-        std::thread::spawn(move || {
-            load_dose_as_primary(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_idx,
-                tx,
-                ctx,
-            );
-        });
 
         tab_idx
     }

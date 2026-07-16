@@ -39,6 +39,9 @@ pub(super) enum TabAction {
     OpenInstanceByUid(LoadedInstanceRef),
     ViewMlcLeaves(usize),
     ViewDoseReferences(usize),
+    /// Apply a new RT Dose selection (indices into the viewer's
+    /// `RtDoseSelection::available`) for the MPR tab at `tab_idx`.
+    ApplyRtDoseSelection { tab_idx: usize, indices: Vec<usize> },
 }
 
 pub(super) fn show_instance_tabs(
@@ -237,6 +240,16 @@ fn show_active_tab_content(
                     viewer.show(ui);
                     if let Some(inst) = viewer.pending_open_instance.take() {
                         actions.push(TabAction::OpenInstanceByUid(inst));
+                    }
+                    if let Some(indices) = viewer
+                        .rt_dose_selection
+                        .as_mut()
+                        .and_then(|s| s.pending_apply.take())
+                    {
+                        actions.push(TabAction::ApplyRtDoseSelection {
+                            tab_idx: active,
+                            indices,
+                        });
                     }
                 }
             }

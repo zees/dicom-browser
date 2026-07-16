@@ -4,7 +4,8 @@ use crate::backend::delete::DeleteTarget;
 use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
-    DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, Structure3D,
+    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan,
+    Structure3D,
 };
 use crate::ui::{
     attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab, delete_tab::DeleteTab,
@@ -163,6 +164,19 @@ pub(super) enum TaskResult {
         overlay: Box<OverlayLayer>,
         /// DoseComment (3004,0006); empty when absent.
         dose_comment: String,
+    },
+    /// A (re-)selected set of RT Doses decoded, combined, and ready to display.
+    DoseSelectionReady {
+        tab_idx: usize,
+        /// The combined dose as an overlay; `None` in dose-only (primary) mode,
+        /// where the volume is delivered via `MprVolumeReady` instead.
+        overlay: Option<Box<OverlayLayer>>,
+        /// Freshly decoded grids (sop_uid → grid) for the viewer's dose cache.
+        decoded: Vec<(String, DecodedDose)>,
+        /// Indices into the viewer's `RtDoseSelection::available` now shown.
+        shown_indices: Vec<usize>,
+        /// Tab / status label: dose comment or "Sum of N doses"; may be empty.
+        label: String,
     },
     /// Tab label update for viewers that have no dedicated ready-result
     /// (e.g. dose-only primary volumes).
