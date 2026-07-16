@@ -58,6 +58,10 @@ impl DicomBrowserApp {
         self.reference_backend = None;
         self.delete_backend = None;
         self.instance_refs.clear();
+        // Search marks are positional indices into the patient tree; they are
+        // meaningless (and misleading) once the archive changes.
+        self.search = super::search::SearchUiState::default();
+        self.search_marks.clear();
         // Capture the connection (for a possible availability probe) and its
         // "Query on Connect" preference before the value is moved into the backend.
         let connection_for_probe = resolved.connection.clone();
