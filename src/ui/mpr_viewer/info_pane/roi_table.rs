@@ -1,9 +1,10 @@
 use egui::{RichText, Sense, Ui, Vec2};
 
 use super::super::MprViewer;
+use super::super::geometry::patient_to_voxel_unclamped;
 use super::super::types::PaneDirtyFlags;
 use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::model::Structure3D;
+use crate::model::{Structure3D, StructureGeometry};
 
 /// Structures bucketed by their source of origin, in first-seen order.
 /// `indices` are the *stored* indices into `viewer.structures` and all
@@ -141,6 +142,84 @@ fn apply_row_changes(
     }
 }
 
+/// Bounding-box centre of a structure's geometry, in MPR-local mm.
+fn structure_center_mm(s: &Structure3D) -> Option<[f32; 3]> {
+    match &s.geometry {
+        StructureGeometry::Contours(cg) => {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for contour in &cg.contours {
+                for p in contour {
+                    for a in 0..3 {
+                        min[a] = min[a].min(p[a]);
+                        max[a] = max[a].max(p[a]);
+                    }
+                }
+            }
+            (min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite())).then(|| {
+                [
+                    (min[0] + max[0]) * 0.5,
+                    (min[1] + max[1]) * 0.5,
+                    (min[2] + max[2]) * 0.5,
+                ]
+            })
+        }
+        StructureGeometry::VoxelMask(mask) => {
+            let (nz, ny, nx) = mask.dims;
+            let (dz, dy, dx) = mask.spacing;
+            let mut min = [usize::MAX; 3];
+            let mut max = [0usize; 3];
+            let mut any = false;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        if mask.at(z, y, x) {
+                            any = true;
+                            for (a, idx) in [x, y, z].into_iter().enumerate() {
+                                min[a] = min[a].min(idx);
+                                max[a] = max[a].max(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            any.then(|| {
+                [
+                    mask.origin_mm[0] + (min[0] + max[0]) as f32 * 0.5 * dx,
+                    mask.origin_mm[1] + (min[1] + max[1]) as f32 * 0.5 * dy,
+                    mask.origin_mm[2] + (min[2] + max[2]) as f32 * 0.5 * dz,
+                ]
+            })
+        }
+    }
+}
+
+/// Move the 3-D cursor to the centre of structure `i` so every viewport shows
+/// it — the double-click action on an ROI name in the table.
+fn center_cursor_on_structure(
+    viewer: &mut MprViewer,
+    i: usize,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    dirty: &mut PaneDirtyFlags,
+) {
+    let Some((nz, ny, nx)) = vol_dims else {
+        return;
+    };
+    let Some(center) = viewer.structures.get(i).and_then(structure_center_mm) else {
+        return;
+    };
+    // Structure geometry is already MPR-local, so map with a zero origin.
+    if let Some((vx, vy, vz)) =
+        patient_to_voxel_unclamped(viewer.iop_or_identity(), [0.0; 3], spacing, center)
+    {
+        viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+        viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+        viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+        dirty.mark_all();
+    }
+}
+
 /// One collapsible per-ROI row of the compact (sidebar) table. `i` is the
 /// stored structure index — also the collapse-state salt, kept
 /// group-independent so the state survives regrouping.
@@ -150,6 +229,7 @@ fn compact_roi_row(
     snap: &RowSnapshot,
     vis_changes: &mut [Option<bool>],
     dvh_changes: &mut [Option<bool>],
+    jump: &mut Option<usize>,
 ) {
     let vol_text = match snap.volume_mm3 {
         Some(v) => format!("{:.1} cm³", v / 1000.0),
@@ -169,7 +249,16 @@ fn compact_roi_row(
             }
             let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
             ui.painter().rect_filled(rect, 2.0, snap.color);
-            ui.label(RichText::new(&snap.name).small().color(TEXT_PRIMARY));
+            if ui
+                .add(
+                    egui::Label::new(RichText::new(&snap.name).small().color(TEXT_PRIMARY))
+                        .sense(Sense::click()),
+                )
+                .on_hover_text("Double-click to center this ROI in the viewports")
+                .double_clicked()
+            {
+                *jump = Some(i);
+            }
             if !snap.interpreted_type.is_empty() {
                 ui.label(
                     RichText::new(&snap.interpreted_type)
@@ -192,6 +281,8 @@ fn compact_roi_row(
 pub(super) fn render_roi_table_compact(
     viewer: &mut MprViewer,
     ui: &mut Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.structures.is_empty() {
@@ -216,11 +307,12 @@ pub(super) fn render_roi_table_compact(
     let n = snapshots.len();
     let mut vis_changes: Vec<Option<bool>> = vec![None; n];
     let mut dvh_changes: Vec<Option<bool>> = vec![None; n];
+    let mut jump: Option<usize> = None;
 
     if groups.len() <= 1 {
         // Single source: flat list, unchanged from the ungrouped behaviour.
         for (i, snap) in snapshots.iter().enumerate() {
-            compact_roi_row(ui, i, snap, &mut vis_changes, &mut dvh_changes);
+            compact_roi_row(ui, i, snap, &mut vis_changes, &mut dvh_changes, &mut jump);
         }
     } else {
         // Multiple sources: one collapsed top-level entry per source, headed by
@@ -233,13 +325,23 @@ pub(super) fn render_roi_table_compact(
                 })
                 .body(|ui| {
                     for &i in &group.indices {
-                        compact_roi_row(ui, i, &snapshots[i], &mut vis_changes, &mut dvh_changes);
+                        compact_roi_row(
+                            ui,
+                            i,
+                            &snapshots[i],
+                            &mut vis_changes,
+                            &mut dvh_changes,
+                            &mut jump,
+                        );
                     }
                 });
         }
     }
 
     apply_row_changes(viewer, vis_changes, dvh_changes, dirty);
+    if let Some(i) = jump {
+        center_cursor_on_structure(viewer, i, vol_dims, spacing, dirty);
+    }
 }
 
 /// The grid rows of the full ROI table for the given stored indices, including
@@ -251,6 +353,7 @@ fn grid_roi_rows(
     snapshots: &[RowSnapshot],
     vis_changes: &mut [Option<bool>],
     dvh_changes: &mut [Option<bool>],
+    jump: &mut Option<usize>,
 ) {
     egui::Grid::new(id_salt)
         .num_columns(6)
@@ -284,7 +387,16 @@ fn grid_roi_rows(
                     dvh_changes[i] = Some(dvh);
                 }
 
-                ui.label(RichText::new(&snap.name).small().color(TEXT_PRIMARY));
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new(&snap.name).small().color(TEXT_PRIMARY))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_text("Double-click to center this ROI in the viewports")
+                    .double_clicked()
+                {
+                    *jump = Some(i);
+                }
 
                 let mut type_text = if snap.interpreted_type.is_empty() {
                     "(n/a)".to_owned()
@@ -310,8 +422,8 @@ fn grid_roi_rows(
 pub(super) fn render_roi_table(
     viewer: &mut MprViewer,
     ui: &mut Ui,
-    _vol_dims: Option<(usize, usize, usize)>,
-    _spacing: (f32, f32, f32),
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.structures.is_empty() {
@@ -336,6 +448,7 @@ pub(super) fn render_roi_table(
     let n = snapshots.len();
     let mut vis_changes: Vec<Option<bool>> = vec![None; n];
     let mut dvh_changes: Vec<Option<bool>> = vec![None; n];
+    let mut jump: Option<usize> = None;
 
     if groups.len() <= 1 {
         // Single source: flat table, unchanged from the ungrouped behaviour.
@@ -347,6 +460,7 @@ pub(super) fn render_roi_table(
             &snapshots,
             &mut vis_changes,
             &mut dvh_changes,
+            &mut jump,
         );
     } else {
         // Multiple sources: one collapsed top-level entry per source, headed by
@@ -365,12 +479,16 @@ pub(super) fn render_roi_table(
                         &snapshots,
                         &mut vis_changes,
                         &mut dvh_changes,
+                        &mut jump,
                     );
                 });
         }
     }
 
     apply_row_changes(viewer, vis_changes, dvh_changes, dirty);
+    if let Some(i) = jump {
+        center_cursor_on_structure(viewer, i, vol_dims, spacing, dirty);
+    }
 
     ui.add_space(8.0);
     if let Some((done, total)) = viewer.structure_build_progress {
