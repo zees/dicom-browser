@@ -144,24 +144,30 @@ impl DicomBrowserApp {
                     let loaded = self.patients[pi].studies[si].series.len();
                     self.status = format!("Loading series... ({loaded})");
                 }
-                TaskResult::SeriesStreamDone { pi, si, result } => match result {
-                    Ok(()) => {
-                        let n = self.patients[pi].studies[si].series.len();
-                        self.patients[pi].studies[si].load_state =
-                            crate::backend::LoadState::Loaded;
-                        self.status = format!("Loaded {n} series");
-                        self.try_progress_pending_navigation(ui.ctx());
-                    }
-                    Err(e) => {
-                        self.patients[pi].studies[si].load_state =
-                            crate::backend::LoadState::Error(e.to_string());
-                        let msg = e.to_string();
-                        if !self.try_open_tls_prompt_for_current_error(&msg) {
-                            self.status = format!("Error loading series: {e}");
+                TaskResult::SeriesStreamDone { pi, si, result } => {
+                    match result {
+                        Ok(()) => {
+                            let n = self.patients[pi].studies[si].series.len();
+                            self.patients[pi].studies[si].load_state =
+                                crate::backend::LoadState::Loaded;
+                            self.status = format!("Loaded {n} series");
+                            self.try_progress_pending_navigation(ui.ctx());
                         }
-                        self.pending_navigation = None;
+                        Err(e) => {
+                            self.patients[pi].studies[si].load_state =
+                                crate::backend::LoadState::Error(e.to_string());
+                            let msg = e.to_string();
+                            if !self.try_open_tls_prompt_for_current_error(&msg) {
+                                self.status = format!("Error loading series: {e}");
+                            }
+                            self.pending_navigation = None;
+                        }
                     }
-                },
+                    // A running search may have requested this series list
+                    // (study was unexpanded when the search started); let it
+                    // continue with the study's instance queries.
+                    self.on_search_series_loaded(pi, si, ui.ctx());
+                }
                 TaskResult::InstancesLoaded {
                     pi,
                     si,
@@ -185,7 +191,7 @@ impl DicomBrowserApp {
                                 && self.search.running
                             {
                                 self.search.pending = self.search.pending.saturating_sub(1);
-                                if self.search.pending == 0 {
+                                if self.search.pending == 0 && self.search.pending_series == 0 {
                                     self.search.running = false;
                                     self.finalize_search();
                                     if let Some(queued_text) = self.search.queued.take() {
@@ -200,7 +206,8 @@ impl DicomBrowserApp {
                                 // C-FIND error during search — decrement pending and continue
                                 if generation == self.search.generation && self.search.running {
                                     self.search.pending = self.search.pending.saturating_sub(1);
-                                    if self.search.pending == 0 {
+                                    if self.search.pending == 0 && self.search.pending_series == 0
+                                    {
                                         self.search.running = false;
                                         self.finalize_search();
                                         if let Some(queued_text) = self.search.queued.take() {

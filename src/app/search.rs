@@ -22,6 +22,9 @@ pub(super) struct SearchUiState {
     pub(super) generation: u64,
     /// Number of pending C-FIND queries.
     pub(super) pending: usize,
+    /// Number of pending series-list loads (studies whose series had not been
+    /// queried yet when the search started).
+    pub(super) pending_series: usize,
     /// Total C-FIND queries launched for the current search (for progress display).
     pub(super) total: usize,
     /// Text queued for the next search (if a search is triggered while one is running).
@@ -50,6 +53,7 @@ impl DicomBrowserApp {
         self.search.running = true;
         self.search.generation += 1;
         self.search.pending = 0;
+        self.search.pending_series = 0;
         self.search.total = 0;
         self.search_marks.clear();
 
@@ -83,15 +87,26 @@ impl DicomBrowserApp {
                 None => (0..self.patients[pi].studies.len()).collect(),
             };
             for si in si_range {
-                let study = &self.patients[pi].studies[si];
-                // Skip studies whose series list hasn't been loaded yet.
-                if study.load_state != LoadState::Loaded {
-                    continue;
-                }
-                for ri in 0..study.series.len() {
-                    let state = &self.patients[pi].studies[si].series[ri].load_state;
-                    if *state != LoadState::Loaded && *state != LoadState::Loading {
-                        needs_load.push((si, ri));
+                match self.patients[pi].studies[si].load_state {
+                    LoadState::Loaded => {
+                        let study = &self.patients[pi].studies[si];
+                        for ri in 0..study.series.len() {
+                            let state = &study.series[ri].load_state;
+                            if *state != LoadState::Loaded && *state != LoadState::Loading {
+                                needs_load.push((si, ri));
+                            }
+                        }
+                    }
+                    // A tree expansion is already streaming this study's series;
+                    // its completion cannot be attributed to this search, so it
+                    // stays out of scope (matching prior behavior).
+                    LoadState::Loading => {}
+                    // Series list not queried yet (the normal state for studies
+                    // the user never expanded): load it as part of the search.
+                    // The instance-level queries follow in
+                    // `on_search_series_loaded` once the list arrives.
+                    LoadState::NotLoaded | LoadState::Error(_) => {
+                        self.spawn_search_series_load(pi, si, ctx);
                     }
                 }
             }
@@ -101,32 +116,103 @@ impl DicomBrowserApp {
         self.search.total = needs_load.len();
 
         for (si, ri) in needs_load {
-            self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
-            let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
-            let series_uid = self.patients[pi].studies[si].series[ri]
-                .series_instance_uid
-                .clone();
-            let modality = self.patients[pi].studies[si].series[ri].modality.clone();
-            let tx = self.task_tx.clone();
-            let ctx_clone = ctx.clone();
-            let backend = Arc::clone(self.backend.as_ref().unwrap());
-            std::thread::spawn(move || {
-                let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded {
-                    pi,
-                    si,
-                    ri,
-                    search_gen: Some(generation),
-                    result,
-                });
-                ctx_clone.request_repaint();
-            });
+            self.spawn_search_instance_query(pi, si, ri, generation, ctx);
         }
 
-        if self.search.pending == 0 {
+        if self.search.pending == 0 && self.search.pending_series == 0 {
             // Everything was already loaded — finalize synchronously.
             self.search.running = false;
             self.finalize_search();
+        }
+    }
+
+    /// Query the series list of a study on a background thread, reusing the
+    /// tree-expansion streaming messages so the tree fills in as a side effect.
+    fn spawn_search_series_load(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
+        self.search.pending_series += 1;
+        self.patients[pi].studies[si].load_state = LoadState::Loading;
+        self.patients[pi].studies[si].series.clear();
+        self.tree_state.series_open[pi][si].clear();
+        let uid = self.patients[pi].studies[si].study_instance_uid.clone();
+        let tx = self.task_tx.clone();
+        let ctx_clone = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let tx_item = tx.clone();
+            let ctx_item = ctx_clone.clone();
+            let result = backend.query_series_stream(&uid, &mut |series| {
+                let _ = tx_item.send(TaskResult::SeriesStreamItem { pi, si, series });
+                ctx_item.request_repaint();
+            });
+            let _ = tx.send(TaskResult::SeriesStreamDone { pi, si, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn spawn_search_instance_query(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        generation: u64,
+        ctx: &egui::Context,
+    ) {
+        self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
+        let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
+        let series_uid = self.patients[pi].studies[si].series[ri]
+            .series_instance_uid
+            .clone();
+        let modality = self.patients[pi].studies[si].series[ri].modality.clone();
+        let tx = self.task_tx.clone();
+        let ctx_clone = ctx.clone();
+        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let result = backend.query_instances(&study_uid, &series_uid, &modality);
+            let _ = tx.send(TaskResult::InstancesLoaded {
+                pi,
+                si,
+                ri,
+                search_gen: Some(generation),
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    /// Continuation of a running search after one of its series-list loads
+    /// finished (`SeriesStreamDone` arrived for a study the search requested):
+    /// query the study's instances, and finalize when this was the last
+    /// outstanding load.
+    pub(super) fn on_search_series_loaded(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
+        if !self.search.running || self.search.pending_series == 0 {
+            return;
+        }
+        if pi != self.search.scope_pi || self.search.scope_si.is_some_and(|s| s != si) {
+            return;
+        }
+        self.search.pending_series -= 1;
+
+        let generation = self.search.generation;
+        let mut needs_load: Vec<usize> = Vec::new();
+        for ri in 0..self.patients[pi].studies[si].series.len() {
+            let state = &self.patients[pi].studies[si].series[ri].load_state;
+            if *state != LoadState::Loaded && *state != LoadState::Loading {
+                needs_load.push(ri);
+            }
+        }
+        self.search.pending += needs_load.len();
+        self.search.total += needs_load.len();
+        for ri in needs_load {
+            self.spawn_search_instance_query(pi, si, ri, generation, ctx);
+        }
+
+        if self.search.pending == 0 && self.search.pending_series == 0 {
+            self.search.running = false;
+            self.finalize_search();
+            if let Some(queued_text) = self.search.queued.take() {
+                self.search.text = queued_text;
+                self.start_search_queries(ctx);
+            }
         }
     }
 
