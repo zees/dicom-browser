@@ -112,6 +112,7 @@ const RETRY_DELAYS_MS: &[u64] = &[
 
 struct InstResult {
     number: String,
+    modality: String,
     error: Option<String>,
 }
 
@@ -223,6 +224,7 @@ fn run_shard(
                 reported += 1;
                 let _ = res_tx.send(InstResult {
                     number: o.number,
+                    modality: shard.modality.clone(),
                     error: o.error,
                 });
             },
@@ -239,6 +241,7 @@ fn run_shard(
                 for si in shard.instances.iter().skip(reported) {
                     let _ = res_tx.send(InstResult {
                         number: si.instance_number.clone(),
+                        modality: shard.modality.clone(),
                         error: Some(format!("store: {e}")),
                     });
                 }
@@ -255,6 +258,7 @@ fn run_shard(
     for si in &shard.instances {
         let _ = res_tx.send(InstResult {
             number: si.instance_number.clone(),
+            modality: shard.modality.clone(),
             error: Some(error.clone()),
         });
     }
@@ -374,6 +378,7 @@ fn build_shards(
                         .collect();
                     shards.extend(chunk_into_shards(
                         &series.series_label,
+                        &series.modality,
                         None,
                         items,
                         chunk_size,
@@ -417,6 +422,7 @@ fn build_shards(
                 for (ts, items) in ts_groups {
                     shards.extend(chunk_into_shards(
                         &series.series_label,
+                        &series.modality,
                         Some(&ts),
                         items,
                         chunk_size,
@@ -536,6 +542,7 @@ fn run_direct_send(
             }
             let _ = tx.send(TransMoveUpdate::InstanceDone {
                 number: res.number,
+                modality: res.modality,
                 done_in_series: done_in_phase,
                 total_in_series: phase_total,
                 is_error,
@@ -825,6 +832,7 @@ fn series_to_spec(s: Series) -> TransMoveSeries {
     TransMoveSeries {
         series_uid: s.series_instance_uid,
         series_label: label,
+        modality: s.modality,
         instances: Vec::new(),
     }
 }
@@ -920,6 +928,7 @@ mod tests {
 
         let series = |label: &str, sop_class: &str, count: usize| LocalTransMoveSeries {
             series_label: label.to_owned(),
+            modality: label.to_owned(),
             instances: (1..=count)
                 .map(|n| LocalTransMoveInstance {
                     path: write_object(&src_dir, sop_class, n),

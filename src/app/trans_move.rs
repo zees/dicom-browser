@@ -46,6 +46,7 @@ impl DicomBrowserApp {
                             "[{}] {} – {}",
                             series.modality, series.series_number, series.series_description
                         ),
+                        modality: series.modality.clone(),
                         instances: vec![TransMoveInstance {
                             sop_uid: inst.sop_instance_uid.clone(),
                             sop_class_uid: inst.sop_class_uid.clone(),
@@ -75,6 +76,7 @@ impl DicomBrowserApp {
                             "[{}] {} – {}",
                             series.modality, series.series_number, series.series_description
                         ),
+                        modality: series.modality.clone(),
                         instances,
                     }],
                 }]
@@ -101,6 +103,7 @@ impl DicomBrowserApp {
                                 "[{}] {} – {}",
                                 s.modality, s.series_number, s.series_description
                             ),
+                            modality: s.modality.clone(),
                             instances,
                         }
                     })
@@ -134,6 +137,7 @@ impl DicomBrowserApp {
                                     "[{}] {} – {}",
                                     s.modality, s.series_number, s.series_description
                                 ),
+                                modality: s.modality.clone(),
                                 instances,
                             }
                         })
@@ -237,6 +241,7 @@ impl DicomBrowserApp {
             },
             TransMoveSource::LocalFiles(vec![LocalTransMoveSeries {
                 series_label,
+                modality,
                 instances: vec![LocalTransMoveInstance {
                     path: path.to_path_buf(),
                     instance_number,
