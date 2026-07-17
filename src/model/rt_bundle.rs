@@ -230,11 +230,7 @@ pub struct RtBundleState {
 mod tests {
     use super::*;
 
-    fn dose(
-        summation: &str,
-        for_uid: &str,
-        extent: Option<([f32; 3], [f32; 3])>,
-    ) -> RtDoseInfo {
+    fn dose(summation: &str, for_uid: &str, extent: Option<([f32; 3], [f32; 3])>) -> RtDoseInfo {
         RtDoseInfo {
             sop_uid: String::new(),
             study_uid: String::new(),
@@ -275,7 +271,10 @@ mod tests {
             "1.2.3",
             Some(([60.0, 0.0, 0.0], [110.0, 50.0, 50.0])),
         );
-        assert_eq!(classify_plan_doses(&[a, b]), PlanDoseTopology::DisjointTiles);
+        assert_eq!(
+            classify_plan_doses(&[a, b]),
+            PlanDoseTopology::DisjointTiles
+        );
     }
 
     #[test]
@@ -287,7 +286,10 @@ mod tests {
             Some(([50.0, 0.0, 0.0], [100.0, 50.0, 50.0])),
         );
         assert!(!extents_overlap(&a, &b));
-        assert_eq!(classify_plan_doses(&[a, b]), PlanDoseTopology::DisjointTiles);
+        assert_eq!(
+            classify_plan_doses(&[a, b]),
+            PlanDoseTopology::DisjointTiles
+        );
     }
 
     #[test]
@@ -332,9 +334,6 @@ mod tests {
         let a = dose("PLAN", "1.2.3", Some(([0.0, 0.0, 0.0], [50.0, 50.0, 50.0])));
         let b = dose("BEAM", "1.2.3", Some(([0.0, 0.0, 0.0], [50.0, 50.0, 50.0])));
         let c = dose("BEAM", "1.2.3", Some(([0.0, 0.0, 0.0], [50.0, 50.0, 50.0])));
-        assert_eq!(
-            classify_plan_doses(&[a, b, c]),
-            PlanDoseTopology::Single
-        );
+        assert_eq!(classify_plan_doses(&[a, b, c]), PlanDoseTopology::Single);
     }
 }

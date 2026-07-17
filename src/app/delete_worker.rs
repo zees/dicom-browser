@@ -15,6 +15,7 @@ use super::types::TaskResult;
 
 pub fn run_delete_worker(
     delete_backend: Arc<dyn DeleteCapable>,
+    browser_id: u64,
     request: ConfirmedDelete,
     tab_tx: Sender<DeleteMsg>,
     task_tx: Sender<TaskResult>,
@@ -35,13 +36,18 @@ pub fn run_delete_worker(
             let deleted = report.deleted.len();
             let failed = report.failed.len();
             let _ = tab_tx.send(DeleteMsg::Done { deleted, failed });
-            let _ = task_tx.send(TaskResult::DeleteDone { deleted, failed });
+            let _ = task_tx.send(TaskResult::DeleteDone {
+                browser_id,
+                deleted,
+                failed,
+            });
         }
         Err(e) => {
             let _ = tab_tx.send(DeleteMsg::Error(e.0.clone()));
             // Part of the set may have been removed before the failure; refresh
             // so the tree reflects whatever actually happened.
             let _ = task_tx.send(TaskResult::DeleteDone {
+                browser_id,
                 deleted: 0,
                 failed: request.checked.len(),
             });

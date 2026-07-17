@@ -112,6 +112,7 @@ fn do_load(
     // 5 – Report that parsing is done; primary series loading is now possible.
     let _ = tx.send(TaskResult::RegParsed {
         tab_idx,
+        backend: Arc::clone(&backend),
         primary_series_uid: primary_item.series_uid.clone(),
         primary_study_uid: primary_study_uid.clone(),
         reg_matrix,

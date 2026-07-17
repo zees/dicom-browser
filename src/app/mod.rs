@@ -1,12 +1,10 @@
-use log::{error, warn};
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver},
-};
+use log::warn;
+use std::sync::mpsc::{self, Receiver};
 
 use eframe::CreationContext;
 
 mod app_ui;
+mod browser_tab;
 mod create_zip_worker;
 mod delete_worker;
 mod diff;
@@ -38,24 +36,17 @@ mod zip_extract;
 
 pub(crate) use temp_dir::TempDirGuard;
 
-use crate::backend::delete::DeleteCapable;
-use crate::backend::references::{InstanceReferences, ReferenceQueryable};
-use crate::backend::{DicomBackend, Patient};
 use crate::config::{AppSettings, Config};
 use crate::model::{RawFrame, RtBundleState};
 use crate::ui::{
-    address_bar::AddressBar,
-    attribute_lookup_dialog::AttributeLookupDialog,
-    fhir_subscriptions_dialog::FhirSubscriptionsDialog,
-    settings_dialog::SettingsDialog,
-    structure_view::StructureViewContent,
-    trans_move_dialog::TransMoveDialog,
-    tree_view::{SearchMarks, TreeSelection, TreeViewState},
+    address_bar::AddressBar, attribute_lookup_dialog::AttributeLookupDialog,
+    fhir_subscriptions_dialog::FhirSubscriptionsDialog, settings_dialog::SettingsDialog,
+    structure_view::StructureViewContent, trans_move_dialog::TransMoveDialog,
 };
 
+use self::browser_tab::BrowserTab;
 use self::recent_items::RecentItemsStore;
-use self::search::SearchUiState;
-use self::types::{DiffSource, PendingNavigation, TaskResult, ViewerTab};
+use self::types::{DiffSource, TaskResult, ViewerTab};
 
 #[derive(Clone)]
 pub(super) struct TlsCertPromptState {
@@ -67,22 +58,12 @@ pub struct DicomBrowserApp {
     // Address bar
     address_bar: AddressBar,
 
-    // Active backend + data
-    backend: Option<Arc<dyn DicomBackend>>,
-    /// Only populated when the active backend is a FilesystemBackend.
-    reference_backend: Option<Arc<dyn ReferenceQueryable>>,
-    /// Only populated when the active backend is a FilesystemBackend; enables the
-    /// Delete / Delete-tree commands.
-    delete_backend: Option<Arc<dyn DeleteCapable>>,
-    /// Holds the extracted temp dir alive while a zip-backed backend is active.
-    backend_zip_guard: Option<Arc<TempDirGuard>>,
-    /// Cached reference data keyed by SOP Instance UID. Only populated for filesystem backend.
-    instance_refs: std::collections::HashMap<String, InstanceReferences>,
-    patients: Vec<Patient>,
-
-    // Tree state
-    tree_state: TreeViewState,
-    selection: TreeSelection,
+    // Browser tabs: each owns its own backend connection + patient tree.
+    // Invariant: never empty; `active_browser` is always a valid index.
+    browser_tabs: Vec<BrowserTab>,
+    active_browser: usize,
+    // Next id handed to a new browser tab (monotonic, never reused).
+    next_browser_id: u64,
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,
@@ -108,28 +89,12 @@ pub struct DicomBrowserApp {
     // holds frames; finalized once the inbox drains.
     pending_done: std::collections::HashSet<usize>,
 
-    // True while the initial patient/study query is in flight
-    loading_patients: bool,
-    // Filesystem scan progress: (processed files, total files, parsed files)
-    patients_load_progress: Option<(usize, usize, usize)>,
     // Maximum seconds a top-level query may run before it is cancelled
     // (0 = no timeout). Mirrors AppSettings::query_timeout_secs.
     query_timeout_secs: u64,
-    // Bumped on each top-level query; a result whose generation no longer
-    // matches is discarded (superseded or timed out).
-    query_generation: u64,
-    // When the in-flight top-level query should be abandoned (if a timeout is set).
-    query_deadline: Option<std::time::Instant>,
-    // Cancellation handle for the in-flight top-level query.
-    query_cancel: Option<crate::backend::QueryCancel>,
-    // Message shown in the empty browser tree (timeout / connect-without-query).
-    browse_hint: crate::app::types::BrowseHint,
 
     // Status bar message
     status: String,
-
-    // Deferred navigation extracted from an address with /study.../series.../instance...
-    pending_navigation: Option<PendingNavigation>,
 
     // Pending app-wide TLS certificate trust prompt from backend operations.
     tls_cert_prompt: Option<TlsCertPromptState>,
@@ -145,11 +110,6 @@ pub struct DicomBrowserApp {
 
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
-
-    // Search state (sidebar search panel + background C-FIND queries).
-    search: SearchUiState,
-    // Tree node highlights for the last completed search.
-    search_marks: SearchMarks,
 
     // RT Bundle viewer state. Populated when the user triggers "View RT Data".
     rt_bundle_state: Option<RtBundleState>,
@@ -211,19 +171,40 @@ impl DicomBrowserApp {
         }
 
         let cfg = Config::load_or_default();
-        let last_address = cfg.last_address().unwrap_or("").to_owned();
         let send_destinations = cfg.send_destinations.clone();
-        let mut address_bar = AddressBar::from_history(cfg.connections, last_address);
 
+        // Restore the browser tabs open when the app last exited (legacy
+        // configs are migrated to a single tab in Config::load_or_default).
+        let mut browser_tabs: Vec<BrowserTab> = cfg
+            .open_tabs
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                let mut tab = BrowserTab::new(i as u64);
+                tab.address = addr.clone();
+                tab
+            })
+            .collect();
+        if browser_tabs.is_empty() {
+            browser_tabs.push(BrowserTab::new(0));
+        }
+        let active_browser = cfg
+            .active_tab
+            .unwrap_or(0)
+            .min(browser_tabs.len().saturating_sub(1));
+        let next_browser_id = browser_tabs.len() as u64;
+
+        // A CLI address overrides the active tab only (keeps deep-link
+        // navigation semantics).
         if let Some(input) = startup_input {
             let input = input.trim();
             if !input.is_empty() {
-                address_bar.current = input.to_owned();
-                address_bar.editing = input.to_owned();
+                browser_tabs[active_browser].address = input.to_owned();
             }
         }
-        let patients = Vec::new();
-        let tree_state = TreeViewState::from_patients(&patients);
+
+        let active_address = browser_tabs[active_browser].address.clone();
+        let address_bar = AddressBar::from_history(cfg.connections, active_address);
         let instance_tabs: Vec<ViewerTab> = Vec::new();
 
         let (task_tx, task_rx) = mpsc::channel::<TaskResult>();
@@ -248,14 +229,9 @@ impl DicomBrowserApp {
 
         let mut app = Self {
             address_bar,
-            backend: None,
-            reference_backend: None,
-            delete_backend: None,
-            backend_zip_guard: None,
-            instance_refs: std::collections::HashMap::new(),
-            patients,
-            tree_state,
-            selection: TreeSelection::default(),
+            browser_tabs,
+            active_browser,
+            next_browser_id,
             show_browser,
             show_structure_view,
             show_viewer: preload_file.is_some(),
@@ -267,26 +243,17 @@ impl DicomBrowserApp {
             task_tx,
             frame_inbox: std::collections::VecDeque::new(),
             pending_done: std::collections::HashSet::new(),
-            loading_patients: false,
-            patients_load_progress: None,
             query_timeout_secs: AppSettings::load_or_default().query_timeout_secs,
-            query_generation: 0,
-            query_deadline: None,
-            query_cancel: None,
-            browse_hint: crate::app::types::BrowseHint::None,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {
                 "Ready - enter an address and connect".to_owned()
             },
-            pending_navigation: None,
             tls_cert_prompt: None,
             diff_base: None,
             show_about_dialog: false,
             settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
-            search: SearchUiState::default(),
-            search_marks: SearchMarks::default(),
             rt_bundle_state: None,
             mlc_viewer_dialog: None,
             recent_items,
@@ -339,11 +306,23 @@ impl DicomBrowserApp {
             app.status = "File opened for viewing.".to_owned();
         }
 
-        if show_browser && !app.address_bar.current.is_empty() {
-            app.connect_to_address();
+        if show_browser {
+            // Reconnect every restored tab; only the active one records a
+            // recent-items entry so a restore doesn't flood the store.
+            for i in 0..app.browser_tabs.len() {
+                if !app.browser_tabs[i].address.trim().is_empty() {
+                    app.connect_tab(i, i == app.active_browser);
+                }
+            }
         }
 
         app
+    }
+
+    /// Resolve a browser tab id (as carried by task results) to its current
+    /// index, or `None` if the tab has been closed.
+    pub(super) fn browser_idx_by_id(&self, id: u64) -> Option<usize> {
+        self.browser_tabs.iter().position(|t| t.id == id)
     }
 
     /// Startup mode for two local files from CLI:
@@ -361,10 +340,8 @@ impl DicomBrowserApp {
 
 impl Drop for DicomBrowserApp {
     fn drop(&mut self) {
-        if let Some(backend) = self.backend.as_ref()
-            && let Err(e) = backend.shutdown()
-        {
-            error!("[APP] backend shutdown failed: {e}");
+        for tab in &mut self.browser_tabs {
+            tab.shutdown();
         }
     }
 }

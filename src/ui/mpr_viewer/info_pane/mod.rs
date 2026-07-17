@@ -373,7 +373,9 @@ fn show_meta_info_section(
         .id_salt(("meta_pane_content", meta_plugin.label))
         .max_height(240.0)
         .show(ui, |ui| match meta_kind {
-            InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, vol_dims, spacing, dirty),
+            InfoPaneKind::RoiTable => {
+                render_roi_table_compact(viewer, ui, vol_dims, spacing, dirty)
+            }
             InfoPaneKind::Markers => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
             _ => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
         });

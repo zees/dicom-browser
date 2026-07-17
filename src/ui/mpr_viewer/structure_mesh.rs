@@ -160,8 +160,7 @@ fn build_sdf_with_budget(
         ]
     };
 
-    let voxel_count =
-        |d: [usize; 3]| -> usize { d[0].saturating_mul(d[1]).saturating_mul(d[2]) };
+    let voxel_count = |d: [usize; 3]| -> usize { d[0].saturating_mul(d[1]).saturating_mul(d[2]) };
     let mut dims = dims_for(spacing);
     // First fallback: give up the half-z oversampling.
     if voxel_count(dims) > max_voxels {
@@ -180,7 +179,11 @@ fn build_sdf_with_budget(
                 break;
             }
             let factor = ((voxel_count(dims) as f64 / max_voxels as f64).cbrt() as f32).max(1.05);
-            spacing = [spacing[0] * factor, spacing[1] * factor, spacing[2] * factor];
+            spacing = [
+                spacing[0] * factor,
+                spacing[1] * factor,
+                spacing[2] * factor,
+            ];
             dims = dims_for(spacing);
         }
         if voxel_count(dims) > max_voxels {
@@ -1673,7 +1676,10 @@ mod tests {
         // ~185³ ≈ 6.3M voxels > MAX_SDF_VOXELS → downsample step 2.
         let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
         let (nz, ny, nx) = mask.dims;
-        assert!(nx * ny * nz > MAX_SDF_VOXELS, "test mask must exceed budget");
+        assert!(
+            nx * ny * nz > MAX_SDF_VOXELS,
+            "test mask must exceed budget"
+        );
 
         let mesh = build_structure_mesh_from_mask(&mask).expect("downsampled SEG mesh");
         let (dz, dy, dx) = mask.spacing;

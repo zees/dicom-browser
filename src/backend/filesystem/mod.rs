@@ -260,7 +260,10 @@ impl FilesystemBackend {
                         store_references(conn, &p.record.sop_instance_uid, refs, seq_tag, seq_name);
                     }
                     insert_instance(conn, &p.record, disk_files[&path_str]);
-                    trace!("FS parsed: sop={} path={path_str}", p.record.sop_instance_uid);
+                    trace!(
+                        "FS parsed: sop={} path={path_str}",
+                        p.record.sop_instance_uid
+                    );
                     parsed += 1;
                 }
                 None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),

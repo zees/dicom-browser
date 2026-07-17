@@ -51,7 +51,7 @@ impl DicomBrowserApp {
                     self.open_remote_instance_view(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::SelectDiffBase(pi, si, ri, ii) => {
-                    let base = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
+                    let base = self.make_diff_source(pi, si, ri, ii);
                     self.status = format!("Diff file A selected: {}", base.label());
                     self.diff_base = Some(base);
                 }
@@ -60,11 +60,11 @@ impl DicomBrowserApp {
                         self.status = "No diff file A selected yet. Right-click an instance and choose 'Set as Diff File A'.".to_owned();
                         continue;
                     };
-                    let right = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
+                    let right = self.make_diff_source(pi, si, ri, ii);
                     self.open_diff_between(base, right, ui.ctx());
                 }
                 TreeAction::CompareWithOpenFile(pi, si, ri, ii, open_sop_uid) => {
-                    let right = DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii));
+                    let right = self.make_diff_source(pi, si, ri, ii);
 
                     if let Some(left) = self.find_open_diff_source_by_sop_uid(&open_sop_uid) {
                         self.open_diff_between(left, right, ui.ctx());
@@ -74,7 +74,8 @@ impl DicomBrowserApp {
                     self.status = "Selected open file is no longer available for diff".to_owned();
                 }
                 TreeAction::ViewSeries(pi, si, ri) => {
-                    let Some(_backend) = self.backend.as_ref() else {
+                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
@@ -83,16 +84,22 @@ impl DicomBrowserApp {
                     // viewer, which reconstructs the segments and opens the
                     // underlying image set.
                     if crate::backend::is_segmentation(
-                        &self.patients[pi].studies[si].series[ri].modality,
+                        &self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
+                            .modality,
                     ) {
-                        let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
-                        let series_uid = self.patients[pi].studies[si].series[ri]
+                        let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies
+                            [si]
+                            .study_instance_uid
+                            .clone();
+                        let series_uid = self.browser_tabs[self.active_browser].patients[pi]
+                            .studies[si]
+                            .series[ri]
                             .series_instance_uid
                             .clone();
                         self.open_seg_viewer(ui, pi, study_uid, series_uid);
                         continue;
                     }
-                    let study = &self.patients[pi].studies[si];
+                    let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                     let series = &study.series[ri];
                     let series_uid = series.series_instance_uid.clone();
                     let series_desc = series.series_description.clone();
@@ -116,7 +123,7 @@ impl DicomBrowserApp {
                         series_desc.clone()
                     };
                     let tab_idx = self.instance_tabs.len();
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
                     // The series-metadata modality is also a fine hint for the
                     // streaming-build path; the worker will also send a
@@ -151,55 +158,105 @@ impl DicomBrowserApp {
                     let study_uid = study.study_instance_uid.clone();
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     std::thread::spawn(move || {
                         decode_series_frames(backend, study_uid, series_uid, tab_idx, tx, ctx);
                     });
                 }
                 TreeAction::LoadSeries(pi, si) => {
-                    if self.patients[pi].studies[si].load_state == LoadState::Loading {
+                    if self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state
+                        == LoadState::Loading
+                    {
                         continue; // already in flight
                     }
-                    let Some(_backend) = self.backend.as_ref() else {
+                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    self.patients[pi].studies[si].load_state = LoadState::Loading;
-                    let uid = self.patients[pi].studies[si].study_instance_uid.clone();
+                    self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state =
+                        LoadState::Loading;
+                    let uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                        .study_instance_uid
+                        .clone();
+                    let browser_id = self.browser_tabs[self.active_browser].id;
+                    let query_gen = self.browser_tabs[self.active_browser].query_generation;
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     std::thread::spawn(move || {
                         let tx_item = tx.clone();
                         let ctx_item = ctx.clone();
                         let result = backend.query_series_stream(&uid, &mut |series| {
-                            let _ = tx_item.send(TaskResult::SeriesStreamItem { pi, si, series });
+                            let _ = tx_item.send(TaskResult::SeriesStreamItem {
+                                browser_id,
+                                query_gen,
+                                pi,
+                                si,
+                                series,
+                            });
                             ctx_item.request_repaint();
                         });
-                        let _ = tx.send(TaskResult::SeriesStreamDone { pi, si, result });
+                        let _ = tx.send(TaskResult::SeriesStreamDone {
+                            browser_id,
+                            query_gen,
+                            pi,
+                            si,
+                            result,
+                        });
                         ctx.request_repaint();
                     });
                 }
                 TreeAction::LoadInstances(pi, si, ri) => {
-                    if self.patients[pi].studies[si].series[ri].load_state == LoadState::Loading {
+                    if self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
+                        .load_state
+                        == LoadState::Loading
+                    {
                         continue; // already in flight
                     }
-                    let Some(_backend) = self.backend.as_ref() else {
+                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
-                    let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
-                    let series_uid = self.patients[pi].studies[si].series[ri]
-                        .series_instance_uid
+                    self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
+                        .load_state = LoadState::Loading;
+                    let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                        .study_instance_uid
                         .clone();
-                    let modality = self.patients[pi].studies[si].series[ri].modality.clone();
+                    let series_uid =
+                        self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
+                            .series_instance_uid
+                            .clone();
+                    let modality = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                        .series[ri]
+                        .modality
+                        .clone();
+                    let browser_id = self.browser_tabs[self.active_browser].id;
+                    let query_gen = self.browser_tabs[self.active_browser].query_generation;
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     std::thread::spawn(move || {
                         let result = backend.query_instances(&study_uid, &series_uid, &modality);
                         let _ = tx.send(TaskResult::InstancesLoaded {
+                            browser_id,
+                            query_gen,
                             pi,
                             si,
                             ri,
@@ -210,11 +267,11 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::OpenSearch { pi, si, ri, ii } => {
-                    self.search.active = true;
+                    self.browser_tabs[self.active_browser].search.active = true;
                     // Select the node the search was opened on so both the displayed
                     // attributes and the search scope (derived from the selection at
                     // search time) reflect it.
-                    self.selection = TreeSelection {
+                    self.browser_tabs[self.active_browser].selection = TreeSelection {
                         patient_idx: Some(pi),
                         study_idx: si,
                         series_idx: ri,
@@ -225,7 +282,8 @@ impl DicomBrowserApp {
                 }
                 TreeAction::OpenTransMove { pi, si, ri, ii } => {
                     if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
-                        let Some(backend) = self.backend.as_ref() else {
+                        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                        else {
                             self.status = "No active backend to move from.".to_owned();
                             continue;
                         };
@@ -246,31 +304,43 @@ impl DicomBrowserApp {
                     }
                 }
                 TreeAction::LoadReferences(pi, si, ri, ii) => {
-                    let Some(ref_backend) = self.reference_backend.as_ref() else {
+                    let Some(backend) = self.browser_tabs[self.active_browser]
+                        .reference_backend
+                        .clone()
+                    else {
                         continue;
                     };
-                    let sop_uid = self.patients[pi].studies[si].series[ri].instances[ii]
+                    let sop_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                        .series[ri]
+                        .instances[ii]
                         .sop_instance_uid
                         .clone();
                     // Skip if already loading or loaded.
-                    if let Some(cached) = self.instance_refs.get(&sop_uid)
+                    if let Some(cached) = self.browser_tabs[self.active_browser]
+                        .instance_refs
+                        .get(&sop_uid)
                         && (cached.load_state == RefsLoadState::Loading
                             || cached.load_state == RefsLoadState::Loaded)
                     {
                         continue;
                     }
-                    self.instance_refs
+                    self.browser_tabs[self.active_browser]
+                        .instance_refs
                         .entry(sop_uid.clone())
                         .or_default()
                         .load_state = RefsLoadState::Loading;
+                    let browser_id = self.browser_tabs[self.active_browser].id;
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(ref_backend);
                     std::thread::spawn(move || {
                         let result = backend
                             .references_from(&sop_uid)
                             .and_then(|from| backend.references_to(&sop_uid).map(|to| (from, to)));
-                        let _ = tx.send(TaskResult::ReferencesLoaded { sop_uid, result });
+                        let _ = tx.send(TaskResult::ReferencesLoaded {
+                            browser_id,
+                            sop_uid,
+                            result,
+                        });
                         ctx.request_repaint();
                     });
                 }
@@ -278,11 +348,11 @@ impl DicomBrowserApp {
                     self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewMlcLeaves { pi, si, ri, ii } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let study = &patient.studies[si];
                     let series = &study.series[ri];
                     let instance = &series.instances[ii];
@@ -292,7 +362,12 @@ impl DicomBrowserApp {
                         instance.sop_instance_uid.clone(),
                         instance.sop_class_uid.clone(),
                     );
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
@@ -309,11 +384,11 @@ impl DicomBrowserApp {
                     self.status = "Loading MLC leaves…".to_owned();
                 }
                 TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let study = &patient.studies[si];
                     let series = &study.series[ri];
                     let instance = &series.instances[ii];
@@ -333,11 +408,11 @@ impl DicomBrowserApp {
                     self.status = "Loading dose references…".to_owned();
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let study = &patient.studies[si];
                     let series = &study.series[ri];
                     let instance = &series.instances[ii];
@@ -357,11 +432,11 @@ impl DicomBrowserApp {
                     );
                 }
                 TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let study = &patient.studies[si];
                     let series = &study.series[ri];
                     let (study_uid, series_uid) = (
@@ -371,11 +446,11 @@ impl DicomBrowserApp {
                     self.open_seg_viewer(ui, pi, study_uid, series_uid);
                 }
                 TreeAction::ViewKeyObjectSelection { pi, si, ri, ii } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let study = &patient.studies[si];
                     let series = &study.series[ri];
                     let instance = &series.instances[ii];
@@ -394,7 +469,7 @@ impl DicomBrowserApp {
                     sop_uid,
                     sop_class_uid,
                 } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
@@ -429,7 +504,7 @@ impl DicomBrowserApp {
                     rtstruct_sop_uid,
                     rtstruct_sop_class_uid,
                 } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
@@ -493,7 +568,7 @@ impl DicomBrowserApp {
                     rtstruct_sop_uid,
                     rtstruct_sop_class_uid,
                 } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
@@ -614,7 +689,12 @@ impl DicomBrowserApp {
                     if !initial_selection.is_empty() {
                         let tx = self.task_tx.clone();
                         let ctx = ui.ctx().clone();
-                        let backend = Arc::clone(self.backend.as_ref().unwrap());
+                        let backend = Arc::clone(
+                            self.browser_tabs[self.active_browser]
+                                .backend
+                                .as_ref()
+                                .unwrap(),
+                        );
                         let selection = initial_selection;
                         std::thread::spawn(move || {
                             load_dose_selection(
@@ -664,11 +744,12 @@ impl DicomBrowserApp {
                     }
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
-                    let Some(_backend) = self.backend.as_ref() else {
+                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let study = &patient.studies[si];
                     let series = &study.series[ri];
                     let instance = &series.instances[ii];
@@ -697,9 +778,7 @@ impl DicomBrowserApp {
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
-                            diff_source: DiffSource::Remote(
-                                self.make_diff_selection(pi, si, ri, ii),
-                            ),
+                            diff_source: self.make_diff_source(pi, si, ri, ii),
                             specialized_view: SpecializedViewAction::for_instance(
                                 &modality,
                                 &sop_class_uid,
@@ -713,7 +792,12 @@ impl DicomBrowserApp {
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
                             &study_uid,
@@ -738,7 +822,7 @@ impl DicomBrowserApp {
                     sop_class_uid,
                     modality,
                 } => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
@@ -763,13 +847,21 @@ impl DicomBrowserApp {
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
-                            diff_source: DiffSource::Remote(DiffSelection {
-                                study_uid: study_uid.clone(),
-                                series_uid: series_uid.clone(),
-                                sop_uid: sop_uid.clone(),
-                                sop_class_uid: sop_class_uid.clone(),
-                                label: diff_label,
-                            }),
+                            diff_source: DiffSource::Remote {
+                                selection: DiffSelection {
+                                    study_uid: study_uid.clone(),
+                                    series_uid: series_uid.clone(),
+                                    sop_uid: sop_uid.clone(),
+                                    sop_class_uid: sop_class_uid.clone(),
+                                    label: diff_label,
+                                },
+                                backend: Arc::clone(
+                                    self.browser_tabs[self.active_browser]
+                                        .backend
+                                        .as_ref()
+                                        .unwrap(),
+                                ),
+                            },
                             specialized_view: SpecializedViewAction::for_instance(
                                 &modality,
                                 &sop_class_uid,
@@ -783,7 +875,12 @@ impl DicomBrowserApp {
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     let series_desc = modality.clone();
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
@@ -802,11 +899,12 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::ViewRtData { pi, si } => {
-                    let Some(backend) = self.backend.as_ref() else {
+                    let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    let patient = &self.patients[pi];
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
 
                     // Collect study UIDs for the requested scope.
                     let study_uids: Vec<String> = if let Some(si) = si {
@@ -861,22 +959,38 @@ impl DicomBrowserApp {
                     use crate::app::types::PendingNavigation;
                     // Fast path: instance is already in the in-memory tree.
                     let mut found = false;
-                    'outer: for (pi, patient) in self.patients.iter().enumerate() {
+                    'outer: for (pi, patient) in self.browser_tabs[self.active_browser]
+                        .patients
+                        .iter()
+                        .enumerate()
+                    {
                         for (si, study) in patient.studies.iter().enumerate() {
                             for (ri, series) in study.series.iter().enumerate() {
                                 for (ii, inst) in series.instances.iter().enumerate() {
                                     if inst.sop_instance_uid == sop_uid {
-                                        self.selection = TreeSelection {
-                                            patient_idx: Some(pi),
-                                            study_idx: Some(si),
-                                            series_idx: Some(ri),
-                                            instance_idx: Some(ii),
-                                        };
-                                        self.tree_state.patients_open[pi] = true;
-                                        self.tree_state.studies_open[pi][si] = true;
-                                        self.tree_state.series_open[pi][si][ri] = true;
-                                        self.tree_state.scroll_to_selection = true;
-                                        self.tree_state.refs_open.insert((pi, si, ri, ii), true);
+                                        self.browser_tabs[self.active_browser].selection =
+                                            TreeSelection {
+                                                patient_idx: Some(pi),
+                                                study_idx: Some(si),
+                                                series_idx: Some(ri),
+                                                instance_idx: Some(ii),
+                                            };
+                                        self.browser_tabs[self.active_browser]
+                                            .tree_state
+                                            .patients_open[pi] = true;
+                                        self.browser_tabs[self.active_browser]
+                                            .tree_state
+                                            .studies_open[pi][si] = true;
+                                        self.browser_tabs[self.active_browser]
+                                            .tree_state
+                                            .series_open[pi][si][ri] = true;
+                                        self.browser_tabs[self.active_browser]
+                                            .tree_state
+                                            .scroll_to_selection = true;
+                                        self.browser_tabs[self.active_browser]
+                                            .tree_state
+                                            .refs_open
+                                            .insert((pi, si, ri, ii), true);
                                         found = true;
                                         break 'outer;
                                     }
@@ -891,7 +1005,10 @@ impl DicomBrowserApp {
                         // sequence; look them up from the local DB in that case.
                         let (resolved_study, resolved_series) = if !study_uid.is_empty() {
                             (study_uid, (!series_uid.is_empty()).then_some(series_uid))
-                        } else if let Some(rb) = self.reference_backend.as_ref() {
+                        } else if let Some(rb) = self.browser_tabs[self.active_browser]
+                            .reference_backend
+                            .as_ref()
+                        {
                             match rb.study_series_for_sop(&sop_uid) {
                                 Ok(Some((s, r))) => (s, Some(r)),
                                 _ => (String::new(), None),
@@ -901,14 +1018,15 @@ impl DicomBrowserApp {
                         };
 
                         if !resolved_study.is_empty() {
-                            self.pending_navigation = Some(PendingNavigation::Remote {
-                                study_uid: Some(resolved_study),
-                                series_uid: resolved_series,
-                                sop_uid: Some(sop_uid),
-                            });
+                            self.browser_tabs[self.active_browser].pending_navigation =
+                                Some(PendingNavigation::Remote {
+                                    study_uid: Some(resolved_study),
+                                    series_uid: resolved_series,
+                                    sop_uid: Some(sop_uid),
+                                });
                             // Kick off the first step immediately rather than waiting for
                             // the next background-task completion.
-                            self.try_progress_pending_navigation(ui.ctx());
+                            self.try_progress_pending_navigation(self.active_browser, ui.ctx());
                         }
                     }
                 }
@@ -919,7 +1037,7 @@ impl DicomBrowserApp {
                     self.create_file_locator(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ExtractDataStudy { pi, si } => {
-                    let study = &self.patients[pi].studies[si];
+                    let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                     let label = format!("{} – {}", study.study_date, study.study_description);
                     let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
                         crate::model::extract_data::ExtractionScope::Study { pi, si },
@@ -935,7 +1053,8 @@ impl DicomBrowserApp {
                     self.show_viewer = true;
                 }
                 TreeAction::ExtractDataSeries { pi, si, ri } => {
-                    let series = &self.patients[pi].studies[si].series[ri];
+                    let series =
+                        &self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri];
                     let label = format!(
                         "{} [{}] {}",
                         series.modality, series.series_number, series.series_description
@@ -966,7 +1085,7 @@ impl DicomBrowserApp {
                     self.handle_create_notification(pi, si);
                 }
                 TreeAction::ViewImagingStudy { pi, si } => {
-                    if let Some(uid) = self
+                    if let Some(uid) = self.browser_tabs[self.active_browser]
                         .patients
                         .get(pi)
                         .and_then(|p| p.studies.get(si))
@@ -982,16 +1101,15 @@ impl DicomBrowserApp {
         }
     }
 
-    /// The `FhirConfig` for the currently-active connection, if it is a FHIR
-    /// connection. Used both to gate the "Create Notification" menu item and to
-    /// resolve the target server for the created subscription.
+    /// The `FhirConfig` of the active browser tab, if it is a FHIR connection.
+    /// Used both to gate the "Create Notification" menu item and to resolve the
+    /// target server for the created subscription.
     pub(super) fn active_fhir_config(&self) -> Option<crate::config::FhirConfig> {
+        let tab = &self.browser_tabs[self.active_browser];
         // Only when a backend is actually connected.
-        self.backend.as_ref()?;
-        let resolved =
-            crate::backend::resolve_address(&self.address_bar.current, &self.address_bar.history);
-        match resolved.connection {
-            crate::config::Connection::Fhir(cfg) => Some(cfg),
+        tab.backend.as_ref()?;
+        match tab.connection.as_ref() {
+            Some(crate::config::Connection::Fhir(cfg)) => Some(cfg.clone()),
             _ => None,
         }
     }
@@ -1006,7 +1124,7 @@ impl DicomBrowserApp {
             self.status = "Create Notification requires an active FHIR connection.".to_owned();
             return;
         };
-        let Some(patient) = self.patients.get(pi) else {
+        let Some(patient) = self.browser_tabs[self.active_browser].patients.get(pi) else {
             return;
         };
 
@@ -1057,11 +1175,11 @@ impl DicomBrowserApp {
     ) {
         use super::create_zip_worker::{ZipWorkerScope, run_zip_worker};
 
-        let Some(_backend) = self.backend.as_ref() else {
+        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
 
@@ -1224,7 +1342,12 @@ impl DicomBrowserApp {
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
 
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
             run_zip_worker(backend, scope, temp_guard, cancel, tx, ctx);
@@ -1243,7 +1366,7 @@ impl DicomBrowserApp {
     ) {
         use crate::backend::delete::DeleteScope;
 
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
         let (scope, context_label, tab_label) = match (si, ri, ii) {
@@ -1315,7 +1438,7 @@ impl DicomBrowserApp {
         ii: usize,
         ui: &mut egui::Ui,
     ) {
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
         let series = &patient.studies[si].series[ri];
@@ -1350,7 +1473,10 @@ impl DicomBrowserApp {
     ) {
         use crate::backend::delete::CoverLevel;
 
-        let Some(delete_backend) = self.delete_backend.as_ref() else {
+        let Some(delete_backend) = self.browser_tabs[self.active_browser]
+            .delete_backend
+            .as_ref()
+        else {
             self.status = "Delete is not available for this backend.".to_owned();
             return;
         };
@@ -1372,6 +1498,8 @@ impl DicomBrowserApp {
             label: tab_label,
             content: TabContent::Delete {
                 viewer: Box::new(tab),
+                backend: Arc::clone(delete_backend),
+                browser_id: self.browser_tabs[self.active_browser].id,
             },
         });
         self.active_tab = self.instance_tabs.len() - 1;
@@ -1410,7 +1538,7 @@ impl DicomBrowserApp {
     ) {
         use crate::config::Connection;
 
-        let study = &self.patients[pi].studies[si];
+        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
         let study_uid = study.study_instance_uid.clone();
 
         let nav_path = match (ri, ii) {
@@ -1471,11 +1599,11 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let study = &self.patients[pi].studies[si];
+        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
 
-        let Some(backend) = self.backend.as_ref() else {
+        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             return;
         };
 
@@ -1517,7 +1645,7 @@ impl DicomBrowserApp {
             return idx;
         }
 
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
@@ -1539,7 +1667,12 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
         std::thread::spawn(move || {
             load_rtstruct_into_mpr(
                 backend,
@@ -1576,7 +1709,7 @@ impl DicomBrowserApp {
             return idx;
         }
 
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
@@ -1598,7 +1731,12 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
         std::thread::spawn(move || {
             load_seg_into_mpr(backend, study_uid, series_uid, tab_idx, tx, ctx);
         });
@@ -1628,7 +1766,7 @@ impl DicomBrowserApp {
             return idx;
         }
 
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
@@ -1650,8 +1788,16 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
-        let reference_backend = self.reference_backend.as_ref().map(Arc::clone);
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        let reference_backend = self.browser_tabs[self.active_browser]
+            .reference_backend
+            .as_ref()
+            .map(Arc::clone);
         std::thread::spawn(move || {
             load_kos_into_mpr(
                 backend,
@@ -1683,7 +1829,7 @@ impl DicomBrowserApp {
             return idx;
         }
 
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
         let tab_idx = self.instance_tabs.len();
@@ -1748,7 +1894,7 @@ impl DicomBrowserApp {
 
         // Preferred path: the raw ImagingStudy is already cached in the backend
         // from when the study tree was populated. Open the tab fully loaded.
-        if let Some(resource) = self
+        if let Some(resource) = self.browser_tabs[self.active_browser]
             .backend
             .as_ref()
             .and_then(|b| b.fhir_imaging_study(&study_uid))
@@ -1835,7 +1981,12 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
         std::thread::spawn(move || {
             super::rtplan_worker::load_dose_ref_overview(
                 backend,
@@ -1861,7 +2012,11 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         tab_idx: usize,
     ) {
-        let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
+        let Some(backend) = self.browser_tabs[self.active_browser]
+            .backend
+            .as_ref()
+            .map(Arc::clone)
+        else {
             return;
         };
         let tx = self.task_tx.clone();
@@ -1944,7 +2099,11 @@ impl DicomBrowserApp {
         &self,
         selection: &DiffSelection,
     ) -> Option<(usize, usize, usize, usize)> {
-        for (pi, patient) in self.patients.iter().enumerate() {
+        for (pi, patient) in self.browser_tabs[self.active_browser]
+            .patients
+            .iter()
+            .enumerate()
+        {
             for (si, study) in patient.studies.iter().enumerate() {
                 if study.study_instance_uid != selection.study_uid {
                     continue;
@@ -1970,7 +2129,11 @@ impl DicomBrowserApp {
         &self,
         sop_uid: &str,
     ) -> Option<(usize, usize, usize, usize)> {
-        for (pi, patient) in self.patients.iter().enumerate() {
+        for (pi, patient) in self.browser_tabs[self.active_browser]
+            .patients
+            .iter()
+            .enumerate()
+        {
             for (si, study) in patient.studies.iter().enumerate() {
                 for (ri, series) in study.series.iter().enumerate() {
                     if let Some(ii) = series
@@ -1994,11 +2157,11 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.backend.as_ref() else {
+        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let study = &patient.studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
@@ -2030,7 +2193,7 @@ impl DicomBrowserApp {
                 label: modality.clone(),
                 content: TabContent::StructuredReport {
                     sop_uid: sop_uid.clone(),
-                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                    diff_source: self.make_diff_source(pi, si, ri, ii),
                     viewer: SrViewer::default(),
                     loading: true,
                 },
@@ -2041,7 +2204,7 @@ impl DicomBrowserApp {
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),
-                    diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                    diff_source: self.make_diff_source(pi, si, ri, ii),
                     specialized_view: SpecializedViewAction::for_instance(
                         &modality,
                         &sop_class_uid,
@@ -2057,7 +2220,12 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
         std::thread::spawn(move || {
             let result =
                 backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
@@ -2079,11 +2247,11 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.backend.as_ref() else {
+        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let study = &self.patients[pi].studies[si];
+        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
         let study_uid = study.study_instance_uid.clone();
@@ -2106,7 +2274,7 @@ impl DicomBrowserApp {
             label: series.modality.clone(),
             content: TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
-                diff_source: DiffSource::Remote(self.make_diff_selection(pi, si, ri, ii)),
+                diff_source: self.make_diff_source(pi, si, ri, ii),
                 viewer: SrViewer::default(),
                 loading: true,
             },
@@ -2117,7 +2285,12 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
         std::thread::spawn(move || {
             let result =
                 backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
@@ -2139,11 +2312,11 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.backend.as_ref() else {
+        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let study = &patient.studies[si];
         let series = &study.series[ri];
         let inst = &series.instances[ii];
@@ -2182,8 +2355,13 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(self.backend.as_ref().unwrap());
-        let patients = self.patients.clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        let patients = self.browser_tabs[self.active_browser].patients.clone();
         std::thread::spawn(move || {
             load_registration(
                 backend,

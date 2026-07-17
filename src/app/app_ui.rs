@@ -9,7 +9,10 @@ use crate::ui::{
 };
 
 use super::DicomBrowserApp;
-use super::tabs::{TabAction, area_title_tab, show_instance_tabs, show_loading_spinner};
+use super::tabs::{
+    BrowserTabAction, TabAction, area_title_tab, show_browser_tab_strip, show_instance_tabs,
+    show_loading_spinner,
+};
 use super::types::{DiffSource, TabContent};
 
 impl DicomBrowserApp {
@@ -26,7 +29,7 @@ impl DicomBrowserApp {
                     };
 
                     match source {
-                        DiffSource::Remote(selection) => {
+                        DiffSource::Remote { selection, .. } => {
                             if let Some((pi, si, ri, ii)) =
                                 self.find_instance_indices_by_selection(&selection)
                             {
@@ -58,7 +61,7 @@ impl DicomBrowserApp {
                     };
 
                     match source {
-                        DiffSource::Remote(selection) => {
+                        DiffSource::Remote { selection, .. } => {
                             if let Some((pi, si, ri, ii)) =
                                 self.find_instance_indices_by_selection(&selection)
                             {
@@ -116,14 +119,16 @@ impl DicomBrowserApp {
                         continue;
                     };
                     match source {
-                        DiffSource::Remote(selection) => {
+                        DiffSource::Remote { selection, .. } => {
                             debug!(
                                 "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
                                 selection.study_uid, selection.series_uid, selection.sop_uid,
                             );
                             if let Some(spec) = self.build_trans_move_spec_for_selection(&selection)
                             {
-                                let Some(backend) = self.backend.as_ref() else {
+                                let Some(backend) =
+                                    self.browser_tabs[self.active_browser].backend.as_ref()
+                                else {
                                     self.status =
                                         "Trans-Move: no active source backend.".to_owned();
                                     ctx.request_repaint();
@@ -188,7 +193,7 @@ impl DicomBrowserApp {
                     }
                 }
                 TabAction::OpenInstanceByUid(inst) => {
-                    if self.backend.is_none() {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
@@ -210,13 +215,21 @@ impl DicomBrowserApp {
                         content: super::types::TabContent::Attribute {
                             sop_uid: inst.sop_uid.clone(),
                             path: std::path::PathBuf::new(),
-                            diff_source: DiffSource::Remote(super::types::DiffSelection {
-                                study_uid: inst.study_uid.clone(),
-                                series_uid: inst.series_uid.clone(),
-                                sop_uid: inst.sop_uid.clone(),
-                                sop_class_uid: inst.sop_class_uid.clone(),
-                                label: diff_label,
-                            }),
+                            diff_source: DiffSource::Remote {
+                                selection: super::types::DiffSelection {
+                                    study_uid: inst.study_uid.clone(),
+                                    series_uid: inst.series_uid.clone(),
+                                    sop_uid: inst.sop_uid.clone(),
+                                    sop_class_uid: inst.sop_class_uid.clone(),
+                                    label: diff_label,
+                                },
+                                backend: std::sync::Arc::clone(
+                                    self.browser_tabs[self.active_browser]
+                                        .backend
+                                        .as_ref()
+                                        .unwrap(),
+                                ),
+                            },
                             specialized_view: super::types::SpecializedViewAction::for_instance(
                                 &inst.modality,
                                 &inst.sop_class_uid,
@@ -231,7 +244,12 @@ impl DicomBrowserApp {
                     self.show_viewer = true;
                     let tx = self.task_tx.clone();
                     let ctx2 = ctx.clone();
-                    let backend = std::sync::Arc::clone(self.backend.as_ref().unwrap());
+                    let backend = std::sync::Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
                     let series_desc = inst.modality.clone();
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
@@ -258,12 +276,10 @@ impl DicomBrowserApp {
                         _ => continue,
                     };
                     match source {
-                        DiffSource::Remote(sel) => {
-                            let Some(backend) = self.backend.as_ref() else {
-                                self.status = "No active backend".to_owned();
-                                continue;
-                            };
-                            let backend = std::sync::Arc::clone(backend);
+                        DiffSource::Remote {
+                            selection: sel,
+                            backend,
+                        } => {
                             let tx = self.task_tx.clone();
                             let ctx2 = ctx.clone();
                             std::thread::spawn(move || {
@@ -301,8 +317,8 @@ impl DicomBrowserApp {
                         _ => continue,
                     };
                     match source {
-                        DiffSource::Remote(sel) => {
-                            if self.backend.is_none() {
+                        DiffSource::Remote { selection: sel, .. } => {
+                            if self.browser_tabs[self.active_browser].backend.is_none() {
                                 self.status = "No active backend".to_owned();
                                 continue;
                             }
@@ -323,7 +339,11 @@ impl DicomBrowserApp {
                     self.status = "Loading dose references…".to_owned();
                 }
                 TabAction::ApplyRtDoseSelection { tab_idx, indices } => {
-                    let Some(backend) = self.backend.as_ref().map(std::sync::Arc::clone) else {
+                    let Some(backend) = self.browser_tabs[self.active_browser]
+                        .backend
+                        .as_ref()
+                        .map(std::sync::Arc::clone)
+                    else {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
@@ -372,7 +392,8 @@ impl DicomBrowserApp {
                     use crate::model::extract_data::ExtractionScope;
                     use std::sync::Arc;
 
-                    let Some(backend) = self.backend.as_ref() else {
+                    let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
                         self.status = "Extract Data: no active backend.".to_owned();
                         continue;
                     };
@@ -383,10 +404,14 @@ impl DicomBrowserApp {
                         .collect();
                     let scope_req = match request.scope {
                         ExtractionScope::Study { pi, si } => ScopeRequest::Study {
-                            study_uid: self.patients[pi].studies[si].study_instance_uid.clone(),
+                            study_uid: self.browser_tabs[self.active_browser].patients[pi].studies
+                                [si]
+                                .study_instance_uid
+                                .clone(),
                         },
                         ExtractionScope::Series { pi, si, ri } => {
-                            let study = &self.patients[pi].studies[si];
+                            let study =
+                                &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                             ScopeRequest::Series {
                                 study_uid: study.study_instance_uid.clone(),
                                 series_uid: study.series[ri].series_instance_uid.clone(),
@@ -409,21 +434,32 @@ impl DicomBrowserApp {
                     use crate::app::delete_worker::run_delete_worker;
                     use std::sync::Arc;
 
-                    let Some(delete_backend) = self.delete_backend.as_ref() else {
+                    // Use the backend captured when the Delete tab was opened —
+                    // the active browser tab may have changed since.
+                    let Some(super::types::TabContent::Delete {
+                        viewer,
+                        backend,
+                        browser_id,
+                    }) = self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                    else {
                         self.status = "Delete: no delete-capable backend.".to_owned();
                         continue;
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
-                    if let Some(super::types::TabContent::Delete { viewer }) =
-                        self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
-                    {
-                        viewer.receive_results(rx);
-                    }
-                    let delete_backend = Arc::clone(delete_backend);
+                    viewer.receive_results(rx);
+                    let delete_backend = Arc::clone(backend);
+                    let browser_id = *browser_id;
                     let task_tx = self.task_tx.clone();
                     let ctx_clone = ctx.clone();
                     std::thread::spawn(move || {
-                        run_delete_worker(delete_backend, request, tx, task_tx, ctx_clone);
+                        run_delete_worker(
+                            delete_backend,
+                            browser_id,
+                            request,
+                            tx,
+                            task_tx,
+                            ctx_clone,
+                        );
                     });
                 }
             }
@@ -704,7 +740,8 @@ impl eframe::App for DicomBrowserApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(
-                                    self.backend
+                                    self.browser_tabs[self.active_browser]
+                                        .backend
                                         .as_ref()
                                         .map(|b| b.name())
                                         .unwrap_or("No backend"),
@@ -790,19 +827,20 @@ impl eframe::App for DicomBrowserApp {
                         if area_title_tab(ui, "Structure View") {
                             self.show_structure_view = false;
                         }
+                        let tab = &mut self.browser_tabs[self.active_browser];
                         let mut search_ctx = QueryAttributesSearch {
-                            active: self.search.active,
-                            text: &mut self.search.text,
-                            running: self.search.running,
-                            pending: self.search.pending,
-                            total: self.search.total,
+                            active: tab.search.active,
+                            text: &mut tab.search.text,
+                            running: tab.search.running,
+                            pending: tab.search.pending,
+                            total: tab.search.total,
                         };
                         let mut rt_bundle_actions = Vec::new();
                         let panel_action = structure_view::show_structure_view(
                             ui,
                             &self.structure_view_content,
-                            &self.patients,
-                            &self.selection,
+                            &tab.patients,
+                            &tab.selection,
                             &mut search_ctx,
                             self.rt_bundle_state.as_ref(),
                             &mut rt_bundle_actions,
@@ -810,14 +848,23 @@ impl eframe::App for DicomBrowserApp {
                         match self.structure_view_content {
                             StructureViewContent::QueryAttributes => {
                                 if panel_action {
-                                    if self.search.running {
+                                    if self.browser_tabs[self.active_browser].search.running {
                                         // Queue for after current search finishes
-                                        self.search.queued = Some(self.search.text.clone());
-                                    } else if self.search.text.is_empty() {
+                                        self.browser_tabs[self.active_browser].search.queued = Some(
+                                            self.browser_tabs[self.active_browser]
+                                                .search
+                                                .text
+                                                .clone(),
+                                        );
+                                    } else if self.browser_tabs[self.active_browser]
+                                        .search
+                                        .text
+                                        .is_empty()
+                                    {
                                         // "Clear" pressed
-                                        self.search_marks.clear();
+                                        self.browser_tabs[self.active_browser].search_marks.clear();
                                     } else {
-                                        self.start_search_queries(ui.ctx());
+                                        self.start_search_queries(self.active_browser, ui.ctx());
                                     }
                                 }
                             }
@@ -860,142 +907,20 @@ impl eframe::App for DicomBrowserApp {
                         viewer.show(ui);
                     }
                 } else if self.show_browser {
-                    if area_title_tab(ui, "Browser") {
-                        self.show_browser = false;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.heading("Patients / Studies");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
-                                self.refresh_from_backend();
-                            }
-                            if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
-                                for v in &mut self.tree_state.patients_open {
-                                    *v = true;
-                                }
-                                for row in &mut self.tree_state.studies_open {
-                                    for v in row {
-                                        *v = true;
-                                    }
-                                }
-                            }
-                            if ui
-                                .small_button(" - ")
-                                .on_hover_text("Collapse all")
-                                .clicked()
-                            {
-                                for v in &mut self.tree_state.patients_open {
-                                    *v = false;
-                                }
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    if self.loading_patients {
-                        if let Some((processed, total, parsed)) = self.patients_load_progress {
-                            if total > 0 {
-                                let progress = processed as f32 / total as f32;
-                                ui.add(
-                                egui::ProgressBar::new(progress)
-                                    .text(format!(
-                                        "Scanning files: {processed} / {total} (parsed: {parsed})"
-                                    ))
-                                    .animate(true),
-                            );
-                            } else {
-                                show_loading_spinner(ui, "Querying patients…");
-                            }
-                        } else {
-                            show_loading_spinner(ui, "Querying patients…");
-                        }
-                        ui.ctx().request_repaint();
-                    }
-
-                    // Empty-state hint: connected without querying, or the last
-                    // query timed out. Both ask the user to search.
-                    if !self.loading_patients && self.patients.is_empty() {
-                        match &self.browse_hint {
-                            crate::app::types::BrowseHint::Available(msg) => {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(format!("✓ Archive is available ({msg})."))
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Enter a Patient Name or Patient ID above, then press \
-                                         Connect to search.",
-                                    )
-                                    .weak(),
-                                );
-                            }
-                            crate::app::types::BrowseHint::TimedOut(secs) => {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⚠ The query took longer than {secs} s and was cancelled."
-                                    ))
-                                    .color(Color32::from_rgb(0xb0, 0x60, 0x00))
-                                    .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Please search for a specific Patient Name or Patient ID.",
-                                    )
-                                    .weak(),
-                                );
-                            }
-                            crate::app::types::BrowseHint::None => {}
+                    let tab_actions =
+                        show_browser_tab_strip(ui, &self.browser_tabs, self.active_browser);
+                    for action in tab_actions {
+                        match action {
+                            BrowserTabAction::Select(i) => self.activate_browser_tab(i),
+                            BrowserTabAction::Close(i) => self.close_browser_tab(i),
+                            BrowserTabAction::NewTab => self.new_browser_tab(),
                         }
                     }
-
-                    let open_attribute_files: Vec<(String, String)> = self
-                        .instance_tabs
-                        .iter()
-                        .filter_map(|tab| {
-                            if let TabContent::Attribute {
-                                sop_uid,
-                                path,
-                                loading,
-                                ..
-                            } = &tab.content
-                            {
-                                if *loading || path.as_os_str().is_empty() {
-                                    return None;
-                                }
-                                let file_name = path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned();
-                                let label = if file_name.is_empty() {
-                                    tab.label.clone()
-                                } else {
-                                    format!("{}: {}", tab.label, file_name)
-                                };
-                                Some((sop_uid.clone(), label))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let has_ref_backend = self.reference_backend.is_some();
-                    let has_delete_backend = self.delete_backend.is_some();
-                    let has_fhir_backend = self.active_fhir_config().is_some();
-                    let actions = tree_view::show_tree(
-                        ui,
-                        &self.patients,
-                        &mut self.tree_state,
-                        &mut self.selection,
-                        &open_attribute_files,
-                        &self.search_marks,
-                        &self.instance_refs,
-                        has_ref_backend,
-                        has_delete_backend,
-                        has_fhir_backend,
-                    );
-                    self.handle_tree_actions(actions, ui);
+                    if self.browser_tabs[self.active_browser].connection.is_none() {
+                        self.show_browser_tab_picker(ui);
+                    } else {
+                        self.show_browser_body(ui);
+                    }
                 } else if self.show_viewer {
                     // Browser is off — viewer fills the full central panel.
                     if area_title_tab(ui, "Viewer") {
@@ -1034,5 +959,192 @@ impl eframe::App for DicomBrowserApp {
                 self.start_trans_move(req, &ctx);
             }
         }
+    }
+}
+
+impl DicomBrowserApp {
+    /// Browser panel body for a connected tab: header, load progress,
+    /// empty-state hints and the patient/study tree.
+    fn show_browser_body(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Patients / Studies");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
+                    self.refresh_tab_from_backend(self.active_browser);
+                }
+                if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
+                    for v in &mut self.browser_tabs[self.active_browser]
+                        .tree_state
+                        .patients_open
+                    {
+                        *v = true;
+                    }
+                    for row in &mut self.browser_tabs[self.active_browser]
+                        .tree_state
+                        .studies_open
+                    {
+                        for v in row {
+                            *v = true;
+                        }
+                    }
+                }
+                if ui
+                    .small_button(" - ")
+                    .on_hover_text("Collapse all")
+                    .clicked()
+                {
+                    for v in &mut self.browser_tabs[self.active_browser]
+                        .tree_state
+                        .patients_open
+                    {
+                        *v = false;
+                    }
+                }
+            });
+        });
+        ui.separator();
+
+        if self.browser_tabs[self.active_browser].loading_patients {
+            if let Some((processed, total, parsed)) =
+                self.browser_tabs[self.active_browser].patients_load_progress
+            {
+                if total > 0 {
+                    let progress = processed as f32 / total as f32;
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .text(format!(
+                                "Scanning files: {processed} / {total} (parsed: {parsed})"
+                            ))
+                            .animate(true),
+                    );
+                } else {
+                    show_loading_spinner(ui, "Querying patients…");
+                }
+            } else {
+                show_loading_spinner(ui, "Querying patients…");
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // Empty-state hint: connected without querying, or the last
+        // query timed out. Both ask the user to search.
+        if !self.browser_tabs[self.active_browser].loading_patients
+            && self.browser_tabs[self.active_browser].patients.is_empty()
+        {
+            match &self.browser_tabs[self.active_browser].browse_hint {
+                crate::app::types::BrowseHint::Available(msg) => {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("✓ Archive is available ({msg}).")).strong());
+                    ui.label(
+                        RichText::new(
+                            "Enter a Patient Name or Patient ID above, then press \
+                                     Connect to search.",
+                        )
+                        .weak(),
+                    );
+                }
+                crate::app::types::BrowseHint::TimedOut(secs) => {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ The query took longer than {secs} s and was cancelled."
+                        ))
+                        .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Please search for a specific Patient Name or Patient ID.")
+                            .weak(),
+                    );
+                }
+                crate::app::types::BrowseHint::None => {}
+            }
+        }
+
+        let open_attribute_files: Vec<(String, String)> = self
+            .instance_tabs
+            .iter()
+            .filter_map(|tab| {
+                if let TabContent::Attribute {
+                    sop_uid,
+                    path,
+                    loading,
+                    ..
+                } = &tab.content
+                {
+                    if *loading || path.as_os_str().is_empty() {
+                        return None;
+                    }
+                    let file_name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let label = if file_name.is_empty() {
+                        tab.label.clone()
+                    } else {
+                        format!("{}: {}", tab.label, file_name)
+                    };
+                    Some((sop_uid.clone(), label))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let has_fhir_backend = self.active_fhir_config().is_some();
+        let tab = &mut self.browser_tabs[self.active_browser];
+        let has_ref_backend = tab.reference_backend.is_some();
+        let has_delete_backend = tab.delete_backend.is_some();
+        // Salt the tree's egui state (scroll position, collapsing
+        // headers) per browser tab so tabs don't share it.
+        let tab_id = tab.id;
+        let actions = ui
+            .push_id(("browser_tab", tab_id), |ui| {
+                tree_view::show_tree(
+                    ui,
+                    &tab.patients,
+                    &mut tab.tree_state,
+                    &mut tab.selection,
+                    &open_attribute_files,
+                    &tab.search_marks,
+                    &tab.instance_refs,
+                    has_ref_backend,
+                    has_delete_backend,
+                    has_fhir_backend,
+                )
+            })
+            .inner;
+        self.handle_tree_actions(actions, ui);
+    }
+
+    /// Body of a blank browser tab (no connection yet): pick one of the saved
+    /// connections, or type an address into the global address bar.
+    fn show_browser_tab_picker(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Select a connection for this tab:").strong());
+            ui.add_space(8.0);
+            let mut picked: Option<String> = None;
+            egui::ComboBox::from_id_salt((
+                "browser_tab_picker",
+                self.browser_tabs[self.active_browser].id,
+            ))
+            .width(320.0)
+            .selected_text("Choose a connection…")
+            .show_ui(ui, |ui| {
+                for conn in &self.address_bar.history {
+                    if ui.selectable_label(false, conn.display_label()).clicked() {
+                        picked = Some(conn.address().to_owned());
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("…or type an address in the address bar above.").weak());
+            if let Some(addr) = picked {
+                self.address_bar.current = addr.clone();
+                self.address_bar.editing = addr;
+                self.connect_to_address();
+            }
+        });
     }
 }

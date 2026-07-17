@@ -14,34 +14,55 @@ fn patient_sort_key(value: &str) -> String {
 }
 
 impl DicomBrowserApp {
+    /// Status-line prefix identifying which browser tab a message belongs to.
+    /// Empty for the active tab; `"[name] "` for background tabs, since several
+    /// tabs can load concurrently.
+    fn tab_status_prefix(&self, bi: usize) -> String {
+        if bi == self.active_browser {
+            String::new()
+        } else {
+            format!("[{}] ", self.browser_tabs[bi].label())
+        }
+    }
+
     /// Drain the background task channel, release buffered frames, and finalize
     /// completed series/MPR tabs.  Call once per frame at the start of `ui()`.
     pub(super) fn process_background_results(&mut self, ui: &mut egui::Ui) {
         // ── Top-level query time-out watchdog ─────────────────────────────────
-        // Cancel a top-level query that has run past its deadline and show the
-        // "search for a specific patient" hint. The backend also self-aborts at
-        // roughly the same instant; bumping the generation discards its result.
-        if self.loading_patients
-            && let Some(deadline) = self.query_deadline
-            && std::time::Instant::now() >= deadline
-        {
-            if let Some(cancel) = self.query_cancel.take() {
-                cancel.cancel();
+        // Cancel top-level queries (in any browser tab) that have run past their
+        // deadline and show the "search for a specific patient" hint. The backend
+        // also self-aborts at roughly the same instant; bumping the generation
+        // discards its result.
+        let now = std::time::Instant::now();
+        let mut any_loading = false;
+        let mut any_timed_out = false;
+        let query_timeout_secs = self.query_timeout_secs;
+        for tab in &mut self.browser_tabs {
+            if tab.loading_patients
+                && let Some(deadline) = tab.query_deadline
+                && now >= deadline
+            {
+                if let Some(cancel) = tab.query_cancel.take() {
+                    cancel.cancel();
+                }
+                tab.loading_patients = false;
+                tab.patients_load_progress = None;
+                tab.query_deadline = None;
+                tab.query_generation += 1;
+                tab.browse_hint = BrowseHint::TimedOut(query_timeout_secs);
+                any_timed_out = true;
             }
-            self.loading_patients = false;
-            self.patients_load_progress = None;
-            self.query_deadline = None;
-            self.query_generation += 1;
-            self.browse_hint = BrowseHint::TimedOut(self.query_timeout_secs);
+            any_loading |= tab.loading_patients;
+        }
+        if any_timed_out {
             self.status = format!(
-                "Query timed out after {}s — search for a specific patient name or ID",
-                self.query_timeout_secs
+                "Query timed out after {query_timeout_secs}s — search for a specific patient name or ID"
             );
         }
         // While a query or availability probe is in flight, keep frames coming so
         // the deadline is checked and results are drained even when the tree
         // spinner is not on screen (e.g. the browser panel is hidden).
-        if self.loading_patients {
+        if any_loading {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -64,30 +85,45 @@ impl DicomBrowserApp {
                     }
                 }
                 TaskResult::PatientsLoadProgress {
+                    browser_id,
+                    query_gen,
                     processed,
                     total,
                     parsed,
                 } => {
-                    if !self.loading_patients {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    if query_gen != self.browser_tabs[bi].query_generation
+                        || !self.browser_tabs[bi].loading_patients
+                    {
                         continue; // late progress from a cancelled/timed-out scan
                     }
-                    self.patients_load_progress = Some((processed, total, parsed));
+                    self.browser_tabs[bi].patients_load_progress = Some((processed, total, parsed));
                     if total > 0 {
                         self.status = format!(
-                            "Scanning filesystem... {processed}/{total} files (parsed {parsed})"
+                            "{}Scanning filesystem... {processed}/{total} files (parsed {parsed})",
+                            self.tab_status_prefix(bi)
                         );
                     }
                 }
-                TaskResult::PatientsLoaded { query_gen, result } => {
-                    if query_gen != self.query_generation {
+                TaskResult::PatientsLoaded {
+                    browser_id,
+                    query_gen,
+                    result,
+                } => {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    if query_gen != self.browser_tabs[bi].query_generation {
                         // Superseded or already timed out — discard.
                         continue;
                     }
-                    self.loading_patients = false;
-                    self.patients_load_progress = None;
-                    self.query_deadline = None;
-                    self.query_cancel = None;
-                    self.browse_hint = BrowseHint::None;
+                    self.browser_tabs[bi].loading_patients = false;
+                    self.browser_tabs[bi].patients_load_progress = None;
+                    self.browser_tabs[bi].query_deadline = None;
+                    self.browser_tabs[bi].query_cancel = None;
+                    self.browser_tabs[bi].browse_hint = BrowseHint::None;
                     match result {
                         Ok(mut patients) => {
                             patients.sort_by(|left, right| {
@@ -98,105 +134,164 @@ impl DicomBrowserApp {
                                             .cmp(&patient_sort_key(&right.patient_id))
                                     })
                             });
-                            self.patients = patients;
-                            self.tree_state =
-                                crate::ui::tree_view::TreeViewState::from_patients(&self.patients);
-                            self.selection = crate::ui::tree_view::TreeSelection::default();
+                            let tab = &mut self.browser_tabs[bi];
+                            tab.patients = patients;
+                            tab.tree_state =
+                                crate::ui::tree_view::TreeViewState::from_patients(&tab.patients);
+                            tab.selection = crate::ui::tree_view::TreeSelection::default();
                             self.status = format!(
                                 "Connected: {}  ({} patients)",
-                                self.address_bar.current,
-                                self.patients.len()
+                                self.browser_tabs[bi].address,
+                                self.browser_tabs[bi].patients.len()
                             );
-                            self.try_progress_pending_navigation(ui.ctx());
+                            self.try_progress_pending_navigation(bi, ui.ctx());
                         }
                         Err(e) => {
                             let msg = e.to_string();
-                            if !self.try_open_tls_prompt_for_current_error(&msg) {
+                            if bi != self.active_browser
+                                || !self.try_open_tls_prompt_for_current_error(&msg)
+                            {
                                 self.status = format!("Error: {e}");
                             }
-                            self.pending_navigation = None;
+                            self.browser_tabs[bi].pending_navigation = None;
                         }
                     }
                 }
-                TaskResult::AvailabilityChecked { query_gen, result } => {
-                    if query_gen != self.query_generation {
+                TaskResult::AvailabilityChecked {
+                    browser_id,
+                    query_gen,
+                    result,
+                } => {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    if query_gen != self.browser_tabs[bi].query_generation {
                         continue; // superseded by a newer connect/query
                     }
-                    self.loading_patients = false;
-                    self.patients_load_progress = None;
+                    self.browser_tabs[bi].loading_patients = false;
+                    self.browser_tabs[bi].patients_load_progress = None;
                     match result {
                         Ok(msg) => {
-                            self.browse_hint = BrowseHint::Available(msg);
-                            self.status =
-                                format!("Connected (not queried): {}", self.address_bar.current);
+                            self.browser_tabs[bi].browse_hint = BrowseHint::Available(msg);
+                            self.status = format!(
+                                "Connected (not queried): {}",
+                                self.browser_tabs[bi].address
+                            );
                         }
                         Err(e) => {
-                            self.browse_hint = BrowseHint::None;
-                            if !self.try_open_tls_prompt_for_current_error(&e) {
+                            self.browser_tabs[bi].browse_hint = BrowseHint::None;
+                            if bi != self.active_browser
+                                || !self.try_open_tls_prompt_for_current_error(&e)
+                            {
                                 self.status = format!("Connection check failed: {e}");
                             }
                         }
                     }
                 }
-                TaskResult::SeriesStreamItem { pi, si, series } => {
-                    self.patients[pi].studies[si].series.push(series);
-                    self.tree_state.series_open[pi][si].push(false);
-                    let loaded = self.patients[pi].studies[si].series.len();
-                    self.status = format!("Loading series... ({loaded})");
+                TaskResult::SeriesStreamItem {
+                    browser_id,
+                    query_gen,
+                    pi,
+                    si,
+                    series,
+                } => {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    if query_gen != self.browser_tabs[bi].query_generation {
+                        continue; // tree was rebuilt since this stream started
+                    }
+                    let tab = &mut self.browser_tabs[bi];
+                    tab.patients[pi].studies[si].series.push(series);
+                    tab.tree_state.series_open[pi][si].push(false);
+                    let loaded = tab.patients[pi].studies[si].series.len();
+                    self.status =
+                        format!("{}Loading series... ({loaded})", self.tab_status_prefix(bi));
                 }
-                TaskResult::SeriesStreamDone { pi, si, result } => {
+                TaskResult::SeriesStreamDone {
+                    browser_id,
+                    query_gen,
+                    pi,
+                    si,
+                    result,
+                } => {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    if query_gen != self.browser_tabs[bi].query_generation {
+                        continue; // tree was rebuilt since this stream started
+                    }
                     match result {
                         Ok(()) => {
-                            let n = self.patients[pi].studies[si].series.len();
-                            self.patients[pi].studies[si].load_state =
+                            let n = self.browser_tabs[bi].patients[pi].studies[si].series.len();
+                            self.browser_tabs[bi].patients[pi].studies[si].load_state =
                                 crate::backend::LoadState::Loaded;
-                            self.status = format!("Loaded {n} series");
-                            self.try_progress_pending_navigation(ui.ctx());
+                            self.status =
+                                format!("{}Loaded {n} series", self.tab_status_prefix(bi));
+                            self.try_progress_pending_navigation(bi, ui.ctx());
                         }
                         Err(e) => {
-                            self.patients[pi].studies[si].load_state =
+                            self.browser_tabs[bi].patients[pi].studies[si].load_state =
                                 crate::backend::LoadState::Error(e.to_string());
                             let msg = e.to_string();
-                            if !self.try_open_tls_prompt_for_current_error(&msg) {
-                                self.status = format!("Error loading series: {e}");
+                            if bi != self.active_browser
+                                || !self.try_open_tls_prompt_for_current_error(&msg)
+                            {
+                                self.status = format!(
+                                    "{}Error loading series: {e}",
+                                    self.tab_status_prefix(bi)
+                                );
                             }
-                            self.pending_navigation = None;
+                            self.browser_tabs[bi].pending_navigation = None;
                         }
                     }
                     // A running search may have requested this series list
                     // (study was unexpanded when the search started); let it
                     // continue with the study's instance queries.
-                    self.on_search_series_loaded(pi, si, ui.ctx());
+                    self.on_search_series_loaded(bi, pi, si, ui.ctx());
                 }
                 TaskResult::InstancesLoaded {
+                    browser_id,
+                    query_gen,
                     pi,
                     si,
                     ri,
                     search_gen,
                     result,
                 } => {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    if query_gen != self.browser_tabs[bi].query_generation {
+                        continue; // tree was rebuilt since this query started
+                    }
                     match result {
                         Ok(mut instances) => {
                             let n = instances.len();
-                            let series = &mut self.patients[pi].studies[si].series[ri];
+                            let series =
+                                &mut self.browser_tabs[bi].patients[pi].studies[si].series[ri];
                             crate::backend::sort_instances(&mut instances, &series.modality);
                             series.instances = instances;
                             series.load_state = crate::backend::LoadState::Loaded;
                             if search_gen.is_none() {
-                                self.status = format!("Loaded {n} instances");
-                                self.try_progress_pending_navigation(ui.ctx());
+                                self.status =
+                                    format!("{}Loaded {n} instances", self.tab_status_prefix(bi));
+                                self.try_progress_pending_navigation(bi, ui.ctx());
                             }
                             if let Some(generation) = search_gen
-                                && generation == self.search.generation
-                                && self.search.running
+                                && generation == self.browser_tabs[bi].search.generation
+                                && self.browser_tabs[bi].search.running
                             {
-                                self.search.pending = self.search.pending.saturating_sub(1);
-                                if self.search.pending == 0 && self.search.pending_series == 0 {
-                                    self.search.running = false;
-                                    self.finalize_search();
-                                    if let Some(queued_text) = self.search.queued.take() {
-                                        self.search.text = queued_text;
-                                        self.start_search_queries(ui.ctx());
+                                let tab = &mut self.browser_tabs[bi];
+                                tab.search.pending = tab.search.pending.saturating_sub(1);
+                                if tab.search.pending == 0 && tab.search.pending_series == 0 {
+                                    tab.search.running = false;
+                                    self.finalize_search(bi);
+                                    if let Some(queued_text) =
+                                        self.browser_tabs[bi].search.queued.take()
+                                    {
+                                        self.browser_tabs[bi].search.text = queued_text;
+                                        self.start_search_queries(bi, ui.ctx());
                                     }
                                 }
                             }
@@ -204,26 +299,35 @@ impl DicomBrowserApp {
                         Err(e) => {
                             if let Some(generation) = search_gen {
                                 // C-FIND error during search — decrement pending and continue
-                                if generation == self.search.generation && self.search.running {
-                                    self.search.pending = self.search.pending.saturating_sub(1);
-                                    if self.search.pending == 0 && self.search.pending_series == 0
-                                    {
-                                        self.search.running = false;
-                                        self.finalize_search();
-                                        if let Some(queued_text) = self.search.queued.take() {
-                                            self.search.text = queued_text;
-                                            self.start_search_queries(ui.ctx());
+                                if generation == self.browser_tabs[bi].search.generation
+                                    && self.browser_tabs[bi].search.running
+                                {
+                                    let tab = &mut self.browser_tabs[bi];
+                                    tab.search.pending = tab.search.pending.saturating_sub(1);
+                                    if tab.search.pending == 0 && tab.search.pending_series == 0 {
+                                        tab.search.running = false;
+                                        self.finalize_search(bi);
+                                        if let Some(queued_text) =
+                                            self.browser_tabs[bi].search.queued.take()
+                                        {
+                                            self.browser_tabs[bi].search.text = queued_text;
+                                            self.start_search_queries(bi, ui.ctx());
                                         }
                                     }
                                 }
                             } else {
-                                self.patients[pi].studies[si].series[ri].load_state =
-                                    crate::backend::LoadState::Error(e.to_string());
+                                self.browser_tabs[bi].patients[pi].studies[si].series[ri]
+                                    .load_state = crate::backend::LoadState::Error(e.to_string());
                                 let msg = e.to_string();
-                                if !self.try_open_tls_prompt_for_current_error(&msg) {
-                                    self.status = format!("Error loading instances: {e}");
+                                if bi != self.active_browser
+                                    || !self.try_open_tls_prompt_for_current_error(&msg)
+                                {
+                                    self.status = format!(
+                                        "{}Error loading instances: {e}",
+                                        self.tab_status_prefix(bi)
+                                    );
                                 }
-                                self.pending_navigation = None;
+                                self.browser_tabs[bi].pending_navigation = None;
                             }
                         }
                     }
@@ -531,8 +635,18 @@ impl DicomBrowserApp {
                         *loading = false;
                     }
                 }
-                TaskResult::ReferencesLoaded { sop_uid, result } => {
-                    let entry = self.instance_refs.entry(sop_uid).or_default();
+                TaskResult::ReferencesLoaded {
+                    browser_id,
+                    sop_uid,
+                    result,
+                } => {
+                    let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                        continue; // tab closed
+                    };
+                    let entry = self.browser_tabs[bi]
+                        .instance_refs
+                        .entry(sop_uid)
+                        .or_default();
                     match result {
                         Ok((from, to)) => {
                             entry.from = from;
@@ -546,6 +660,7 @@ impl DicomBrowserApp {
                 }
                 TaskResult::RegParsed {
                     tab_idx,
+                    backend,
                     primary_series_uid,
                     primary_study_uid,
                     reg_matrix,
@@ -559,21 +674,20 @@ impl DicomBrowserApp {
                         viewer.reg_matrix_fwd = Some(reg_matrix);
                         viewer.reg_matrix_inv = Some(reg_matrix_inv);
                     }
-                    // Kick off primary series loading through the normal MPR pipeline.
-                    if let Some(backend) = self.backend.as_ref().map(Arc::clone) {
-                        let tx = self.task_tx.clone();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || {
-                            decode_series_frames(
-                                backend,
-                                primary_study_uid,
-                                primary_series_uid,
-                                tab_idx,
-                                tx,
-                                ctx,
-                            );
-                        });
-                    }
+                    // Kick off primary series loading through the normal MPR
+                    // pipeline, on the backend the REG instance came from.
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        decode_series_frames(
+                            backend,
+                            primary_study_uid,
+                            primary_series_uid,
+                            tab_idx,
+                            tx,
+                            ctx,
+                        );
+                    });
                     self.status = "REG parsed — loading primary series…".to_owned();
                 }
                 TaskResult::RegSecondaryVolumeReady {
@@ -702,7 +816,7 @@ impl DicomBrowserApp {
                     // connect_to_address() drops any previous zip guard; set the
                     // new one afterwards so it outlives the background scan.
                     self.connect_to_address();
-                    self.backend_zip_guard = Some(temp_guard);
+                    self.browser_tabs[self.active_browser].backend_zip_guard = Some(temp_guard);
                 }
                 TaskResult::ZipExtractFailed { error } => {
                     self.status = format!("ZIP extraction failed: {error}");
@@ -710,19 +824,27 @@ impl DicomBrowserApp {
                 TaskResult::DeleteSetReady { tab_idx, targets } => {
                     let count = targets.len();
                     if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
-                        && let TabContent::Delete { viewer } = &mut tab.content
+                        && let TabContent::Delete { viewer, .. } = &mut tab.content
                     {
                         viewer.set_targets(targets);
                     }
                     self.status = format!("Delete: {count} instance(s) to review.");
                 }
-                TaskResult::DeleteDone { deleted, failed } => {
+                TaskResult::DeleteDone {
+                    browser_id,
+                    deleted,
+                    failed,
+                } => {
                     self.status = if failed == 0 {
                         format!("Deleted {deleted} instance(s).")
                     } else {
                         format!("Deleted {deleted} instance(s); {failed} failed.")
                     };
-                    self.refresh_from_backend();
+                    // Refresh the browser tab the delete originated from (if it
+                    // is still open).
+                    if let Some(bi) = self.browser_idx_by_id(browser_id) {
+                        self.refresh_tab_from_backend(bi);
+                    }
                 }
             }
         }

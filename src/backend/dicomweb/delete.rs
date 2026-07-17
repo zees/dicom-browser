@@ -257,9 +257,14 @@ fn plan_delete_requests(
     let mut study_total: HashMap<&str, usize> = HashMap::new();
     let mut series_total: HashMap<(&str, &str), usize> = HashMap::new();
     for t in all {
-        *study_total.entry(t.study_instance_uid.as_str()).or_insert(0) += 1;
+        *study_total
+            .entry(t.study_instance_uid.as_str())
+            .or_insert(0) += 1;
         *series_total
-            .entry((t.study_instance_uid.as_str(), t.series_instance_uid.as_str()))
+            .entry((
+                t.study_instance_uid.as_str(),
+                t.series_instance_uid.as_str(),
+            ))
             .or_insert(0) += 1;
     }
 

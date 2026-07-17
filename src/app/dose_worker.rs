@@ -179,8 +179,9 @@ pub(super) fn load_dose_selection(
                 Some(f) if f != info.frame_of_reference_uid => {
                     let _ = tx.send(TaskResult::SeriesViewerError {
                         tab_idx,
-                        error: "Selected doses use different frames of reference and cannot be summed."
-                            .to_owned(),
+                        error:
+                            "Selected doses use different frames of reference and cannot be summed."
+                                .to_owned(),
                     });
                     ctx.request_repaint();
                     return;
@@ -369,7 +370,11 @@ fn spacing_along_axis(g: &DecodedDose, axis: usize) -> Option<f32> {
         .into_iter()
         .filter(|(dir, _)| {
             let dominant = (0..3).fold(0, |best, i| {
-                if dir[i].abs() > dir[best].abs() { i } else { best }
+                if dir[i].abs() > dir[best].abs() {
+                    i
+                } else {
+                    best
+                }
             });
             dominant == axis
         })
@@ -387,11 +392,7 @@ fn sample_dose(g: &DecodedDose, p: [f32; 3]) -> f32 {
     let col = [g.iop[0], g.iop[1], g.iop[2]];
     let row = [g.iop[3], g.iop[4], g.iop[5]];
     let nrm = cross3(col, row);
-    let off = [
-        p[0] - v.origin[0],
-        p[1] - v.origin[1],
-        p[2] - v.origin[2],
-    ];
+    let off = [p[0] - v.origin[0], p[1] - v.origin[1], p[2] - v.origin[2]];
     let c = dot3(off, col) / dx;
     let r = dot3(off, row) / dy;
     let k = dot3(off, nrm) / dz;

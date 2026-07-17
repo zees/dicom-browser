@@ -109,11 +109,7 @@ fn show_dose_selection_section(viewer: &mut MprViewer, ui: &mut Ui) {
     if sel.loading {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(12.0));
-            ui.label(
-                RichText::new("Loading dose…")
-                    .small()
-                    .color(TEXT_SECONDARY),
-            );
+            ui.label(RichText::new("Loading dose…").small().color(TEXT_SECONDARY));
         });
     } else if ui.small_button("Select doses…").clicked() {
         sel.staged = sel.shown.clone();

@@ -900,9 +900,11 @@ impl MprViewer {
                 const ERR: Color32 = Color32::from_rgb(220, 80, 80);
                 if n_staged > 1 && mixes_plan_beam {
                     ui.label(
-                        RichText::new("⚠ Mixing PLAN and BEAM doses — the sum may double-count dose.")
-                            .small()
-                            .color(WARN),
+                        RichText::new(
+                            "⚠ Mixing PLAN and BEAM doses — the sum may double-count dose.",
+                        )
+                        .small()
+                        .color(WARN),
                     );
                 }
                 if n_staged > 1 && plan_overlap {
@@ -925,10 +927,8 @@ impl MprViewer {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let can_apply = n_staged >= 1
-                        && staged != sel.shown
-                        && !sel.loading
-                        && !for_conflict;
+                    let can_apply =
+                        n_staged >= 1 && staged != sel.shown && !sel.loading && !for_conflict;
                     if ui
                         .add_enabled(can_apply, egui::Button::new("Apply"))
                         .clicked()

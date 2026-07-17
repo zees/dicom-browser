@@ -670,7 +670,7 @@ pub fn looks_like_address_input(input: &str) -> bool {
 /// Build a default `Connection` for an ad-hoc address string (no saved config).
 pub fn default_connection_for_address(addr: &str) -> Connection {
     let addr = addr.trim().to_owned();
-    match classify_address(&addr) {
+    let mut connection = match classify_address(&addr) {
         AddressKind::Dimse => {
             let (base, use_tls) = if let Some(stripped) = addr.strip_prefix("dimses://") {
                 (stripped.trim_end_matches('/').to_owned(), true)
@@ -685,7 +685,9 @@ pub fn default_connection_for_address(addr: &str) -> Connection {
         }
         AddressKind::DICOMweb => Connection::DicomWeb(DicomWebConfig::new(addr)),
         AddressKind::FileSystem => Connection::FileSystem(FileSystemConfig::new(addr)),
-    }
+    };
+    connection.ensure_name();
+    connection
 }
 
 /// Resolve an address string into a `ResolvedAddress`.
@@ -695,14 +697,18 @@ pub fn default_connection_for_address(addr: &str) -> Connection {
 /// used.  Otherwise a default config for the detected type is created.
 pub fn resolve_address(input: &str, saved: &[Connection]) -> ResolvedAddress {
     let addr = input.trim();
-    match classify_address(addr) {
+    let mut resolved = match classify_address(addr) {
         AddressKind::DICOMweb => resolve_dicomweb(addr, saved),
         AddressKind::Dimse => resolve_dimse(addr, saved),
         AddressKind::FileSystem if addr.starts_with("dicomfile://") => {
             resolve_dicomfile(addr, saved)
         }
         AddressKind::FileSystem => resolve_filesystem(addr, saved),
-    }
+    };
+    // Connection names are mandatory (tab labels); ad-hoc addresses get one
+    // derived from the address.
+    resolved.connection.ensure_name();
+    resolved
 }
 
 fn resolve_dicomweb(addr: &str, saved: &[Connection]) -> ResolvedAddress {

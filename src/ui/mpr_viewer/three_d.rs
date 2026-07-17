@@ -1593,9 +1593,8 @@ mod tests {
         for z in 0..n {
             for y in 0..n {
                 for x in 0..n {
-                    let d2 = (x as f32 - c).powi(2)
-                        + (y as f32 - c).powi(2)
-                        + (z as f32 - c).powi(2);
+                    let d2 =
+                        (x as f32 - c).powi(2) + (y as f32 - c).powi(2) + (z as f32 - c).powi(2);
                     if d2 <= r * r {
                         data[[z, y, x]] = 0.0;
                     }

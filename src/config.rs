@@ -594,6 +594,93 @@ impl Connection {
             Connection::FileSystem(c) => &mut c.name,
         }
     }
+
+    /// Human-readable backend type, e.g. for tab hover tooltips.
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Connection::Dimse(_) => "DIMSE",
+            Connection::DicomWeb(_) => "DICOMWeb",
+            Connection::Fhir(_) => "FHIR",
+            Connection::FileSystem(_) => "File System",
+        }
+    }
+
+    /// TLS state of this connection: `Some(true/false)` for network backends,
+    /// `None` where TLS does not apply (filesystem).
+    pub fn tls_enabled(&self) -> Option<bool> {
+        match self {
+            Connection::Dimse(c) => Some(c.use_tls),
+            Connection::DicomWeb(c) => Some(c.address.trim().starts_with("https://")),
+            Connection::Fhir(c) => Some(c.address.trim().starts_with("https://")),
+            Connection::FileSystem(_) => None,
+        }
+    }
+
+    /// Derive a display name from the address: `host:port` for DIMSE, the URL
+    /// host for DICOMweb/FHIR, the last path component for filesystem folders.
+    /// Falls back to the raw address when nothing sensible can be extracted.
+    pub fn derived_name(&self) -> String {
+        match self {
+            Connection::Dimse(c) => derive_dimse_name(&c.address),
+            Connection::DicomWeb(c) => derive_url_name(&c.address),
+            Connection::Fhir(c) => derive_url_name(&c.address),
+            Connection::FileSystem(c) => derive_path_name(&c.address),
+        }
+    }
+
+    /// Fill in a derived name when none is set. Connection names are mandatory
+    /// (tab labels); this keeps legacy configs and ad-hoc addresses valid.
+    pub fn ensure_name(&mut self) {
+        let missing = self.name().is_none_or(|n| n.trim().is_empty());
+        if missing {
+            let name = self.derived_name();
+            if !name.is_empty() {
+                *self.name_mut() = Some(name);
+            }
+        }
+    }
+}
+
+fn derive_dimse_name(address: &str) -> String {
+    let addr = address.trim();
+    let base = addr
+        .strip_prefix("dimses://")
+        .or_else(|| addr.strip_prefix("dimse://"))
+        .unwrap_or(addr)
+        .trim_end_matches('/');
+    // AET@host:port → host:port
+    let host_port = base.rsplit('@').next().unwrap_or(base);
+    if host_port.is_empty() {
+        addr.to_owned()
+    } else {
+        host_port.to_owned()
+    }
+}
+
+fn derive_url_name(address: &str) -> String {
+    let addr = address.trim();
+    let rest = addr
+        .strip_prefix("https://")
+        .or_else(|| addr.strip_prefix("http://"))
+        .unwrap_or(addr);
+    let host = rest.split('/').next().unwrap_or("");
+    // strip userinfo if present
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if host.is_empty() {
+        addr.to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+fn derive_path_name(address: &str) -> String {
+    let trimmed = address.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| address.trim().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -662,8 +749,16 @@ pub struct Config {
     #[serde(default)]
     pub connections: Vec<Connection>,
     /// Index into `connections` of the last-used connection.
+    /// Legacy (pre browser-tabs); read for migration into `open_tabs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connection_idx: Option<usize>,
+    /// Addresses of the browser tabs open when the app last exited, in tab
+    /// order. Restored (and reconnected) on startup.
+    #[serde(default)]
+    pub open_tabs: Vec<String>,
+    /// Index into `open_tabs` of the active browser tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<usize>,
     /// Named DICOM destinations shown in the Send dialog for push modes.
     #[serde(default)]
     pub send_destinations: Vec<SendDestination>,
@@ -677,7 +772,7 @@ impl Config {
         if old_path.exists() && !path.exists() {
             let _ = std::fs::rename(&old_path, &path);
         }
-        if path.exists() {
+        let mut cfg = if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(s) => toml::from_str(&s).unwrap_or_default(),
                 Err(_) => Config::default(),
@@ -691,6 +786,22 @@ impl Config {
                 let _ = std::fs::write(&path, s);
             }
             cfg
+        };
+        cfg.normalize();
+        cfg
+    }
+
+    /// Fill in derived names for legacy unnamed connections and migrate the
+    /// legacy `last_connection_idx` into the `open_tabs` list.
+    fn normalize(&mut self) {
+        for conn in &mut self.connections {
+            conn.ensure_name();
+        }
+        if self.open_tabs.is_empty()
+            && let Some(addr) = self.last_address().map(str::to_owned)
+        {
+            self.open_tabs = vec![addr];
+            self.active_tab = Some(0);
         }
     }
 
@@ -867,4 +978,95 @@ fn settings_path() -> PathBuf {
 
 pub fn log_dir() -> PathBuf {
     config_dir().join("logs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_name_dimse() {
+        assert_eq!(
+            derive_dimse_name("ORTHANC@pacs.local:4242"),
+            "pacs.local:4242"
+        );
+        assert_eq!(
+            derive_dimse_name("dimse://ORTHANC@pacs.local:4242/"),
+            "pacs.local:4242"
+        );
+        assert_eq!(
+            derive_dimse_name("dimses://pacs.local:4242"),
+            "pacs.local:4242"
+        );
+        assert_eq!(derive_dimse_name("pacs.local:4242"), "pacs.local:4242");
+    }
+
+    #[test]
+    fn derive_name_url() {
+        assert_eq!(
+            derive_url_name("https://pacs.example.org/dicom-web"),
+            "pacs.example.org"
+        );
+        assert_eq!(derive_url_name("http://localhost:8042"), "localhost:8042");
+        assert_eq!(derive_url_name("https://user@host.org/x"), "host.org");
+    }
+
+    #[test]
+    fn derive_name_path() {
+        assert_eq!(derive_path_name("/mnt/data/dcm/"), "dcm");
+        assert_eq!(derive_path_name("/mnt/data/dcm"), "dcm");
+        assert_eq!(derive_path_name("C:\\Users\\me\\dicom"), "dicom");
+        assert_eq!(derive_path_name("/"), "/");
+    }
+
+    #[test]
+    fn ensure_name_fills_only_missing() {
+        let mut c = Connection::DicomWeb(DicomWebConfig::new("https://pacs.example.org/dicom-web"));
+        c.ensure_name();
+        assert_eq!(c.name(), Some("pacs.example.org"));
+
+        let mut named = Connection::FileSystem(FileSystemConfig::new("/mnt/data/dcm"));
+        *named.name_mut() = Some("My Files".to_owned());
+        named.ensure_name();
+        assert_eq!(named.name(), Some("My Files"));
+    }
+
+    #[test]
+    fn config_open_tabs_roundtrip_and_migration() {
+        let mut cfg = Config {
+            connections: vec![Connection::FileSystem(FileSystemConfig::new(
+                "/mnt/data/dcm",
+            ))],
+            last_connection_idx: Some(0),
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.open_tabs, vec!["/mnt/data/dcm".to_owned()]);
+        assert_eq!(cfg.active_tab, Some(0));
+        assert_eq!(cfg.connections[0].name(), Some("dcm"));
+
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.open_tabs, cfg.open_tabs);
+        assert_eq!(parsed.active_tab, cfg.active_tab);
+    }
+
+    #[test]
+    fn tls_enabled_per_kind() {
+        assert_eq!(
+            Connection::DicomWeb(DicomWebConfig::new("https://x/dicom-web")).tls_enabled(),
+            Some(true)
+        );
+        assert_eq!(
+            Connection::Fhir(FhirConfig::new("http://x/fhir")).tls_enabled(),
+            Some(false)
+        );
+        assert_eq!(
+            Connection::FileSystem(FileSystemConfig::new("/x")).tls_enabled(),
+            None
+        );
+        let mut dimse = DimseConfig::new("A@h:1");
+        dimse.use_tls = true;
+        assert_eq!(Connection::Dimse(dimse).tls_enabled(), Some(true));
+    }
 }

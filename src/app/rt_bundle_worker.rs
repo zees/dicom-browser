@@ -203,7 +203,11 @@ fn float_list(obj: &DefaultDicomObject, tag: Tag) -> Option<Vec<f32>> {
         .flat_map(|s| s.split('\\'))
         .filter_map(|s| s.trim().parse::<f32>().ok())
         .collect();
-    if values.is_empty() { None } else { Some(values) }
+    if values.is_empty() {
+        None
+    } else {
+        Some(values)
+    }
 }
 
 fn usize_at(obj: &DefaultDicomObject, tag: Tag) -> Option<usize> {
@@ -243,8 +247,7 @@ fn dose_extent_mm(obj: &DefaultDicomObject) -> Option<([f32; 3], [f32; 3])> {
     ];
 
     // Per-frame offsets along the normal; a single frame defaults to [0].
-    let offsets =
-        float_list(obj, TAG_GRID_FRAME_OFFSET_VEC).unwrap_or_else(|| vec![0.0; nframes]);
+    let offsets = float_list(obj, TAG_GRID_FRAME_OFFSET_VEC).unwrap_or_else(|| vec![0.0; nframes]);
     let (off_first, off_last) = (
         offsets.first().copied().unwrap_or(0.0),
         offsets.last().copied().unwrap_or(0.0),

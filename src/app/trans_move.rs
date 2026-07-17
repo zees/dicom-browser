@@ -25,7 +25,7 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ii: Option<usize>,
     ) -> Option<TransMoveSpec> {
-        let backend = self.backend.as_ref()?;
+        let backend = self.browser_tabs[self.active_browser].backend.as_ref()?;
         let source_label = format!(
             "{} — {}",
             backend.name(),
@@ -35,7 +35,7 @@ impl DicomBrowserApp {
         let studies = match (si, ri, ii) {
             // Single instance
             (Some(si), Some(ri), Some(ii)) => {
-                let study = &self.patients[pi].studies[si];
+                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                 let series = &study.series[ri];
                 let inst = &series.instances[ii];
                 vec![TransMoveStudy {
@@ -57,7 +57,7 @@ impl DicomBrowserApp {
             }
             // Single series (instances may or may not be loaded)
             (Some(si), Some(ri), None) => {
-                let study = &self.patients[pi].studies[si];
+                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                 let series = &study.series[ri];
                 let instances = series
                     .instances
@@ -83,7 +83,7 @@ impl DicomBrowserApp {
             }
             // Single study (series may or may not be loaded)
             (Some(si), None, _) => {
-                let study = &self.patients[pi].studies[si];
+                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                 let series = study
                     .series
                     .iter()
@@ -114,7 +114,7 @@ impl DicomBrowserApp {
                 }]
             }
             // Patient — all studies
-            (None, _, _) => self.patients[pi]
+            (None, _, _) => self.browser_tabs[self.active_browser].patients[pi]
                 .studies
                 .iter()
                 .map(|study| {
@@ -163,7 +163,7 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ii: Option<usize>,
     ) -> String {
-        let patient = &self.patients[pi];
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
         match (si, ri, ii) {
             (Some(si), Some(ri), Some(ii)) => {
                 let inst = &patient.studies[si].series[ri].instances[ii];
@@ -185,7 +185,11 @@ impl DicomBrowserApp {
         &self,
         selection: &DiffSelection,
     ) -> Option<TransMoveSpec> {
-        for (pi, patient) in self.patients.iter().enumerate() {
+        for (pi, patient) in self.browser_tabs[self.active_browser]
+            .patients
+            .iter()
+            .enumerate()
+        {
             for (si, study) in patient.studies.iter().enumerate() {
                 if study.study_instance_uid != selection.study_uid {
                     continue;

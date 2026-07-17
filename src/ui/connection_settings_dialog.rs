@@ -263,8 +263,12 @@ impl EntryEditBuffer {
             && self.move_port.trim().parse::<u16>().is_err()
     }
 
+    fn name_error(&self) -> bool {
+        self.name.trim().is_empty()
+    }
+
     fn is_valid(&self) -> bool {
-        if self.address.trim().is_empty() {
+        if self.name.trim().is_empty() || self.address.trim().is_empty() {
             return false;
         }
         if self.kind == ConnectionKind::Dimse && self.retrieve_method == RetrieveMethod::CMove {
@@ -580,9 +584,19 @@ impl ConnectionSettingsDialog {
                         });
                     ui.end_row();
 
-                    ui.label("Name (optional):");
+                    ui.label("Name:");
                     ui.text_edit_singleline(&mut self.buffer.name);
                     ui.end_row();
+
+                    if self.buffer.name_error() {
+                        ui.label("");
+                        ui.label(
+                            egui::RichText::new("⚠ Name is required")
+                                .color(egui::Color32::RED)
+                                .small(),
+                        );
+                        ui.end_row();
+                    }
 
                     ui.label("Address:");
                     ui.add(
