@@ -6,9 +6,9 @@ use log::warn;
 use ndarray::Array3;
 
 use crate::backend::DicomBackend;
-use crate::model::{Colormap, DecodedDose, DoseColorStop, ImageVolume, OverlayLayer, RtDoseInfo};
-
-use egui::Color32;
+use crate::model::{
+    Colormap, DecodedDose, ImageVolume, OverlayLayer, RtDoseInfo, default_dose_stops,
+};
 
 use super::types::TaskResult;
 
@@ -504,25 +504,6 @@ fn resample_and_sum(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
         iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         max_gy,
     })
-}
-
-// ── Dose stop defaults ────────────────────────────────────────────────────────
-
-fn default_dose_stops(max_gy: f32) -> Vec<DoseColorStop> {
-    [
-        (0.10, Color32::from_rgb(0, 0, 139)),     // dark blue
-        (0.28, Color32::from_rgb(0, 128, 0)),     // dark green
-        (0.46, Color32::from_rgb(144, 238, 144)), // light green
-        (0.64, Color32::from_rgb(255, 255, 0)),   // yellow
-        (0.82, Color32::from_rgb(255, 140, 0)),   // orange
-        (1.00, Color32::from_rgb(139, 0, 0)),     // dark red
-    ]
-    .iter()
-    .map(|&(frac, color)| DoseColorStop {
-        dose_gy: frac * max_gy,
-        color,
-    })
-    .collect()
 }
 
 // ── Internal decoder ──────────────────────────────────────────────────────────

@@ -728,13 +728,37 @@ impl MprViewer {
     /// if none exists) and invalidate every consumer of the dose grid. Unlike
     /// [`push_overlay`](Self::push_overlay) this runs long after the initial
     /// load, so the viewports must be invalidated explicitly.
-    pub fn set_dose_overlay(&mut self, overlay: OverlayLayer) {
+    ///
+    /// The colour scale is **never silently re-anchored**: the previous
+    /// overlay's stops (including user edits), alpha, visibility, and lower
+    /// display threshold carry over. When the new dose exceeds the palette's
+    /// top stop (a sum), magenta/white extension stops are appended so the
+    /// excess is visible in colours the base scale could not produce; a
+    /// smaller dose keeps the base scale (see the Dose pane's rescale button).
+    pub fn set_dose_overlay(&mut self, mut overlay: OverlayLayer) {
         match self
             .overlays
             .iter_mut()
             .find(|o| o.colormap == crate::model::Colormap::Wash)
         {
-            Some(slot) => *slot = overlay,
+            Some(slot) => {
+                // The incoming overlay's display_range.1 is the displayed max.
+                let new_max = overlay.display_range.1;
+                let mut stops = slot.dose_stops.clone();
+                let extended = crate::model::extend_dose_stops(&mut stops, new_max);
+                overlay.dose_stops = stops;
+                overlay.display_range = (
+                    slot.display_range.0,
+                    if extended {
+                        new_max
+                    } else {
+                        slot.display_range.1
+                    },
+                );
+                overlay.alpha = slot.alpha;
+                overlay.visible = slot.visible;
+                *slot = overlay;
+            }
             None => self.overlays.push(overlay),
         }
         self.refresh_isocenter_markers();
