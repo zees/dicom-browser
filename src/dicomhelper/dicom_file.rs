@@ -14,6 +14,25 @@ use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
 // Tree node model
 // ---------------------------------------------------------------------------
 
+/// The document format a [`NodeValue::Embedded`] node was decoded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedFormat {
+    Xml,
+    Json,
+    Yaml,
+}
+
+impl EmbeddedFormat {
+    /// Short label shown in place of the VR for embedded-document nodes.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Xml => "XML",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeValue {
     /// A regular primitive attribute.
@@ -28,11 +47,14 @@ pub enum NodeValue {
     SequenceItem { index: usize },
     /// Pixel data / other non-text value.
     Other { vr: String },
-    /// A node decoded from XML embedded in an attribute value. The XML element
-    /// or attribute name is carried by [`AttrNode::keyword`] (attributes are
-    /// `@`-prefixed); `value` is the element's text content or the attribute
-    /// value. `is_attribute` distinguishes XML attributes from elements.
-    Xml { value: String, is_attribute: bool },
+    /// A node decoded from a document (XML/JSON/YAML) embedded in an attribute
+    /// value. The element name, object key or `[i]` array index is carried by
+    /// [`AttrNode::keyword`] (XML attributes are `@`-prefixed); `value` is the
+    /// node's text content or a `{n keys}` / `[n items]` container summary.
+    Embedded {
+        format: EmbeddedFormat,
+        value: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -115,18 +137,19 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
             let vr = format!("{}", elem.vr());
             let multiplicity = pv.multiplicity();
             let mut display = pv.to_str().into_owned();
-            // Some attributes carry an XML document as their value (directly in a
-            // text VR, or as bytes in OB/OW/UN). When one is detected, expose the
-            // decoded XML tree as children so it can be unfolded like a sequence.
-            let children = match crate::dicomhelper::xml_decode::decode_embedded_xml(
+            // Some attributes carry an XML/JSON/YAML document as their value
+            // (directly in a text VR, or as bytes in OB/OW/UN). When one is
+            // detected, expose the decoded tree as children so it can be
+            // unfolded like a sequence.
+            let children = match crate::dicomhelper::embedded_decode::decode_embedded(
                 elem,
                 &vr,
                 multiplicity,
                 &display,
             ) {
-                Some(xml) => {
-                    display = xml.preview;
-                    xml.nodes
+                Some(doc) => {
+                    display = doc.preview;
+                    doc.nodes
                 }
                 None => vec![],
             };
@@ -278,7 +301,13 @@ mod tests {
         assert!(matches!(&n.value, NodeValue::Primitive { vr, .. } if vr == "UT"));
         assert_eq!(n.children.len(), 1);
         assert_eq!(n.children[0].keyword, "<Report>");
-        assert!(matches!(n.children[0].value, NodeValue::Xml { .. }));
+        assert!(matches!(
+            n.children[0].value,
+            NodeValue::Embedded {
+                format: EmbeddedFormat::Xml,
+                ..
+            }
+        ));
     }
 
     #[test]

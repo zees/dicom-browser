@@ -42,12 +42,14 @@ pub struct DiffRow {
 enum NodeMatchKey {
     Tag(Tag),
     SequenceItem(usize),
-    /// XML nodes carry no DICOM tag; they are matched by a hash of their
-    /// element/attribute name so like-named nodes pair up across the two files.
-    Xml(u64),
+    /// Embedded-document nodes (XML/JSON/YAML) carry no DICOM tag; they are
+    /// matched by a hash of their keyword (element name, object key, `[i]`)
+    /// so like-named nodes pair up across the two files.
+    Embedded(u64),
 }
 
-/// FNV-1a hash of a string, used to build a `Copy` match key for XML nodes.
+/// FNV-1a hash of a string, used to build a `Copy` match key for
+/// embedded-document nodes.
 fn hash_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
@@ -197,7 +199,7 @@ fn aggregate_children_status(children: &[DiffRow]) -> FieldStatus {
 fn node_key(node: &AttrNode) -> NodeMatchKey {
     match &node.value {
         NodeValue::SequenceItem { index } => NodeMatchKey::SequenceItem(*index),
-        NodeValue::Xml { .. } => NodeMatchKey::Xml(hash_str(&node.keyword)),
+        NodeValue::Embedded { .. } => NodeMatchKey::Embedded(hash_str(&node.keyword)),
         _ => NodeMatchKey::Tag(node.tag),
     }
 }
@@ -227,7 +229,9 @@ fn attr_value_from_node(node: &AttrNode) -> AttrValue {
             format!("<Sequence item {}>", index + 1),
         ),
         NodeValue::Other { vr } => (vr.clone(), "-".to_owned(), "<Binary value>".to_owned()),
-        NodeValue::Xml { value, .. } => ("XML".to_owned(), "-".to_owned(), value.clone()),
+        NodeValue::Embedded { format, value } => {
+            (format.label().to_owned(), "-".to_owned(), value.clone())
+        }
     };
 
     AttrValue {
