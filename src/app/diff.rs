@@ -97,6 +97,25 @@ impl DicomBrowserApp {
             })
     }
 
+    /// Whether two diff sources denote the very same copy of an instance —
+    /// same SOP on the same backend, or the same local file. A matching SOP
+    /// Instance UID alone is not enough: the same UID fetched from two
+    /// different servers (or a file vs. a server) is exactly what one diffs to
+    /// check reconciliation changes.
+    fn is_same_instance_copy(left: &DiffSource, right: &DiffSource) -> bool {
+        if left.sop_uid() != right.sop_uid() {
+            return false;
+        }
+        match (left, right) {
+            (
+                DiffSource::Remote { backend: a, .. },
+                DiffSource::Remote { backend: b, .. },
+            ) => Arc::ptr_eq(a, b),
+            (DiffSource::Local { path: a, .. }, DiffSource::Local { path: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     pub(super) fn open_diff_between(
         &mut self,
         left: DiffSource,
@@ -106,21 +125,29 @@ impl DicomBrowserApp {
         let left_uid = left.sop_uid().to_owned();
         let right_uid = right.sop_uid().to_owned();
 
-        if left_uid == right_uid {
-            self.status = "Diff requires two different instances".to_owned();
+        if Self::is_same_instance_copy(&left, &right) {
+            self.status =
+                "Diff requires two different instances (this is the same copy on the same source)"
+                    .to_owned();
             return;
         }
 
-        if let Some(idx) = self.instance_tabs.iter().position(|tab| {
-            matches!(
-                &tab.content,
-                TabContent::Diff {
-                    left_sop_uid,
-                    right_sop_uid,
-                    ..
-                } if *left_sop_uid == left_uid && *right_sop_uid == right_uid
-            )
-        }) {
+        // Focus an already-open diff of the same pair. Same-UID diffs (the
+        // cross-server reconciliation case) are skipped here: the UID pair
+        // alone cannot tell which servers the sides came from, so always open
+        // a fresh tab for those.
+        if left_uid != right_uid
+            && let Some(idx) = self.instance_tabs.iter().position(|tab| {
+                matches!(
+                    &tab.content,
+                    TabContent::Diff {
+                        left_sop_uid,
+                        right_sop_uid,
+                        ..
+                    } if *left_sop_uid == left_uid && *right_sop_uid == right_uid
+                )
+            })
+        {
             self.active_tab = idx;
             self.show_viewer = true;
             return;
