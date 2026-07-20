@@ -1,0 +1,459 @@
+// ---------------------------------------------------------------------------
+// Smoothed structure reconstruction: build a 3D signed distance field from RT
+// structure contours, extract a triangle mesh via marching tetrahedra, and
+// slice the mesh against arbitrary planes to draw MPR / BEV overlays.
+//
+// The mesh-based pipeline replaces the previous binary voxel occupancy mask,
+// removing the stair-step appearance of contours in coronal / sagittal views.
+// ---------------------------------------------------------------------------
+
+mod bvh;
+mod marching;
+mod query;
+mod sdf_contour;
+mod sdf_mask;
+mod types;
+
+use crate::model::SegMask;
+
+use bvh::build_bvh;
+use marching::marching_tetrahedra;
+use sdf_contour::build_sdf;
+use sdf_mask::build_sdf_from_mask;
+use types::SignedDistanceField;
+
+use super::types::ResolvedContourSampling;
+
+pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh};
+pub(super) use types::StructureMesh;
+
+#[cfg(test)]
+use query::intersect_mesh_with_axis_plane;
+#[cfg(test)]
+use sdf_contour::{MAX_SDF_VOXELS, build_sdf_with_budget};
+#[cfg(test)]
+use super::types::Plane;
+
+// ── Orchestrator ─────────────────────────────────────────────────────────────
+
+/// Build a smoothed triangle mesh for one RT structure.
+///
+/// `ct_spacing` is `(dz, dy, dx)` — the SDF grid uses the in-plane spacings
+/// directly and oversamples along z to recover sub-slice smoothness.
+pub(super) fn build_structure_mesh(
+    resolved: &[ResolvedContourSampling],
+    ct_spacing: (f32, f32, f32),
+) -> Option<StructureMesh> {
+    let sdf = build_sdf(resolved, ct_spacing)?;
+    mesh_from_sdf(sdf)
+}
+
+/// Build a smoothed triangle mesh for one DICOM Segmentation segment from its
+/// binary voxel occupancy grid.
+pub(super) fn build_structure_mesh_from_mask(mask: &SegMask) -> Option<StructureMesh> {
+    let sdf = build_sdf_from_mask(mask)?;
+    mesh_from_sdf(sdf)
+}
+
+/// Shared tail of the mesh pipeline: iso-surface extraction, AABB, BVH, volume.
+fn mesh_from_sdf(sdf: SignedDistanceField) -> Option<StructureMesh> {
+    let (vertices, triangles) = marching_tetrahedra(&sdf);
+    if triangles.is_empty() {
+        return None;
+    }
+
+    let (aabb_min, aabb_max) = compute_aabb(&vertices);
+    let bvh = build_bvh(&vertices, &triangles);
+    let voxel_mm3 = mesh_volume_mm3(&vertices, &triangles);
+
+    Some(StructureMesh {
+        vertices,
+        triangles,
+        aabb_min,
+        aabb_max,
+        bvh,
+        voxel_mm3,
+    })
+}
+
+// ── Volume (divergence theorem) ──────────────────────────────────────────────
+
+fn mesh_volume_mm3(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> f32 {
+    let mut sum = 0.0f64;
+    for t in triangles {
+        let a = vertices[t[0] as usize];
+        let b = vertices[t[1] as usize];
+        let c = vertices[t[2] as usize];
+        // Signed volume of tet (origin, a, b, c) = (a · (b × c)) / 6.
+        let bxc = [
+            b[1] * c[2] - b[2] * c[1],
+            b[2] * c[0] - b[0] * c[2],
+            b[0] * c[1] - b[1] * c[0],
+        ];
+        let v =
+            a[0] as f64 * bxc[0] as f64 + a[1] as f64 * bxc[1] as f64 + a[2] as f64 * bxc[2] as f64;
+        sum += v / 6.0;
+    }
+    sum.abs() as f32
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+fn compute_aabb(vertices: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for v in vertices {
+        for ax in 0..3 {
+            if v[ax] < min[ax] {
+                min[ax] = v[ax];
+            }
+            if v[ax] > max[ax] {
+                max[ax] = v[ax];
+            }
+        }
+    }
+    (min, max)
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{SamplingGeometry, SamplingGeometrySource};
+
+    /// Stack of axial circles approximating a sphere.
+    /// Returns `(resolved_contours, center, radius)`.
+    fn synthetic_sphere(
+        center: [f32; 3],
+        radius: f32,
+        n_slices: usize,
+        n_vertices: usize,
+    ) -> Vec<ResolvedContourSampling> {
+        let mut out = Vec::new();
+        let geometry = SamplingGeometry {
+            source: SamplingGeometrySource::ReferencedImage,
+            image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            image_position: Some([0.0, 0.0, 0.0]),
+            pixel_spacing: Some((1.0, 1.0)),
+            slice_spacing: Some(2.0 * radius / n_slices as f32),
+        };
+        for i in 0..n_slices {
+            // Skip the polar caps (radius would be ~0); start one step in.
+            let t = (i as f32 + 0.5) / n_slices as f32; // 0..1
+            let z = center[2] - radius + 2.0 * radius * t;
+            let r = (radius * radius - (z - center[2]).powi(2)).max(0.0).sqrt();
+            if r < 1e-3 {
+                continue;
+            }
+            let mut points = Vec::with_capacity(n_vertices);
+            for k in 0..n_vertices {
+                let a = (k as f32) * (std::f32::consts::TAU / n_vertices as f32);
+                points.push([center[0] + r * a.cos(), center[1] + r * a.sin(), z]);
+            }
+            out.push(ResolvedContourSampling {
+                contour_index: i,
+                points_mm: points,
+                geometry: geometry.clone(),
+                plane_offset_mm: z,
+            });
+        }
+        out
+    }
+
+    fn segment_endpoints_2d(segments: &[([f32; 2], [f32; 2])]) -> Vec<[f32; 2]> {
+        let mut out = Vec::with_capacity(segments.len() * 2);
+        for (a, b) in segments {
+            out.push(*a);
+            out.push(*b);
+        }
+        out
+    }
+
+    #[test]
+    fn sphere_axial_slice_is_near_circle() {
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        let segments = intersect_mesh_with_axis_plane(&mesh, Plane::Axial, center[2]);
+        assert!(!segments.is_empty(), "axial slice produced no segments");
+
+        let mut max_dev: f32 = 0.0;
+        for p in segment_endpoints_2d(&segments) {
+            let d = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2)).sqrt();
+            let dev = (d - radius).abs();
+            if dev > max_dev {
+                max_dev = dev;
+            }
+        }
+        // Bound accounts for: 64-gon vs. circle approximation in the source
+        // contour (~0.05 mm), 1 mm SDF grid quantization (~0.5 mm), and
+        // marching-tetrahedra reconstruction error (~0.5–1 mm).
+        assert!(
+            max_dev < 2.0,
+            "axial slice max radial deviation {} mm > 2.0",
+            max_dev,
+        );
+    }
+
+    #[test]
+    fn sphere_coronal_slice_is_smooth_circle() {
+        // The stair-step regression check: with the old binary-mask pipeline,
+        // a coronal slice through stacked-circle contours produced 1-voxel
+        // jumps between z-slices. After SDF + marching tetrahedra, the slice
+        // should be a smooth (x, z) circle.
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        let segments = intersect_mesh_with_axis_plane(&mesh, Plane::Coronal, center[1]);
+        assert!(!segments.is_empty(), "coronal slice produced no segments");
+
+        let mut max_dev: f32 = 0.0;
+        for p in segment_endpoints_2d(&segments) {
+            let d = ((p[0] - center[0]).powi(2) + (p[1] - center[2]).powi(2)).sqrt();
+            let dev = (d - radius).abs();
+            if dev > max_dev {
+                max_dev = dev;
+            }
+        }
+        // Coronal smoothness target: < 2 mm. The old stair-step code would
+        // typically show deviations on the order of the slice spacing (2 mm
+        // here) on every alternating step — much larger than this bound when
+        // measured as max radial deviation around the full circle.
+        assert!(
+            max_dev < 2.0,
+            "coronal slice max radial deviation {} mm > 2.0",
+            max_dev,
+        );
+    }
+
+    #[test]
+    fn sphere_mesh_volume_within_five_percent() {
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
+        let ratio = mesh.voxel_mm3 / expected;
+        assert!(
+            (0.95..=1.05).contains(&ratio),
+            "mesh volume {} mm³ outside 5% of analytical {} mm³ (ratio {})",
+            mesh.voxel_mm3,
+            expected,
+            ratio,
+        );
+    }
+
+    /// Fill a padded occupancy grid with a solid sphere and check the SEG
+    /// voxel-mask reconstruction recovers a mesh with ~correct volume — the
+    /// counterpart to `sphere_mesh_volume_within_five_percent` for the SEG path.
+    fn synthetic_sphere_mask(radius: f32, spacing: (f32, f32, f32)) -> SegMask {
+        let (dz, dy, dx) = spacing;
+        // Grid comfortably brackets the sphere, centred, with an empty border.
+        let nx = (2.0 * radius / dx).ceil() as usize + 5;
+        let ny = (2.0 * radius / dy).ceil() as usize + 5;
+        let nz = (2.0 * radius / dz).ceil() as usize + 5;
+        let origin = [0.0f32, 0.0, 0.0];
+        let center = [
+            origin[0] + (nx as f32 - 1.0) * 0.5 * dx,
+            origin[1] + (ny as f32 - 1.0) * 0.5 * dy,
+            origin[2] + (nz as f32 - 1.0) * 0.5 * dz,
+        ];
+        let mut occupancy = vec![false; nx * ny * nz];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let p = [
+                        origin[0] + x as f32 * dx,
+                        origin[1] + y as f32 * dy,
+                        origin[2] + z as f32 * dz,
+                    ];
+                    let d2 = (p[0] - center[0]).powi(2)
+                        + (p[1] - center[1]).powi(2)
+                        + (p[2] - center[2]).powi(2);
+                    if d2 <= radius * radius {
+                        occupancy[z * ny * nx + y * nx + x] = true;
+                    }
+                }
+            }
+        }
+        SegMask {
+            origin_mm: origin,
+            spacing,
+            dims: (nz, ny, nx),
+            occupancy,
+        }
+    }
+
+    #[test]
+    fn seg_mask_sphere_volume_within_ten_percent() {
+        let radius = 20.0;
+        let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let mesh = build_structure_mesh_from_mask(&mask).expect("seg sphere mesh");
+
+        let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
+        let ratio = mesh.voxel_mm3 / expected;
+        // Slightly looser than the contour path: voxelizing a sphere onto a
+        // 1 mm grid quantizes the boundary before reconstruction.
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "seg mask mesh volume {} mm³ outside 10% of analytical {} mm³ (ratio {})",
+            mesh.voxel_mm3,
+            expected,
+            ratio,
+        );
+    }
+
+    #[test]
+    fn seg_mask_sphere_axial_slice_is_near_circle() {
+        let radius = 20.0;
+        let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let (nz, ny, nx) = mask.dims;
+        let center = [
+            (nx as f32 - 1.0) * 0.5,
+            (ny as f32 - 1.0) * 0.5,
+            (nz as f32 - 1.0) * 0.5,
+        ];
+        let mesh = build_structure_mesh_from_mask(&mask).expect("seg sphere mesh");
+        let segments = intersect_mesh_with_axis_plane(&mesh, Plane::Axial, center[2]);
+        assert!(!segments.is_empty(), "axial seg slice produced no segments");
+
+        let mut max_dev: f32 = 0.0;
+        for (a, b) in &segments {
+            for p in [a, b] {
+                let d = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2)).sqrt();
+                max_dev = max_dev.max((d - radius).abs());
+            }
+        }
+        assert!(
+            max_dev < 2.5,
+            "axial seg slice max radial deviation {max_dev} mm > 2.5",
+        );
+    }
+
+    /// The structure overlay renders through the oblique slicer for every
+    /// orientation, so an identity-IOP (canonical) basis must reproduce the
+    /// axis-plane slicer exactly — the HFS regression pin.
+    #[test]
+    fn oblique_slice_with_canonical_basis_matches_axis_slice() {
+        let center = [50.0, 60.0, 70.0];
+        let resolved = synthetic_sphere(center, 20.0, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        let axis = intersect_mesh_with_axis_plane(&mesh, Plane::Axial, center[2]);
+        let oblique = intersect_mesh_with_oblique_plane(
+            &mesh,
+            [0.0, 0.0, center[2]],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert_eq!(axis.len(), oblique.len());
+        for ((a0, a1), (b0, b1)) in axis.iter().zip(oblique.iter()) {
+            for (a, b) in [(a0, b0), (a1, b1)] {
+                assert!(
+                    (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4,
+                    "axis {a:?} vs oblique {b:?}"
+                );
+            }
+        }
+    }
+
+    /// FFS axial basis (`fixed = −z`, `u = −x`): slicing the sphere with the
+    /// projected plane offset must land the circle at the mirrored-correct
+    /// voxel-grid coordinates.
+    #[test]
+    fn ffs_basis_slice_of_sphere_is_mirrored_circle() {
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        // iso = fixed · plane_mm with fixed = [0,0,−1], plane_mm = −center.z.
+        let segments = intersect_mesh_with_oblique_plane(
+            &mesh,
+            [0.0, 0.0, center[2]],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!(!segments.is_empty(), "FFS basis slice produced no segments");
+
+        let (cu, cv) = (-center[0], center[1]);
+        for p in segment_endpoints_2d(&segments) {
+            let d = ((p[0] - cu).powi(2) + (p[1] - cv).powi(2)).sqrt();
+            assert!(
+                (d - radius).abs() < 2.0,
+                "point {p:?} not on the mirrored circle around ({cu}, {cv})"
+            );
+        }
+    }
+
+    /// A contour set whose SDF grid exceeds the voxel budget must yield a
+    /// coarsened mesh instead of `None` (the old behaviour silently dropped
+    /// the mesh, leaving large ROIs like BODY on the layered per-contour
+    /// fallback forever).
+    #[test]
+    fn oversized_sdf_grid_coarsens_instead_of_failing() {
+        let center = [50.0, 60.0, 70.0];
+        let radius = 20.0;
+        let resolved = synthetic_sphere(center, radius, 21, 64);
+
+        // This sphere needs a ~48×48×24 grid at full (2,1,1) mm spacing —
+        // well past a 20k budget, which the old code answered with None.
+        let sdf = build_sdf_with_budget(&resolved, (2.0, 1.0, 1.0), 20_000)
+            .expect("coarsened SDF must build");
+        assert!(
+            sdf.dims[0] * sdf.dims[1] * sdf.dims[2] <= 20_000,
+            "coarsened grid {:?} still over budget",
+            sdf.dims
+        );
+
+        let mesh = mesh_from_sdf(sdf).expect("mesh from coarsened SDF");
+        for (ax, &expected) in center.iter().enumerate() {
+            let c = (mesh.aabb_min[ax] + mesh.aabb_max[ax]) * 0.5;
+            assert!(
+                (c - expected).abs() < 3.0,
+                "axis {ax}: coarsened mesh centre {c} not near {expected}"
+            );
+        }
+    }
+
+    /// A SEG occupancy grid above the SDF budget must be downsampled into a
+    /// usable mesh rather than silently rendering nothing.
+    #[test]
+    fn oversized_seg_mask_downsamples_instead_of_failing() {
+        let radius = 90.0;
+        // ~185³ ≈ 6.3M voxels > MAX_SDF_VOXELS → downsample step 2.
+        let mask = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let (nz, ny, nx) = mask.dims;
+        assert!(
+            nx * ny * nz > MAX_SDF_VOXELS,
+            "test mask must exceed budget"
+        );
+
+        let mesh = build_structure_mesh_from_mask(&mask).expect("downsampled SEG mesh");
+        let (dz, dy, dx) = mask.spacing;
+        let center = [
+            mask.origin_mm[0] + (nx as f32 - 1.0) * 0.5 * dx,
+            mask.origin_mm[1] + (ny as f32 - 1.0) * 0.5 * dy,
+            mask.origin_mm[2] + (nz as f32 - 1.0) * 0.5 * dz,
+        ];
+        for (ax, &expected) in center.iter().enumerate() {
+            let c = (mesh.aabb_min[ax] + mesh.aabb_max[ax]) * 0.5;
+            assert!(
+                (c - expected).abs() < 3.0,
+                "axis {ax}: downsampled mesh centre {c} not near {expected}"
+            );
+        }
+        let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
+        let ratio = mesh.voxel_mm3 / expected;
+        assert!(
+            (0.85..=1.15).contains(&ratio),
+            "downsampled mesh volume ratio {ratio} outside 15% of analytical"
+        );
+    }
+}
