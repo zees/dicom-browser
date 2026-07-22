@@ -1,7 +1,10 @@
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use dicom_core::Tag;
 use egui::{Color32, RichText};
 
 pub(super) const VALUE_PREVIEW_MAX_CHARS: usize = 100;
+
+const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 
 pub(super) fn truncate_preview(value: &str, max_chars: usize) -> String {
     let mut iter = value.chars();
@@ -341,6 +344,14 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
             if vr == "UI"
                 && let Some(name) = crate::config::resolve_uid_manufacturer(display)
                 && name.to_lowercase().contains(query)
+            {
+                return true;
+            }
+            if node.tag == TAG_SPECIFIC_CHARACTER_SET
+                && display
+                    .split('\\')
+                    .filter_map(crate::dicomhelper::character_set::resolve_character_set_name)
+                    .any(|name| name.to_lowercase().contains(query))
             {
                 return true;
             }

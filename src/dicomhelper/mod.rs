@@ -1,3 +1,4 @@
+pub mod character_set;
 pub mod dicom_file;
 pub mod diff;
 pub mod embedded_decode;
