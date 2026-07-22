@@ -335,6 +335,11 @@ fn seq_item_refs(nodes: &[AttrNode], group: u16, element: u16) -> &[AttrNode] {
         .unwrap_or(&[])
 }
 
+/// Code Meaning, falling back to Code Value, from a Code Sequence Macro item's children.
+fn code_meaning_or_value(children: &[AttrNode]) -> Option<String> {
+    prim_val(children, 0x0008, 0x0104).or_else(|| prim_val(children, 0x0008, 0x0100))
+}
+
 fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
     let mut rois: std::collections::BTreeMap<u32, RoiRow> = std::collections::BTreeMap::new();
 
@@ -382,25 +387,33 @@ fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
         let entry = rois.entry(num).or_default();
         entry.roi_number = num;
         entry.interpreted_type = prim_val(attrs, 0x3006, 0x00a4).unwrap_or_default();
-        entry.segment_cat = seq_item_refs(attrs, 0x0062, 0x0009)
+        entry.segment_cat = seq_item_refs(attrs, 0x0062, 0x0003)
             .first()
-            .and_then(|si| prim_val(&si.children, 0x0062, 0x000f))
+            .and_then(|si| code_meaning_or_value(&si.children))
             .unwrap_or_default();
         entry.therapeutic_role_cat = seq_item_refs(attrs, 0x3006, 0x00a8)
             .first()
-            .and_then(|si| {
-                prim_val(&si.children, 0x0008, 0x0104)
-                    .or_else(|| prim_val(&si.children, 0x0008, 0x0100))
-            })
+            .and_then(|si| code_meaning_or_value(&si.children))
             .unwrap_or_default();
         entry.therapeutic_role_type = seq_item_refs(attrs, 0x3006, 0x00aa)
             .first()
-            .and_then(|si| {
-                prim_val(&si.children, 0x0008, 0x0104)
-                    .or_else(|| prim_val(&si.children, 0x0008, 0x0100))
+            .and_then(|si| code_meaning_or_value(&si.children))
+            .unwrap_or_default();
+        entry.roi_id_code = seq_item_refs(attrs, 0x3006, 0x0086)
+            .first()
+            .map(|si| {
+                let base = code_meaning_or_value(&si.children);
+                let modifier = seq_item_refs(&si.children, 0x0062, 0x0011)
+                    .first()
+                    .and_then(|mi| code_meaning_or_value(&mi.children));
+                match (base, modifier) {
+                    (Some(base), Some(modifier)) => format!("{base}, {modifier}"),
+                    (Some(base), None) => base,
+                    (None, Some(modifier)) => modifier,
+                    (None, None) => String::new(),
+                }
             })
             .unwrap_or_default();
-        entry.roi_id_code = prim_val(attrs, 0x3006, 0x0085).unwrap_or_default();
     }
 
     rois.into_values().collect()
