@@ -1,0 +1,457 @@
+use log::{debug, warn};
+
+use super::super::DicomBrowserApp;
+use super::super::tabs::TabAction;
+use super::super::types::{DiffSource, TabContent};
+
+impl DicomBrowserApp {
+    pub(super) fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
+        for action in actions {
+            match action {
+                TabAction::ViewRegistration(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote { selection, .. } => {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_selection(&selection)
+                            {
+                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status =
+                                    "Could not resolve the selected registration instance."
+                                        .to_owned();
+                            }
+                        }
+                        DiffSource::Local { sop_uid, .. } => {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_sop_uid(&sop_uid)
+                            {
+                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status = "View Registration needs the referenced image series loaded from a backend; it can't be shown from a standalone file.".to_owned();
+                            }
+                        }
+                    }
+                }
+                TabAction::ViewStructuredReport(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote { selection, .. } => {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_selection(&selection)
+                            {
+                                self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
+                            } else {
+                                self.status =
+                                    "Could not resolve the selected structured report instance."
+                                        .to_owned();
+                            }
+                        }
+                        DiffSource::Local { path, .. } => {
+                            self.open_local_structured_report_file(path);
+                        }
+                    }
+                }
+                TabAction::SetDiffBase(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.status = format!("Diff file A selected: {}", source.label());
+                    self.diff_base = Some(source);
+                }
+                TabAction::CompareWithDiffBase(tab_idx) => {
+                    let Some(base) = self.diff_base.clone() else {
+                        self.status = "No diff file A selected yet.".to_owned();
+                        continue;
+                    };
+                    let Some(right) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.open_diff_between(base, right, ctx);
+                }
+                TabAction::CompareWithOpenTab {
+                    current_idx,
+                    other_idx,
+                } => {
+                    let Some(current) = self.diff_source_for_tab(current_idx) else {
+                        self.status = "The selected tab is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    let Some(other) = self.diff_source_for_tab(other_idx) else {
+                        self.status =
+                            "The selected open file is not ready for diff yet.".to_owned();
+                        continue;
+                    };
+                    self.open_diff_between(other, current, ctx);
+                }
+                TabAction::OpenTransMove(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status =
+                            "The selected tab is not ready for Trans-Move yet.".to_owned();
+                        warn!("[TAB] Trans-Move ignored: tab {tab_idx} not ready");
+                        continue;
+                    };
+                    match source {
+                        DiffSource::Remote { selection, .. } => {
+                            debug!(
+                                "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
+                                selection.study_uid, selection.series_uid, selection.sop_uid,
+                            );
+                            if let Some(spec) = self.build_trans_move_spec_for_selection(&selection)
+                            {
+                                let Some(backend) =
+                                    self.browser_tabs[self.active_browser].backend.as_ref()
+                                else {
+                                    self.status =
+                                        "Trans-Move: no active source backend.".to_owned();
+                                    ctx.request_repaint();
+                                    continue;
+                                };
+                                let first_addr = self
+                                    .address_bar
+                                    .history
+                                    .first()
+                                    .map(|c| c.address().to_owned());
+                                self.status = format!("Opening Trans-Move for {}", selection.label);
+                                self.trans_move_dialog.open_for(
+                                    spec,
+                                    crate::backend::trans_move::TransMoveSource::Backend(
+                                        std::sync::Arc::clone(backend),
+                                    ),
+                                    first_addr.as_deref(),
+                                );
+                                ctx.request_repaint();
+                            } else {
+                                self.status = format!(
+                                    "Could not resolve the tab instance for Trans-Move: {}",
+                                    selection.label,
+                                );
+                                warn!(
+                                    "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
+                                    selection.study_uid, selection.series_uid, selection.sop_uid,
+                                );
+                                ctx.request_repaint();
+                            }
+                        }
+                        DiffSource::Local { path, label, .. } => {
+                            match self.build_local_send_context(&path, &label) {
+                                Ok((spec, source)) => {
+                                    let first_addr = self
+                                        .address_bar
+                                        .history
+                                        .first()
+                                        .map(|c| c.address().to_owned());
+                                    self.status = format!("Opening Send dialog for {}", label);
+                                    self.trans_move_dialog.open_for(
+                                        spec,
+                                        source,
+                                        first_addr.as_deref(),
+                                    );
+                                    debug!(
+                                        "[TAB] Send requested for local file: {}",
+                                        path.display(),
+                                    );
+                                }
+                                Err(error) => {
+                                    self.status = error.clone();
+                                    log::error!(
+                                        "[TAB] Send setup failed for local file {}: {}",
+                                        path.display(),
+                                        error,
+                                    );
+                                }
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                TabAction::OpenInstanceByUid(inst) => {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let already_open = self.instance_tabs.iter().position(|t| {
+                        matches!(&t.content, super::super::types::TabContent::Attribute { sop_uid: u, .. } if *u == inst.sop_uid)
+                    });
+                    if let Some(idx) = already_open {
+                        self.active_tab = idx;
+                        self.show_viewer = true;
+                        continue;
+                    }
+                    let tab_idx = self.instance_tabs.len();
+                    let diff_label = {
+                        let tail_start = inst.sop_uid.len().saturating_sub(8);
+                        format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
+                    };
+                    self.instance_tabs.push(super::super::types::ViewerTab {
+                        label: inst.modality.clone(),
+                        content: super::super::types::TabContent::Attribute {
+                            sop_uid: inst.sop_uid.clone(),
+                            path: std::path::PathBuf::new(),
+                            diff_source: DiffSource::Remote {
+                                selection: super::super::types::DiffSelection {
+                                    study_uid: inst.study_uid.clone(),
+                                    series_uid: inst.series_uid.clone(),
+                                    sop_uid: inst.sop_uid.clone(),
+                                    sop_class_uid: inst.sop_class_uid.clone(),
+                                    label: diff_label,
+                                },
+                                backend: std::sync::Arc::clone(
+                                    self.browser_tabs[self.active_browser]
+                                        .backend
+                                        .as_ref()
+                                        .unwrap(),
+                                ),
+                            },
+                            specialized_view: super::super::types::SpecializedViewAction::for_instance(
+                                &inst.modality,
+                                &inst.sop_class_uid,
+                            ),
+                            viewer: Box::new(
+                                crate::ui::attribute_editor::AttributeEditorDialog::default(),
+                            ),
+                            loading: true,
+                        },
+                    });
+                    self.active_tab = tab_idx;
+                    self.show_viewer = true;
+                    let tx = self.task_tx.clone();
+                    let ctx2 = ctx.clone();
+                    let backend = std::sync::Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
+                    let series_desc = inst.modality.clone();
+                    std::thread::spawn(move || {
+                        let result = backend.get_instance_object(
+                            &inst.study_uid,
+                            &inst.series_uid,
+                            &inst.sop_uid,
+                            &inst.sop_class_uid,
+                        );
+                        let _ = tx.send(super::super::types::TaskResult::InstanceFileReady {
+                            series_desc,
+                            inst_num: String::new(),
+                            tab_idx,
+                            result,
+                        });
+                        ctx2.request_repaint();
+                    });
+                }
+                TabAction::ViewMlcLeaves(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+                    match source {
+                        DiffSource::Remote {
+                            selection: sel,
+                            backend,
+                        } => {
+                            let tx = self.task_tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                super::super::rtplan_worker::load_rtplan_for_mlc_dialog(
+                                    backend,
+                                    sel.study_uid,
+                                    sel.series_uid,
+                                    sel.sop_uid,
+                                    sel.sop_class_uid,
+                                    tx,
+                                    ctx2,
+                                );
+                            });
+                        }
+                        // Plans loaded from disk aren't in any backend — open the
+                        // file directly by path instead.
+                        DiffSource::Local { path, .. } => {
+                            let tx = self.task_tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                super::super::rtplan_worker::load_rtplan_for_mlc_dialog_from_path(
+                                    path, tx, ctx2,
+                                );
+                            });
+                        }
+                    }
+                    self.status = "Loading MLC leaves…".to_owned();
+                }
+                TabAction::ViewDoseReferences(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+                    match source {
+                        DiffSource::Remote { selection: sel, .. } => {
+                            if self.browser_tabs[self.active_browser].backend.is_none() {
+                                self.status = "No active backend".to_owned();
+                                continue;
+                            }
+                            self.open_dose_ref_viewer(
+                                ctx,
+                                sel.study_uid,
+                                sel.series_uid,
+                                sel.sop_uid,
+                                sel.sop_class_uid,
+                            );
+                        }
+                        // Plans loaded from disk aren't in any backend — open the
+                        // file directly by path instead.
+                        DiffSource::Local { sop_uid, path, .. } => {
+                            self.open_local_dose_ref_viewer(ctx, sop_uid, path);
+                        }
+                    }
+                    self.status = "Loading dose references…".to_owned();
+                }
+                TabAction::ApplyRtDoseSelection { tab_idx, indices } => {
+                    let Some(backend) = self.browser_tabs[self.active_browser]
+                        .backend
+                        .as_ref()
+                        .map(std::sync::Arc::clone)
+                    else {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    };
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let TabContent::Mpr { viewer, .. } = &tab.content else {
+                        continue;
+                    };
+                    let Some(sel) = viewer.rt_dose_selection.as_ref() else {
+                        continue;
+                    };
+                    // Resolve indices → dose infos; pass along cached grids so
+                    // already-decoded doses are not fetched again.
+                    let selection: Vec<(usize, crate::model::RtDoseInfo)> = indices
+                        .iter()
+                        .filter_map(|&i| sel.available.get(i).map(|d| (i, d.clone())))
+                        .collect();
+                    if selection.is_empty() {
+                        continue;
+                    }
+                    let cached: std::collections::HashMap<String, crate::model::DecodedDose> =
+                        selection
+                            .iter()
+                            .filter_map(|(_, d)| {
+                                viewer
+                                    .dose_grid_cache
+                                    .get(&d.sop_uid)
+                                    .map(|g| (d.sop_uid.clone(), g.clone()))
+                            })
+                            .collect();
+                    let as_primary = sel.as_primary;
+                    let tx = self.task_tx.clone();
+                    let ctx2 = ctx.clone();
+                    std::thread::spawn(move || {
+                        super::super::dose_worker::load_dose_selection(
+                            backend, selection, cached, as_primary, tab_idx, tx, ctx2,
+                        );
+                    });
+                    self.status = "Loading dose selection…".to_owned();
+                }
+                TabAction::StartExtraction { tab_idx, request } => {
+                    use crate::app::extract_data_worker::{
+                        ScopeRequest, parse_tag_string, run_extraction,
+                    };
+                    use crate::model::extract_data::ExtractionScope;
+                    use std::sync::Arc;
+
+                    let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    else {
+                        self.status = "Extract Data: no active backend.".to_owned();
+                        continue;
+                    };
+                    let parsed_tags: Vec<Option<dicom_core::Tag>> = request
+                        .tags
+                        .iter()
+                        .map(|t| parse_tag_string(&t.tag))
+                        .collect();
+                    let scope_req = match request.scope {
+                        ExtractionScope::Study { pi, si } => ScopeRequest::Study {
+                            study_uid: self.browser_tabs[self.active_browser].patients[pi].studies
+                                [si]
+                                .study_instance_uid
+                                .clone(),
+                        },
+                        ExtractionScope::Series { pi, si, ri } => {
+                            let study =
+                                &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+                            ScopeRequest::Series {
+                                study_uid: study.study_instance_uid.clone(),
+                                series_uid: study.series[ri].series_instance_uid.clone(),
+                            }
+                        }
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    if let Some(super::super::types::TabContent::ExtractData { viewer }) =
+                        self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                    {
+                        viewer.receive_results(rx);
+                    }
+                    let backend = Arc::clone(backend);
+                    let ctx_clone = ctx.clone();
+                    std::thread::spawn(move || {
+                        run_extraction(backend, scope_req, parsed_tags, tx, ctx_clone);
+                    });
+                }
+                TabAction::StartDelete { tab_idx, request } => {
+                    use crate::app::delete_worker::run_delete_worker;
+                    use std::sync::Arc;
+
+                    // Use the backend captured when the Delete tab was opened —
+                    // the active browser tab may have changed since.
+                    let Some(super::super::types::TabContent::Delete {
+                        viewer,
+                        backend,
+                        browser_id,
+                    }) = self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                    else {
+                        self.status = "Delete: no delete-capable backend.".to_owned();
+                        continue;
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    viewer.receive_results(rx);
+                    let delete_backend = Arc::clone(backend);
+                    let browser_id = *browser_id;
+                    let task_tx = self.task_tx.clone();
+                    let ctx_clone = ctx.clone();
+                    std::thread::spawn(move || {
+                        run_delete_worker(
+                            delete_backend,
+                            browser_id,
+                            request,
+                            tx,
+                            task_tx,
+                            ctx_clone,
+                        );
+                    });
+                }
+            }
+        }
+    }
+}

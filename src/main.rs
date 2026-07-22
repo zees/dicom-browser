@@ -16,8 +16,15 @@ use std::path::{Path, PathBuf};
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    // Add system fallback fonts when available so emoji/symbol glyphs render.
-    // This is best-effort: if a font file is missing, we keep defaults.
+    // Add system fallback fonts when available so emoji/symbol/CJK glyphs render.
+    // This is best-effort: if a font file is missing, we keep defaults. Entries for
+    // all platforms are listed together; only the files present on this OS load.
+    // `.ttc` collections load face index 0 (the Regular face), like `apple_emoji`.
+    //
+    // CJK fonts back the SpecificCharacterSet ISO_IR 192 (UTF-8) case, e.g. an
+    // RT Plan Name like "多等中心计划". Simplified Chinese is listed first so its
+    // glyph variants win for Han codepoints shared across CJK; the pan-CJK fonts
+    // (Noto Sans CJK, PingFang) also cover Japanese/Korean.
     let candidates = [
         ("emoji", "C:/Windows/Fonts/seguiemj.ttf"),
         ("symbol", "C:/Windows/Fonts/seguisym.ttf"),
@@ -30,6 +37,29 @@ fn configure_fonts(ctx: &egui::Context) {
             "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
         ),
         ("apple_emoji", "/System/Library/Fonts/Apple Color Emoji.ttc"),
+        // --- CJK (Windows) ---
+        ("cjk_win_sc", "C:/Windows/Fonts/msyh.ttc"), // Microsoft YaHei (Simp. Chinese)
+        ("cjk_win_tc", "C:/Windows/Fonts/msjh.ttc"), // Microsoft JhengHei (Trad. Chinese)
+        ("cjk_win_jp", "C:/Windows/Fonts/YuGothR.ttc"), // Yu Gothic (Japanese kana)
+        ("cjk_win_kr", "C:/Windows/Fonts/malgun.ttf"), // Malgun Gothic (Korean hangul)
+        // --- CJK (Linux, pan-CJK; distro paths vary) ---
+        (
+            "cjk_noto_sc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+        ),
+        (
+            "cjk_noto",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ),
+        (
+            "cjk_noto_alt",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        ),
+        ("cjk_wqy", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        // --- CJK (macOS) ---
+        ("cjk_mac_sc", "/System/Library/Fonts/PingFang.ttc"), // PingFang (Simp./Trad. Chinese)
+        ("cjk_mac_jp", "/System/Library/Fonts/Hiragino Sans GB.ttc"),
+        ("cjk_mac_kr", "/System/Library/Fonts/AppleSDGothicNeo.ttc"),
     ];
 
     for (name, path) in candidates {

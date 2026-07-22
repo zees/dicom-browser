@@ -115,6 +115,10 @@ impl AttributeEditorDialog {
             return;
         }
 
+        if let Some(c) = crate::ui::text_colors::resolved().attribute_default {
+            ui.style_mut().visuals.override_text_color = Some(c);
+        }
+
         if let Some(f) = &self.file {
             ui.label(
                 RichText::new(

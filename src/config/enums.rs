@@ -1,0 +1,200 @@
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Shared enums
+// ---------------------------------------------------------------------------
+
+/// Whether to use C-GET or C-MOVE to retrieve data from the remote SCP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrieveMethod {
+    /// C-GET: SCP pushes instances inside the same association (default).
+    #[default]
+    CGet,
+    /// C-MOVE: SCP sends instances to a separate local listener.
+    CMove,
+}
+
+/// How series pixel data is retrieved via DIMSE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[derive(Default)]
+pub enum RetrieveMode {
+    /// Single SERIES-level C-GET association.
+    #[default]
+    SeriesGet,
+    /// One IMAGE-level C-GET association per instance, run in parallel.
+    ParallelInstanceGet,
+}
+
+/// Application-level log verbosity stored in settings.toml.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::Error => "Error",
+            LogLevel::Warn => "Warn",
+            LogLevel::Info => "Info",
+            LogLevel::Debug => "Debug",
+            LogLevel::Trace => "Trace",
+        }
+    }
+
+    pub fn to_level_filter(self) -> log::LevelFilter {
+        match self {
+            LogLevel::Error => log::LevelFilter::Error,
+            LogLevel::Warn => log::LevelFilter::Warn,
+            LogLevel::Info => log::LevelFilter::Info,
+            LogLevel::Debug => log::LevelFilter::Debug,
+            LogLevel::Trace => log::LevelFilter::Trace,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageInterpolation {
+    /// Bilinear filtering — smoother appearance at non-1:1 zoom (default).
+    #[default]
+    Linear,
+    /// Nearest-neighbor — shows the actual pixel grid without blurring.
+    Nearest,
+}
+
+impl ImageInterpolation {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageInterpolation::Linear => "Linear",
+            ImageInterpolation::Nearest => "Nearest (no interpolation)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ContourDisplay {
+    /// SDF + marching tetrahedra mesh; smooth iso-surface re-sliced in all
+    /// three views (default — used for clinical display).
+    #[default]
+    Smoothed,
+    /// Show the RTSS contours as-recorded: polygon edges at the contour plane
+    /// in axial; straight bridges between adjacent contour planes in
+    /// coronal / sagittal. No smoothing or interpolation. DVH always uses
+    /// the smoothed mesh regardless of this setting.
+    Raw,
+}
+
+impl ContourDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContourDisplay::Smoothed => "Smoothed (mesh)",
+            ContourDisplay::Raw => "Raw (no smoothing)",
+        }
+    }
+}
+
+/// How aggressively the 3D pane pre-blurs the CT volume before extracting
+/// skin/bone iso-surfaces. Higher = smoother mesh, slightly less detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoSurfaceSmoothing {
+    /// No pre-blur — bumpiest, most detail.
+    Coarse,
+    /// One pass of a 3×3×3 box blur (default).
+    #[default]
+    Medium,
+    /// Two box-blur passes — smoothest, loses fine surface detail.
+    Smooth,
+}
+
+/// Where the instance viewer's tab bar is placed relative to the views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabBarPosition {
+    /// Tabs stacked vertically along the left edge of the viewer (default).
+    #[default]
+    Left,
+    /// Tabs laid out horizontally across the top of the viewer.
+    Top,
+}
+
+impl TabBarPosition {
+    pub fn label(self) -> &'static str {
+        match self {
+            TabBarPosition::Left => "Left of the views (stacked)",
+            TabBarPosition::Top => "On top of the views (horizontal)",
+        }
+    }
+}
+
+impl IsoSurfaceSmoothing {
+    pub fn label(self) -> &'static str {
+        match self {
+            IsoSurfaceSmoothing::Coarse => "Coarse (no smoothing)",
+            IsoSurfaceSmoothing::Medium => "Medium",
+            IsoSurfaceSmoothing::Smooth => "Smooth",
+        }
+    }
+
+    /// Number of 3×3×3 box-blur passes to apply to the HU volume.
+    pub fn blur_passes(self) -> u32 {
+        match self {
+            IsoSurfaceSmoothing::Coarse => 0,
+            IsoSurfaceSmoothing::Medium => 1,
+            IsoSurfaceSmoothing::Smooth => 2,
+        }
+    }
+}
+
+/// Character set declared via SpecificCharacterSet (0008,0005) in outgoing
+/// DIMSE C-FIND query identifiers. It tells the SCP how the query's non-ASCII
+/// matching keys (e.g. a patient name search) are encoded, and how to encode
+/// the values it returns. `None` omits the attribute entirely, reproducing the
+/// legacy behaviour for archives that do not accept it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CFindCharacterSet {
+    /// ISO_IR 192 — Unicode in UTF-8. Modern default.
+    #[default]
+    IsoIr192,
+    /// ISO_IR 100 — Latin-1 (Western European).
+    IsoIr100,
+    /// ISO_IR 101 — Latin-2 (Central European).
+    IsoIr101,
+    /// ISO_IR 144 — Cyrillic.
+    IsoIr144,
+    /// Do not send SpecificCharacterSet — legacy 7-bit ASCII default repertoire.
+    None,
+}
+
+impl CFindCharacterSet {
+    /// The DICOM defined term for (0008,0005), or `None` when the attribute
+    /// should be omitted from the C-FIND identifier.
+    pub fn dicom_code(self) -> Option<&'static str> {
+        match self {
+            CFindCharacterSet::IsoIr192 => Some("ISO_IR 192"),
+            CFindCharacterSet::IsoIr100 => Some("ISO_IR 100"),
+            CFindCharacterSet::IsoIr101 => Some("ISO_IR 101"),
+            CFindCharacterSet::IsoIr144 => Some("ISO_IR 144"),
+            CFindCharacterSet::None => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CFindCharacterSet::IsoIr192 => "ISO_IR 192 — Unicode (UTF-8)",
+            CFindCharacterSet::IsoIr100 => "ISO_IR 100 — Latin-1 (Western European)",
+            CFindCharacterSet::IsoIr101 => "ISO_IR 101 — Latin-2 (Central European)",
+            CFindCharacterSet::IsoIr144 => "ISO_IR 144 — Cyrillic",
+            CFindCharacterSet::None => "Do not send (legacy 7-bit ASCII)",
+        }
+    }
+}

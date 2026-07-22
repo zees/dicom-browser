@@ -522,6 +522,7 @@ impl TransMoveDialog {
             }
             TransMoveUpdate::InstanceDone {
                 number,
+                modality,
                 done_in_series,
                 total_in_series,
                 is_error,
@@ -529,12 +530,18 @@ impl TransMoveDialog {
             } => {
                 self.done_in_series = done_in_series;
                 self.total_in_series = total_in_series;
+                let tag = if modality.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{modality}] ")
+                };
                 if is_error {
                     self.total_errors += 1;
-                    self.log.push((true, format!("  ✗ #{number}: {message}")));
+                    self.log
+                        .push((true, format!("  ✗ {tag}#{number}: {message}")));
                 } else {
                     self.total_done += 1;
-                    self.log.push((false, format!("  ✓ #{number}")));
+                    self.log.push((false, format!("  ✓ {tag}#{number}")));
                 }
             }
             TransMoveUpdate::Log { message, is_error } => {

@@ -22,6 +22,9 @@ pub(super) struct SearchUiState {
     pub(super) generation: u64,
     /// Number of pending C-FIND queries.
     pub(super) pending: usize,
+    /// Number of pending series-list loads (studies whose series had not been
+    /// queried yet when the search started).
+    pub(super) pending_series: usize,
     /// Total C-FIND queries launched for the current search (for progress display).
     pub(super) total: usize,
     /// Text queued for the next search (if a search is triggered while one is running).
@@ -31,38 +34,41 @@ pub(super) struct SearchUiState {
 impl DicomBrowserApp {
     /// Launch background C-FIND queries for unloaded series in the search scope,
     /// then finalize immediately if everything is already loaded.
-    pub(super) fn start_search_queries(&mut self, ctx: &egui::Context) {
-        let Some(_backend) = self.backend.as_ref() else {
+    pub(super) fn start_search_queries(&mut self, tab_idx: usize, ctx: &egui::Context) {
+        let Some(_backend) = self.browser_tabs[tab_idx].backend.as_ref() else {
             return;
         };
 
         // Re-derive the search scope from the current tree selection so a search
         // always matches what the panel displays, not the (possibly stale) scope
         // captured when the panel was first opened.
-        let Some(pi) = self.selection.patient_idx else {
+        let Some(pi) = self.browser_tabs[tab_idx].selection.patient_idx else {
             return; // nothing selected — nothing to search
         };
-        self.search.scope_pi = pi;
-        self.search.scope_si = self.selection.study_idx;
-        self.search.scope_ri = self.selection.series_idx;
-        self.search.scope_ii = self.selection.instance_idx;
+        self.browser_tabs[tab_idx].search.scope_pi = pi;
+        self.browser_tabs[tab_idx].search.scope_si = self.browser_tabs[tab_idx].selection.study_idx;
+        self.browser_tabs[tab_idx].search.scope_ri =
+            self.browser_tabs[tab_idx].selection.series_idx;
+        self.browser_tabs[tab_idx].search.scope_ii =
+            self.browser_tabs[tab_idx].selection.instance_idx;
 
-        self.search.running = true;
-        self.search.generation += 1;
-        self.search.pending = 0;
-        self.search.total = 0;
-        self.search_marks.clear();
+        self.browser_tabs[tab_idx].search.running = true;
+        self.browser_tabs[tab_idx].search.generation += 1;
+        self.browser_tabs[tab_idx].search.pending = 0;
+        self.browser_tabs[tab_idx].search.pending_series = 0;
+        self.browser_tabs[tab_idx].search.total = 0;
+        self.browser_tabs[tab_idx].search_marks.clear();
 
-        let generation = self.search.generation;
-        let pi = self.search.scope_pi;
-        let scope_si = self.search.scope_si;
-        let scope_ri = self.search.scope_ri;
-        let scope_ii = self.search.scope_ii;
+        let generation = self.browser_tabs[tab_idx].search.generation;
+        let pi = self.browser_tabs[tab_idx].search.scope_pi;
+        let scope_si = self.browser_tabs[tab_idx].search.scope_si;
+        let scope_ri = self.browser_tabs[tab_idx].search.scope_ri;
+        let scope_ii = self.browser_tabs[tab_idx].search.scope_ii;
 
         // Instance-level scope: instance already in tree, no C-FIND needed.
         if scope_ii.is_some() {
-            self.search.running = false;
-            self.finalize_search();
+            self.browser_tabs[tab_idx].search.running = false;
+            self.finalize_search(tab_idx);
             return;
         }
 
@@ -71,8 +77,10 @@ impl DicomBrowserApp {
 
         if let (Some(si), Some(ri)) = (scope_si, scope_ri) {
             // Series-level scope.
-            if self.patients[pi].studies[si].series[ri].load_state != LoadState::Loaded
-                && self.patients[pi].studies[si].series[ri].load_state != LoadState::Loading
+            if self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
+                != LoadState::Loaded
+                && self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
+                    != LoadState::Loading
             {
                 needs_load.push((si, ri));
             }
@@ -80,69 +88,206 @@ impl DicomBrowserApp {
             // Study-level or patient-level scope: iterate all visible series.
             let si_range: Vec<usize> = match scope_si {
                 Some(si) => vec![si],
-                None => (0..self.patients[pi].studies.len()).collect(),
+                None => (0..self.browser_tabs[tab_idx].patients[pi].studies.len()).collect(),
             };
             for si in si_range {
-                let study = &self.patients[pi].studies[si];
-                // Skip studies whose series list hasn't been loaded yet.
-                if study.load_state != LoadState::Loaded {
-                    continue;
-                }
-                for ri in 0..study.series.len() {
-                    let state = &self.patients[pi].studies[si].series[ri].load_state;
-                    if *state != LoadState::Loaded && *state != LoadState::Loading {
-                        needs_load.push((si, ri));
+                match self.browser_tabs[tab_idx].patients[pi].studies[si].load_state {
+                    LoadState::Loaded => {
+                        let study = &self.browser_tabs[tab_idx].patients[pi].studies[si];
+                        for ri in 0..study.series.len() {
+                            let state = &study.series[ri].load_state;
+                            if *state != LoadState::Loaded && *state != LoadState::Loading {
+                                needs_load.push((si, ri));
+                            }
+                        }
+                    }
+                    // A tree expansion is already streaming this study's series;
+                    // its completion cannot be attributed to this search, so it
+                    // stays out of scope (matching prior behavior).
+                    LoadState::Loading => {}
+                    // Series list not queried yet (the normal state for studies
+                    // the user never expanded): load it as part of the search.
+                    // The instance-level queries follow in
+                    // `on_search_series_loaded` once the list arrives.
+                    LoadState::NotLoaded | LoadState::Error(_) => {
+                        self.spawn_search_series_load(tab_idx, pi, si, ctx);
                     }
                 }
             }
         }
 
-        self.search.pending = needs_load.len();
-        self.search.total = needs_load.len();
+        self.browser_tabs[tab_idx].search.pending = needs_load.len();
+        self.browser_tabs[tab_idx].search.total = needs_load.len();
 
         for (si, ri) in needs_load {
-            self.patients[pi].studies[si].series[ri].load_state = LoadState::Loading;
-            let study_uid = self.patients[pi].studies[si].study_instance_uid.clone();
-            let series_uid = self.patients[pi].studies[si].series[ri]
-                .series_instance_uid
-                .clone();
-            let modality = self.patients[pi].studies[si].series[ri].modality.clone();
-            let tx = self.task_tx.clone();
-            let ctx_clone = ctx.clone();
-            let backend = Arc::clone(self.backend.as_ref().unwrap());
-            std::thread::spawn(move || {
-                let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded {
-                    pi,
-                    si,
-                    ri,
-                    search_gen: Some(generation),
-                    result,
-                });
-                ctx_clone.request_repaint();
-            });
+            self.spawn_search_instance_query(tab_idx, pi, si, ri, generation, ctx);
         }
 
-        if self.search.pending == 0 {
+        if self.browser_tabs[tab_idx].search.pending == 0
+            && self.browser_tabs[tab_idx].search.pending_series == 0
+        {
             // Everything was already loaded — finalize synchronously.
-            self.search.running = false;
-            self.finalize_search();
+            self.browser_tabs[tab_idx].search.running = false;
+            self.finalize_search(tab_idx);
+        }
+    }
+
+    /// Query the series list of a study on a background thread, reusing the
+    /// tree-expansion streaming messages so the tree fills in as a side effect.
+    fn spawn_search_series_load(
+        &mut self,
+        tab_idx: usize,
+        pi: usize,
+        si: usize,
+        ctx: &egui::Context,
+    ) {
+        self.browser_tabs[tab_idx].search.pending_series += 1;
+        self.browser_tabs[tab_idx].patients[pi].studies[si].load_state = LoadState::Loading;
+        self.browser_tabs[tab_idx].patients[pi].studies[si]
+            .series
+            .clear();
+        self.browser_tabs[tab_idx].tree_state.series_open[pi][si].clear();
+        let uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
+            .study_instance_uid
+            .clone();
+        let browser_id = self.browser_tabs[tab_idx].id;
+        let query_gen = self.browser_tabs[tab_idx].query_generation;
+        let tx = self.task_tx.clone();
+        let ctx_clone = ctx.clone();
+        let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let tx_item = tx.clone();
+            let ctx_item = ctx_clone.clone();
+            let result = backend.query_series_stream(&uid, &mut |series| {
+                let _ = tx_item.send(TaskResult::SeriesStreamItem {
+                    browser_id,
+                    query_gen,
+                    pi,
+                    si,
+                    series,
+                });
+                ctx_item.request_repaint();
+            });
+            let _ = tx.send(TaskResult::SeriesStreamDone {
+                browser_id,
+                query_gen,
+                pi,
+                si,
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn spawn_search_instance_query(
+        &mut self,
+        tab_idx: usize,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        generation: u64,
+        ctx: &egui::Context,
+    ) {
+        self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state =
+            LoadState::Loading;
+        let study_uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
+            .study_instance_uid
+            .clone();
+        let series_uid = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
+            .series_instance_uid
+            .clone();
+        let modality = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
+            .modality
+            .clone();
+        let browser_id = self.browser_tabs[tab_idx].id;
+        let query_gen = self.browser_tabs[tab_idx].query_generation;
+        let tx = self.task_tx.clone();
+        let ctx_clone = ctx.clone();
+        let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let result = backend.query_instances(&study_uid, &series_uid, &modality);
+            let _ = tx.send(TaskResult::InstancesLoaded {
+                browser_id,
+                query_gen,
+                pi,
+                si,
+                ri,
+                search_gen: Some(generation),
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    /// Continuation of a running search after one of its series-list loads
+    /// finished (`SeriesStreamDone` arrived for a study the search requested):
+    /// query the study's instances, and finalize when this was the last
+    /// outstanding load.
+    pub(super) fn on_search_series_loaded(
+        &mut self,
+        tab_idx: usize,
+        pi: usize,
+        si: usize,
+        ctx: &egui::Context,
+    ) {
+        if !self.browser_tabs[tab_idx].search.running
+            || self.browser_tabs[tab_idx].search.pending_series == 0
+        {
+            return;
+        }
+        if pi != self.browser_tabs[tab_idx].search.scope_pi
+            || self.browser_tabs[tab_idx]
+                .search
+                .scope_si
+                .is_some_and(|s| s != si)
+        {
+            return;
+        }
+        self.browser_tabs[tab_idx].search.pending_series -= 1;
+
+        let generation = self.browser_tabs[tab_idx].search.generation;
+        let mut needs_load: Vec<usize> = Vec::new();
+        for ri in 0..self.browser_tabs[tab_idx].patients[pi].studies[si]
+            .series
+            .len()
+        {
+            let state = &self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state;
+            if *state != LoadState::Loaded && *state != LoadState::Loading {
+                needs_load.push(ri);
+            }
+        }
+        self.browser_tabs[tab_idx].search.pending += needs_load.len();
+        self.browser_tabs[tab_idx].search.total += needs_load.len();
+        for ri in needs_load {
+            self.spawn_search_instance_query(tab_idx, pi, si, ri, generation, ctx);
+        }
+
+        if self.browser_tabs[tab_idx].search.pending == 0
+            && self.browser_tabs[tab_idx].search.pending_series == 0
+        {
+            self.browser_tabs[tab_idx].search.running = false;
+            self.finalize_search(tab_idx);
+            if let Some(queued_text) = self.browser_tabs[tab_idx].search.queued.take() {
+                self.browser_tabs[tab_idx].search.text = queued_text;
+                self.start_search_queries(tab_idx, ctx);
+            }
         }
     }
 
     /// Scan all loaded attributes in the search scope and populate `search_marks`.
-    pub(super) fn finalize_search(&mut self) {
-        let needle = self.search.text.to_lowercase();
-        self.search_marks.clear();
+    pub(super) fn finalize_search(&mut self, tab_idx: usize) {
+        let tab = &mut self.browser_tabs[tab_idx];
+        let needle = tab.search.text.to_lowercase();
+        tab.search_marks.clear();
         if needle.is_empty() {
             return;
         }
 
-        self.search_marks.active = true;
-        let pi = self.search.scope_pi;
-        let scope_si = self.search.scope_si;
-        let scope_ri = self.search.scope_ri;
-        let scope_ii = self.search.scope_ii;
+        tab.search_marks.active = true;
+        let pi = tab.search.scope_pi;
+        let scope_si = tab.search.scope_si;
+        let scope_ri = tab.search.scope_ri;
+        let scope_ii = tab.search.scope_ii;
 
         let attrs_match = |attrs: &[crate::backend::DicomAttribute]| -> bool {
             attrs.iter().any(|a| {
@@ -152,13 +297,19 @@ impl DicomBrowserApp {
             })
         };
 
+        // Patient-level attributes only live on the patient node for backends
+        // that don't repeat them in every study response (e.g. filesystem).
+        if attrs_match(&tab.patients[pi].attributes) {
+            tab.search_marks.patients.insert(pi);
+        }
+
         let si_range: Vec<usize> = match scope_si {
             Some(si) => vec![si],
-            None => (0..self.patients[pi].studies.len()).collect(),
+            None => (0..tab.patients[pi].studies.len()).collect(),
         };
 
         for si in si_range {
-            let study = &self.patients[pi].studies[si];
+            let study = &tab.patients[pi].studies[si];
             let mut study_hit = attrs_match(&study.attributes);
 
             let ri_range: Vec<usize> = match (scope_si, scope_ri) {
@@ -167,7 +318,7 @@ impl DicomBrowserApp {
             };
 
             for ri in ri_range {
-                let series = &self.patients[pi].studies[si].series[ri];
+                let series = &tab.patients[pi].studies[si].series[ri];
                 let mut series_hit = attrs_match(&series.attributes);
 
                 let ii_range: Vec<usize> = match (scope_si, scope_ri, scope_ii) {
@@ -178,29 +329,30 @@ impl DicomBrowserApp {
                 for ii in ii_range {
                     let instance = &series.instances[ii];
                     if attrs_match(&instance.attributes) {
-                        self.search_marks.instances.insert((pi, si, ri, ii));
+                        tab.search_marks.instances.insert((pi, si, ri, ii));
                         series_hit = true;
                     }
                 }
 
                 if series_hit {
-                    self.search_marks.series.insert((pi, si, ri));
+                    tab.search_marks.series.insert((pi, si, ri));
                     study_hit = true;
                 }
             }
 
             if study_hit {
-                self.search_marks.studies.insert((pi, si));
-                self.search_marks.patients.insert(pi);
+                tab.search_marks.studies.insert((pi, si));
+                tab.search_marks.patients.insert(pi);
             }
         }
 
-        let total = self.search_marks.instances.len()
-            + self.search_marks.series.len()
-            + self.search_marks.studies.len();
+        let total = tab.search_marks.instances.len()
+            + tab.search_marks.series.len()
+            + tab.search_marks.studies.len()
+            + tab.search_marks.patients.len();
         self.status = format!(
             "Search complete: {} node(s) matched \"{}\"",
-            total, self.search.text
+            total, self.browser_tabs[tab_idx].search.text
         );
     }
 }

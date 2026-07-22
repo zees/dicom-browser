@@ -1,0 +1,499 @@
+use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
+
+use super::super::geometry;
+use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
+use super::super::structure_cache::draw_structure_overlays;
+use super::super::types::{
+    AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, MaximizedQuadrant, Plane,
+};
+use super::super::MprViewer;
+use super::labels::{draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button};
+use super::ViewportTransform;
+
+// ---------------------------------------------------------------------------
+// Drawing-only helpers for a single viewport cell.
+// ---------------------------------------------------------------------------
+
+/// Fills the viewport background and blits the current slice texture, scaled
+/// and positioned to match `viewer.cursor`/`viewer.zoom`. Returns the
+/// resulting screen-space transform (`None` when there is no texture or
+/// volume yet) for reuse by the rest of the per-viewport pipeline.
+pub(super) fn draw_viewport_image(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex_id: Option<TextureId>,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    plane: Plane,
+    viewer: &MprViewer,
+) -> Option<ViewportTransform> {
+    painter.rect_filled(rect, 0.0, Color32::BLACK);
+
+    let mut plane_transform = None;
+    if let (Some(tid), Some((nz, ny, nx))) = (tex_id, vol_dims) {
+        let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+        if phys_w > 0.0 && phys_h > 0.0 {
+            let scale = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
+            let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(viewer.cursor, plane, spacing);
+            let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
+            let pv_mm = if v_flip {
+                phys_h - pv_mm_raw
+            } else {
+                pv_mm_raw
+            };
+            let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+            plane_transform = Some(ViewportTransform {
+                phys_w,
+                phys_h,
+                scale,
+                v_flip,
+                origin,
+            });
+            let img_rect = Rect::from_min_size(origin, Vec2::new(phys_w * scale, phys_h * scale));
+            let uv_rect = if v_flip {
+                Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.0))
+            } else {
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+            };
+            painter.image(tid, img_rect, uv_rect, Color32::WHITE);
+        }
+    }
+    plane_transform
+}
+
+/// Draws RT structure contours (projected onto the current plane) and
+/// returns the updated hover result (`Some(Some(idx))`/`Some(None)` when the
+/// overlay updated the hovered structure this frame, `None` when it left it
+/// untouched — including when there is no image transform yet).
+pub(super) fn draw_structure_hover_overlay(
+    painter: &egui::Painter,
+    viewer: &MprViewer,
+    plane: Plane,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    transform: Option<ViewportTransform>,
+) -> Option<Option<usize>> {
+    let t = transform?;
+    draw_structure_overlays(
+        painter,
+        &viewer.structures,
+        viewer.structure_masks.as_ref(),
+        plane,
+        viewer.cursor,
+        vol_dims.unwrap_or((0, 0, 0)),
+        spacing,
+        viewer.iop(),
+        t.origin,
+        t.scale,
+        t.v_flip,
+        t.phys_h,
+        viewer.contour_display,
+        viewer.show_contour_vertices,
+        viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
+        viewer.hovered_structure,
+        &viewer.structure_volume_mm3,
+    )
+}
+
+/// Crosshair — always at viewport centre. Arms stop short of each edge to
+/// leave room for the anatomical-orientation labels.
+pub(super) fn draw_crosshair(painter: &egui::Painter, rect: Rect) {
+    let center = rect.center();
+    let ch_stroke = Stroke::new(1.0, Color32::from_rgb(255, 220, 0));
+    let gap = 8.0_f32;
+    let edge_inset = 22.0_f32;
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x + edge_inset, center.y),
+            Pos2::new(center.x - gap, center.y),
+        ],
+        ch_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + gap, center.y),
+            Pos2::new(rect.max.x - edge_inset, center.y),
+        ],
+        ch_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x, rect.min.y + edge_inset),
+            Pos2::new(center.x, center.y - gap),
+        ],
+        ch_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y + gap),
+            Pos2::new(center.x, rect.max.y - edge_inset),
+        ],
+        ch_stroke,
+    );
+}
+
+/// Viewport label (top-left) plus the patient-orientation labels (R/L/A/P/S/I)
+/// on each edge, when the IOP is known.
+pub(super) fn draw_viewport_labels(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    iop: Option<[f32; 6]>,
+    plane: Plane,
+) {
+    // Viewport label.
+    painter.text(
+        rect.min + Vec2::new(5.0, 3.0),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(11.0),
+        Color32::from_rgb(255, 220, 0),
+    );
+
+    // Patient-orientation labels (R/L/A/P/S/I) on each edge.
+    if let Some(iop) = iop {
+        let labels = orientation_labels_for_plane(plane, iop);
+        let orient_font = FontId::proportional(13.0);
+        let orient_color = Color32::from_rgb(255, 220, 0);
+        let center = rect.center();
+        const EDGE_PAD: f32 = 4.0;
+        painter.text(
+            Pos2::new(center.x, rect.min.y + EDGE_PAD),
+            Align2::CENTER_TOP,
+            labels[0],
+            orient_font.clone(),
+            orient_color,
+        );
+        painter.text(
+            Pos2::new(center.x, rect.max.y - EDGE_PAD),
+            Align2::CENTER_BOTTOM,
+            labels[1],
+            orient_font.clone(),
+            orient_color,
+        );
+        painter.text(
+            Pos2::new(rect.min.x + EDGE_PAD, center.y),
+            Align2::LEFT_CENTER,
+            labels[2],
+            orient_font.clone(),
+            orient_color,
+        );
+        painter.text(
+            Pos2::new(rect.max.x - EDGE_PAD, center.y),
+            Align2::RIGHT_CENTER,
+            labels[3],
+            orient_font,
+            orient_color,
+        );
+    }
+}
+
+/// Viewport border stroke.
+pub(super) fn draw_viewport_border(painter: &egui::Painter, rect: Rect) {
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::from_gray(55)),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// Draws isocenter / user-defined point markers that fall on the current
+/// slice of this viewport.
+pub(super) fn draw_markers(
+    painter: &egui::Painter,
+    viewer: &MprViewer,
+    plane: Plane,
+    spacing: (f32, f32, f32),
+    transform: Option<ViewportTransform>,
+) {
+    let Some(t) = transform else { return };
+    let (dz, dy, dx) = spacing;
+    let iop = viewer.iop_or_identity();
+    let col_dir = [iop[0], iop[1], iop[2]];
+    let row_dir = [iop[3], iop[4], iop[5]];
+    let normal = geometry::cross3(col_dir, row_dir);
+    let vol_orig = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+    for marker in &viewer.markers {
+        // Convert patient LPS marker to voxel-space mm (distance from
+        // volume corner along each image axis) for screen projection.
+        let off = [
+            marker.x_mm - vol_orig[0],
+            marker.y_mm - vol_orig[1],
+            marker.z_mm - vol_orig[2],
+        ];
+        let vx_mm = geometry::dot3(off, col_dir);
+        let vy_mm = geometry::dot3(off, row_dir);
+        let vz_mm = geometry::dot3(off, normal);
+        let (mu_mm, mv_mm_raw, on_slice) = match plane {
+            Plane::Axial => (
+                vx_mm,
+                vy_mm,
+                (vz_mm / dz).round() as usize == viewer.cursor.axial_index(),
+            ),
+            Plane::Coronal => (
+                vx_mm,
+                vz_mm,
+                (vy_mm / dy).round() as usize == viewer.cursor.coronal_index(),
+            ),
+            Plane::Sagittal => (
+                vy_mm,
+                vz_mm,
+                (vx_mm / dx).round() as usize == viewer.cursor.sagittal_index(),
+            ),
+        };
+        let mv_mm = if t.v_flip {
+            t.phys_h - mv_mm_raw
+        } else {
+            mv_mm_raw
+        };
+        if on_slice {
+            let sx = t.origin.x + mu_mm * t.scale;
+            let sy = t.origin.y + mv_mm * t.scale;
+            match &marker.kind {
+                MarkerKind::Isocenter(_) => {
+                    let arm = 5.0_f32;
+                    let color = Color32::from_rgb(255, 220, 0);
+                    painter.line_segment(
+                        [Pos2::new(sx - arm, sy - arm), Pos2::new(sx + arm, sy + arm)],
+                        Stroke::new(1.5, color),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(sx + arm, sy - arm), Pos2::new(sx - arm, sy + arm)],
+                        Stroke::new(1.5, color),
+                    );
+                }
+                MarkerKind::UserDefined => {
+                    painter.circle_stroke(
+                        Pos2::new(sx, sy),
+                        5.0,
+                        Stroke::new(1.5, Color32::from_rgb(255, 80, 80)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Draws completed geometry measurements (distance, angle), the rubber-band
+/// preview for an in-progress tool, and the endpoint-grab highlight for the
+/// hovered endpoint (if any). Returns the endpoint under the pointer, if any,
+/// so the caller can claim it as a drag target.
+pub(super) fn draw_geometry_overlay(
+    painter: &egui::Painter,
+    ui: &egui::Ui,
+    rect: Rect,
+    viewer: &MprViewer,
+    plane: Plane,
+    transform: ViewportTransform,
+) -> Option<(usize, usize)> {
+    let ViewportTransform {
+        phys_h,
+        scale,
+        v_flip,
+        origin,
+        ..
+    } = transform;
+    let geom_color = Color32::from_rgb(0, 210, 255);
+    let geom_stroke = Stroke::new(1.5, geom_color);
+
+    // Project a stored 3D point [x_mm, y_mm, z_mm] onto this plane.
+    let project = |p: [f32; 3]| -> Pos2 {
+        let (u, v_raw) = match plane {
+            Plane::Axial => (p[0], p[1]),
+            Plane::Coronal => (p[0], p[2]),
+            Plane::Sagittal => (p[1], p[2]),
+        };
+        let v = if v_flip { phys_h - v_raw } else { v_raw };
+        Pos2::new(origin.x + u * scale, origin.y + v * scale)
+    };
+
+    for item in &viewer.geometry_items {
+        match item {
+            GeometryItem::Distance { p1, p2 } => {
+                let s1 = project(*p1);
+                let s2 = project(*p2);
+                painter.line_segment([s1, s2], geom_stroke);
+                painter.circle_filled(s1, 3.0, geom_color);
+                painter.circle_filled(s2, 3.0, geom_color);
+                let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+                let dist_mm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let mid = Pos2::new((s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5);
+                painter.text(
+                    mid + Vec2::new(4.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{dist_mm:.1} mm"),
+                    FontId::proportional(11.0),
+                    geom_color,
+                );
+            }
+            GeometryItem::Angle { arm1, apex, arm2 } => {
+                let sa1 = project(*arm1);
+                let sapex = project(*apex);
+                let sa2 = project(*arm2);
+                painter.line_segment([sa1, sapex], geom_stroke);
+                painter.line_segment([sa2, sapex], geom_stroke);
+                painter.circle_filled(sa1, 3.0, geom_color);
+                painter.circle_filled(sapex, 3.0, geom_color);
+                painter.circle_filled(sa2, 3.0, geom_color);
+                let v1 = [arm1[0] - apex[0], arm1[1] - apex[1], arm1[2] - apex[2]];
+                let v2 = [arm2[0] - apex[0], arm2[1] - apex[1], arm2[2] - apex[2]];
+                let cos_a =
+                    geometry::dot3(geometry::normalize3(v1), geometry::normalize3(v2))
+                        .clamp(-1.0, 1.0);
+                let angle_deg = cos_a.acos().to_degrees();
+                painter.text(
+                    sapex + Vec2::new(6.0, -6.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{angle_deg:.1}°"),
+                    FontId::proportional(11.0),
+                    geom_color,
+                );
+            }
+        }
+    }
+
+    // Rubber-band line preview for in-progress tool.
+    let mut hover_endpoint: Option<(usize, usize)> = None;
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    if let Some(hover) = hover_pos
+        && rect.contains(hover)
+    {
+        let preview_color = Color32::from_rgba_unmultiplied(0, 210, 255, 160);
+        let preview_stroke = Stroke::new(1.0, preview_color);
+        match &viewer.active_geometry_tool {
+            GeometryTool::Distance(DistancePhase::WaitingSecond(p1)) => {
+                let s1 = project(*p1);
+                painter.circle_filled(s1, 3.0, geom_color);
+                draw_dashed_line(painter, s1, hover, preview_stroke);
+            }
+            GeometryTool::Angle(AnglePhase::WaitingSecond(arm1)) => {
+                let s1 = project(*arm1);
+                painter.circle_filled(s1, 3.0, geom_color);
+                draw_dashed_line(painter, s1, hover, preview_stroke);
+            }
+            GeometryTool::Angle(AnglePhase::WaitingThird(arm1, apex)) => {
+                let sa1 = project(*arm1);
+                let sapex = project(*apex);
+                painter.circle_filled(sa1, 3.0, geom_color);
+                painter.circle_filled(sapex, 3.0, geom_color);
+                painter.line_segment([sa1, sapex], geom_stroke);
+                draw_dashed_line(painter, sapex, hover, preview_stroke);
+            }
+            _ => {}
+        }
+
+        // Endpoint grab highlight — only when no placement tool is active.
+        // Also records hover_endpoint so drag-start can use it directly.
+        if matches!(viewer.active_geometry_tool, GeometryTool::None) {
+            const HIT_RADIUS: f32 = 8.0;
+            'hit: for (item_idx, item) in viewer.geometry_items.iter().enumerate() {
+                match item {
+                    GeometryItem::Distance { p1, p2 } => {
+                        for (ep_idx, pt) in [*p1, *p2].iter().enumerate() {
+                            let sp = project(*pt);
+                            if (sp - hover).length() <= HIT_RADIUS {
+                                hover_endpoint = Some((item_idx, ep_idx));
+                                painter.circle_stroke(
+                                    sp,
+                                    HIT_RADIUS,
+                                    Stroke::new(1.0, Color32::WHITE),
+                                );
+                                if viewer.geometry_drag.is_none() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                                }
+                                break 'hit;
+                            }
+                        }
+                    }
+                    GeometryItem::Angle { arm1, apex, arm2 } => {
+                        for (ep_idx, pt) in [*arm1, *apex, *arm2].iter().enumerate() {
+                            let sp = project(*pt);
+                            if (sp - hover).length() <= HIT_RADIUS {
+                                hover_endpoint = Some((item_idx, ep_idx));
+                                painter.circle_stroke(
+                                    sp,
+                                    HIT_RADIUS,
+                                    Stroke::new(1.0, Color32::WHITE),
+                                );
+                                if viewer.geometry_drag.is_none() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                                }
+                                break 'hit;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hover_endpoint
+}
+
+/// Maximize/restore button — added AFTER `ui.interact` so the button is the
+/// topmost interactive widget at its rect and receives the click.
+pub(super) fn draw_maximize_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    plane: Plane,
+    viewer: &mut MprViewer,
+) {
+    let this_quadrant = match plane {
+        Plane::Axial => MaximizedQuadrant::Axial,
+        Plane::Coronal => MaximizedQuadrant::Coronal,
+        Plane::Sagittal => MaximizedQuadrant::Sagittal,
+    };
+    if let Some(new_state) =
+        render_viewport_maximize_button(ui, rect, this_quadrant, viewer.maximized_quadrant)
+    {
+        viewer.maximized_quadrant = new_state;
+    }
+}
+
+/// Eye button — only on the Axial (native-plane) viewport. Opens the current
+/// slice's native instance in an Attribute Viewer tab.
+pub(super) fn draw_eye_button(ui: &mut egui::Ui, rect: Rect, vp_idx: usize, viewer: &mut MprViewer) {
+    if vp_idx == 0
+        && let Some(ref native_ref) = viewer.native_instance_ref.clone()
+    {
+        let slice_sop = viewer
+            .slice_sop_uids
+            .get(viewer.cursor.axial_index())
+            .filter(|s| !s.is_empty())
+            .cloned();
+        if let Some(sop_uid) = slice_sop {
+            const BTN_SIZE: f32 = 22.0;
+            const BTN_PAD: f32 = 6.0;
+            const BTN_GAP: f32 = 4.0;
+            let btn_rect = Rect::from_min_size(
+                Pos2::new(
+                    rect.max.x - BTN_SIZE * 2.0 - BTN_PAD * 2.0 - BTN_GAP,
+                    rect.min.y + BTN_PAD,
+                ),
+                Vec2::splat(BTN_SIZE),
+            );
+            let button = egui::Button::new(
+                RichText::new("👁")
+                    .size(13.0)
+                    .color(Color32::from_rgb(240, 240, 240)),
+            )
+            .fill(Color32::from_rgb(36, 36, 36))
+            .stroke(Stroke::new(1.0, Color32::from_gray(96)));
+            if ui
+                .put(btn_rect, button)
+                .on_hover_text("Open in Attribute Viewer")
+                .clicked()
+            {
+                viewer.pending_open_instance = Some(super::super::types::LoadedInstanceRef {
+                    label: native_ref.modality.clone(),
+                    modality: native_ref.modality.clone(),
+                    study_uid: native_ref.study_uid.clone(),
+                    series_uid: native_ref.series_uid.clone(),
+                    sop_class_uid: native_ref.sop_class_uid.clone(),
+                    sop_uid,
+                });
+            }
+        }
+    }
+}

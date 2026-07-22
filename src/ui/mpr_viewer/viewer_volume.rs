@@ -1,0 +1,203 @@
+use std::sync::Arc;
+
+use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
+use crate::model::{Cursor3D, ImageVolume, RawFrame};
+
+use super::{BaseImageSet, MprViewer};
+
+type PrepareForBuildResult = (
+    Vec<RawFrame>,
+    Vec<(usize, usize)>,
+    Option<(f32, f32, f32)>,
+    Option<[f32; 6]>,
+    Option<String>,
+    Vec<String>, // per-frame SOPInstanceUIDs, same index as frames
+);
+
+impl MprViewer {
+    /// Switch between smoothed-mesh and raw-contour display. The mesh cache
+    /// stays valid (DVH always uses it); only the overlay drawing path
+    /// changes, so no rebuild is needed.
+    pub fn set_contour_display(&mut self, mode: ContourDisplay) {
+        self.contour_display = mode;
+    }
+
+    pub fn set_show_contour_vertices(&mut self, on: bool) {
+        self.show_contour_vertices = on;
+    }
+
+    /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh
+    /// skin/bone build on next paint.
+    pub fn set_iso_smoothing(&mut self, mode: IsoSurfaceSmoothing) {
+        if self.iso_smoothing == mode {
+            return;
+        }
+        self.iso_smoothing = mode;
+        self.three_d_state.invalidate();
+    }
+
+    /// Toggle the 3D-pane bone iso-surface. Doesn't invalidate the iso
+    /// build — the mesh stays available so re-enabling is instant. The
+    /// signature change is picked up by `structure_signature` (via the
+    /// upload payload), which bumps the GPU cache generation so the next
+    /// paint reflects the new visibility.
+    pub fn set_show_bone_surface(&mut self, on: bool) {
+        self.show_bone_surface = on;
+    }
+
+    /// Change the texture filter used for slice imagery and force a re-upload of
+    /// every cached texture so the new filter takes effect on the next frame.
+    pub fn set_image_interpolation(&mut self, mode: ImageInterpolation) {
+        if self.image_interpolation == mode {
+            return;
+        }
+        self.image_interpolation = mode;
+        self.placeholder_tex = None;
+        self.bev_state.tex = None;
+        self.bev_state.beam_plane_tex = None;
+        self.bev_state.invalidate();
+        for vp in &mut self.viewports {
+            vp.tex = None;
+            vp.invalidate();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Frame ingestion (mirrors SeriesViewer API so the worker pipeline is
+    // unchanged)
+    // -----------------------------------------------------------------------
+
+    pub fn add_frame_with_order(
+        &mut self,
+        frame: RawFrame,
+        instance_order: usize,
+        frame_in_instance: usize,
+        sop_uid: String,
+    ) {
+        if matches!(frame, RawFrame::Gray { .. }) {
+            self.has_gray_frames = true;
+        }
+        self.frames.push(frame);
+        self.frame_order.push((instance_order, frame_in_instance));
+        self.frame_sop_uids.push(sop_uid);
+    }
+
+    /// Drain the accumulated frames and order for off-thread volume construction.
+    ///
+    /// Returns `(frames, order_keys, spacing_mm, iop)`. The caller is responsible for
+    /// sorting, building the `ImageVolume`, and handing it back via
+    /// [`apply_volume`].
+    pub fn prepare_for_build(&mut self) -> PrepareForBuildResult {
+        self.building = true;
+        let pending = std::mem::take(&mut self.pending);
+        (
+            std::mem::take(&mut self.frames),
+            std::mem::take(&mut self.frame_order),
+            pending.spacing_mm,
+            pending.iop,
+            pending.modality,
+            std::mem::take(&mut self.frame_sop_uids),
+        )
+    }
+
+    /// Authoritative ImageOrientationPatient for the loaded volume, falling
+    /// back to the pre-volume staging hint and finally to identity for code
+    /// paths that need a usable value before the build completes.
+    pub fn iop(&self) -> Option<[f32; 6]> {
+        self.volume
+            .as_ref()
+            .and_then(|v| v.iop)
+            .or(self.pending.iop)
+    }
+
+    /// Same as [`iop`] but with the identity matrix `[1,0,0,0,1,0]` as the
+    /// ultimate fallback so callers can use it unconditionally.
+    pub fn iop_or_identity(&self) -> [f32; 6] {
+        self.iop().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    }
+
+    /// Apply a completed volume (built off-thread) and re-centre the cursor.
+    pub fn apply_volume(&mut self, volume: ImageVolume) {
+        self.building = false;
+        self.build_progress = None;
+        self.cursor = Cursor3D::centered(
+            volume.cols() as u32,
+            volume.rows() as u32,
+            volume.n_slices(),
+        );
+        // The volume itself is now the authoritative source for spacing /
+        // iop / modality; downstream reads go through `self.iop()` and
+        // `self.spacing()` which prefer `self.volume` over the staged
+        // `PendingVolumeMeta` hints.
+        self.volume = Some(Arc::new(volume));
+        self.bev_state.invalidate();
+        self.three_d_state.invalidate();
+        self.invalidate_structure_cache();
+        for vp in &mut self.viewports {
+            vp.reset();
+        }
+        self.refresh_isocenter_markers();
+    }
+
+    /// Attach a secondary volume as registration overlay.  Invalidates all viewports.
+    pub fn apply_reg_overlay(
+        &mut self,
+        secondary: ImageVolume,
+        iop: [f32; 6],
+        reg_matrix_fwd: [[f32; 4]; 4],
+        reg_matrix_inv: [[f32; 4]; 4],
+        wc: f64,
+        ww: f64,
+    ) {
+        self.reg_secondary = Some(Arc::new(secondary));
+        self.reg_secondary_iop = Some(iop);
+        self.reg_matrix_fwd = Some(reg_matrix_fwd);
+        self.reg_matrix_inv = Some(reg_matrix_inv);
+        self.reg_secondary_wc = wc;
+        self.reg_secondary_ww = ww;
+        for vp in &mut self.viewports {
+            vp.invalidate();
+        }
+    }
+
+    /// Attach the alternate background image sets for this tab (registration base
+    /// swap). Resets the selection to the native volume.
+    pub fn set_alt_base_sets(&mut self, sets: Vec<BaseImageSet>) {
+        self.alt_bases = sets;
+        self.selected_base = 0;
+    }
+
+    /// Switch the displayed background to base index `idx` (0 = native volume,
+    /// `k` = `alt_bases[k-1]`). Overlays and the reference grid are unchanged;
+    /// only the background pixels and window/level swap. Unplaceable alternates
+    /// are ignored.
+    pub fn select_base(&mut self, idx: usize) {
+        if idx == self.selected_base {
+            return;
+        }
+        if idx > 0 {
+            let Some(alt) = self.alt_bases.get(idx - 1) else {
+                return;
+            };
+            if !alt.placeable {
+                return;
+            }
+            // Save the (possibly user-adjusted) native W/L before leaving it.
+            if self.selected_base == 0 {
+                self.native_wl = Some((self.window_center, self.window_width));
+            }
+            self.window_center = alt.wc;
+            self.window_width = alt.ww;
+        } else {
+            // Returning to native: restore its saved W/L.
+            if let Some((wc, ww)) = self.native_wl {
+                self.window_center = wc;
+                self.window_width = ww;
+            }
+        }
+        self.selected_base = idx;
+        for vp in &mut self.viewports {
+            vp.invalidate();
+        }
+    }
+}

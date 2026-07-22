@@ -1,7 +1,31 @@
 use egui::{Color32, RichText, Ui};
 
-use crate::model::{RtBundle, RtBundlePhase, RtBundleState};
+use crate::model::{
+    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, classify_plan_doses,
+};
 use crate::ui::tree_view::TreeAction;
+
+/// Which dose(s) to load when a bundle is viewed, driven by the PLAN dose
+/// topology. Returns the anchor dose (tab identity / bundle lookup) and the
+/// SOP UIDs to load initially — empty when the PLAN doses overlap and the
+/// user must decide.
+fn initial_dose_selection(doses: &[RtDoseInfo]) -> (&RtDoseInfo, Vec<String>) {
+    let plans: Vec<&RtDoseInfo> = doses.iter().filter(|d| d.is_plan_family()).collect();
+    match plans.len() {
+        // No PLAN dose: fall back to the first dose (typically a beam dose).
+        0 => (&doses[0], vec![doses[0].sop_uid.clone()]),
+        // Exactly one PLAN dose: the composite is the natural default.
+        1 => (plans[0], vec![plans[0].sop_uid.clone()]),
+        _ => match classify_plan_doses(doses) {
+            // Disjoint tiles: their sum is a lossless composite — auto-load.
+            PlanDoseTopology::DisjointTiles => {
+                (plans[0], plans.iter().map(|d| d.sop_uid.clone()).collect())
+            }
+            // Overlapping (or unknown geometry): the user has to decide.
+            _ => (plans[0], Vec::new()),
+        },
+    }
+}
 
 // Accent colour matching the rest of the Structure View.
 const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
@@ -144,15 +168,17 @@ fn show_bundle(
 
     // Determine the view action following DICOM reference priority:
     // RT Dose → RT Plan → RT Structure Set.
-    let view_action: Option<TreeAction> = if let Some(dose) = bundle.doses.first() {
+    let view_action: Option<TreeAction> = if !bundle.doses.is_empty() {
         let ss = bundle.structure_set.as_ref();
         let plan = bundle.plan.as_ref();
+        let (anchor, initial_dose_sop_uids) = initial_dose_selection(&bundle.doses);
         Some(TreeAction::ViewRtDose {
             pi,
-            study_uid: dose.study_uid.clone(),
-            series_uid: dose.series_uid.clone(),
-            sop_uid: dose.sop_uid.clone(),
-            sop_class_uid: dose.sop_class_uid.clone(),
+            study_uid: anchor.study_uid.clone(),
+            series_uid: anchor.series_uid.clone(),
+            sop_uid: anchor.sop_uid.clone(),
+            sop_class_uid: anchor.sop_class_uid.clone(),
+            initial_dose_sop_uids,
             rtplan_study_uid: plan.map(|p| p.study_uid.clone()),
             rtplan_series_uid: plan.map(|p| p.series_uid.clone()),
             rtplan_sop_uid: plan.map(|p| p.sop_uid.clone()),

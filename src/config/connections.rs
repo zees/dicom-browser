@@ -1,0 +1,509 @@
+use serde::{Deserialize, Serialize};
+
+use super::enums::{RetrieveMethod, RetrieveMode};
+
+// ---------------------------------------------------------------------------
+// DicomConnection trait
+// ---------------------------------------------------------------------------
+
+pub trait DicomConnection {
+    fn name(&self) -> Option<&str>;
+    fn address(&self) -> &str;
+
+    fn display_label(&self) -> String {
+        match self.name() {
+            Some(n) if !n.is_empty() => format!("{} ({})", n, self.address()),
+            _ => self.address().to_owned(),
+        }
+    }
+}
+
+/// Default for the per-connection "Query on Connect" flag: query immediately
+/// after connecting. When `false`, connecting only verifies availability
+/// (C-ECHO / probe) and the user is prompted to search for a patient.
+fn default_query_on_connect() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// DICOMWeb connection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DicomWebConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+    /// JWT token sent as `Authorization: Bearer <token>` on every HTTP request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+    /// Query the archive immediately after connecting. When `false`, connecting
+    /// only checks availability and prompts the user to search.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
+}
+
+impl DicomWebConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            name: None,
+            address: address.into(),
+            jwt_token: None,
+            query_on_connect: default_query_on_connect(),
+        }
+    }
+}
+
+impl DicomConnection for DicomWebConfig {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FHIR connection
+// ---------------------------------------------------------------------------
+
+/// FHIR R4/R5 backend pointed at a FHIR base URL.
+///
+/// Queries use Patient and ImagingStudy resources; retrieval is delegated to a
+/// DICOMweb endpoint discovered through `ImagingStudy.endpoint`. The JWT token
+/// (if any) is sent as `Authorization: Bearer ...` to both the FHIR endpoint
+/// and the discovered DICOMweb endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FhirConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+    /// Query the archive immediately after connecting. When `false`, connecting
+    /// only checks availability and prompts the user to search.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
+    /// Base URL this server should use to reach *this* application's webhook for
+    /// FHIR subscription notifications (scheme + host + port, e.g.
+    /// `http://192.168.1.50:9090`). The `/webhook/fhir/{client_id}/{sub_id}` path
+    /// is appended automatically. When empty, defaults to
+    /// `http://localhost:{webhook_bind_port}`. Per-connection because network
+    /// reachability of this client differs per server (LAN / NAT / proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_callback_url: Option<String>,
+}
+
+impl FhirConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            name: None,
+            address: address.into(),
+            jwt_token: None,
+            query_on_connect: default_query_on_connect(),
+            webhook_callback_url: None,
+        }
+    }
+}
+
+impl DicomConnection for FhirConfig {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileSystem connection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileSystemConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+    /// Scan the folder immediately after connecting. When `false`, connecting
+    /// only checks the folder is reachable and prompts the user to search.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
+}
+
+impl FileSystemConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            name: None,
+            address: address.into(),
+            query_on_connect: default_query_on_connect(),
+        }
+    }
+}
+
+impl DicomConnection for FileSystemConfig {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DIMSE connection  (method settings + expert/low-level settings merged)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DimseConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+
+    // --- Retrieval method ---
+    #[serde(default)]
+    pub retrieve_method: RetrieveMethod,
+    #[serde(default)]
+    pub retrieve_mode: RetrieveMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_aet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_port: Option<u16>,
+
+    // --- Authentication ---
+    /// JWT token sent in the User Identity Negotiation (PS3.7 Annex D.3.3.7, IdentityType 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_token: Option<String>,
+
+    // --- TLS ---
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+
+    // --- Behaviour ---
+    /// Query the archive immediately after connecting. When `false`, connecting
+    /// issues a C-ECHO and prompts the user to search for a patient.
+    #[serde(default = "default_query_on_connect")]
+    pub query_on_connect: bool,
+
+    // --- Expert settings ---
+    pub calling_ae_title: String,
+    pub connection_timeout_secs: u64,
+    pub response_timeout_secs: u64,
+    pub max_pdu_length: u32,
+    /// PDU length for retrieval associations. Falls back to `max_pdu_length` when 0.
+    #[serde(default)]
+    pub transfer_pdu_length: u32,
+    #[serde(default = "DimseConfig::default_max_associations")]
+    pub max_associations: usize,
+    /// Instances sent per C-STORE association in Direct-mode sends (plan-10).
+    #[serde(default = "DimseConfig::default_cstore_chunk_size")]
+    pub cstore_chunk_size: usize,
+}
+
+impl DimseConfig {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            ..Self::default()
+        }
+    }
+
+    fn default_max_associations() -> usize {
+        10
+    }
+
+    fn default_cstore_chunk_size() -> usize {
+        25
+    }
+
+    pub fn effective_transfer_pdu_length(&self) -> u32 {
+        if self.transfer_pdu_length > 0 {
+            self.transfer_pdu_length
+        } else {
+            self.max_pdu_length
+        }
+    }
+}
+
+impl Default for DimseConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            address: String::new(),
+            retrieve_method: RetrieveMethod::default(),
+            retrieve_mode: RetrieveMode::default(),
+            move_aet: None,
+            move_port: None,
+            jwt_token: None,
+            use_tls: false,
+            tls_server_name: None,
+            query_on_connect: default_query_on_connect(),
+            calling_ae_title: "DICOM_BROWSER".to_owned(),
+            connection_timeout_secs: 10,
+            response_timeout_secs: 0,
+            max_pdu_length: 262_144,
+            transfer_pdu_length: 0,
+            max_associations: Self::default_max_associations(),
+            cstore_chunk_size: Self::default_cstore_chunk_size(),
+        }
+    }
+}
+
+impl DicomConnection for DimseConfig {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection enum
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Connection {
+    Dimse(DimseConfig),
+    DicomWeb(DicomWebConfig),
+    Fhir(FhirConfig),
+    FileSystem(FileSystemConfig),
+}
+
+impl Connection {
+    pub fn address(&self) -> &str {
+        match self {
+            Connection::Dimse(c) => c.address(),
+            Connection::DicomWeb(c) => c.address(),
+            Connection::Fhir(c) => c.address(),
+            Connection::FileSystem(c) => c.address(),
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Connection::Dimse(c) => c.name(),
+            Connection::DicomWeb(c) => c.name(),
+            Connection::Fhir(c) => c.name(),
+            Connection::FileSystem(c) => c.name(),
+        }
+    }
+
+    /// Whether the archive should be queried immediately after connecting.
+    pub fn query_on_connect(&self) -> bool {
+        match self {
+            Connection::Dimse(c) => c.query_on_connect,
+            Connection::DicomWeb(c) => c.query_on_connect,
+            Connection::Fhir(c) => c.query_on_connect,
+            Connection::FileSystem(c) => c.query_on_connect,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Connection::Dimse(c) => c.display_label(),
+            Connection::DicomWeb(c) => c.display_label(),
+            Connection::Fhir(c) => c.display_label(),
+            Connection::FileSystem(c) => c.display_label(),
+        }
+    }
+
+    pub fn address_mut(&mut self) -> &mut String {
+        match self {
+            Connection::Dimse(c) => &mut c.address,
+            Connection::DicomWeb(c) => &mut c.address,
+            Connection::Fhir(c) => &mut c.address,
+            Connection::FileSystem(c) => &mut c.address,
+        }
+    }
+
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Connection::Dimse(c) => &mut c.name,
+            Connection::DicomWeb(c) => &mut c.name,
+            Connection::Fhir(c) => &mut c.name,
+            Connection::FileSystem(c) => &mut c.name,
+        }
+    }
+
+    /// Human-readable backend type, e.g. for tab hover tooltips.
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Connection::Dimse(_) => "DIMSE",
+            Connection::DicomWeb(_) => "DICOMWeb",
+            Connection::Fhir(_) => "FHIR",
+            Connection::FileSystem(_) => "File System",
+        }
+    }
+
+    /// TLS state of this connection: `Some(true/false)` for network backends,
+    /// `None` where TLS does not apply (filesystem).
+    pub fn tls_enabled(&self) -> Option<bool> {
+        match self {
+            Connection::Dimse(c) => Some(c.use_tls),
+            Connection::DicomWeb(c) => Some(c.address.trim().starts_with("https://")),
+            Connection::Fhir(c) => Some(c.address.trim().starts_with("https://")),
+            Connection::FileSystem(_) => None,
+        }
+    }
+
+    /// Derive a display name from the address: `host:port` for DIMSE, the URL
+    /// host for DICOMweb/FHIR, the last path component for filesystem folders.
+    /// Falls back to the raw address when nothing sensible can be extracted.
+    pub fn derived_name(&self) -> String {
+        match self {
+            Connection::Dimse(c) => derive_dimse_name(&c.address),
+            Connection::DicomWeb(c) => derive_url_name(&c.address),
+            Connection::Fhir(c) => derive_url_name(&c.address),
+            Connection::FileSystem(c) => derive_path_name(&c.address),
+        }
+    }
+
+    /// Fill in a derived name when none is set. Connection names are mandatory
+    /// (tab labels); this keeps legacy configs and ad-hoc addresses valid.
+    pub fn ensure_name(&mut self) {
+        let missing = self.name().is_none_or(|n| n.trim().is_empty());
+        if missing {
+            let name = self.derived_name();
+            if !name.is_empty() {
+                *self.name_mut() = Some(name);
+            }
+        }
+    }
+}
+
+fn derive_dimse_name(address: &str) -> String {
+    let addr = address.trim();
+    let base = addr
+        .strip_prefix("dimses://")
+        .or_else(|| addr.strip_prefix("dimse://"))
+        .unwrap_or(addr)
+        .trim_end_matches('/');
+    // AET@host:port → host:port
+    let host_port = base.rsplit('@').next().unwrap_or(base);
+    if host_port.is_empty() {
+        addr.to_owned()
+    } else {
+        host_port.to_owned()
+    }
+}
+
+fn derive_url_name(address: &str) -> String {
+    let addr = address.trim();
+    let rest = addr
+        .strip_prefix("https://")
+        .or_else(|| addr.strip_prefix("http://"))
+        .unwrap_or(addr);
+    let host = rest.split('/').next().unwrap_or("");
+    // strip userinfo if present
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if host.is_empty() {
+        addr.to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+fn derive_path_name(address: &str) -> String {
+    let trimmed = address.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| address.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn derive_name_dimse() {
+        assert_eq!(
+            derive_dimse_name("ORTHANC@pacs.local:4242"),
+            "pacs.local:4242"
+        );
+        assert_eq!(
+            derive_dimse_name("dimse://ORTHANC@pacs.local:4242/"),
+            "pacs.local:4242"
+        );
+        assert_eq!(
+            derive_dimse_name("dimses://pacs.local:4242"),
+            "pacs.local:4242"
+        );
+        assert_eq!(derive_dimse_name("pacs.local:4242"), "pacs.local:4242");
+    }
+
+    #[test]
+    fn derive_name_url() {
+        assert_eq!(
+            derive_url_name("https://pacs.example.org/dicom-web"),
+            "pacs.example.org"
+        );
+        assert_eq!(derive_url_name("http://localhost:8042"), "localhost:8042");
+        assert_eq!(derive_url_name("https://user@host.org/x"), "host.org");
+    }
+
+    #[test]
+    fn derive_name_path() {
+        assert_eq!(derive_path_name("/mnt/data/dcm/"), "dcm");
+        assert_eq!(derive_path_name("/mnt/data/dcm"), "dcm");
+        assert_eq!(derive_path_name("C:\\Users\\me\\dicom"), "dicom");
+        assert_eq!(derive_path_name("/"), "/");
+    }
+
+    #[test]
+    fn ensure_name_fills_only_missing() {
+        let mut c = Connection::DicomWeb(DicomWebConfig::new("https://pacs.example.org/dicom-web"));
+        c.ensure_name();
+        assert_eq!(c.name(), Some("pacs.example.org"));
+
+        let mut named = Connection::FileSystem(FileSystemConfig::new("/mnt/data/dcm"));
+        *named.name_mut() = Some("My Files".to_owned());
+        named.ensure_name();
+        assert_eq!(named.name(), Some("My Files"));
+    }
+
+    #[test]
+    fn config_open_tabs_roundtrip_and_migration() {
+        let mut cfg = Config {
+            connections: vec![Connection::FileSystem(FileSystemConfig::new(
+                "/mnt/data/dcm",
+            ))],
+            last_connection_idx: Some(0),
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.open_tabs, vec!["/mnt/data/dcm".to_owned()]);
+        assert_eq!(cfg.active_tab, Some(0));
+        assert_eq!(cfg.connections[0].name(), Some("dcm"));
+
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.open_tabs, cfg.open_tabs);
+        assert_eq!(parsed.active_tab, cfg.active_tab);
+    }
+
+    #[test]
+    fn tls_enabled_per_kind() {
+        assert_eq!(
+            Connection::DicomWeb(DicomWebConfig::new("https://x/dicom-web")).tls_enabled(),
+            Some(true)
+        );
+        assert_eq!(
+            Connection::Fhir(FhirConfig::new("http://x/fhir")).tls_enabled(),
+            Some(false)
+        );
+        assert_eq!(
+            Connection::FileSystem(FileSystemConfig::new("/x")).tls_enabled(),
+            None
+        );
+        let mut dimse = DimseConfig::new("A@h:1");
+        dimse.use_tls = true;
+        assert_eq!(Connection::Dimse(dimse).tls_enabled(), Some(true));
+    }
+}

@@ -23,26 +23,36 @@ ViewRtDose handler (tree_actions.rs)
   │             loads RTSTRUCT + referenced CT frames
   │             sends: SeriesViewerFrame*, MprVolumeReady, RtStructContoursReady
   │
-  └─ Thread B  load_dose_overlay()    (dose_worker.rs)
-                loads RT Dose pixel data
-                sends: DoseOverlayReady { tab_idx, overlay: Box<OverlayLayer> }
+  └─ Thread B  load_dose_selection()   (dose_worker.rs)
+                loads the initial dose set (single dose, or an auto-summable
+                set of disjoint PLAN tiles — see plan-14) and combines it
+                sends: DoseSelectionReady { tab_idx, overlay, decoded, … }
 ```
 
 Both threads are spawned simultaneously from the handler, so CT image
-retrieval and dose decoding proceed **in parallel**.
+retrieval and dose decoding proceed **in parallel**. When the bundle's PLAN
+doses overlap spatially (ambiguous — alternative calculations), **no dose
+thread is spawned**; the dose selection dialog opens instead and the user's
+Apply triggers `TabAction::ApplyRtDoseSelection` → `load_dose_selection`.
+Re-selection reuses grids from the viewer's `dose_grid_cache`.
+
+`load_dose_overlay` (used by the KOS composite path) still delivers a single
+dose as `DoseOverlayReady`.
 
 ### Mode 2 — Dose-only (orphan bundle)
 
 ```
 ViewRtDose handler
-  └─ open_dose_viewer()  →  load_dose_as_primary()  (dose_worker.rs)
+  └─ open_dose_viewer()  +  load_dose_selection(as_primary = true)
                              sends: SeriesViewerSpacing, SeriesViewerIop,
-                                    SeriesViewerWl, MprVolumeReady
+                                    SeriesViewerWl, MprVolumeReady,
+                                    DoseSelectionReady { overlay: None, … }
 ```
 
-The dose grid is treated as the primary volume.  Window/level is initialised
-to `[0, max_dose]`.  No overlay is added in this mode — the dose is shown
-as a greyscale MPR, suitable for spatial review without a CT background.
+The (combined) dose grid is treated as the primary volume.  Window/level is
+initialised to `[0, max_dose]`.  No overlay is added in this mode — the dose
+is shown as a greyscale MPR, suitable for spatial review without a CT
+background.  (`load_dose_as_primary` remains for the KOS path.)
 
 ---
 

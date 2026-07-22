@@ -1,20 +1,22 @@
 //! Background worker for the Delete / Delete-tree flow.
 //!
-//! Moves the selected instances to the OS recycle bin and removes their index
-//! rows (via [`DeleteCapable::delete_instances`]), reporting progress to the
-//! confirmation tab (`DeleteMsg`) and completion to the app (`TaskResult`).
+//! Removes the confirmed instances via [`DeleteCapable::delete_instances`]
+//! (recycle bin + index rows on the filesystem backend, non-standard DELETE
+//! requests on DICOMweb), reporting progress to the confirmation tab
+//! (`DeleteMsg`) and completion to the app (`TaskResult`).
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::backend::delete::DeleteCapable;
-use crate::ui::delete_tab::DeleteMsg;
+use crate::ui::delete_tab::{ConfirmedDelete, DeleteMsg};
 
 use super::types::TaskResult;
 
 pub fn run_delete_worker(
     delete_backend: Arc<dyn DeleteCapable>,
-    sop_uids: Vec<String>,
+    browser_id: u64,
+    request: ConfirmedDelete,
     tab_tx: Sender<DeleteMsg>,
     task_tx: Sender<TaskResult>,
     ctx: egui::Context,
@@ -24,20 +26,30 @@ pub fn run_delete_worker(
         ctx.request_repaint();
     };
 
-    match delete_backend.delete_instances(&sop_uids, &mut on_progress) {
+    match delete_backend.delete_instances(
+        &request.checked,
+        &request.all,
+        request.max_cover,
+        &mut on_progress,
+    ) {
         Ok(report) => {
             let deleted = report.deleted.len();
             let failed = report.failed.len();
             let _ = tab_tx.send(DeleteMsg::Done { deleted, failed });
-            let _ = task_tx.send(TaskResult::DeleteDone { deleted, failed });
+            let _ = task_tx.send(TaskResult::DeleteDone {
+                browser_id,
+                deleted,
+                failed,
+            });
         }
         Err(e) => {
             let _ = tab_tx.send(DeleteMsg::Error(e.0.clone()));
-            // Files may have been trashed before the DB step failed; refresh so
-            // the tree reflects whatever actually happened on disk.
+            // Part of the set may have been removed before the failure; refresh
+            // so the tree reflects whatever actually happened.
             let _ = task_tx.send(TaskResult::DeleteDone {
+                browser_id,
                 deleted: 0,
-                failed: sop_uids.len(),
+                failed: request.checked.len(),
             });
         }
     }

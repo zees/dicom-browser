@@ -1,8 +1,12 @@
-use egui::{ComboBox, Grid};
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use egui::{Color32, ComboBox, Grid, TextEdit};
+use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
     AppSettings, CFindCharacterSet, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
-    LogLevel, TabBarPosition,
+    LogLevel, TabBarPosition, TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -12,6 +16,71 @@ enum Tab {
     Image,
     Contour,
     ThreeD,
+    TextColors,
+}
+
+/// A pending structural edit to the VR-rules table, applied after the table
+/// closure returns so row indices stay valid while it's building.
+enum VrRowEdit {
+    Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+}
+
+/// Split a comma-separated Type(s) cell into normalized (trimmed, upper-case)
+/// VR tokens, dropping empty ones.
+fn parse_vr_tokens(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Draws a "[x] Use theme default" checkbox plus a colour button (disabled
+/// while checked, pre-filled with the current theme colour so unchecking is
+/// not a jump). Returns `true` if the value changed.
+fn show_default_color_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut Option<[u8; 3]>,
+    theme_rgb: [u8; 3],
+) -> bool {
+    let mut changed = false;
+    let mut use_theme = value.is_none();
+    let mut color = value.unwrap_or(theme_rgb);
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut use_theme, "Use theme default").changed() {
+                changed = true;
+            }
+            ui.add_enabled_ui(!use_theme, |ui| {
+                if ui.color_edit_button_srgb(&mut color).changed() {
+                    changed = true;
+                }
+            });
+        });
+    });
+    *value = if use_theme { None } else { Some(color) };
+    changed
+}
+
+/// Returns the tokens in `vrs` that are either not a real DICOM VR, or are a
+/// real VR already claimed by an earlier row (first match wins, so a later
+/// row's claim on that VR never takes effect). Newly-claimed valid VRs are
+/// added to `claimed` for subsequent rows to check against.
+fn bad_vr_tokens(vrs: &[String], claimed: &mut HashSet<String>) -> Vec<String> {
+    let mut bad = Vec::new();
+    for tok in vrs {
+        let is_valid = dicom_core::VR::from_str(tok).is_ok();
+        let is_dup = is_valid && claimed.contains(tok);
+        if !is_valid || is_dup {
+            bad.push(tok.clone());
+        }
+        if is_valid {
+            claimed.insert(tok.clone());
+        }
+    }
+    bad
 }
 
 pub struct SettingsDialog {
@@ -40,6 +109,20 @@ pub struct SettingsDialog {
     /// editable buffer; `webhook_bind_port` holds the last valid parse.
     webhook_bind_port: u16,
     webhook_bind_port_text: String,
+    /// `true` once the log level has changed since the dialog was opened —
+    /// gates the "takes effect on next startup" hint, which would otherwise
+    /// misleadingly show for unrelated changes on other tabs.
+    log_level_changed: bool,
+    text_colors: TextColors,
+    /// Editable Type(s) buffer per row, parallel to `text_colors.vr_rules` —
+    /// kept separate so typing isn't fought by re-formatting on every keystroke.
+    vr_row_texts: Vec<String>,
+    /// `true` while the "Restore defaults" confirmation is showing.
+    text_colors_restore_confirm: bool,
+}
+
+fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
+    rules.iter().map(|r| r.vrs.join(", ")).collect()
 }
 
 impl Default for SettingsDialog {
@@ -67,6 +150,10 @@ impl Default for SettingsDialog {
             query_timeout_text: "10".to_owned(),
             webhook_bind_port: 9090,
             webhook_bind_port_text: "9090".to_owned(),
+            log_level_changed: false,
+            vr_row_texts: vr_row_texts_from(&TextColors::default().vr_rules),
+            text_colors: TextColors::default(),
+            text_colors_restore_confirm: false,
         }
     }
 }
@@ -86,8 +173,12 @@ impl SettingsDialog {
         self.query_timeout_text = s.query_timeout_secs.to_string();
         self.webhook_bind_port = s.webhook_bind_port;
         self.webhook_bind_port_text = s.webhook_bind_port.to_string();
+        self.text_colors = s.text_colors.clone();
+        self.vr_row_texts = vr_row_texts_from(&self.text_colors.vr_rules);
+        self.text_colors_restore_confirm = false;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
+        self.log_level_changed = false;
         self.image_interpolation_changed = false;
         self.contour_display_changed = false;
         self.show_contour_vertices_changed = false;
@@ -109,8 +200,8 @@ impl SettingsDialog {
             .id(egui::Id::new("settings_dialog"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_size([400.0, 200.0])
+            .resizable(true)
+            .default_size([560.0, 420.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.active_tab, Tab::General, "General");
@@ -118,6 +209,7 @@ impl SettingsDialog {
                     ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
                     ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
                     ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
+                    ui.selectable_value(&mut self.active_tab, Tab::TextColors, "Text Colors");
                 });
                 ui.separator();
                 ui.add_space(4.0);
@@ -128,6 +220,7 @@ impl SettingsDialog {
                     Tab::Image => self.show_image_tab(ui),
                     Tab::Contour => self.show_contour_tab(ui),
                     Tab::ThreeD => self.show_3d_tab(ui),
+                    Tab::TextColors => self.show_text_colors_tab(ui),
                 }
 
                 ui.add_space(4.0);
@@ -146,7 +239,7 @@ impl SettingsDialog {
                         self.open = false;
                     }
                 });
-                if self.dirty {
+                if self.log_level_changed {
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("Log level changes take effect on next startup.")
@@ -228,6 +321,7 @@ impl SettingsDialog {
                     });
                 if self.log_level != before {
                     self.dirty = true;
+                    self.log_level_changed = true;
                 }
                 ui.end_row();
 
@@ -415,6 +509,202 @@ impl SettingsDialog {
                 }
                 ui.end_row();
             });
+    }
+
+    fn show_text_colors_tab(&mut self, ui: &mut egui::Ui) {
+        let theme_rgb = {
+            let c = ui.visuals().text_color();
+            [c.r(), c.g(), c.b()]
+        };
+
+        Grid::new("text_colors_defaults_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Attribute viewer text:");
+                if show_default_color_row(ui, "attr_default", &mut self.text_colors.attribute_default, theme_rgb) {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Tree view text:");
+                if show_default_color_row(ui, "tree_default", &mut self.text_colors.tree_default, theme_rgb) {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        if ui
+            .checkbox(
+                &mut self.text_colors.colorize_values,
+                "Colorize attribute values by VR",
+            )
+            .changed()
+        {
+            self.dirty = true;
+        }
+
+        ui.add_space(6.0);
+        let colorize = self.text_colors.colorize_values;
+        let mut pending_edit: Option<VrRowEdit> = None;
+        let mut row_changed = false;
+        ui.add_enabled_ui(colorize, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("text_colors_vr_table_scroll")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    TableBuilder::new(ui)
+                        .id_salt("text_colors_vr_table")
+                        .striped(true)
+                        .column(Column::initial(140.0).at_least(80.0))
+                        .column(Column::initial(200.0).at_least(120.0))
+                        .column(Column::exact(50.0))
+                        .column(Column::exact(44.0))
+                        .column(Column::exact(26.0))
+                        .header(20.0, |mut h| {
+                            for label in ["Description", "Type(s)", "Color", "", ""] {
+                                h.col(|ui| {
+                                    ui.label(egui::RichText::new(label).strong().small());
+                                });
+                            }
+                        })
+                        .body(|mut body| {
+                            let mut claimed: HashSet<String> = HashSet::new();
+                            let row_count = self.text_colors.vr_rules.len();
+                            for idx in 0..row_count {
+                                body.row(22.0, |mut row| {
+                                    row.col(|ui| {
+                                        if ui
+                                            .add(TextEdit::singleline(
+                                                &mut self.text_colors.vr_rules[idx].description,
+                                            ))
+                                            .changed()
+                                        {
+                                            row_changed = true;
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        let bad = bad_vr_tokens(
+                                            &self.text_colors.vr_rules[idx].vrs,
+                                            &mut claimed,
+                                        );
+                                        let mut edit_box =
+                                            TextEdit::singleline(&mut self.vr_row_texts[idx]);
+                                        if !bad.is_empty() {
+                                            edit_box = edit_box
+                                                .background_color(Color32::from_rgb(110, 40, 40));
+                                        }
+                                        let mut resp = ui.add(edit_box);
+                                        if !bad.is_empty() {
+                                            resp = resp.on_hover_text(format!(
+                                                "Unknown or duplicate VR: {}",
+                                                bad.join(", ")
+                                            ));
+                                        }
+                                        if resp.changed() {
+                                            self.text_colors.vr_rules[idx].vrs =
+                                                parse_vr_tokens(&self.vr_row_texts[idx]);
+                                            row_changed = true;
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        if ui
+                                            .color_edit_button_srgb(
+                                                &mut self.text_colors.vr_rules[idx].color,
+                                            )
+                                            .changed()
+                                        {
+                                            row_changed = true;
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("▲").clicked() && idx > 0 {
+                                                pending_edit = Some(VrRowEdit::MoveUp(idx));
+                                            }
+                                            if ui.small_button("▼").clicked()
+                                                && idx + 1 < row_count
+                                            {
+                                                pending_edit = Some(VrRowEdit::MoveDown(idx));
+                                            }
+                                        });
+                                    });
+                                    row.col(|ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            pending_edit = Some(VrRowEdit::Remove(idx));
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                });
+        });
+        if row_changed {
+            self.dirty = true;
+        }
+
+        match pending_edit {
+            Some(VrRowEdit::Remove(idx)) => {
+                self.text_colors.vr_rules.remove(idx);
+                self.vr_row_texts.remove(idx);
+                self.dirty = true;
+            }
+            Some(VrRowEdit::MoveUp(idx)) => {
+                self.text_colors.vr_rules.swap(idx, idx - 1);
+                self.vr_row_texts.swap(idx, idx - 1);
+                self.dirty = true;
+            }
+            Some(VrRowEdit::MoveDown(idx)) => {
+                self.text_colors.vr_rules.swap(idx, idx + 1);
+                self.vr_row_texts.swap(idx, idx + 1);
+                self.dirty = true;
+            }
+            None => {}
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Add row").clicked() {
+                self.text_colors.vr_rules.push(VrColorRule {
+                    description: String::new(),
+                    vrs: Vec::new(),
+                    color: [128, 128, 128],
+                });
+                self.vr_row_texts.push(String::new());
+                self.dirty = true;
+            }
+            if self.text_colors_restore_confirm {
+                ui.label("Really restore defaults? User rows will be lost.");
+                if ui.button("Yes, restore").clicked() {
+                    self.text_colors.vr_rules = TextColors::default().vr_rules;
+                    self.vr_row_texts = vr_row_texts_from(&self.text_colors.vr_rules);
+                    self.text_colors_restore_confirm = false;
+                    self.dirty = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.text_colors_restore_confirm = false;
+                }
+            } else if ui.button("Restore defaults").clicked() {
+                self.text_colors_restore_confirm = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Colours apply to the Value column only. Sequences, sequence items, AT \
+                 attributes, and XML/JSON/YAML rows always keep the default colour.",
+            )
+            .small()
+            .weak(),
+        );
+    }
+
+    /// Text colours applied on Apply. Caller assigns to `AppSettings::text_colors`
+    /// and calls `crate::ui::text_colors::set` to make it live immediately.
+    pub fn applied_text_colors(&self) -> TextColors {
+        self.text_colors.clone()
     }
 
     pub fn applied_log_level(&self) -> LogLevel {

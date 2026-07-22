@@ -1,0 +1,177 @@
+// ---------------------------------------------------------------------------
+// Modality classification helpers (used by all backends)
+// ---------------------------------------------------------------------------
+
+use crate::backend::Instance;
+
+pub fn is_rtstruct(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTSTRUCT")
+}
+
+pub fn is_rtplan(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTPLAN")
+}
+
+pub fn is_rtdose(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTDOSE")
+}
+
+pub fn is_rtimage(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("RTIMAGE")
+}
+
+pub fn is_spatial_reg(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("REG")
+}
+
+pub fn is_segmentation(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("SEG")
+}
+
+pub fn is_structured_report(modality: &str) -> bool {
+    matches!(modality.to_uppercase().as_str(), "SR" | "KO")
+}
+
+/// Key Object Selection Document (modality "KO"). A subset of the structured
+/// report family that curates references to other SOP instances.
+pub fn is_kos(modality: &str) -> bool {
+    modality.eq_ignore_ascii_case("KO")
+}
+
+/// Best-effort mapping of a SOP Class UID to a DICOM modality string, used as a
+/// fallback label for referenced instances that are not present in the local
+/// index (so their real Modality attribute is unavailable). Returns an empty
+/// string for unrecognized classes.
+pub fn modality_from_sop_class_uid(sop_class_uid: &str) -> &'static str {
+    match sop_class_uid {
+        "1.2.840.10008.5.1.4.1.1.2" | "1.2.840.10008.5.1.4.1.1.2.1" => "CT",
+        "1.2.840.10008.5.1.4.1.1.4" | "1.2.840.10008.5.1.4.1.1.4.1" => "MR",
+        "1.2.840.10008.5.1.4.1.1.128" | "1.2.840.10008.5.1.4.1.1.130" => "PT",
+        "1.2.840.10008.5.1.4.1.1.20" => "NM",
+        "1.2.840.10008.5.1.4.1.1.6.1" | "1.2.840.10008.5.1.4.1.1.6.2" => "US",
+        "1.2.840.10008.5.1.4.1.1.1" => "CR",
+        "1.2.840.10008.5.1.4.1.1.1.1" | "1.2.840.10008.5.1.4.1.1.1.1.1" => "DX",
+        "1.2.840.10008.5.1.4.1.1.1.2" | "1.2.840.10008.5.1.4.1.1.1.2.1" => "MG",
+        "1.2.840.10008.5.1.4.1.1.12.1" | "1.2.840.10008.5.1.4.1.1.12.1.1" => "XA",
+        "1.2.840.10008.5.1.4.1.1.12.2" | "1.2.840.10008.5.1.4.1.1.12.2.1" => "RF",
+        "1.2.840.10008.5.1.4.1.1.7" => "SC",
+        "1.2.840.10008.5.1.4.1.1.481.3" => "RTSTRUCT",
+        "1.2.840.10008.5.1.4.1.1.481.5" => "RTPLAN",
+        "1.2.840.10008.5.1.4.1.1.481.2" => "RTDOSE",
+        "1.2.840.10008.5.1.4.1.1.481.1" => "RTIMAGE",
+        "1.2.840.10008.5.1.4.1.1.66.4" => "SEG",
+        "1.2.840.10008.5.1.4.1.1.66.1" | "1.2.840.10008.5.1.4.1.1.66.3" => "REG",
+        "1.2.840.10008.5.1.4.1.1.88.59" => "KO",
+        "1.2.840.10008.5.1.4.1.1.11.1" => "PR",
+        uid if uid.starts_with("1.2.840.10008.5.1.4.1.1.88.") => "SR",
+        _ => "",
+    }
+}
+
+/// Returns true for modalities that produce spatial image data
+/// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
+pub fn is_image_modality(modality: &str) -> bool {
+    matches!(
+        modality.to_uppercase().as_str(),
+        "CT" | "MR"
+            | "PT"
+            | "NM"
+            | "CR"
+            | "DX"
+            | "XR"
+            | "RG"
+            | "RF"
+            | "MG"
+            | "US"
+            | "OT"
+            | "SC"
+            | "XA"
+            | "XRF"
+            | "ES"
+            | "OP"
+            | "CBCT"
+            | "PX"
+            | "IO"
+    )
+}
+
+/// The parameter an imaging series' instances are ordered (and labelled) by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceSort {
+    /// ImagePositionPatient z-position (the slice position).
+    ImagePosition,
+    /// Instance Number.
+    InstanceNumber,
+    /// SOP Instance UID.
+    SopInstanceUid,
+}
+
+/// Extract the z-component (third value) of ImagePositionPatient (0020,0032)
+/// from an instance's attributes, if present and parseable. The value is stored
+/// as the DICOM multi-value string "x\y\z"; the z position is the third element.
+fn image_position_z(inst: &Instance) -> Option<f64> {
+    image_position_z_str(inst)?.parse::<f64>().ok()
+}
+
+/// The raw z-component string of ImagePositionPatient (0020,0032) for display,
+/// if present (see [`image_position_z`] for the format). Kept as the original
+/// string so the value shown matches the file exactly, without float rounding.
+pub fn image_position_z_str(inst: &Instance) -> Option<String> {
+    let ipp = inst.attributes.iter().find(|a| a.tag == "(0020,0032)")?;
+    let z = ipp.value.split('\\').nth(2)?.trim();
+    (!z.is_empty()).then(|| z.to_owned())
+}
+
+/// Decide which parameter the instances of a series should be ordered by.
+///
+/// Priority (see the module-level ordering rules):
+/// 1. [`InstanceSort::ImagePosition`] – image modality with a z-position on
+///    every instance.
+/// 2. [`InstanceSort::InstanceNumber`] – every instance has a numeric Instance
+///    Number.
+/// 3. [`InstanceSort::SopInstanceUid`] – fallback.
+pub fn instance_sort_key(modality: &str, instances: &[Instance]) -> InstanceSort {
+    if is_image_modality(modality)
+        && !instances.is_empty()
+        && instances.iter().all(|i| image_position_z(i).is_some())
+    {
+        InstanceSort::ImagePosition
+    } else if !instances.is_empty()
+        && instances
+            .iter()
+            .all(|i| i.instance_number.trim().parse::<i64>().is_ok())
+    {
+        InstanceSort::InstanceNumber
+    } else {
+        InstanceSort::SopInstanceUid
+    }
+}
+
+/// Order the instances of an imaging series for display in the tree, by the
+/// parameter chosen by [`instance_sort_key`]. SOP Instance UID is used as a
+/// stable tie-breaker within each ordering.
+///
+/// Only applied to image modalities (see [`is_image_modality`]); other series
+/// (e.g. RTSTRUCT/RTPLAN) keep the order the backend returned them in.
+pub fn sort_instances(instances: &mut [Instance], modality: &str) {
+    if !is_image_modality(modality) {
+        return;
+    }
+    match instance_sort_key(modality, instances) {
+        InstanceSort::ImagePosition => instances.sort_by(|a, b| {
+            image_position_z(a)
+                .partial_cmp(&image_position_z(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        }),
+        InstanceSort::InstanceNumber => instances.sort_by(|a, b| {
+            let na = a.instance_number.trim().parse::<i64>().unwrap_or(i64::MAX);
+            let nb = b.instance_number.trim().parse::<i64>().unwrap_or(i64::MAX);
+            na.cmp(&nb)
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        }),
+        InstanceSort::SopInstanceUid => {
+            instances.sort_by(|a, b| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        }
+    }
+}

@@ -1,11 +1,13 @@
-//! Deletion of locally-stored DICOM instances.
+//! Deletion of DICOM instances.
 //!
-//! Deleting DICOM data is only meaningful for the filesystem backend: DIMSE and
-//! DICOMweb have no "delete" verb we can send, and FHIR is read-only here. This
-//! trait is therefore intentionally separate from [`DicomBackend`], exactly like
+//! Supported by the filesystem backend (files go to the OS recycle bin) and by
+//! DICOMweb backends via the non-standard DELETE extension implemented e.g. by
+//! the DICOM Gateway (`DELETE {base}/studies/{s}[/series/{r}[/instances/{i}]]`,
+//! not part of PS3.18). DIMSE has no delete verb and FHIR is read-only here.
+//! This trait is intentionally separate from [`DicomBackend`], exactly like
 //! [`ReferenceQueryable`], and is kept alongside the main backend as a second
-//! `Option<Arc<dyn DeleteCapable>>` that is only populated for the filesystem
-//! backend.
+//! `Option<Arc<dyn DeleteCapable>>` that is only populated for backends that
+//! can delete.
 //!
 //! [`DicomBackend`]: crate::backend::DicomBackend
 //! [`ReferenceQueryable`]: crate::backend::references::ReferenceQueryable
@@ -42,47 +44,98 @@ pub struct DeleteTarget {
     pub shared: bool,
 }
 
-/// Hierarchy scope for the simple per-level "Delete" command. The contained
-/// string is the identifier of the selected node.
+/// Hierarchy scope for the simple per-level "Delete" command. Variants carry
+/// the full UID path down to the selected node: remote backends need the
+/// parent UIDs to build resource URLs, while the filesystem backend keys on
+/// the last element only.
 pub enum DeleteScope {
     /// Every instance of a patient (`patient_id`).
     Patient(String),
-    /// Every instance of a study (`study_instance_uid`).
-    Study(String),
-    /// Every instance of a series (`series_instance_uid`).
-    Series(String),
-    /// A single instance (`sop_instance_uid`).
-    Instance(String),
+    /// Every instance of a study.
+    Study { study_uid: String },
+    /// Every instance of a series.
+    Series {
+        study_uid: String,
+        series_uid: String,
+    },
+    /// A single instance.
+    Instance {
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+    },
+}
+
+impl DeleteScope {
+    /// The highest hierarchy level at which a delete request may claim to
+    /// cover "everything" for this scope. An enumeration under an `Instance`
+    /// scope contains one instance; even if the user checks all of it, that is
+    /// no license to delete the whole series.
+    pub fn max_cover(&self) -> CoverLevel {
+        match self {
+            DeleteScope::Patient(_) | DeleteScope::Study { .. } => CoverLevel::Study,
+            DeleteScope::Series { .. } => CoverLevel::Series,
+            DeleteScope::Instance { .. } => CoverLevel::Instance,
+        }
+    }
+}
+
+/// Highest hierarchy level a delete cover may be claimed at (see
+/// [`DeleteScope::max_cover`]). Ordered: `Instance < Series < Study`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CoverLevel {
+    Instance,
+    Series,
+    Study,
+}
+
+/// What deletion physically does on a backend; drives the confirmation-tab
+/// wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalMode {
+    /// Files are moved to the OS recycle bin (recoverable).
+    RecycleBin,
+    /// Instances are permanently deleted on a remote server.
+    RemoteArchive,
 }
 
 /// Outcome of a delete operation.
 #[derive(Debug, Default)]
 pub struct DeleteReport {
-    /// SOP Instance UIDs whose file was moved to the recycle bin (or was already
-    /// absent) and whose index rows were removed.
+    /// SOP Instance UIDs that were removed (or were already absent).
     pub deleted: Vec<String>,
-    /// `(sop_instance_uid, error)` for instances whose file could not be removed;
-    /// their index rows are kept so they stay browsable.
+    /// `(sop_instance_uid, error)` for instances that could not be removed;
+    /// they stay browsable.
     pub failed: Vec<(String, String)>,
 }
 
-/// Filesystem-only capability to remove instances from the local store.
+/// Capability to remove instances from a backend's store.
 pub trait DeleteCapable: Send + Sync {
     /// Build the transitive closure of outgoing references starting at `sop_uid`
     /// (the instance itself plus everything it depends on, recursively), limited
-    /// to instances present under the active root. Used by "Delete tree".
+    /// to instances present under the active root. Used by "Delete tree";
+    /// filesystem-only — remote backends return an error (the UI never offers
+    /// Delete tree for them).
     fn collect_reference_closure(&self, sop_uid: &str) -> Result<Vec<DeleteTarget>, BackendError>;
 
-    /// Enumerate every instance under `scope`, scoped to the active root. Used by
-    /// the per-level "Delete" command.
+    /// Enumerate every instance under `scope`. Used by the per-level "Delete"
+    /// command to populate the confirmation tree.
     fn collect_scope(&self, scope: &DeleteScope) -> Result<Vec<DeleteTarget>, BackendError>;
 
-    /// Move each instance's file to the OS recycle bin and delete its index rows
-    /// (`instances` + outgoing `instance_references`), scoped to the active root.
-    /// `on_progress(done, total)` is invoked after each file is processed.
+    /// Delete the `checked` instances. `all` is the full enumerated set the
+    /// user selected from and `max_cover` the scope's cover ceiling: backends
+    /// that delete via per-level HTTP requests (DICOMweb) use them to coalesce
+    /// a fully-checked series/study into a single request. The filesystem
+    /// backend ignores both and processes `checked` instance by instance.
+    /// `on_progress(done, total)` is invoked as instances are processed.
     fn delete_instances(
         &self,
-        sop_uids: &[String],
+        checked: &[DeleteTarget],
+        all: &[DeleteTarget],
+        max_cover: CoverLevel,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<DeleteReport, BackendError>;
+
+    /// What deletion physically does on this backend (confirmation-tab wording).
+    fn removal_mode(&self) -> RemovalMode;
 }

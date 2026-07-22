@@ -1,0 +1,186 @@
+use egui::{Color32, RichText};
+
+use crate::app::types::{TabContent, ViewerTab};
+use crate::ui::tab_strip::show_loading_spinner;
+
+use super::instance_tab_strip::TabAction;
+
+/// Render the currently-active tab's content into the central view area.
+pub(super) fn show_active_tab_content(
+    tabs: &mut [ViewerTab],
+    active: usize,
+    fhir: &mut crate::app::fhir_state::FhirState,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<TabAction>,
+) {
+    if let Some(tab) = tabs.get_mut(active) {
+        match &mut tab.content {
+            TabContent::Attribute { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching instance...");
+            }
+            TabContent::Attribute { viewer, .. } => {
+                viewer.show_inline(ui);
+            }
+            TabContent::Mpr {
+                loading,
+                viewer,
+                total_frames,
+                retrieved_instances,
+                total_instances,
+                ..
+            } => {
+                let loaded = viewer.frame_count();
+                let frame_total = *total_frames;
+                let retrieve_total = *total_instances;
+                let retrieved = *retrieved_instances;
+                let has_retrieve_progress = *loading && retrieve_total > 0;
+                let has_decode_progress = *loading && frame_total > 0;
+
+                // Show the full-screen retrieve/decode spinner only while
+                // frames are still streaming in (loaded == 0 and not yet
+                // building the volume).  Once building starts the viewer
+                // manages its own partial layout with per-pane spinners.
+                if *loading && loaded == 0 && !viewer.is_building() {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            if has_retrieve_progress {
+                                let progress = retrieved as f32 / retrieve_total as f32;
+                                ui.add(
+                                    egui::ProgressBar::new(progress)
+                                        .text(format!(
+                                            "Retrieving: {retrieved} / {retrieve_total} instances"
+                                        ))
+                                        .animate(true),
+                                );
+                                ui.add_space(6.0);
+                            }
+                            if has_decode_progress {
+                                let progress = loaded as f32 / frame_total as f32;
+                                ui.add(
+                                    egui::ProgressBar::new(progress)
+                                        .text(format!("Decoding: {loaded} / {frame_total} frames"))
+                                        .animate(true),
+                                );
+                            }
+                            if !has_retrieve_progress && !has_decode_progress {
+                                ui.add(egui::Spinner::new().size(32.0));
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("Retrieving and decoding series...")
+                                    .italics()
+                                    .color(egui::Color32::GRAY),
+                            );
+                        });
+                    });
+                    ui.ctx().request_repaint();
+                } else {
+                    if *loading && !viewer.is_building() {
+                        if has_retrieve_progress {
+                            let progress = retrieved as f32 / retrieve_total as f32;
+                            ui.add(
+                                egui::ProgressBar::new(progress)
+                                    .text(format!(
+                                        "Retrieving: {retrieved} / {retrieve_total} instances"
+                                    ))
+                                    .animate(true),
+                            );
+                        }
+                        if has_decode_progress {
+                            let progress = loaded as f32 / frame_total as f32;
+                            ui.add(
+                                egui::ProgressBar::new(progress)
+                                    .text(format!("Decoding: {loaded} / {frame_total} frames"))
+                                    .animate(true),
+                            );
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    viewer.show(ui);
+                    if let Some(inst) = viewer.pending_open_instance.take() {
+                        actions.push(TabAction::OpenInstanceByUid(inst));
+                    }
+                    if let Some(indices) = viewer
+                        .rt_dose_selection
+                        .as_mut()
+                        .and_then(|s| s.pending_apply.take())
+                    {
+                        actions.push(TabAction::ApplyRtDoseSelection {
+                            tab_idx: active,
+                            indices,
+                        });
+                    }
+                }
+            }
+            TabContent::StructuredReport { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching SR instance...");
+            }
+            TabContent::StructuredReport { viewer, .. } => {
+                viewer.show(ui);
+            }
+            TabContent::Diff {
+                loading,
+                viewer,
+                error,
+                ..
+            } => {
+                if *loading {
+                    show_loading_spinner(ui, "Fetching files for DICOM diff...");
+                    ui.ctx().request_repaint();
+                } else if let Some(err) = error {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(err.as_str())
+                                .color(Color32::from_rgb(200, 80, 80))
+                                .italics(),
+                        );
+                    });
+                } else if let Some(viewer) = viewer {
+                    viewer.show(ui);
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("No diff data available")
+                                .italics()
+                                .color(Color32::GRAY),
+                        );
+                    });
+                }
+            }
+            TabContent::ExtractData { viewer } => {
+                if let Some(request) = viewer.show_inline(ui) {
+                    actions.push(TabAction::StartExtraction {
+                        tab_idx: active,
+                        request,
+                    });
+                }
+            }
+            TabContent::CreateZip { viewer } => {
+                viewer.show_inline(ui);
+            }
+            TabContent::Delete { viewer, .. } => {
+                if let Some(request) = viewer.show_inline(ui) {
+                    actions.push(TabAction::StartDelete {
+                        tab_idx: active,
+                        request,
+                    });
+                }
+            }
+            TabContent::DoseReference { loading: true, .. } => {
+                show_loading_spinner(ui, "Loading dose references...");
+            }
+            TabContent::DoseReference { viewer, .. } => {
+                viewer.show(ui);
+            }
+            TabContent::FhirNotifications { viewer } => {
+                viewer.show(ui, fhir);
+            }
+            TabContent::FhirResource { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching ImagingStudy...");
+            }
+            TabContent::FhirResource { viewer, .. } => {
+                viewer.show(ui);
+            }
+        }
+    }
+}

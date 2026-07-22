@@ -1,0 +1,194 @@
+use egui::{Color32, RichText};
+
+use crate::ui::tree_view;
+
+use super::super::DicomBrowserApp;
+use super::super::tabs::show_loading_spinner;
+use super::super::types::TabContent;
+
+impl DicomBrowserApp {
+    /// Browser panel body for a connected tab: header, load progress,
+    /// empty-state hints and the patient/study tree.
+    pub(super) fn show_browser_body(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Patients / Studies");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
+                    self.refresh_tab_from_backend(self.active_browser);
+                }
+                if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
+                    for v in &mut self.browser_tabs[self.active_browser]
+                        .tree_state
+                        .patients_open
+                    {
+                        *v = true;
+                    }
+                    for row in &mut self.browser_tabs[self.active_browser]
+                        .tree_state
+                        .studies_open
+                    {
+                        for v in row {
+                            *v = true;
+                        }
+                    }
+                }
+                if ui
+                    .small_button(" - ")
+                    .on_hover_text("Collapse all")
+                    .clicked()
+                {
+                    for v in &mut self.browser_tabs[self.active_browser]
+                        .tree_state
+                        .patients_open
+                    {
+                        *v = false;
+                    }
+                }
+            });
+        });
+        ui.separator();
+
+        if self.browser_tabs[self.active_browser].loading_patients {
+            if let Some((processed, total, parsed)) =
+                self.browser_tabs[self.active_browser].patients_load_progress
+            {
+                if total > 0 {
+                    let progress = processed as f32 / total as f32;
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .text(format!(
+                                "Scanning files: {processed} / {total} (parsed: {parsed})"
+                            ))
+                            .animate(true),
+                    );
+                } else {
+                    show_loading_spinner(ui, "Querying patients…");
+                }
+            } else {
+                show_loading_spinner(ui, "Querying patients…");
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // Empty-state hint: connected without querying, or the last
+        // query timed out. Both ask the user to search.
+        if !self.browser_tabs[self.active_browser].loading_patients
+            && self.browser_tabs[self.active_browser].patients.is_empty()
+        {
+            match &self.browser_tabs[self.active_browser].browse_hint {
+                crate::app::types::BrowseHint::Available(msg) => {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("✓ Archive is available ({msg}).")).strong());
+                    ui.label(
+                        RichText::new(
+                            "Enter a Patient Name or Patient ID above, then press \
+                                     Connect to search.",
+                        )
+                        .weak(),
+                    );
+                }
+                crate::app::types::BrowseHint::TimedOut(secs) => {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ The query took longer than {secs} s and was cancelled."
+                        ))
+                        .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Please search for a specific Patient Name or Patient ID.")
+                            .weak(),
+                    );
+                }
+                crate::app::types::BrowseHint::None => {}
+            }
+        }
+
+        let open_attribute_files: Vec<(String, String)> = self
+            .instance_tabs
+            .iter()
+            .filter_map(|tab| {
+                if let TabContent::Attribute {
+                    sop_uid,
+                    path,
+                    loading,
+                    ..
+                } = &tab.content
+                {
+                    if *loading || path.as_os_str().is_empty() {
+                        return None;
+                    }
+                    let file_name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let label = if file_name.is_empty() {
+                        tab.label.clone()
+                    } else {
+                        format!("{}: {}", tab.label, file_name)
+                    };
+                    Some((sop_uid.clone(), label))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let has_fhir_backend = self.active_fhir_config().is_some();
+        let tab = &mut self.browser_tabs[self.active_browser];
+        let has_ref_backend = tab.reference_backend.is_some();
+        let has_delete_backend = tab.delete_backend.is_some();
+        // Salt the tree's egui state (scroll position, collapsing
+        // headers) per browser tab so tabs don't share it.
+        let tab_id = tab.id;
+        let actions = ui
+            .push_id(("browser_tab", tab_id), |ui| {
+                tree_view::show_tree(
+                    ui,
+                    &tab.patients,
+                    &mut tab.tree_state,
+                    &mut tab.selection,
+                    &open_attribute_files,
+                    &tab.search_marks,
+                    &tab.instance_refs,
+                    has_ref_backend,
+                    has_delete_backend,
+                    has_fhir_backend,
+                )
+            })
+            .inner;
+        self.handle_tree_actions(actions, ui);
+    }
+
+    /// Body of a blank browser tab (no connection yet): pick one of the saved
+    /// connections, or type an address into the global address bar.
+    pub(super) fn show_browser_tab_picker(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Select a connection for this tab:").strong());
+            ui.add_space(8.0);
+            let mut picked: Option<String> = None;
+            egui::ComboBox::from_id_salt((
+                "browser_tab_picker",
+                self.browser_tabs[self.active_browser].id,
+            ))
+            .width(320.0)
+            .selected_text("Choose a connection…")
+            .show_ui(ui, |ui| {
+                for conn in &self.address_bar.history {
+                    if ui.selectable_label(false, conn.display_label()).clicked() {
+                        picked = Some(conn.address().to_owned());
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("…or type an address in the address bar above.").weak());
+            if let Some(addr) = picked {
+                self.address_bar.current = addr.clone();
+                self.address_bar.editing = addr;
+                self.connect_to_address();
+            }
+        });
+    }
+}

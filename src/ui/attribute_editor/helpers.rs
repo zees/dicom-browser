@@ -249,14 +249,24 @@ pub(super) const SELECTED_TEXT_COLOR: Color32 = Color32::from_rgb(20, 20, 20);
 
 /// Render a small monospace label, highlighting case-insensitive occurrences of `query` in `text`.
 /// When `selected` is set the text is drawn dark so it stays readable on top of
-/// the selection highlight.
-pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, selected: bool) {
+/// the selection highlight (this still wins over `color`). Otherwise, when
+/// `color` is `Some`, it is used instead of the theme text colour — used for
+/// per-VR value colouring; other call sites pass `None`.
+pub(super) fn highlighted_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    query: &str,
+    selected: bool,
+    color: Option<Color32>,
+) {
     let lower = text.to_lowercase();
     let can_highlight = !query.is_empty() && lower.len() == text.len() && lower.contains(query);
     if !can_highlight {
         let mut rt = RichText::new(text).small().monospace();
         if selected {
             rt = rt.color(SELECTED_TEXT_COLOR);
+        } else if let Some(c) = color {
+            rt = rt.color(c);
         }
         ui.label(rt);
         return;
@@ -266,6 +276,8 @@ pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, sele
     let font_id = egui::TextStyle::Monospace.resolve(style);
     let text_color = if selected {
         SELECTED_TEXT_COLOR
+    } else if let Some(c) = color {
+        c
     } else {
         style.visuals.text_color()
     };
@@ -308,8 +320,8 @@ pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, sele
 
 /// Returns `true` if any searchable text in `node` contains `query` (lower-cased).
 pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
-    // XML nodes have no real DICOM tag, so skip the tag match for them.
-    if !matches!(node.value, NodeValue::Xml { .. }) {
+    // Embedded-document nodes have no real DICOM tag, so skip the tag match.
+    if !matches!(node.value, NodeValue::Embedded { .. }) {
         let tag_str = format!("({:04x},{:04x})", node.tag.group(), node.tag.element());
         if tag_str.contains(query) {
             return true;
@@ -344,7 +356,10 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
                 return true;
             }
         }
-        NodeValue::Xml { value, .. } => {
+        NodeValue::Embedded { format, value } => {
+            if format.label().to_lowercase().contains(query) {
+                return true;
+            }
             if value.to_lowercase().contains(query) {
                 return true;
             }
@@ -378,7 +393,7 @@ pub(super) fn copy_attr_selection(
             } else if let Some((node, _)) = rows.get(r - 1) {
                 let cell = match c {
                     0 => {
-                        if matches!(node.value, NodeValue::Xml { .. }) {
+                        if matches!(node.value, NodeValue::Embedded { .. }) {
                             String::new()
                         } else {
                             format!("({:04X},{:04X})", node.tag.group(), node.tag.element())
@@ -390,7 +405,7 @@ pub(super) fn copy_attr_selection(
                         NodeValue::Sequence { item_count, .. } => item_count.to_string(),
                         NodeValue::SequenceItem { index } => format!("Item {}", index + 1),
                         NodeValue::Other { .. } => "—".to_owned(),
-                        NodeValue::Xml { .. } => "—".to_owned(),
+                        NodeValue::Embedded { .. } => "—".to_owned(),
                     },
                     3 => match &node.value {
                         NodeValue::Primitive { vr, .. } => vr.clone(),
@@ -398,7 +413,7 @@ pub(super) fn copy_attr_selection(
                             "SQ".to_owned()
                         }
                         NodeValue::Other { vr } => vr.clone(),
-                        NodeValue::Xml { .. } => "XML".to_owned(),
+                        NodeValue::Embedded { format, .. } => format.label().to_owned(),
                     },
                     4 => match &node.value {
                         NodeValue::Primitive { display, .. } => {
@@ -409,7 +424,7 @@ pub(super) fn copy_attr_selection(
                         }
                         NodeValue::SequenceItem { .. } => String::new(),
                         NodeValue::Other { .. } => "<binary>".to_owned(),
-                        NodeValue::Xml { value, .. } => {
+                        NodeValue::Embedded { value, .. } => {
                             truncate_preview(value, VALUE_PREVIEW_MAX_CHARS)
                         }
                     },

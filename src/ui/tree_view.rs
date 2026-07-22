@@ -163,11 +163,18 @@ pub enum TreeAction {
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
     ViewRtDose {
         pi: usize,
-        /// RT Dose instance UIDs.
+        /// Anchor RT Dose instance UIDs (bundle lookup + tab identity). This is
+        /// the first dose of `initial_dose_sop_uids`, or the bundle's first
+        /// dose when that list is empty.
         study_uid: String,
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
+        /// SOP UIDs of the doses to load initially (single dose, or an
+        /// auto-summable set of disjoint PLAN tiles). Empty when the bundle's
+        /// PLAN doses overlap — then nothing is loaded and the dose selection
+        /// dialog opens for the user to decide.
+        initial_dose_sop_uids: Vec<String>,
         /// Referenced RT Plan (from the same bundle), if present.
         rtplan_study_uid: Option<String>,
         rtplan_series_uid: Option<String>,
@@ -359,6 +366,7 @@ pub fn show_tree(
     search_marks: &SearchMarks,
     instance_refs: &HashMap<String, InstanceReferences>,
     has_ref_backend: bool,
+    has_delete_backend: bool,
     has_fhir_backend: bool,
 ) -> Vec<TreeAction> {
     let mut actions: Vec<TreeAction> = Vec::new();
@@ -377,6 +385,10 @@ pub fn show_tree(
         })
     });
     let mut auto_query_issued = false;
+
+    if let Some(c) = crate::ui::text_colors::resolved().tree_default {
+        ui.style_mut().visuals.override_text_color = Some(c);
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
@@ -456,7 +468,7 @@ pub fn show_tree(
                             });
                             ui.close();
                         }
-                        if has_ref_backend {
+                        if has_delete_backend {
                             ui.separator();
                             if ui.button("Delete").clicked() {
                                 actions.push(TreeAction::DeleteScope {
@@ -571,7 +583,7 @@ pub fn show_tree(
                                     });
                                     ui.close();
                                 }
-                                if has_ref_backend {
+                                if has_delete_backend {
                                     ui.separator();
                                     if ui.button("Delete").clicked() {
                                         actions.push(TreeAction::DeleteScope {
@@ -750,7 +762,7 @@ pub fn show_tree(
                                             });
                                             ui.close();
                                         }
-                                        if has_ref_backend {
+                                        if has_delete_backend {
                                             ui.separator();
                                             if ui.button("Delete").clicked() {
                                                 actions.push(TreeAction::DeleteScope {
@@ -1042,7 +1054,7 @@ pub fn show_tree(
                                                 });
                                                 ui.close();
                                             }
-                                            if has_ref_backend {
+                                            if has_delete_backend {
                                                 ui.separator();
                                                 if ui.button("Delete").clicked() {
                                                     actions.push(TreeAction::DeleteScope {
@@ -1053,7 +1065,11 @@ pub fn show_tree(
                                                     });
                                                     ui.close();
                                                 }
-                                                if ui.button("Delete tree").clicked() {
+                                                // Delete tree needs the local
+                                                // reference index (filesystem only).
+                                                if has_ref_backend
+                                                    && ui.button("Delete tree").clicked()
+                                                {
                                                     actions.push(TreeAction::DeleteTree {
                                                         pi,
                                                         si,

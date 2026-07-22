@@ -254,6 +254,64 @@ pub struct RtBundleDisplayInfo {
     pub time: String,
 }
 
+/// Dose selection state for an RT bundle with more than one RTDOSE instance.
+/// The displayed dose is either one of `available` or a voxel-wise sum of the
+/// selected subset (computed on a worker, swapped in as the single overlay).
+pub struct RtDoseSelection {
+    /// All doses of the bundle, in worker order (stable; never reordered —
+    /// `shown`/`staged` are parallel to this Vec).
+    pub available: Vec<crate::model::RtDoseInfo>,
+    /// Parallel to `available` — doses currently displayed. All-false while an
+    /// ambiguous (overlapping PLAN doses) bundle awaits a user decision.
+    pub shown: Vec<bool>,
+    /// Parallel to `available` — checkbox staging inside the dialog.
+    pub staged: Vec<bool>,
+    /// Topology of the bundle's PLAN doses (computed once at tab open).
+    pub topology: crate::model::PlanDoseTopology,
+    pub dialog_open: bool,
+    /// Set while the worker (re)computes the displayed dose.
+    pub loading: bool,
+    /// True when the tab was opened dose-only: the dose is the primary MPR
+    /// volume rather than an overlay over CT.
+    pub as_primary: bool,
+    /// Indices into `available` staged for application; drained by tabs.rs.
+    pub pending_apply: Option<Vec<usize>>,
+}
+
+impl RtDoseSelection {
+    /// One-line description of what is currently displayed, shared by the
+    /// sidebar row and the Dose pane.
+    pub fn shown_summary(&self) -> String {
+        let shown: Vec<&crate::model::RtDoseInfo> = self
+            .available
+            .iter()
+            .zip(&self.shown)
+            .filter(|&(_, &s)| s)
+            .map(|(d, _)| d)
+            .collect();
+        match shown.len() {
+            0 => "— selection required".to_owned(),
+            1 => shown[0].selection_label(),
+            n if self.topology == crate::model::PlanDoseTopology::DisjointTiles
+                && shown.iter().all(|d| d.is_plan_family()) =>
+            {
+                format!("Σ Composite of {n} dose tiles")
+            }
+            n => format!("Σ Sum of {n} doses"),
+        }
+    }
+
+    /// Labels of the currently shown doses (hover text for the `Σ` summary).
+    pub fn shown_labels(&self) -> Vec<String> {
+        self.available
+            .iter()
+            .zip(&self.shown)
+            .filter(|&(_, &s)| s)
+            .map(|(d, _)| d.selection_label())
+            .collect()
+    }
+}
+
 /// A DICOM instance that was loaded as part of an RT bundle. Shown in the MPR
 /// sidebar so the user can re-open it as an attribute view without going back
 /// to the structure-view panel.

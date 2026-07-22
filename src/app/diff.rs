@@ -3,7 +3,6 @@ use std::sync::Arc;
 use dicom_object::DefaultDicomObject;
 use dicom_object::open_file as dicom_open_file;
 
-use crate::backend::DicomBackend;
 use crate::ui::diff_viewer::DicomDiffViewer;
 
 use super::DicomBrowserApp;
@@ -17,15 +16,46 @@ impl DicomBrowserApp {
         ri: usize,
         ii: usize,
     ) -> DiffSelection {
-        let study = &self.patients[pi].studies[si];
+        let tab = &self.browser_tabs[self.active_browser];
+        let study = &tab.patients[pi].studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
+        // Include the connection name so cross-backend diff headers show where
+        // each side came from.
+        let label = match tab.connection.as_ref().and_then(|c| c.name()) {
+            Some(name) => format!(
+                "{} #{} @ {}",
+                series.modality, instance.instance_number, name
+            ),
+            None => format!("{} #{}", series.modality, instance.instance_number),
+        };
         DiffSelection {
             study_uid: study.study_instance_uid.clone(),
             series_uid: series.series_instance_uid.clone(),
             sop_uid: instance.sop_instance_uid.clone(),
             sop_class_uid: instance.sop_class_uid.clone(),
-            label: format!("{} #{}", series.modality, instance.instance_number),
+            label,
+        }
+    }
+
+    /// A remote diff source for a tree instance in the active browser tab,
+    /// carrying that tab's backend so the instance can be fetched later even
+    /// if another tab is active by then.
+    pub(super) fn make_diff_source(
+        &self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    ) -> DiffSource {
+        DiffSource::Remote {
+            selection: self.make_diff_selection(pi, si, ri, ii),
+            backend: Arc::clone(
+                self.browser_tabs[self.active_browser]
+                    .backend
+                    .as_ref()
+                    .expect("tree instances exist only with a connected backend"),
+            ),
         }
     }
 
@@ -67,6 +97,25 @@ impl DicomBrowserApp {
             })
     }
 
+    /// Whether two diff sources denote the very same copy of an instance —
+    /// same SOP on the same backend, or the same local file. A matching SOP
+    /// Instance UID alone is not enough: the same UID fetched from two
+    /// different servers (or a file vs. a server) is exactly what one diffs to
+    /// check reconciliation changes.
+    fn is_same_instance_copy(left: &DiffSource, right: &DiffSource) -> bool {
+        if left.sop_uid() != right.sop_uid() {
+            return false;
+        }
+        match (left, right) {
+            (
+                DiffSource::Remote { backend: a, .. },
+                DiffSource::Remote { backend: b, .. },
+            ) => Arc::ptr_eq(a, b),
+            (DiffSource::Local { path: a, .. }, DiffSource::Local { path: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     pub(super) fn open_diff_between(
         &mut self,
         left: DiffSource,
@@ -76,30 +125,31 @@ impl DicomBrowserApp {
         let left_uid = left.sop_uid().to_owned();
         let right_uid = right.sop_uid().to_owned();
 
-        if left_uid == right_uid {
-            self.status = "Diff requires two different instances".to_owned();
+        if Self::is_same_instance_copy(&left, &right) {
+            self.status =
+                "Diff requires two different instances (this is the same copy on the same source)"
+                    .to_owned();
             return;
         }
 
-        if let Some(idx) = self.instance_tabs.iter().position(|tab| {
-            matches!(
-                &tab.content,
-                TabContent::Diff {
-                    left_sop_uid,
-                    right_sop_uid,
-                    ..
-                } if *left_sop_uid == left_uid && *right_sop_uid == right_uid
-            )
-        }) {
+        // Focus an already-open diff of the same pair. Same-UID diffs (the
+        // cross-server reconciliation case) are skipped here: the UID pair
+        // alone cannot tell which servers the sides came from, so always open
+        // a fresh tab for those.
+        if left_uid != right_uid
+            && let Some(idx) = self.instance_tabs.iter().position(|tab| {
+                matches!(
+                    &tab.content,
+                    TabContent::Diff {
+                        left_sop_uid,
+                        right_sop_uid,
+                        ..
+                    } if *left_sop_uid == left_uid && *right_sop_uid == right_uid
+                )
+            })
+        {
             self.active_tab = idx;
             self.show_viewer = true;
-            return;
-        }
-
-        let needs_backend =
-            matches!(left, DiffSource::Remote(_)) || matches!(right, DiffSource::Remote(_));
-        if needs_backend && self.backend.is_none() {
-            self.status = "No active backend".to_owned();
             return;
         }
 
@@ -119,12 +169,11 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = self.backend.as_ref().map(Arc::clone);
         let status_label = format!("Preparing diff: {} vs {}", left.label(), right.label());
         std::thread::spawn(move || {
             let result = (|| {
-                let (left_label, left_obj) = load_diff_source(&left, backend.as_ref())?;
-                let (right_label, right_obj) = load_diff_source(&right, backend.as_ref())?;
+                let (left_label, left_obj) = load_diff_source(&left)?;
+                let (right_label, right_obj) = load_diff_source(&right)?;
                 Ok((left_label, left_obj, right_label, right_obj))
             })();
             let _ = tx.send(TaskResult::DiffViewerReady {
@@ -202,13 +251,11 @@ impl DicomBrowserApp {
     }
 }
 
-fn load_diff_source(
-    source: &DiffSource,
-    backend: Option<&Arc<dyn DicomBackend>>,
-) -> Result<(String, DefaultDicomObject), String> {
+fn load_diff_source(source: &DiffSource) -> Result<(String, DefaultDicomObject), String> {
     match source {
-        DiffSource::Remote(selection) => {
-            let backend = backend.ok_or_else(|| "No active backend".to_owned())?;
+        DiffSource::Remote { selection, backend } => {
+            // Each side fetches from its own backend, so the two sides of a
+            // diff may come from different browser tabs / servers.
             let obj = backend
                 .get_instance_object(
                     &selection.study_uid,

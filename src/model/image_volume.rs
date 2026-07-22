@@ -17,8 +17,10 @@ pub struct ImageVolume {
     pub spacing: (f32, f32, f32),
     /// DICOM ImagePositionPatient of the first (z=0) slice in mm.
     pub origin: [f32; 3],
-    /// DICOM ImageOrientationPatient (0020,0037) — six direction cosines
-    /// `[row_x, row_y, row_z, col_x, col_y, col_z]`. Required to map voxel
+    /// DICOM ImageOrientationPatient (0020,0037) — six direction cosines.
+    /// `iop[0..3]` is the direction of increasing column index (the DICOM
+    /// "first row" cosines) and `iop[3..6]` the direction of increasing row
+    /// index, matching `geometry::voxel_to_patient`. Required to map voxel
     /// indices into patient LPS millimetres.
     pub iop: Option<[f32; 6]>,
     /// DICOM Modality (0008,0060), uppercased — e.g. `"CT"`, `"MR"`, `"RTDOSE"`.

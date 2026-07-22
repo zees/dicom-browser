@@ -35,6 +35,7 @@ pub enum TransMoveUpdate {
     },
     InstanceDone {
         number: String,
+        modality: String,
         done_in_series: usize,
         total_in_series: usize,
         is_error: bool,
@@ -73,6 +74,7 @@ pub struct TransMoveInstance {
 pub struct TransMoveSeries {
     pub series_uid: String,
     pub series_label: String,
+    pub modality: String,
     /// Pre-loaded instances; empty = worker queries source backend.
     pub instances: Vec<TransMoveInstance>,
 }
@@ -101,6 +103,7 @@ pub struct LocalTransMoveInstance {
 #[derive(Clone, Debug)]
 pub struct LocalTransMoveSeries {
     pub series_label: String,
+    pub modality: String,
     pub instances: Vec<LocalTransMoveInstance>,
 }
 
@@ -166,6 +169,8 @@ pub struct ShardInstance {
 #[derive(Clone, Debug)]
 pub struct Shard {
     pub series_label: String,
+    /// Modality of the source series, repeated on each instance log line.
+    pub modality: String,
     /// Homogeneous within a shard — one presentation context per association.
     pub sop_class_uid: String,
     /// Transfer syntax to propose, when known up front (local files).
@@ -207,6 +212,7 @@ pub fn phase_label(rank: u8) -> &'static str {
 /// group, so a normal single-SOP-class series yields shards in input order.
 pub fn chunk_into_shards(
     series_label: &str,
+    modality: &str,
     transfer_syntax: Option<&str>,
     instances: Vec<(String, ShardInstance)>, // (sop_class_uid, instance)
     chunk_size: usize,
@@ -227,6 +233,7 @@ pub fn chunk_into_shards(
             let tail = rest.split_off(rest.len().min(chunk_size));
             shards.push(Shard {
                 series_label: series_label.to_owned(),
+                modality: modality.to_owned(),
                 sop_class_uid: sop_class_uid.clone(),
                 transfer_syntax: transfer_syntax.map(str::to_owned),
                 order_rank,
@@ -283,7 +290,7 @@ mod tests {
     fn chunking_splits_at_chunk_size_and_preserves_order() {
         let items: Vec<(String, ShardInstance)> =
             (1..=120).map(|n| (CT.to_owned(), inst(n))).collect();
-        let shards = chunk_into_shards("CT", Some("1.2.840.10008.1.2.1"), items, 50);
+        let shards = chunk_into_shards("CT", "CT", Some("1.2.840.10008.1.2.1"), items, 50);
         assert_eq!(shards.len(), 3);
         assert_eq!(shards[0].instances.len(), 50);
         assert_eq!(shards[1].instances.len(), 50);
@@ -303,7 +310,7 @@ mod tests {
     #[test]
     fn single_instance_rt_series_yields_one_shard() {
         let items = vec![(RTPLAN.to_owned(), inst(1))];
-        let shards = chunk_into_shards("RTPlan", None, items, 25);
+        let shards = chunk_into_shards("RTPlan", "RTPLAN", None, items, 25);
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0].order_rank, 2);
         assert_eq!(shards[0].instances.len(), 1);
@@ -319,7 +326,7 @@ mod tests {
             (RTDOSE.to_owned(), inst(2)),
             (CT.to_owned(), inst(3)),
         ];
-        let shards = chunk_into_shards("mixed", None, items, 25);
+        let shards = chunk_into_shards("mixed", "OT", None, items, 25);
         assert_eq!(shards.len(), 2);
         let ct_shard = shards.iter().find(|s| s.sop_class_uid == CT).unwrap();
         let dose_shard = shards.iter().find(|s| s.sop_class_uid == RTDOSE).unwrap();
@@ -332,7 +339,7 @@ mod tests {
     #[test]
     fn zero_chunk_size_is_clamped() {
         let items = vec![(CT.to_owned(), inst(1)), (CT.to_owned(), inst(2))];
-        let shards = chunk_into_shards("CT", None, items, 0);
+        let shards = chunk_into_shards("CT", "CT", None, items, 0);
         assert_eq!(shards.len(), 2);
     }
 }

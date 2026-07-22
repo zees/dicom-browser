@@ -4,7 +4,8 @@ use crate::backend::delete::DeleteTarget;
 use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
-    DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan, Structure3D,
+    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan,
+    Structure3D,
 };
 use crate::ui::{
     attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab, delete_tab::DeleteTab,
@@ -22,15 +23,19 @@ pub(super) enum TaskResult {
     },
     /// Filesystem scan progress while loading studies.
     PatientsLoadProgress {
+        /// Id of the browser tab whose query produced this result. Results for
+        /// a closed tab are discarded.
+        browser_id: u64,
+        /// Generation of that tab's top-level query. A result whose generation
+        /// no longer matches the tab's is stale (superseded or timed out).
+        query_gen: u64,
         processed: usize,
         total: usize,
         parsed: usize,
     },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
-        /// Generation of the top-level query this result belongs to. A result
-        /// whose generation no longer matches the app's is stale (superseded or
-        /// timed out) and is discarded.
+        browser_id: u64,
         query_gen: u64,
         result: Result<Vec<Patient>, BackendError>,
     },
@@ -38,20 +43,27 @@ pub(super) enum TaskResult {
     /// probe / folder check). Carries the query generation so a stale probe is
     /// ignored.
     AvailabilityChecked {
+        browser_id: u64,
         query_gen: u64,
         result: Result<String, String>,
     },
     SeriesStreamItem {
+        browser_id: u64,
+        query_gen: u64,
         pi: usize,
         si: usize,
         series: Series,
     },
     SeriesStreamDone {
+        browser_id: u64,
+        query_gen: u64,
         pi: usize,
         si: usize,
         result: Result<(), BackendError>,
     },
     InstancesLoaded {
+        browser_id: u64,
+        query_gen: u64,
         pi: usize,
         si: usize,
         ri: usize,
@@ -164,6 +176,19 @@ pub(super) enum TaskResult {
         /// DoseComment (3004,0006); empty when absent.
         dose_comment: String,
     },
+    /// A (re-)selected set of RT Doses decoded, combined, and ready to display.
+    DoseSelectionReady {
+        tab_idx: usize,
+        /// The combined dose as an overlay; `None` in dose-only (primary) mode,
+        /// where the volume is delivered via `MprVolumeReady` instead.
+        overlay: Option<Box<OverlayLayer>>,
+        /// Freshly decoded grids (sop_uid → grid) for the viewer's dose cache.
+        decoded: Vec<(String, DecodedDose)>,
+        /// Indices into the viewer's `RtDoseSelection::available` now shown.
+        shown_indices: Vec<usize>,
+        /// Tab / status label: dose comment or "Sum of N doses"; may be empty.
+        label: String,
+    },
     /// Tab label update for viewers that have no dedicated ready-result
     /// (e.g. dose-only primary volumes).
     RtTabLabel {
@@ -191,6 +216,7 @@ pub(super) enum TaskResult {
     },
     /// Reference data loaded for a single SOP instance.
     ReferencesLoaded {
+        browser_id: u64,
         sop_uid: String,
         result: Result<(Vec<InstanceReference>, Vec<InstanceReference>), BackendError>,
     },
@@ -204,6 +230,9 @@ pub(super) enum TaskResult {
     /// is loaded in the same background thread and arrives as RegSecondaryVolumeReady.
     RegParsed {
         tab_idx:              usize,
+        /// Backend the REG instance came from; the primary series is loaded
+        /// from the same backend (which may not be the active tab's).
+        backend:              std::sync::Arc<dyn crate::backend::DicomBackend>,
         primary_series_uid:   String,
         primary_study_uid:    String,
         /// Secondary-space → primary-space 4×4 matrix (forward).
@@ -268,8 +297,10 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         targets: Vec<DeleteTarget>,
     },
-    /// A delete operation finished; the browser tree should be refreshed.
+    /// A delete operation finished; the originating browser tab should be
+    /// refreshed.
     DeleteDone {
+        browser_id: u64,
         deleted: usize,
         failed: usize,
     },
@@ -316,7 +347,13 @@ pub(super) enum PendingNavigation {
 
 #[derive(Clone)]
 pub(super) enum DiffSource {
-    Remote(DiffSelection),
+    Remote {
+        selection: DiffSelection,
+        /// Backend the instance lives on, captured when the source was
+        /// created. Diff sides fetch from their own backend, so two sources
+        /// from different browser tabs can be compared.
+        backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
+    },
     Local {
         sop_uid: String,
         path: std::path::PathBuf,
@@ -327,14 +364,14 @@ pub(super) enum DiffSource {
 impl DiffSource {
     pub fn sop_uid(&self) -> &str {
         match self {
-            DiffSource::Remote(selection) => &selection.sop_uid,
+            DiffSource::Remote { selection, .. } => &selection.sop_uid,
             DiffSource::Local { sop_uid, .. } => sop_uid,
         }
     }
 
     pub fn label(&self) -> &str {
         match self {
-            DiffSource::Remote(selection) => &selection.label,
+            DiffSource::Remote { selection, .. } => &selection.label,
             DiffSource::Local { label, .. } => label,
         }
     }
@@ -413,6 +450,12 @@ pub(super) enum TabContent {
     },
     Delete {
         viewer: Box<DeleteTab>,
+        /// Backend the delete set was enumerated on, captured at open time so
+        /// the delete still targets the right archive if the user switches
+        /// browser tabs before confirming.
+        backend: std::sync::Arc<dyn crate::backend::delete::DeleteCapable>,
+        /// Browser tab the delete originated from (refreshed on completion).
+        browser_id: u64,
     },
     DoseReference {
         /// SOP Instance UID of the RT Plan – used for deduplication.

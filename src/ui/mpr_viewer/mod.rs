@@ -1,12 +1,9 @@
 use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
-use log::debug;
 
 use std::sync::{Arc, mpsc};
 
 use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
-use crate::model::{
-    Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D, StructureGeometry,
-};
+use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
 
 mod bev;
 mod dvh;
@@ -18,6 +15,10 @@ mod structure_masks;
 mod structure_mesh;
 mod three_d;
 mod types;
+mod viewer_bev;
+mod viewer_dose;
+mod viewer_structures;
+mod viewer_volume;
 mod viewport_render;
 
 /// One-time GPU resource setup for the 3D info pane. Call at app start with
@@ -30,20 +31,10 @@ use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use slice_extraction::{
     BaseOverrideParams, DoseOverlayParams, RegOverlayParams, extract_slice_image,
 };
-use structure_cache::structure_z_range_mm;
 use types::{
-    BevRenderMsg, BevState, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
-    StructureMaskCache, ViewportState,
+    BevState, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg, StructureMaskCache,
+    ViewportState,
 };
-
-type PrepareForBuildResult = (
-    Vec<RawFrame>,
-    Vec<(usize, usize)>,
-    Option<(f32, f32, f32)>,
-    Option<[f32; 6]>,
-    Option<String>,
-    Vec<String>, // per-frame SOPInstanceUIDs, same index as frames
-);
 
 // ---------------------------------------------------------------------------
 // Public types (defined in types.rs, re-exported here)
@@ -51,7 +42,7 @@ type PrepareForBuildResult = (
 
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta,
-    PointMarker, RtBundleDisplayInfo,
+    PointMarker, RtBundleDisplayInfo, RtDoseSelection,
 };
 
 // ---------------------------------------------------------------------------
@@ -153,6 +144,17 @@ pub struct MprViewer {
     /// Dose-wash / PET / secondary-volume overlays.
     pub overlays: Vec<OverlayLayer>,
     /// RT structure contours (not yet rendered).
+    ///
+    /// INVARIANT: `structures[i]` is identity — every side-array below
+    /// (`structure_visibility_touched`, `structure_deferred_large`,
+    /// `structure_volume_mm3`, `structure_auto_activate_pending`,
+    /// `structure_dvh_selected`, plus the DVH cache and the structure mask
+    /// cache) is keyed by the same index `i` and must be resized/reordered
+    /// in lockstep with `structures`. The lockstep-construction logic lives
+    /// in `viewer_structures.rs::set_structures`; `structure_masks.rs::
+    /// ensure_structure_masks` is a second site that resizes these same
+    /// vecs (after auto-deferral) and must be kept in sync with it. Never
+    /// reorder, renumber, or filter `structures` without updating both.
     pub structures: Vec<Structure3D>,
     structure_masks: Option<StructureMaskCache>,
     structure_masks_dirty: bool,
@@ -206,6 +208,12 @@ pub struct MprViewer {
     /// Summary info derived from the RT bundle (label + date/time). Shown as
     /// "Plan" and "Date" rows below the patient demographics in the sidebar.
     pub rt_bundle_info: Option<RtBundleDisplayInfo>,
+
+    /// Dose selection state when the RT bundle contains more than one RTDOSE
+    /// instance. `None` for non-RT tabs and single-dose bundles.
+    pub rt_dose_selection: Option<RtDoseSelection>,
+    /// Decoded dose grids by SOP UID so re-selecting doses never re-downloads.
+    pub dose_grid_cache: std::collections::HashMap<String, crate::model::DecodedDose>,
 
     /// Series Description of the loaded image series. Shown as a "Series" row
     /// in the sidebar when no RT bundle info is present.
@@ -340,6 +348,8 @@ impl MprViewer {
             native_instance_ref: None,
             slice_sop_uids: Vec::new(),
             rt_bundle_info: None,
+            rt_dose_selection: None,
+            dose_grid_cache: std::collections::HashMap::new(),
             series_description: None,
             series_date: String::new(),
             series_time: String::new(),
@@ -375,623 +385,11 @@ impl MprViewer {
         }
     }
 
-    /// Switch between smoothed-mesh and raw-contour display. The mesh cache
-    /// stays valid (DVH always uses it); only the overlay drawing path
-    /// changes, so no rebuild is needed.
-    pub fn set_contour_display(&mut self, mode: ContourDisplay) {
-        self.contour_display = mode;
-    }
-
-    pub fn set_show_contour_vertices(&mut self, on: bool) {
-        self.show_contour_vertices = on;
-    }
-
-    /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh
-    /// skin/bone build on next paint.
-    pub fn set_iso_smoothing(&mut self, mode: IsoSurfaceSmoothing) {
-        if self.iso_smoothing == mode {
-            return;
-        }
-        self.iso_smoothing = mode;
-        self.three_d_state.invalidate();
-    }
-
-    /// Toggle the 3D-pane bone iso-surface. Doesn't invalidate the iso
-    /// build — the mesh stays available so re-enabling is instant. The
-    /// signature change is picked up by `structure_signature` (via the
-    /// upload payload), which bumps the GPU cache generation so the next
-    /// paint reflects the new visibility.
-    pub fn set_show_bone_surface(&mut self, on: bool) {
-        self.show_bone_surface = on;
-    }
-
-    /// Change the texture filter used for slice imagery and force a re-upload of
-    /// every cached texture so the new filter takes effect on the next frame.
-    pub fn set_image_interpolation(&mut self, mode: ImageInterpolation) {
-        if self.image_interpolation == mode {
-            return;
-        }
-        self.image_interpolation = mode;
-        self.placeholder_tex = None;
-        self.bev_state.tex = None;
-        self.bev_state.beam_plane_tex = None;
-        self.bev_state.invalidate();
-        for vp in &mut self.viewports {
-            vp.tex = None;
-            vp.invalidate();
-        }
-    }
-
     fn slice_texture_options(&self) -> TextureOptions {
         match self.image_interpolation {
             ImageInterpolation::Linear => TextureOptions::LINEAR,
             ImageInterpolation::Nearest => TextureOptions::NEAREST,
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Frame ingestion (mirrors SeriesViewer API so the worker pipeline is
-    // unchanged)
-    // -----------------------------------------------------------------------
-
-    pub fn add_frame_with_order(
-        &mut self,
-        frame: RawFrame,
-        instance_order: usize,
-        frame_in_instance: usize,
-        sop_uid: String,
-    ) {
-        if matches!(frame, RawFrame::Gray { .. }) {
-            self.has_gray_frames = true;
-        }
-        self.frames.push(frame);
-        self.frame_order.push((instance_order, frame_in_instance));
-        self.frame_sop_uids.push(sop_uid);
-    }
-
-    /// Drain the accumulated frames and order for off-thread volume construction.
-    ///
-    /// Returns `(frames, order_keys, spacing_mm, iop)`. The caller is responsible for
-    /// sorting, building the `ImageVolume`, and handing it back via
-    /// [`apply_volume`].
-    pub fn prepare_for_build(&mut self) -> PrepareForBuildResult {
-        self.building = true;
-        let pending = std::mem::take(&mut self.pending);
-        (
-            std::mem::take(&mut self.frames),
-            std::mem::take(&mut self.frame_order),
-            pending.spacing_mm,
-            pending.iop,
-            pending.modality,
-            std::mem::take(&mut self.frame_sop_uids),
-        )
-    }
-
-    /// Authoritative ImageOrientationPatient for the loaded volume, falling
-    /// back to the pre-volume staging hint and finally to identity for code
-    /// paths that need a usable value before the build completes.
-    pub fn iop(&self) -> Option<[f32; 6]> {
-        self.volume
-            .as_ref()
-            .and_then(|v| v.iop)
-            .or(self.pending.iop)
-    }
-
-    /// Same as [`iop`] but with the identity matrix `[1,0,0,0,1,0]` as the
-    /// ultimate fallback so callers can use it unconditionally.
-    pub fn iop_or_identity(&self) -> [f32; 6] {
-        self.iop().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
-    }
-
-    /// Apply a completed volume (built off-thread) and re-centre the cursor.
-    pub fn apply_volume(&mut self, volume: ImageVolume) {
-        self.building = false;
-        self.build_progress = None;
-        self.cursor = Cursor3D::centered(
-            volume.cols() as u32,
-            volume.rows() as u32,
-            volume.n_slices(),
-        );
-        // The volume itself is now the authoritative source for spacing /
-        // iop / modality; downstream reads go through `self.iop()` and
-        // `self.spacing()` which prefer `self.volume` over the staged
-        // `PendingVolumeMeta` hints.
-        self.volume = Some(Arc::new(volume));
-        self.bev_state.invalidate();
-        self.three_d_state.invalidate();
-        self.invalidate_structure_cache();
-        for vp in &mut self.viewports {
-            vp.reset();
-        }
-        self.refresh_isocenter_markers();
-    }
-
-    /// Attach a secondary volume as registration overlay.  Invalidates all viewports.
-    pub fn apply_reg_overlay(
-        &mut self,
-        secondary: ImageVolume,
-        iop: [f32; 6],
-        reg_matrix_fwd: [[f32; 4]; 4],
-        reg_matrix_inv: [[f32; 4]; 4],
-        wc: f64,
-        ww: f64,
-    ) {
-        self.reg_secondary = Some(Arc::new(secondary));
-        self.reg_secondary_iop = Some(iop);
-        self.reg_matrix_fwd = Some(reg_matrix_fwd);
-        self.reg_matrix_inv = Some(reg_matrix_inv);
-        self.reg_secondary_wc = wc;
-        self.reg_secondary_ww = ww;
-        for vp in &mut self.viewports {
-            vp.invalidate();
-        }
-    }
-
-    /// Attach the alternate background image sets for this tab (registration base
-    /// swap). Resets the selection to the native volume.
-    pub fn set_alt_base_sets(&mut self, sets: Vec<BaseImageSet>) {
-        self.alt_bases = sets;
-        self.selected_base = 0;
-    }
-
-    /// Switch the displayed background to base index `idx` (0 = native volume,
-    /// `k` = `alt_bases[k-1]`). Overlays and the reference grid are unchanged;
-    /// only the background pixels and window/level swap. Unplaceable alternates
-    /// are ignored.
-    pub fn select_base(&mut self, idx: usize) {
-        if idx == self.selected_base {
-            return;
-        }
-        if idx > 0 {
-            let Some(alt) = self.alt_bases.get(idx - 1) else {
-                return;
-            };
-            if !alt.placeable {
-                return;
-            }
-            // Save the (possibly user-adjusted) native W/L before leaving it.
-            if self.selected_base == 0 {
-                self.native_wl = Some((self.window_center, self.window_width));
-            }
-            self.window_center = alt.wc;
-            self.window_width = alt.ww;
-        } else {
-            // Returning to native: restore its saved W/L.
-            if let Some((wc, ww)) = self.native_wl {
-                self.window_center = wc;
-                self.window_width = ww;
-            }
-        }
-        self.selected_base = idx;
-        for vp in &mut self.viewports {
-            vp.invalidate();
-        }
-    }
-
-    pub fn set_structures(&mut self, structures: Vec<Structure3D>) {
-        self.structures = structures;
-        for (i, s) in self.structures.iter().enumerate() {
-            let (z_min, z_max) = structure_z_range_mm(s).unwrap_or((0.0, 0.0));
-            match &s.geometry {
-                StructureGeometry::Contours(cg) => debug!(
-                    "3D structure[{i}] '{}' (contours={}) z_range_mm=[{z_min:.3},{z_max:.3}] source_iop={:?} source_dz={:?}",
-                    s.name,
-                    cg.contours.len(),
-                    cg.sampling_geometry
-                        .as_ref()
-                        .and_then(|sp| sp.image_orientation),
-                    cg.sampling_geometry
-                        .as_ref()
-                        .and_then(|sp| sp.slice_spacing),
-                ),
-                StructureGeometry::VoxelMask(mask) => debug!(
-                    "3D structure[{i}] '{}' (seg mask dims={:?} spacing={:?}) z_range_mm=[{z_min:.3},{z_max:.3}]",
-                    s.name, mask.dims, mask.spacing,
-                ),
-            }
-        }
-        self.structure_visibility_touched = vec![false; self.structures.len()];
-        self.structure_deferred_large = vec![false; self.structures.len()];
-        self.structure_volume_mm3 = vec![None; self.structures.len()];
-        self.structure_auto_activate_pending = vec![false; self.structures.len()];
-        // DVH selection: start empty, will be filled from the post-deferral
-        // visibility on the first `ensure_structure_masks` call (which needs
-        // the CT spacing to decide which structures are auto-deferred).
-        self.structure_dvh_selected = vec![false; self.structures.len()];
-        self.structure_dvh_selection_initialized = false;
-        self.invalidate_structure_cache();
-    }
-
-    pub fn set_rt_plan(&mut self, plan: RtPlan) {
-        self.rt_plan = Some(plan);
-        self.bev_state.reset();
-        // Sync the BEV/MLC window/level from the main viewer, BUT only if the
-        // main viewer already has a meaningful value. With the new viewer
-        // constructor defaulting to (0, 1) until auto-window arrives, copying
-        // unconditionally would clobber the bev_state's own CT-friendly
-        // defaults set by `reset()` (40 / 400) and turn the MLC backdrop into
-        // a white rectangle.
-        if self.window_width > 1.0 {
-            self.bev_state.window_center = self.window_center;
-            self.bev_state.window_width = self.window_width;
-        }
-        self.active_info_pane = InfoPaneKind::MlcView;
-        self.refresh_isocenter_markers();
-    }
-
-    fn compute_isocenter_markers(&self) -> Vec<PointMarker> {
-        let Some(plan) = &self.rt_plan else {
-            return Vec::new();
-        };
-        let Some(vol) = &self.volume else {
-            return Vec::new();
-        };
-
-        let iop = self.iop_or_identity();
-        let col_dir = [iop[0], iop[1], iop[2]];
-        let row_dir = [iop[3], iop[4], iop[5]];
-        let normal = geometry::cross3(col_dir, row_dir);
-        let (dz, dy, dx) = vol.spacing;
-
-        let dose_overlay = self.overlays.iter().find(|o| o.visible);
-
-        // Collect unique patient-space isocenters (< 0.5 mm tolerance per axis).
-        let mut unique: Vec<[f32; 3]> = Vec::new();
-        for beam in &plan.beams {
-            for cp in &beam.control_points {
-                let Some(iso) = cp.isocenter_mm else {
-                    continue;
-                };
-                let dup = unique.iter().any(|e| {
-                    (iso[0] - e[0]).abs() < 0.5
-                        && (iso[1] - e[1]).abs() < 0.5
-                        && (iso[2] - e[2]).abs() < 0.5
-                });
-                if !dup {
-                    unique.push(iso);
-                }
-            }
-        }
-
-        unique
-            .into_iter()
-            .enumerate()
-            .map(|(i, iso)| {
-                let off = [
-                    iso[0] - vol.origin[0],
-                    iso[1] - vol.origin[1],
-                    iso[2] - vol.origin[2],
-                ];
-
-                let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
-                let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
-                let zi = (geometry::dot3(off, normal) / dz).round() as isize;
-                let nx = vol.cols() as isize;
-                let ny = vol.rows() as isize;
-                let nz = vol.n_slices() as isize;
-                let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
-                    vol.data[[zi as usize, yi as usize, xi as usize]]
-                } else {
-                    0.0
-                };
-
-                // Sample dose at the patient-space isocenter position.
-                let dose_gy = dose_overlay.and_then(|ov| {
-                    let d_iop = ov.iop;
-                    let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-                    let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-                    let d_nrm = geometry::cross3(d_col, d_row);
-                    let (d_dz, d_dy, d_dx) = ov.volume.spacing;
-                    let d_orig = ov.volume.origin;
-                    let doff = [iso[0] - d_orig[0], iso[1] - d_orig[1], iso[2] - d_orig[2]];
-                    let dc = geometry::dot3(doff, d_col) / d_dx;
-                    let dr = geometry::dot3(doff, d_row) / d_dy;
-                    let dz_f = geometry::dot3(doff, d_nrm) / d_dz;
-                    let vnz = ov.volume.n_slices() as f32;
-                    let vnr = ov.volume.rows() as f32;
-                    let vnc = ov.volume.cols() as f32;
-                    if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
-                        return None;
-                    }
-                    Some(slice_extraction::dose_sample_trilinear(
-                        &ov.volume, dz_f, dr, dc,
-                    ))
-                });
-
-                PointMarker {
-                    x_mm: iso[0],
-                    y_mm: iso[1],
-                    z_mm: iso[2],
-                    hu,
-                    dose_gy,
-                    kind: MarkerKind::Isocenter(i + 1),
-                }
-            })
-            .collect()
-    }
-
-    pub fn push_overlay(&mut self, overlay: OverlayLayer) {
-        self.overlays.push(overlay);
-        self.refresh_isocenter_markers();
-        self.invalidate_dvh_cache();
-    }
-
-    fn invalidate_dvh_cache(&mut self) {
-        self.dvh_cache.clear();
-        self.dvh_dirty = true;
-    }
-
-    /// Lazily fill `dvh_cache` for every visible structure whose mesh is ready,
-    /// using the dose overlay at `dose_idx`. Idempotent and cheap when nothing
-    /// has changed.
-    pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) {
-        let n = self.structures.len();
-        if self.dvh_dirty {
-            self.dvh_cache.clear();
-            self.dvh_cache.resize_with(n, || None);
-            self.dvh_dirty = false;
-        } else if self.dvh_cache.len() != n {
-            self.dvh_cache.resize_with(n, || None);
-        }
-
-        let Some(overlay) = self.overlays.get(dose_idx) else {
-            return;
-        };
-        let Some(cache) = self.structure_masks.as_ref() else {
-            return;
-        };
-        let dose_volume = Arc::clone(&overlay.volume);
-        let dose_iop = overlay.iop;
-        // RT structure contours are stored relative to the CT volume origin
-        // (see `rtstruct_worker::materialize_structures`). Pass the CT origin
-        // so DVH dose voxel positions land in the same frame as the mesh.
-        let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-
-        for si in 0..n {
-            if !self
-                .structure_dvh_selected
-                .get(si)
-                .copied()
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if self.dvh_cache[si].is_some() {
-                continue;
-            }
-            let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else {
-                continue;
-            };
-            let d = dvh::compute_dvh(mesh, &dose_volume, dose_iop, mesh_frame_origin);
-            self.dvh_cache[si] = Some(d);
-        }
-    }
-
-    fn refresh_isocenter_markers(&mut self) {
-        let user_markers: Vec<PointMarker> = self
-            .markers
-            .drain(..)
-            .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
-            .collect();
-        let mut iso_markers = self.compute_isocenter_markers();
-        iso_markers.extend(user_markers);
-        self.markers = iso_markers;
-    }
-
-    fn invalidate_bev(&mut self) {
-        self.bev_state.invalidate();
-    }
-
-    pub(super) fn active_beam(&self) -> Option<&crate::model::RtPlanBeam> {
-        self.rt_plan
-            .as_ref()
-            .and_then(|plan| plan.beams.get(self.bev_state.active_beam))
-    }
-
-    pub(super) fn active_control_point(&self) -> Option<&crate::model::RtControlPoint> {
-        self.active_beam()
-            .and_then(|beam| beam.control_points.get(self.bev_state.active_control_point))
-    }
-
-    pub(super) fn set_active_beam(&mut self, beam_index: usize) {
-        let Some(plan) = self.rt_plan.as_ref() else {
-            return;
-        };
-        let max_index = plan.beams.len().saturating_sub(1);
-        let beam_index = beam_index.min(max_index);
-        if self.bev_state.active_beam != beam_index {
-            self.bev_state.active_beam = beam_index;
-            self.bev_state.active_control_point = 0;
-            self.bev_state.base_extent_mm = 150.0;
-            self.bev_state.invalidate();
-        }
-    }
-
-    pub(super) fn step_bev_control_point(&mut self, delta: i32) {
-        let Some(beam) = self.active_beam() else {
-            return;
-        };
-        let max_index = beam.control_points.len().saturating_sub(1) as i32;
-        let next =
-            (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
-        if self.bev_state.active_control_point != next {
-            self.bev_state.active_control_point = next;
-            self.bev_state.invalidate();
-        }
-    }
-
-    pub(super) fn zoom_bev(&mut self, scroll_delta: f32) {
-        if scroll_delta == 0.0 {
-            return;
-        }
-        self.bev_state.zoom = (self.bev_state.zoom * (1.0 + scroll_delta * 0.1)).clamp(0.1, 20.0);
-        self.bev_state.invalidate();
-    }
-
-    pub(super) fn adjust_bev_windowing(&mut self, delta_x: f32, delta_y: f32) {
-        if delta_x == 0.0 && delta_y == 0.0 {
-            return;
-        }
-        self.bev_state.window_width = (self.bev_state.window_width + delta_x as f64 * 2.0).max(1.0);
-        self.bev_state.window_center -= delta_y as f64 * 2.0;
-        self.bev_state.invalidate();
-    }
-
-    pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
-        if let Some(rx) = &self.bev_state.pending
-            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv()
-        {
-            self.bev_state.tex =
-                Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
-            self.bev_state.extent_mm = extent_mm;
-            self.bev_state.pending = None;
-        }
-
-        let Some(vol) = self.volume.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let Some(beam) = self.active_beam().cloned() else {
-            return;
-        };
-        let Some(control_point) = self.active_control_point().cloned() else {
-            return;
-        };
-
-        let size_px = size_px.max(128);
-        if self.bev_state.requested_size_px != size_px {
-            self.bev_state.requested_size_px = size_px;
-            self.bev_state.invalidate();
-        }
-        if !self.bev_state.dirty || self.bev_state.pending.is_some() {
-            if self.bev_state.pending.is_some() {
-                ctx.request_repaint();
-            }
-            return;
-        }
-
-        let iop = self.iop_or_identity();
-        let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
-        self.bev_state.base_extent_mm = base_extent_mm;
-        let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(5.0);
-        let wc = self.bev_state.window_center;
-        let ww = self.bev_state.window_width;
-        let (tx, rx) = mpsc::channel();
-        let ctx2 = ctx.clone();
-        self.bev_state.pending = Some(rx);
-        self.bev_state.dirty = false;
-        rayon::spawn(move || {
-            let result = bev::render_bev_image(
-                &vol,
-                iop,
-                &beam,
-                &control_point,
-                wc,
-                ww,
-                size_px,
-                render_extent_mm,
-            );
-            let _ = tx.send(BevRenderMsg {
-                image: result.image,
-                extent_mm: result.extent_mm,
-            });
-            ctx2.request_repaint();
-        });
-    }
-
-    pub(super) fn ensure_beam_plane_texture(
-        &mut self,
-        ctx: &egui::Context,
-        size_px: usize,
-        view_extent: f32,
-    ) {
-        if let Some(rx) = &self.bev_state.beam_plane_pending
-            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv()
-        {
-            self.bev_state.beam_plane_tex =
-                Some(ctx.load_texture("mpr_beam_plane", image, self.slice_texture_options()));
-            self.bev_state.beam_plane_extent_mm = extent_mm;
-            self.bev_state.beam_plane_pending = None;
-        }
-
-        let Some(vol) = self.volume.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let Some(beam) = self.active_beam().cloned() else {
-            return;
-        };
-        let Some(cp) = self.active_control_point().cloned() else {
-            return;
-        };
-
-        let size_px = size_px.max(64);
-        if self.bev_state.beam_plane_size_px != size_px {
-            self.bev_state.beam_plane_size_px = size_px;
-            self.bev_state.beam_plane_dirty = true;
-        }
-        if (self.bev_state.beam_plane_extent_mm - view_extent).abs() > 0.5 {
-            self.bev_state.beam_plane_dirty = true;
-        }
-
-        // Dose wash: snapshot the first visible overlay so it can be reconstructed
-        // in the beam plane alongside the CT. Re-render the slice when the dose
-        // changes (show/hide, alpha, display range, or the dose volume itself).
-        let dose_snapshot: Option<DoseOverlayParams> = self
-            .overlays
-            .iter()
-            .find(|o| o.visible)
-            .map(|o| DoseOverlayParams {
-                volume: Arc::clone(&o.volume),
-                iop: o.iop,
-                alpha: o.alpha,
-                display_range: o.display_range,
-                colormap: o.colormap,
-                dose_stops: Arc::new(o.dose_stops.clone()),
-            });
-        let dose_sig = dose_snapshot.as_ref().map_or(0u64, |d| {
-            let mut h = Arc::as_ptr(&d.volume) as u64;
-            h ^= (d.alpha.to_bits() as u64).rotate_left(1);
-            h ^= (d.display_range.0.to_bits() as u64).rotate_left(17);
-            h ^= (d.display_range.1.to_bits() as u64).rotate_left(31);
-            h ^= (d.dose_stops.len() as u64).rotate_left(43);
-            h
-        });
-        if self.bev_state.beam_plane_dose_sig != dose_sig {
-            self.bev_state.beam_plane_dose_sig = dose_sig;
-            self.bev_state.beam_plane_dirty = true;
-        }
-
-        if !self.bev_state.beam_plane_dirty || self.bev_state.beam_plane_pending.is_some() {
-            if self.bev_state.beam_plane_pending.is_some() {
-                ctx.request_repaint();
-            }
-            return;
-        }
-
-        let iop = self.iop_or_identity();
-        let wc = self.bev_state.window_center;
-        let ww = self.bev_state.window_width;
-        let (tx, rx) = mpsc::channel::<BevRenderMsg>();
-        let ctx2 = ctx.clone();
-        self.bev_state.beam_plane_pending = Some(rx);
-        self.bev_state.beam_plane_dirty = false;
-        rayon::spawn(move || {
-            let image = bev::render_beam_plane_slice(
-                &vol,
-                iop,
-                &beam,
-                &cp,
-                wc,
-                ww,
-                size_px,
-                view_extent,
-                dose_snapshot.as_ref(),
-            );
-            let _ = tx.send(BevRenderMsg {
-                image,
-                extent_mm: view_extent,
-            });
-            ctx2.request_repaint();
-        });
     }
 
     // -----------------------------------------------------------------------
@@ -1006,17 +404,26 @@ impl MprViewer {
             return;
         }
 
+        // Dose selection dialog — rendered before the volume check so an
+        // ambiguous dose-only bundle (nothing loaded yet) can still offer it.
+        self.show_dose_selection_dialog(ui.ctx());
+
         // ── Loading placeholders ──────────────────────────────────────────────
         if self.volume.is_none() {
             if self.building || !self.frames.is_empty() {
                 self.show_building(ui);
             } else {
+                let awaiting_dose_choice = self
+                    .rt_dose_selection
+                    .as_ref()
+                    .is_some_and(|s| !s.loading && !s.shown.iter().any(|&b| b));
+                let hint = if awaiting_dose_choice {
+                    "Select the dose(s) to display."
+                } else {
+                    "No frames loaded yet…"
+                };
                 ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("No frames loaded yet…")
-                            .italics()
-                            .color(Color32::GRAY),
-                    );
+                    ui.label(RichText::new(hint).italics().color(Color32::GRAY));
                 });
             }
             return;

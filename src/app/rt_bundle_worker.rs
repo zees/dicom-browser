@@ -30,6 +30,19 @@ const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
 const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 const TAG_PLAN_OVERVIEW_SEQ: Tag = Tag(0x300C, 0x0116); // RTDOSE Plan Overview Sequence
+const TAG_REF_FRACTION_GROUP_SEQ: Tag = Tag(0x300C, 0x0022); // nested in (300C,0002)
+const TAG_REF_BEAM_SEQ: Tag = Tag(0x300C, 0x0004); // nested in (300C,0022)
+const TAG_REF_BEAM_NUMBER: Tag = Tag(0x300C, 0x0006);
+const TAG_FRAME_OF_REFERENCE: Tag = Tag(0x0020, 0x0052);
+// RTDOSE grid geometry (all read by the partial read — they sort before the
+// stop tag (300C,0117)):
+const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
+const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
+const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
+const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
+const TAG_COLS: Tag = Tag(0x0028, 0x0011);
+const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
+const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 
 // ---------------------------------------------------------------------------
 // Partial-read stop tags
@@ -140,6 +153,139 @@ fn plan_overview_ref_rtstruct_uid(obj: &DefaultDicomObject) -> Option<String> {
         }
     }
     None
+}
+
+/// Referenced Beam Number for a BEAM dose: ReferencedRTPlanSequence (300C,0002)
+/// → ReferencedFractionGroupSequence (300C,0022) → ReferencedBeamSequence
+/// (300C,0004) → Referenced Beam Number (300C,0006). Returns the first number
+/// found; `None` when any level is absent (lenient — plenty of doses omit it).
+fn referenced_beam_number(obj: &DefaultDicomObject) -> Option<i32> {
+    let elem = obj.element(TAG_REF_RT_PLAN_SEQ).ok()?;
+    let DicomValue::Sequence(plan_seq) = elem.value() else {
+        return None;
+    };
+    for plan_item in plan_seq.items() {
+        let Ok(fg_elem) = plan_item.element(TAG_REF_FRACTION_GROUP_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(fg_seq) = fg_elem.value() else {
+            continue;
+        };
+        for fg_item in fg_seq.items() {
+            let Ok(beam_elem) = fg_item.element(TAG_REF_BEAM_SEQ) else {
+                continue;
+            };
+            let DicomValue::Sequence(beam_seq) = beam_elem.value() else {
+                continue;
+            };
+            for beam_item in beam_seq.items() {
+                if let Ok(e) = beam_item.element(TAG_REF_BEAM_NUMBER)
+                    && let DicomValue::Primitive(pv) = e.value()
+                    && let Ok(n) = pv.to_str().trim().parse::<i32>()
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a multi-valued numeric attribute (DS/IS list) into floats. Values may
+/// arrive pre-split by the parser or as one backslash-joined string.
+fn float_list(obj: &DefaultDicomObject, tag: Tag) -> Option<Vec<f32>> {
+    let values: Vec<f32> = obj
+        .element(tag)
+        .ok()?
+        .strings()
+        .ok()?
+        .iter()
+        .flat_map(|s| s.split('\\'))
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values)
+    }
+}
+
+fn usize_at(obj: &DefaultDicomObject, tag: Tag) -> Option<usize> {
+    obj.element(tag)
+        .ok()
+        .and_then(|e| e.to_int::<u32>().ok())
+        .map(|v| v as usize)
+}
+
+/// Patient-space AABB of an RTDOSE grid, computed from header geometry only
+/// (no pixel data needed). The box spans the oriented voxel grid padded by
+/// half a spacing on every side. `None` when the geometry is missing or
+/// degenerate — callers treat that as "extent unknown".
+fn dose_extent_mm(obj: &DefaultDicomObject) -> Option<([f32; 3], [f32; 3])> {
+    let ipp = float_list(obj, TAG_IMAGE_POSITION).filter(|v| v.len() >= 3)?;
+    let spacing = float_list(obj, TAG_PIXEL_SPACING).filter(|v| v.len() >= 2)?;
+    let (row_sp, col_sp) = (spacing[0], spacing[1]);
+    let rows = usize_at(obj, TAG_ROWS)?;
+    let cols = usize_at(obj, TAG_COLS)?;
+    if rows == 0 || cols == 0 || row_sp <= 0.0 || col_sp <= 0.0 {
+        return None;
+    }
+    let nframes = usize_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+
+    // IOP: first triplet = direction of increasing column index, second =
+    // increasing row index (same convention as the MPR viewer). Identity when
+    // absent — RT doses are usually axis-aligned.
+    let iop = float_list(obj, TAG_IMAGE_ORIENTATION)
+        .filter(|v| v.len() >= 6)
+        .unwrap_or_else(|| vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let col_dir = [iop[0], iop[1], iop[2]];
+    let row_dir = [iop[3], iop[4], iop[5]];
+    let normal = [
+        col_dir[1] * row_dir[2] - col_dir[2] * row_dir[1],
+        col_dir[2] * row_dir[0] - col_dir[0] * row_dir[2],
+        col_dir[0] * row_dir[1] - col_dir[1] * row_dir[0],
+    ];
+
+    // Per-frame offsets along the normal; a single frame defaults to [0].
+    let offsets = float_list(obj, TAG_GRID_FRAME_OFFSET_VEC).unwrap_or_else(|| vec![0.0; nframes]);
+    let (off_first, off_last) = (
+        offsets.first().copied().unwrap_or(0.0),
+        offsets.last().copied().unwrap_or(0.0),
+    );
+    let slice_sp = if offsets.len() >= 2 {
+        ((offsets[1] - offsets[0]).abs()).max(f32::EPSILON)
+    } else {
+        1.0
+    };
+
+    // Voxel-centre parameter ranges padded by half a spacing on every side.
+    let c_range = [-0.5, cols as f32 - 0.5];
+    let r_range = [-0.5, rows as f32 - 0.5];
+    let k_range = [
+        off_first.min(off_last) - slice_sp / 2.0,
+        off_first.max(off_last) + slice_sp / 2.0,
+    ];
+
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &c in &c_range {
+        for &r in &r_range {
+            for &k in &k_range {
+                for axis in 0..3 {
+                    let p = ipp[axis]
+                        + col_dir[axis] * c * col_sp
+                        + row_dir[axis] * r * row_sp
+                        + normal[axis] * k;
+                    min[axis] = min[axis].min(p);
+                    max[axis] = max[axis].max(p);
+                }
+            }
+        }
+    }
+    if min.iter().any(|v| !v.is_finite()) || max.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some((min, max))
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +597,12 @@ pub(super) fn run_rt_bundle_worker(
                 // composite doses carry the link there).
                 let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ)
                     .or_else(|| plan_overview_ref_rtstruct_uid(&obj));
+                let beam_number = referenced_beam_number(&obj);
+                let frame_of_reference_uid = prim_str(&obj, TAG_FRAME_OF_REFERENCE);
+                let extent_mm = dose_extent_mm(&obj);
+                if extent_mm.is_none() {
+                    warn!("[rt_bundle_worker] RTDOSE {sop_uid}: grid extent unknown");
+                }
 
                 let dose = RtDoseInfo {
                     sop_uid: sop_uid.clone(),
@@ -462,6 +614,9 @@ pub(super) fn run_rt_bundle_worker(
                     dose_summation_type,
                     referenced_plan_uid: referenced_plan_uid.clone(),
                     referenced_rtstruct_uid: referenced_rtstruct_uid.clone(),
+                    referenced_beam_number: beam_number,
+                    frame_of_reference_uid,
+                    extent_mm,
                 };
 
                 // Try matching to an existing bundle: plan UID first, then RTSTRUCT UID.
@@ -596,5 +751,94 @@ mod tests {
             "PHYSICAL",
         )]));
         assert_eq!(plan_overview_ref_rtstruct_uid(&obj), None);
+    }
+
+    /// Nested ReferencedFractionGroup → ReferencedBeam → Referenced Beam Number
+    /// is found through all three sequence levels.
+    #[test]
+    fn referenced_beam_number_found_through_nesting() {
+        let beam_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_BEAM_NUMBER,
+            VR::IS,
+            "3",
+        )]);
+        let fg_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_BEAM_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![beam_item])),
+        )]);
+        let plan_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_FRACTION_GROUP_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![fg_item])),
+        )]);
+        let root = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_RT_PLAN_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![plan_item])),
+        )]);
+        assert_eq!(referenced_beam_number(&with_meta(root)), Some(3));
+    }
+
+    /// A plan reference without the fraction-group nesting yields `None`.
+    #[test]
+    fn referenced_beam_number_absent_yields_none() {
+        let plan_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_SOP_INSTANCE_UID,
+            VR::UI,
+            "1.2.3.plan",
+        )]);
+        let root = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REF_RT_PLAN_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![plan_item])),
+        )]);
+        assert_eq!(referenced_beam_number(&with_meta(root)), None);
+    }
+
+    fn geometry_object(ipp: &str, iop: Option<&str>) -> DefaultDicomObject {
+        let mut elems = vec![
+            DataElement::new(TAG_IMAGE_POSITION, VR::DS, ipp),
+            DataElement::new(TAG_ROWS, VR::US, dicom_core::PrimitiveValue::from(10_u16)),
+            DataElement::new(TAG_COLS, VR::US, dicom_core::PrimitiveValue::from(20_u16)),
+            DataElement::new(TAG_NUMBER_OF_FRAMES, VR::IS, "5"),
+            DataElement::new(TAG_PIXEL_SPACING, VR::DS, "2\\1"),
+            DataElement::new(TAG_GRID_FRAME_OFFSET_VEC, VR::DS, "0\\3\\6\\9\\12"),
+        ];
+        if let Some(iop) = iop {
+            elems.push(DataElement::new(TAG_IMAGE_ORIENTATION, VR::DS, iop));
+        }
+        with_meta(InMemDicomObject::from_element_iter(elems))
+    }
+
+    /// Axis-aligned grid: extent spans the voxel grid padded by half a spacing.
+    /// 20 cols × 1 mm, 10 rows × 2 mm, offsets 0..12 with 3 mm slices.
+    #[test]
+    fn dose_extent_axis_aligned() {
+        let obj = geometry_object("100\\200\\300", Some("1\\0\\0\\0\\1\\0"));
+        let (min, max) = dose_extent_mm(&obj).expect("extent");
+        assert!((min[0] - 99.5).abs() < 1e-3 && (max[0] - 119.5).abs() < 1e-3);
+        assert!((min[1] - 199.0).abs() < 1e-3 && (max[1] - 219.0).abs() < 1e-3);
+        assert!((min[2] - 298.5).abs() < 1e-3 && (max[2] - 313.5).abs() < 1e-3);
+    }
+
+    /// Rows/columns swapped into Y/X by a rotated IOP still produce a valid box.
+    #[test]
+    fn dose_extent_rotated_iop() {
+        let obj = geometry_object("0\\0\\0", Some("0\\1\\0\\1\\0\\0"));
+        let (min, max) = dose_extent_mm(&obj).expect("extent");
+        // Columns (1 mm × 20) now run along Y; rows (2 mm × 10) along X.
+        assert!((min[1] - -0.5).abs() < 1e-3 && (max[1] - 19.5).abs() < 1e-3);
+        assert!((min[0] - -1.0).abs() < 1e-3 && (max[0] - 19.0).abs() < 1e-3);
+    }
+
+    /// Missing Image Position → extent unknown.
+    #[test]
+    fn dose_extent_missing_geometry_yields_none() {
+        let obj = with_meta(InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_ROWS, VR::US, dicom_core::PrimitiveValue::from(10_u16)),
+            DataElement::new(TAG_COLS, VR::US, dicom_core::PrimitiveValue::from(20_u16)),
+        ]));
+        assert_eq!(dose_extent_mm(&obj), None);
     }
 }

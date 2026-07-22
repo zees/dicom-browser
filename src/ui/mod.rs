@@ -21,6 +21,7 @@ pub mod sr_viewer;
 pub mod structure_view;
 pub mod tab_strip;
 pub mod table_selection;
+pub mod text_colors;
 pub mod tls_cert_dialog;
 pub mod trans_move_dialog;
 pub mod tree_view;

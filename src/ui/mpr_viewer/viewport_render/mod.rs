@@ -1,0 +1,309 @@
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+
+use super::{
+    MprViewer,
+    types::{GeometryTool, PaneDirtyFlags},
+};
+use crate::model::frame_to_color_image;
+
+mod cells;
+mod input;
+mod labels;
+
+// ---------------------------------------------------------------------------
+// Building-phase placeholder layout
+// ---------------------------------------------------------------------------
+
+impl MprViewer {
+    pub(super) fn show_building(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_rect_before_wrap();
+        let half_h = (avail.height() / 2.0).max(1.0);
+        let side_w = (avail.width() * 0.18).clamp(160.0, 240.0);
+        let col_w = ((avail.width() - side_w) / 2.0).max(1.0);
+
+        let axial_rect = Rect::from_min_size(avail.min, Vec2::new(col_w, half_h));
+        let coronal_rect =
+            Rect::from_min_size(avail.min + Vec2::new(col_w, 0.0), Vec2::new(col_w, half_h));
+        let sagittal_rect =
+            Rect::from_min_size(avail.min + Vec2::new(0.0, half_h), Vec2::new(col_w, half_h));
+        let info_rect = Rect::from_min_size(
+            avail.min + Vec2::new(col_w, half_h),
+            Vec2::new(col_w, half_h),
+        );
+        let side_rect = Rect::from_min_size(
+            avail.min + Vec2::new(col_w * 2.0, 0.0),
+            Vec2::new(side_w, avail.height()),
+        );
+
+        ui.allocate_rect(avail, Sense::hover());
+
+        // ── Axial: show the middle raw frame ──────────────────────────────────
+        {
+            let painter = ui.painter().with_clip_rect(axial_rect);
+            painter.rect_filled(axial_rect, 0.0, Color32::BLACK);
+
+            if self.placeholder_tex.is_none() && !self.frames.is_empty() {
+                let mid = self.frames.len() / 2;
+                let img =
+                    frame_to_color_image(&self.frames[mid], self.window_center, self.window_width);
+                self.placeholder_tex = Some(ui.ctx().load_texture(
+                    "mpr_placeholder",
+                    img,
+                    self.slice_texture_options(),
+                ));
+            }
+
+            if let Some(tex) = &self.placeholder_tex {
+                let tid = tex.id();
+                let tex_size = tex.size_vec2();
+                let scale = (axial_rect.width() / tex_size.x).min(axial_rect.height() / tex_size.y);
+                let img_rect = Rect::from_center_size(axial_rect.center(), tex_size * scale);
+                painter.image(
+                    tid,
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+
+            painter.text(
+                axial_rect.min + Vec2::new(5.0, 3.0),
+                Align2::LEFT_TOP,
+                "Axial",
+                FontId::proportional(11.0),
+                Color32::from_rgb(255, 220, 0),
+            );
+            painter.rect_stroke(
+                axial_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        // ── Coronal + Sagittal: progress while building ───────────────────────
+        for (rect, label) in [(coronal_rect, "Coronal"), (sagittal_rect, "Sagittal")] {
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(rect, 0.0, Color32::BLACK);
+            painter.text(
+                rect.min + Vec2::new(5.0, 3.0),
+                Align2::LEFT_TOP,
+                label,
+                FontId::proportional(11.0),
+                Color32::from_rgb(255, 220, 0),
+            );
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
+
+            let bar_w = (rect.width() * 0.6).max(120.0);
+            let bar_h = 20.0_f32;
+            let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(bar_w, bar_h));
+
+            match self.build_progress {
+                Some((done, total)) if total > 0 => {
+                    let fraction = done as f32 / total as f32;
+                    let label_text = format!("Building volume… {done} / {total}");
+                    ui.put(bar_rect, egui::ProgressBar::new(fraction).text(label_text));
+                }
+                _ => {
+                    let spinner_center = rect.center() - Vec2::new(0.0, 16.0);
+                    ui.put(
+                        Rect::from_center_size(spinner_center, Vec2::splat(32.0)),
+                        egui::Spinner::new().size(32.0),
+                    );
+                    painter.text(
+                        rect.center() + Vec2::new(0.0, 8.0),
+                        Align2::CENTER_TOP,
+                        "Building volume…",
+                        FontId::proportional(12.0),
+                        Color32::GRAY,
+                    );
+                }
+            }
+        }
+
+        // ── Info pane ─────────────────────────────────────────────────────────
+        {
+            let painter = ui.painter().with_clip_rect(info_rect);
+            painter.rect_filled(info_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(
+                info_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        {
+            let painter = ui.painter().with_clip_rect(side_rect);
+            painter.rect_filled(side_rect, 0.0, Color32::BLACK);
+            painter.rect_stroke(
+                side_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_gray(55)),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        ui.ctx().request_repaint();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-viewport shared transform
+// ---------------------------------------------------------------------------
+
+/// Screen-space transform for the slice image currently rendered in a single
+/// viewport: physical (mm) plane size, fit-to-viewport scale, whether the
+/// image is vertically flipped, and the screen-space origin of its top-left
+/// corner.
+///
+/// Computed once per viewport per frame by [`cells::draw_viewport_image`] and
+/// threaded through the rest of the per-viewport pipeline (structure overlay
+/// hover, markers, geometry tools, drag handling) as a single value instead
+/// of a loose tuple.
+#[derive(Clone, Copy)]
+pub(super) struct ViewportTransform {
+    // Computed but never read downstream — this mirrors the original
+    // `plane_transform` tuple, whose first slot was likewise discarded
+    // (`_`) at every destructuring site before this struct existed.
+    #[allow(dead_code)]
+    pub(super) phys_w: f32,
+    pub(super) phys_h: f32,
+    pub(super) scale: f32,
+    pub(super) v_flip: bool,
+    pub(super) origin: Pos2,
+}
+
+// ---------------------------------------------------------------------------
+// Per-viewport render + input loop
+// ---------------------------------------------------------------------------
+
+/// Renders and handles input for all three MPR viewports (axial/coronal/sagittal).
+///
+/// Returns `(dirty_flags, hovered_structure, cursor_in_any_viewport)`.
+pub(super) fn render_viewport_cells(
+    viewer: &mut MprViewer,
+    ui: &mut egui::Ui,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    vp_rects: [Rect; 3],
+    vp_visible: [bool; 3],
+) -> (PaneDirtyFlags, Option<usize>, bool) {
+    let mut dirty = PaneDirtyFlags::default();
+    let mut next_hover: Option<usize> = None;
+    let mut cursor_in_any_viewport = false;
+
+    // Cancel active geometry tool on Escape.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        viewer.active_geometry_tool = GeometryTool::None;
+    }
+
+    const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
+
+    for vp_idx in 0..3usize {
+        if !vp_visible[vp_idx] {
+            continue;
+        }
+        let rect = vp_rects[vp_idx];
+        let plane = viewer.viewports[vp_idx].plane;
+        let tex_id = viewer.viewports[vp_idx].tex.as_ref().map(|t| t.id());
+
+        // ── Render ───────────────────────────────────────────────────────────
+        let painter = ui.painter().with_clip_rect(rect);
+
+        let plane_transform =
+            cells::draw_viewport_image(&painter, rect, tex_id, vol_dims, spacing, plane, viewer);
+
+        // RT structures (contours) projected onto the current plane.
+        let hover_result = cells::draw_structure_hover_overlay(
+            &painter,
+            viewer,
+            plane,
+            vol_dims,
+            spacing,
+            plane_transform,
+        );
+        if let Some(d) = hover_result {
+            next_hover = d;
+            cursor_in_any_viewport = true;
+        }
+
+        // Crosshair — always at viewport centre. Arms stop short of each edge
+        // to leave room for the anatomical-orientation labels.
+        cells::draw_crosshair(&painter, rect);
+
+        // Viewport label + patient-orientation labels (R/L/A/P/S/I).
+        cells::draw_viewport_labels(&painter, rect, LABELS[vp_idx], viewer.iop(), plane);
+
+        // Border.
+        cells::draw_viewport_border(&painter, rect);
+
+        // ── Input: scroll (slice navigation — skip when Ctrl is held) ─────────
+        input::handle_slice_scroll(ui, viewer, rect, plane, vol_dims, &mut dirty);
+
+        // ── Marker dots ────────────────────────────────────────────────────────
+        cells::draw_markers(&painter, viewer, plane, spacing, plane_transform);
+
+        // ── Geometry items (distance, angle) and rubber-band preview ──────────
+        // Populated during rendering so drag-start can reuse it without a
+        // second hit-test against a stale pointer position.
+        if let Some(transform) = plane_transform {
+            let hover_endpoint =
+                cells::draw_geometry_overlay(&painter, ui, rect, viewer, plane, transform);
+            input::handle_geometry_drag_claim(ui, viewer, rect, hover_endpoint);
+        }
+
+        // ── Input: drag ────────────────────────────────────────────────────────
+        let response = ui.interact(rect, ui.id().with(vp_idx), Sense::click_and_drag());
+
+        // Maximize/restore button — added AFTER ui.interact so the button
+        // is the topmost interactive widget at its rect and receives the click.
+        cells::draw_maximize_button(ui, rect, plane, viewer);
+
+        // Eye button — only on the Axial (native-plane) viewport.
+        cells::draw_eye_button(ui, rect, vp_idx, viewer);
+
+        // ── Left-drag: endpoint move OR pan ───────────────────────────────────
+        input::handle_left_drag(
+            ui,
+            &response,
+            viewer,
+            rect,
+            plane,
+            vol_dims,
+            spacing,
+            plane_transform,
+            &mut dirty,
+        );
+
+        // ── Right-drag: windowing ──────────────────────────────────────────────
+        input::handle_right_drag(&response, viewer, &mut dirty);
+
+        // ── Double-click: place point marker (only when no geometry tool active) ─
+        input::handle_double_click_marker(
+            &response,
+            viewer,
+            plane,
+            vol_dims,
+            spacing,
+            plane_transform,
+        );
+
+        // ── Single-click: advance active geometry tool ─────────────────────────
+        input::handle_single_click_geometry(
+            &response,
+            viewer,
+            plane,
+            vol_dims,
+            spacing,
+            plane_transform,
+        );
+    }
+
+    (dirty, next_hover, cursor_in_any_viewport)
+}

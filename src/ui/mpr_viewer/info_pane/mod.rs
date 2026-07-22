@@ -91,7 +91,9 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::DoseWash,
         label: "Dose",
         category: PaneCategory::Meta,
-        is_visible: |viewer| !viewer.overlays.is_empty(),
+        // Visible with a dose overlay, or whenever the bundle offers a dose
+        // selection (covers dose-only tabs and the not-yet-decided state).
+        is_visible: |viewer| !viewer.overlays.is_empty() || viewer.rt_dose_selection.is_some(),
         render: render_dose_wash,
     },
     InfoPanePlugin {
@@ -371,7 +373,9 @@ fn show_meta_info_section(
         .id_salt(("meta_pane_content", meta_plugin.label))
         .max_height(240.0)
         .show(ui, |ui| match meta_kind {
-            InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, dirty),
+            InfoPaneKind::RoiTable => {
+                render_roi_table_compact(viewer, ui, vol_dims, spacing, dirty)
+            }
             InfoPaneKind::Markers => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
             _ => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
         });

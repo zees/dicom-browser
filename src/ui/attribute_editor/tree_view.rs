@@ -58,6 +58,8 @@ impl AttributeEditorDialog {
                 ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
             }
 
+            let tc = crate::ui::text_colors::resolved();
+
             let scroll_width = ui.available_width();
             let scroll_height = max_height;
             let mut scroll_area = egui::ScrollArea::both()
@@ -120,7 +122,7 @@ impl AttributeEditorDialog {
                             let _is_selected = self.selected_tag == Some(tag)
                                 && !matches!(
                                     node.value,
-                                    NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                    NodeValue::SequenceItem { .. } | NodeValue::Embedded { .. }
                                 );
                             let indent = *depth as f32 * 16.0;
 
@@ -129,9 +131,9 @@ impl AttributeEditorDialog {
                                 let row_id = egui::Id::new("attr_row_dbl").with(row_idx);
                                 row.set_selected(_is_selected);
 
-                                let tag_str = if matches!(node.value, NodeValue::Xml { .. }) {
-                                    // XML nodes have no DICOM tag; the Keyword and
-                                    // Value columns carry the XML key/value.
+                                let tag_str = if matches!(node.value, NodeValue::Embedded { .. }) {
+                                    // Embedded-document nodes have no DICOM tag; the
+                                    // Keyword and Value columns carry the key/value.
                                     String::new()
                                 } else {
                                     format!("({:04X},{:04X})", tag.group(), tag.element())
@@ -151,7 +153,7 @@ impl AttributeEditorDialog {
                                         format!("Item {}", index + 1)
                                     }
                                     NodeValue::Other { .. } => "—".to_owned(),
-                                    NodeValue::Xml { .. } => "—".to_owned(),
+                                    NodeValue::Embedded { .. } => "—".to_owned(),
                                 };
                                 let vr_str = match &node.value {
                                     NodeValue::Primitive { vr, .. } => vr.clone(),
@@ -159,7 +161,9 @@ impl AttributeEditorDialog {
                                         "SQ".to_owned()
                                     }
                                     NodeValue::Other { vr } => vr.clone(),
-                                    NodeValue::Xml { .. } => "XML".to_owned(),
+                                    NodeValue::Embedded { format, .. } => {
+                                        format.label().to_owned()
+                                    }
                                 };
                                 let val_str = match &node.value {
                                     NodeValue::Primitive {
@@ -186,9 +190,16 @@ impl AttributeEditorDialog {
                                     }
                                     NodeValue::SequenceItem { .. } => String::new(),
                                     NodeValue::Other { .. } => "<binary>".to_owned(),
-                                    NodeValue::Xml { value, .. } => {
+                                    NodeValue::Embedded { value, .. } => {
                                         truncate_preview(value, VALUE_PREVIEW_MAX_CHARS)
                                     }
+                                };
+
+                                let val_color = match &node.value {
+                                    NodeValue::Primitive { vr, .. } | NodeValue::Other { vr } => {
+                                        tc.for_vr(vr)
+                                    }
+                                    _ => None,
                                 };
 
                                 let row_coord = row_idx + 1;
@@ -204,7 +215,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Embedded { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -249,7 +260,7 @@ impl AttributeEditorDialog {
                                         } else {
                                             ui.add_space(18.0);
                                         }
-                                        highlighted_label(ui, &tag_str, &search_query, sel);
+                                        highlighted_label(ui, &tag_str, &search_query, sel, None);
                                     });
                                 });
 
@@ -264,7 +275,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Embedded { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -298,7 +309,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &node.keyword, &search_query, sel);
+                                    highlighted_label(ui, &node.keyword, &search_query, sel, None);
                                 });
 
                                 // VM column
@@ -312,7 +323,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Embedded { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -346,7 +357,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vm_str, &search_query, sel);
+                                    highlighted_label(ui, &vm_str, &search_query, sel, None);
                                 });
 
                                 // VR column
@@ -360,7 +371,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Embedded { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -394,7 +405,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vr_str, &search_query, sel);
+                                    highlighted_label(ui, &vr_str, &search_query, sel, None);
                                 });
 
                                 // Value column
@@ -408,7 +419,7 @@ impl AttributeEditorDialog {
                                     if resp.clicked()
                                         && !matches!(
                                             node.value,
-                                            NodeValue::SequenceItem { .. } | NodeValue::Xml { .. }
+                                            NodeValue::SequenceItem { .. } | NodeValue::Embedded { .. }
                                         )
                                     {
                                         select_and_edit = Some(row_idx);
@@ -442,7 +453,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &val_str, &search_query, sel);
+                                    highlighted_label(ui, &val_str, &search_query, sel, val_color);
                                 });
 
                                 if row_double_clicked {

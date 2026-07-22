@@ -149,6 +149,23 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                     ui.end_row();
                 }
             }
+
+            // Which RT Dose(s) are on screen — always visible when the bundle
+            // offers a choice, badged when a sum is displayed.
+            if let Some(sel) = &viewer.rt_dose_selection {
+                ui.label(RichText::new("Dose").color(dim).small());
+                let n_shown = sel.shown.iter().filter(|&&s| s).count();
+                let color = if n_shown > 1 {
+                    egui::Color32::from_rgb(230, 160, 30)
+                } else {
+                    TEXT_PRIMARY
+                };
+                let resp = ui.label(RichText::new(sel.shown_summary()).small().color(color));
+                if n_shown > 1 {
+                    resp.on_hover_text(sel.shown_labels().join("\n"));
+                }
+                ui.end_row();
+            }
         });
 }
 
