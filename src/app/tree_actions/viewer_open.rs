@@ -1,0 +1,399 @@
+use std::sync::Arc;
+
+use crate::backend;
+use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
+
+use super::super::DicomBrowserApp;
+use super::super::kos_worker::load_kos_into_mpr;
+use super::super::rtstruct_worker::load_rtstruct_into_mpr;
+use super::super::seg_worker::load_seg_into_mpr;
+use super::super::types::{TabContent, ViewerTab};
+
+/// Bundle the four patient-demographic fields from a `Patient` into the
+/// `PatientInfo` the MPR viewer expects. Used at every MPR tab construction
+/// site so we don't have to repeat four `clone()` lines.
+pub(super) fn patient_info_of(p: &backend::Patient) -> PatientInfo {
+    PatientInfo {
+        name: p.patient_name.clone(),
+        id: p.patient_id.clone(),
+        birth_date: p.birth_date.clone(),
+        sex: p.sex.clone(),
+    }
+}
+
+impl DicomBrowserApp {
+    /// Open (or focus) an RTSTRUCT MPR viewer tab, spawn the loading thread,
+    /// and return the tab index so callers can attach additional overlays.
+    pub(super) fn open_rtstruct_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) -> usize {
+        let tab_series_uid = format!("RTSTRUCT:{sop_uid}");
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let viewer = MprViewer::new(patient_info_of(patient));
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "RTSTRUCT".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer: Box::new(viewer),
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            load_rtstruct_into_mpr(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+
+        tab_idx
+    }
+
+    /// Open (or focus) a Segmentation (SEG) MPR viewer tab: opens the resolved
+    /// source images as the background volume and overlays all segments from
+    /// every SEG instance in the series as 3D objects.
+    pub(super) fn open_seg_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+    ) -> usize {
+        let tab_series_uid = format!("SEG:{series_uid}");
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let viewer = MprViewer::new(patient_info_of(patient));
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "SEG".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer: Box::new(viewer),
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            load_seg_into_mpr(backend, study_uid, series_uid, tab_idx, tx, ctx);
+        });
+
+        tab_idx
+    }
+
+    /// Open (or focus) a Key Object Selection (KO) MPR viewer tab: resolves the
+    /// KOS references and composites the referenced images (background volume),
+    /// SEG segments, RTSTRUCT contours, and RTDOSE overlays into a single tab.
+    pub(super) fn open_kos_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) -> usize {
+        let tab_series_uid = format!("KOS:{sop_uid}");
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let viewer = MprViewer::new(patient_info_of(patient));
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "KOS".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer: Box::new(viewer),
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        let reference_backend = self.browser_tabs[self.active_browser]
+            .reference_backend
+            .as_ref()
+            .map(Arc::clone);
+        std::thread::spawn(move || {
+            load_kos_into_mpr(
+                backend,
+                reference_backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+
+        tab_idx
+    }
+
+    /// Open an RTDOSE-only MPR viewer tab (no RTSTRUCT in bundle). The caller
+    /// spawns the dose load (`load_dose_selection`); `loading` is false when
+    /// nothing is loaded yet because the dose choice is ambiguous.
+    pub(super) fn open_dose_viewer(&mut self, pi: usize, sop_uid: String, loading: bool) -> usize {
+        let tab_series_uid = format!("RTDOSE:{sop_uid}");
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let viewer = MprViewer::new(patient_info_of(patient));
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "RTDOSE".to_owned(),
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer: Box::new(viewer),
+                loading,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        tab_idx
+    }
+
+    /// Open (or focus) an in-pane DoseReference Viewer tab for an RT Plan and
+    /// spawn the background parse. Returns the tab index.
+    pub(in crate::app) fn open_dose_ref_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "Dose Ref".to_owned(),
+            content: TabContent::DoseReference {
+                sop_uid: sop_uid.clone(),
+                viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            super::super::rtplan_worker::load_dose_ref_overview(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+
+        tab_idx
+    }
+
+    pub(super) fn spawn_rtplan_load(
+        &self,
+        ui: &egui::Ui,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        tab_idx: usize,
+    ) {
+        let Some(backend) = self.browser_tabs[self.active_browser]
+            .backend
+            .as_ref()
+            .map(Arc::clone)
+        else {
+            return;
+        };
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            super::super::rtplan_worker::load_rtplan_into_mpr(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+    }
+
+    pub(super) fn set_loaded_instances(&mut self, tab_idx: usize, instances: Vec<LoadedInstanceRef>) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.loaded_instances = instances;
+        }
+    }
+
+    /// Derive the plan/date display info from the RT bundle that contains the
+    /// given plan, dose, or struct SOP UID, and store it on the viewer.
+    pub(super) fn set_rt_bundle_display_info(
+        &mut self,
+        tab_idx: usize,
+        plan_sop_uid: Option<&str>,
+        dose_sop_uid: Option<&str>,
+        ss_sop_uid: Option<&str>,
+    ) {
+        let Some(state) = self.rt_bundle_state.as_ref() else {
+            return;
+        };
+
+        let bundle = state.bundles.iter().find(|b| {
+            plan_sop_uid.is_some_and(|u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
+                || dose_sop_uid.is_some_and(|u| b.doses.iter().any(|d| d.sop_uid == u))
+                || ss_sop_uid
+                    .is_some_and(|u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
+        });
+        let Some(bundle) = bundle else {
+            return;
+        };
+
+        let info = if let Some(plan) = &bundle.plan {
+            RtBundleDisplayInfo {
+                label: plan.plan_label.clone(),
+                date: plan.plan_date.clone(),
+                time: plan.plan_time.clone(),
+            }
+        } else if let Some(ss) = &bundle.structure_set {
+            RtBundleDisplayInfo {
+                label: ss.ss_label.clone(),
+                date: ss.ss_date.clone(),
+                time: ss.ss_time.clone(),
+            }
+        } else if let Some(dose) = bundle.doses.first() {
+            RtBundleDisplayInfo {
+                label: dose.dose_comment.clone(),
+                date: String::new(),
+                time: String::new(),
+            }
+        } else {
+            return;
+        };
+
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.rt_bundle_info = Some(info);
+        }
+    }
+}

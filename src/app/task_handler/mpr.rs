@@ -1,0 +1,318 @@
+use crate::model::{ImageVolume, RawFrame};
+use crate::ui::mpr_viewer::LoadedInstanceRef;
+
+use super::super::DicomBrowserApp;
+use super::super::types::{TabContent, TaskResult};
+
+impl DicomBrowserApp {
+    pub(super) fn on_series_viewer_wl(&mut self, tab_idx: usize, wc: f64, ww: f64) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.window_center = wc;
+            viewer.window_width = ww;
+        }
+    }
+
+    pub(super) fn on_series_viewer_total(&mut self, tab_idx: usize, total: usize) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { total_frames, .. } = &mut tab.content
+        {
+            *total_frames = total;
+        }
+    }
+
+    pub(super) fn on_series_viewer_retrieve_progress(
+        &mut self,
+        tab_idx: usize,
+        retrieved: usize,
+        total: usize,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr {
+                retrieved_instances,
+                total_instances,
+                ..
+            } = &mut tab.content
+        {
+            *retrieved_instances = retrieved;
+            *total_instances = total;
+        }
+    }
+
+    pub(super) fn on_series_viewer_frame(
+        &mut self,
+        tab_idx: usize,
+        instance_order: usize,
+        frame_in_instance: usize,
+        frame: RawFrame,
+        sop_uid: String,
+    ) {
+        // Buffer — released in batches below so the progress bar
+        // advances across multiple repaints.
+        self.frame_inbox.push_back((
+            tab_idx,
+            instance_order,
+            frame_in_instance,
+            frame,
+            sop_uid,
+        ));
+    }
+
+    pub(super) fn on_series_viewer_error(&mut self, tab_idx: usize, error: String) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+            if let TabContent::Mpr {
+                viewer, loading, ..
+            } = &mut tab.content
+            {
+                viewer.error = Some(error.clone());
+                *loading = false;
+            }
+            tab.label = "!".to_owned();
+        }
+        self.status = format!("Series viewer error: {error}");
+    }
+
+    pub(super) fn on_series_viewer_done(&mut self, tab_idx: usize) {
+        // Mark as done; finalized in `finalize_completed_mpr_builds` once
+        // `frame_inbox` is empty for this tab so we don't clear loading
+        // prematurely.
+        self.pending_done.insert(tab_idx);
+    }
+
+    pub(super) fn on_series_viewer_spacing(&mut self, tab_idx: usize, spacing_mm: (f32, f32, f32)) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.pending.spacing_mm = Some(spacing_mm);
+        }
+    }
+
+    pub(super) fn on_series_viewer_iop(&mut self, tab_idx: usize, iop: [f32; 6]) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.pending.iop = Some(iop);
+        }
+    }
+
+    pub(super) fn on_series_viewer_modality(&mut self, tab_idx: usize, modality: String) {
+        // Stage the modality so the streaming-build thread can
+        // attach it to the finished ImageVolume. The viewer reads
+        // modality back out of the volume in apply_volume.
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.pending.modality = Some(modality);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_series_viewer_native_ref(
+        &mut self,
+        tab_idx: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        modality: String,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+            && viewer.native_instance_ref.is_none()
+        {
+            viewer.native_instance_ref = Some(LoadedInstanceRef {
+                label: modality.clone(),
+                modality,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            });
+        }
+    }
+
+    pub(super) fn on_mpr_build_progress(&mut self, tab_idx: usize, done: usize, total: usize) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.build_progress = Some((done, total));
+        }
+    }
+
+    pub(super) fn on_mpr_volume_ready(&mut self, tab_idx: usize, volume: ImageVolume) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr {
+                viewer, loading, ..
+            } = &mut tab.content
+        {
+            viewer.apply_volume(volume);
+            *loading = false;
+            self.status = "MPR volume ready".to_owned();
+        }
+    }
+
+    pub(super) fn on_mpr_slice_sop_uids(&mut self, tab_idx: usize, sop_uids: Vec<String>) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.slice_sop_uids = sop_uids;
+        }
+    }
+
+    /// Release a small batch of frames per repaint. Keeps the progress bar
+    /// visibly advancing across multiple repaints instead of stalling until
+    /// every buffered frame for a tab is available at once.
+    ///
+    /// Must run (via `process_background_results`) after `drain_task_results`
+    /// and before `finalize_completed_mpr_builds` — see the ordering note on
+    /// `process_background_results`.
+    pub(super) fn release_pending_frames(&mut self) {
+        const MAX_FRAMES_PER_REPAINT: usize = 4;
+        for _ in 0..MAX_FRAMES_PER_REPAINT {
+            let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) =
+                self.frame_inbox.pop_front()
+            else {
+                break;
+            };
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                && let TabContent::Mpr { viewer, .. } = &mut tab.content
+            {
+                viewer.add_frame_with_order(frame, instance_order, frame_in_instance, sop_uid);
+            }
+        }
+    }
+
+    /// Finalize tabs whose `SeriesViewerDone` arrived (see `on_series_viewer_done`)
+    /// and whose `frame_inbox` is now fully drained for that tab. Spawns the
+    /// volume-build thread, which sends `MprVolumeReady` (see
+    /// `on_mpr_volume_ready`) and `MprSliceSopUids` (see
+    /// `on_mpr_slice_sop_uids`) back through the same channel once done.
+    ///
+    /// Must run (via `process_background_results`) after `release_pending_frames`
+    /// — finalizing before the inbox is drained would rebuild the volume from an
+    /// incomplete frame set. Note `MprVolumeReady` has three OTHER producers
+    /// besides this one: `seg_worker.rs`, `dose_worker.rs`, and `kos_worker.rs`
+    /// send it directly for in-memory volumes that never go through
+    /// `SeriesViewerDone`/`frame_inbox` at all (see CLAUDE.md's worker-completion
+    /// contract — those paths must NOT also send `SeriesViewerDone`). Don't
+    /// "simplify" this by assuming this thread is the only sender.
+    pub(super) fn finalize_completed_mpr_builds(&mut self, ui: &mut egui::Ui) {
+        let finalized: Vec<usize> = self
+            .pending_done
+            .iter()
+            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _, _)| *i != idx))
+            .copied()
+            .collect();
+        for tab_idx in finalized {
+            self.pending_done.remove(&tab_idx);
+            if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                && let TabContent::Mpr {
+                    loading, viewer, ..
+                } = &mut tab.content
+            {
+                // Hand off the heavy build to a background thread so
+                // the UI stays responsive (the spinner keeps animating).
+                let (frames, order, spacing_mm, iop, modality, sop_uids) =
+                    viewer.prepare_for_build();
+                let tx = self.task_tx.clone();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    // Compute slice normal from IOP via cross product of
+                    // the row and column direction cosines.  Falls back
+                    // to (0,0,1) when IOP is absent.
+                    let normal: [f32; 3] = if let Some(o) = iop {
+                        let r = [o[0], o[1], o[2]];
+                        let c = [o[3], o[4], o[5]];
+                        [
+                            r[1] * c[2] - r[2] * c[1],
+                            r[2] * c[0] - r[0] * c[2],
+                            r[0] * c[1] - r[1] * c[0],
+                        ]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+
+                    // Sort by IPP · normal (ascending = inferior → superior).
+                    // Falls back to (instance_order, frame_in_instance) when
+                    // IPP is missing.  Carry sop_uids through the sort so
+                    // the final Vec aligns with volume Z indices.
+                    let mut combined: Vec<_> =
+                        frames.into_iter().zip(order).zip(sop_uids).collect();
+                    combined.sort_by(|((fa, oa), _), ((fb, ob), _)| {
+                        use crate::model::RawFrame;
+                        let ta = match fa {
+                            RawFrame::Gray {
+                                image_position: Some(p),
+                                ..
+                            } => Some(p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2]),
+                            _ => None,
+                        };
+                        let tb = match fb {
+                            RawFrame::Gray {
+                                image_position: Some(p),
+                                ..
+                            } => Some(p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2]),
+                            _ => None,
+                        };
+                        match (ta, tb) {
+                            (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or_else(|| oa.cmp(ob)),
+                            _ => oa.cmp(ob),
+                        }
+                    });
+                    let sorted_sop_uids: Vec<String> =
+                        combined.iter().map(|(_, s)| s.clone()).collect();
+                    let sorted: Vec<_> = combined.into_iter().map(|((f, _), _)| f).collect();
+                    let total = sorted.len();
+                    // Extract origin IPP from the first spatially-sorted frame so the
+                    // primary volume's patient-coordinate math works for the REG overlay.
+                    let origin = sorted.first().and_then(|f| {
+                        if let crate::model::RawFrame::Gray {
+                            image_position: Some(p),
+                            ..
+                        } = f
+                        {
+                            Some(*p)
+                        } else {
+                            None
+                        }
+                    });
+                    // Report progress at most ~50 times to avoid flooding the channel.
+                    // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
+                    let step = (total / 50).max(1);
+                    let tx_prog = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
+                    let ctx_prog = ctx.clone();
+                    let volume = crate::model::ImageVolume::build(
+                        &sorted,
+                        spacing_mm,
+                        origin,
+                        iop,
+                        modality,
+                        move |done| {
+                            if done % step == 0 || done == total {
+                                if let Ok(guard) = tx_prog.lock() {
+                                    let _ = guard.send(TaskResult::MprBuildProgress {
+                                        tab_idx,
+                                        done,
+                                        total,
+                                    });
+                                }
+                                ctx_prog.request_repaint();
+                            }
+                        },
+                    );
+                    if let Some(volume) = volume {
+                        let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                        let _ = tx.send(TaskResult::MprSliceSopUids {
+                            tab_idx,
+                            sop_uids: sorted_sop_uids,
+                        });
+                        ctx.request_repaint();
+                    }
+                });
+                *loading = true; // stays loading until MprVolumeReady arrives
+                self.status = "Building MPR volume…".to_owned();
+            }
+        }
+    }
+}

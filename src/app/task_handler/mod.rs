@@ -1,0 +1,302 @@
+use super::DicomBrowserApp;
+use super::types::{BrowseHint, TaskResult};
+
+mod browser;
+mod misc;
+mod mpr;
+mod rt;
+
+impl DicomBrowserApp {
+    /// Drain the background task channel, release buffered frames, and finalize
+    /// completed series/MPR tabs.  Call once per frame at the start of `ui()`.
+    ///
+    /// The three phases below run in this exact order every call, and that
+    /// order is load-bearing (see CLAUDE.md's `SeriesViewerDone`/
+    /// `MprVolumeReady` worker-completion-contract note): `drain_task_results`
+    /// only *marks* a tab done (`pending_done.insert`) when `SeriesViewerDone`
+    /// arrives, buffering frames into `frame_inbox` as they stream in;
+    /// `release_pending_frames` drains a bounded batch of that buffer per
+    /// call; only once a "done" tab's inbox is fully empty does
+    /// `finalize_completed_mpr_builds` spawn the volume-build thread. Do not
+    /// reorder these calls, and do not move the drain/release/finalize split
+    /// point without re-verifying this ordering still holds.
+    pub(super) fn process_background_results(&mut self, ui: &mut egui::Ui) {
+        // ── Top-level query time-out watchdog ─────────────────────────────────
+        // Cancel top-level queries (in any browser tab) that have run past their
+        // deadline and show the "search for a specific patient" hint. The backend
+        // also self-aborts at roughly the same instant; bumping the generation
+        // discards its result.
+        let now = std::time::Instant::now();
+        let mut any_loading = false;
+        let mut any_timed_out = false;
+        let query_timeout_secs = self.query_timeout_secs;
+        for tab in &mut self.browser_tabs {
+            if tab.loading_patients
+                && let Some(deadline) = tab.query_deadline
+                && now >= deadline
+            {
+                if let Some(cancel) = tab.query_cancel.take() {
+                    cancel.cancel();
+                }
+                tab.loading_patients = false;
+                tab.patients_load_progress = None;
+                tab.query_deadline = None;
+                tab.query_generation += 1;
+                tab.browse_hint = BrowseHint::TimedOut(query_timeout_secs);
+                any_timed_out = true;
+            }
+            any_loading |= tab.loading_patients;
+        }
+        if any_timed_out {
+            self.status = format!(
+                "Query timed out after {query_timeout_secs}s — search for a specific patient name or ID"
+            );
+        }
+        // While a query or availability probe is in flight, keep frames coming so
+        // the deadline is checked and results are drained even when the tree
+        // spinner is not on screen (e.g. the browser panel is hidden).
+        if any_loading {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+
+        self.drain_task_results(ui);
+        self.release_pending_frames();
+        self.finalize_completed_mpr_builds(ui);
+
+        if !self.frame_inbox.is_empty() || !self.pending_done.is_empty() {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Drain up to `MAX_TASK_RESULTS_PER_FRAME` messages from `task_rx`,
+    /// strictly in arrival order via `try_recv()`, dispatching each to its
+    /// family handler in `task_handler::{browser,mpr,rt,misc}`.
+    fn drain_task_results(&mut self, ui: &mut egui::Ui) {
+        const MAX_TASK_RESULTS_PER_FRAME: usize = 32;
+        let mut processed = 0usize;
+        for _ in 0..MAX_TASK_RESULTS_PER_FRAME {
+            let result = match self.task_rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            processed += 1;
+            match result {
+                TaskResult::ExternalOpenPaths { paths, focus } => {
+                    self.on_external_open_paths(paths, focus, ui)
+                }
+                TaskResult::PatientsLoadProgress {
+                    browser_id,
+                    query_gen,
+                    processed,
+                    total,
+                    parsed,
+                } => self.on_patients_load_progress(browser_id, query_gen, processed, total, parsed),
+                TaskResult::PatientsLoaded {
+                    browser_id,
+                    query_gen,
+                    result,
+                } => self.on_patients_loaded(browser_id, query_gen, result, ui),
+                TaskResult::AvailabilityChecked {
+                    browser_id,
+                    query_gen,
+                    result,
+                } => self.on_availability_checked(browser_id, query_gen, result),
+                TaskResult::SeriesStreamItem {
+                    browser_id,
+                    query_gen,
+                    pi,
+                    si,
+                    series,
+                } => self.on_series_stream_item(browser_id, query_gen, pi, si, series),
+                TaskResult::SeriesStreamDone {
+                    browser_id,
+                    query_gen,
+                    pi,
+                    si,
+                    result,
+                } => self.on_series_stream_done(browser_id, query_gen, pi, si, result, ui),
+                TaskResult::InstancesLoaded {
+                    browser_id,
+                    query_gen,
+                    pi,
+                    si,
+                    ri,
+                    search_gen,
+                    result,
+                } => self.on_instances_loaded(
+                    browser_id, query_gen, pi, si, ri, search_gen, result, ui,
+                ),
+                TaskResult::InstanceFileReady {
+                    tab_idx,
+                    series_desc,
+                    inst_num,
+                    result,
+                } => self.on_instance_file_ready(tab_idx, series_desc, inst_num, result),
+                TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
+                    self.on_series_viewer_wl(tab_idx, wc, ww)
+                }
+                TaskResult::SeriesViewerTotal { tab_idx, total } => {
+                    self.on_series_viewer_total(tab_idx, total)
+                }
+                TaskResult::SeriesViewerRetrieveProgress {
+                    tab_idx,
+                    retrieved,
+                    total,
+                } => self.on_series_viewer_retrieve_progress(tab_idx, retrieved, total),
+                TaskResult::SeriesViewerFrame {
+                    tab_idx,
+                    instance_order,
+                    frame_in_instance,
+                    frame,
+                    sop_uid,
+                } => self.on_series_viewer_frame(
+                    tab_idx,
+                    instance_order,
+                    frame_in_instance,
+                    frame,
+                    sop_uid,
+                ),
+                TaskResult::SeriesViewerError { tab_idx, error } => {
+                    self.on_series_viewer_error(tab_idx, error)
+                }
+                TaskResult::SeriesViewerDone { tab_idx } => self.on_series_viewer_done(tab_idx),
+                TaskResult::SeriesViewerSpacing {
+                    tab_idx,
+                    spacing_mm,
+                } => self.on_series_viewer_spacing(tab_idx, spacing_mm),
+                TaskResult::SeriesViewerIop { tab_idx, iop } => {
+                    self.on_series_viewer_iop(tab_idx, iop)
+                }
+                TaskResult::SeriesViewerModality { tab_idx, modality } => {
+                    self.on_series_viewer_modality(tab_idx, modality)
+                }
+                TaskResult::SeriesViewerNativeRef {
+                    tab_idx,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    modality,
+                } => self.on_series_viewer_native_ref(
+                    tab_idx,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    modality,
+                ),
+                TaskResult::MprBuildProgress {
+                    tab_idx,
+                    done,
+                    total,
+                } => self.on_mpr_build_progress(tab_idx, done, total),
+                TaskResult::MprVolumeReady { tab_idx, volume } => {
+                    self.on_mpr_volume_ready(tab_idx, volume)
+                }
+                TaskResult::MprSliceSopUids { tab_idx, sop_uids } => {
+                    self.on_mpr_slice_sop_uids(tab_idx, sop_uids)
+                }
+                TaskResult::Structures3DReady {
+                    tab_idx,
+                    structures,
+                    label,
+                } => self.on_structures3d_ready(tab_idx, structures, label),
+                TaskResult::DoseOverlayReady {
+                    tab_idx,
+                    overlay,
+                    dose_comment,
+                } => self.on_dose_overlay_ready(tab_idx, overlay, dose_comment),
+                TaskResult::DoseSelectionReady {
+                    tab_idx,
+                    overlay,
+                    decoded,
+                    shown_indices,
+                    label,
+                } => self.on_dose_selection_ready(tab_idx, overlay, decoded, shown_indices, label),
+                TaskResult::RtTabLabel { tab_idx, label } => self.on_rt_tab_label(tab_idx, label),
+                TaskResult::RtPlanReady { tab_idx, plan } => self.on_rt_plan_ready(tab_idx, plan),
+                TaskResult::RtPlanForMlcDialog { plan } => self.on_rt_plan_for_mlc_dialog(plan),
+                TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
+                    self.on_dose_ref_overview_ready(tab_idx, overview)
+                }
+                TaskResult::FhirResourceReady { tab_idx, result } => {
+                    self.on_fhir_resource_ready(tab_idx, result)
+                }
+                TaskResult::ReferencesLoaded {
+                    browser_id,
+                    sop_uid,
+                    result,
+                } => self.on_references_loaded(browser_id, sop_uid, result),
+                TaskResult::RegParsed {
+                    tab_idx,
+                    backend,
+                    primary_series_uid,
+                    primary_study_uid,
+                    reg_matrix,
+                    reg_matrix_inv,
+                } => self.on_reg_parsed(
+                    tab_idx,
+                    backend,
+                    primary_series_uid,
+                    primary_study_uid,
+                    reg_matrix,
+                    reg_matrix_inv,
+                    ui,
+                ),
+                TaskResult::RegSecondaryVolumeReady {
+                    tab_idx,
+                    volume,
+                    iop,
+                    reg_matrix,
+                    reg_matrix_inv,
+                    wc,
+                    ww,
+                } => self.on_reg_secondary_volume_ready(
+                    tab_idx,
+                    volume,
+                    iop,
+                    reg_matrix,
+                    reg_matrix_inv,
+                    wc,
+                    ww,
+                ),
+                TaskResult::BaseImageSetsReady { tab_idx, sets } => {
+                    self.on_base_image_sets_ready(tab_idx, sets)
+                }
+                TaskResult::RegViewerError { tab_idx, error } => {
+                    self.on_reg_viewer_error(tab_idx, error)
+                }
+                TaskResult::RegViewerStatus { tab_idx, message } => {
+                    self.on_reg_viewer_status(tab_idx, message)
+                }
+                TaskResult::DiffViewerReady {
+                    tab_idx,
+                    result: boxed_result,
+                } => self.on_diff_viewer_ready(tab_idx, boxed_result),
+                TaskResult::RtBundlesPhase1 { bundles } => self.on_rt_bundles_phase1(bundles),
+                TaskResult::RtBundlesPhase2 { bundles } => self.on_rt_bundles_phase2(bundles),
+                TaskResult::RtBundlesError { message } => self.on_rt_bundles_error(message),
+                TaskResult::ZipExtracted {
+                    temp_guard,
+                    zip_name,
+                } => self.on_zip_extracted(temp_guard, zip_name),
+                TaskResult::ZipExtractFailed { error } => self.on_zip_extract_failed(error),
+                TaskResult::DeleteSetReady { tab_idx, targets } => {
+                    self.on_delete_set_ready(tab_idx, targets)
+                }
+                TaskResult::DeleteDone {
+                    browser_id,
+                    deleted,
+                    failed,
+                } => self.on_delete_done(browser_id, deleted, failed),
+            }
+        }
+        // Avoid rendering all streamed updates in one frame when producers are
+        // faster than UI paint; keep draining in chunks across repaints.
+        if processed == MAX_TASK_RESULTS_PER_FRAME {
+            ui.ctx().request_repaint();
+        }
+    }
+}

@@ -1,0 +1,286 @@
+use std::sync::Arc;
+
+use dicom_object::DefaultDicomObject;
+
+use crate::model::{
+    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RtBundle, RtBundlePhase,
+    RtPlan, Structure3D,
+};
+use crate::ui::diff_viewer::DicomDiffViewer;
+use crate::ui::mpr_viewer::BaseImageSet;
+
+use super::super::DicomBrowserApp;
+use super::super::types::{BaseImageSetMsg, TabContent};
+
+impl DicomBrowserApp {
+    pub(super) fn on_structures3d_ready(
+        &mut self,
+        tab_idx: usize,
+        structures: Vec<Structure3D>,
+        label: String,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            if !label.is_empty() {
+                tab.label = label;
+            }
+            viewer.set_structures(structures);
+        }
+    }
+
+    // `overlay` is boxed because that's how `TaskResult::DoseOverlayReady`
+    // declares the field (dose_worker.rs constructs it that way); nothing to
+    // gain by unboxing just at this call site.
+    #[allow(clippy::boxed_local)]
+    pub(super) fn on_dose_overlay_ready(
+        &mut self,
+        tab_idx: usize,
+        overlay: Box<OverlayLayer>,
+        dose_comment: String,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            if !dose_comment.is_empty() {
+                tab.label = dose_comment;
+            }
+            viewer.push_overlay(*overlay);
+        }
+        self.status = "Dose overlay ready".to_owned();
+    }
+
+    pub(super) fn on_dose_selection_ready(
+        &mut self,
+        tab_idx: usize,
+        overlay: Option<Box<OverlayLayer>>,
+        decoded: Vec<(String, DecodedDose)>,
+        shown_indices: Vec<usize>,
+        label: String,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            for (sop_uid, grid) in decoded {
+                viewer.dose_grid_cache.insert(sop_uid, grid);
+            }
+            // Overlay mode replaces the dose wash in place; primary
+            // mode delivered the volume via `MprVolumeReady`.
+            if let Some(overlay) = overlay {
+                viewer.set_dose_overlay(*overlay);
+            }
+            if let Some(sel) = viewer.rt_dose_selection.as_mut() {
+                for (i, flag) in sel.shown.iter_mut().enumerate() {
+                    *flag = shown_indices.contains(&i);
+                }
+                sel.staged = sel.shown.clone();
+                sel.loading = false;
+            }
+            if !label.is_empty() {
+                tab.label = label;
+            }
+        }
+        self.status = "Dose selection applied".to_owned();
+    }
+
+    pub(super) fn on_rt_tab_label(&mut self, tab_idx: usize, label: String) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && !label.is_empty()
+        {
+            tab.label = label;
+        }
+    }
+
+    pub(super) fn on_rt_plan_ready(&mut self, tab_idx: usize, plan: RtPlan) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            tab.label = plan.label.clone();
+            viewer.set_rt_plan(plan);
+        }
+        self.status = "RT plan ready".to_owned();
+    }
+
+    pub(super) fn on_rt_plan_for_mlc_dialog(&mut self, plan: RtPlan) {
+        self.mlc_viewer_dialog = Some(crate::ui::mlc_view::MlcViewerDialog::new(plan));
+        self.status = "MLC viewer ready".to_owned();
+    }
+
+    pub(super) fn on_dose_ref_overview_ready(
+        &mut self,
+        tab_idx: usize,
+        overview: DoseReferenceOverview,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::DoseReference {
+                viewer, loading, ..
+            } = &mut tab.content
+        {
+            if !overview.plan_label.is_empty() {
+                tab.label = overview.plan_label.clone();
+            }
+            viewer.overview = Some(overview);
+            *loading = false;
+        }
+        self.status = "Dose references ready".to_owned();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_reg_parsed(
+        &mut self,
+        tab_idx: usize,
+        backend: Arc<dyn crate::backend::DicomBackend>,
+        primary_series_uid: String,
+        primary_study_uid: String,
+        reg_matrix: [[f32; 4]; 4],
+        reg_matrix_inv: [[f32; 4]; 4],
+        ui: &mut egui::Ui,
+    ) {
+        // Store the matrix in the MPR viewer so it's available when the
+        // secondary volume arrives later.
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.reg_matrix_fwd = Some(reg_matrix);
+            viewer.reg_matrix_inv = Some(reg_matrix_inv);
+        }
+        // Kick off primary series loading through the normal MPR
+        // pipeline, on the backend the REG instance came from.
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            super::super::series_worker::decode_series_frames(
+                backend,
+                primary_study_uid,
+                primary_series_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+        self.status = "REG parsed — loading primary series…".to_owned();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_reg_secondary_volume_ready(
+        &mut self,
+        tab_idx: usize,
+        volume: ImageVolume,
+        iop: [f32; 6],
+        reg_matrix: [[f32; 4]; 4],
+        reg_matrix_inv: [[f32; 4]; 4],
+        wc: f64,
+        ww: f64,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.apply_reg_overlay(volume, iop, reg_matrix, reg_matrix_inv, wc, ww);
+        }
+        self.status = "Registration overlay ready".to_owned();
+    }
+
+    pub(super) fn on_base_image_sets_ready(&mut self, tab_idx: usize, sets: Vec<BaseImageSetMsg>) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            let sets: Vec<BaseImageSet> = sets
+                .into_iter()
+                .map(|m| BaseImageSet {
+                    label: m.label,
+                    volume: Arc::new(m.volume),
+                    iop: m.iop,
+                    to_ref_inv: m.to_ref_inv,
+                    wc: m.wc,
+                    ww: m.ww,
+                    placeable: m.placeable,
+                })
+                .collect();
+            viewer.set_alt_base_sets(sets);
+        }
+    }
+
+    pub(super) fn on_reg_viewer_error(&mut self, tab_idx: usize, error: String) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+            if let TabContent::Mpr {
+                viewer, loading, ..
+            } = &mut tab.content
+            {
+                viewer.error = Some(error.clone());
+                *loading = false;
+            }
+            tab.label = "!".to_owned();
+        }
+        self.status = format!("Registration error: {error}");
+    }
+
+    pub(super) fn on_reg_viewer_status(&mut self, tab_idx: usize, message: String) {
+        self.status = message;
+        let _ = tab_idx;
+    }
+
+    pub(super) fn on_diff_viewer_ready(
+        &mut self,
+        tab_idx: usize,
+        boxed_result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
+    ) {
+        let result = *boxed_result;
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Diff {
+                viewer,
+                loading,
+                error,
+                ..
+            } = &mut tab.content
+        {
+            match result {
+                Ok((ll, lo, rl, ro)) => match DicomDiffViewer::from_objects(ll, lo, rl, ro) {
+                    Ok(diff) => {
+                        *viewer = Some(diff);
+                        *loading = false;
+                        *error = None;
+                        tab.label = "DIFF".to_owned();
+                        self.status = "DICOM diff loaded".to_owned();
+                    }
+                    Err(e) => {
+                        *viewer = None;
+                        *loading = false;
+                        *error = Some(e.clone());
+                        tab.label = "!".to_owned();
+                        self.status = format!("Could not build diff: {e}");
+                    }
+                },
+                Err(e) => {
+                    *viewer = None;
+                    *loading = false;
+                    *error = Some(e.clone());
+                    tab.label = "!".to_owned();
+                    self.status = format!("Diff load failed: {e}");
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_rt_bundles_phase1(&mut self, bundles: Vec<RtBundle>) {
+        if let Some(state) = self.rt_bundle_state.as_mut() {
+            state.bundles = bundles;
+            state.phase = RtBundlePhase::Phase2InProgress;
+        }
+    }
+
+    pub(super) fn on_rt_bundles_phase2(&mut self, bundles: Vec<RtBundle>) {
+        if let Some(state) = self.rt_bundle_state.as_mut() {
+            let count = bundles.len();
+            state.bundles = bundles;
+            state.phase = RtBundlePhase::Complete;
+            self.status = format!("RT data loaded: {count} bundle(s)");
+        }
+    }
+
+    pub(super) fn on_rt_bundles_error(&mut self, message: String) {
+        if let Some(state) = self.rt_bundle_state.as_mut() {
+            state.phase = RtBundlePhase::Error(message.clone());
+        }
+        self.status = format!("RT data error: {message}");
+    }
+}
