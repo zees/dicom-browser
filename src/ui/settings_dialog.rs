@@ -249,7 +249,10 @@ impl SettingsDialog {
                 }
             });
 
-        self.open = open;
+        // `open` only reflects egui's built-in titlebar close button; `self.open`
+        // may already have been cleared by the Apply/Close buttons above, so
+        // combine rather than overwrite.
+        self.open = open && self.open;
         applied
     }
 
