@@ -58,6 +58,8 @@ impl AttributeEditorDialog {
                 ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
             }
 
+            let tc = crate::ui::text_colors::resolved();
+
             let scroll_width = ui.available_width();
             let scroll_height = max_height;
             let mut scroll_area = egui::ScrollArea::both()
@@ -193,6 +195,13 @@ impl AttributeEditorDialog {
                                     }
                                 };
 
+                                let val_color = match &node.value {
+                                    NodeValue::Primitive { vr, .. } | NodeValue::Other { vr } => {
+                                        tc.for_vr(vr)
+                                    }
+                                    _ => None,
+                                };
+
                                 let row_coord = row_idx + 1;
 
                                 // Tag column
@@ -251,7 +260,7 @@ impl AttributeEditorDialog {
                                         } else {
                                             ui.add_space(18.0);
                                         }
-                                        highlighted_label(ui, &tag_str, &search_query, sel);
+                                        highlighted_label(ui, &tag_str, &search_query, sel, None);
                                     });
                                 });
 
@@ -300,7 +309,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &node.keyword, &search_query, sel);
+                                    highlighted_label(ui, &node.keyword, &search_query, sel, None);
                                 });
 
                                 // VM column
@@ -348,7 +357,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vm_str, &search_query, sel);
+                                    highlighted_label(ui, &vm_str, &search_query, sel, None);
                                 });
 
                                 // VR column
@@ -396,7 +405,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vr_str, &search_query, sel);
+                                    highlighted_label(ui, &vr_str, &search_query, sel, None);
                                 });
 
                                 // Value column
@@ -444,7 +453,7 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &val_str, &search_query, sel);
+                                    highlighted_label(ui, &val_str, &search_query, sel, val_color);
                                 });
 
                                 if row_double_clicked {

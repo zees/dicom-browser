@@ -249,14 +249,24 @@ pub(super) const SELECTED_TEXT_COLOR: Color32 = Color32::from_rgb(20, 20, 20);
 
 /// Render a small monospace label, highlighting case-insensitive occurrences of `query` in `text`.
 /// When `selected` is set the text is drawn dark so it stays readable on top of
-/// the selection highlight.
-pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, selected: bool) {
+/// the selection highlight (this still wins over `color`). Otherwise, when
+/// `color` is `Some`, it is used instead of the theme text colour — used for
+/// per-VR value colouring; other call sites pass `None`.
+pub(super) fn highlighted_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    query: &str,
+    selected: bool,
+    color: Option<Color32>,
+) {
     let lower = text.to_lowercase();
     let can_highlight = !query.is_empty() && lower.len() == text.len() && lower.contains(query);
     if !can_highlight {
         let mut rt = RichText::new(text).small().monospace();
         if selected {
             rt = rt.color(SELECTED_TEXT_COLOR);
+        } else if let Some(c) = color {
+            rt = rt.color(c);
         }
         ui.label(rt);
         return;
@@ -266,6 +276,8 @@ pub(super) fn highlighted_label(ui: &mut egui::Ui, text: &str, query: &str, sele
     let font_id = egui::TextStyle::Monospace.resolve(style);
     let text_color = if selected {
         SELECTED_TEXT_COLOR
+    } else if let Some(c) = color {
+        c
     } else {
         style.visuals.text_color()
     };

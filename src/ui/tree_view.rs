@@ -386,6 +386,10 @@ pub fn show_tree(
     });
     let mut auto_query_issued = false;
 
+    if let Some(c) = crate::ui::text_colors::resolved().tree_default {
+        ui.style_mut().visuals.override_text_color = Some(c);
+    }
+
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
         .show(ui, |ui| {

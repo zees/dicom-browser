@@ -59,10 +59,92 @@ pub struct AppSettings {
     /// server-reachable host is configured per FHIR connection.
     #[serde(default = "default_webhook_bind_port")]
     pub webhook_bind_port: u16,
+    /// Attribute viewer / tree view text colours.
+    #[serde(default)]
+    pub text_colors: TextColors,
 }
 
 fn default_webhook_bind_port() -> u16 {
     9090
+}
+
+/// A user-editable rule mapping a set of DICOM VRs to a colour, used to
+/// colourize attribute *values* by type. First match wins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VrColorRule {
+    pub description: String,
+    /// VR codes this rule applies to, upper-case, e.g. `["DS", "IS", …]`.
+    pub vrs: Vec<String>,
+    pub color: [u8; 3],
+}
+
+/// Text colour settings for the attribute viewer and the patient/study/series
+/// tree. `None` on either default means "use the egui theme colour".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextColors {
+    #[serde(default)]
+    pub attribute_default: Option<[u8; 3]>,
+    #[serde(default)]
+    pub tree_default: Option<[u8; 3]>,
+    /// Master switch for the per-VR table.
+    #[serde(default)]
+    pub colorize_values: bool,
+    #[serde(default = "default_vr_rules")]
+    pub vr_rules: Vec<VrColorRule>,
+}
+
+impl Default for TextColors {
+    fn default() -> Self {
+        Self {
+            attribute_default: None,
+            tree_default: None,
+            colorize_values: false,
+            vr_rules: default_vr_rules(),
+        }
+    }
+}
+
+/// VS Code Dark+ inspired default palette, keyed by VR category.
+fn default_vr_rules() -> Vec<VrColorRule> {
+    fn vrs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+    vec![
+        VrColorRule {
+            description: "Strings".to_owned(),
+            vrs: vrs(&[
+                "AE", "AS", "CS", "LO", "LT", "SH", "ST", "UC", "UR", "UT",
+            ]),
+            color: [0xCE, 0x91, 0x78],
+        },
+        VrColorRule {
+            description: "Numbers".to_owned(),
+            vrs: vrs(&[
+                "DS", "IS", "FL", "FD", "SL", "SS", "SV", "UL", "US", "UV",
+            ]),
+            color: [0xB5, 0xCE, 0xA8],
+        },
+        VrColorRule {
+            description: "UIDs".to_owned(),
+            vrs: vrs(&["UI"]),
+            color: [0x4E, 0xC9, 0xB0],
+        },
+        VrColorRule {
+            description: "Persons".to_owned(),
+            vrs: vrs(&["PN"]),
+            color: [0xDC, 0xDC, 0xAA],
+        },
+        VrColorRule {
+            description: "Dates & Times".to_owned(),
+            vrs: vrs(&["DA", "DT", "TM"]),
+            color: [0x56, 0x9C, 0xD6],
+        },
+        VrColorRule {
+            description: "Binary Data".to_owned(),
+            vrs: vrs(&["OB", "OD", "OF", "OL", "OV", "OW", "UN"]),
+            color: [0x80, 0x80, 0x80],
+        },
+    ]
 }
 
 fn default_show_bone_surface() -> bool {
@@ -88,6 +170,7 @@ impl Default for AppSettings {
             query_timeout_secs: default_query_timeout_secs(),
             client_id: String::new(),
             webhook_bind_port: default_webhook_bind_port(),
+            text_colors: TextColors::default(),
         }
     }
 }
@@ -124,5 +207,34 @@ impl AppSettings {
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(path, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_colors_round_trips_through_toml() {
+        let mut s = AppSettings::default();
+        s.text_colors.attribute_default = Some([0xD4, 0xD4, 0xD4]);
+        s.text_colors.colorize_values = true;
+
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+
+        assert_eq!(back.text_colors.attribute_default, Some([0xD4, 0xD4, 0xD4]));
+        assert!(back.text_colors.colorize_values);
+        assert_eq!(back.text_colors.vr_rules.len(), s.text_colors.vr_rules.len());
+    }
+
+    #[test]
+    fn settings_without_text_colors_section_still_parses() {
+        let toml_str = "log_level = \"info\"\n";
+        let s: AppSettings = toml::from_str(toml_str).expect("deserialize");
+        assert_eq!(s.text_colors.attribute_default, None);
+        assert_eq!(s.text_colors.tree_default, None);
+        assert!(!s.text_colors.colorize_values);
+        assert_eq!(s.text_colors.vr_rules.len(), 6);
     }
 }
