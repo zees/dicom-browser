@@ -5,10 +5,8 @@ use egui::{Color32, RichText};
 use rfd::FileDialog;
 
 use crate::config::AppSettings;
-use crate::ui::structure_view::{self, QueryAttributesSearch, StructureViewContent};
-
 use super::DicomBrowserApp;
-use super::tabs::{BrowserTabAction, area_title_tab, show_browser_tab_strip, show_instance_tabs};
+use super::tabs::{area_title_tab, show_instance_tabs};
 use super::types::TabContent;
 
 impl eframe::App for DicomBrowserApp {
@@ -315,33 +313,32 @@ impl eframe::App for DicomBrowserApp {
             }
 
             // ----------------------------------------------------------------
-            // Right panels — added furthest-right first.
-            // Viewer is only a side panel when the browser is also
-            // visible; when the browser is off it fills the central panel.
+            // The two main views — Tree View and Viewer — share the window
+            // width across a single splitter. The Viewer is that right panel;
+            // the Tree View fills the central panel to its left. The Structure
+            // View is NOT a top-level panel: it is a pane *inside* the Tree
+            // View (see `show_tree_view_area`).
+            //
+            // Either main view may take at most two-thirds of the window, so
+            // the Viewer is bounded to `[w/3, 2·w/3]`; `MAIN_VIEW_MIN` is a
+            // small absolute floor so neither can be dragged unusably thin on
+            // a narrow window. These bounds depend only on the window width —
+            // never on a measured panel size — so there is no cross-panel
+            // feedback loop.
             // ----------------------------------------------------------------
-            // Every visible area keeps at least its minimum width so that no panel
-            // can be dragged (or a window resize can't squeeze it) wide enough to
-            // completely cover another. `available_width()` shrinks as each right
-            // panel is added, so each cap reserves room for what is still to its left.
-            const MIN_CENTRAL_WIDTH: f32 = 260.0;
-            const VIEWER_MIN_WIDTH: f32 = 400.0;
-            const STRUCTURE_MIN_WIDTH: f32 = 280.0;
+            const MAIN_VIEW_MIN: f32 = 400.0;
 
             if self.show_viewer && self.show_browser {
-                let two_third_screen = ui.ctx().content_rect().width() * 2.0 / 3.0;
-                // Reserve room for the browser (central) and, when shown, the
-                // structure view, so the viewer can't cover either of them.
-                let reserved = MIN_CENTRAL_WIDTH
-                    + if self.show_structure_view {
-                        STRUCTURE_MIN_WIDTH
-                    } else {
-                        0.0
-                    };
-                let viewer_max = (ui.available_width() - reserved).max(VIEWER_MIN_WIDTH);
+                let w = ui.available_width();
+                let viewer_min = (w / 3.0).max(MAIN_VIEW_MIN);
+                // `.max(viewer_min)` guards the degenerate case of a window too
+                // narrow to honour both floors, keeping the range non-inverted.
+                let viewer_max = (w * 2.0 / 3.0).min(w - MAIN_VIEW_MIN).max(viewer_min);
+                let viewer_default = (w * 2.0 / 3.0).clamp(viewer_min, viewer_max);
                 egui::Panel::right("viewer_panel")
                     .resizable(true)
-                    .default_size(two_third_screen)
-                    .min_size(VIEWER_MIN_WIDTH)
+                    .default_size(viewer_default)
+                    .min_size(viewer_min)
                     .max_size(viewer_max)
                     .show(ui, |ui| {
                         if area_title_tab(ui, "Viewer") {
@@ -355,77 +352,6 @@ impl eframe::App for DicomBrowserApp {
                             ui,
                         );
                         self.handle_tab_actions(actions, ui.ctx());
-                    });
-            }
-
-            if self.show_structure_view {
-                // `available_width()` here already excludes the viewer side panel;
-                // reserve room so whatever fills the central panel (browser or
-                // viewer) can't be completely covered by the structure view.
-                let structure_max =
-                    (ui.available_width() - MIN_CENTRAL_WIDTH).max(STRUCTURE_MIN_WIDTH);
-                egui::Panel::right("structure_view_panel")
-                    .resizable(true)
-                    .default_size(420.0)
-                    .min_size(STRUCTURE_MIN_WIDTH)
-                    .max_size(structure_max)
-                    .show(ui, |ui| {
-                        if area_title_tab(ui, "Structure View") {
-                            self.show_structure_view = false;
-                        }
-                        let tab = &mut self.browser_tabs[self.active_browser];
-                        let mut search_ctx = QueryAttributesSearch {
-                            active: tab.search.active,
-                            text: &mut tab.search.text,
-                            running: tab.search.running,
-                            pending: tab.search.pending,
-                            total: tab.search.total,
-                        };
-                        let mut rt_bundle_actions = Vec::new();
-                        let panel_action = structure_view::show_structure_view(
-                            ui,
-                            &self.structure_view_content,
-                            &tab.patients,
-                            &tab.selection,
-                            &mut search_ctx,
-                            self.rt_bundle_state.as_ref(),
-                            &mut rt_bundle_actions,
-                        );
-                        match self.structure_view_content {
-                            StructureViewContent::QueryAttributes => {
-                                if panel_action {
-                                    if self.browser_tabs[self.active_browser].search.running {
-                                        // Queue for after current search finishes
-                                        self.browser_tabs[self.active_browser].search.queued = Some(
-                                            self.browser_tabs[self.active_browser]
-                                                .search
-                                                .text
-                                                .clone(),
-                                        );
-                                    } else if self.browser_tabs[self.active_browser]
-                                        .search
-                                        .text
-                                        .is_empty()
-                                    {
-                                        // "Clear" pressed
-                                        self.browser_tabs[self.active_browser].search_marks.clear();
-                                    } else {
-                                        self.start_search_queries(self.active_browser, ui.ctx());
-                                    }
-                                }
-                            }
-                            StructureViewContent::RtBundles => {
-                                if panel_action {
-                                    // User clicked "← Back": return to query attributes view.
-                                    self.structure_view_content =
-                                        StructureViewContent::QueryAttributes;
-                                    self.rt_bundle_state = None;
-                                }
-                            }
-                        }
-                        if !rt_bundle_actions.is_empty() {
-                            self.handle_tree_actions(rt_bundle_actions, ui);
-                        }
                     });
             }
         } // end if !self.mpr_fullscreen (status bar + side panels)
@@ -453,20 +379,7 @@ impl eframe::App for DicomBrowserApp {
                         viewer.show(ui);
                     }
                 } else if self.show_browser {
-                    let tab_actions =
-                        show_browser_tab_strip(ui, &self.browser_tabs, self.active_browser);
-                    for action in tab_actions {
-                        match action {
-                            BrowserTabAction::Select(i) => self.activate_browser_tab(i),
-                            BrowserTabAction::Close(i) => self.close_browser_tab(i),
-                            BrowserTabAction::NewTab => self.new_browser_tab(),
-                        }
-                    }
-                    if self.browser_tabs[self.active_browser].connection.is_none() {
-                        self.show_browser_tab_picker(ui);
-                    } else {
-                        self.show_browser_body(ui);
-                    }
+                    self.show_tree_view_area(ui);
                 } else if self.show_viewer {
                     // Browser is off — viewer fills the full central panel.
                     if area_title_tab(ui, "Viewer") {
