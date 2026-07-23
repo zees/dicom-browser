@@ -10,6 +10,8 @@ use crate::ui::table_selection::{SELECTION_BG, handle_cell, in_selection};
 use dicom_core::Tag;
 use egui_extras::{Column, TableBuilder};
 
+const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
+
 impl AttributeEditorDialog {
     pub(super) fn show_tree(&mut self, ui: &mut egui::Ui, max_height: f32) {
         let tree_snapshot: Option<Vec<AttrNode>> = if self.file.is_some() {
@@ -171,7 +173,12 @@ impl AttributeEditorDialog {
                                         display,
                                         multiplicity,
                                     } => {
-                                        if *multiplicity > 1 || !node.children.is_empty() {
+                                        if tag == TAG_SPECIFIC_CHARACTER_SET {
+                                            truncate_preview(
+                                                &crate::dicomhelper::character_set::format_specific_character_set(display),
+                                                VALUE_PREVIEW_MAX_CHARS,
+                                            )
+                                        } else if *multiplicity > 1 || !node.children.is_empty() {
                                             truncate_preview(display, VALUE_PREVIEW_MAX_CHARS)
                                         } else if vr == "UI" {
                                             if let Some(name) =

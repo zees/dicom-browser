@@ -207,8 +207,11 @@ fn show_query_attributes(
         String::new()
     };
 
-    // One ScrollArea wrapping all sections
-    egui::ScrollArea::vertical()
+    // One ScrollArea wrapping all sections. Horizontal scrolling is enabled
+    // too: when the panel is narrower than the table's minimum column widths,
+    // the panel's clip rect would otherwise silently cut off the Name/Value
+    // columns with no way to reach them.
+    egui::ScrollArea::both()
         .id_salt("structure_view_scroll")
         .show(ui, |ui| {
             for (section_title, attrs) in &sections {

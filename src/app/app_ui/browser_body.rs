@@ -1,12 +1,181 @@
 use egui::{Color32, RichText};
 
+use crate::ui::structure_view::{self, QueryAttributesSearch, StructureViewContent};
 use crate::ui::tree_view;
 
 use super::super::DicomBrowserApp;
-use super::super::tabs::show_loading_spinner;
+use super::super::tabs::{
+    BrowserTabAction, area_title_tab, show_browser_tab_strip, show_loading_spinner,
+};
 use super::super::types::TabContent;
 
 impl DicomBrowserApp {
+    /// The whole Tree View area: the patient/study tree (plus its tab strip and
+    /// connection picker), with the Structure View floating on top of its right
+    /// side as an opaque drawer.
+    ///
+    /// The tree is drawn across the full width first; the Structure View is then
+    /// painted *on top* of it in a separate overlay layer, so the tree keeps its
+    /// own layout and is simply hidden where the two overlap — instead of the two
+    /// sets of text rendering over each other. The overlay is capped at half the
+    /// Tree View width; that cap depends only on the current Tree View width, so
+    /// there is no cross-panel feedback loop.
+    pub(super) fn show_tree_view_area(&mut self, ui: &mut egui::Ui) {
+        // Snapshot the full Tree View content rect before any content advances
+        // the cursor; the overlay is positioned against it.
+        let area_rect = ui.max_rect();
+
+        // 1) The tree itself, at full width, painted first (underneath).
+        let tab_actions = show_browser_tab_strip(ui, &self.browser_tabs, self.active_browser);
+        for action in tab_actions {
+            match action {
+                BrowserTabAction::Select(i) => self.activate_browser_tab(i),
+                BrowserTabAction::Close(i) => self.close_browser_tab(i),
+                BrowserTabAction::NewTab => self.new_browser_tab(),
+            }
+        }
+        if self.browser_tabs[self.active_browser].connection.is_none() {
+            self.show_browser_tab_picker(ui);
+        } else {
+            self.show_browser_body(ui);
+        }
+
+        // 2) The Structure View drawer, on top.
+        if self.show_structure_view {
+            self.show_structure_view_overlay(ui, area_rect);
+        }
+    }
+
+    /// Draw the Structure View as an opaque overlay covering the right side of
+    /// `area_rect` (the Tree View), with a draggable left edge to resize it.
+    fn show_structure_view_overlay(&mut self, ui: &mut egui::Ui, area_rect: egui::Rect) {
+        // Absolute floor so the drawer stays usable on a narrow Tree View (its
+        // attribute table scrolls horizontally when it can't fit — see
+        // `structure_view.rs`). The drawer may occupy at most half the Tree View.
+        const STRUCTURE_VIEW_MIN: f32 = 190.0;
+        const MARGIN_X: i8 = 8;
+        const MARGIN_Y: i8 = 4;
+
+        // Width is user-controlled via the drag handle and persisted across
+        // sessions in egui's data store. Clamped to the current half-width cap
+        // each frame, so moving the Tree↔Viewer splitter re-clamps it.
+        let width_id = egui::Id::new("structure_view_overlay_width");
+        let max_width = (area_rect.width() / 2.0).max(STRUCTURE_VIEW_MIN);
+        let mut width = ui
+            .ctx()
+            .data_mut(|d| d.get_persisted::<f32>(width_id))
+            .unwrap_or(360.0)
+            .clamp(STRUCTURE_VIEW_MIN, max_width);
+
+        let overlay_rect =
+            egui::Rect::from_min_max(egui::pos2(area_rect.right() - width, area_rect.top()), area_rect.max);
+        let content_size = egui::vec2(
+            (width - 2.0 * MARGIN_X as f32).max(0.0),
+            (overlay_rect.height() - 2.0 * MARGIN_Y as f32).max(0.0),
+        );
+
+        // A `Middle`-order Area paints above the (background-layer) tree and,
+        // being interactable, swallows clicks so they don't fall through to the
+        // tree hidden behind it.
+        egui::Area::new(egui::Id::new("structure_view_overlay"))
+            .order(egui::Order::Middle)
+            .movable(false)
+            .fixed_pos(overlay_rect.min)
+            .constrain_to(area_rect)
+            .show(ui.ctx(), |ui| {
+                // Bound the drawer to the Tree View rect so a long attribute list
+                // scrolls inside it instead of growing the overlay past the tree.
+                ui.set_max_size(overlay_rect.size());
+                egui::Frame::new()
+                    .fill(ui.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin::symmetric(MARGIN_X, MARGIN_Y))
+                    .show(ui, |ui| {
+                        ui.set_min_size(content_size);
+                        ui.set_max_width(content_size.x);
+                        if area_title_tab(ui, "Structure View") {
+                            self.show_structure_view = false;
+                        }
+                        self.show_structure_view_body(ui);
+                    });
+
+                // Draggable left edge: a resize handle plus the separator line.
+                let handle_rect = egui::Rect::from_min_max(
+                    overlay_rect.left_top(),
+                    egui::pos2(overlay_rect.left() + 6.0, overlay_rect.bottom()),
+                );
+                let resp = ui.interact(
+                    handle_rect,
+                    egui::Id::new("structure_view_overlay_resize"),
+                    egui::Sense::drag(),
+                );
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if resp.dragged() {
+                    width = (width - resp.drag_delta().x).clamp(STRUCTURE_VIEW_MIN, max_width);
+                }
+                let stroke = if resp.dragged() {
+                    ui.style().visuals.widgets.active.fg_stroke
+                } else if resp.hovered() {
+                    ui.style().visuals.widgets.hovered.fg_stroke
+                } else {
+                    ui.style().visuals.widgets.noninteractive.bg_stroke
+                };
+                ui.painter()
+                    .vline(overlay_rect.left(), overlay_rect.y_range(), stroke);
+            });
+
+        ui.ctx().data_mut(|d| d.insert_persisted(width_id, width));
+    }
+
+    /// Render the Structure View pane's content and dispatch its search / RT
+    /// bundle actions. Assumes the caller has already drawn the title tab.
+    fn show_structure_view_body(&mut self, ui: &mut egui::Ui) {
+        let tab = &mut self.browser_tabs[self.active_browser];
+        let mut search_ctx = QueryAttributesSearch {
+            active: tab.search.active,
+            text: &mut tab.search.text,
+            running: tab.search.running,
+            pending: tab.search.pending,
+            total: tab.search.total,
+        };
+        let mut rt_bundle_actions = Vec::new();
+        let panel_action = structure_view::show_structure_view(
+            ui,
+            &self.structure_view_content,
+            &tab.patients,
+            &tab.selection,
+            &mut search_ctx,
+            self.rt_bundle_state.as_ref(),
+            &mut rt_bundle_actions,
+        );
+        match self.structure_view_content {
+            StructureViewContent::QueryAttributes => {
+                if panel_action {
+                    if self.browser_tabs[self.active_browser].search.running {
+                        // Queue for after current search finishes
+                        self.browser_tabs[self.active_browser].search.queued =
+                            Some(self.browser_tabs[self.active_browser].search.text.clone());
+                    } else if self.browser_tabs[self.active_browser].search.text.is_empty() {
+                        // "Clear" pressed
+                        self.browser_tabs[self.active_browser].search_marks.clear();
+                    } else {
+                        self.start_search_queries(self.active_browser, ui.ctx());
+                    }
+                }
+            }
+            StructureViewContent::RtBundles => {
+                if panel_action {
+                    // User clicked "← Back": return to query attributes view.
+                    self.structure_view_content = StructureViewContent::QueryAttributes;
+                    self.rt_bundle_state = None;
+                }
+            }
+        }
+        if !rt_bundle_actions.is_empty() {
+            self.handle_tree_actions(rt_bundle_actions, ui);
+        }
+    }
     /// Browser panel body for a connected tab: header, load progress,
     /// empty-state hints and the patient/study tree.
     pub(super) fn show_browser_body(&mut self, ui: &mut egui::Ui) {

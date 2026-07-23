@@ -50,11 +50,12 @@ pub fn show_rt_bundles(
             if ui.small_button("<- Back").clicked() {
                 back_clicked = true;
             }
-            if let Some(state) = state {
-                ui.label(RichText::new(&state.scope_label).small().color(ACCENT));
-            }
         });
     });
+    // Scope (e.g. patient name) on its own line below the heading, left-aligned.
+    if let Some(state) = state {
+        ui.label(RichText::new(&state.scope_label).small().color(ACCENT));
+    }
     ui.separator();
 
     let Some(state) = state else {
