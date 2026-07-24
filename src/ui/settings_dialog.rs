@@ -5,8 +5,8 @@ use egui::{Color32, ComboBox, Grid, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
-    AppSettings, CFindCharacterSet, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
-    LogLevel, TabBarPosition, TextColors, VrColorRule,
+    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation,
+    IsoSurfaceSmoothing, LogLevel, TabBarPosition, TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -90,6 +90,8 @@ pub struct SettingsDialog {
     image_interpolation: ImageInterpolation,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
+    contour_capture: ContourCapture,
+    contour_capture_mm: f32,
     iso_smoothing: IsoSurfaceSmoothing,
     show_bone_surface: bool,
     log_dir: std::path::PathBuf,
@@ -97,6 +99,7 @@ pub struct SettingsDialog {
     image_interpolation_changed: bool,
     contour_display_changed: bool,
     show_contour_vertices_changed: bool,
+    contour_capture_changed: bool,
     iso_smoothing_changed: bool,
     show_bone_surface_changed: bool,
     disable_splash: bool,
@@ -134,6 +137,8 @@ impl Default for SettingsDialog {
             image_interpolation: ImageInterpolation::Linear,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
+            contour_capture: ContourCapture::default(),
+            contour_capture_mm: 1.0,
             iso_smoothing: IsoSurfaceSmoothing::default(),
             show_bone_surface: true,
             log_dir: crate::config::log_dir(),
@@ -141,6 +146,7 @@ impl Default for SettingsDialog {
             image_interpolation_changed: false,
             contour_display_changed: false,
             show_contour_vertices_changed: false,
+            contour_capture_changed: false,
             iso_smoothing_changed: false,
             show_bone_surface_changed: false,
             disable_splash: false,
@@ -166,6 +172,8 @@ impl SettingsDialog {
         self.image_interpolation = s.image_interpolation;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
+        self.contour_capture = s.contour_capture;
+        self.contour_capture_mm = s.contour_capture_mm;
         self.iso_smoothing = s.iso_smoothing;
         self.show_bone_surface = s.show_bone_surface;
         self.cfind_charset = s.cfind_charset;
@@ -182,6 +190,7 @@ impl SettingsDialog {
         self.image_interpolation_changed = false;
         self.contour_display_changed = false;
         self.show_contour_vertices_changed = false;
+        self.contour_capture_changed = false;
         self.iso_smoothing_changed = false;
         self.show_bone_surface_changed = false;
         self.open = true;
@@ -231,9 +240,11 @@ impl SettingsDialog {
                         .add_enabled(self.dirty, egui::Button::new("Apply"))
                         .clicked()
                     {
+                        // Apply persists the current settings but keeps the dialog
+                        // open; clearing `dirty` disables the button until the user
+                        // makes a further change. Only "Close" dismisses the dialog.
                         applied = true;
                         self.dirty = false;
-                        self.open = false;
                     }
                     if ui.button("Close").clicked() {
                         self.open = false;
@@ -473,7 +484,56 @@ impl SettingsDialog {
                     self.show_contour_vertices_changed = true;
                 }
                 ui.end_row();
+
+                ui.label("Capture range:");
+                let cap_before = self.contour_capture;
+                ui.add_enabled_ui(raw_active, |ui| {
+                    ComboBox::from_id_salt("contour_capture_combo")
+                        .selected_text(self.contour_capture.label())
+                        .show_ui(ui, |ui| {
+                            for v in [
+                                ContourCapture::Auto,
+                                ContourCapture::SliceSpacing,
+                                ContourCapture::Custom,
+                            ] {
+                                ui.selectable_value(&mut self.contour_capture, v, v.label());
+                            }
+                        });
+                });
+                if self.contour_capture != cap_before {
+                    self.dirty = true;
+                    self.contour_capture_changed = true;
+                }
+                ui.end_row();
+
+                ui.label("Custom range (mm):");
+                let mm_before = self.contour_capture_mm;
+                let custom_active =
+                    raw_active && matches!(self.contour_capture, ContourCapture::Custom);
+                ui.add_enabled(
+                    custom_active,
+                    egui::DragValue::new(&mut self.contour_capture_mm)
+                        .speed(0.05)
+                        .range(0.05..=10.0)
+                        .suffix(" mm"),
+                );
+                if self.contour_capture_mm != mm_before {
+                    self.dirty = true;
+                    self.contour_capture_changed = true;
+                }
+                ui.end_row();
             });
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Capture range controls which recorded contour planes appear on an axial slice \
+                 in raw mode. \"Auto\" adapts to the contour spacing, so dense (HDSS) stacks show \
+                 only the nearest plane instead of piling several onto one image slice.",
+            )
+            .small()
+            .weak(),
+        );
     }
 
     fn show_3d_tab(&mut self, ui: &mut egui::Ui) {
@@ -738,6 +798,14 @@ impl SettingsDialog {
 
     pub fn show_contour_vertices_changed(&self) -> bool {
         self.show_contour_vertices_changed
+    }
+
+    pub fn applied_contour_capture(&self) -> (ContourCapture, f32) {
+        (self.contour_capture, self.contour_capture_mm)
+    }
+
+    pub fn contour_capture_changed(&self) -> bool {
+        self.contour_capture_changed
     }
 
     pub fn applied_iso_smoothing(&self) -> IsoSurfaceSmoothing {

@@ -179,6 +179,8 @@ impl eframe::App for DicomBrowserApp {
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
+            (s.contour_capture, s.contour_capture_mm) =
+                self.settings_dialog.applied_contour_capture();
             s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
             s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
             s.disable_splash = self.settings_dialog.applied_disable_splash();
@@ -228,6 +230,18 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Show contour vertices set to {}", s.show_contour_vertices);
+            }
+            if self.settings_dialog.contour_capture_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_contour_capture(s.contour_capture, s.contour_capture_mm);
+                    }
+                }
+                log::info!(
+                    "Contour capture set to {:?} ({} mm)",
+                    s.contour_capture,
+                    s.contour_capture_mm
+                );
             }
             if self.settings_dialog.iso_smoothing_changed() {
                 for tab in &mut self.instance_tabs {

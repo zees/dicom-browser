@@ -1,13 +1,16 @@
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 
-use crate::config::ContourDisplay;
+use crate::config::{ContourCapture, ContourDisplay};
 use crate::model::{Cursor3D, Structure3D};
 
 use super::super::geometry::{dot3, scale3};
 use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
-use super::super::types::{HoveredVertex, Plane, StructureMaskCache};
+use super::super::types::{ContourViewSettings, HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
-use super::raw_contour::{fallback_intersect_segments, raw_contour_segments, raw_contour_vertices};
+use super::raw_contour::{
+    axial_capture_tolerance_mm, fallback_intersect_segments, raw_contour_segments,
+    raw_contour_vertices,
+};
 
 /// A list of 2D line segments in mm (either view-plane or screen space).
 type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
@@ -52,8 +55,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     scale: f32,
     v_flip: bool,
     phys_h: f32,
-    contour_display: ContourDisplay,
-    show_contour_vertices: bool,
+    settings: ContourViewSettings,
     ct_origin: [f32; 3],
     prev_hovered: Option<usize>,
     prev_hovered_vertex: Option<HoveredVertex>,
@@ -91,11 +93,20 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         // is ready they simply draw nothing. Only raw mode produces `ghost`
         // segments (out-of-slab remainder of tilted contours).
         let (solid_mm, ghost_mm): (SegmentsMm, SegmentsMm) =
-            if matches!(contour_display, ContourDisplay::Raw) {
+            if matches!(settings.display, ContourDisplay::Raw) {
                 structure
                     .contour_geometry()
                     .map(|cg| {
-                        let raw = raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx), &basis);
+                        // Axial slab half-width adapts per ROI to the contour
+                        // density; the perpendicular path ignores it.
+                        let axial_tol = axial_capture_tolerance_mm(
+                            cg,
+                            dz,
+                            basis.fixed,
+                            settings.capture,
+                            settings.capture_mm,
+                        );
+                        let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
                         (raw.solid, raw.ghost)
                     })
                     .unwrap_or_default()
@@ -193,7 +204,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     // It also rings the vertex propagated from another viewport so the same
     // recorded point is highlighted across the ACS views.
     let (vertex_tooltip_drawn_for, hovered_vertex): (Option<usize>, Option<HoveredVertex>) =
-        if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
+        if matches!(settings.display, ContourDisplay::Raw) && settings.show_vertices {
             draw_raw_vertex_dots_and_tooltip(
                 painter,
                 structures,
@@ -208,6 +219,8 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 ct_origin,
                 structure_volume_mm3,
                 prev_hovered_vertex,
+                settings.capture,
+                settings.capture_mm,
             )
         } else {
             (None, None)
@@ -343,11 +356,14 @@ fn draw_raw_vertex_dots_and_tooltip(
     ct_origin: [f32; 3],
     structure_volume_mm3: &[Option<f32>],
     prev_hovered_vertex: Option<HoveredVertex>,
+    capture: ContourCapture,
+    capture_mm: f32,
 ) -> (Option<usize>, Option<HoveredVertex>) {
     const DOT_RADIUS: f32 = 2.5;
     const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
 
     let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+    let dz = spacing.0;
 
     // (squared_distance, vertex_mm, structure_index)
     let mut best_hit: Option<(f32, [f32; 3], usize)> = None;
@@ -359,7 +375,14 @@ fn draw_raw_vertex_dots_and_tooltip(
         let Some(cg) = structure.contour_geometry() else {
             continue;
         };
-        for vertex in raw_contour_vertices(cg, plane, plane_mm, spacing, basis) {
+        // Axial dots honour the per-ROI capture slab; perpendicular views pull
+        // exact crossings and ignore the tolerance.
+        let axial_tol = if matches!(plane, Plane::Axial) {
+            axial_capture_tolerance_mm(cg, dz, basis.fixed, capture, capture_mm)
+        } else {
+            0.0
+        };
+        for vertex in raw_contour_vertices(cg, plane, plane_mm, axial_tol, basis) {
             let in_plane = project_uv(vertex, basis);
             let screen =
                 map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
@@ -386,14 +409,17 @@ fn draw_raw_vertex_dots_and_tooltip(
         && structure.visible
     {
         // Only ring it where the point falls within the shown slice slab — the
-        // same condition that decides whether a dot is displayed at all.
-        let (dz, dy, dx) = spacing;
-        let fixed_spacing = match plane {
-            Plane::Axial => dz,
-            Plane::Coronal => dy,
-            Plane::Sagittal => dx,
+        // same condition that decides whether a dot is displayed at all (axial
+        // uses the per-ROI capture slab).
+        let (_, dy, dx) = spacing;
+        let tol = match plane {
+            Plane::Axial => structure
+                .contour_geometry()
+                .map(|cg| axial_capture_tolerance_mm(cg, dz, basis.fixed, capture, capture_mm))
+                .unwrap_or((dz * 0.5).max(0.1)),
+            Plane::Coronal => (dy * 0.5).max(0.1),
+            Plane::Sagittal => (dx * 0.5).max(0.1),
         };
-        let tol = (fixed_spacing * 0.5).max(0.1);
         if (dot3(p, basis.fixed) - plane_mm).abs() <= tol {
             let in_plane = project_uv(p, basis);
             let dot_screen =

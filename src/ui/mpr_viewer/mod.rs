@@ -2,7 +2,7 @@ use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions
 
 use std::sync::{Arc, mpsc};
 
-use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
+use crate::config::{ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
 use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
 
 mod bev;
@@ -262,6 +262,12 @@ pub struct MprViewer {
     /// dot shows its patient-mm coordinates.
     pub show_contour_vertices: bool,
 
+    /// Raw-mode axial capture range and its custom half-width (mm). Controls
+    /// how far a recorded contour plane may sit from the current slice and
+    /// still be drawn. Controlled via File→Settings; display-only.
+    pub contour_capture: ContourCapture,
+    pub contour_capture_mm: f32,
+
     /// Pre-blur strength applied to the CT volume when extracting the 3D-pane
     /// skin/bone iso-surfaces. Controlled via File→Settings; a change forces
     /// a fresh iso-surface build.
@@ -388,6 +394,8 @@ impl MprViewer {
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default()
                 .show_contour_vertices,
+            contour_capture: crate::config::AppSettings::load_or_default().contour_capture,
+            contour_capture_mm: crate::config::AppSettings::load_or_default().contour_capture_mm,
             iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
             show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
             show_skin_surface: true,

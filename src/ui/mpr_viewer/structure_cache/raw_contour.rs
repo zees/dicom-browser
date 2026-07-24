@@ -1,8 +1,66 @@
+use crate::config::ContourCapture;
 use crate::model::{ContourGeometry, Cursor3D};
 
 use super::super::geometry::dot3;
 use super::super::types::Plane;
 use super::basis::{PlaneBasis, project_uv};
+
+/// Half-width (mm) of the raw-mode axial capture slab for one ROI: how far a
+/// recorded contour plane may sit from the current slice and still be drawn.
+///
+/// `fixed` is the viewport's slice-normal axis (`PlaneBasis::fixed`), `dz` the
+/// image slice spacing. `Auto` shrinks the slab to half the *contour* plane
+/// spacing when that is finer than the image slices (dense HDSS stacks), so
+/// each axial slice shows only its nearest recorded plane; for 1:1 (BRTO) data
+/// it equals the legacy `½·dz`.
+pub(super) fn axial_capture_tolerance_mm(
+    cg: &ContourGeometry,
+    dz: f32,
+    fixed: [f32; 3],
+    capture: ContourCapture,
+    custom_mm: f32,
+) -> f32 {
+    match capture {
+        ContourCapture::SliceSpacing => (dz * 0.5).max(0.1),
+        ContourCapture::Custom => custom_mm.max(0.05),
+        ContourCapture::Auto => {
+            let gap = contour_plane_gap(cg, fixed).unwrap_or(dz);
+            (0.5 * dz.min(gap)).max(0.1)
+        }
+    }
+}
+
+/// Spacing between this ROI's recorded contour planes along `fixed`, if it can
+/// be determined: the declared Source-Pixel-Planes slice spacing, else the
+/// median gap between the contours' mean offsets. `None` when there is only a
+/// single plane (caller falls back to the image slice spacing).
+fn contour_plane_gap(cg: &ContourGeometry, fixed: [f32; 3]) -> Option<f32> {
+    if let Some(s) = cg.sampling_geometry.as_ref().and_then(|g| g.slice_spacing)
+        && s > 0.0
+    {
+        return Some(s);
+    }
+    let mut offsets: Vec<f32> = cg
+        .contours
+        .iter()
+        .filter(|c| c.len() >= 3)
+        .map(|c| contour_mean_proj(c, fixed))
+        .collect();
+    if offsets.len() < 2 {
+        return None;
+    }
+    offsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut gaps: Vec<f32> = offsets
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|g| *g > 1e-3)
+        .collect();
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(gaps[gaps.len() / 2])
+}
 
 /// Raw-mode contour segments split by how faithfully they belong to the current
 /// slice. `solid` is drawn at full opacity; `ghost` is the out-of-slab remainder
@@ -46,11 +104,11 @@ pub(super) fn raw_contour_vertices(
     cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
-    (dz, _dy, _dx): (f32, f32, f32),
+    axial_tol_mm: f32,
     basis: &PlaneBasis,
 ) -> Vec<[f32; 3]> {
     match plane {
-        Plane::Axial => raw_axial_vertices(cg, plane_mm, dz, basis),
+        Plane::Axial => raw_axial_vertices(cg, plane_mm, axial_tol_mm, basis),
         Plane::Coronal | Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, basis),
     }
 }
@@ -58,13 +116,12 @@ pub(super) fn raw_contour_vertices(
 fn raw_axial_vertices(
     cg: &ContourGeometry,
     plane_mm: f32,
-    slice_spacing_mm: f32,
+    tolerance: f32,
     basis: &PlaneBasis,
 ) -> Vec<[f32; 3]> {
-    // Every recorded point within ±½ slice of the plane, across all contours
-    // (a tilted ring contributes only the portion crossing this slab; multiple
+    // Every recorded point within the capture slab, across all contours (a
+    // tilted ring contributes only the portion crossing this slab; multiple
     // islands each contribute their own in-slab points).
-    let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut out = Vec::new();
     for contour in &cg.contours {
         if contour.len() < 3 {
@@ -99,10 +156,11 @@ fn raw_perpendicular_vertices(
 // Smoothing is bypassed. Contours keep their full 3D geometry, so tilted (HDSS)
 // rings are shown faithfully rather than flattened onto the slice.
 //
-// Axial: each contour is slab-clipped against the current slice (±½ CT slice
-// spacing along the viewport's fixed axis). The portion of the recorded edges
-// inside the slab is `solid`; the rest of any polygon that touches the slab is
-// `ghost` (faint context). Contours that miss the slab entirely draw nothing.
+// Axial: each contour is slab-clipped against the current slice (capture slab
+// half-width `axial_tol_mm` along the viewport's fixed axis; see
+// `axial_capture_tolerance_mm`). The portion of the recorded edges inside the
+// slab is `solid`; the rest of any polygon that touches the slab is `ghost`
+// (faint context). Contours that miss the slab entirely draw nothing.
 //
 // Coronal / sagittal: each contour polygon is intersected with the cutting
 // plane; a "rib" joins paired crossings at each contour plane and "ladders"
@@ -114,14 +172,11 @@ pub(super) fn raw_contour_segments(
     cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
-    (dz, _dy, _dx): (f32, f32, f32),
+    axial_tol_mm: f32,
     basis: &PlaneBasis,
 ) -> RawContourSegments {
     match plane {
-        // Axial uses dz to size the slab half-width. Coronal / sagittal pull
-        // their in-plane coordinates straight from the contour data, so they
-        // don't need dy / dx.
-        Plane::Axial => raw_axial_segments(cg, plane_mm, dz, basis),
+        Plane::Axial => raw_axial_segments(cg, plane_mm, axial_tol_mm, basis),
         Plane::Coronal | Plane::Sagittal => raw_perpendicular_segments(cg, plane_mm, basis),
     }
 }
@@ -129,10 +184,9 @@ pub(super) fn raw_contour_segments(
 fn raw_axial_segments(
     cg: &ContourGeometry,
     plane_mm: f32,
-    slice_spacing_mm: f32,
+    tolerance: f32,
     basis: &PlaneBasis,
 ) -> RawContourSegments {
-    let tolerance = (slice_spacing_mm * 0.5).max(0.1);
     let mut out = RawContourSegments::default();
     for contour in &cg.contours {
         if contour.len() < 3 {
@@ -392,7 +446,7 @@ fn contour_crossings_at(contour: &[[f32; 3]], axis: [f32; 3], plane_mm: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ContourSamplingMetadata;
+    use crate::model::{ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource};
 
     const FFS_IOP: [f32; 6] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
@@ -433,7 +487,7 @@ mod tests {
     fn identity_axial_raw_segments_unchanged() {
         let cg = contour_geometry(vec![rect_contour(10.0, 30.0, 20.0, 40.0, 14.0)]);
         let basis = PlaneBasis::for_plane(Plane::Axial, None);
-        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 4);
         assert!(
             segs.ghost.is_empty(),
@@ -458,7 +512,7 @@ mod tests {
     fn ffs_axial_raw_segments_present_and_mirrored() {
         let cg = contour_geometry(vec![rect_contour(-30.0, -10.0, 20.0, 40.0, -14.0)]);
         let basis = PlaneBasis::for_plane(Plane::Axial, Some(FFS_IOP));
-        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 4, "FFS axial slice must find the contour");
         assert!(segs.ghost.is_empty(), "planar in-slab contour: no ghost");
         for (a, b) in &segs.solid {
@@ -480,7 +534,7 @@ mod tests {
         ]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, Some(FFS_IOP));
         // Coronal fixed axis = row_dir = +y; slice through the rectangles.
-        let segs = raw_contour_segments(&cg, Plane::Coronal, 25.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 25.0, 1.0, &basis);
         assert!(
             !segs.solid.is_empty(),
             "FFS coronal slice must cross the contours"
@@ -502,7 +556,7 @@ mod tests {
         // slab z ∈ [11, 13] → y ∈ [2, 6].
         let cg = contour_geometry(vec![tilted_rect(0.0, 20.0, 0.0, 20.0, 10.0, 20.0)]);
         let basis = PlaneBasis::for_plane(Plane::Axial, None);
-        let segs = raw_contour_segments(&cg, Plane::Axial, 12.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 12.0, 1.0, &basis);
 
         assert!(!segs.solid.is_empty(), "tilted contour must cross the slab");
         for (a, b) in &segs.solid {
@@ -531,7 +585,7 @@ mod tests {
     fn axial_contour_outside_slab_draws_nothing() {
         let cg = contour_geometry(vec![rect_contour(10.0, 30.0, 20.0, 40.0, 20.0)]);
         let basis = PlaneBasis::for_plane(Plane::Axial, None);
-        let segs = raw_contour_segments(&cg, Plane::Axial, 12.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 12.0, 1.0, &basis);
         assert!(segs.solid.is_empty(), "off-slab contour must have no solid");
         assert!(segs.ghost.is_empty(), "off-slab contour must have no ghost");
     }
@@ -545,7 +599,7 @@ mod tests {
             rect_contour(40.0, 50.0, 40.0, 50.0, 14.0),
         ]);
         let basis = PlaneBasis::for_plane(Plane::Axial, None);
-        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 14.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 8, "both 4-edge islands must draw");
         assert!(segs.ghost.is_empty());
     }
@@ -559,7 +613,7 @@ mod tests {
         // v=+z → rib from [0, 10] to [20, 20].
         let cg = contour_geometry(vec![tilted_rect(0.0, 20.0, 0.0, 20.0, 10.0, 20.0)]);
         let basis = PlaneBasis::for_plane(Plane::Sagittal, None);
-        let segs = raw_contour_segments(&cg, Plane::Sagittal, 10.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Sagittal, 10.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 1, "one rib expected");
         let (a, b) = segs.solid[0];
         let (lo, hi) = if a[0] <= b[0] { (a, b) } else { (b, a) };
@@ -583,7 +637,7 @@ mod tests {
             [0.0, 8.0, 12.0], // z = 12 → inside slab
         ]]);
         let basis = PlaneBasis::for_plane(Plane::Axial, None);
-        let verts = raw_contour_vertices(&cg, Plane::Axial, 12.0, (2.0, 1.0, 1.0), &basis);
+        let verts = raw_contour_vertices(&cg, Plane::Axial, 12.0, 1.0, &basis);
         assert_eq!(verts.len(), 2, "only the two z=12 vertices are in-slab");
         for v in &verts {
             assert!((v[2] - 12.0).abs() < 1e-3, "in-slab vertex has z=12: {v:?}");
@@ -604,7 +658,7 @@ mod tests {
             [0.0, 0.0, 5.0], // exactly on the plane
         ]]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
-        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 1, "one rib expected, got {:?}", segs.solid);
         let (a, b) = segs.solid[0];
         let (lo, hi) = if a[0] <= b[0] { (a, b) } else { (b, a) };
@@ -621,7 +675,7 @@ mod tests {
             rect_contour(40.0, 60.0, -10.0, 10.0, 5.0),
         ]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
-        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 2, "just the two ribs, no ladder");
         assert!(
             !segs
@@ -642,7 +696,7 @@ mod tests {
             rect_contour(5.0, 25.0, -10.0, 10.0, 4.0),
         ]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
-        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         // 2 ribs + 2 ladder walls.
         assert_eq!(segs.solid.len(), 4, "expected 2 ribs + 2 ladders: {:?}", segs.solid);
         let connectors: Vec<_> = segs
@@ -665,12 +719,88 @@ mod tests {
             rect_contour(40.0, 60.0, -10.0, 10.0, 4.0),
         ]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
-        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 2, "two ribs, no ladder: {:?}", segs.solid);
         assert!(
             !segs.solid.iter().any(|(a, b)| (a[1] - b[1]).abs() > 1e-3),
             "no cross-plane connector expected"
         );
+    }
+
+    /// Auto capture on a dense (0.5 mm) stack under a thick (3 mm) image slice
+    /// shows only the nearest recorded plane, where the legacy ½·dz slab piled
+    /// several onto one slice.
+    #[test]
+    fn auto_capture_dense_planes_shows_only_nearest() {
+        let dz = 3.0;
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let contours: Vec<_> = (0..7)
+            .map(|i| rect_contour(0.0, 10.0, 0.0, 10.0, i as f32 * 0.5))
+            .collect();
+        let cg = contour_geometry(contours);
+
+        let auto = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::Auto, 1.0);
+        assert!((auto - 0.25).abs() < 1e-6, "auto tolerance {auto}");
+        let near = raw_contour_segments(&cg, Plane::Axial, 1.0, auto, &basis);
+        assert_eq!(near.solid.len(), 4, "only the z=1.0 ring is in range");
+
+        let legacy = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::SliceSpacing, 1.0);
+        let wide = raw_contour_segments(&cg, Plane::Axial, 1.0, legacy, &basis);
+        assert!(
+            wide.solid.len() > 4,
+            "legacy slab piles up several rings: {}",
+            wide.solid.len()
+        );
+    }
+
+    /// For 1:1 (BRTO) data Auto must equal the legacy ½·dz — unchanged behavior.
+    #[test]
+    fn auto_capture_matches_legacy_when_gap_equals_dz() {
+        let dz = 2.0;
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let contours: Vec<_> = (0..5)
+            .map(|i| rect_contour(0.0, 10.0, 0.0, 10.0, i as f32 * 2.0))
+            .collect();
+        let cg = contour_geometry(contours);
+        let auto = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::Auto, 1.0);
+        let legacy = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::SliceSpacing, 1.0);
+        assert!((auto - legacy).abs() < 1e-6 && (auto - 1.0).abs() < 1e-6, "auto {auto}");
+    }
+
+    /// Auto prefers the declared Source-Pixel-Planes slice spacing when present,
+    /// so it works even with a single loaded contour (no gap to measure).
+    #[test]
+    fn auto_capture_uses_sampling_geometry_spacing() {
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let cg = ContourGeometry {
+            sampling_geometry: Some(SamplingGeometry {
+                source: SamplingGeometrySource::SourcePixelPlanes,
+                image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                image_position: Some([0.0, 0.0, 0.0]),
+                pixel_spacing: Some((1.0, 1.0)),
+                slice_spacing: Some(0.5),
+            }),
+            contour_sampling: vec![ContourSamplingMetadata::default()],
+            contours: vec![rect_contour(0.0, 10.0, 0.0, 10.0, 0.0)],
+        };
+        let auto = axial_capture_tolerance_mm(&cg, 3.0, basis.fixed, ContourCapture::Auto, 1.0);
+        assert!((auto - 0.25).abs() < 1e-6, "auto tolerance {auto}");
+    }
+
+    /// Custom mode uses the configured half-width verbatim: a plane 4 mm away is
+    /// captured at 5 mm and hidden at 0.5 mm.
+    #[test]
+    fn custom_capture_respected() {
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let cg = contour_geometry(vec![rect_contour(0.0, 10.0, 0.0, 10.0, 0.0)]);
+        let wide = axial_capture_tolerance_mm(&cg, 2.0, basis.fixed, ContourCapture::Custom, 5.0);
+        assert!((wide - 5.0).abs() < 1e-6);
+        let seen = raw_contour_segments(&cg, Plane::Axial, 4.0, wide, &basis);
+        assert_eq!(seen.solid.len(), 4, "plane 4 mm away is within 5 mm");
+
+        let narrow = axial_capture_tolerance_mm(&cg, 2.0, basis.fixed, ContourCapture::Custom, 0.5);
+        let hidden = raw_contour_segments(&cg, Plane::Axial, 4.0, narrow, &basis);
+        assert!(hidden.solid.is_empty(), "plane 4 mm away is outside 0.5 mm");
     }
 
     #[test]
