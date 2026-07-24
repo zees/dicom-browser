@@ -59,6 +59,9 @@ impl eframe::App for DicomBrowserApp {
         // the fullscreen sync below so a switch is reflected the same frame.
         self.handle_viewer_tab_shortcuts(ui.ctx());
 
+        // Ctrl+1..9 switch the active browser tab (backend) in the tree view.
+        self.handle_browser_tab_shortcuts(ui.ctx());
+
         // ── Sync MPR fullscreen state from the active viewer ──────────────────
         // Read what the viewer decided last frame, then update the OS viewport.
         let viewer_wants_fullscreen = self
@@ -142,7 +145,7 @@ impl eframe::App for DicomBrowserApp {
                 if self.show_browser {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.heading("🏥");
+                        ui.heading("🖥");
                         ui.add_space(4.0);
                         if self.address_bar.show(ui, &mut self.send_destinations) {
                             self.connect_to_address();

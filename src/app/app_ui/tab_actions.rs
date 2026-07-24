@@ -30,6 +30,38 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Ctrl+1..9 jump directly to the Nth browser tab (backend) in the tree view.
+    /// Ctrl+9 always selects the last tab; out-of-range digits are ignored.
+    pub(super) fn handle_browser_tab_shortcuts(&mut self, ctx: &egui::Context) {
+        let n = self.browser_tabs.len();
+        if !self.show_browser || n < 2 {
+            return;
+        }
+        const DIGITS: [egui::Key; 9] = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
+        let pressed = ctx.input_mut(|i| {
+            DIGITS
+                .iter()
+                .position(|&key| i.consume_key(egui::Modifiers::CTRL, key))
+        });
+        if let Some(digit) = pressed {
+            // Digit 9 (index 8) maps to the last tab; others index directly.
+            let idx = if digit == 8 { n - 1 } else { digit };
+            if idx < n {
+                self.activate_browser_tab(idx);
+            }
+        }
+    }
+
     pub(super) fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
         for action in actions {
             match action {
