@@ -17,7 +17,10 @@ pub(super) const INSTANCE_COLUMNS: &str = "file_path, patient_id, patient_name, 
     dose_type, dose_comment, dose_summation_type, image_position_patient, rows, columns";
 
 /// `SELECT` body for outgoing references of a single SOP instance. Includes an
-/// `available` flag (`EXISTS` in `instances`). Bind `?1` to the from-SOP UID.
+/// `available` flag (`EXISTS` in `instances`). Bind `?1` to the from-SOP UID and
+/// `?2`/`?3` to the active-root scope pair (see [`root_scope_params`]): the
+/// endpoint JOIN is restricted to the browsed root so `available`/`modality`
+/// reflect that location, not any other root in the shared cache DB.
 /// Reachable from `references.rs` and `delete_impl.rs`, outside the `db` module.
 pub(in crate::backend::filesystem) const REFERENCES_FROM_SQL: &str = "SELECT r.from_sop_instance_uid, \
     r.to_sop_instance_uid, r.to_sop_class_uid, r.to_study_instance_uid, r.to_series_instance_uid, \
@@ -25,6 +28,7 @@ pub(in crate::backend::filesystem) const REFERENCES_FROM_SQL: &str = "SELECT r.f
     (i.sop_instance_uid IS NOT NULL), COALESCE(i.modality, '') \
     FROM instance_references r \
     LEFT JOIN instances i ON i.sop_instance_uid = r.to_sop_instance_uid \
+        AND (i.file_path = ?2 OR i.file_path LIKE ?3) \
     WHERE r.from_sop_instance_uid = ?1";
 
 /// Only used within `db::` (by `read.rs`), so `pub(super)`.
