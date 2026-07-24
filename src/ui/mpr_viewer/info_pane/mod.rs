@@ -12,7 +12,7 @@ mod mlc_pane;
 mod patient_info;
 mod registration;
 mod roi_table;
-mod three_d_pane;
+pub(in crate::ui::mpr_viewer) mod three_d_pane;
 
 // Re-export submodule functions used by this mod
 use bev_pane::{render_bev_dummy, show_bev_meta_controls};

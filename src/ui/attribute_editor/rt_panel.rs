@@ -1,6 +1,7 @@
 use super::AttributeEditorDialog;
 use super::helpers::prim_val;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use crate::ui::mpr_viewer::structure_preview::StructurePreview;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
@@ -76,12 +77,15 @@ impl AttributeEditorDialog {
     }
 
     pub(super) fn show_rt_panel(&mut self, ui: &mut egui::Ui) {
+        let mut double_clicked_roi: Option<String> = None;
         match &self.rt_cache {
             RtCache::NotRt | RtCache::NotComputed => {}
             RtCache::RtStruct(rows) => {
                 egui::CollapsingHeader::new("RT Structure Set — ROI Overview")
                     .default_open(true)
-                    .show(ui, |ui| self.show_rtstruct_table(ui, rows));
+                    .show(ui, |ui| {
+                        double_clicked_roi = Self::show_rtstruct_table(ui, rows);
+                    });
             }
             RtCache::RtPlan(beams) => {
                 egui::CollapsingHeader::new("RT Plan — Beam Overview")
@@ -89,17 +93,23 @@ impl AttributeEditorDialog {
                     .show(ui, |ui| self.show_rtplan_table(ui, beams));
             }
         }
+        if let Some(name) = double_clicked_roi {
+            self.open_roi_preview(&name);
+        }
     }
 
-    fn show_rtstruct_table(&self, ui: &mut egui::Ui, rows: &[RoiRow]) {
+    /// Renders the ROI Overview table. Returns the ROI **name** of a row that was
+    /// double-clicked this frame, if any (used to open the 3D preview dialog).
+    fn show_rtstruct_table(ui: &mut egui::Ui, rows: &[RoiRow]) -> Option<String> {
         if rows.is_empty() {
             ui.label(
                 RichText::new("No ROI data found.")
                     .color(Color32::GRAY)
                     .small(),
             );
-            return;
+            return None;
         }
+        let mut double_clicked: Option<String> = None;
 
         egui::ScrollArea::both()
             .id_salt("rtstruct_scroll")
@@ -226,10 +236,15 @@ impl AttributeEditorDialog {
                                 r.col(|ui| {
                                     ui.label(RichText::new(&row.therapeutic_role_type).small());
                                 });
+                                if r.response().double_clicked() {
+                                    double_clicked = Some(row.name.clone());
+                                }
                             });
                         }
                     });
             });
+
+        double_clicked
     }
 
     fn show_rtplan_table(&self, ui: &mut egui::Ui, beams: &[BeamRow]) {
@@ -323,6 +338,50 @@ impl AttributeEditorDialog {
                         }
                     });
             });
+    }
+
+    /// Open (or replace) the ROI 3D preview dialog for the ROI named `name`.
+    /// Reconstructs the RTSTRUCT's structures on first use and caches them.
+    fn open_roi_preview(&mut self, name: &str) {
+        if self.roi_structures.is_none() {
+            let Some(file) = &self.file else {
+                return;
+            };
+            self.roi_structures = Some(crate::app::structures_from_rtstruct_standalone(&file.obj));
+        }
+
+        let needle = name.trim();
+        let preview = self
+            .roi_structures
+            .as_ref()
+            .and_then(|structures| structures.iter().find(|s| s.name.trim() == needle))
+            .map(StructurePreview::new);
+        if preview.is_some() {
+            self.roi_preview = preview;
+        }
+    }
+
+    /// Render the ROI 3D preview dialog window, if one is open.
+    pub(super) fn show_roi_preview_dialog(&mut self, ctx: &egui::Context) {
+        let Some(preview) = &mut self.roi_preview else {
+            return;
+        };
+        let mut open = true;
+        let title = format!("ROI 3D — {}", preview.name());
+        egui::Window::new(title)
+            .id(egui::Id::new("roi_3d_preview_dialog"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(480.0)
+            .default_height(480.0)
+            .min_width(240.0)
+            .min_height(240.0)
+            .show(ctx, |ui| {
+                preview.ui(ui);
+            });
+        if !open {
+            self.roi_preview = None;
+        }
     }
 }
 

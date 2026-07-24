@@ -10,6 +10,7 @@ mod dvh;
 mod geometry;
 mod info_pane;
 mod slice_extraction;
+pub mod structure_preview;
 mod structure_cache;
 mod structure_masks;
 mod structure_mesh;

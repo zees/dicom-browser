@@ -305,7 +305,7 @@ pub(super) fn render_three_d(
 /// past the hide threshold (~13° from the camera direction). Line endpoints
 /// are anchored to the label positions in screen space, then shortened by
 /// `LABEL_CLEARANCE` so the line never overlaps a letter.
-pub(super) fn draw_three_d_orientation_labels(
+pub(in crate::ui::mpr_viewer) fn draw_three_d_orientation_labels(
     painter: &egui::Painter,
     rect: Rect,
     target: [f32; 3],
