@@ -62,14 +62,18 @@ fn contour_plane_gap(cg: &ContourGeometry, fixed: [f32; 3]) -> Option<f32> {
     Some(gaps[gaps.len() / 2])
 }
 
-/// Raw-mode contour segments split by how faithfully they belong to the current
-/// slice. `solid` is drawn at full opacity; `ghost` is the out-of-slab remainder
-/// of tilted polygons that touch the slab, drawn faintly for context (axial
-/// only). Planar in-slab contours produce an all-`solid` ring with no `ghost`.
+/// Raw-mode contour segments split by how they should be drawn. `solid` is the
+/// recorded geometry at full opacity (axial slab-clipped edges, or coronal /
+/// sagittal ribs). `ghost` is the out-of-slab remainder of tilted polygons,
+/// drawn faintly for context (axial only). `dashed` holds the coronal /
+/// sagittal "ladder" connectors between adjacent contour planes — invented
+/// connectivity, not recorded data, so it is drawn dashed and only for tilted
+/// (HDSS) stacks where it conveys the plane-to-plane shear.
 #[derive(Default)]
 pub(super) struct RawContourSegments {
     pub(super) solid: Vec<([f32; 2], [f32; 2])>,
     pub(super) ghost: Vec<([f32; 2], [f32; 2])>,
+    pub(super) dashed: Vec<([f32; 2], [f32; 2])>,
 }
 
 pub(super) fn fallback_intersect_segments(
@@ -280,15 +284,17 @@ fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
 type Rib = ([f32; 2], [f32; 2]);
 
 /// For coronal or sagittal slices: intersect each contour with the cutting
-/// plane (`basis.fixed = plane_mm`), draw a rib between each entry/exit pair,
-/// and bridge adjacent contour planes with "ladder" walls.
+/// plane (`basis.fixed = plane_mm`) and draw a `solid` rib between each
+/// entry/exit pair.
 ///
-/// Contours are grouped into planes by their mean height so islands recorded on
-/// the same slice are never laddered to each other; adjacent plane groups are
-/// then connected by matching ribs that actually overlap in `u` (left-to-left,
-/// right-to-right). This replaces the old index-based pairing, which connected
-/// unrelated crossings whenever adjacent planes had different crossing counts
-/// or orderings (the classic cause of stray diagonals in the raw view).
+/// Adjacent contour planes are additionally bridged by `dashed` "ladder" walls,
+/// but only when the ribs actually **slant** in this view — i.e. the contours
+/// are tilted (HDSS) as seen here. A stack that reads flat in this view (axial,
+/// or tilted about this view's in-plane axis) omits the ladders entirely, since
+/// they'd be redundant vertical walls that imply a smoothness the raw data
+/// doesn't have. Contours are grouped into planes by mean height so islands on
+/// one slice are never laddered to each other; adjacent groups are connected
+/// only where ribs overlap in `u` (left-to-left, right-to-right), never by index.
 fn raw_perpendicular_segments(
     cg: &ContourGeometry,
     plane_mm: f32,
@@ -338,38 +344,50 @@ fn raw_perpendicular_segments(
         }
     }
 
-    // 3. Ribs.
+    // 3. Ribs (always drawn — recorded geometry).
     let mut solid: Vec<Rib> = Vec::new();
     for ribs in &groups {
         solid.extend_from_slice(ribs);
     }
 
-    // 4. Ladders between adjacent plane groups: connect u-overlapping ribs on
-    //    matching sides. Both directions are considered (and deduped) so merges
-    //    (2 ribs → 1) and splits (1 → 2) are both bridged.
-    for pair in groups.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        let mut connected: Vec<(usize, usize)> = Vec::new();
-        for (ai, ra) in a.iter().enumerate() {
-            if let Some(bi) = best_u_overlap(ra, b) && !connected.contains(&(ai, bi)) {
-                connected.push((ai, bi));
+    // 4. Ladders between adjacent plane groups — dashed, and only when the ribs
+    //    actually slant in this view (tilted contours). Flat ribs — an axial
+    //    stack, or a tilt about this view's in-plane axis — get no connectors,
+    //    which would otherwise be redundant vertical walls. Connect u-overlapping
+    //    ribs on matching sides; both directions are deduped so merges (2 → 1)
+    //    and splits (1 → 2) are both bridged.
+    const RIB_SLANT_MM: f32 = 0.25;
+    let ribs_slant = groups
+        .iter()
+        .flatten()
+        .any(|(l, r)| (l[1] - r[1]).abs() > RIB_SLANT_MM);
+    let mut dashed: Vec<Rib> = Vec::new();
+    if ribs_slant {
+        for pair in groups.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let mut connected: Vec<(usize, usize)> = Vec::new();
+            for (ai, ra) in a.iter().enumerate() {
+                if let Some(bi) = best_u_overlap(ra, b) && !connected.contains(&(ai, bi)) {
+                    connected.push((ai, bi));
+                }
             }
-        }
-        for (bi, rb) in b.iter().enumerate() {
-            if let Some(ai) = best_u_overlap(rb, a) && !connected.contains(&(ai, bi)) {
-                connected.push((ai, bi));
+            for (bi, rb) in b.iter().enumerate() {
+                if let Some(ai) = best_u_overlap(rb, a) && !connected.contains(&(ai, bi)) {
+                    connected.push((ai, bi));
+                }
             }
-        }
-        for (ai, bi) in connected {
-            let (ra, rb) = (a[ai], b[bi]);
-            solid.push((ra.0, rb.0)); // left wall
-            solid.push((ra.1, rb.1)); // right wall
+            for (ai, bi) in connected {
+                let (ra, rb) = (a[ai], b[bi]);
+                dashed.push((ra.0, rb.0)); // left wall
+                dashed.push((ra.1, rb.1)); // right wall
+            }
         }
     }
 
     RawContourSegments {
         solid,
         ghost: Vec::new(),
+        dashed,
     }
 }
 
@@ -470,6 +488,25 @@ mod tests {
             [x1, y0, z_at_y0],
             [x1, y1, z_at_y1],
             [x0, y1, z_at_y1],
+        ]
+    }
+
+    /// Rectangle in x/y whose z rises linearly with x (tilt about the column
+    /// axis): z = z_at_x0 at x0, z = z_at_x1 at x1. Its normal deviates from z,
+    /// so a stack of these counts as tilted.
+    fn tilted_rect_x(
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        z_at_x0: f32,
+        z_at_x1: f32,
+    ) -> Vec<[f32; 3]> {
+        vec![
+            [x0, y0, z_at_x0],
+            [x1, y0, z_at_x1],
+            [x1, y1, z_at_x1],
+            [x0, y1, z_at_x0],
         ]
     }
 
@@ -677,6 +714,7 @@ mod tests {
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
         let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 2, "just the two ribs, no ladder");
+        assert!(segs.dashed.is_empty(), "flat stack has no ladders");
         assert!(
             !segs
                 .solid
@@ -687,44 +725,84 @@ mod tests {
         );
     }
 
-    /// Adjacent planes are bridged by ladders only where the ribs overlap in u,
-    /// and the connectors are slanted when the planes are offset.
+    /// An axial (flat) stack draws only ribs — no ladders, even where adjacent
+    /// ribs overlap in u. Ladders on flat contours are redundant vertical walls.
     #[test]
-    fn coronal_overlapping_planes_are_laddered() {
+    fn coronal_axial_stack_has_no_dashed_ladders() {
         let cg = contour_geometry(vec![
             rect_contour(0.0, 20.0, -10.0, 10.0, 0.0),
             rect_contour(5.0, 25.0, -10.0, 10.0, 4.0),
         ]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
         let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
-        // 2 ribs + 2 ladder walls.
-        assert_eq!(segs.solid.len(), 4, "expected 2 ribs + 2 ladders: {:?}", segs.solid);
-        let connectors: Vec<_> = segs
-            .solid
-            .iter()
-            .filter(|(a, b)| (a[1] - b[1]).abs() > 1e-3) // spans the z gap
-            .collect();
-        assert_eq!(connectors.len(), 2, "two ladder walls: {connectors:?}");
-        for (a, b) in connectors {
-            assert!((a[0] - b[0]).abs() > 1e-3, "ladder wall must be slanted: {a:?}->{b:?}");
+        assert_eq!(segs.solid.len(), 2, "two ribs: {:?}", segs.solid);
+        assert!(segs.dashed.is_empty(), "flat stack must have no ladders");
+    }
+
+    /// A tilted stack whose adjacent ribs overlap in u gets dashed ladder walls,
+    /// each spanning the plane gap and slanted.
+    #[test]
+    fn coronal_tilted_stack_ladders_are_dashed() {
+        let cg = contour_geometry(vec![
+            tilted_rect_x(0.0, 20.0, -10.0, 10.0, 0.0, 10.0),
+            tilted_rect_x(5.0, 25.0, -10.0, 10.0, 4.0, 14.0),
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
+        assert_eq!(segs.solid.len(), 2, "two ribs: {:?}", segs.solid);
+        assert_eq!(segs.dashed.len(), 2, "two dashed ladder walls: {:?}", segs.dashed);
+        for (a, b) in &segs.dashed {
+            assert!(
+                (a[1] - b[1]).abs() > 1e-3 && (a[0] - b[0]).abs() > 1e-3,
+                "ladder wall must span the gap and slant: {a:?}->{b:?}"
+            );
         }
     }
 
-    /// With the planes offset in x so the ribs no longer overlap, no ladder is
-    /// drawn (nothing to connect).
+    /// A tilted stack whose ribs don't overlap in u draws no ladder (nothing to
+    /// connect), even though the ribs slant.
     #[test]
-    fn coronal_non_overlapping_planes_not_laddered() {
+    fn coronal_tilted_non_overlapping_not_laddered() {
         let cg = contour_geometry(vec![
-            rect_contour(0.0, 20.0, -10.0, 10.0, 0.0),
-            rect_contour(40.0, 60.0, -10.0, 10.0, 4.0),
+            tilted_rect_x(0.0, 20.0, -10.0, 10.0, 0.0, 10.0),
+            tilted_rect_x(40.0, 60.0, -10.0, 10.0, 8.0, 18.0),
         ]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
         let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 2, "two ribs, no ladder: {:?}", segs.solid);
+        assert!(segs.dashed.is_empty(), "no u-overlap → no ladder");
+    }
+
+    /// A stack tilted about one view's in-plane axis reads FLAT in that view but
+    /// slanted in the perpendicular one, so ladders appear only where they carry
+    /// the tilt — never on flat (untilted-looking) ribs.
+    #[test]
+    fn ladders_only_where_ribs_slant() {
+        // z = y + c: tilted about the column (x) axis.
+        let cg = contour_geometry(vec![
+            tilted_rect(0.0, 20.0, -10.0, 10.0, 0.0, 20.0),
+            tilted_rect(0.0, 20.0, -10.0, 10.0, 4.0, 24.0),
+        ]);
+
+        // Coronal (fixed = row = y): every rib is flat → no ladders, even though
+        // the stack is tilted in 3D. This is the untilted-looking case that must
+        // NOT draw ladders.
+        let cor = PlaneBasis::for_plane(Plane::Coronal, None);
+        let cs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &cor);
+        for (a, b) in &cs.solid {
+            assert!((a[1] - b[1]).abs() < 1e-3, "coronal rib must be flat: {a:?}-{b:?}");
+        }
+        assert!(cs.dashed.is_empty(), "flat ribs must not be laddered");
+
+        // Sagittal (fixed = col = x): the same tilt slants the ribs → ladders.
+        let sag = PlaneBasis::for_plane(Plane::Sagittal, None);
+        let ss = raw_contour_segments(&cg, Plane::Sagittal, 10.0, 1.0, &sag);
         assert!(
-            !segs.solid.iter().any(|(a, b)| (a[1] - b[1]).abs() > 1e-3),
-            "no cross-plane connector expected"
+            ss.solid.iter().any(|(a, b)| (a[1] - b[1]).abs() > 1.0),
+            "sagittal ribs must slant: {:?}",
+            ss.solid
         );
+        assert!(!ss.dashed.is_empty(), "slanted ribs get dashed ladders");
     }
 
     /// Auto capture on a dense (0.5 mm) stack under a thick (3 mm) image slice

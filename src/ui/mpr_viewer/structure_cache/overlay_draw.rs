@@ -14,9 +14,10 @@ use super::raw_contour::{
 
 /// A list of 2D line segments in mm (either view-plane or screen space).
 type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
-/// One structure's collected screen-space overlay: index, color, solid
-/// segments (in-slab / mesh slice), and faint ghost segments (raw out-of-slab).
-type StructureDraw = (usize, Color32, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>);
+/// One structure's collected screen-space overlay: index, color, solid segments
+/// (in-slab / mesh slice / ribs), faint ghost segments (raw out-of-slab), and
+/// dashed ladder connectors (raw tilted coronal / sagittal).
+type StructureDraw = (usize, Color32, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>);
 
 /// What `draw_structure_overlays` detected under the cursor this frame.
 #[derive(Default, Clone, Copy)]
@@ -91,8 +92,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         // Raw mode and the geometric fallback are contour-only. SEG voxel-mask
         // structures always render through their reconstructed mesh; until it
         // is ready they simply draw nothing. Only raw mode produces `ghost`
-        // segments (out-of-slab remainder of tilted contours).
-        let (solid_mm, ghost_mm): (SegmentsMm, SegmentsMm) =
+        // (axial out-of-slab) and `dashed` (tilted coronal/sagittal ladder)
+        // segments.
+        let (solid_mm, ghost_mm, dashed_mm): (SegmentsMm, SegmentsMm, SegmentsMm) =
             if matches!(settings.display, ContourDisplay::Raw) {
                 structure
                     .contour_geometry()
@@ -107,7 +109,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                             settings.capture_mm,
                         );
                         let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
-                        (raw.solid, raw.ghost)
+                        (raw.solid, raw.ghost, raw.dashed)
                     })
                     .unwrap_or_default()
             } else if let Some(mesh) = structure_masks
@@ -125,26 +127,34 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                         basis.v,
                     ),
                     Vec::new(),
+                    Vec::new(),
                 )
             } else if let Some(cg) = structure.contour_geometry() {
                 (
                     fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis),
                     Vec::new(),
+                    Vec::new(),
                 )
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             };
 
-        let solid_segments: Vec<[Pos2; 2]> = solid_mm
-            .into_iter()
-            .map(|(a, b)| [to_screen(a), to_screen(b)])
-            .collect();
-        let ghost_segments: Vec<[Pos2; 2]> = ghost_mm
-            .into_iter()
-            .map(|(a, b)| [to_screen(a), to_screen(b)])
-            .collect();
-        if !solid_segments.is_empty() || !ghost_segments.is_empty() {
-            per_structure.push((si, structure.color, solid_segments, ghost_segments));
+        let to_screen_segs = |segs: SegmentsMm| -> Vec<[Pos2; 2]> {
+            segs.into_iter()
+                .map(|(a, b)| [to_screen(a), to_screen(b)])
+                .collect()
+        };
+        let solid_segments = to_screen_segs(solid_mm);
+        let ghost_segments = to_screen_segs(ghost_mm);
+        let dashed_segments = to_screen_segs(dashed_mm);
+        if !solid_segments.is_empty() || !ghost_segments.is_empty() || !dashed_segments.is_empty() {
+            per_structure.push((
+                si,
+                structure.color,
+                solid_segments,
+                ghost_segments,
+                dashed_segments,
+            ));
         }
     }
 
@@ -157,9 +167,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         const HIT_RADIUS_PX: f32 = 5.0;
         let hp = hover_pos.unwrap();
         let mut best: Option<(f32, usize)> = None;
-        // Hit-test against solid segments only — ghosts are out-of-slab context
-        // and must not hover a structure whose real contour is on another slice.
-        for (si, _, segs, _ghost) in &per_structure {
+        // Hit-test against solid segments only — ghost/dashed are context and
+        // must not hover a structure whose real contour is on another slice.
+        for (si, _, segs, _ghost, _dashed) in &per_structure {
             for seg in segs {
                 let d2 = point_to_segment_dist_sq(hp, seg[0], seg[1]);
                 if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX && best.is_none_or(|(prev, _)| d2 < prev) {
@@ -179,12 +189,19 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     let highlight: Option<usize> = detected.or(prev_hovered);
 
     // ── 3. Paint segments with optional highlight ──────────────────────────
-    for (si, color, segs, ghost) in &per_structure {
-        // Ghost (out-of-slab context) underneath, faint and never highlighted.
+    for (si, color, segs, ghost, dashed) in &per_structure {
+        // Context first, underneath, faint and never highlighted: ghost
+        // (out-of-slab) and dashed (invented ladder connectivity).
         if !ghost.is_empty() {
             let ghost_stroke = Stroke::new(1.0, color.gamma_multiply(0.35));
             for seg in ghost {
                 painter.line_segment(*seg, ghost_stroke);
+            }
+        }
+        if !dashed.is_empty() {
+            let dashed_stroke = Stroke::new(1.0, color.gamma_multiply(0.6));
+            for seg in dashed {
+                draw_dashed_segment(painter, seg[0], seg[1], dashed_stroke);
             }
         }
         let stroke = if Some(*si) == highlight {
@@ -239,6 +256,26 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     OverlayHover {
         structure: cursor_in_viewport.then_some(detected),
         vertex: hovered_vertex,
+    }
+}
+
+/// Draw a dashed line between `a` and `b` (fixed dash/gap in screen px). Used
+/// for the raw-mode "ladder" connectors, which are invented connectivity rather
+/// than recorded geometry, so they read as a hint rather than a solid boundary.
+fn draw_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    const DASH: f32 = 4.0;
+    const GAP: f32 = 3.0;
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    let mut t = 0.0_f32;
+    while t < len {
+        let t_end = (t + DASH).min(len);
+        painter.line_segment([a + dir * t, a + dir * t_end], stroke);
+        t += DASH + GAP;
     }
 }
 
