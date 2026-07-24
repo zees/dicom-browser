@@ -20,7 +20,8 @@ pub(super) struct RoiRow {
     pub(super) volume: String,
     pub(super) gen_algo: String,
     pub(super) color: String,
-    pub(super) has_pixel_planes: bool,
+    /// "Axial"/"Tilted"/"None" from the ROI's SourcePixelPlanesCharacteristicsSequence.
+    pub(super) pixel_planes: String,
     pub(super) num_contours: usize,
     pub(super) geom_types: String,
     pub(super) interpreted_type: String,
@@ -197,8 +198,7 @@ impl AttributeEditorDialog {
                                     }
                                 });
                                 r.col(|ui| {
-                                    let s = if row.has_pixel_planes { "Yes" } else { "" };
-                                    ui.label(RichText::new(s).small());
+                                    ui.label(RichText::new(&row.pixel_planes).small());
                                 });
                                 r.col(|ui| {
                                     let s = if row.num_contours > 0 {
@@ -340,6 +340,37 @@ fn code_meaning_or_value(children: &[AttrNode]) -> Option<String> {
     prim_val(children, 0x0008, 0x0104).or_else(|| prim_val(children, 0x0008, 0x0100))
 }
 
+/// Image Orientation (Patient) of a pure axial plane: row (1,0,0), column (0,1,0).
+const AXIAL_IOP: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+/// Classify the "Pixel Planes" column from an ROI Contour Sequence item's
+/// SourcePixelPlanesCharacteristicsSequence (3006,004A):
+/// - sequence absent           → "None"
+/// - present, pure-axial IOP   → "Axial"  (Image Orientation (Patient) == 1\0\0\0\1\0)
+/// - present, any other IOP    → "Tilted" (including a missing/unparseable orientation)
+fn classify_pixel_planes(roi_contour_attrs: &[AttrNode]) -> String {
+    let Some(sppc_item) = seq_item_refs(roi_contour_attrs, 0x3006, 0x004a).first() else {
+        return "None".to_owned();
+    };
+    let is_axial = prim_val(&sppc_item.children, 0x0020, 0x0037)
+        .and_then(|s| parse_iop(&s))
+        .is_some_and(|iop| {
+            iop.iter()
+                .zip(AXIAL_IOP.iter())
+                .all(|(a, b)| (a - b).abs() <= 1e-4)
+        });
+    if is_axial { "Axial" } else { "Tilted" }.to_owned()
+}
+
+/// Parse a backslash-separated DICOM DS multi-value into exactly 6 floats.
+fn parse_iop(s: &str) -> Option<[f32; 6]> {
+    let vals: Vec<f32> = s
+        .split('\\')
+        .filter_map(|p| p.trim().parse::<f32>().ok())
+        .collect();
+    <[f32; 6]>::try_from(vals).ok()
+}
+
 fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
     let mut rois: std::collections::BTreeMap<u32, RoiRow> = std::collections::BTreeMap::new();
 
@@ -367,9 +398,7 @@ fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
             .unwrap_or_default();
         let contour_nodes = seq_item_refs(attrs, 0x3006, 0x0040);
         entry.num_contours = contour_nodes.len();
-        entry.has_pixel_planes = contour_nodes
-            .iter()
-            .any(|ci| !seq_item_refs(&ci.children, 0x3006, 0x0016).is_empty());
+        entry.pixel_planes = classify_pixel_planes(attrs);
         let mut geom_types: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for ci in contour_nodes {
             if let Some(gt) = prim_val(&ci.children, 0x3006, 0x0042) {
