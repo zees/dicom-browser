@@ -104,6 +104,8 @@ pub(super) fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField>
         spacing: [dx, dy, dz],
         dims,
         data,
+        // SEG masks are already patient-axis-aligned voxel grids.
+        frame: None,
     })
 }
 

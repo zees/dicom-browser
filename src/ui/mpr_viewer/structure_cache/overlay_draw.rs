@@ -9,6 +9,12 @@ use super::super::types::{Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
 use super::raw_contour::{fallback_intersect_segments, raw_contour_segments, raw_contour_vertices};
 
+/// A list of 2D line segments in mm (either view-plane or screen space).
+type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
+/// One structure's collected screen-space overlay: index, color, solid
+/// segments (in-slab / mesh slice), and faint ghost segments (raw out-of-slab).
+type StructureDraw = (usize, Color32, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>);
+
 // ── Structure overlay rendering ──────────────────────────────────────────────
 
 /// Draw all visible RT structure overlays onto a viewport painter.
@@ -61,7 +67,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     // then apply the highlight stroke to whichever structure the cursor is
     // actually closest to. The cost is one extra Vec allocation per visible
     // structure per frame, which is negligible compared to the mesh slicing.
-    let mut per_structure: Vec<(usize, Color32, Vec<[Pos2; 2]>)> = Vec::new();
+    let mut per_structure: Vec<StructureDraw> = Vec::new();
     for (si, structure) in structures.iter().enumerate() {
         if !structure.visible {
             continue;
@@ -69,12 +75,16 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
 
         // Raw mode and the geometric fallback are contour-only. SEG voxel-mask
         // structures always render through their reconstructed mesh; until it
-        // is ready they simply draw nothing.
-        let segments_mm: Vec<([f32; 2], [f32; 2])> =
+        // is ready they simply draw nothing. Only raw mode produces `ghost`
+        // segments (out-of-slab remainder of tilted contours).
+        let (solid_mm, ghost_mm): (SegmentsMm, SegmentsMm) =
             if matches!(contour_display, ContourDisplay::Raw) {
                 structure
                     .contour_geometry()
-                    .map(|cg| raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx), &basis))
+                    .map(|cg| {
+                        let raw = raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx), &basis);
+                        (raw.solid, raw.ghost)
+                    })
                     .unwrap_or_default()
             } else if let Some(mesh) = structure_masks
                 .and_then(|cache| cache.per_structure.get(si))
@@ -83,24 +93,34 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 // The plane through `fixed·plane_mm` spanned by (u, v): its
                 // returned coordinates are already voxel-grid mm, identical to
                 // the axis-plane slice when the IOP is identity.
-                intersect_mesh_with_oblique_plane(
-                    mesh,
-                    scale3(basis.fixed, plane_mm),
-                    basis.u,
-                    basis.v,
+                (
+                    intersect_mesh_with_oblique_plane(
+                        mesh,
+                        scale3(basis.fixed, plane_mm),
+                        basis.u,
+                        basis.v,
+                    ),
+                    Vec::new(),
                 )
             } else if let Some(cg) = structure.contour_geometry() {
-                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis)
+                (
+                    fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis),
+                    Vec::new(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
 
-        let screen_segments: Vec<[Pos2; 2]> = segments_mm
+        let solid_segments: Vec<[Pos2; 2]> = solid_mm
             .into_iter()
             .map(|(a, b)| [to_screen(a), to_screen(b)])
             .collect();
-        if !screen_segments.is_empty() {
-            per_structure.push((si, structure.color, screen_segments));
+        let ghost_segments: Vec<[Pos2; 2]> = ghost_mm
+            .into_iter()
+            .map(|(a, b)| [to_screen(a), to_screen(b)])
+            .collect();
+        if !solid_segments.is_empty() || !ghost_segments.is_empty() {
+            per_structure.push((si, structure.color, solid_segments, ghost_segments));
         }
     }
 
@@ -113,7 +133,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         const HIT_RADIUS_PX: f32 = 5.0;
         let hp = hover_pos.unwrap();
         let mut best: Option<(f32, usize)> = None;
-        for (si, _, segs) in &per_structure {
+        // Hit-test against solid segments only — ghosts are out-of-slab context
+        // and must not hover a structure whose real contour is on another slice.
+        for (si, _, segs, _ghost) in &per_structure {
             for seg in segs {
                 let d2 = point_to_segment_dist_sq(hp, seg[0], seg[1]);
                 if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX && best.is_none_or(|(prev, _)| d2 < prev) {
@@ -133,7 +155,14 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     let highlight: Option<usize> = detected.or(prev_hovered);
 
     // ── 3. Paint segments with optional highlight ──────────────────────────
-    for (si, color, segs) in &per_structure {
+    for (si, color, segs, ghost) in &per_structure {
+        // Ghost (out-of-slab context) underneath, faint and never highlighted.
+        if !ghost.is_empty() {
+            let ghost_stroke = Stroke::new(1.0, color.gamma_multiply(0.35));
+            for seg in ghost {
+                painter.line_segment(*seg, ghost_stroke);
+            }
+        }
         let stroke = if Some(*si) == highlight {
             Stroke::new(2.5, *color)
         } else {

@@ -57,9 +57,24 @@ pub(super) fn build_structure_mesh_from_mask(mask: &SegMask) -> Option<Structure
 
 /// Shared tail of the mesh pipeline: iso-surface extraction, AABB, BVH, volume.
 fn mesh_from_sdf(sdf: SignedDistanceField) -> Option<StructureMesh> {
-    let (vertices, triangles) = marching_tetrahedra(&sdf);
+    let (mut vertices, triangles) = marching_tetrahedra(&sdf);
     if triangles.is_empty() {
         return None;
+    }
+
+    // Tilted contour stacks were reconstructed in their own (u, v, w) frame;
+    // rotate the mesh back into volume-local mm before AABB / BVH / volume so
+    // every downstream consumer stays in world space. Axial stacks have no
+    // frame and skip this entirely.
+    if let Some(f) = sdf.frame {
+        for p in vertices.iter_mut() {
+            let [a, b, c] = *p;
+            *p = [
+                a * f.u[0] + b * f.v[0] + c * f.w[0],
+                a * f.u[1] + b * f.v[1] + c * f.w[1],
+                a * f.u[2] + b * f.v[2] + c * f.w[2],
+            ];
+        }
     }
 
     let (aabb_min, aabb_max) = compute_aabb(&vertices);
@@ -454,6 +469,136 @@ mod tests {
         assert!(
             (0.85..=1.15).contains(&ratio),
             "downsampled mesh volume ratio {ratio} outside 15% of analytical"
+        );
+    }
+
+    /// Stack of `n_slices` circular contours of radius `r`, tilted by `theta`
+    /// radians about the row (x) axis: the stack normal is `w = [0, −sinθ, cosθ]`
+    /// and the contour plane is spanned by `u = [1,0,0]`, `v = [0, cosθ, sinθ]`.
+    /// Planes are spaced `step` mm apart along `w`. The sampling geometry carries
+    /// the matching IOP so `derive_stack_frame` recovers the tilt.
+    fn synthetic_tilted_cylinder(
+        theta: f32,
+        r: f32,
+        n_slices: usize,
+        step: f32,
+        n_vertices: usize,
+    ) -> Vec<ResolvedContourSampling> {
+        let (s, c) = theta.sin_cos();
+        let u = [1.0, 0.0, 0.0];
+        let v = [0.0, c, s];
+        let w = [0.0, -s, c];
+        let c0 = [40.0, 40.0, 40.0];
+        let geometry = SamplingGeometry {
+            source: SamplingGeometrySource::SourcePixelPlanes,
+            image_orientation: Some([u[0], u[1], u[2], v[0], v[1], v[2]]),
+            image_position: Some(c0),
+            pixel_spacing: Some((1.0, 1.0)),
+            slice_spacing: Some(step),
+        };
+        let mut out = Vec::new();
+        for k in 0..n_slices {
+            let center = [
+                c0[0] + k as f32 * step * w[0],
+                c0[1] + k as f32 * step * w[1],
+                c0[2] + k as f32 * step * w[2],
+            ];
+            let mut points = Vec::with_capacity(n_vertices);
+            for j in 0..n_vertices {
+                let a = j as f32 * (std::f32::consts::TAU / n_vertices as f32);
+                let (sa, ca) = a.sin_cos();
+                points.push([
+                    center[0] + r * (ca * u[0] + sa * v[0]),
+                    center[1] + r * (ca * u[1] + sa * v[1]),
+                    center[2] + r * (ca * u[2] + sa * v[2]),
+                ]);
+            }
+            out.push(ResolvedContourSampling {
+                contour_index: k,
+                points_mm: points,
+                geometry: geometry.clone(),
+                plane_offset_mm: k as f32 * step,
+            });
+        }
+        out
+    }
+
+    /// A tilted cylinder must reconstruct with the right volume AND a tilted
+    /// bounding box — a flattened (axial) reconstruction would collapse the
+    /// z-extent toward the stack length. Pins that the mesh honours the tilt.
+    #[test]
+    fn tilted_cylinder_volume_and_extent() {
+        let theta = 30.0_f32.to_radians();
+        let (r, step, n) = (15.0_f32, 2.0_f32, 21usize);
+        let resolved = synthetic_tilted_cylinder(theta, r, n, step, 96);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("tilted cylinder mesh");
+
+        let length = (n as f32 - 1.0) * step;
+        let expected_vol = std::f32::consts::PI * r * r * length;
+        let ratio = mesh.voxel_mm3 / expected_vol;
+        assert!(
+            (0.90..=1.08).contains(&ratio),
+            "tilted cylinder volume {} mm³ outside tolerance of analytic {expected_vol} (ratio {ratio})",
+            mesh.voxel_mm3,
+        );
+
+        let (s, c) = theta.sin_cos();
+        let z_extent = mesh.aabb_max[2] - mesh.aabb_min[2];
+        let expected_z = length * c + 2.0 * r * s;
+        assert!(
+            (z_extent - expected_z).abs() < 3.5,
+            "z-extent {z_extent} mm not near tilted analytic {expected_z} \
+             (a flattened reconstruction would give ≈ {length})",
+        );
+    }
+
+    /// Slicing the tilted cylinder with a plane through one recorded ring, in
+    /// that ring's own plane, must return a clean circle of the recorded radius.
+    #[test]
+    fn tilted_cylinder_slice_in_contour_plane_is_circle() {
+        let theta = 30.0_f32.to_radians();
+        let (r, step, n) = (15.0_f32, 2.0_f32, 21usize);
+        let resolved = synthetic_tilted_cylinder(theta, r, n, step, 96);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("tilted cylinder mesh");
+
+        let (s, c) = theta.sin_cos();
+        let u = [1.0, 0.0, 0.0];
+        let v = [0.0, c, s];
+        let w = [0.0, -s, c];
+        let c0 = [40.0, 40.0, 40.0];
+        let mid = (n / 2) as f32;
+        let iso = [
+            c0[0] + mid * step * w[0],
+            c0[1] + mid * step * w[1],
+            c0[2] + mid * step * w[2],
+        ];
+        let segments = intersect_mesh_with_oblique_plane(&mesh, iso, u, v);
+        assert!(!segments.is_empty(), "contour-plane slice produced no segments");
+
+        // Segments are measured from `iso` in (u, v), so the ring is a circle of
+        // radius r centred at the origin.
+        let mut max_dev = 0.0_f32;
+        for p in segment_endpoints_2d(&segments) {
+            let d = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            max_dev = max_dev.max((d - r).abs());
+        }
+        assert!(
+            max_dev < 2.5,
+            "contour-plane slice radial deviation {max_dev} mm > 2.5 (tilt lost → not a circle)",
+        );
+    }
+
+    /// A sub-degree tilt is treated as axial: the world-axis fast path is used
+    /// so ordinary near-axial data reconstructs bit-identically to before.
+    #[test]
+    fn near_axial_stack_uses_identity_frame() {
+        let theta = 0.3_f32.to_radians();
+        let resolved = synthetic_tilted_cylinder(theta, 15.0, 11, 2.0, 64);
+        let sdf = build_sdf_with_budget(&resolved, (2.0, 1.0, 1.0), MAX_SDF_VOXELS)
+            .expect("near-axial SDF");
+        assert!(
+            sdf.frame.is_none(),
+            "a 0.3° tilt must take the world-axis fast path",
         );
     }
 }
