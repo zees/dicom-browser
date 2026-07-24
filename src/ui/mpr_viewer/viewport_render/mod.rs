@@ -2,7 +2,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::{
     MprViewer,
-    types::{GeometryTool, PaneDirtyFlags},
+    types::{GeometryTool, HoveredVertex, PaneDirtyFlags},
 };
 use crate::model::frame_to_color_image;
 
@@ -185,7 +185,7 @@ pub(super) struct ViewportTransform {
 
 /// Renders and handles input for all three MPR viewports (axial/coronal/sagittal).
 ///
-/// Returns `(dirty_flags, hovered_structure, cursor_in_any_viewport)`.
+/// Returns `(dirty_flags, hovered_structure, hovered_vertex, cursor_in_any_viewport)`.
 pub(super) fn render_viewport_cells(
     viewer: &mut MprViewer,
     ui: &mut egui::Ui,
@@ -193,9 +193,10 @@ pub(super) fn render_viewport_cells(
     spacing: (f32, f32, f32),
     vp_rects: [Rect; 3],
     vp_visible: [bool; 3],
-) -> (PaneDirtyFlags, Option<usize>, bool) {
+) -> (PaneDirtyFlags, Option<usize>, Option<HoveredVertex>, bool) {
     let mut dirty = PaneDirtyFlags::default();
     let mut next_hover: Option<usize> = None;
+    let mut next_hovered_vertex: Option<HoveredVertex> = None;
     let mut cursor_in_any_viewport = false;
 
     // Cancel active geometry tool on Escape.
@@ -228,9 +229,12 @@ pub(super) fn render_viewport_cells(
             spacing,
             plane_transform,
         );
-        if let Some(d) = hover_result {
+        if let Some(d) = hover_result.structure {
             next_hover = d;
             cursor_in_any_viewport = true;
+        }
+        if hover_result.vertex.is_some() {
+            next_hovered_vertex = hover_result.vertex;
         }
 
         // Crosshair — always at viewport centre. Arms stop short of each edge
@@ -305,5 +309,5 @@ pub(super) fn render_viewport_cells(
         );
     }
 
-    (dirty, next_hover, cursor_in_any_viewport)
+    (dirty, next_hover, next_hovered_vertex, cursor_in_any_viewport)
 }

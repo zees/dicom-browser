@@ -17,4 +17,4 @@ pub(super) use build::build_structure_slice_cache_with_progress;
 pub(super) use estimate::{
     beam_plane_boundary_segments, estimate_structure_voxel_volume, structure_z_range_mm,
 };
-pub(super) use overlay_draw::draw_structure_overlays;
+pub(super) use overlay_draw::{OverlayHover, draw_structure_overlays};

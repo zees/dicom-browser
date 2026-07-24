@@ -8,6 +8,11 @@ use egui::{ColorImage, TextureHandle};
 
 use crate::model::SamplingGeometry;
 
+/// A raw-mode contour vertex under the cursor: `(structure index, the recorded
+/// point in patient-local mm)`. Propagated across the ACS viewports so the same
+/// point is ringed wherever it falls within the shown slice.
+pub(super) type HoveredVertex = (usize, [f32; 3]);
+
 // ── Plane ────────────────────────────────────────────────────────────────────
 
 /// Which anatomical plane a viewport renders.

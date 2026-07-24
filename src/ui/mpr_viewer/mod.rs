@@ -32,8 +32,8 @@ use slice_extraction::{
     BaseOverrideParams, DoseOverlayParams, RegOverlayParams, extract_slice_image,
 };
 use types::{
-    BevState, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg, StructureMaskCache,
-    ViewportState,
+    BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
+    StructureMaskCache, ViewportState,
 };
 
 // ---------------------------------------------------------------------------
@@ -273,6 +273,12 @@ pub struct MprViewer {
     /// simply skipped during the paint callback while this is `false`).
     pub show_bone_surface: bool,
 
+    /// Whether the skin (outer body) iso-surface is drawn in the 3D pane.
+    /// Like `show_bone_surface`, the toggle takes effect immediately — the
+    /// skin mesh stays cached on the GPU and is simply skipped during the
+    /// paint callback while this is `false`. Defaults to `true`.
+    pub show_skin_surface: bool,
+
     /// Whether treatment beam overlays are drawn in the 3D pane.
     pub show_treatment_beams: bool,
     /// Whether setup beam overlays are drawn in the 3D pane.
@@ -283,6 +289,13 @@ pub struct MprViewer {
     /// ROI tooltip, and the matching DVH curve highlight. Updated each frame
     /// from the hit-test inside `draw_structure_overlays`.
     pub(super) hovered_structure: Option<usize>,
+
+    /// The raw-mode contour vertex under the cursor: `(structure index,
+    /// patient-local mm)`. Set from the viewport holding the mouse and fed back
+    /// into every viewport so the same recorded point is also ringed in the
+    /// other ACS views where it falls within the shown slice. Updated each frame
+    /// alongside `hovered_structure`.
+    pub(super) hovered_vertex: Option<HoveredVertex>,
 
     /// Which quadrant — axial / coronal / sagittal viewport or info pane — is
     /// currently maximized to cover the whole 2×2 grid. `None` (the default)
@@ -377,9 +390,11 @@ impl MprViewer {
                 .show_contour_vertices,
             iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
             show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
+            show_skin_surface: true,
             show_treatment_beams: true,
             show_setup_beams: false,
             hovered_structure: None,
+            hovered_vertex: None,
             maximized_quadrant: None,
             app_fullscreen: false,
         }
@@ -660,12 +675,17 @@ impl MprViewer {
         }
 
         // ── Per-viewport render + input ───────────────────────────────────────
-        let (mut dirty, next_hover, cursor_in_any_viewport) =
+        let (mut dirty, next_hover, next_hovered_vertex, cursor_in_any_viewport) =
             viewport_render::render_viewport_cells(
                 self, ui, vol_dims, spacing, vp_rects, vp_visible,
             );
         self.hovered_structure = if cursor_in_any_viewport {
             next_hover
+        } else {
+            None
+        };
+        self.hovered_vertex = if cursor_in_any_viewport {
+            next_hovered_vertex
         } else {
             None
         };

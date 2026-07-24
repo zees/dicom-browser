@@ -219,58 +219,97 @@ fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
 }
 
-/// For coronal or sagittal slices, find each contour's polygon crossings with
-/// the cutting plane (`basis.fixed = plane_mm`), draw a "rib" at the contour
-/// plane between paired crossings, and bridge adjacent contour planes with
-/// straight lines. Each crossing keeps its own `[u, v]` projection (in-plane
-/// coordinate along `basis.u`, height along `basis.v` = the volume normal), so
-/// tilted contours produce slanted ribs and ladders rather than flat ones. The
-/// per-contour mean height is used only to order the planes along the normal.
+/// A "rib": the span of one contour across the cutting plane, as its two
+/// crossing endpoints `(left, right)` ordered by `u`. Each endpoint carries its
+/// own `[u, v]` (in-plane coordinate along `basis.u`, height along `basis.v`),
+/// so tilted contours yield slanted ribs.
+type Rib = ([f32; 2], [f32; 2]);
+
+/// For coronal or sagittal slices: intersect each contour with the cutting
+/// plane (`basis.fixed = plane_mm`), draw a rib between each entry/exit pair,
+/// and bridge adjacent contour planes with "ladder" walls.
+///
+/// Contours are grouped into planes by their mean height so islands recorded on
+/// the same slice are never laddered to each other; adjacent plane groups are
+/// then connected by matching ribs that actually overlap in `u` (left-to-left,
+/// right-to-right). This replaces the old index-based pairing, which connected
+/// unrelated crossings whenever adjacent planes had different crossing counts
+/// or orderings (the classic cause of stray diagonals in the raw view).
 fn raw_perpendicular_segments(
     cg: &ContourGeometry,
     plane_mm: f32,
     basis: &PlaneBasis,
 ) -> RawContourSegments {
-    // Per contour plane: (mean height along basis.v used for ordering, crossings
-    // as [u, v] sorted by u).
-    let mut per_contour: Vec<(f32, Vec<[f32; 2]>)> = Vec::new();
+    // 1. Per contour: crossings → ribs, tagged with the contour's mean height.
+    let mut entries: Vec<(f32, Vec<Rib>)> = Vec::new();
     for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
         let crossings = contour_crossings_at(contour, basis.fixed, plane_mm);
-        if crossings.is_empty() {
+        if crossings.len() < 2 {
             continue;
         }
-        let order_v = contour_mean_proj(contour, basis.v);
+        let height = contour_mean_proj(contour, basis.v);
         let mut uv: Vec<[f32; 2]> = crossings
             .into_iter()
             .map(|p| [dot3(p, basis.u), dot3(p, basis.v)])
             .collect();
         uv.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
-        per_contour.push((order_v, uv));
+        // Parity is even (see `contour_crossings_at`), so entry/exit pairs are
+        // consecutive; a stray final crossing (degenerate input) is dropped.
+        let ribs: Vec<Rib> = uv.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        if !ribs.is_empty() {
+            entries.push((height, ribs));
+        }
     }
-    per_contour.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if entries.is_empty() {
+        return RawContourSegments::default();
+    }
+    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    let mut solid = Vec::new();
-
-    // Ribs at each contour plane: pair consecutive crossings (entry/exit); each
-    // endpoint carries its own true height.
-    for (_, uv) in &per_contour {
-        for pair in uv.chunks(2) {
-            if pair.len() == 2 {
-                solid.push((pair[0], pair[1]));
+    // 2. Cluster contours into plane groups by height. Islands on one recorded
+    //    slice share a group and are never laddered to one another.
+    let gap = median_plane_gap(&entries);
+    let tol = (gap * 0.25).max(0.1);
+    let mut groups: Vec<Vec<Rib>> = Vec::new();
+    let mut group_height: Vec<f32> = Vec::new();
+    for (h, ribs) in entries {
+        match group_height.last() {
+            Some(&last) if (h - last).abs() <= tol => groups.last_mut().unwrap().extend(ribs),
+            _ => {
+                groups.push(ribs);
+                group_height.push(h);
             }
         }
     }
 
-    // Ladders between adjacent contour planes: connect matching crossings.
-    for i in 0..per_contour.len().saturating_sub(1) {
-        let (_, uv_a) = &per_contour[i];
-        let (_, uv_b) = &per_contour[i + 1];
-        let n = uv_a.len().min(uv_b.len());
-        for k in 0..n {
-            solid.push((uv_a[k], uv_b[k]));
+    // 3. Ribs.
+    let mut solid: Vec<Rib> = Vec::new();
+    for ribs in &groups {
+        solid.extend_from_slice(ribs);
+    }
+
+    // 4. Ladders between adjacent plane groups: connect u-overlapping ribs on
+    //    matching sides. Both directions are considered (and deduped) so merges
+    //    (2 ribs → 1) and splits (1 → 2) are both bridged.
+    for pair in groups.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let mut connected: Vec<(usize, usize)> = Vec::new();
+        for (ai, ra) in a.iter().enumerate() {
+            if let Some(bi) = best_u_overlap(ra, b) && !connected.contains(&(ai, bi)) {
+                connected.push((ai, bi));
+            }
+        }
+        for (bi, rb) in b.iter().enumerate() {
+            if let Some(ai) = best_u_overlap(rb, a) && !connected.contains(&(ai, bi)) {
+                connected.push((ai, bi));
+            }
+        }
+        for (ai, bi) in connected {
+            let (ra, rb) = (a[ai], b[bi]);
+            solid.push((ra.0, rb.0)); // left wall
+            solid.push((ra.1, rb.1)); // right wall
         }
     }
 
@@ -280,15 +319,50 @@ fn raw_perpendicular_segments(
     }
 }
 
+/// Median gap between distinct plane heights in `entries` (sorted by height);
+/// near-zero gaps (islands on one slice) are ignored. Falls back to 1 mm when
+/// there is only a single plane.
+fn median_plane_gap(entries: &[(f32, Vec<Rib>)]) -> f32 {
+    let mut gaps: Vec<f32> = entries
+        .windows(2)
+        .map(|w| w[1].0 - w[0].0)
+        .filter(|g| *g > 1e-3)
+        .collect();
+    if gaps.is_empty() {
+        return 1.0;
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    gaps[gaps.len() / 2]
+}
+
+/// Index of the rib in `others` overlapping `r` most in `u`, if any overlaps.
+fn best_u_overlap(r: &Rib, others: &[Rib]) -> Option<usize> {
+    let (r0, r1) = (r.0[0], r.1[0]);
+    let mut best: Option<(f32, usize)> = None;
+    for (i, o) in others.iter().enumerate() {
+        let overlap = r1.min(o.1[0]) - r0.max(o.0[0]);
+        if overlap > 0.0 && best.is_none_or(|(bo, _)| overlap > bo) {
+            best = Some((overlap, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 /// Mean projection of a contour's points onto `axis` (mm).
 fn contour_mean_proj(contour: &[[f32; 3]], axis: [f32; 3]) -> f32 {
     let sum: f32 = contour.iter().map(|p| dot3(*p, axis)).sum();
     sum / contour.len() as f32
 }
 
-/// Edges of `contour` crossing the plane `dot(p, axis) == plane_mm`. For an
-/// axial contour each crossing is a 3D point on the polygon boundary at the
-/// slice plane.
+/// Points where `contour`'s edges cross the plane `dot(p, axis) == plane_mm`.
+///
+/// Uses the half-open convention: the plane value belongs to the non-negative
+/// side (`d >= 0`), so an edge crosses iff its two endpoints fall on opposite
+/// sides of that split. A vertex lying exactly on the plane is then counted by
+/// exactly one of its two incident edges (or twice at a true tangent), which
+/// keeps the crossing count **even** for any simple polygon. The previous
+/// `da * db > 0` skip double-counted on-plane vertices, corrupting the
+/// entry/exit pairing downstream.
 fn contour_crossings_at(contour: &[[f32; 3]], axis: [f32; 3], plane_mm: f32) -> Vec<[f32; 3]> {
     let n = contour.len();
     let mut out = Vec::new();
@@ -297,15 +371,13 @@ fn contour_crossings_at(contour: &[[f32; 3]], axis: [f32; 3], plane_mm: f32) -> 
         let b = contour[(i + 1) % n];
         let da = dot3(a, axis) - plane_mm;
         let db = dot3(b, axis) - plane_mm;
-        // Skip edges that lie fully on the same side or fully on the plane.
-        if da * db > 0.0 {
+        if (da < 0.0) == (db < 0.0) {
             continue;
         }
         let denom = da - db;
-        if denom.abs() < 1e-6 {
-            continue;
-        }
-        let t = da / denom;
+        // Opposite signs guarantee |denom| = |da| + |db|; the guard only avoids
+        // a divide-by-~zero when both are vanishingly small (edge in the plane).
+        let t = if denom.abs() > 1e-12 { da / denom } else { 0.0 };
         out.push([
             a[0] + t * (b[0] - a[0]),
             a[1] + t * (b[1] - a[1]),
@@ -516,6 +588,89 @@ mod tests {
         for v in &verts {
             assert!((v[2] - 12.0).abs() < 1e-3, "in-slab vertex has z=12: {v:?}");
         }
+    }
+
+    /// A diamond whose left/right vertices lie exactly on the cutting plane
+    /// must produce ONE clean rib spanning the polygon — not the pair of
+    /// degenerate zero-length ribs the old `da*db>0` parity bug produced.
+    #[test]
+    fn coronal_vertex_on_plane_gives_single_rib() {
+        // Diamond in x/y at z=5; coronal plane y=0 passes through the (x=0) and
+        // (x=20) vertices. Coronal basis: u=x, v=z.
+        let cg = contour_geometry(vec![vec![
+            [10.0, -10.0, 5.0],
+            [20.0, 0.0, 5.0], // exactly on the plane
+            [10.0, 10.0, 5.0],
+            [0.0, 0.0, 5.0], // exactly on the plane
+        ]]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        assert_eq!(segs.solid.len(), 1, "one rib expected, got {:?}", segs.solid);
+        let (a, b) = segs.solid[0];
+        let (lo, hi) = if a[0] <= b[0] { (a, b) } else { (b, a) };
+        assert!((lo[0] - 0.0).abs() < 1e-3 && (lo[1] - 5.0).abs() < 1e-3, "{lo:?}");
+        assert!((hi[0] - 20.0).abs() < 1e-3 && (hi[1] - 5.0).abs() < 1e-3, "{hi:?}");
+    }
+
+    /// Two islands recorded on the same slice must NOT be laddered to each
+    /// other (the old index pairing drew a horizontal line between them).
+    #[test]
+    fn coronal_two_islands_same_plane_not_laddered() {
+        let cg = contour_geometry(vec![
+            rect_contour(0.0, 20.0, -10.0, 10.0, 5.0),
+            rect_contour(40.0, 60.0, -10.0, 10.0, 5.0),
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        assert_eq!(segs.solid.len(), 2, "just the two ribs, no ladder");
+        assert!(
+            !segs
+                .solid
+                .iter()
+                .any(|(a, b)| (a[0] < 30.0) != (b[0] < 30.0)),
+            "no segment may connect the two islands: {:?}",
+            segs.solid
+        );
+    }
+
+    /// Adjacent planes are bridged by ladders only where the ribs overlap in u,
+    /// and the connectors are slanted when the planes are offset.
+    #[test]
+    fn coronal_overlapping_planes_are_laddered() {
+        let cg = contour_geometry(vec![
+            rect_contour(0.0, 20.0, -10.0, 10.0, 0.0),
+            rect_contour(5.0, 25.0, -10.0, 10.0, 4.0),
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        // 2 ribs + 2 ladder walls.
+        assert_eq!(segs.solid.len(), 4, "expected 2 ribs + 2 ladders: {:?}", segs.solid);
+        let connectors: Vec<_> = segs
+            .solid
+            .iter()
+            .filter(|(a, b)| (a[1] - b[1]).abs() > 1e-3) // spans the z gap
+            .collect();
+        assert_eq!(connectors.len(), 2, "two ladder walls: {connectors:?}");
+        for (a, b) in connectors {
+            assert!((a[0] - b[0]).abs() > 1e-3, "ladder wall must be slanted: {a:?}->{b:?}");
+        }
+    }
+
+    /// With the planes offset in x so the ribs no longer overlap, no ladder is
+    /// drawn (nothing to connect).
+    #[test]
+    fn coronal_non_overlapping_planes_not_laddered() {
+        let cg = contour_geometry(vec![
+            rect_contour(0.0, 20.0, -10.0, 10.0, 0.0),
+            rect_contour(40.0, 60.0, -10.0, 10.0, 4.0),
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, (2.0, 1.0, 1.0), &basis);
+        assert_eq!(segs.solid.len(), 2, "two ribs, no ladder: {:?}", segs.solid);
+        assert!(
+            !segs.solid.iter().any(|(a, b)| (a[1] - b[1]).abs() > 1e-3),
+            "no cross-plane connector expected"
+        );
     }
 
     #[test]

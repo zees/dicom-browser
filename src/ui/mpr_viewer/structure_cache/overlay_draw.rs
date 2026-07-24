@@ -3,9 +3,9 @@ use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use crate::config::ContourDisplay;
 use crate::model::{Cursor3D, Structure3D};
 
-use super::super::geometry::scale3;
+use super::super::geometry::{dot3, scale3};
 use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
-use super::super::types::{Plane, StructureMaskCache};
+use super::super::types::{HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
 use super::raw_contour::{fallback_intersect_segments, raw_contour_segments, raw_contour_vertices};
 
@@ -14,6 +14,18 @@ type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
 /// One structure's collected screen-space overlay: index, color, solid
 /// segments (in-slab / mesh slice), and faint ghost segments (raw out-of-slab).
 type StructureDraw = (usize, Color32, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>);
+
+/// What `draw_structure_overlays` detected under the cursor this frame.
+#[derive(Default, Clone, Copy)]
+pub(in crate::ui::mpr_viewer) struct OverlayHover {
+    /// `None` when the cursor is not in this viewport (caller keeps its state);
+    /// `Some(idx_opt)` when it is, with the hovered structure index or `None`.
+    pub(in crate::ui::mpr_viewer) structure: Option<Option<usize>>,
+    /// The raw-mode contour vertex under the cursor this frame — `(structure
+    /// index, patient-local mm)` — or `None`. Only the viewport holding the
+    /// mouse yields `Some`.
+    pub(in crate::ui::mpr_viewer) vertex: Option<HoveredVertex>,
+}
 
 // ── Structure overlay rendering ──────────────────────────────────────────────
 
@@ -44,10 +56,11 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     show_contour_vertices: bool,
     ct_origin: [f32; 3],
     prev_hovered: Option<usize>,
+    prev_hovered_vertex: Option<HoveredVertex>,
     structure_volume_mm3: &[Option<f32>],
-) -> Option<Option<usize>> {
+) -> OverlayHover {
     if structures.is_empty() {
-        return None;
+        return OverlayHover::default();
     }
 
     // Voxel-grid offset of the current slice along the viewport's fixed axis.
@@ -177,7 +190,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     // The raw-vertex routine draws a *combined* tooltip (color + name +
     // volume + mm coordinates) when the cursor is on a vertex dot, so we
     // must suppress the separate ROI tooltip below for the same structure.
-    let vertex_tooltip_drawn_for: Option<usize> =
+    // It also rings the vertex propagated from another viewport so the same
+    // recorded point is highlighted across the ACS views.
+    let (vertex_tooltip_drawn_for, hovered_vertex): (Option<usize>, Option<HoveredVertex>) =
         if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
             draw_raw_vertex_dots_and_tooltip(
                 painter,
@@ -192,9 +207,10 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 phys_h,
                 ct_origin,
                 structure_volume_mm3,
+                prev_hovered_vertex,
             )
         } else {
-            None
+            (None, None)
         };
 
     // ── 5. ROI hover tooltip (only in the viewport with the cursor) ────────
@@ -207,10 +223,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
     }
 
-    if cursor_in_viewport {
-        Some(detected)
-    } else {
-        None
+    OverlayHover {
+        structure: cursor_in_viewport.then_some(detected),
+        vertex: hovered_vertex,
     }
 }
 
@@ -327,7 +342,8 @@ fn draw_raw_vertex_dots_and_tooltip(
     phys_h: f32,
     ct_origin: [f32; 3],
     structure_volume_mm3: &[Option<f32>],
-) -> Option<usize> {
+    prev_hovered_vertex: Option<HoveredVertex>,
+) -> (Option<usize>, Option<HoveredVertex>) {
     const DOT_RADIUS: f32 = 2.5;
     const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
 
@@ -360,19 +376,42 @@ fn draw_raw_vertex_dots_and_tooltip(
         }
     }
 
-    let (_, vertex, si) = best_hit?;
-    let structure = structures.get(si)?;
-    let hp = hover_pos?;
+    // The vertex to ring in THIS viewport: the fresh hit (cursor is here) or,
+    // failing that, the vertex hovered in whichever viewport holds the mouse,
+    // propagated from the previous frame. Ringing the propagated point in the
+    // other views is what shows the same recorded point across the ACS planes.
+    let this_frame = best_hit.map(|(_, v, si)| (si, v));
+    if let Some((si, p)) = this_frame.or(prev_hovered_vertex)
+        && let Some(structure) = structures.get(si)
+        && structure.visible
+    {
+        // Only ring it where the point falls within the shown slice slab — the
+        // same condition that decides whether a dot is displayed at all.
+        let (dz, dy, dx) = spacing;
+        let fixed_spacing = match plane {
+            Plane::Axial => dz,
+            Plane::Coronal => dy,
+            Plane::Sagittal => dx,
+        };
+        let tol = (fixed_spacing * 0.5).max(0.1);
+        if (dot3(p, basis.fixed) - plane_mm).abs() <= tol {
+            let in_plane = project_uv(p, basis);
+            let dot_screen =
+                map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
+            // Filled dot + ring, so a propagated point reads as a highlighted
+            // vertex even in views that draw crossings rather than dots.
+            painter.circle_filled(dot_screen, DOT_RADIUS, structure.color);
+            painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, structure.color));
+        }
+    }
 
-    // Highlight the hovered vertex.
-    let in_plane = project_uv(vertex, basis);
-    let dot_screen =
-        map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
-    painter.circle_stroke(
-        dot_screen,
-        DOT_RADIUS + 2.5,
-        Stroke::new(1.5, structure.color),
-    );
+    // Tooltip only where the mouse is (a fresh hit in this viewport).
+    let (Some((_, vertex, si)), Some(hp)) = (best_hit, hover_pos) else {
+        return (None, this_frame);
+    };
+    let Some(structure) = structures.get(si) else {
+        return (None, this_frame);
+    };
 
     // Combined tooltip: ROI swatch + name + volume + absolute patient-mm
     // coordinates. Contour data is stored relative to the CT origin (see
@@ -391,7 +430,7 @@ fn draw_raw_vertex_dots_and_tooltip(
         volume_mm3,
         abs,
     );
-    Some(si)
+    (Some(si), this_frame)
 }
 
 /// Combined ROI + raw-vertex tooltip: color swatch + name + volume + absolute
