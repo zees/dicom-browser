@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use rusqlite::params;
 use uuid::Uuid;
 
-use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
+use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, warn};
 
@@ -278,24 +278,16 @@ impl DicomBackend for FilesystemBackend {
         // Resolve the on-disk path exactly as the full read does, then parse only up
         // to `stop_tag`. Reading from local disk we can genuinely stop early and never
         // touch the trailing payload (e.g. RT Dose pixel data), so this is where the
-        // partial read pays off the most. Try Part-10 (Auto) first and fall back to a
-        // preamble-less dataset, mirroring the filesystem indexer's `open_until`.
+        // partial read pays off the most. The shared lenient opener tolerates
+        // dumped-message encodings (preamble-less meta group, headerless data set),
+        // matching the filesystem indexer's `open_until`.
         let path = self.get_instance(
             study_instance_uid,
             series_instance_uid,
             sop_instance_uid,
             sop_class_uid,
         )?;
-        OpenFileOptions::new()
-            .read_until(stop_tag)
-            .open_file(&path)
-            .or_else(|_| {
-                OpenFileOptions::new()
-                    .read_preamble(ReadPreamble::Never)
-                    .read_until(stop_tag)
-                    .open_file(&path)
-            })
-            .map_err(|e| BackendError(e.to_string()))
+        crate::dicomhelper::open::open_lenient_until(&path, stop_tag).map_err(BackendError)
     }
 
     fn get_series_objects(

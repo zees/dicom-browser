@@ -1,5 +1,6 @@
-use dicom_object::open_file as dicom_open_file;
 use log::warn;
+
+use crate::dicomhelper::open::open_lenient;
 
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::sr_viewer::SrViewer;
@@ -10,7 +11,7 @@ use super::types::{DiffSource, SpecializedViewAction, TabContent, TaskResult, Vi
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
-        let obj = dicom_open_file(&path).ok();
+        let obj = open_lenient(&path).ok();
         let recent_metadata = obj
             .as_ref()
             .map(|obj| RecentItemMetadata::from_dicom_object(&path, obj))
@@ -86,7 +87,7 @@ impl DicomBrowserApp {
     }
 
     pub(super) fn open_local_structured_report_file(&mut self, path: std::path::PathBuf) {
-        let Ok(obj) = dicom_open_file(&path) else {
+        let Ok(obj) = open_lenient(&path) else {
             self.status = format!("Could not parse local SR file: {}", path.display());
             return;
         };

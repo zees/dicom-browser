@@ -8,7 +8,6 @@ use std::time::UNIX_EPOCH;
 
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
-use dicom_object::{OpenFileOptions, file::ReadPreamble};
 
 use crate::backend::{is_rtdose, is_rtimage, is_rtplan, is_rtstruct, is_spatial_reg, is_structured_report};
 
@@ -73,20 +72,11 @@ fn get_str(obj: &dicom_object::DefaultDicomObject, tag: Tag) -> String {
 // Top-level parse entry point
 // ---------------------------------------------------------------------------
 
-/// Open a DICOM file up to `stop_tag`, trying Part-10 (Auto) first and falling
-/// back to a preamble-less dataset (Never) for files stored without a preamble.
+/// Open a DICOM file up to `stop_tag`, tolerating dumped-message encodings
+/// (preamble-less file meta group, or a headerless data set) via the shared
+/// lenient opener.
 fn open_until(path: &Path, stop_tag: Tag) -> Option<dicom_object::DefaultDicomObject> {
-    OpenFileOptions::new()
-        .read_until(stop_tag)
-        .open_file(path)
-        .ok()
-        .or_else(|| {
-            OpenFileOptions::new()
-                .read_preamble(ReadPreamble::Never)
-                .read_until(stop_tag)
-                .open_file(path)
-                .ok()
-        })
+    crate::dicomhelper::open::open_lenient_until(path, stop_tag).ok()
 }
 
 /// Parse a DICOM file and extract all indexable data.

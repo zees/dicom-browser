@@ -6,9 +6,8 @@ use dicom_core::header::Header;
 use dicom_core::value::Value as DicomValue;
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
-use dicom_object::file::ReadPreamble;
 use dicom_object::mem::InMemElement;
-use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
 // ---------------------------------------------------------------------------
 // Tree node model
@@ -219,10 +218,7 @@ pub struct DicomFileState {
 impl DicomFileState {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        let obj = OpenFileOptions::new()
-            .read_preamble(ReadPreamble::Auto)
-            .open_file(&path)
-            .map_err(|e| e.to_string())?;
+        let obj = crate::dicomhelper::open::open_lenient(&path)?;
         Ok(Self::from_object(path, obj))
     }
 

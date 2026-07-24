@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use rusqlite::params;
 use walkdir::WalkDir;
 
-use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
+use dicom_object::DefaultDicomObject;
 
 use log::{debug, info, trace, warn};
 
@@ -308,9 +308,7 @@ pub(super) fn fs_series_read_workers() -> usize {
 /// bad instance does not abort the whole series.
 /// Reachable from `backend_impl.rs` (`get_series_objects`), outside the `scan` module.
 pub(super) fn open_series_object(path: &std::path::Path) -> Option<DefaultDicomObject> {
-    OpenFileOptions::new()
-        .read_preamble(ReadPreamble::Auto)
-        .open_file(path)
+    crate::dicomhelper::open::open_lenient(path)
         .map_err(|e| warn!("FS get_series_objects: read {} failed: {e}", path.display()))
         .ok()
 }
