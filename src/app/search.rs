@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::backend::LoadState;
+use crate::ui::tree_view::TreeSelection;
 
 use super::DicomBrowserApp;
 use super::types::TaskResult;
@@ -9,6 +10,9 @@ use super::types::TaskResult;
 pub(super) struct SearchUiState {
     /// Whether the search panel is shown in the sidebar.
     pub(super) active: bool,
+    /// One-shot request to move keyboard focus into the search text field
+    /// (set when the panel is opened via the context menu or Ctrl+F).
+    pub(super) focus_request: bool,
     /// Scope (indices into patients/studies/series, set when user opens search).
     pub(super) scope_pi: usize,
     pub(super) scope_si: Option<usize>,
@@ -354,5 +358,108 @@ impl DicomBrowserApp {
             "Search complete: {} node(s) matched \"{}\"",
             total, self.browser_tabs[tab_idx].search.text
         );
+    }
+
+    /// Ordered list of search-match navigation targets (the most-specific
+    /// matched node at each hit), in tree display order. A node is a target
+    /// only when it has no matched descendant, so a single deep hit is one
+    /// stop rather than one per ancestor level.
+    fn search_match_targets(&self, tab_idx: usize) -> Vec<TreeSelection> {
+        let tab = &self.browser_tabs[tab_idx];
+        let marks = &tab.search_marks;
+        if !marks.active {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for (pi, patient) in tab.patients.iter().enumerate() {
+            if !marks.patients.contains(&pi) {
+                continue;
+            }
+            let mut any_study = false;
+            for (si, study) in patient.studies.iter().enumerate() {
+                if !marks.studies.contains(&(pi, si)) {
+                    continue;
+                }
+                any_study = true;
+                let mut any_series = false;
+                for (ri, series) in study.series.iter().enumerate() {
+                    if !marks.series.contains(&(pi, si, ri)) {
+                        continue;
+                    }
+                    any_series = true;
+                    let mut any_inst = false;
+                    for ii in 0..series.instances.len() {
+                        if marks.instances.contains(&(pi, si, ri, ii)) {
+                            any_inst = true;
+                            targets.push(TreeSelection {
+                                patient_idx: Some(pi),
+                                study_idx: Some(si),
+                                series_idx: Some(ri),
+                                instance_idx: Some(ii),
+                            });
+                        }
+                    }
+                    if !any_inst {
+                        targets.push(TreeSelection {
+                            patient_idx: Some(pi),
+                            study_idx: Some(si),
+                            series_idx: Some(ri),
+                            instance_idx: None,
+                        });
+                    }
+                }
+                if !any_series {
+                    targets.push(TreeSelection {
+                        patient_idx: Some(pi),
+                        study_idx: Some(si),
+                        series_idx: None,
+                        instance_idx: None,
+                    });
+                }
+            }
+            if !any_study {
+                targets.push(TreeSelection {
+                    patient_idx: Some(pi),
+                    study_idx: None,
+                    series_idx: None,
+                    instance_idx: None,
+                });
+            }
+        }
+        targets
+    }
+
+    /// Step the tree selection to the next (or previous, when `backwards`)
+    /// search match: select the node, expand its ancestors so it is visible,
+    /// and request a scroll to it on the next render.
+    pub(super) fn goto_search_match(&mut self, tab_idx: usize, backwards: bool) {
+        let targets = self.search_match_targets(tab_idx);
+        if targets.is_empty() {
+            return;
+        }
+        let tab = &mut self.browser_tabs[tab_idx];
+        let next_idx = match targets.iter().position(|t| *t == tab.selection) {
+            Some(i) if backwards => (i + targets.len() - 1) % targets.len(),
+            Some(i) => (i + 1) % targets.len(),
+            None if backwards => targets.len() - 1,
+            None => 0,
+        };
+        let target = targets[next_idx].clone();
+
+        // Expand only the ancestors needed to render the target row.
+        let pi = target.patient_idx.unwrap();
+        tab.tree_state.patients_open[pi] = true;
+        if let (Some(si), Some(_)) = (target.study_idx, target.series_idx) {
+            tab.tree_state.studies_open[pi][si] = true;
+        }
+        if let (Some(si), Some(ri), Some(_)) =
+            (target.study_idx, target.series_idx, target.instance_idx)
+        {
+            tab.tree_state.series_open[pi][si][ri] = true;
+        }
+
+        tab.selection = target;
+        tab.tree_state.scroll_to_selection = crate::ui::tree_view::PendingScroll::Center;
+        self.status = format!("Match {}/{}", next_idx + 1, targets.len());
     }
 }

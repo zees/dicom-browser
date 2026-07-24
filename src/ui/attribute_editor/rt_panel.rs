@@ -119,6 +119,7 @@ impl AttributeEditorDialog {
                     .striped(true)
                     .resizable(true)
                     .vscroll(false)
+                    .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(35.0).at_least(30.0))
                     .column(Column::initial(120.0).at_least(60.0))

@@ -249,6 +249,9 @@ impl DicomBrowserApp {
                 }
                 TreeAction::OpenSearch { pi, si, ri, ii } => {
                     self.browser_tabs[self.active_browser].search.active = true;
+                    // Move keyboard focus into the search field so the user can
+                    // start typing immediately once the panel opens.
+                    self.browser_tabs[self.active_browser].search.focus_request = true;
                     // Select the node the search was opened on so both the displayed
                     // attributes and the search scope (derived from the selection at
                     // search time) reflect it.
@@ -967,7 +970,8 @@ impl DicomBrowserApp {
                                             .series_open[pi][si][ri] = true;
                                         self.browser_tabs[self.active_browser]
                                             .tree_state
-                                            .scroll_to_selection = true;
+                                            .scroll_to_selection =
+                                            crate::ui::tree_view::PendingScroll::Center;
                                         self.browser_tabs[self.active_browser]
                                             .tree_state
                                             .refs_open
