@@ -55,6 +55,10 @@ impl eframe::App for DicomBrowserApp {
             self.status = msg;
         }
 
+        // Ctrl-Tab / Ctrl-Shift-Tab cycle the active viewer tab. Handled before
+        // the fullscreen sync below so a switch is reflected the same frame.
+        self.handle_viewer_tab_shortcuts(ui.ctx());
+
         // ── Sync MPR fullscreen state from the active viewer ──────────────────
         // Read what the viewer decided last frame, then update the OS viewport.
         let viewer_wants_fullscreen = self

@@ -5,6 +5,31 @@ use super::super::tabs::TabAction;
 use super::super::types::{DiffSource, TabContent};
 
 impl DicomBrowserApp {
+    /// Cycle the active viewer tab with Ctrl-Tab (forward) / Ctrl-Shift-Tab
+    /// (backward), wrapping around the ends. Only active when the Viewer section
+    /// is visible and holds more than one tab. The two shortcuts are consumed so
+    /// they never fall through to egui's Tab focus navigation.
+    pub(super) fn handle_viewer_tab_shortcuts(&mut self, ctx: &egui::Context) {
+        let n = self.instance_tabs.len();
+        if !self.show_viewer || n < 2 {
+            return;
+        }
+        let (forward, backward) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab),
+                i.consume_key(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::Tab,
+                ),
+            )
+        });
+        if forward {
+            self.active_tab = (self.active_tab + 1) % n;
+        } else if backward {
+            self.active_tab = (self.active_tab + n - 1) % n;
+        }
+    }
+
     pub(super) fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
         for action in actions {
             match action {
