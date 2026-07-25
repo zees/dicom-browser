@@ -54,7 +54,7 @@ impl DeleteCapable for FilesystemBackend {
                 };
                 targets.push(delete_target_from_record(rec));
 
-                for edge in query_references(conn, REFERENCES_FROM_SQL, &sop, true)? {
+                for edge in query_references(conn, REFERENCES_FROM_SQL, &sop, &root, true)? {
                     if edge.available && visited.insert(edge.to_sop_instance_uid.clone()) {
                         queue.push_back(edge.to_sop_instance_uid);
                     }

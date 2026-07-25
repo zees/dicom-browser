@@ -29,9 +29,24 @@ pub(super) struct BvhNode {
     pub(super) right: i32,
 }
 
+/// Orthonormal frame of a tilted contour stack: `u`, `v` span the contour
+/// plane and `w = u × v` is the stack normal. Grid coordinates in a
+/// `SignedDistanceField` carrying `Some(frame)` are projections onto these
+/// axes, so a grid point `[a, b, c]` maps to world mm `a·u + b·v + c·w`.
+#[derive(Clone, Copy)]
+pub(super) struct StackFrame {
+    pub(super) u: [f32; 3],
+    pub(super) v: [f32; 3],
+    pub(super) w: [f32; 3],
+}
+
 pub(super) struct SignedDistanceField {
     pub(super) origin: [f32; 3],
     pub(super) spacing: [f32; 3],
     pub(super) dims: [usize; 3],
     pub(super) data: Vec<f32>,
+    /// `None` ⇒ world-axis-aligned grid (contours assumed axial — the existing
+    /// fast path). `Some(frame)` ⇒ grid built in the tilted stack's own frame;
+    /// mesh vertices are rotated back to volume-local mm after marching.
+    pub(super) frame: Option<StackFrame>,
 }

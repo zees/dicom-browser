@@ -380,6 +380,93 @@ pub(super) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
     }
 }
 
+/// Reconstruct `Structure3D`s from an RTSTRUCT object alone — no backend, no CT
+/// volume, no origin shift (contours stay in absolute patient LPS). Used by the
+/// attribute editor's ROI 3D preview, where only the RTSTRUCT file is loaded.
+///
+/// Unlike [`materialize_structures`], this never drops contours for missing
+/// image references: when an ROI carries no embedded sampling geometry (classic
+/// axial RTSTRUCTs that would derive it from the referenced CT), a default axial
+/// geometry is synthesized from the contour points so the mesh pipeline can
+/// still reconstruct a surface.
+pub(crate) fn structures_from_rtstruct_standalone(obj: &DefaultDicomObject) -> Vec<Structure3D> {
+    let parsed = parse_rtstruct(obj);
+    let source = StructureSource {
+        modality: "RTSTRUCT".to_owned(),
+        label: parsed.ss_label.clone(),
+        key: parsed.sop_uid.clone(),
+    };
+
+    let mut out = Vec::new();
+    for st in parsed.structures {
+        let mut contours: Vec<Vec<[f32; 3]>> = Vec::new();
+        let mut contour_sampling: Vec<ContourSamplingMetadata> = Vec::new();
+        for c in st.contours {
+            if c.points_patient_mm.len() < 3 {
+                continue;
+            }
+            contour_sampling.push(ContourSamplingMetadata {
+                referenced_sop_instance_uid: (!c.ref_sop_instance_uid.is_empty())
+                    .then(|| c.ref_sop_instance_uid.clone()),
+                sampling_geometry: c.sampling_geometry.clone(),
+                plane_offset_mm: None,
+            });
+            contours.push(c.points_patient_mm);
+        }
+        if contours.is_empty() {
+            continue;
+        }
+
+        let sampling_geometry = st
+            .sampling_geometry
+            .clone()
+            .or_else(|| synthesize_axial_sampling_geometry(&contours));
+
+        out.push(Structure3D {
+            name: st.name,
+            interpreted_type: st.interpreted_type,
+            color: st.color,
+            visible: true,
+            geometry: StructureGeometry::Contours(ContourGeometry {
+                sampling_geometry,
+                contours,
+                contour_sampling,
+            }),
+            source: source.clone(),
+        });
+    }
+    out
+}
+
+/// Synthesize an axial `SamplingGeometry` from a stack of contours: identity
+/// (axial) orientation, image position at the first contour point, unit pixel
+/// spacing, and slice spacing from the median gap between distinct contour z
+/// values. Mirrors the geometry the mesh unit tests feed `build_structure_mesh`.
+fn synthesize_axial_sampling_geometry(contours: &[Vec<[f32; 3]>]) -> Option<SamplingGeometry> {
+    let first_point = *contours.iter().find_map(|c| c.first())?;
+
+    let mut zs: Vec<f32> = contours
+        .iter()
+        .filter_map(|c| c.first().map(|p| p[2]))
+        .collect();
+    zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut gaps: Vec<f32> = zs
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .filter(|g| *g > 1e-3)
+        .collect();
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let slice_spacing = gaps.get(gaps.len() / 2).copied().unwrap_or(1.0).max(0.1);
+
+    Some(SamplingGeometry {
+        source: SamplingGeometrySource::SourcePixelPlanes,
+        image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        image_position: Some(first_point),
+        pixel_spacing: Some((1.0, 1.0)),
+        slice_spacing: Some(slice_spacing),
+    })
+}
+
 fn parse_sampling_geometry(obj: &DefaultDicomObject) -> Option<SamplingGeometry> {
     // Global fallback: only read top-level SPPC from the RTSTRUCT root item.
     // ROI-level SPPC is parsed per structure and should not be collapsed into

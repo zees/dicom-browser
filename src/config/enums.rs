@@ -101,6 +101,33 @@ impl ContourDisplay {
     }
 }
 
+/// How wide the raw-mode axial "capture slab" is — i.e. how far a recorded
+/// contour plane may sit from the current slice and still be drawn. Only
+/// affects the raw (no-smoothing) axial overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContourCapture {
+    /// `½·min(image slice spacing, contour plane spacing)` (default). For dense
+    /// HDSS Source-Pixel-Planes stacks this shows only the nearest recorded
+    /// plane; for 1:1 (BRTO) data it equals the legacy `½·slice-spacing`.
+    #[default]
+    Auto,
+    /// Legacy behaviour: `½·image slice spacing`, independent of contour density.
+    SliceSpacing,
+    /// A fixed half-width in mm (see `contour_capture_mm`).
+    Custom,
+}
+
+impl ContourCapture {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContourCapture::Auto => "Auto (adapt to contour spacing)",
+            ContourCapture::SliceSpacing => "½ image slice spacing",
+            ContourCapture::Custom => "Custom",
+        }
+    }
+}
+
 /// How aggressively the 3D pane pre-blurs the CT volume before extracting
 /// skin/bone iso-surfaces. Higher = smoother mesh, slightly less detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

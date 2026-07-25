@@ -34,6 +34,7 @@ mod tree_actions;
 mod types;
 mod zip_extract;
 
+pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
 
 use crate::config::{AppSettings, Config};

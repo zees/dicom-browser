@@ -86,7 +86,9 @@ pub(in crate::ui::mpr_viewer) fn build_structure_slice_cache_with_progress(
 
 // ── Contour resolution (geometry-aware sampling) ─────────────────────────────
 
-fn resolve_contour_sampling(cg: &ContourGeometry) -> Vec<ResolvedContourSampling> {
+pub(in crate::ui::mpr_viewer) fn resolve_contour_sampling(
+    cg: &ContourGeometry,
+) -> Vec<ResolvedContourSampling> {
     let mut resolved = Vec::new();
 
     for (contour_index, points_mm) in cg.contours.iter().enumerate() {

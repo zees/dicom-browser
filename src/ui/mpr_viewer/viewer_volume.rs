@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::config::{ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
+use crate::config::{ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
 use crate::model::{Cursor3D, ImageVolume, RawFrame};
 
 use super::{BaseImageSet, MprViewer};
@@ -24,6 +24,12 @@ impl MprViewer {
 
     pub fn set_show_contour_vertices(&mut self, on: bool) {
         self.show_contour_vertices = on;
+    }
+
+    /// Set the raw-mode axial capture range. Display-only, no rebuild needed.
+    pub fn set_contour_capture(&mut self, mode: ContourCapture, custom_mm: f32) {
+        self.contour_capture = mode;
+        self.contour_capture_mm = custom_mm;
     }
 
     /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh

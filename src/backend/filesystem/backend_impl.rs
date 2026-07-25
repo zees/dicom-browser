@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use rusqlite::params;
 use uuid::Uuid;
 
-use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
+use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, warn};
 
@@ -14,7 +14,7 @@ use crate::backend::{
 };
 use super::db::{
     file_path_for_sop_in_root, finalize_db_connection, open_db, paths_for_series_in_root,
-    root_scope_params,
+    root_scope_params, series_for_study_in_root,
 };
 use super::parser::{
     InstanceRecord, group_into_patients, instance_attributes_from_record, record_matches_query,
@@ -116,29 +116,13 @@ impl DicomBackend for FilesystemBackend {
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
+        // Scope to the active root so that Series indexed under a previously
+        // opened location (shared cache DB, same study UID) don't leak into the
+        // tree as phantom nodes that can't be expanded.
+        let root = self.root_path_str();
         self.with_db_connection(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT series_instance_uid, series_number, modality, series_description,
-                        MIN(content_date), MIN(content_time)
-                 FROM instances WHERE study_instance_uid = ?1
-                 GROUP BY series_instance_uid",
-                )
-                .map_err(|e| BackendError(e.to_string()))?;
-
-            let series: Vec<Series> = stmt
-                .query_map(params![study_instance_uid], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4).unwrap_or_default(),
-                        row.get::<_, String>(5).unwrap_or_default(),
-                    ))
-                })
-                .map_err(|e| BackendError(e.to_string()))?
-                .filter_map(|r| r.ok())
+            let series: Vec<Series> = series_for_study_in_root(conn, study_instance_uid, &root)?
+                .into_iter()
                 .map(|(uid, num, modality, desc, s_date, s_time)| Series {
                     series_instance_uid: uid.clone(),
                     series_number: num.clone(),
@@ -278,24 +262,16 @@ impl DicomBackend for FilesystemBackend {
         // Resolve the on-disk path exactly as the full read does, then parse only up
         // to `stop_tag`. Reading from local disk we can genuinely stop early and never
         // touch the trailing payload (e.g. RT Dose pixel data), so this is where the
-        // partial read pays off the most. Try Part-10 (Auto) first and fall back to a
-        // preamble-less dataset, mirroring the filesystem indexer's `open_until`.
+        // partial read pays off the most. The shared lenient opener tolerates
+        // dumped-message encodings (preamble-less meta group, headerless data set),
+        // matching the filesystem indexer's `open_until`.
         let path = self.get_instance(
             study_instance_uid,
             series_instance_uid,
             sop_instance_uid,
             sop_class_uid,
         )?;
-        OpenFileOptions::new()
-            .read_until(stop_tag)
-            .open_file(&path)
-            .or_else(|_| {
-                OpenFileOptions::new()
-                    .read_preamble(ReadPreamble::Never)
-                    .read_until(stop_tag)
-                    .open_file(&path)
-            })
-            .map_err(|e| BackendError(e.to_string()))
+        crate::dicomhelper::open::open_lenient_until(&path, stop_tag).map_err(BackendError)
     }
 
     fn get_series_objects(

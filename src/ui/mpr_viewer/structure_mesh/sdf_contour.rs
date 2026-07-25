@@ -3,10 +3,15 @@
 use log::warn;
 use rayon::prelude::*;
 
+use super::super::geometry::{cross3, dot3, normalize3};
 use super::super::types::ResolvedContourSampling;
-use super::types::SignedDistanceField;
+use super::types::{SignedDistanceField, StackFrame};
 
 pub(super) const MAX_SDF_VOXELS: usize = 5_000_000;
+
+/// Cosine threshold (~2.6°) above which a contour stack counts as axial: its
+/// normal is close enough to +z that the world-axis fast path is used unchanged.
+const NEAR_AXIAL_DOT: f32 = 0.999;
 
 /// Build an axis-aligned signed-distance field that brackets all contours.
 pub(super) fn build_sdf(
@@ -32,11 +37,35 @@ pub(super) fn build_sdf_with_budget(
         return None;
     }
 
-    // ── 1. Bounding box (patient mm) across all contour points ──────────────
+    // Tilted (HDSS) contour stacks are reconstructed in their own orthonormal
+    // frame so the axis-aligned grid brackets the contour planes snugly; the
+    // resulting mesh vertices are rotated back to volume-local mm after
+    // marching (see `mesh_from_sdf`). Near-axial stacks return `None` and take
+    // the world-axis path below unchanged (grid + output bit-identical).
+    let frame = derive_stack_frame(resolved);
+    let local: Option<Vec<Vec<[f32; 3]>>> = frame.map(|f| {
+        resolved
+            .iter()
+            .map(|r| {
+                r.points_mm
+                    .iter()
+                    .map(|p| [dot3(*p, f.u), dot3(*p, f.v), dot3(*p, f.w)])
+                    .collect()
+            })
+            .collect()
+    });
+    // Contour points in grid coordinates: local (stack-frame) when tilted, else
+    // the original world points. The `None` path only allocates references.
+    let views: Vec<&[[f32; 3]]> = match &local {
+        Some(l) => l.iter().map(|v| v.as_slice()).collect(),
+        None => resolved.iter().map(|r| r.points_mm.as_slice()).collect(),
+    };
+
+    // ── 1. Bounding box (grid coords) across all contour points ─────────────
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
-    for r in resolved {
-        for p in &r.points_mm {
+    for poly in &views {
+        for p in *poly {
             for i in 0..3 {
                 if p[i] < min[i] {
                     min[i] = p[i];
@@ -108,24 +137,26 @@ pub(super) fn build_sdf_with_budget(
     let ny = dims[1];
     let nz = dims[2];
 
-    // ── 3. Group contours by their z-plane (assumes axial RTSS contours) ────
-    // Each (z_mm, list-of-polygons) tuple is one contour plane.
+    // ── 3. Group contours by their stack-normal plane ───────────────────────
+    // Each (z_mm, list-of-polygons) tuple is one contour plane. In grid coords
+    // the third component is the projection onto the stack normal (world z for
+    // the axial fast path, `dot(p, w)` for a tilted stack).
     let mut planes: Vec<(f32, Vec<&[[f32; 3]]>)> = Vec::new();
-    for r in resolved {
-        if r.points_mm.len() < 3 {
+    for poly in &views {
+        if poly.len() < 3 {
             continue;
         }
-        let z_mm = r.points_mm[0][2];
+        let z_mm = poly[0][2];
         let mut inserted = false;
         for (existing_z, polys) in planes.iter_mut() {
             if (*existing_z - z_mm).abs() <= 0.25 * dz {
-                polys.push(r.points_mm.as_slice());
+                polys.push(*poly);
                 inserted = true;
                 break;
             }
         }
         if !inserted {
-            planes.push((z_mm, vec![r.points_mm.as_slice()]));
+            planes.push((z_mm, vec![*poly]));
         }
     }
     if planes.is_empty() {
@@ -160,7 +191,88 @@ pub(super) fn build_sdf_with_budget(
         spacing,
         dims,
         data,
+        frame,
     })
+}
+
+/// Derive the contour stack's orthonormal frame `(u, v, w)`, with `w` the stack
+/// normal. Returns `None` for near-axial stacks (use the world-axis fast path)
+/// or underdetermined input — never panics; degenerate cases fall back or bail.
+fn derive_stack_frame(resolved: &[ResolvedContourSampling]) -> Option<StackFrame> {
+    // Preferred: the IOP carried by the sampling geometry (HDSS Source Pixel
+    // Planes or the referenced image). Re-derive the normal from the cosines;
+    // DICOM direction cosines can drift from exact orthonormality in f32.
+    let iop_w = resolved
+        .iter()
+        .find_map(|r| r.geometry.image_orientation)
+        .map(|iop| {
+            let col = normalize3([iop[0], iop[1], iop[2]]);
+            let row = normalize3([iop[3], iop[4], iop[5]]);
+            normalize3(cross3(col, row))
+        })
+        .filter(|w| dot3(*w, *w) >= 0.5);
+
+    let w = match iop_w {
+        Some(w) => w,
+        None => {
+            // Fallback: area-weighted average of per-contour Newell normals,
+            // each flipped into the first contour's hemisphere before summing.
+            let mut acc = [0.0f32; 3];
+            let mut reference: Option<[f32; 3]> = None;
+            for r in resolved {
+                let Some(mut n) = newell_normal(&r.points_mm) else {
+                    continue;
+                };
+                match reference {
+                    Some(rf) if dot3(n, rf) < 0.0 => n = [-n[0], -n[1], -n[2]],
+                    Some(_) => {}
+                    None => reference = Some(n),
+                }
+                acc = [acc[0] + n[0], acc[1] + n[1], acc[2] + n[2]];
+            }
+            let w = normalize3(acc);
+            if dot3(w, w) < 0.5 {
+                return None;
+            }
+            w
+        }
+    };
+
+    // Flip into the +z hemisphere so the near-axial test is sign-stable.
+    let w = if w[2] < 0.0 { [-w[0], -w[1], -w[2]] } else { w };
+    if w[2].abs() >= NEAR_AXIAL_DOT {
+        return None; // Axial enough — keep the world-axis fast path.
+    }
+
+    // Any orthonormal in-plane basis works; the mesh is rotated back through the
+    // same (u, v, w) afterwards, so the in-plane orientation is immaterial.
+    let mut u = cross3([0.0, 0.0, 1.0], w);
+    if dot3(u, u) < 1e-6 {
+        u = cross3([1.0, 0.0, 0.0], w);
+    }
+    let u = normalize3(u);
+    let v = normalize3(cross3(w, u));
+    if dot3(u, u) < 0.5 || dot3(v, v) < 0.5 {
+        return None;
+    }
+    Some(StackFrame { u, v, w })
+}
+
+/// Newell's-method normal of one polygon (magnitude proportional to area).
+/// `None` when the polygon is degenerate (fewer than 3 points or ~zero area).
+fn newell_normal(points: &[[f32; 3]]) -> Option<[f32; 3]> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut n = [0.0f32; 3];
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    (dot3(n, n) > 1e-12).then_some(n)
 }
 
 /// Compute a 2D signed-distance slice for a single axial contour plane.

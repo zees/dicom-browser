@@ -89,6 +89,47 @@ pub(in crate::backend::filesystem) fn paths_for_series_in_root(
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
+/// One Series summary row as read by [`series_for_study_in_root`]:
+/// `(series_uid, series_number, modality, series_description, content_date, content_time)`.
+pub(in crate::backend::filesystem) type SeriesSummaryRow =
+    (String, String, String, String, String, String);
+
+/// Resolve the Series of a study, scoped to the active root. Returns one row per
+/// distinct `series_instance_uid` (see [`SeriesSummaryRow`]). The cache DB is
+/// shared across every folder ever opened, so the same study UID can appear under
+/// multiple roots; scoping to `file_path` ensures the tree shows only the Series
+/// physically present under the folder the user is browsing.
+/// Reachable from `backend_impl.rs` (`query_series`), outside the `db` module.
+pub(in crate::backend::filesystem) fn series_for_study_in_root(
+    conn: &Connection,
+    study_instance_uid: &str,
+    root_path_str: &str,
+) -> Result<Vec<SeriesSummaryRow>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    let mut stmt = conn
+        .prepare(
+            "SELECT series_instance_uid, series_number, modality, series_description, \
+                    MIN(content_date), MIN(content_time) \
+             FROM instances \
+             WHERE study_instance_uid = ?1 AND (file_path = ?2 OR file_path LIKE ?3) \
+             GROUP BY series_instance_uid",
+        )
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map(params![study_instance_uid, root_exact, root_prefix], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4).unwrap_or_default(),
+                row.get::<_, String>(5).unwrap_or_default(),
+            ))
+        })
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 /// Reachable from `scan.rs` (`scan_and_sync`), outside the `db` module.
 pub(in crate::backend::filesystem) fn load_all_for_root(
     conn: &Connection,
@@ -188,14 +229,19 @@ pub(in crate::backend::filesystem) fn query_references(
     conn: &Connection,
     sql: &str,
     uid: &str,
+    // Active root, scoping the `instances` JOIN so the endpoint's `available`
+    // flag / derived study/series/modality reflect the folder being browsed
+    // rather than any other root in the shared cache DB. Bound as `?2`/`?3`.
+    root_path_str: &str,
     // Whether an empty endpoint modality may be derived from `to_sop_class_uid`.
     // Only valid for outgoing references, where that class UID describes the
     // endpoint; for incoming references it describes the queried instance itself.
     derive_modality_fallback: bool,
 ) -> Result<Vec<InstanceReference>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
     let mut stmt = conn.prepare(sql).map_err(|e| BackendError(e.to_string()))?;
     let refs = stmt
-        .query_map(params![uid], |row| {
+        .query_map(params![uid, root_exact, root_prefix], |row| {
             let to_sop_class_uid: String = row.get(2)?;
             // The indexed modality of the endpoint instance, empty when it is not
             // present locally; optionally derived from the SOP Class UID.
@@ -435,5 +481,41 @@ mod tests {
             3,
             "study scope covers both series under the root"
         );
+    }
+
+    #[test]
+    fn series_for_study_is_root_scoped() {
+        // Same study UID cached under two roots (the dataset was copied to a
+        // subset folder). Querying under root R must return only the two series
+        // whose files live under R, never the extra series indexed under Other.
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_full_schema();
+        let root = format!("{sep}data{sep}R");
+        let other = format!("{sep}data{sep}Other");
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}a.dcm"), "p", "st", "se1", "s1"),
+            1,
+        );
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}b.dcm"), "p", "st", "se2", "s2"),
+            1,
+        );
+        // Same study, but this series only exists under the other root — it must
+        // not leak into the tree when browsing R.
+        insert_instance(
+            &conn,
+            &rec(&format!("{other}{sep}c.dcm"), "p", "st", "se3", "s3"),
+            1,
+        );
+
+        let mut series: Vec<String> = series_for_study_in_root(&conn, "st", &root)
+            .unwrap()
+            .into_iter()
+            .map(|(uid, ..)| uid)
+            .collect();
+        series.sort();
+        assert_eq!(series, vec!["se1".to_owned(), "se2".to_owned()]);
     }
 }

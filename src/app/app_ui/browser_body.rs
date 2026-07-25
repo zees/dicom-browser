@@ -4,6 +4,7 @@ use crate::ui::structure_view::{self, QueryAttributesSearch, StructureViewConten
 use crate::ui::tree_view;
 
 use super::super::DicomBrowserApp;
+use super::super::navigation::TreeNav;
 use super::super::tabs::{
     BrowserTabAction, area_title_tab, show_browser_tab_strip, show_loading_spinner,
 };
@@ -38,6 +39,87 @@ impl DicomBrowserApp {
             self.show_browser_tab_picker(ui);
         } else {
             self.show_browser_body(ui);
+
+            // Ctrl+F opens the Search panel for the currently selected tree
+            // node (patient / study / series / instance scope). Scoped to when
+            // the pointer is over the Tree View area so it doesn't collide with
+            // the attribute editor's own Ctrl+F in the viewer panel.
+            if ui.rect_contains_pointer(area_rect)
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            {
+                let sel = self.browser_tabs[self.active_browser].selection.clone();
+                if let Some(pi) = sel.patient_idx {
+                    self.handle_tree_actions(
+                        vec![tree_view::TreeAction::OpenSearch {
+                            pi,
+                            si: sel.study_idx,
+                            ri: sel.series_idx,
+                            ii: sel.instance_idx,
+                        }],
+                        ui,
+                    );
+                }
+            }
+
+            // F3 / Shift+F3 step the selection through the search matches once a
+            // search has run. Scoped to the hovered Tree View area, like Ctrl+F,
+            // so it doesn't collide with the attribute editor's own F3.
+            if self.browser_tabs[self.active_browser].search_marks.active
+                && ui.rect_contains_pointer(area_rect)
+            {
+                let (next, prev) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::F3),
+                        i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3),
+                    )
+                });
+                if next || prev {
+                    self.goto_search_match(self.active_browser, prev);
+                }
+            }
+
+            // Arrow keys navigate the tree: Up/Down move between visible rows,
+            // Right unfolds / descends, Left folds / ascends. Scoped to the
+            // hovered Tree View area, and suppressed while a text field (search
+            // box, address bar) is capturing the keyboard so typing still works.
+            if ui.rect_contains_pointer(area_rect) && !ui.ctx().egui_wants_keyboard_input() {
+                let (nav, enter) = ui.input_mut(|i| {
+                    let nav = if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        Some(TreeNav::Down)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        Some(TreeNav::Up)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                        Some(TreeNav::Right)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                        Some(TreeNav::Left)
+                    } else {
+                        None
+                    };
+                    let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    (nav, enter)
+                });
+                if let Some(nav) = nav {
+                    self.navigate_tree(self.active_browser, nav);
+                }
+                if enter {
+                    // Enter behaves like a double-click on the selected node:
+                    // activate an instance, or fold/unfold a patient/study/series.
+                    let sel = self.browser_tabs[self.active_browser].selection.clone();
+                    if let (Some(pi), Some(si), Some(ri), Some(ii)) = (
+                        sel.patient_idx,
+                        sel.study_idx,
+                        sel.series_idx,
+                        sel.instance_idx,
+                    ) {
+                        self.handle_tree_actions(
+                            vec![tree_view::TreeAction::InstanceActivated(pi, si, ri, ii)],
+                            ui,
+                        );
+                    } else if sel.patient_idx.is_some() {
+                        self.toggle_tree_selection(self.active_browser);
+                    }
+                }
+            }
         }
 
         // 2) The Structure View drawer, on top.
@@ -131,9 +213,12 @@ impl DicomBrowserApp {
     /// Render the Structure View pane's content and dispatch its search / RT
     /// bundle actions. Assumes the caller has already drawn the title tab.
     fn show_structure_view_body(&mut self, ui: &mut egui::Ui) {
+        let mut close_request = false;
         let tab = &mut self.browser_tabs[self.active_browser];
         let mut search_ctx = QueryAttributesSearch {
             active: tab.search.active,
+            focus_request: &mut tab.search.focus_request,
+            close_request: &mut close_request,
             text: &mut tab.search.text,
             running: tab.search.running,
             pending: tab.search.pending,
@@ -149,6 +234,11 @@ impl DicomBrowserApp {
             self.rt_bundle_state.as_ref(),
             &mut rt_bundle_actions,
         );
+        if close_request {
+            // Esc in an empty search field: close the panel and drop highlights.
+            self.browser_tabs[self.active_browser].search.active = false;
+            self.browser_tabs[self.active_browser].search_marks.clear();
+        }
         match self.structure_view_content {
             StructureViewContent::QueryAttributes => {
                 if panel_action {

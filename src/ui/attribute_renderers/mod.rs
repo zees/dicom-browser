@@ -1,5 +1,6 @@
 use dicom_core::Tag;
 
+mod contour;
 mod datetime;
 mod geometry;
 mod person_name;
@@ -7,6 +8,7 @@ mod special;
 
 pub use special::RawRenderer;
 
+use contour::ContourDataRenderer;
 use datetime::{DaRenderer, DtRenderer, TmRenderer};
 use geometry::{FrameOfReferenceTransformationMatrixRenderer, ImageOrientationPatientRenderer};
 use person_name::PnRenderer;
@@ -69,6 +71,7 @@ impl RendererRegistry {
         r.register(Box::new(TmRenderer));
         r.register(Box::new(ImageOrientationPatientRenderer));
         r.register(Box::new(FrameOfReferenceTransformationMatrixRenderer));
+        r.register(Box::new(ContourDataRenderer));
         r.register(Box::new(PixelDataRenderer));
         r.register(Box::new(RawRenderer));
         r

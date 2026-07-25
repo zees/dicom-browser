@@ -13,6 +13,7 @@ pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
         ui.checkbox(&mut viewer.show_setup_beams, "Display setup beams");
     }
     ui.checkbox(&mut viewer.show_bone_surface, "Show bone iso-surface");
+    ui.checkbox(&mut viewer.show_skin_surface, "Show skin iso-surface");
 }
 
 pub(super) fn render_three_d(
@@ -203,10 +204,11 @@ pub(super) fn render_three_d(
     // ── Snapshot meshes + structures for the upload path ────────────────────
     let structure_uploads = collect_structure_uploads(viewer);
     // Fold per-frame toggleable flags into the upload signature so a change
-    // (e.g. user disabling the bone surface in settings) bumps the generation
+    // (e.g. user disabling the bone or skin surface) bumps the generation
     // and forces the GPU cache to re-upload with the new mesh selection.
-    let upload_signature =
-        structure_signature(&structure_uploads) ^ (viewer.show_bone_surface as u64);
+    let upload_signature = structure_signature(&structure_uploads)
+        ^ (viewer.show_bone_surface as u64)
+        ^ ((viewer.show_skin_surface as u64) << 1);
     if upload_signature != viewer.three_d_state.last_structures_signature {
         viewer.three_d_state.last_structures_signature = upload_signature;
         // Pull a fresh globally-unique id so the shared GPU cache definitely
@@ -215,7 +217,12 @@ pub(super) fn render_three_d(
         viewer.three_d_state.generation = three_d::fresh_generation();
     }
     let upload = three_d::MeshUpload {
-        skin: viewer.three_d_state.skin.clone(),
+        // Setting toggle — instant skip without invalidating the cached build.
+        skin: if viewer.show_skin_surface {
+            viewer.three_d_state.skin.clone()
+        } else {
+            None
+        },
         // Setting toggle — instant skip without invalidating the cached build.
         bone: if viewer.show_bone_surface {
             viewer.three_d_state.bone.clone()
@@ -298,7 +305,7 @@ pub(super) fn render_three_d(
 /// past the hide threshold (~13° from the camera direction). Line endpoints
 /// are anchored to the label positions in screen space, then shortened by
 /// `LABEL_CLEARANCE` so the line never overlaps a letter.
-pub(super) fn draw_three_d_orientation_labels(
+pub(in crate::ui::mpr_viewer) fn draw_three_d_orientation_labels(
     painter: &egui::Painter,
     rect: Rect,
     target: [f32; 3],

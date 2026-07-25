@@ -24,7 +24,7 @@ pub use send_rs::{
 };
 pub use store::*;
 
-use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
+use dicom_object::DefaultDicomObject;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -147,10 +147,7 @@ pub trait DicomBackend: Send + Sync {
             sop_instance_uid,
             sop_class_uid,
         )?;
-        OpenFileOptions::new()
-            .read_preamble(ReadPreamble::Auto)
-            .open_file(&path)
-            .map_err(|e| BackendError(e.to_string()))
+        crate::dicomhelper::open::open_lenient(&path).map_err(BackendError)
     }
 
     /// Retrieve a single SOP instance parsed only up to `stop_tag` (exclusive).

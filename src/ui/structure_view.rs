@@ -28,6 +28,11 @@ pub enum StructureViewContent {
 pub struct QueryAttributesSearch<'a> {
     /// Whether the search panel should be shown at all.
     pub active: bool,
+    /// One-shot request to focus the text field; cleared once honoured.
+    pub focus_request: &'a mut bool,
+    /// Set when the user presses Esc in an empty field, asking the caller to
+    /// close the search panel (and clear any highlights).
+    pub close_request: &'a mut bool,
     /// Editable search text buffer.
     pub text: &'a mut String,
     /// True while background C-FIND queries are in flight.
@@ -164,15 +169,57 @@ fn show_query_attributes(
         });
 
         ui.horizontal(|ui| {
+            let search_id = ui.make_persistent_id("attr_query_search_field");
             let text_edit = egui::TextEdit::singleline(search.text)
+                .id(search_id)
                 .hint_text("Search attributes…")
                 .desired_width(ui.available_width() - 64.0);
             let resp = ui.add(text_edit);
+            if *search.focus_request {
+                resp.request_focus();
+                *search.focus_request = false;
+            }
+            if resp.has_focus() {
+                // By default egui swallows Escape to surrender focus before our
+                // code runs. Lock Escape to the widget (keeping the text-edit
+                // arrow/tab behaviour) so we receive it and can clear/close.
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        search_id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: false,
+                            escape: true,
+                        },
+                    )
+                });
+            }
+            // Esc in the field: clear the text (ready for a new term) if there is
+            // any, otherwise ask the caller to close the panel.
+            if resp.has_focus()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                if search.text.is_empty() {
+                    *search.close_request = true;
+                } else {
+                    search.text.clear();
+                    resp.request_focus();
+                    // Clear stale highlights via the empty-text path.
+                    search_triggered = true;
+                }
+            }
             let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui.button("Search").clicked() || enter_pressed) && !search.text.is_empty() {
                 search_triggered = true;
             }
         });
+
+        ui.label(
+            RichText::new("Enter to search · F3 / Shift+F3 to step matches")
+                .small()
+                .color(Color32::from_gray(140)),
+        );
 
         if search.running {
             ui.horizontal(|ui| {

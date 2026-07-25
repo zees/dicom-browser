@@ -28,6 +28,11 @@ pub struct AttributeEditorDialog {
     search_scroll_to: Option<f32>,
     rt_cache: RtCache,
     detail_dialog: Option<AttributeDetailState>,
+    /// Structures reconstructed from the loaded RTSTRUCT for the ROI 3D preview,
+    /// parsed lazily on first use and cleared when the file changes.
+    roi_structures: Option<Vec<crate::model::Structure3D>>,
+    /// Open ROI 3D preview dialog, if any.
+    roi_preview: Option<crate::ui::mpr_viewer::structure_preview::StructurePreview>,
     renderer_registry: RendererRegistry,
     sel_anchor: Option<(usize, usize)>,
     sel_cursor: Option<(usize, usize)>,
@@ -51,6 +56,8 @@ impl AttributeEditorDialog {
                 self.search_scroll_to = None;
                 self.rt_cache = RtCache::default();
                 self.detail_dialog = None;
+                self.roi_structures = None;
+                self.roi_preview = None;
             }
             Err(e) => {
                 self.status_msg = Some((format!("Failed to open: {e}"), true));
@@ -73,6 +80,8 @@ impl AttributeEditorDialog {
         self.search_cursor = 0;
         self.search_scroll_to = None;
         self.rt_cache = RtCache::default();
+        self.roi_structures = None;
+        self.roi_preview = None;
     }
 
     pub fn view_object(&mut self, obj: DefaultDicomObject) {
@@ -146,5 +155,6 @@ impl AttributeEditorDialog {
         }
         self.show_tree(ui, ui.available_height());
         self.show_detail_dialog(ui.ctx());
+        self.show_roi_preview_dialog(ui.ctx());
     }
 }

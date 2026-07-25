@@ -2,9 +2,10 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Te
 
 use super::super::geometry;
 use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
-use super::super::structure_cache::draw_structure_overlays;
+use super::super::structure_cache::{OverlayHover, draw_structure_overlays};
 use super::super::types::{
-    AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, MaximizedQuadrant, Plane,
+    AnglePhase, ContourViewSettings, DistancePhase, GeometryItem, GeometryTool, MarkerKind,
+    MaximizedQuadrant, Plane,
 };
 use super::super::MprViewer;
 use super::labels::{draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button};
@@ -61,10 +62,10 @@ pub(super) fn draw_viewport_image(
     plane_transform
 }
 
-/// Draws RT structure contours (projected onto the current plane) and
-/// returns the updated hover result (`Some(Some(idx))`/`Some(None)` when the
-/// overlay updated the hovered structure this frame, `None` when it left it
-/// untouched — including when there is no image transform yet).
+/// Draws RT structure contours (projected onto the current plane) and returns
+/// what the overlay detected under the cursor this frame — the hovered
+/// structure and, in raw+vertex-dots mode, the hovered contour vertex. Returns
+/// the default (no detection) when there is no image transform yet.
 pub(super) fn draw_structure_hover_overlay(
     painter: &egui::Painter,
     viewer: &MprViewer,
@@ -72,8 +73,10 @@ pub(super) fn draw_structure_hover_overlay(
     vol_dims: Option<(usize, usize, usize)>,
     spacing: (f32, f32, f32),
     transform: Option<ViewportTransform>,
-) -> Option<Option<usize>> {
-    let t = transform?;
+) -> OverlayHover {
+    let Some(t) = transform else {
+        return OverlayHover::default();
+    };
     draw_structure_overlays(
         painter,
         &viewer.structures,
@@ -87,10 +90,15 @@ pub(super) fn draw_structure_hover_overlay(
         t.scale,
         t.v_flip,
         t.phys_h,
-        viewer.contour_display,
-        viewer.show_contour_vertices,
+        ContourViewSettings {
+            display: viewer.contour_display,
+            show_vertices: viewer.show_contour_vertices,
+            capture: viewer.contour_capture,
+            capture_mm: viewer.contour_capture_mm,
+        },
         viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
         viewer.hovered_structure,
+        viewer.hovered_vertex,
         &viewer.structure_volume_mm3,
     )
 }

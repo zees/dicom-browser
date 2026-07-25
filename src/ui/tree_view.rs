@@ -262,6 +262,29 @@ pub enum TreeAction {
 // Tree state (open/closed nodes)
 // ---------------------------------------------------------------------------
 
+/// A pending request to scroll the selected tree row into view on the next
+/// render. `Center` pins it mid-viewport (used for jumps like search matches or
+/// navigation); `Visible` scrolls the minimal amount (used for arrow-key steps
+/// so the view doesn't lurch on every keypress).
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum PendingScroll {
+    #[default]
+    None,
+    Visible,
+    Center,
+}
+
+impl PendingScroll {
+    /// Alignment to pass to `scroll_to_me`: centered for `Center`, minimal
+    /// (just-into-view) otherwise.
+    fn align(self) -> Option<egui::Align> {
+        match self {
+            PendingScroll::Center => Some(egui::Align::Center),
+            _ => None,
+        }
+    }
+}
+
 pub struct TreeViewState {
     pub patients_open: Vec<bool>,
     pub studies_open: Vec<Vec<bool>>,
@@ -269,8 +292,8 @@ pub struct TreeViewState {
     /// Whether the reference children of an instance are expanded.
     /// Key: (pi, si, ri, ii). Only present (and true) when explicitly opened.
     pub refs_open: HashMap<(usize, usize, usize, usize), bool>,
-    /// When true, the next render will call scroll_to_me() on the selected instance row.
-    pub scroll_to_selection: bool,
+    /// Pending scroll-to-selection request, honoured on the next render.
+    pub scroll_to_selection: PendingScroll,
 }
 
 impl TreeViewState {
@@ -291,7 +314,7 @@ impl TreeViewState {
                 })
                 .collect(),
             refs_open: HashMap::new(),
-            scroll_to_selection: false,
+            scroll_to_selection: PendingScroll::None,
         }
     }
 }
@@ -390,6 +413,14 @@ pub fn show_tree(
         ui.style_mut().visuals.override_text_color = Some(c);
     }
 
+    // Shift+F10 opens the context menu of the selected row (the dedicated
+    // keyboard menu/apps key is not delivered by egui-winit, so Shift+F10 is
+    // the standard stand-in). Scoped to the hovered tree, like the other tree
+    // shortcuts. Consumed here; each row opens its own popup when selected.
+    let mut open_selection_menu = !ui.ctx().egui_wants_keyboard_input()
+        && ui.rect_contains_pointer(ui.max_rect())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
         .show(ui, |ui| {
@@ -422,6 +453,14 @@ pub fn show_tree(
                         ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                     }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
+                    if patient_selected && state.scroll_to_selection != PendingScroll::None {
+                        resp.scroll_to_me(state.scroll_to_selection.align());
+                        state.scroll_to_selection = PendingScroll::None;
+                    }
+                    if patient_selected && open_selection_menu {
+                        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+                        open_selection_menu = false;
+                    }
                     if resp.clicked() {
                         *selection = TreeSelection {
                             patient_idx: Some(pi),
@@ -511,6 +550,17 @@ pub fn show_tree(
                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                             }
                             let resp = ui.selectable_label(study_selected, &study_label);
+                            if study_selected && state.scroll_to_selection != PendingScroll::None {
+                                resp.scroll_to_me(state.scroll_to_selection.align());
+                                state.scroll_to_selection = PendingScroll::None;
+                            }
+                            if study_selected && open_selection_menu {
+                                egui::Popup::open_id(
+                                    ui.ctx(),
+                                    egui::Popup::default_response_id(&resp),
+                                );
+                                open_selection_menu = false;
+                            }
                             // Spinner shown while series are loading
                             if study.load_state == LoadState::Loading {
                                 ui.add(egui::Spinner::new().size(14.0));
@@ -699,6 +749,17 @@ pub fn show_tree(
                                         );
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
+                                    if ser_selected && state.scroll_to_selection != PendingScroll::None {
+                                        resp.scroll_to_me(state.scroll_to_selection.align());
+                                        state.scroll_to_selection = PendingScroll::None;
+                                    }
+                                    if ser_selected && open_selection_menu {
+                                        egui::Popup::open_id(
+                                            ui.ctx(),
+                                            egui::Popup::default_response_id(&resp),
+                                        );
+                                        open_selection_menu = false;
+                                    }
                                     // Spinner shown while instances are loading
                                     if series.load_state == LoadState::Loading {
                                         ui.add(egui::Spinner::new().size(14.0));
@@ -884,9 +945,16 @@ pub fn show_tree(
                                                 ui.selectable_label(inst_selected, &inst_label)
                                             })
                                             .inner;
-                                        if inst_selected && state.scroll_to_selection {
-                                            resp.scroll_to_me(Some(egui::Align::Center));
-                                            state.scroll_to_selection = false;
+                                        if inst_selected && state.scroll_to_selection != PendingScroll::None {
+                                            resp.scroll_to_me(state.scroll_to_selection.align());
+                                            state.scroll_to_selection = PendingScroll::None;
+                                        }
+                                        if inst_selected && open_selection_menu {
+                                            egui::Popup::open_id(
+                                                ui.ctx(),
+                                                egui::Popup::default_response_id(&resp),
+                                            );
+                                            open_selection_menu = false;
                                         }
                                         resp.context_menu(|ui| {
                                             // "View Registration" only for Spatial Registration Storage.

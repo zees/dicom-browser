@@ -1,13 +1,35 @@
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 
-use crate::config::ContourDisplay;
+use crate::config::{ContourCapture, ContourDisplay};
 use crate::model::{Cursor3D, Structure3D};
 
-use super::super::geometry::scale3;
+use super::super::geometry::{dot3, scale3};
 use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
-use super::super::types::{Plane, StructureMaskCache};
+use super::super::types::{ContourViewSettings, HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
-use super::raw_contour::{fallback_intersect_segments, raw_contour_segments, raw_contour_vertices};
+use super::raw_contour::{
+    axial_capture_tolerance_mm, fallback_intersect_segments, raw_contour_segments,
+    raw_contour_vertices,
+};
+
+/// A list of 2D line segments in mm (either view-plane or screen space).
+type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
+/// One structure's collected screen-space overlay: index, color, solid segments
+/// (in-slab / mesh slice / ribs), faint ghost segments (raw out-of-slab), and
+/// dashed ladder connectors (raw tilted coronal / sagittal).
+type StructureDraw = (usize, Color32, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>);
+
+/// What `draw_structure_overlays` detected under the cursor this frame.
+#[derive(Default, Clone, Copy)]
+pub(in crate::ui::mpr_viewer) struct OverlayHover {
+    /// `None` when the cursor is not in this viewport (caller keeps its state);
+    /// `Some(idx_opt)` when it is, with the hovered structure index or `None`.
+    pub(in crate::ui::mpr_viewer) structure: Option<Option<usize>>,
+    /// The raw-mode contour vertex under the cursor this frame — `(structure
+    /// index, patient-local mm)` — or `None`. Only the viewport holding the
+    /// mouse yields `Some`.
+    pub(in crate::ui::mpr_viewer) vertex: Option<HoveredVertex>,
+}
 
 // ── Structure overlay rendering ──────────────────────────────────────────────
 
@@ -34,14 +56,14 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     scale: f32,
     v_flip: bool,
     phys_h: f32,
-    contour_display: ContourDisplay,
-    show_contour_vertices: bool,
+    settings: ContourViewSettings,
     ct_origin: [f32; 3],
     prev_hovered: Option<usize>,
+    prev_hovered_vertex: Option<HoveredVertex>,
     structure_volume_mm3: &[Option<f32>],
-) -> Option<Option<usize>> {
+) -> OverlayHover {
     if structures.is_empty() {
-        return None;
+        return OverlayHover::default();
     }
 
     // Voxel-grid offset of the current slice along the viewport's fixed axis.
@@ -61,7 +83,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     // then apply the highlight stroke to whichever structure the cursor is
     // actually closest to. The cost is one extra Vec allocation per visible
     // structure per frame, which is negligible compared to the mesh slicing.
-    let mut per_structure: Vec<(usize, Color32, Vec<[Pos2; 2]>)> = Vec::new();
+    let mut per_structure: Vec<StructureDraw> = Vec::new();
     for (si, structure) in structures.iter().enumerate() {
         if !structure.visible {
             continue;
@@ -69,12 +91,26 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
 
         // Raw mode and the geometric fallback are contour-only. SEG voxel-mask
         // structures always render through their reconstructed mesh; until it
-        // is ready they simply draw nothing.
-        let segments_mm: Vec<([f32; 2], [f32; 2])> =
-            if matches!(contour_display, ContourDisplay::Raw) {
+        // is ready they simply draw nothing. Only raw mode produces `ghost`
+        // (axial out-of-slab) and `dashed` (tilted coronal/sagittal ladder)
+        // segments.
+        let (solid_mm, ghost_mm, dashed_mm): (SegmentsMm, SegmentsMm, SegmentsMm) =
+            if matches!(settings.display, ContourDisplay::Raw) {
                 structure
                     .contour_geometry()
-                    .map(|cg| raw_contour_segments(cg, plane, plane_mm, (dz, dy, dx), &basis))
+                    .map(|cg| {
+                        // Axial slab half-width adapts per ROI to the contour
+                        // density; the perpendicular path ignores it.
+                        let axial_tol = axial_capture_tolerance_mm(
+                            cg,
+                            dz,
+                            basis.fixed,
+                            settings.capture,
+                            settings.capture_mm,
+                        );
+                        let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
+                        (raw.solid, raw.ghost, raw.dashed)
+                    })
                     .unwrap_or_default()
             } else if let Some(mesh) = structure_masks
                 .and_then(|cache| cache.per_structure.get(si))
@@ -83,24 +119,42 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 // The plane through `fixed·plane_mm` spanned by (u, v): its
                 // returned coordinates are already voxel-grid mm, identical to
                 // the axis-plane slice when the IOP is identity.
-                intersect_mesh_with_oblique_plane(
-                    mesh,
-                    scale3(basis.fixed, plane_mm),
-                    basis.u,
-                    basis.v,
+                (
+                    intersect_mesh_with_oblique_plane(
+                        mesh,
+                        scale3(basis.fixed, plane_mm),
+                        basis.u,
+                        basis.v,
+                    ),
+                    Vec::new(),
+                    Vec::new(),
                 )
             } else if let Some(cg) = structure.contour_geometry() {
-                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis)
+                (
+                    fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis),
+                    Vec::new(),
+                    Vec::new(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new(), Vec::new())
             };
 
-        let screen_segments: Vec<[Pos2; 2]> = segments_mm
-            .into_iter()
-            .map(|(a, b)| [to_screen(a), to_screen(b)])
-            .collect();
-        if !screen_segments.is_empty() {
-            per_structure.push((si, structure.color, screen_segments));
+        let to_screen_segs = |segs: SegmentsMm| -> Vec<[Pos2; 2]> {
+            segs.into_iter()
+                .map(|(a, b)| [to_screen(a), to_screen(b)])
+                .collect()
+        };
+        let solid_segments = to_screen_segs(solid_mm);
+        let ghost_segments = to_screen_segs(ghost_mm);
+        let dashed_segments = to_screen_segs(dashed_mm);
+        if !solid_segments.is_empty() || !ghost_segments.is_empty() || !dashed_segments.is_empty() {
+            per_structure.push((
+                si,
+                structure.color,
+                solid_segments,
+                ghost_segments,
+                dashed_segments,
+            ));
         }
     }
 
@@ -113,7 +167,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         const HIT_RADIUS_PX: f32 = 5.0;
         let hp = hover_pos.unwrap();
         let mut best: Option<(f32, usize)> = None;
-        for (si, _, segs) in &per_structure {
+        // Hit-test against solid segments only — ghost/dashed are context and
+        // must not hover a structure whose real contour is on another slice.
+        for (si, _, segs, _ghost, _dashed) in &per_structure {
             for seg in segs {
                 let d2 = point_to_segment_dist_sq(hp, seg[0], seg[1]);
                 if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX && best.is_none_or(|(prev, _)| d2 < prev) {
@@ -133,7 +189,21 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     let highlight: Option<usize> = detected.or(prev_hovered);
 
     // ── 3. Paint segments with optional highlight ──────────────────────────
-    for (si, color, segs) in &per_structure {
+    for (si, color, segs, ghost, dashed) in &per_structure {
+        // Context first, underneath, faint and never highlighted: ghost
+        // (out-of-slab) and dashed (invented ladder connectivity).
+        if !ghost.is_empty() {
+            let ghost_stroke = Stroke::new(1.0, color.gamma_multiply(0.35));
+            for seg in ghost {
+                painter.line_segment(*seg, ghost_stroke);
+            }
+        }
+        if !dashed.is_empty() {
+            let dashed_stroke = Stroke::new(1.0, color.gamma_multiply(0.6));
+            for seg in dashed {
+                draw_dashed_segment(painter, seg[0], seg[1], dashed_stroke);
+            }
+        }
         let stroke = if Some(*si) == highlight {
             Stroke::new(2.5, *color)
         } else {
@@ -148,8 +218,10 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     // The raw-vertex routine draws a *combined* tooltip (color + name +
     // volume + mm coordinates) when the cursor is on a vertex dot, so we
     // must suppress the separate ROI tooltip below for the same structure.
-    let vertex_tooltip_drawn_for: Option<usize> =
-        if matches!(contour_display, ContourDisplay::Raw) && show_contour_vertices {
+    // It also rings the vertex propagated from another viewport so the same
+    // recorded point is highlighted across the ACS views.
+    let (vertex_tooltip_drawn_for, hovered_vertex): (Option<usize>, Option<HoveredVertex>) =
+        if matches!(settings.display, ContourDisplay::Raw) && settings.show_vertices {
             draw_raw_vertex_dots_and_tooltip(
                 painter,
                 structures,
@@ -163,9 +235,12 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 phys_h,
                 ct_origin,
                 structure_volume_mm3,
+                prev_hovered_vertex,
+                settings.capture,
+                settings.capture_mm,
             )
         } else {
-            None
+            (None, None)
         };
 
     // ── 5. ROI hover tooltip (only in the viewport with the cursor) ────────
@@ -178,10 +253,29 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
     }
 
-    if cursor_in_viewport {
-        Some(detected)
-    } else {
-        None
+    OverlayHover {
+        structure: cursor_in_viewport.then_some(detected),
+        vertex: hovered_vertex,
+    }
+}
+
+/// Draw a dashed line between `a` and `b` (fixed dash/gap in screen px). Used
+/// for the raw-mode "ladder" connectors, which are invented connectivity rather
+/// than recorded geometry, so they read as a hint rather than a solid boundary.
+fn draw_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    const DASH: f32 = 4.0;
+    const GAP: f32 = 3.0;
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    let mut t = 0.0_f32;
+    while t < len {
+        let t_end = (t + DASH).min(len);
+        painter.line_segment([a + dir * t, a + dir * t_end], stroke);
+        t += DASH + GAP;
     }
 }
 
@@ -298,11 +392,15 @@ fn draw_raw_vertex_dots_and_tooltip(
     phys_h: f32,
     ct_origin: [f32; 3],
     structure_volume_mm3: &[Option<f32>],
-) -> Option<usize> {
+    prev_hovered_vertex: Option<HoveredVertex>,
+    capture: ContourCapture,
+    capture_mm: f32,
+) -> (Option<usize>, Option<HoveredVertex>) {
     const DOT_RADIUS: f32 = 2.5;
     const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
 
     let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+    let dz = spacing.0;
 
     // (squared_distance, vertex_mm, structure_index)
     let mut best_hit: Option<(f32, [f32; 3], usize)> = None;
@@ -314,7 +412,14 @@ fn draw_raw_vertex_dots_and_tooltip(
         let Some(cg) = structure.contour_geometry() else {
             continue;
         };
-        for vertex in raw_contour_vertices(cg, plane, plane_mm, spacing, basis) {
+        // Axial dots honour the per-ROI capture slab; perpendicular views pull
+        // exact crossings and ignore the tolerance.
+        let axial_tol = if matches!(plane, Plane::Axial) {
+            axial_capture_tolerance_mm(cg, dz, basis.fixed, capture, capture_mm)
+        } else {
+            0.0
+        };
+        for vertex in raw_contour_vertices(cg, plane, plane_mm, axial_tol, basis) {
             let in_plane = project_uv(vertex, basis);
             let screen =
                 map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
@@ -331,19 +436,45 @@ fn draw_raw_vertex_dots_and_tooltip(
         }
     }
 
-    let (_, vertex, si) = best_hit?;
-    let structure = structures.get(si)?;
-    let hp = hover_pos?;
+    // The vertex to ring in THIS viewport: the fresh hit (cursor is here) or,
+    // failing that, the vertex hovered in whichever viewport holds the mouse,
+    // propagated from the previous frame. Ringing the propagated point in the
+    // other views is what shows the same recorded point across the ACS planes.
+    let this_frame = best_hit.map(|(_, v, si)| (si, v));
+    if let Some((si, p)) = this_frame.or(prev_hovered_vertex)
+        && let Some(structure) = structures.get(si)
+        && structure.visible
+    {
+        // Only ring it where the point falls within the shown slice slab — the
+        // same condition that decides whether a dot is displayed at all (axial
+        // uses the per-ROI capture slab).
+        let (_, dy, dx) = spacing;
+        let tol = match plane {
+            Plane::Axial => structure
+                .contour_geometry()
+                .map(|cg| axial_capture_tolerance_mm(cg, dz, basis.fixed, capture, capture_mm))
+                .unwrap_or((dz * 0.5).max(0.1)),
+            Plane::Coronal => (dy * 0.5).max(0.1),
+            Plane::Sagittal => (dx * 0.5).max(0.1),
+        };
+        if (dot3(p, basis.fixed) - plane_mm).abs() <= tol {
+            let in_plane = project_uv(p, basis);
+            let dot_screen =
+                map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
+            // Filled dot + ring, so a propagated point reads as a highlighted
+            // vertex even in views that draw crossings rather than dots.
+            painter.circle_filled(dot_screen, DOT_RADIUS, structure.color);
+            painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, structure.color));
+        }
+    }
 
-    // Highlight the hovered vertex.
-    let in_plane = project_uv(vertex, basis);
-    let dot_screen =
-        map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
-    painter.circle_stroke(
-        dot_screen,
-        DOT_RADIUS + 2.5,
-        Stroke::new(1.5, structure.color),
-    );
+    // Tooltip only where the mouse is (a fresh hit in this viewport).
+    let (Some((_, vertex, si)), Some(hp)) = (best_hit, hover_pos) else {
+        return (None, this_frame);
+    };
+    let Some(structure) = structures.get(si) else {
+        return (None, this_frame);
+    };
 
     // Combined tooltip: ROI swatch + name + volume + absolute patient-mm
     // coordinates. Contour data is stored relative to the CT origin (see
@@ -362,7 +493,7 @@ fn draw_raw_vertex_dots_and_tooltip(
         volume_mm3,
         abs,
     );
-    Some(si)
+    (Some(si), this_frame)
 }
 
 /// Combined ROI + raw-vertex tooltip: color swatch + name + volume + absolute

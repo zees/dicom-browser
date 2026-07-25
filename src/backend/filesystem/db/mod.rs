@@ -14,7 +14,7 @@ pub(in crate::backend::filesystem) use maintenance::{
 pub(in crate::backend::filesystem) use read::{
     file_path_for_sop_in_root, load_all_for_root, load_file_mtimes_for_root,
     paths_for_series_in_root, query_references, record_for_sop_in_root, records_for_scope,
-    referrers_in_root,
+    referrers_in_root, series_for_study_in_root,
 };
 pub(in crate::backend::filesystem) use schema::{
     close_db_connection, finalize_db_connection, migrate_db_schema, open_db,

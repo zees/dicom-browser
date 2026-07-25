@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    CFindCharacterSet, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, LogLevel,
-    TabBarPosition,
+    CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
+    LogLevel, TabBarPosition,
 };
 use super::settings_path;
 
@@ -23,6 +23,13 @@ pub struct AppSettings {
     /// shows its patient-mm coordinates.
     #[serde(default)]
     pub show_contour_vertices: bool,
+    /// Raw-mode axial capture range — how far a recorded contour plane may sit
+    /// from the current slice and still be drawn.
+    #[serde(default)]
+    pub contour_capture: ContourCapture,
+    /// Fixed capture half-width (mm), used when `contour_capture == Custom`.
+    #[serde(default = "default_contour_capture_mm")]
+    pub contour_capture_mm: f32,
     /// How heavily the 3D pane smooths the skin/bone iso-surfaces.
     #[serde(default)]
     pub iso_smoothing: IsoSurfaceSmoothing,
@@ -151,6 +158,10 @@ fn default_show_bone_surface() -> bool {
     true
 }
 
+fn default_contour_capture_mm() -> f32 {
+    1.0
+}
+
 fn default_query_timeout_secs() -> u64 {
     10
 }
@@ -162,6 +173,8 @@ impl Default for AppSettings {
             image_interpolation: ImageInterpolation::default(),
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
+            contour_capture: ContourCapture::default(),
+            contour_capture_mm: default_contour_capture_mm(),
             iso_smoothing: IsoSurfaceSmoothing::default(),
             show_bone_surface: default_show_bone_surface(),
             disable_splash: false,
@@ -236,5 +249,24 @@ mod tests {
         assert_eq!(s.text_colors.tree_default, None);
         assert!(!s.text_colors.colorize_values);
         assert_eq!(s.text_colors.vr_rules.len(), 6);
+    }
+
+    #[test]
+    fn contour_capture_round_trips_and_defaults() {
+        let s = AppSettings {
+            contour_capture: ContourCapture::Custom,
+            contour_capture_mm: 2.5,
+            ..AppSettings::default()
+        };
+
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+        assert_eq!(back.contour_capture, ContourCapture::Custom);
+        assert_eq!(back.contour_capture_mm, 2.5);
+
+        // A settings file predating these keys defaults to Auto / 1.0 mm.
+        let old: AppSettings = toml::from_str("log_level = \"info\"\n").expect("deserialize");
+        assert_eq!(old.contour_capture, ContourCapture::Auto);
+        assert_eq!(old.contour_capture_mm, 1.0);
     }
 }

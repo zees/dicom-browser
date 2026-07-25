@@ -12,7 +12,7 @@ use crate::backend::{
 };
 use crate::config::{self, Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::tree_view::{TreeSelection, TreeViewState};
+use crate::ui::tree_view::{PendingScroll, TreeSelection, TreeViewState};
 
 use super::DicomBrowserApp;
 use super::recent_items::RecentItemKind;
@@ -20,6 +20,103 @@ use super::types::{
     BrowseHint, DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
     TaskResult, ViewerTab,
 };
+
+/// Direction of a keyboard arrow-key move over the patient tree.
+#[derive(Clone, Copy)]
+pub(super) enum TreeNav {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Hierarchy depth of a selection (1 = patient … 4 = instance).
+fn tree_level(s: &TreeSelection) -> u8 {
+    if s.instance_idx.is_some() {
+        4
+    } else if s.series_idx.is_some() {
+        3
+    } else if s.study_idx.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
+/// Parent selection one level up, or `None` for a patient (top level).
+fn tree_parent(s: &TreeSelection) -> Option<TreeSelection> {
+    if s.instance_idx.is_some() {
+        Some(TreeSelection {
+            instance_idx: None,
+            ..s.clone()
+        })
+    } else if s.series_idx.is_some() {
+        Some(TreeSelection {
+            series_idx: None,
+            ..s.clone()
+        })
+    } else if s.study_idx.is_some() {
+        Some(TreeSelection {
+            study_idx: None,
+            ..s.clone()
+        })
+    } else {
+        None
+    }
+}
+
+/// Whether a node can be folded/unfolded (everything but an instance leaf).
+fn tree_expandable(s: &TreeSelection) -> bool {
+    s.patient_idx.is_some() && s.instance_idx.is_none()
+}
+
+/// Current fold state of a node (false for a non-expandable/out-of-range node).
+fn tree_node_open(st: &TreeViewState, s: &TreeSelection) -> bool {
+    match (s.patient_idx, s.study_idx, s.series_idx, s.instance_idx) {
+        (Some(pi), None, None, None) => st.patients_open.get(pi).copied().unwrap_or(false),
+        (Some(pi), Some(si), None, None) => st
+            .studies_open
+            .get(pi)
+            .and_then(|v| v.get(si))
+            .copied()
+            .unwrap_or(false),
+        (Some(pi), Some(si), Some(ri), None) => st
+            .series_open
+            .get(pi)
+            .and_then(|v| v.get(si))
+            .and_then(|v| v.get(ri))
+            .copied()
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Set a node's fold state (no-op for a leaf or out-of-range node).
+fn set_tree_node_open(st: &mut TreeViewState, s: &TreeSelection, open: bool) {
+    match (s.patient_idx, s.study_idx, s.series_idx, s.instance_idx) {
+        (Some(pi), None, None, None) => {
+            if let Some(v) = st.patients_open.get_mut(pi) {
+                *v = open;
+            }
+        }
+        (Some(pi), Some(si), None, None) => {
+            if let Some(v) = st.studies_open.get_mut(pi).and_then(|v| v.get_mut(si)) {
+                *v = open;
+            }
+        }
+        (Some(pi), Some(si), Some(ri), None) => {
+            if let Some(v) = st
+                .series_open
+                .get_mut(pi)
+                .and_then(|v| v.get_mut(si))
+                .and_then(|v| v.get_mut(ri))
+            {
+                *v = open;
+            }
+        }
+        _ => {}
+    }
+}
 
 impl DicomBrowserApp {
     /// Switch the active browser tab to the backend for the current address
@@ -525,7 +622,7 @@ impl DicomBrowserApp {
         };
 
         self.browser_tabs[tab_idx].selection.instance_idx = Some(ii);
-        self.browser_tabs[tab_idx].tree_state.scroll_to_selection = true;
+        self.browser_tabs[tab_idx].tree_state.scroll_to_selection = PendingScroll::Center;
         self.browser_tabs[tab_idx]
             .tree_state
             .refs_open
@@ -603,5 +700,125 @@ impl DicomBrowserApp {
         }
 
         self.browser_tabs[tab_idx].pending_navigation = None;
+    }
+
+    /// Flatten the currently visible tree rows (patient → study → series →
+    /// instance) in display order, honouring the fold state. Reference
+    /// sub-nodes are omitted; they have no `TreeSelection` representation.
+    fn visible_tree_rows(&self, tab_idx: usize) -> Vec<TreeSelection> {
+        let tab = &self.browser_tabs[tab_idx];
+        let st = &tab.tree_state;
+        let mut rows = Vec::new();
+        for (pi, patient) in tab.patients.iter().enumerate() {
+            rows.push(TreeSelection {
+                patient_idx: Some(pi),
+                ..Default::default()
+            });
+            if !st.patients_open.get(pi).copied().unwrap_or(false) {
+                continue;
+            }
+            for (si, study) in patient.studies.iter().enumerate() {
+                rows.push(TreeSelection {
+                    patient_idx: Some(pi),
+                    study_idx: Some(si),
+                    ..Default::default()
+                });
+                if !st
+                    .studies_open
+                    .get(pi)
+                    .and_then(|v| v.get(si))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                for (ri, series) in study.series.iter().enumerate() {
+                    rows.push(TreeSelection {
+                        patient_idx: Some(pi),
+                        study_idx: Some(si),
+                        series_idx: Some(ri),
+                        ..Default::default()
+                    });
+                    if !st
+                        .series_open
+                        .get(pi)
+                        .and_then(|v| v.get(si))
+                        .and_then(|v| v.get(ri))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    for ii in 0..series.instances.len() {
+                        rows.push(TreeSelection {
+                            patient_idx: Some(pi),
+                            study_idx: Some(si),
+                            series_idx: Some(ri),
+                            instance_idx: Some(ii),
+                        });
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// Toggle the fold state of the selected node (Enter on a patient/study/
+    /// series, mirroring a double-click). No-op on an instance leaf.
+    pub(super) fn toggle_tree_selection(&mut self, tab_idx: usize) {
+        let tab = &mut self.browser_tabs[tab_idx];
+        let cur = tab.selection.clone();
+        if tree_expandable(&cur) {
+            let open = tree_node_open(&tab.tree_state, &cur);
+            set_tree_node_open(&mut tab.tree_state, &cur, !open);
+        }
+    }
+
+    /// Move the tree selection with an arrow key: Up/Down step to the
+    /// previous/next visible row, Right unfolds (or descends into an already
+    /// unfolded node), Left folds (or ascends to the parent). Requests a
+    /// scroll so the new selection stays in view.
+    pub(super) fn navigate_tree(&mut self, tab_idx: usize, nav: TreeNav) {
+        let rows = self.visible_tree_rows(tab_idx);
+        if rows.is_empty() {
+            return;
+        }
+        let tab = &mut self.browser_tabs[tab_idx];
+        let cur = tab.selection.clone();
+        let cur_idx = rows.iter().position(|r| *r == cur);
+
+        match nav {
+            TreeNav::Down => {
+                let i = cur_idx.map_or(0, |i| (i + 1).min(rows.len() - 1));
+                tab.selection = rows[i].clone();
+                tab.tree_state.scroll_to_selection = PendingScroll::Visible;
+            }
+            TreeNav::Up => {
+                let i = cur_idx.map_or(0, |i| i.saturating_sub(1));
+                tab.selection = rows[i].clone();
+                tab.tree_state.scroll_to_selection = PendingScroll::Visible;
+            }
+            TreeNav::Right => {
+                if tree_expandable(&cur) && !tree_node_open(&tab.tree_state, &cur) {
+                    // Unfold in place; the tree render lazily loads children.
+                    set_tree_node_open(&mut tab.tree_state, &cur, true);
+                } else if let Some(i) = cur_idx
+                    && let Some(next) = rows.get(i + 1)
+                    && tree_level(next) > tree_level(&cur)
+                {
+                    // Already unfolded: descend to the first child.
+                    tab.selection = next.clone();
+                    tab.tree_state.scroll_to_selection = PendingScroll::Visible;
+                }
+            }
+            TreeNav::Left => {
+                if tree_expandable(&cur) && tree_node_open(&tab.tree_state, &cur) {
+                    set_tree_node_open(&mut tab.tree_state, &cur, false);
+                } else if let Some(parent) = tree_parent(&cur) {
+                    tab.selection = parent;
+                    tab.tree_state.scroll_to_selection = PendingScroll::Visible;
+                }
+            }
+        }
     }
 }

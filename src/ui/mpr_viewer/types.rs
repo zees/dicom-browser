@@ -6,7 +6,26 @@ use std::sync::mpsc;
 
 use egui::{ColorImage, TextureHandle};
 
+use crate::config::{ContourCapture, ContourDisplay};
 use crate::model::SamplingGeometry;
+
+/// The raw/smoothed contour-overlay knobs, bundled so the many-argument
+/// `draw_structure_overlays` doesn't grow one parameter per setting.
+#[derive(Clone, Copy)]
+pub(super) struct ContourViewSettings {
+    pub(super) display: ContourDisplay,
+    /// Draw dots at recorded points / crossings (raw mode only).
+    pub(super) show_vertices: bool,
+    /// Raw-mode axial capture-range mode.
+    pub(super) capture: ContourCapture,
+    /// Custom capture half-width (mm), used when `capture == Custom`.
+    pub(super) capture_mm: f32,
+}
+
+/// A raw-mode contour vertex under the cursor: `(structure index, the recorded
+/// point in patient-local mm)`. Propagated across the ACS viewports so the same
+/// point is ringed wherever it falls within the shown slice.
+pub(super) type HoveredVertex = (usize, [f32; 3]);
 
 // ── Plane ────────────────────────────────────────────────────────────────────
 

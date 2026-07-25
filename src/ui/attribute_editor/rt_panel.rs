@@ -1,6 +1,7 @@
 use super::AttributeEditorDialog;
 use super::helpers::prim_val;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use crate::ui::mpr_viewer::structure_preview::StructurePreview;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
@@ -20,7 +21,8 @@ pub(super) struct RoiRow {
     pub(super) volume: String,
     pub(super) gen_algo: String,
     pub(super) color: String,
-    pub(super) has_pixel_planes: bool,
+    /// "Axial"/"Tilted"/"None" from the ROI's SourcePixelPlanesCharacteristicsSequence.
+    pub(super) pixel_planes: String,
     pub(super) num_contours: usize,
     pub(super) geom_types: String,
     pub(super) interpreted_type: String,
@@ -75,12 +77,15 @@ impl AttributeEditorDialog {
     }
 
     pub(super) fn show_rt_panel(&mut self, ui: &mut egui::Ui) {
+        let mut double_clicked_roi: Option<String> = None;
         match &self.rt_cache {
             RtCache::NotRt | RtCache::NotComputed => {}
             RtCache::RtStruct(rows) => {
                 egui::CollapsingHeader::new("RT Structure Set — ROI Overview")
                     .default_open(true)
-                    .show(ui, |ui| self.show_rtstruct_table(ui, rows));
+                    .show(ui, |ui| {
+                        double_clicked_roi = Self::show_rtstruct_table(ui, rows);
+                    });
             }
             RtCache::RtPlan(beams) => {
                 egui::CollapsingHeader::new("RT Plan — Beam Overview")
@@ -88,17 +93,23 @@ impl AttributeEditorDialog {
                     .show(ui, |ui| self.show_rtplan_table(ui, beams));
             }
         }
+        if let Some(name) = double_clicked_roi {
+            self.open_roi_preview(&name);
+        }
     }
 
-    fn show_rtstruct_table(&self, ui: &mut egui::Ui, rows: &[RoiRow]) {
+    /// Renders the ROI Overview table. Returns the ROI **name** of a row that was
+    /// double-clicked this frame, if any (used to open the 3D preview dialog).
+    fn show_rtstruct_table(ui: &mut egui::Ui, rows: &[RoiRow]) -> Option<String> {
         if rows.is_empty() {
             ui.label(
                 RichText::new("No ROI data found.")
                     .color(Color32::GRAY)
                     .small(),
             );
-            return;
+            return None;
         }
+        let mut double_clicked: Option<String> = None;
 
         egui::ScrollArea::both()
             .id_salt("rtstruct_scroll")
@@ -108,6 +119,7 @@ impl AttributeEditorDialog {
                     .striped(true)
                     .resizable(true)
                     .vscroll(false)
+                    .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(35.0).at_least(30.0))
                     .column(Column::initial(120.0).at_least(60.0))
@@ -197,8 +209,7 @@ impl AttributeEditorDialog {
                                     }
                                 });
                                 r.col(|ui| {
-                                    let s = if row.has_pixel_planes { "Yes" } else { "" };
-                                    ui.label(RichText::new(s).small());
+                                    ui.label(RichText::new(&row.pixel_planes).small());
                                 });
                                 r.col(|ui| {
                                     let s = if row.num_contours > 0 {
@@ -226,10 +237,15 @@ impl AttributeEditorDialog {
                                 r.col(|ui| {
                                     ui.label(RichText::new(&row.therapeutic_role_type).small());
                                 });
+                                if r.response().double_clicked() {
+                                    double_clicked = Some(row.name.clone());
+                                }
                             });
                         }
                     });
             });
+
+        double_clicked
     }
 
     fn show_rtplan_table(&self, ui: &mut egui::Ui, beams: &[BeamRow]) {
@@ -324,6 +340,50 @@ impl AttributeEditorDialog {
                     });
             });
     }
+
+    /// Open (or replace) the ROI 3D preview dialog for the ROI named `name`.
+    /// Reconstructs the RTSTRUCT's structures on first use and caches them.
+    fn open_roi_preview(&mut self, name: &str) {
+        if self.roi_structures.is_none() {
+            let Some(file) = &self.file else {
+                return;
+            };
+            self.roi_structures = Some(crate::app::structures_from_rtstruct_standalone(&file.obj));
+        }
+
+        let needle = name.trim();
+        let preview = self
+            .roi_structures
+            .as_ref()
+            .and_then(|structures| structures.iter().find(|s| s.name.trim() == needle))
+            .map(StructurePreview::new);
+        if preview.is_some() {
+            self.roi_preview = preview;
+        }
+    }
+
+    /// Render the ROI 3D preview dialog window, if one is open.
+    pub(super) fn show_roi_preview_dialog(&mut self, ctx: &egui::Context) {
+        let Some(preview) = &mut self.roi_preview else {
+            return;
+        };
+        let mut open = true;
+        let title = format!("ROI 3D — {}", preview.name());
+        egui::Window::new(title)
+            .id(egui::Id::new("roi_3d_preview_dialog"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(480.0)
+            .default_height(480.0)
+            .min_width(240.0)
+            .min_height(240.0)
+            .show(ctx, |ui| {
+                preview.ui(ui);
+            });
+        if !open {
+            self.roi_preview = None;
+        }
+    }
 }
 
 fn seq_item_refs(nodes: &[AttrNode], group: u16, element: u16) -> &[AttrNode] {
@@ -338,6 +398,37 @@ fn seq_item_refs(nodes: &[AttrNode], group: u16, element: u16) -> &[AttrNode] {
 /// Code Meaning, falling back to Code Value, from a Code Sequence Macro item's children.
 fn code_meaning_or_value(children: &[AttrNode]) -> Option<String> {
     prim_val(children, 0x0008, 0x0104).or_else(|| prim_val(children, 0x0008, 0x0100))
+}
+
+/// Image Orientation (Patient) of a pure axial plane: row (1,0,0), column (0,1,0).
+const AXIAL_IOP: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+/// Classify the "Pixel Planes" column from an ROI Contour Sequence item's
+/// SourcePixelPlanesCharacteristicsSequence (3006,004A):
+/// - sequence absent           → "None"
+/// - present, pure-axial IOP   → "Axial"  (Image Orientation (Patient) == 1\0\0\0\1\0)
+/// - present, any other IOP    → "Tilted" (including a missing/unparseable orientation)
+fn classify_pixel_planes(roi_contour_attrs: &[AttrNode]) -> String {
+    let Some(sppc_item) = seq_item_refs(roi_contour_attrs, 0x3006, 0x004a).first() else {
+        return "None".to_owned();
+    };
+    let is_axial = prim_val(&sppc_item.children, 0x0020, 0x0037)
+        .and_then(|s| parse_iop(&s))
+        .is_some_and(|iop| {
+            iop.iter()
+                .zip(AXIAL_IOP.iter())
+                .all(|(a, b)| (a - b).abs() <= 1e-4)
+        });
+    if is_axial { "Axial" } else { "Tilted" }.to_owned()
+}
+
+/// Parse a backslash-separated DICOM DS multi-value into exactly 6 floats.
+fn parse_iop(s: &str) -> Option<[f32; 6]> {
+    let vals: Vec<f32> = s
+        .split('\\')
+        .filter_map(|p| p.trim().parse::<f32>().ok())
+        .collect();
+    <[f32; 6]>::try_from(vals).ok()
 }
 
 fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
@@ -367,9 +458,7 @@ fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
             .unwrap_or_default();
         let contour_nodes = seq_item_refs(attrs, 0x3006, 0x0040);
         entry.num_contours = contour_nodes.len();
-        entry.has_pixel_planes = contour_nodes
-            .iter()
-            .any(|ci| !seq_item_refs(&ci.children, 0x3006, 0x0016).is_empty());
+        entry.pixel_planes = classify_pixel_planes(attrs);
         let mut geom_types: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for ci in contour_nodes {
             if let Some(gt) = prim_val(&ci.children, 0x3006, 0x0042) {
