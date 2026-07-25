@@ -107,6 +107,41 @@ pub enum TabKind {
     DoseRef,
     /// FHIR ImagingStudy resource viewer.
     FhirResource,
+    /// Two-instance diff. Uses `TabRecipe::diff` rather than the single-object
+    /// UID fields.
+    Diff,
+}
+
+/// One side of a saved diff — either an archive-backed instance (re-fetched from
+/// its connection) or a loose DICOM file (re-opened by path if it still exists).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum DiffSideRecipe {
+    Remote {
+        /// Address of the archive this side was fetched from.
+        connection_address: String,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        #[serde(default)]
+        label: String,
+    },
+    Local {
+        /// Absolute path to the file on disk.
+        path: String,
+        #[serde(default)]
+        sop_uid: String,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+/// A saved diff of two instances (each remote or a local file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffRecipe {
+    pub left: DiffSideRecipe,
+    pub right: DiffSideRecipe,
 }
 
 /// Everything needed to re-open one viewer tab: which archive, what kind, the
@@ -135,6 +170,9 @@ pub struct TabRecipe {
     /// Captured MPR view settings, for MPR-backed kinds.
     #[serde(default)]
     pub mpr: Option<MprState>,
+    /// The two sides, for `TabKind::Diff`.
+    #[serde(default)]
+    pub diff: Option<DiffRecipe>,
 }
 
 /// Serializable snapshot of an [`crate::ui::mpr_viewer::MprViewer`]'s
@@ -413,6 +451,34 @@ mod tests {
                 }],
                 ..Default::default()
             }),
+            diff: None,
+        });
+
+        ws.tabs.push(TabRecipe {
+            connection_address: "dimse://AET@host:104".to_owned(),
+            kind: TabKind::Diff,
+            study_uid: None,
+            series_uid: None,
+            sop_uid: None,
+            sop_class_uid: None,
+            reg_sop_uid: None,
+            label: "DIFF".to_owned(),
+            mpr: None,
+            diff: Some(DiffRecipe {
+                left: DiffSideRecipe::Remote {
+                    connection_address: "dimse://AET@host:104".to_owned(),
+                    study_uid: "1.2".to_owned(),
+                    series_uid: "1.2.3".to_owned(),
+                    sop_uid: "1.2.3.4".to_owned(),
+                    sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_owned(),
+                    label: "CT #1".to_owned(),
+                },
+                right: DiffSideRecipe::Local {
+                    path: "/data/other.dcm".to_owned(),
+                    sop_uid: "9.9.9.9".to_owned(),
+                    label: "other.dcm".to_owned(),
+                },
+            }),
         });
 
         let json = serde_json::to_string_pretty(&ws).expect("serialize");
@@ -420,7 +486,16 @@ mod tests {
 
         assert_eq!(back.name, "Demo");
         assert_eq!(back.description.as_deref(), Some("desc"));
-        assert_eq!(back.tabs.len(), 1);
+        assert_eq!(back.tabs.len(), 2);
+        let diff = back.tabs[1].diff.as_ref().expect("diff");
+        assert!(matches!(
+            &diff.left,
+            DiffSideRecipe::Remote { sop_uid, .. } if sop_uid == "1.2.3.4"
+        ));
+        assert!(matches!(
+            &diff.right,
+            DiffSideRecipe::Local { path, .. } if path == "/data/other.dcm"
+        ));
         let tab = &back.tabs[0];
         assert_eq!(tab.kind, TabKind::Rtstruct);
         assert_eq!(tab.series_uid.as_deref(), Some("1.2.3.4"));

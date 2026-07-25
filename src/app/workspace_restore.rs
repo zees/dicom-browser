@@ -17,9 +17,9 @@ use std::sync::Arc;
 use crate::backend::DicomBackend;
 use crate::config::Connection;
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::{MprViewer, PatientInfo};
+use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo};
 use crate::ui::sr_viewer::SrViewer;
-use crate::workspace::{MprState, TabKind, Workspace};
+use crate::workspace::{DiffSideRecipe, MprState, TabKind, Workspace};
 
 use super::DicomBrowserApp;
 use super::browser_tab::BrowserTab;
@@ -133,27 +133,18 @@ impl DicomBrowserApp {
             self.active_browser = 0;
         }
 
-        // Re-open each viewer tab against its archive.
+        // Re-open each viewer tab. `open_recipe` resolves the archive(s) itself
+        // (a diff can reference two connections, or none if both sides are local
+        // files), so it — not this loop — decides restorability.
         let mut restored = 0usize;
         for recipe in &ws.tabs {
-            let Some(browser_idx) = self
-                .browser_tabs
-                .iter()
-                .position(|b| b.address == recipe.connection_address)
-            else {
-                skipped.push(format!("{} (connection not available)", recipe.label));
-                continue;
-            };
-            let Some(backend) = self.browser_tabs[browser_idx].backend.clone() else {
-                skipped.push(format!("{} (archive not connected)", recipe.label));
-                continue;
-            };
-            self.active_browser = browser_idx;
-
-            let tab_idx = match self.open_recipe(recipe, backend, ctx) {
+            let tab_idx = match self.open_recipe(recipe, ctx) {
                 Some(idx) => idx,
                 None => {
-                    skipped.push(format!("{} (missing identifiers)", recipe.label));
+                    skipped.push(format!(
+                        "{} (archive offline or source missing)",
+                        recipe.label
+                    ));
                     continue;
                 }
             };
@@ -208,14 +199,55 @@ impl DicomBrowserApp {
         self.browser_tabs.len() - 1
     }
 
+    /// Resolve a connection address to its live backend, making that browser tab
+    /// active so newly opened viewer tabs record the right origin. `None` if no
+    /// connected browser tab has that address.
+    fn activate_connection(&mut self, address: &str) -> Option<Arc<dyn DicomBackend>> {
+        let idx = self.browser_tabs.iter().position(|b| b.address == address)?;
+        let backend = self.browser_tabs[idx].backend.clone()?;
+        self.active_browser = idx;
+        Some(backend)
+    }
+
     /// Open a viewer tab for one recipe, spawning its worker. Returns the new
-    /// tab index, or `None` when required UIDs are missing.
+    /// tab index, or `None` when the archive isn't connected or a source is gone.
     fn open_recipe(
         &mut self,
         recipe: &crate::workspace::TabRecipe,
-        backend: Arc<dyn DicomBackend>,
         ctx: &egui::Context,
     ) -> Option<usize> {
+        // Diff tabs carry two independent sources (each remote or a local file),
+        // possibly from different connections, so they resolve their own sources.
+        if recipe.kind == TabKind::Diff {
+            let diff = recipe.diff.as_ref()?;
+            let left = self.ws_build_diff_source(&diff.left)?;
+            let right = self.ws_build_diff_source(&diff.right)?;
+            // Adopt a remote side's connection as the active browser so the tab's
+            // origin is recorded (harmless for a local-only diff).
+            for side in [&diff.left, &diff.right] {
+                if let DiffSideRecipe::Remote {
+                    connection_address, ..
+                } = side
+                {
+                    self.activate_connection(connection_address);
+                    break;
+                }
+            }
+            let tab_idx = self.instance_tabs.len();
+            self.open_diff_between(left, right, ctx);
+            return Some(tab_idx);
+        }
+
+        // FHIR resource tabs are keyed only by study UID (no series).
+        if recipe.kind == TabKind::FhirResource {
+            let study_uid = recipe.study_uid.clone()?;
+            self.activate_connection(&recipe.connection_address)?;
+            let tab_idx = self.instance_tabs.len();
+            self.open_fhir_imaging_study(ctx, study_uid);
+            return Some(tab_idx);
+        }
+
+        let backend = self.activate_connection(&recipe.connection_address)?;
         let study = recipe.study_uid.clone().unwrap_or_default();
         let series = recipe.series_uid.clone()?;
         match recipe.kind {
@@ -228,6 +260,16 @@ impl DicomBrowserApp {
                 Some(self.ws_open_rtstruct(backend, study, series, sop, sop_class, &recipe.label, ctx))
             }
             TabKind::Seg => Some(self.ws_open_seg(backend, study, series, &recipe.label, ctx)),
+            TabKind::Reg => {
+                let sop = recipe.sop_uid.clone()?;
+                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
+                Some(self.ws_open_reg(backend, study, series, sop, sop_class, &recipe.label, ctx))
+            }
+            TabKind::RtDose => {
+                let sop = recipe.sop_uid.clone()?;
+                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
+                Some(self.ws_open_dose(backend, study, series, sop, sop_class, &recipe.label, ctx))
+            }
             TabKind::Kos => {
                 let sop = recipe.sop_uid.clone()?;
                 let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
@@ -357,6 +399,154 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+        tab_idx
+    }
+
+    /// Rebuild one diff side. A remote side resolves its backend from the
+    /// restored connections; a local side re-opens its file if it still exists.
+    /// Returns `None` if the archive isn't connected or the file is gone.
+    fn ws_build_diff_source(&self, side: &DiffSideRecipe) -> Option<DiffSource> {
+        match side {
+            DiffSideRecipe::Remote {
+                connection_address,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                label,
+            } => {
+                let backend = self
+                    .browser_tabs
+                    .iter()
+                    .find(|b| b.address == *connection_address)
+                    .and_then(|b| b.backend.clone())?;
+                Some(DiffSource::Remote {
+                    selection: DiffSelection {
+                        study_uid: study_uid.clone(),
+                        series_uid: series_uid.clone(),
+                        sop_uid: sop_uid.clone(),
+                        sop_class_uid: sop_class_uid.clone(),
+                        label: label.clone(),
+                    },
+                    backend,
+                })
+            }
+            DiffSideRecipe::Local {
+                path,
+                sop_uid,
+                label,
+            } => {
+                let path = std::path::PathBuf::from(path);
+                path.exists().then(|| DiffSource::Local {
+                    sop_uid: sop_uid.clone(),
+                    path,
+                    label: label.clone(),
+                })
+            }
+        }
+    }
+
+    /// Re-open an RTDose-only tab from UIDs: the single dose becomes the primary
+    /// MPR volume via `load_dose_as_primary`. A multi-dose composite selection is
+    /// not reconstructed here — the anchor dose is loaded (see workspace docs).
+    #[allow(clippy::too_many_arguments)]
+    fn ws_open_dose(
+        &mut self,
+        backend: Arc<dyn DicomBackend>,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        label: &str,
+        ctx: &egui::Context,
+    ) -> usize {
+        let (tab_idx, tx, ctx) = self.push_mpr_shell(format!("RTDOSE:{sop_uid}"), label, ctx);
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.loaded_instances.push(LoadedInstanceRef {
+                label: "RTDOSE".to_owned(),
+                modality: "RTDOSE".to_owned(),
+                study_uid: study_uid.clone(),
+                series_uid: series_uid.clone(),
+                sop_uid: sop_uid.clone(),
+                sop_class_uid: sop_class_uid.clone(),
+            });
+        }
+        std::thread::spawn(move || {
+            super::dose_worker::load_dose_as_primary(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
+        tab_idx
+    }
+
+    /// Re-open a spatial-registration tab from UIDs (tree-independent variant of
+    /// `open_remote_registration_view`). `load_registration` resolves the
+    /// referenced series' studies from the REG object itself (`series_to_study`),
+    /// so it tolerates the empty patient list passed here.
+    #[allow(clippy::too_many_arguments)]
+    fn ws_open_reg(
+        &mut self,
+        backend: Arc<dyn DicomBackend>,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        label: &str,
+        ctx: &egui::Context,
+    ) -> usize {
+        let mut viewer = MprViewer::new(PatientInfo::default());
+        // Mirror the interactive open: record the REG identity so a later save
+        // can recover it again.
+        viewer.loaded_instances.push(LoadedInstanceRef {
+            label: "REG".to_owned(),
+            modality: "REG".to_owned(),
+            study_uid: study_uid.clone(),
+            series_uid: series_uid.clone(),
+            sop_uid: sop_uid.clone(),
+            sop_class_uid: sop_class_uid.clone(),
+        });
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            label: label.to_owned(),
+            content: TabContent::Mpr {
+                series_uid: series_uid.clone(),
+                viewer: Box::new(viewer),
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: Some(sop_uid.clone()),
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            super::reg_worker::load_registration(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                Vec::new(),
                 tab_idx,
                 tx,
                 ctx,

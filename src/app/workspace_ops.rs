@@ -5,9 +5,10 @@
 //! state, so it stays a pure snapshot with no side effects.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ui::mpr_viewer::MprViewer;
-use crate::workspace::{TabKind, TabRecipe, Workspace};
+use crate::workspace::{DiffRecipe, DiffSideRecipe, TabKind, TabRecipe, Workspace};
 
 use super::DicomBrowserApp;
 use super::types::{DiffSource, TabContent, ViewerTab};
@@ -140,13 +141,86 @@ impl DicomBrowserApp {
                 remote_recipe(origin, TabKind::Sr, diff_source, &tab.label)
             }
 
-            // Kinds not yet restorable are intentionally not persisted, so a
-            // saved workspace never lists a tab that load cannot rebuild:
-            //   - Reg / RTDose: restore needs the patient tree / dose pipeline;
-            //   - FHIR resource: needs a FHIR-specific open path;
-            //   - Diff, and the transient operation tabs (extract / zip /
-            //     delete) and the FHIR-notifications singleton.
+            TabContent::FhirResource { study_uid, .. } => Some(TabRecipe {
+                connection_address: origin,
+                kind: TabKind::FhirResource,
+                study_uid: Some(study_uid.clone()),
+                series_uid: None,
+                sop_uid: None,
+                sop_class_uid: None,
+                reg_sop_uid: None,
+                label: tab.label.clone(),
+                mpr: None,
+                diff: None,
+            }),
+
+            TabContent::Diff {
+                left, right, ..
+            } => {
+                let left = self.diff_side_recipe(left);
+                let right = self.diff_side_recipe(right);
+                // The tab-level address is only a hint; the diff sides carry the
+                // real per-side origins. Use the first remote side's address.
+                let connection_address = [&left, &right]
+                    .into_iter()
+                    .find_map(|s| match s {
+                        DiffSideRecipe::Remote {
+                            connection_address, ..
+                        } => Some(connection_address.clone()),
+                        DiffSideRecipe::Local { .. } => None,
+                    })
+                    .unwrap_or_default();
+                Some(TabRecipe {
+                    connection_address,
+                    kind: TabKind::Diff,
+                    study_uid: None,
+                    series_uid: None,
+                    sop_uid: None,
+                    sop_class_uid: None,
+                    reg_sop_uid: None,
+                    label: tab.label.clone(),
+                    mpr: None,
+                    diff: Some(DiffRecipe { left, right }),
+                })
+            }
+
+            // Kinds not persisted, so a saved workspace never lists a tab that
+            // load cannot rebuild: the transient operation tabs (extract / zip /
+            // delete) plus the FHIR-notifications singleton.
             _ => None,
+        }
+    }
+
+    /// Map one diff side to a serializable recipe. A remote side's archive
+    /// address is recovered by matching its backend handle against the open
+    /// browser tabs; a local side keeps its file path.
+    fn diff_side_recipe(&self, source: &DiffSource) -> DiffSideRecipe {
+        match source {
+            DiffSource::Remote { selection, backend } => {
+                let connection_address = self
+                    .browser_tabs
+                    .iter()
+                    .find(|b| b.backend.as_ref().is_some_and(|bb| Arc::ptr_eq(bb, backend)))
+                    .map(|b| b.address.clone())
+                    .unwrap_or_default();
+                DiffSideRecipe::Remote {
+                    connection_address,
+                    study_uid: selection.study_uid.clone(),
+                    series_uid: selection.series_uid.clone(),
+                    sop_uid: selection.sop_uid.clone(),
+                    sop_class_uid: selection.sop_class_uid.clone(),
+                    label: selection.label.clone(),
+                }
+            }
+            DiffSource::Local {
+                sop_uid,
+                path,
+                label,
+            } => DiffSideRecipe::Local {
+                path: path.to_string_lossy().into_owned(),
+                sop_uid: sop_uid.clone(),
+                label: label.clone(),
+            },
         }
     }
 
@@ -177,13 +251,6 @@ impl DicomBrowserApp {
             } else {
                 (TabKind::Series, None, Some(series_uid_key))
             };
-
-        // Reg / RTDose tabs are captured but not yet restorable (restore needs
-        // the patient tree / dose pipeline); don't persist them for now.
-        if matches!(kind, TabKind::Reg | TabKind::RtDose) {
-            log::debug!("[WORKSPACE] not persisting {kind:?} tab '{label}' (restore unsupported)");
-            return None;
-        }
 
         // Recover the full identity from the loaded-instance provenance.
         let provenance = viewer
@@ -226,6 +293,7 @@ impl DicomBrowserApp {
             reg_sop_uid: reg_sop_uid.map(str::to_owned),
             label: label.to_owned(),
             mpr: Some(viewer.capture_state()),
+            diff: None,
         })
     }
 }
@@ -250,6 +318,7 @@ fn remote_recipe(
             reg_sop_uid: None,
             label: label.to_owned(),
             mpr: None,
+            diff: None,
         }),
         DiffSource::Local { .. } => None,
     }

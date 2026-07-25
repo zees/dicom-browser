@@ -431,6 +431,10 @@ pub(super) enum TabContent {
     Diff {
         left_sop_uid: String,
         right_sop_uid: String,
+        /// The two compared sources, retained so a workspace save can recover
+        /// each side's archive + UIDs (the fetched objects live in `viewer`).
+        left: DiffSource,
+        right: DiffSource,
         viewer: Option<DicomDiffViewer>,
         loading: bool,
         error: Option<String>,

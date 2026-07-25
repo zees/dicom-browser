@@ -160,6 +160,8 @@ impl DicomBrowserApp {
             content: TabContent::Diff {
                 left_sop_uid: left_uid.clone(),
                 right_sop_uid: right_uid.clone(),
+                left: left.clone(),
+                right: right.clone(),
                 viewer: None,
                 loading: true,
                 error: None,
@@ -227,12 +229,24 @@ impl DicomBrowserApp {
 
         match DicomDiffViewer::from_files(&left_path, &right_path) {
             Ok(viewer) => {
+                let left = DiffSource::Local {
+                    sop_uid: left_sop_uid.clone(),
+                    path: left_path.clone(),
+                    label: left_path.to_string_lossy().into_owned(),
+                };
+                let right = DiffSource::Local {
+                    sop_uid: right_sop_uid.clone(),
+                    path: right_path.clone(),
+                    label: right_path.to_string_lossy().into_owned(),
+                };
                 self.instance_tabs.push(ViewerTab {
                     origin_address: self.active_origin_address(),
                     label: "DIFF".to_owned(),
                     content: TabContent::Diff {
                         left_sop_uid,
                         right_sop_uid,
+                        left,
+                        right,
                         viewer: Some(viewer),
                         loading: false,
                         error: None,

@@ -94,7 +94,7 @@ impl DicomBrowserApp {
     /// `study_uid`. Uses the resource already cached by the FHIR backend when the
     /// tree was listed (no network, works on any server); only falls back to a
     /// per-study query if it isn't cached.
-    pub(super) fn open_fhir_imaging_study(&mut self, ctx: &egui::Context, study_uid: String) {
+    pub(in crate::app) fn open_fhir_imaging_study(&mut self, ctx: &egui::Context, study_uid: String) {
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::FhirResource { study_uid: u, .. } if *u == study_uid)
         }) {
