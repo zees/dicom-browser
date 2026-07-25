@@ -120,6 +120,7 @@ impl DicomBrowserApp {
                     mpr_viewer.series_time = series_time;
 
                     self.instance_tabs.push(ViewerTab {
+                        origin_address: self.active_origin_address(),
                         label: tab_label,
                         content: TabContent::Mpr {
                             series_uid: series_uid.clone(),
@@ -758,6 +759,7 @@ impl DicomBrowserApp {
 
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
+                        origin_address: self.active_origin_address(),
                         label: modality.clone(),
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
@@ -827,6 +829,7 @@ impl DicomBrowserApp {
 
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
+                        origin_address: self.active_origin_address(),
                         label: modality.clone(),
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
@@ -1029,6 +1032,7 @@ impl DicomBrowserApp {
                         label.clone(),
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
+                        origin_address: self.active_origin_address(),
                         label,
                         content: crate::app::types::TabContent::ExtractData {
                             viewer: Box::new(tab),
@@ -1049,6 +1053,7 @@ impl DicomBrowserApp {
                         label.clone(),
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
+                        origin_address: self.active_origin_address(),
                         label,
                         content: crate::app::types::TabContent::ExtractData {
                             viewer: Box::new(tab),

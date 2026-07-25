@@ -21,6 +21,7 @@ mod viewer_dose;
 mod viewer_structures;
 mod viewer_volume;
 mod viewport_render;
+mod workspace_state;
 
 /// One-time GPU resource setup for the 3D info pane. Call at app start with
 /// `cc.wgpu_render_state`.

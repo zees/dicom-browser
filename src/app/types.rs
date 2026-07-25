@@ -482,6 +482,10 @@ pub(super) struct ViewerTab {
     /// Short display label shown on the tab strip.
     pub label: String,
     pub content: TabContent,
+    /// Address of the archive this tab was opened against (the active browser
+    /// tab's connection at open time). Used to record which backend a tab came
+    /// from when saving a workspace; empty for tabs with no archive origin.
+    pub origin_address: String,
 }
 
 #[derive(Clone)]

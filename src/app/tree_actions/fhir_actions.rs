@@ -78,6 +78,7 @@ impl DicomBrowserApp {
         }
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "FHIR".to_owned(),
             content: TabContent::FhirNotifications {
                 viewer: Box::new(
@@ -116,6 +117,7 @@ impl DicomBrowserApp {
                 .unwrap_or_else(|| "ImagingStudy".to_owned());
             let tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
+                origin_address: self.active_origin_address(),
                 label,
                 content: TabContent::FhirResource {
                     study_uid,
@@ -137,6 +139,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "ImagingStudy".to_owned(),
             content: TabContent::FhirResource {
                 study_uid: study_uid.clone(),

@@ -257,6 +257,7 @@ impl DicomBrowserApp {
                         format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
                     };
                     self.instance_tabs.push(super::super::types::ViewerTab {
+                        origin_address: self.active_origin_address(),
                         label: inst.modality.clone(),
                         content: super::super::types::TabContent::Attribute {
                             sop_uid: inst.sop_uid.clone(),

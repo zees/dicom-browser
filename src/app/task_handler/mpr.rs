@@ -150,6 +150,10 @@ impl DicomBrowserApp {
             *loading = false;
             self.status = "MPR volume ready".to_owned();
         }
+        // Apply workspace-restored settings now the volume exists. RT tabs also
+        // wait for their structures (see `on_structures3d_ready`) before the
+        // entry is dropped so per-structure settings land too.
+        self.apply_pending_workspace_mpr(tab_idx, false);
     }
 
     pub(super) fn on_mpr_slice_sop_uids(&mut self, tab_idx: usize, sop_uids: Vec<String>) {

@@ -60,6 +60,7 @@ impl DicomBrowserApp {
             None => viewer.open_file(&path),
         }
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: if modality.is_empty() {
                 "FS".to_owned()
             } else {
@@ -111,6 +112,7 @@ impl DicomBrowserApp {
         viewer.parse_object(&obj);
 
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "SR".to_owned(),
             content: TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
@@ -151,6 +153,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "Dose Ref".to_owned(),
             content: TabContent::DoseReference {
                 sop_uid,

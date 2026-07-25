@@ -9,6 +9,7 @@ mod logging;
 pub mod model;
 mod single_instance;
 mod ui;
+mod workspace;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};

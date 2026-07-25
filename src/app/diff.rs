@@ -155,6 +155,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "DIFF".to_owned(),
             content: TabContent::Diff {
                 left_sop_uid: left_uid.clone(),
@@ -227,6 +228,7 @@ impl DicomBrowserApp {
         match DicomDiffViewer::from_files(&left_path, &right_path) {
             Ok(viewer) => {
                 self.instance_tabs.push(ViewerTab {
+                    origin_address: self.active_origin_address(),
                     label: "DIFF".to_owned(),
                     content: TabContent::Diff {
                         left_sop_uid,

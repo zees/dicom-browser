@@ -178,6 +178,7 @@ impl DicomBrowserApp {
         };
 
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: tab_label,
             content: TabContent::CreateZip {
                 viewer: Box::new(tab),

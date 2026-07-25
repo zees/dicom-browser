@@ -48,6 +48,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "RTSTRUCT".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
@@ -112,6 +113,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "SEG".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
@@ -169,6 +171,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "KOS".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
@@ -232,6 +235,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "RTDOSE".to_owned(),
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
@@ -271,6 +275,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "Dose Ref".to_owned(),
             content: TabContent::DoseReference {
                 sop_uid: sop_uid.clone(),

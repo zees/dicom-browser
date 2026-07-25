@@ -1,16 +1,9 @@
 use std::sync::Arc;
 
-use crate::backend::delete::DeleteCapable;
-use crate::backend::dicomweb::DicomwebBackend;
-use crate::backend::dimse::DimseBackend;
-use crate::backend::fhir::FhirBackend;
-use crate::backend::filesystem::FilesystemBackend;
-use crate::backend::references::ReferenceQueryable;
 use crate::backend::{
-    DicomBackend, LoadState, NavigationTarget, QueryCancel, StudyQuery, looks_like_address_input,
-    resolve_address,
+    LoadState, NavigationTarget, QueryCancel, StudyQuery, looks_like_address_input, resolve_address,
 };
-use crate::config::{self, Config, Connection};
+use crate::config::{Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{PendingScroll, TreeSelection, TreeViewState};
 
@@ -180,24 +173,12 @@ impl DicomBrowserApp {
             }
             Connection::FileSystem(_) => RecentItemKind::LocalFolder,
         };
-        tab.backend = match resolved.connection {
-            Connection::Dimse(cfg) => Some(Arc::new(DimseBackend::new(cfg))),
-            Connection::DicomWeb(cfg) => {
-                let dw = Arc::new(DicomwebBackend::new(cfg));
-                // Non-standard DICOMweb DELETE extension; servers without it
-                // answer 405, which the delete tab surfaces as a failure.
-                tab.delete_backend = Some(Arc::clone(&dw) as Arc<dyn DeleteCapable>);
-                Some(dw as Arc<dyn DicomBackend>)
-            }
-            Connection::Fhir(cfg) => Some(Arc::new(FhirBackend::new(cfg))),
-            Connection::FileSystem(cfg) => {
-                let db_path = config::config_dir().join("filesystem_cache.db");
-                let fs = Arc::new(FilesystemBackend::new(cfg, db_path));
-                tab.reference_backend = Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>);
-                tab.delete_backend = Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>);
-                Some(fs as Arc<dyn DicomBackend>)
-            }
-        };
+        // Non-standard DICOMweb DELETE extension; servers without it answer 405,
+        // which the delete tab surfaces as a failure.
+        let built = crate::backend::build_backend(resolved.connection);
+        tab.reference_backend = built.reference;
+        tab.delete_backend = built.delete;
+        tab.backend = Some(built.backend);
         if record_recent && let Some(store) = self.recent_items.as_mut() {
             let _ = match recent_kind {
                 RecentItemKind::LocalFolder => {
@@ -648,6 +629,7 @@ impl DicomBrowserApp {
         } else {
             let tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
+                origin_address: self.active_origin_address(),
                 label: modality.clone(),
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),

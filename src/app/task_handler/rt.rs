@@ -27,6 +27,9 @@ impl DicomBrowserApp {
             }
             viewer.set_structures(structures);
         }
+        // Structures are present now — apply and clear any workspace-restored
+        // settings (including per-structure visibility/color/DVH).
+        self.apply_pending_workspace_mpr(tab_idx, true);
     }
 
     // `overlay` is boxed because that's how `TaskResult::DoseOverlayReady`

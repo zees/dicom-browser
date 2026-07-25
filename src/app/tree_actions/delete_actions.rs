@@ -153,6 +153,7 @@ impl DicomBrowserApp {
             max_cover,
         );
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: tab_label,
             content: TabContent::Delete {
                 viewer: Box::new(tab),

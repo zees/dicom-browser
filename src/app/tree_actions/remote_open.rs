@@ -106,6 +106,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         if backend::is_structured_report(&modality) {
             self.instance_tabs.push(ViewerTab {
+                origin_address: self.active_origin_address(),
                 label: modality.clone(),
                 content: TabContent::StructuredReport {
                     sop_uid: sop_uid.clone(),
@@ -116,6 +117,7 @@ impl DicomBrowserApp {
             });
         } else {
             self.instance_tabs.push(ViewerTab {
+                origin_address: self.active_origin_address(),
                 label: modality.clone(),
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
@@ -187,6 +189,7 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: series.modality.clone(),
             content: TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
@@ -255,6 +258,7 @@ impl DicomBrowserApp {
         let mpr_viewer = MprViewer::new(patient_info_of(patient));
 
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
             label: "REG".to_owned(),
             content: TabContent::Mpr {
                 series_uid: series_uid.clone(),
