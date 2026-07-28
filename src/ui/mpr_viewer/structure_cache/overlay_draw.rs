@@ -7,17 +7,32 @@ use super::super::geometry::{dot3, scale3};
 use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
 use super::super::types::{ContourViewSettings, HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
+use super::depth_shade::{depth_scale_mm, ghost_stroke, ghost_subdivisions, view_depth_sign};
 use super::raw_contour::{
-    RawVertexKind, axial_capture_tolerance_mm, fallback_intersect_segments, raw_contour_segments,
-    raw_contour_vertices,
+    GhostSegment, RawVertexKind, axial_capture_tolerance_mm, fallback_intersect_segments,
+    raw_contour_segments, raw_contour_vertices,
 };
 
 /// A list of 2D line segments in mm (either view-plane or screen space).
 type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
-/// One structure's collected screen-space overlay: index, color, solid segments
-/// (in-slab / mesh slice / ribs), faint ghost segments (raw out-of-slab), and
-/// dashed ladder connectors (raw tilted coronal / sagittal).
-type StructureDraw = (usize, Color32, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>, Vec<[Pos2; 2]>);
+/// A ghost piece in screen space: the two endpoints plus their signed offsets
+/// from the displayed plane (mm, patient-space sign).
+type GhostDraw = ([Pos2; 2], f32, f32);
+
+/// One structure's collected screen-space overlay.
+struct StructureDraw {
+    si: usize,
+    color: Color32,
+    /// In-slab raw edges / mesh slice / ribs — the recorded geometry.
+    solid: Vec<[Pos2; 2]>,
+    /// Raw out-of-slab remainder, drawn faint and depth-shaded.
+    ghost: Vec<GhostDraw>,
+    /// Dashed ladder connectors (raw tilted coronal / sagittal).
+    dashed: Vec<[Pos2; 2]>,
+    /// Depth scale (mm) for this ROI's ghost shading — per-ROI, because the
+    /// capture slab it is floored against is per-ROI.
+    depth_k: f32,
+}
 
 /// What `draw_structure_overlays` detected under the cursor this frame.
 #[derive(Default, Clone, Copy)]
@@ -94,50 +109,61 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         // is ready they simply draw nothing. Only raw mode produces `ghost`
         // (axial out-of-slab) and `dashed` (tilted coronal/sagittal ladder)
         // segments.
-        let (solid_mm, ghost_mm, dashed_mm): (SegmentsMm, SegmentsMm, SegmentsMm) =
-            if matches!(settings.display, ContourDisplay::Raw) {
-                structure
-                    .contour_geometry()
-                    .map(|cg| {
-                        // Axial slab half-width adapts per ROI to the contour
-                        // density; the perpendicular path ignores it.
-                        let axial_tol = axial_capture_tolerance_mm(
-                            cg,
-                            dz,
-                            basis.fixed,
-                            settings.capture,
-                            settings.capture_mm,
-                        );
-                        let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
-                        (raw.solid, raw.ghost, raw.dashed)
-                    })
-                    .unwrap_or_default()
-            } else if let Some(mesh) = structure_masks
-                .and_then(|cache| cache.per_structure.get(si))
-                .and_then(|c| c.as_ref())
-            {
-                // The plane through `fixed·plane_mm` spanned by (u, v): its
-                // returned coordinates are already voxel-grid mm, identical to
-                // the axis-plane slice when the IOP is identity.
-                (
-                    intersect_mesh_with_oblique_plane(
-                        mesh,
-                        scale3(basis.fixed, plane_mm),
-                        basis.u,
-                        basis.v,
-                    ),
-                    Vec::new(),
-                    Vec::new(),
-                )
-            } else if let Some(cg) = structure.contour_geometry() {
-                (
-                    fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis),
-                    Vec::new(),
-                    Vec::new(),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+        let (solid_mm, ghost_mm, dashed_mm, depth_k): (
+            SegmentsMm,
+            Vec<GhostSegment>,
+            SegmentsMm,
+            f32,
+        ) = if matches!(settings.display, ContourDisplay::Raw) {
+            structure
+                .contour_geometry()
+                .map(|cg| {
+                    // Axial slab half-width adapts per ROI to the contour
+                    // density; the perpendicular path ignores it.
+                    let axial_tol = axial_capture_tolerance_mm(
+                        cg,
+                        dz,
+                        basis.fixed,
+                        settings.capture,
+                        settings.capture_mm,
+                    );
+                    let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
+                    (
+                        raw.solid,
+                        raw.ghost,
+                        raw.dashed,
+                        depth_scale_mm(dz, axial_tol),
+                    )
+                })
+                .unwrap_or_default()
+        } else if let Some(mesh) = structure_masks
+            .and_then(|cache| cache.per_structure.get(si))
+            .and_then(|c| c.as_ref())
+        {
+            // The plane through `fixed·plane_mm` spanned by (u, v): its
+            // returned coordinates are already voxel-grid mm, identical to
+            // the axis-plane slice when the IOP is identity.
+            (
+                intersect_mesh_with_oblique_plane(
+                    mesh,
+                    scale3(basis.fixed, plane_mm),
+                    basis.u,
+                    basis.v,
+                ),
+                Vec::new(),
+                Vec::new(),
+                0.0,
+            )
+        } else if let Some(cg) = structure.contour_geometry() {
+            (
+                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis),
+                Vec::new(),
+                Vec::new(),
+                0.0,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), 0.0)
+        };
 
         let to_screen_segs = |segs: SegmentsMm| -> Vec<[Pos2; 2]> {
             segs.into_iter()
@@ -145,16 +171,20 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 .collect()
         };
         let solid_segments = to_screen_segs(solid_mm);
-        let ghost_segments = to_screen_segs(ghost_mm);
+        let ghost_segments: Vec<GhostDraw> = ghost_mm
+            .into_iter()
+            .map(|g| ([to_screen(g.a), to_screen(g.b)], g.wa, g.wb))
+            .collect();
         let dashed_segments = to_screen_segs(dashed_mm);
         if !solid_segments.is_empty() || !ghost_segments.is_empty() || !dashed_segments.is_empty() {
-            per_structure.push((
+            per_structure.push(StructureDraw {
                 si,
-                structure.color,
-                solid_segments,
-                ghost_segments,
-                dashed_segments,
-            ));
+                color: structure.color,
+                solid: solid_segments,
+                ghost: ghost_segments,
+                dashed: dashed_segments,
+                depth_k,
+            });
         }
     }
 
@@ -169,11 +199,11 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         let mut best: Option<(f32, usize)> = None;
         // Hit-test against solid segments only — ghost/dashed are context and
         // must not hover a structure whose real contour is on another slice.
-        for (si, _, segs, _ghost, _dashed) in &per_structure {
-            for seg in segs {
+        for d in &per_structure {
+            for seg in &d.solid {
                 let d2 = point_to_segment_dist_sq(hp, seg[0], seg[1]);
                 if d2 < HIT_RADIUS_PX * HIT_RADIUS_PX && best.is_none_or(|(prev, _)| d2 < prev) {
-                    best = Some((d2, *si));
+                    best = Some((d2, d.si));
                 }
             }
         }
@@ -189,27 +219,38 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     let highlight: Option<usize> = detected.or(prev_hovered);
 
     // ── 3. Paint segments with optional highlight ──────────────────────────
-    for (si, color, segs, ghost, dashed) in &per_structure {
+    // Which way "into the screen" points in this viewport, so ghost pieces
+    // behind the plane can darken and those in front of it lighten.
+    let depth_sign = view_depth_sign(&basis, v_flip);
+    for d in &per_structure {
         // Context first, underneath, faint and never highlighted: ghost
-        // (out-of-slab) and dashed (invented ladder connectivity).
-        if !ghost.is_empty() {
-            let ghost_stroke = Stroke::new(1.0, color.gamma_multiply(0.35));
-            for seg in ghost {
-                painter.line_segment(*seg, ghost_stroke);
+        // (out-of-slab, depth-shaded) and dashed (invented ladder connectivity).
+        for ([a, b], wa, wb) in &d.ghost {
+            // Long pieces are split so the shading ramps along the edge; dense
+            // contours, whose edges barely change depth, stay at one draw.
+            let n = ghost_subdivisions(*wa, *wb, d.depth_k);
+            for i in 0..n {
+                let t0 = i as f32 / n as f32;
+                let t1 = (i + 1) as f32 / n as f32;
+                let depth = depth_sign * (wa + (wb - wa) * 0.5 * (t0 + t1));
+                painter.line_segment(
+                    [lerp_pos(*a, *b, t0), lerp_pos(*a, *b, t1)],
+                    ghost_stroke(d.color, depth, d.depth_k),
+                );
             }
         }
-        if !dashed.is_empty() {
-            let dashed_stroke = Stroke::new(1.0, color.gamma_multiply(0.6));
-            for seg in dashed {
+        if !d.dashed.is_empty() {
+            let dashed_stroke = Stroke::new(1.0, d.color.gamma_multiply(0.6));
+            for seg in &d.dashed {
                 draw_dashed_segment(painter, seg[0], seg[1], dashed_stroke);
             }
         }
-        let stroke = if Some(*si) == highlight {
-            Stroke::new(2.5, *color)
+        let stroke = if Some(d.si) == highlight {
+            Stroke::new(2.5, d.color)
         } else {
-            Stroke::new(1.25, *color)
+            Stroke::new(1.25, d.color)
         };
-        for seg in segs {
+        for seg in &d.solid {
             painter.line_segment(*seg, stroke);
         }
     }
@@ -277,6 +318,11 @@ fn draw_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke
         painter.line_segment([a + dir * t, a + dir * t_end], stroke);
         t += DASH + GAP;
     }
+}
+
+#[inline]
+fn lerp_pos(a: Pos2, b: Pos2, t: f32) -> Pos2 {
+    a + (b - a) * t
 }
 
 #[inline]

@@ -65,15 +65,28 @@ fn contour_plane_gap(cg: &ContourGeometry, fixed: [f32; 3]) -> Option<f32> {
 /// Raw-mode contour segments split by how they should be drawn. `solid` is the
 /// recorded geometry at full opacity (axial slab-clipped edges, or coronal /
 /// sagittal ribs). `ghost` is the out-of-slab remainder of tilted polygons,
-/// drawn faintly for context (axial only). `dashed` holds the coronal /
-/// sagittal "ladder" connectors between adjacent contour planes — invented
-/// connectivity, not recorded data, so it is drawn dashed and only for tilted
-/// (HDSS) stacks where it conveys the plane-to-plane shear.
+/// drawn faintly for context and depth-shaded by how far off-plane it lies
+/// (axial only). `dashed` holds the coronal / sagittal "ladder" connectors
+/// between adjacent contour planes — invented connectivity, not recorded data,
+/// so it is drawn dashed and only for tilted (HDSS) stacks where it conveys the
+/// plane-to-plane shear.
 #[derive(Default)]
 pub(super) struct RawContourSegments {
     pub(super) solid: Vec<([f32; 2], [f32; 2])>,
-    pub(super) ghost: Vec<([f32; 2], [f32; 2])>,
+    pub(super) ghost: Vec<GhostSegment>,
     pub(super) dashed: Vec<([f32; 2], [f32; 2])>,
+}
+
+/// One out-of-slab ghost piece: the projected endpoints plus each endpoint's
+/// signed offset from the displayed plane along `basis.fixed` (mm). The sign is
+/// in patient space; the viewport turns it into a viewer-relative depth (see
+/// `depth_shade::view_depth_sign`) to decide which end fades dark and which
+/// fades light.
+pub(super) struct GhostSegment {
+    pub(super) a: [f32; 2],
+    pub(super) b: [f32; 2],
+    pub(super) wa: f32,
+    pub(super) wb: f32,
 }
 
 pub(super) fn fallback_intersect_segments(
@@ -239,9 +252,11 @@ fn raw_axial_segments(
 /// `|dot(p, basis.fixed) − plane_mm| ≤ tol` and append its projected edges.
 ///
 /// The in-slab portion of each edge goes to `solid`; the out-of-slab remainder
-/// goes to `ghost` — but only if the polygon touches the slab at all (otherwise
-/// nothing is drawn for it). For a planar contour lying in the slab every edge
-/// is fully solid with no ghost, reproducing the historical appearance.
+/// goes to `ghost` — tagged with the signed plane offset of both its endpoints,
+/// so the painter can shade it by depth — but only if the polygon touches the
+/// slab at all (otherwise nothing is drawn for it). For a planar contour lying
+/// in the slab every edge is fully solid with no ghost, reproducing the
+/// historical appearance.
 fn append_slab_clipped_polygon(
     contour: &[[f32; 3]],
     plane_mm: f32,
@@ -250,12 +265,18 @@ fn append_slab_clipped_polygon(
     out: &mut RawContourSegments,
 ) {
     let n = contour.len();
+    // Signed offset of every recorded point from the displayed plane; edge i
+    // spans offsets[i] → offsets[i+1].
+    let offsets: Vec<f32> = contour
+        .iter()
+        .map(|p| dot3(*p, basis.fixed) - plane_mm)
+        .collect();
     // Per edge: the solid parametric sub-interval [t0, t1] ⊆ [0, 1], or None
     // when the edge lies entirely outside the slab.
     let mut intervals: Vec<Option<(f32, f32)>> = Vec::with_capacity(n);
     let mut touches = false;
     for i in 0..n {
-        let interval = edge_slab_interval(contour[i], contour[(i + 1) % n], plane_mm, tol, basis);
+        let interval = edge_slab_interval(offsets[i], offsets[(i + 1) % n], tol);
         touches |= interval.is_some();
         intervals.push(interval);
     }
@@ -265,34 +286,45 @@ fn append_slab_clipped_polygon(
     for i in 0..n {
         let pa = project_uv(contour[i], basis);
         let pb = project_uv(contour[(i + 1) % n], basis);
+        let (wa, wb) = (offsets[i], offsets[(i + 1) % n]);
+        // Offset at parameter t along the edge (offsets are linear in t).
+        let w_at = |t: f32| wa + t * (wb - wa);
         match intervals[i] {
             Some((t0, t1)) => {
                 let s0 = lerp2(pa, pb, t0);
                 let s1 = lerp2(pa, pb, t1);
                 out.solid.push((s0, s1));
                 if t0 > 1e-4 {
-                    out.ghost.push((pa, s0));
+                    out.ghost.push(GhostSegment {
+                        a: pa,
+                        b: s0,
+                        wa,
+                        wb: w_at(t0),
+                    });
                 }
                 if t1 < 1.0 - 1e-4 {
-                    out.ghost.push((s1, pb));
+                    out.ghost.push(GhostSegment {
+                        a: s1,
+                        b: pb,
+                        wa: w_at(t1),
+                        wb,
+                    });
                 }
             }
-            None => out.ghost.push((pa, pb)),
+            None => out.ghost.push(GhostSegment {
+                a: pa,
+                b: pb,
+                wa,
+                wb,
+            }),
         }
     }
 }
 
-/// Parametric sub-interval of edge `(a, b)` inside the slab
-/// `|dot(p, fixed) − plane_mm| ≤ tol`, as `[t0, t1] ⊆ [0, 1]`, or None.
-fn edge_slab_interval(
-    a: [f32; 3],
-    b: [f32; 3],
-    plane_mm: f32,
-    tol: f32,
-    basis: &PlaneBasis,
-) -> Option<(f32, f32)> {
-    let wa = dot3(a, basis.fixed) - plane_mm;
-    let wb = dot3(b, basis.fixed) - plane_mm;
+/// Parametric sub-interval of an edge inside the slab
+/// `|dot(p, fixed) − plane_mm| ≤ tol`, as `[t0, t1] ⊆ [0, 1]`, or None. `wa` /
+/// `wb` are the edge endpoints' signed offsets from the plane.
+fn edge_slab_interval(wa: f32, wb: f32, tol: f32) -> Option<(f32, f32)> {
     let dw = wb - wa;
     if dw.abs() < 1e-6 {
         // Edge parallel to the slab: fully in or fully out.
@@ -645,8 +677,54 @@ mod tests {
         assert!(
             segs.ghost
                 .iter()
-                .any(|(a, b)| a[1] < 2.0 - 1e-3 || b[1] < 2.0 - 1e-3),
+                .any(|g| g.a[1] < 2.0 - 1e-3 || g.b[1] < 2.0 - 1e-3),
             "ghost must include the y=0 edge below the slab"
+        );
+    }
+
+    /// Every ghost piece carries the signed distance of both its endpoints from
+    /// the displayed plane, which is what the painter shades by. Pieces below
+    /// the slab are negative, above positive, and a piece clipped at the slab
+    /// boundary starts exactly at ±tol.
+    #[test]
+    fn ghost_pieces_carry_signed_offsets() {
+        // Same tilt as above: z = 10 + y/2, plane at z = 12, tol = 1.
+        let cg = contour_geometry(vec![tilted_rect(0.0, 20.0, 0.0, 20.0, 10.0, 20.0)]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 12.0, 1.0, &basis);
+        assert!(!segs.ghost.is_empty());
+
+        for g in &segs.ghost {
+            // The offset is linear in v (= y here): w = 10 + y/2 − 12.
+            for (uv, w) in [(g.a, g.wa), (g.b, g.wb)] {
+                let expected = 10.0 + uv[1] * 0.5 - 12.0;
+                assert!(
+                    (w - expected).abs() < 1e-3,
+                    "offset {w} != {expected} at {uv:?}"
+                );
+            }
+            // No ghost piece may straddle the slab — it was clipped there.
+            assert!(
+                g.wa.min(g.wb) >= 1.0 - 1e-3 || g.wa.max(g.wb) <= -1.0 + 1e-3,
+                "ghost piece crosses the slab: {} .. {}",
+                g.wa,
+                g.wb
+            );
+        }
+        assert!(
+            segs.ghost.iter().any(|g| g.wa < -1.0 + 1e-3),
+            "some ghost lies below the plane"
+        );
+        assert!(
+            segs.ghost.iter().any(|g| g.wa > 1.0 - 1e-3),
+            "some ghost lies above the plane"
+        );
+        // A clipped remainder begins exactly at the slab boundary.
+        assert!(
+            segs.ghost
+                .iter()
+                .any(|g| (g.wa.abs() - 1.0).abs() < 1e-3 || (g.wb.abs() - 1.0).abs() < 1e-3),
+            "no ghost piece starts at the slab edge"
         );
     }
 
