@@ -25,3 +25,4 @@ pub mod text_colors;
 pub mod tls_cert_dialog;
 pub mod trans_move_dialog;
 pub mod tree_view;
+pub mod zoom;

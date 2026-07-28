@@ -680,7 +680,7 @@ impl MprViewer {
                 .sum()
         });
         if ctrl_scroll != 0.0 {
-            self.zoom = (self.zoom * (1.0 + ctrl_scroll * 0.1)).clamp(0.05, 20.0);
+            self.zoom = crate::ui::zoom::zoom_by_scroll(self.zoom, ctrl_scroll);
         }
 
         // ── Per-viewport render + input ───────────────────────────────────────

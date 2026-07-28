@@ -95,33 +95,48 @@ Proposed constants (all in one place, easy to retune after seeing it):
 
 | constant | value | meaning |
 | --- | --- | --- |
-| `BEHIND_TARGET` | `Color32::from_gray(12)` | blend target for pieces away from the viewer |
-| `FRONT_TARGET` | `Color32::from_gray(250)` | blend target for pieces toward the viewer |
-| `MAX_BEHIND_BLEND` | `0.65` | blend fraction reached at large depth |
-| `MAX_FRONT_BLEND` | `0.55` | idem, lighter side (white saturates faster visually) |
-| `ALPHA_NEAR` | `0.45` | `gamma_multiply` factor at the slab edge (today: flat `0.35`) |
-| `ALPHA_BEHIND_FAR` | `0.18` | opacity far behind the plane |
-| `ALPHA_FRONT_FAR` | `0.38` | opacity far in front (see below) |
+| `BEHIND_TARGET` | `Color32::from_gray(8)` | blend target for pieces away from the viewer |
+| `FRONT_TARGET` | `Color32::WHITE` | blend target for pieces toward the viewer |
+| `MAX_BEHIND_BLEND` | `0.85` | blend fraction reached at large depth |
+| `MAX_FRONT_BLEND` | `0.8` | idem, lighter side |
+| `ALPHA_NEAR` | `0.55` | `gamma_multiply` factor at the slab edge (today: flat `0.35`) |
+| `ALPHA_BEHIND_FAR` | `0.22` | opacity far behind the plane |
+| `ALPHA_FRONT_FAR` | `0.5` | opacity far in front (see below) |
 | `WIDTH_NEAR` / `WIDTH_FAR` | `1.2` / `0.7` px | stroke width at the slab edge / far away (today: flat `1.0`) |
 
-### 4. Saturating (exponential) depth curve, no hard cut-off
+Both blends push nearly all the way to their target. A first cut at 0.65 / 0.55
+was measured on real data as "no colour difference visible": at 1 px and partial
+opacity, over a textured CT image, a half-way blend simply does not read.
 
-`t = 1 − exp(−|depth| / k)` with the scale
+### 4. Saturating (exponential) depth curve, normalised per ROI
 
-```rust
-let k = (dz.max(2.0 * axial_tol)).max(0.5); // mm
-```
-
-i.e. roughly one image slice thickness (but never below the capture slab, and
-never degenerate). At one `k` out of plane the shading is 63 % of the way to
-its extreme, at 3·k it is 95 %.
+`t = 1 − exp(−|depth| / k)`. At one `k` out of plane the shading is 63 % of the
+way to its extreme, at 3·k it is 95 %.
 
 Why exponential rather than "linear over a fade range": there is no natural
 maximum ghost depth (a strongly tilted ring can extend tens of mm), so any
 linear range picks an arbitrary point where the gradient stops changing, and
 the ghost of a steep contour would be one flat slab of colour again. The
-exponential keeps *some* gradient everywhere while still normalising the
-near-plane region, which is where the eye actually reads the tilt.
+exponential keeps *some* gradient everywhere while still concentrating it in
+the near-plane region, which is where the eye actually reads the tilt.
+
+**`k` is normalised to the ROI's own ghost extent on the current slice:**
+
+```rust
+let k = (ghost_extent_mm / 2.5).max(axial_tol.max(0.05)); // mm
+```
+
+so the farthest ghost piece always lands at `t ≈ 0.92` and the full dark→light
+ramp is spent on the geometry that is actually on screen. The first
+implementation used a fixed scale (one image slice thickness) and was
+**invisible on real data** — a gently tilted ROI never leaves the flat part of
+the curve, so every ghost piece came out near-identical. The floor at the
+capture slab stops a ghost that barely pokes out of the slab from getting
+full contrast over a fraction of a millimetre.
+
+The cost is that brightness rescales slightly as the extent changes while
+scrolling; for a tilted stack the extent varies smoothly (same tilt, similar
+ring diameter), so it reads as a gradient shifting rather than a flicker.
 
 Far pieces are **not culled** — that would change what is on screen today. They
 just converge to the floor alpha/width and stay as faint context.
@@ -298,12 +313,8 @@ Then `cargo build`, `cargo clippy --all-targets`, `cargo test`.
    view that means superior = darker.
 2. **Always on.** No settings toggle, no `settings.toml` field — the effect only
    touches raw-mode ghost pixels, which exist solely for this purpose.
-3. **Depth scale stays `dz`.** `k` is the distance at which the fade is 63 %
-   done (86 % at `2k`, 95 % at `3k`), so it must be the same order as the
-   distance a tilted ring actually travels out of plane (tilt angle × ROI
-   diameter — a few mm). The ROI's contour-plane gap (0.5 mm on HDSS) would be
-   far too small and give a near-binary dark/light split; a per-frame measured
-   extent would rescale the brightness while scrolling. `dz` is stable,
-   scroll-invariant and lands in the right ballpark. `depth_scale_mm` is the
-   single knob if it reads too harsh or too subtle on real data (`1.5·dz`,
-   `0.5·dz`).
+3. **Depth scale: normalised to the ROI's ghost extent** (revised after the
+   first build). `dz` was tried and rejected — see design decision 4: a fixed
+   scale leaves gently tilted ROIs in the flat part of the curve, which on real
+   data looked like no shading at all. `depth_scale_mm` remains the single knob
+   (via `RAMP_SPAN`) if the ramp needs to be gentler or harsher.

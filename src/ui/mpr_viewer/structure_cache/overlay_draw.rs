@@ -128,11 +128,20 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                         settings.capture_mm,
                     );
                     let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
+                    // The shading ramp is normalised to how far this ROI's
+                    // ghost actually reaches off-plane on this slice, so a
+                    // gentle tilt gets the same full dark→light spread as a
+                    // steep one.
+                    let extent = raw
+                        .ghost
+                        .iter()
+                        .map(|g| g.wa.abs().max(g.wb.abs()))
+                        .fold(0.0_f32, f32::max);
                     (
                         raw.solid,
                         raw.ghost,
                         raw.dashed,
-                        depth_scale_mm(dz, axial_tol),
+                        depth_scale_mm(extent, axial_tol),
                     )
                 })
                 .unwrap_or_default()
