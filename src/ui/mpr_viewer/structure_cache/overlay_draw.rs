@@ -13,6 +13,12 @@ use super::raw_contour::{
     raw_contour_segments, raw_contour_vertices,
 };
 
+/// Stroke width of a structure's contour lines, and the thicker width used for
+/// the hovered structure. Raw-mode vertex end-circles use the same widths so a
+/// ring reads as part of the contour it belongs to.
+const CONTOUR_WIDTH: f32 = 1.25;
+const CONTOUR_WIDTH_HIGHLIGHT: f32 = 2.5;
+
 /// A list of 2D line segments in mm (either view-plane or screen space).
 type SegmentsMm = Vec<([f32; 2], [f32; 2])>;
 /// A ghost piece in screen space: the two endpoints plus their signed offsets
@@ -255,9 +261,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
             }
         }
         let stroke = if Some(d.si) == highlight {
-            Stroke::new(2.5, d.color)
+            Stroke::new(CONTOUR_WIDTH_HIGHLIGHT, d.color)
         } else {
-            Stroke::new(1.25, d.color)
+            Stroke::new(CONTOUR_WIDTH, d.color)
         };
         for seg in &d.solid {
             painter.line_segment(*seg, stroke);
@@ -288,6 +294,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 prev_hovered_vertex,
                 settings.capture,
                 settings.capture_mm,
+                highlight,
             )
         } else {
             (None, None)
@@ -450,6 +457,7 @@ fn draw_raw_vertex_dots_and_tooltip(
     prev_hovered_vertex: Option<HoveredVertex>,
     capture: ContourCapture,
     capture_mm: f32,
+    highlight: Option<usize>,
 ) -> (Option<usize>, Option<HoveredVertex>) {
     const DOT_RADIUS: f32 = 2.5;
     /// Open-circle radius for a contour's first / last recorded point.
@@ -476,6 +484,14 @@ fn draw_raw_vertex_dots_and_tooltip(
         } else {
             0.0
         };
+        let end_stroke = Stroke::new(
+            if Some(si) == highlight {
+                CONTOUR_WIDTH_HIGHLIGHT
+            } else {
+                CONTOUR_WIDTH
+            },
+            structure.color,
+        );
         for vertex in raw_contour_vertices(cg, plane, plane_mm, axial_tol, basis) {
             let in_plane = project_uv(vertex.pos, basis);
             let screen =
@@ -483,17 +499,19 @@ fn draw_raw_vertex_dots_and_tooltip(
             // The contour's seam — its first and last recorded point — is drawn
             // as an open circle instead of a filled dot; the first point keeps a
             // small filled core so start and end stay distinguishable even
-            // though they sit next to each other on the closed polygon.
+            // though they sit next to each other on the closed polygon. The ring
+            // carries the same stroke width as the ROI's contour lines,
+            // highlight included, so it reads as part of that contour.
             match vertex.kind {
                 RawVertexKind::Interior => {
                     painter.circle_filled(screen, DOT_RADIUS, structure.color);
                 }
                 RawVertexKind::First => {
-                    painter.circle_stroke(screen, END_RADIUS, Stroke::new(1.25, structure.color));
+                    painter.circle_stroke(screen, END_RADIUS, end_stroke);
                     painter.circle_filled(screen, 1.0, structure.color);
                 }
                 RawVertexKind::Last => {
-                    painter.circle_stroke(screen, END_RADIUS, Stroke::new(1.25, structure.color));
+                    painter.circle_stroke(screen, END_RADIUS, end_stroke);
                 }
             }
 
