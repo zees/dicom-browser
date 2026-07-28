@@ -8,7 +8,7 @@ use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
 use super::super::types::{ContourViewSettings, HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
 use super::raw_contour::{
-    axial_capture_tolerance_mm, fallback_intersect_segments, raw_contour_segments,
+    RawVertexKind, axial_capture_tolerance_mm, fallback_intersect_segments, raw_contour_segments,
     raw_contour_vertices,
 };
 
@@ -397,6 +397,8 @@ fn draw_raw_vertex_dots_and_tooltip(
     capture_mm: f32,
 ) -> (Option<usize>, Option<HoveredVertex>) {
     const DOT_RADIUS: f32 = 2.5;
+    /// Open-circle radius for a contour's first / last recorded point.
+    const END_RADIUS: f32 = 4.0;
     const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
 
     let hover_pos = painter.ctx().input(|i| i.pointer.hover_pos());
@@ -420,17 +422,32 @@ fn draw_raw_vertex_dots_and_tooltip(
             0.0
         };
         for vertex in raw_contour_vertices(cg, plane, plane_mm, axial_tol, basis) {
-            let in_plane = project_uv(vertex, basis);
+            let in_plane = project_uv(vertex.pos, basis);
             let screen =
                 map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);
-            painter.circle_filled(screen, DOT_RADIUS, structure.color);
+            // The contour's seam — its first and last recorded point — is drawn
+            // as an open circle instead of a filled dot; the first point keeps a
+            // small filled core so start and end stay distinguishable even
+            // though they sit next to each other on the closed polygon.
+            match vertex.kind {
+                RawVertexKind::Interior => {
+                    painter.circle_filled(screen, DOT_RADIUS, structure.color);
+                }
+                RawVertexKind::First => {
+                    painter.circle_stroke(screen, END_RADIUS, Stroke::new(1.25, structure.color));
+                    painter.circle_filled(screen, 1.0, structure.color);
+                }
+                RawVertexKind::Last => {
+                    painter.circle_stroke(screen, END_RADIUS, Stroke::new(1.25, structure.color));
+                }
+            }
 
             if let Some(hp) = hover_pos {
                 let dx = hp.x - screen.x;
                 let dy = hp.y - screen.y;
                 let d2 = dx * dx + dy * dy;
                 if d2 < HIT_RADIUS_SQ && best_hit.as_ref().is_none_or(|(prev, _, _)| d2 < *prev) {
-                    best_hit = Some((d2, vertex, si));
+                    best_hit = Some((d2, vertex.pos, si));
                 }
             }
         }

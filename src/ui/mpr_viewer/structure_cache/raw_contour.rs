@@ -104,13 +104,32 @@ pub(super) fn fallback_intersect_segments(
     out
 }
 
+/// Where a raw-mode vertex sits in its source contour's recorded point list.
+/// The seam of a closed polygon — its first and last stored point — is drawn as
+/// an open circle rather than a filled dot, which makes the point ordering (and
+/// hence the winding start) visible. Coronal / sagittal crossings are computed
+/// on the fly rather than recorded, so they are always `Interior`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RawVertexKind {
+    First,
+    Last,
+    Interior,
+}
+
+/// One raw-mode vertex dot: the recorded point (patient-local mm) plus its role
+/// in the source contour.
+pub(super) struct RawVertex {
+    pub(super) pos: [f32; 3],
+    pub(super) kind: RawVertexKind,
+}
+
 pub(super) fn raw_contour_vertices(
     cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
     axial_tol_mm: f32,
     basis: &PlaneBasis,
-) -> Vec<[f32; 3]> {
+) -> Vec<RawVertex> {
     match plane {
         Plane::Axial => raw_axial_vertices(cg, plane_mm, axial_tol_mm, basis),
         Plane::Coronal | Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, basis),
@@ -122,7 +141,7 @@ fn raw_axial_vertices(
     plane_mm: f32,
     tolerance: f32,
     basis: &PlaneBasis,
-) -> Vec<[f32; 3]> {
+) -> Vec<RawVertex> {
     // Every recorded point within the capture slab, across all contours (a
     // tilted ring contributes only the portion crossing this slab; multiple
     // islands each contribute their own in-slab points).
@@ -131,9 +150,17 @@ fn raw_axial_vertices(
         if contour.len() < 3 {
             continue;
         }
-        for p in contour {
+        let last = contour.len() - 1;
+        for (i, p) in contour.iter().enumerate() {
             if (dot3(*p, basis.fixed) - plane_mm).abs() <= tolerance {
-                out.push(*p);
+                let kind = if i == 0 {
+                    RawVertexKind::First
+                } else if i == last {
+                    RawVertexKind::Last
+                } else {
+                    RawVertexKind::Interior
+                };
+                out.push(RawVertex { pos: *p, kind });
             }
         }
     }
@@ -144,13 +171,20 @@ fn raw_perpendicular_vertices(
     cg: &ContourGeometry,
     plane_mm: f32,
     basis: &PlaneBasis,
-) -> Vec<[f32; 3]> {
+) -> Vec<RawVertex> {
     let mut out = Vec::new();
     for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
-        out.extend(contour_crossings_at(contour, basis.fixed, plane_mm));
+        out.extend(
+            contour_crossings_at(contour, basis.fixed, plane_mm)
+                .into_iter()
+                .map(|pos| RawVertex {
+                    pos,
+                    kind: RawVertexKind::Interior,
+                }),
+        );
     }
     out
 }
@@ -677,8 +711,65 @@ mod tests {
         let verts = raw_contour_vertices(&cg, Plane::Axial, 12.0, 1.0, &basis);
         assert_eq!(verts.len(), 2, "only the two z=12 vertices are in-slab");
         for v in &verts {
-            assert!((v[2] - 12.0).abs() < 1e-3, "in-slab vertex has z=12: {v:?}");
+            let p = v.pos;
+            assert!((p[2] - 12.0).abs() < 1e-3, "in-slab vertex has z=12: {p:?}");
         }
+        // The last stored point (index 4) is in the slab and must be tagged as
+        // such; the interior one (index 2) must not.
+        assert_eq!(verts[0].kind, RawVertexKind::Interior);
+        assert_eq!(verts[1].kind, RawVertexKind::Last);
+    }
+
+    /// A planar axial contour tags exactly one first and one last point; every
+    /// other recorded point is interior.
+    #[test]
+    fn axial_vertices_tag_contour_seam() {
+        let cg = contour_geometry(vec![
+            vec![
+                [0.0, 0.0, 10.0],
+                [20.0, 0.0, 10.0],
+                [20.0, 20.0, 10.0],
+                [0.0, 20.0, 10.0],
+            ],
+            // Second island on the same plane gets its own seam.
+            vec![
+                [50.0, 0.0, 10.0],
+                [60.0, 0.0, 10.0],
+                [60.0, 10.0, 10.0],
+            ],
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let verts = raw_contour_vertices(&cg, Plane::Axial, 10.0, 1.0, &basis);
+        assert_eq!(verts.len(), 7);
+        let kinds: Vec<RawVertexKind> = verts.iter().map(|v| v.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RawVertexKind::First,
+                RawVertexKind::Interior,
+                RawVertexKind::Interior,
+                RawVertexKind::Last,
+                RawVertexKind::First,
+                RawVertexKind::Interior,
+                RawVertexKind::Last,
+            ]
+        );
+    }
+
+    /// Coronal / sagittal dots are interpolated crossings, not recorded points,
+    /// so none of them may claim to be a contour endpoint.
+    #[test]
+    fn perpendicular_vertices_are_never_endpoints() {
+        let cg = contour_geometry(vec![vec![
+            [0.0, -10.0, 5.0],
+            [20.0, -10.0, 5.0],
+            [20.0, 10.0, 5.0],
+            [0.0, 10.0, 5.0],
+        ]]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let verts = raw_contour_vertices(&cg, Plane::Coronal, 0.0, 0.0, &basis);
+        assert!(!verts.is_empty(), "the contour crosses y = 0");
+        assert!(verts.iter().all(|v| v.kind == RawVertexKind::Interior));
     }
 
     /// A diamond whose left/right vertices lie exactly on the cutting plane
