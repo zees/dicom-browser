@@ -570,25 +570,32 @@ mod ko_ref_tests {
         ])
     }
 
+    // End-to-end reference extraction against a real KO/SR file. No-op unless
+    // KO_TEST_FILE points at a DICOM KO or SR on disk, so it never runs in CI but
+    // is handy for validating against clinical data locally.
     #[test]
     fn ko_real_file_refs() {
-        let path = "/mnt/data/dcm/1.2.276.0.20.1.4.92.176525121514.35684.1758801056.252962.0.dcm";
-        let obj = dicom_object::open_file(path).unwrap();
+        let Ok(path) = std::env::var("KO_TEST_FILE") else {
+            return;
+        };
+        let obj = dicom_object::open_file(&path).expect("open KO file");
         let refs = extract_sr_content_refs(&obj);
         eprintln!("extract_sr_content_refs -> {} refs", refs.len());
         for r in refs.iter().take(3) {
             eprintln!("  {} ({})", r.0, r.1);
         }
-        let parsed = super::super::parse_dicom_file(std::path::Path::new(path), path);
-        match &parsed {
-            Some(p) => {
-                eprintln!("modality = {}", p.record.modality);
-                for (tag, name, list) in &p.references {
-                    eprintln!("  {tag} {name}: {} refs", list.len());
-                }
-            }
-            None => eprintln!("parse_dicom_file returned None"),
+        assert!(!refs.is_empty(), "no SR content references extracted");
+
+        let parsed = super::super::parse_dicom_file(std::path::Path::new(&path), &path)
+            .expect("parse_dicom_file returned None");
+        eprintln!("modality = {}", parsed.record.modality);
+        for (tag, name, list) in &parsed.references {
+            eprintln!("  {tag} {name}: {} refs", list.len());
         }
+        assert!(
+            !parsed.references.is_empty(),
+            "no reference groups on parsed record"
+        );
     }
 
     #[test]
