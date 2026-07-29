@@ -2,7 +2,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 
 use super::super::MprViewer;
 use super::super::bev as bev_mod;
-use super::super::geometry::{add3, cross3, dot3, normalize3, scale3};
+use super::super::geometry::{add3, scale3};
 use super::super::three_d;
 use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
@@ -501,98 +501,10 @@ pub(super) fn line_rect_exit(inside: Pos2, outside: Pos2, rect: Rect) -> Pos2 {
     inside + d * t.clamp(0.0, 1.0)
 }
 
-/// Rodrigues' rotation: rotate `v` around unit `axis` by `angle` radians.
-pub(super) fn rodrigues_rotate(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
-    let (cos_a, sin_a) = (angle.cos(), angle.sin());
-    add3(
-        add3(scale3(v, cos_a), scale3(cross3(axis, v), sin_a)),
-        scale3(axis, dot3(axis, v) * (1.0 - cos_a)),
-    )
-}
-
-/// Returns the signed arc in degrees that the gantry traverses from `first` to
-/// `last` given a rotation direction ("CW", "CC", or anything else for short arc).
-pub(super) fn signed_arc_deg(first: f32, last: f32, direction: &str) -> f32 {
-    let diff = last - first;
-    match direction.trim().to_ascii_uppercase().as_str() {
-        "CW" => {
-            if diff > 0.0 {
-                diff
-            } else if diff < 0.0 {
-                diff + 360.0
-            } else {
-                0.0
-            }
-        }
-        "CC" => {
-            if diff < 0.0 {
-                diff
-            } else if diff > 0.0 {
-                diff - 360.0
-            } else {
-                0.0
-            }
-        }
-        _ => {
-            let mut d = diff;
-            while d > 180.0 {
-                d -= 360.0;
-            }
-            while d < -180.0 {
-                d += 360.0;
-            }
-            d
-        }
-    }
-}
-
-/// Samples `steps+1` arc points by rotating in the plane of the two
-/// source–isocenter vectors (Rodrigues), respecting CW/CC direction so that
-/// arcs spanning more than 180° are drawn correctly.  `arc_diff_deg` is the
-/// signed sweep produced by `signed_arc_deg`.
-pub(super) fn arc_source_points_directed(
-    iso: [f32; 3],
-    first_gantry: f32,
-    couch: f32,
-    sad: f32,
-    arc_diff_deg: f32,
-    steps: usize,
-) -> Vec<[f32; 3]> {
-    let last_gantry = first_gantry + arc_diff_deg;
-    let u = scale3(bev_mod::beam_direction(first_gantry, couch), -1.0);
-    let v = scale3(bev_mod::beam_direction(last_gantry, couch), -1.0);
-
-    let n_raw = cross3(u, v);
-    let n_len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
-    if n_len < 1e-6 {
-        return vec![add3(iso, scale3(u, sad)), add3(iso, scale3(v, sad))];
-    }
-    let n = normalize3(n_raw);
-
-    let short_angle = dot3(u, v).clamp(-1.0, 1.0).acos();
-
-    // Determine whether CW (increasing gantry) maps to +n or -n rotation.
-    let u_cw = scale3(bev_mod::beam_direction(first_gantry + 0.1, couch), -1.0);
-    let cw_is_positive = dot3(cross3(u, u_cw), n) > 0.0;
-
-    let is_cw = arc_diff_deg > 0.0;
-    let base_ang = if arc_diff_deg.abs() <= 180.0 {
-        short_angle
-    } else {
-        std::f32::consts::TAU - short_angle
-    };
-    let theta: f32 = if is_cw == cw_is_positive {
-        base_ang
-    } else {
-        -base_ang
-    };
-
-    (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            add3(iso, scale3(rodrigues_rotate(u, n, theta * t), sad))
-        })
-        .collect()
+/// X-ray source position for a gantry/couch angle pair: `sad` mm from the
+/// isocenter, opposite the beam direction.
+fn source_at(iso: [f32; 3], gantry: f32, couch: f32, sad: f32) -> [f32; 3] {
+    add3(iso, scale3(bev_mod::beam_direction(gantry, couch), -sad))
 }
 
 pub(super) fn draw_dashed_line(
@@ -631,9 +543,12 @@ pub(super) fn point_seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 /// Draws RT plan beam geometry over the 3D viewport as a 2D overlay.
 ///
-/// Static beams: one dashed blue line from X-ray source to isocenter.
-/// Arc beams: dashed lines at start and end gantry angles, connected by a
-/// smooth arc lying in the plane of those two lines (Rodrigues rotation).
+/// Static beams: one dashed line from X-ray source to isocenter.
+/// Arc beams: the source path traced along the beam's unwrapped gantry
+/// trajectory ([`RtPlanBeam::gantry_trajectory`]), with a dashed source line at
+/// the start, at the end, and at every point where the gantry turns around. A
+/// beam that reverses draws each leg at a slightly smaller radius so the legs
+/// stay tellable apart instead of falling on top of each other.
 ///
 /// Returns `(hover_pos, tooltip_text)` when the pointer is within 8 px of
 /// any beam line so the caller can display a styled tooltip.
@@ -648,10 +563,12 @@ pub(super) fn draw_beam_overlays_3d(
 ) -> Option<(Pos2, String)> {
     let hover_color = Color32::WHITE;
     const HOVER_DIST: f32 = 8.0;
-    const ARC_STEPS: usize = 32;
     const DASH: f32 = 7.0;
     const GAP: f32 = 4.0;
     const LABEL_INSET: f32 = 18.0;
+    /// Each successive leg of a reversing arc is drawn this much closer in.
+    const RUN_RADIUS_STEP: f32 = 0.04;
+    const MAX_RUN_INSET: usize = 4;
 
     let mut tooltip: Option<(Pos2, String)> = None;
 
@@ -672,33 +589,42 @@ pub(super) fn draw_beam_overlays_3d(
             continue;
         };
 
-        let first_gantry = beam
-            .control_points
-            .first()
-            .map(|cp| cp.gantry_angle_deg)
-            .unwrap_or(0.0);
-        let last_gantry = beam
-            .control_points
-            .last()
-            .map(|cp| cp.gantry_angle_deg)
-            .unwrap_or(0.0);
-        let couch = beam
-            .control_points
-            .first()
-            .map(|cp| cp.patient_support_angle_deg)
-            .unwrap_or(0.0);
-        let rotation_dir = beam
-            .control_points
-            .first()
-            .map(|cp| cp.gantry_rotation_direction.as_str())
-            .unwrap_or("");
-        let is_arc = beam.control_points.len() >= 2 && (first_gantry - last_gantry).abs() > 1.0;
-        let arc_diff = signed_arc_deg(first_gantry, last_gantry, rotation_dir);
+        let traj = beam.gantry_trajectory();
+        if traj.deg.is_empty() {
+            continue;
+        }
+        let is_arc = traj.is_arc();
+        let last_cp = traj.deg.len() - 1;
 
-        let source_at = |gantry: f32| -> [f32; 3] {
-            let dir = bev_mod::beam_direction(gantry, couch);
-            add3(iso, scale3(dir, -sad))
-        };
+        // One polyline per run, each a little further in than the last so the
+        // return leg of a reversing arc does not hide under the outward leg.
+        let step_deg = (traj.traveled_deg() / 128.0).clamp(1.0, 5.0);
+        let legs: Vec<Vec<[f32; 3]>> = traj
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(k, run)| {
+                let r = sad * (1.0 - RUN_RADIUS_STEP * k.min(MAX_RUN_INSET) as f32);
+                traj.sample_range(run.start, run.end, step_deg)
+                    .into_iter()
+                    .map(|(g, c)| source_at(iso, g, c, r))
+                    .collect()
+            })
+            .collect();
+
+        // Dashed spokes: the start, and for an arc also the end and every point
+        // where the gantry turns around. A static beam keeps its single line.
+        let mut spoke_cps: Vec<usize> = vec![0];
+        if is_arc {
+            spoke_cps.push(last_cp);
+            spoke_cps.extend(traj.runs.iter().skip(1).map(|r| r.start));
+            spoke_cps.sort_unstable();
+            spoke_cps.dedup();
+        }
+        let spokes: Vec<[f32; 3]> = spoke_cps
+            .iter()
+            .map(|&i| source_at(iso, traj.deg[i], traj.couch_deg[i], sad))
+            .collect();
 
         let beam_color = if is_treatment {
             Color32::from_rgb(255, 80, 80)
@@ -707,8 +633,7 @@ pub(super) fn draw_beam_overlays_3d(
         };
 
         let iso_screen = world_to_screen(iso, view_proj, rect);
-        let src_start = source_at(first_gantry);
-        let src_end = source_at(last_gantry);
+        let src_start = spokes[0];
 
         // ── Hover test ───────────────────────────────────────────────────────
         let mut min_dist = f32::MAX;
@@ -722,12 +647,11 @@ pub(super) fn draw_beam_overlays_3d(
                     _ => f32::MAX,
                 }
             };
-            min_dist = min_dist.min(test(src_start, iso));
-            if is_arc {
-                min_dist = min_dist.min(test(src_end, iso));
-                let pts =
-                    arc_source_points_directed(iso, first_gantry, couch, sad, arc_diff, ARC_STEPS);
-                for w in pts.windows(2) {
+            for &s in &spokes {
+                min_dist = min_dist.min(test(s, iso));
+            }
+            for leg in &legs {
+                for w in leg.windows(2) {
                     min_dist = min_dist.min(test(w[0], w[1]));
                 }
             }
@@ -741,16 +665,15 @@ pub(super) fn draw_beam_overlays_3d(
         };
 
         // ── Draw ─────────────────────────────────────────────────────────────
-        if let (Some(s), Some(i)) = (world_to_screen(src_start, view_proj, rect), iso_screen) {
-            draw_dashed_line(painter, s, i, stroke, DASH, GAP);
-        }
-        if is_arc {
-            if let (Some(s), Some(i)) = (world_to_screen(src_end, view_proj, rect), iso_screen) {
-                draw_dashed_line(painter, s, i, stroke, DASH, GAP);
+        if let Some(i) = iso_screen {
+            for &s in &spokes {
+                if let Some(s2) = world_to_screen(s, view_proj, rect) {
+                    draw_dashed_line(painter, s2, i, stroke, DASH, GAP);
+                }
             }
-            let pts =
-                arc_source_points_directed(iso, first_gantry, couch, sad, arc_diff, ARC_STEPS);
-            let screens: Vec<Option<Pos2>> = pts
+        }
+        for leg in &legs {
+            let screens: Vec<Option<Pos2>> = leg
                 .iter()
                 .map(|&p| world_to_screen(p, view_proj, rect))
                 .collect();
@@ -807,32 +730,63 @@ pub(super) fn draw_beam_overlays_3d(
         // ── Tooltip ───────────────────────────────────────────────────────────
         if is_hovered && tooltip.is_none() {
             let hp = hover_pos.unwrap();
-            tooltip = if is_arc {
-                let dir_label = match rotation_dir.trim().to_ascii_uppercase().as_str() {
-                    "CW" => " CW",
-                    "CC" => " CC",
-                    _ => "",
-                };
-                Some((
-                    hp,
+            let couch_txt = couch_summary(&traj);
+            tooltip = Some((
+                hp,
+                if is_arc {
                     format!(
-                        "{} (arc)\nGantry: {:.1}° → {:.1}° ({:+.1}°{})\nCouch: {:.1}°\nSAD: {:.0} mm",
-                        beam.name, first_gantry, last_gantry, arc_diff, dir_label, couch, sad,
-                    ),
-                ))
-            } else {
-                Some((
-                    hp,
+                        "{} (arc)\nGantry: {}\nCouch: {}\nSAD: {:.0} mm",
+                        beam.name,
+                        gantry_summary(&traj),
+                        couch_txt,
+                        sad,
+                    )
+                } else {
                     format!(
-                        "{}\nGantry: {:.1}°\nCouch: {:.1}°\nSAD: {:.0} mm",
-                        beam.name, first_gantry, couch, sad,
-                    ),
-                ))
-            };
+                        "{}\nGantry: {:.1}°\nCouch: {}\nSAD: {:.0} mm",
+                        beam.name,
+                        traj.wrapped_at(0),
+                        couch_txt,
+                        sad,
+                    )
+                },
+            ));
         }
     }
 
     tooltip
+}
+
+/// `181.0° → 179.0° (CW 358.0°)`, or one `→ angle (dir sweep)` clause per leg
+/// followed by the total travel when the gantry reverses part way through.
+fn gantry_summary(traj: &crate::model::BeamTrajectory) -> String {
+    let mut out = format!("{:.1}°", traj.wrapped_at(0));
+    for run in &traj.runs {
+        out.push_str(&format!(
+            " → {:.1}° ({} {:.1}°)",
+            traj.wrapped_at(run.end),
+            if run.sweep_deg >= 0.0 { "CW" } else { "CC" },
+            run.sweep_deg.abs(),
+        ));
+    }
+    if traj.runs.len() > 1 {
+        out.push_str(&format!(" — total {:.1}°", traj.traveled_deg()));
+    }
+    out
+}
+
+/// A single couch angle, or its range when the beam is non-coplanar.
+fn couch_summary(traj: &crate::model::BeamTrajectory) -> String {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for &c in &traj.couch_deg {
+        lo = lo.min(c);
+        hi = hi.max(c);
+    }
+    if hi - lo > 0.05 {
+        format!("{lo:.1}° → {hi:.1}°")
+    } else {
+        format!("{lo:.1}°")
+    }
 }
 
 pub(super) fn collect_structure_uploads(
