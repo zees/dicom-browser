@@ -22,7 +22,7 @@ pub use rt_bundle::{
     classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
-pub use rt_plan::{RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam};
+pub use rt_plan::{BeamTrajectory, RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam, Run};
 pub use structures::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource, SegMask,
     Structure3D, StructureGeometry, StructureSource,

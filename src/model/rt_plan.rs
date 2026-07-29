@@ -34,3 +34,374 @@ pub struct RtMlcDefinition {
     pub device_type: String,
     pub leaf_boundaries_mm: Vec<f32>,
 }
+
+// ── Gantry trajectory ────────────────────────────────────────────────────────
+
+/// A stretch of control points over which the gantry turns one way.
+///
+/// `start`/`end` index into [`BeamTrajectory::deg`]; `sweep_deg` is the signed
+/// rotation across the run (positive = CW / increasing gantry angle).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Run {
+    pub start: usize,
+    pub end: usize,
+    pub sweep_deg: f32,
+}
+
+/// The gantry angle of a beam over its control points, *unwrapped* into a
+/// continuous series.
+///
+/// The raw `GantryAngle` of each control point is confined to 0–360 and so says
+/// nothing about which way the gantry travelled between two control points — an
+/// arc from 181° to 179° is a 2° nudge or a 358° sweep depending on
+/// `GantryRotationDirection`. `deg` resolves that: it starts at the first
+/// control point's raw angle and accumulates the signed per-segment rotation, so
+/// it may leave the 0–360 range (181 → 539) and it may reverse when a
+/// non-conforming plan swings the gantry back. Feed its values straight to
+/// `bev::beam_direction`, which is periodic and does not care about the range.
+#[derive(Debug, Clone, Default)]
+pub struct BeamTrajectory {
+    /// Unwrapped gantry angle, one entry per control point.
+    pub deg: Vec<f32>,
+    /// Couch (patient support) angle, one entry per control point.
+    pub couch_deg: Vec<f32>,
+    /// Monotone runs; a new run begins wherever the direction of travel flips.
+    /// Empty for a static beam.
+    pub runs: Vec<Run>,
+}
+
+/// Below this the gantry counts as stationary between two control points.
+const MOVE_EPS: f32 = 1e-3;
+
+/// Wraps a raw angle difference into (-180, 180].
+fn wrap_signed(diff: f32) -> f32 {
+    let mut d = diff % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    }
+    if d <= -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Normalised `GantryRotationDirection`. DICOM (300A,011F) defines exactly
+/// `CW`, `CC` and `NONE`; anything else is treated as undeclared.
+fn declared_dir(cp: &RtControlPoint) -> Option<i8> {
+    match cp
+        .gantry_rotation_direction
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "CW" => Some(1),
+        "CC" => Some(-1),
+        _ => None,
+    }
+}
+
+impl RtPlanBeam {
+    /// Unwraps the gantry angle across every control point.
+    ///
+    /// Per segment (control point `i` → `i+1`) the direction declared on `i`
+    /// decides the sign; `NONE` or a missing direction falls back to the nearest
+    /// neighbouring segment that does declare one, and finally to the shortest
+    /// path. That fallback is what makes plans work whose first control point
+    /// says `NONE` and only declares the direction from the second one on —
+    /// non-conforming (IHE-RO TPPC requires it on the first), but common enough
+    /// in the wild.
+    ///
+    /// A declared direction implying more than a half turn in a single segment
+    /// is taken at face value in a sparsely sampled beam — a two-point arc
+    /// encodes its whole sweep that way. In a densely sampled beam it cannot be
+    /// real: the hardware path would have been sampled, so the same figure means
+    /// a mislabelled direction and the shortest path is used instead.
+    pub fn gantry_trajectory(&self) -> BeamTrajectory {
+        let cps = &self.control_points;
+        if cps.is_empty() {
+            return BeamTrajectory::default();
+        }
+
+        let couch_deg: Vec<f32> = cps.iter().map(|cp| cp.patient_support_angle_deg).collect();
+        let mut deg = Vec::with_capacity(cps.len());
+        deg.push(cps[0].gantry_angle_deg);
+        if cps.len() == 1 {
+            return BeamTrajectory {
+                deg,
+                couch_deg,
+                runs: Vec::new(),
+            };
+        }
+
+        // Directions declared per segment, before any fallback.
+        let declared: Vec<Option<i8>> = cps[..cps.len() - 1].iter().map(declared_dir).collect();
+        let diffs: Vec<f32> = cps
+            .windows(2)
+            .map(|w| wrap_signed(w[1].gantry_angle_deg - w[0].gantry_angle_deg))
+            .collect();
+
+        // A beam sampled this finely cannot legitimately jump half a turn in one
+        // segment; below the threshold a big step is how a sparse arc is encoded.
+        const DENSE_SEGMENTS: usize = 8;
+        let dense = diffs.iter().filter(|d| d.abs() > MOVE_EPS).count() >= DENSE_SEGMENTS;
+        let mut warned = false;
+
+        for (i, &diff) in diffs.iter().enumerate() {
+            // Undeclared segments borrow the nearest neighbour's direction; a
+            // segment that does not move needs no direction at all.
+            let dir = declared[i].or_else(|| {
+                if diff.abs() <= MOVE_EPS {
+                    return None;
+                }
+                let before = declared[..i].iter().rev().find_map(|d| *d);
+                before.or_else(|| declared[i + 1..].iter().find_map(|d| *d))
+            });
+
+            let mut delta = match dir {
+                Some(1) if diff < 0.0 => diff + 360.0,
+                Some(-1) if diff > 0.0 => diff - 360.0,
+                _ => diff,
+            };
+
+            if dense && delta.abs() > 180.0 {
+                if !warned {
+                    log::warn!(
+                        "[rtplan] beam '{}' cp {}: rotation direction implies a {:.1}° step \
+                         across {} control points; using the {:.1}° shortest path instead",
+                        self.name,
+                        i,
+                        delta,
+                        cps.len(),
+                        diff,
+                    );
+                    warned = true;
+                }
+                delta = diff;
+            }
+
+            deg.push(deg[i] + delta);
+        }
+
+        let runs = build_runs(&deg);
+        BeamTrajectory {
+            deg,
+            couch_deg,
+            runs,
+        }
+    }
+}
+
+/// Splits an unwrapped angle series into monotone runs, ignoring segments that
+/// do not move. Returns empty when the gantry never turns.
+fn build_runs(deg: &[f32]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut start = 0usize;
+    let mut sign = 0i8;
+
+    for i in 0..deg.len().saturating_sub(1) {
+        let step = deg[i + 1] - deg[i];
+        if step.abs() < MOVE_EPS {
+            continue;
+        }
+        let s = if step > 0.0 { 1 } else { -1 };
+        if sign == 0 {
+            // First movement of the beam: the run starts here, not at index 0,
+            // so leading stationary control points are not drawn as a turn.
+            start = i;
+            sign = s;
+        } else if s != sign {
+            runs.push(Run {
+                start,
+                end: i,
+                sweep_deg: deg[i] - deg[start],
+            });
+            start = i;
+            sign = s;
+        }
+    }
+
+    if sign != 0 {
+        let end = deg.len() - 1;
+        runs.push(Run {
+            start,
+            end,
+            sweep_deg: deg[end] - deg[start],
+        });
+    }
+    runs
+}
+
+impl BeamTrajectory {
+    /// True when the gantry actually turns (more than 1° of travel in total).
+    pub fn is_arc(&self) -> bool {
+        self.traveled_deg() > 1.0
+    }
+
+    /// Total path length in degrees — the sum of every run, direction ignored.
+    /// An arc that swings out and back reports both legs.
+    pub fn traveled_deg(&self) -> f32 {
+        self.runs.iter().map(|r| r.sweep_deg.abs()).sum()
+    }
+
+    /// Signed rotation from the first to the last control point. Cancels out for
+    /// an arc that returns to its start.
+    pub fn net_sweep_deg(&self) -> f32 {
+        match (self.deg.first(), self.deg.last()) {
+            (Some(f), Some(l)) => l - f,
+            _ => 0.0,
+        }
+    }
+
+    /// Raw (0–360) gantry angle at a control point, for display.
+    pub fn wrapped_at(&self, i: usize) -> f32 {
+        self.deg.get(i).map(|d| d.rem_euclid(360.0)).unwrap_or(0.0)
+    }
+
+    /// Samples control points `start..=end` as `(gantry_deg, couch_deg)` pairs no
+    /// more than `step_deg` of gantry rotation apart, interpolating the couch
+    /// alongside so non-coplanar arcs follow the real path. The control point
+    /// angles themselves are always included, so nothing is cut across.
+    pub fn sample_range(&self, start: usize, end: usize, step_deg: f32) -> Vec<(f32, f32)> {
+        let step = step_deg.max(0.1);
+        let end = end.min(self.deg.len().saturating_sub(1));
+        let mut out = Vec::new();
+        if self.deg.is_empty() || start > end {
+            return out;
+        }
+        out.push((self.deg[start], self.couch_deg[start]));
+        for i in start..end {
+            let (a, b) = (self.deg[i], self.deg[i + 1]);
+            let (ca, cb) = (self.couch_deg[i], self.couch_deg[i + 1]);
+            let n = ((b - a).abs() / step).ceil().max(1.0) as usize;
+            for k in 1..=n {
+                let t = k as f32 / n as f32;
+                out.push((a + (b - a) * t, ca + (cb - ca) * t));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn beam(name: &str, cps: &[(f32, &str)]) -> RtPlanBeam {
+        RtPlanBeam {
+            number: 1,
+            name: name.to_owned(),
+            description: String::new(),
+            treatment_machine_name: String::new(),
+            source_axis_distance_mm: Some(1000.0),
+            treatment_delivery_type: "TREATMENT".to_owned(),
+            mlc: None,
+            control_points: cps
+                .iter()
+                .enumerate()
+                .map(|(i, &(g, d))| RtControlPoint {
+                    index: i,
+                    gantry_angle_deg: g,
+                    gantry_rotation_direction: d.to_owned(),
+                    collimator_angle_deg: 0.0,
+                    patient_support_angle_deg: 0.0,
+                    isocenter_mm: Some([0.0, 0.0, 0.0]),
+                    jaws_x_mm: None,
+                    jaws_y_mm: None,
+                    mlc_leaf_positions_mm: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Dense arc from `first` to `last`, `n` control points, direction declared
+    /// from the second control point on — the shape Varian writes.
+    fn dense_arc(first: f32, sweep: f32, n: usize, dir: &str) -> RtPlanBeam {
+        let mut cps = vec![(first, "NONE")];
+        for i in 1..n {
+            let t = (i - 1) as f32 / (n - 2) as f32;
+            cps.push(((first + sweep * t).rem_euclid(360.0), dir));
+        }
+        // The last control point declares NONE again, as in real plans.
+        let last = cps.len() - 1;
+        cps[last].1 = "NONE";
+        beam("arc", &cps)
+    }
+
+    #[test]
+    fn leading_none_does_not_collapse_a_full_arc() {
+        // 181° → 179° clockwise: the long way round, not a 2° nudge.
+        let t = dense_arc(181.0, 358.0, 176, "CW").gantry_trajectory();
+        assert!((t.net_sweep_deg() - 358.0).abs() < 0.5, "{t:?}");
+        assert!((t.traveled_deg() - 358.0).abs() < 0.5);
+        assert_eq!(t.runs.len(), 1);
+        assert!((t.wrapped_at(t.deg.len() - 1) - 179.0).abs() < 0.5);
+        assert!(t.is_arc());
+    }
+
+    #[test]
+    fn counter_clockwise_mirrors() {
+        let t = dense_arc(179.0, -358.0, 176, "CC").gantry_trajectory();
+        assert!((t.net_sweep_deg() + 358.0).abs() < 0.5, "{t:?}");
+        assert_eq!(t.runs.len(), 1);
+        assert!((t.wrapped_at(t.deg.len() - 1) - 181.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn two_point_arc_trusts_its_direction() {
+        // The whole sweep in a single segment — the sparse encoding, where a
+        // step past 180° is legitimate and must not be second-guessed.
+        let t = beam("sparse", &[(181.0, "CW"), (179.0, "NONE")]).gantry_trajectory();
+        assert!((t.net_sweep_deg() - 358.0).abs() < 0.01, "{t:?}");
+        assert_eq!(t.runs.len(), 1);
+    }
+
+    #[test]
+    fn sparse_arc_keeps_large_steps() {
+        let t =
+            beam("sparse3", &[(181.0, "CW"), (300.0, "CW"), (179.0, "NONE")]).gantry_trajectory();
+        assert!((t.net_sweep_deg() - 358.0).abs() < 0.01, "{t:?}");
+        assert_eq!(t.runs.len(), 1);
+    }
+
+    #[test]
+    fn swing_back_reports_both_legs() {
+        // Out clockwise, then back counter-clockwise to the start.
+        let mut cps: Vec<(f32, &str)> = (0..=10).map(|i| (i as f32 * 10.0, "CW")).collect();
+        cps.extend((0..10).rev().map(|i| (i as f32 * 10.0, "CC")));
+        let t = beam("swing", &cps).gantry_trajectory();
+        assert_eq!(t.runs.len(), 2, "{:?}", t.runs);
+        assert!((t.runs[0].sweep_deg - 100.0).abs() < 0.01);
+        assert!((t.runs[1].sweep_deg + 100.0).abs() < 0.01);
+        assert!((t.traveled_deg() - 200.0).abs() < 0.01);
+        assert!(t.net_sweep_deg().abs() < 0.01);
+        assert!(t.is_arc());
+    }
+
+    #[test]
+    fn static_beam_is_not_an_arc() {
+        let t = beam("static", &[(45.0, "NONE"), (45.0, "NONE")]).gantry_trajectory();
+        assert!(!t.is_arc());
+        assert!(t.runs.is_empty());
+        assert!(t.net_sweep_deg().abs() < 0.01);
+    }
+
+    #[test]
+    fn dense_beam_rejects_a_mislabelled_direction() {
+        // Small clockwise steps with one segment wrongly marked CC: taken at
+        // face value that segment would add a spurious ~-358°.
+        let mut cps: Vec<(f32, &str)> = (0..=20).map(|i| (i as f32 * 2.0, "CW")).collect();
+        cps[10].1 = "CC";
+        let t = beam("mislabelled", &cps).gantry_trajectory();
+        assert!((t.net_sweep_deg() - 40.0).abs() < 0.01, "{t:?}");
+        assert_eq!(t.runs.len(), 1);
+    }
+
+    #[test]
+    fn sampling_subdivides_and_keeps_the_ends() {
+        let t = beam("sparse", &[(181.0, "CW"), (179.0, "NONE")]).gantry_trajectory();
+        let pts = t.sample_range(0, t.deg.len() - 1, 5.0);
+        assert_eq!(pts.len(), 73); // 358° / 5° → 72 steps + the start point
+        assert!((pts[0].0 - 181.0).abs() < 0.01);
+        assert!((pts[pts.len() - 1].0 - 539.0).abs() < 0.01);
+    }
+}

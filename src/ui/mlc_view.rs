@@ -143,25 +143,14 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 }
 
 /// Classify a beam as a rotating arc or a static field. The model carries no
-/// Beam Type tag, so the technique is derived: a beam is an arc if any control
-/// point declares a gantry rotation direction other than NONE, or if the gantry
-/// angle varies across control points.
+/// Beam Type tag, so the technique is derived from how far the gantry actually
+/// travels across the control points.
 fn beam_technique(beam: &RtPlanBeam) -> &'static str {
-    let rotating = beam.control_points.iter().any(|cp| {
-        let d = cp.gantry_rotation_direction.trim();
-        !d.is_empty() && !d.eq_ignore_ascii_case("NONE")
-    });
-    let varies = beam
-        .control_points
-        .first()
-        .map(|first| {
-            let g0 = first.gantry_angle_deg;
-            beam.control_points
-                .iter()
-                .any(|cp| (cp.gantry_angle_deg - g0).abs() > 0.1)
-        })
-        .unwrap_or(false);
-    if rotating || varies { "ARC" } else { "STATIC" }
+    if beam.gantry_trajectory().is_arc() {
+        "ARC"
+    } else {
+        "STATIC"
+    }
 }
 
 fn beam_display_name(beam: &RtPlanBeam) -> String {
@@ -358,7 +347,7 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .as_str()
             {
                 "CW" => " CW",
-                "CC" | "CCW" => " CCW",
+                "CC" => " CC",
                 _ => "",
             };
             format!("{:.1}°{}", cp.gantry_angle_deg, dir)
