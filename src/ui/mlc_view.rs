@@ -634,7 +634,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
     // the leaf-travel axis (e.g. ASYMY plans with an X MLC).
     let leaf_travel = max_leaf_travel(beam);
     let base_extent = mlc_max.max(jaw_max).max(leaf_travel).max(50.0) * 1.15;
-    let view_extent = (base_extent / state.zoom.max(0.01)).max(5.0);
+    let view_extent = (base_extent / state.zoom.max(0.01)).max(1.0);
     // Draw each leaf body back twice its farthest travel, so a leaf that has
     // crossed the midline still spans the whole field. Floored so a fully-closed
     // beam still renders visible leaves.
@@ -741,7 +741,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         ui.ctx().request_repaint();
     }
     if ctrl_delta != 0.0 {
-        state.zoom = (state.zoom * (1.0 + ctrl_delta.signum() * 0.1)).clamp(0.1, 20.0);
+        state.zoom = crate::ui::zoom::zoom_by_scroll(state.zoom, ctrl_delta.signum());
         ui.ctx().request_repaint();
     }
 }

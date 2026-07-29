@@ -65,15 +65,28 @@ fn contour_plane_gap(cg: &ContourGeometry, fixed: [f32; 3]) -> Option<f32> {
 /// Raw-mode contour segments split by how they should be drawn. `solid` is the
 /// recorded geometry at full opacity (axial slab-clipped edges, or coronal /
 /// sagittal ribs). `ghost` is the out-of-slab remainder of tilted polygons,
-/// drawn faintly for context (axial only). `dashed` holds the coronal /
-/// sagittal "ladder" connectors between adjacent contour planes — invented
-/// connectivity, not recorded data, so it is drawn dashed and only for tilted
-/// (HDSS) stacks where it conveys the plane-to-plane shear.
+/// drawn faintly for context and depth-shaded by how far off-plane it lies
+/// (axial only). `dashed` holds the coronal / sagittal "ladder" connectors
+/// between adjacent contour planes — invented connectivity, not recorded data,
+/// so it is drawn dashed and only for tilted (HDSS) stacks where it conveys the
+/// plane-to-plane shear.
 #[derive(Default)]
 pub(super) struct RawContourSegments {
     pub(super) solid: Vec<([f32; 2], [f32; 2])>,
-    pub(super) ghost: Vec<([f32; 2], [f32; 2])>,
+    pub(super) ghost: Vec<GhostSegment>,
     pub(super) dashed: Vec<([f32; 2], [f32; 2])>,
+}
+
+/// One out-of-slab ghost piece: the projected endpoints plus each endpoint's
+/// signed offset from the displayed plane along `basis.fixed` (mm). The sign is
+/// in patient space; the viewport turns it into a viewer-relative depth (see
+/// `depth_shade::view_depth_sign`) to decide which end fades dark and which
+/// fades light.
+pub(super) struct GhostSegment {
+    pub(super) a: [f32; 2],
+    pub(super) b: [f32; 2],
+    pub(super) wa: f32,
+    pub(super) wb: f32,
 }
 
 pub(super) fn fallback_intersect_segments(
@@ -104,13 +117,32 @@ pub(super) fn fallback_intersect_segments(
     out
 }
 
+/// Where a raw-mode vertex sits in its source contour's recorded point list.
+/// The seam of a closed polygon — its first and last stored point — is drawn as
+/// an open circle rather than a filled dot, which makes the point ordering (and
+/// hence the winding start) visible. Coronal / sagittal crossings are computed
+/// on the fly rather than recorded, so they are always `Interior`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RawVertexKind {
+    First,
+    Last,
+    Interior,
+}
+
+/// One raw-mode vertex dot: the recorded point (patient-local mm) plus its role
+/// in the source contour.
+pub(super) struct RawVertex {
+    pub(super) pos: [f32; 3],
+    pub(super) kind: RawVertexKind,
+}
+
 pub(super) fn raw_contour_vertices(
     cg: &ContourGeometry,
     plane: Plane,
     plane_mm: f32,
     axial_tol_mm: f32,
     basis: &PlaneBasis,
-) -> Vec<[f32; 3]> {
+) -> Vec<RawVertex> {
     match plane {
         Plane::Axial => raw_axial_vertices(cg, plane_mm, axial_tol_mm, basis),
         Plane::Coronal | Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, basis),
@@ -122,7 +154,7 @@ fn raw_axial_vertices(
     plane_mm: f32,
     tolerance: f32,
     basis: &PlaneBasis,
-) -> Vec<[f32; 3]> {
+) -> Vec<RawVertex> {
     // Every recorded point within the capture slab, across all contours (a
     // tilted ring contributes only the portion crossing this slab; multiple
     // islands each contribute their own in-slab points).
@@ -131,9 +163,17 @@ fn raw_axial_vertices(
         if contour.len() < 3 {
             continue;
         }
-        for p in contour {
+        let last = contour.len() - 1;
+        for (i, p) in contour.iter().enumerate() {
             if (dot3(*p, basis.fixed) - plane_mm).abs() <= tolerance {
-                out.push(*p);
+                let kind = if i == 0 {
+                    RawVertexKind::First
+                } else if i == last {
+                    RawVertexKind::Last
+                } else {
+                    RawVertexKind::Interior
+                };
+                out.push(RawVertex { pos: *p, kind });
             }
         }
     }
@@ -144,13 +184,20 @@ fn raw_perpendicular_vertices(
     cg: &ContourGeometry,
     plane_mm: f32,
     basis: &PlaneBasis,
-) -> Vec<[f32; 3]> {
+) -> Vec<RawVertex> {
     let mut out = Vec::new();
     for contour in &cg.contours {
         if contour.len() < 3 {
             continue;
         }
-        out.extend(contour_crossings_at(contour, basis.fixed, plane_mm));
+        out.extend(
+            contour_crossings_at(contour, basis.fixed, plane_mm)
+                .into_iter()
+                .map(|pos| RawVertex {
+                    pos,
+                    kind: RawVertexKind::Interior,
+                }),
+        );
     }
     out
 }
@@ -205,9 +252,11 @@ fn raw_axial_segments(
 /// `|dot(p, basis.fixed) − plane_mm| ≤ tol` and append its projected edges.
 ///
 /// The in-slab portion of each edge goes to `solid`; the out-of-slab remainder
-/// goes to `ghost` — but only if the polygon touches the slab at all (otherwise
-/// nothing is drawn for it). For a planar contour lying in the slab every edge
-/// is fully solid with no ghost, reproducing the historical appearance.
+/// goes to `ghost` — tagged with the signed plane offset of both its endpoints,
+/// so the painter can shade it by depth — but only if the polygon touches the
+/// slab at all (otherwise nothing is drawn for it). For a planar contour lying
+/// in the slab every edge is fully solid with no ghost, reproducing the
+/// historical appearance.
 fn append_slab_clipped_polygon(
     contour: &[[f32; 3]],
     plane_mm: f32,
@@ -216,12 +265,18 @@ fn append_slab_clipped_polygon(
     out: &mut RawContourSegments,
 ) {
     let n = contour.len();
+    // Signed offset of every recorded point from the displayed plane; edge i
+    // spans offsets[i] → offsets[i+1].
+    let offsets: Vec<f32> = contour
+        .iter()
+        .map(|p| dot3(*p, basis.fixed) - plane_mm)
+        .collect();
     // Per edge: the solid parametric sub-interval [t0, t1] ⊆ [0, 1], or None
     // when the edge lies entirely outside the slab.
     let mut intervals: Vec<Option<(f32, f32)>> = Vec::with_capacity(n);
     let mut touches = false;
     for i in 0..n {
-        let interval = edge_slab_interval(contour[i], contour[(i + 1) % n], plane_mm, tol, basis);
+        let interval = edge_slab_interval(offsets[i], offsets[(i + 1) % n], tol);
         touches |= interval.is_some();
         intervals.push(interval);
     }
@@ -231,34 +286,45 @@ fn append_slab_clipped_polygon(
     for i in 0..n {
         let pa = project_uv(contour[i], basis);
         let pb = project_uv(contour[(i + 1) % n], basis);
+        let (wa, wb) = (offsets[i], offsets[(i + 1) % n]);
+        // Offset at parameter t along the edge (offsets are linear in t).
+        let w_at = |t: f32| wa + t * (wb - wa);
         match intervals[i] {
             Some((t0, t1)) => {
                 let s0 = lerp2(pa, pb, t0);
                 let s1 = lerp2(pa, pb, t1);
                 out.solid.push((s0, s1));
                 if t0 > 1e-4 {
-                    out.ghost.push((pa, s0));
+                    out.ghost.push(GhostSegment {
+                        a: pa,
+                        b: s0,
+                        wa,
+                        wb: w_at(t0),
+                    });
                 }
                 if t1 < 1.0 - 1e-4 {
-                    out.ghost.push((s1, pb));
+                    out.ghost.push(GhostSegment {
+                        a: s1,
+                        b: pb,
+                        wa: w_at(t1),
+                        wb,
+                    });
                 }
             }
-            None => out.ghost.push((pa, pb)),
+            None => out.ghost.push(GhostSegment {
+                a: pa,
+                b: pb,
+                wa,
+                wb,
+            }),
         }
     }
 }
 
-/// Parametric sub-interval of edge `(a, b)` inside the slab
-/// `|dot(p, fixed) − plane_mm| ≤ tol`, as `[t0, t1] ⊆ [0, 1]`, or None.
-fn edge_slab_interval(
-    a: [f32; 3],
-    b: [f32; 3],
-    plane_mm: f32,
-    tol: f32,
-    basis: &PlaneBasis,
-) -> Option<(f32, f32)> {
-    let wa = dot3(a, basis.fixed) - plane_mm;
-    let wb = dot3(b, basis.fixed) - plane_mm;
+/// Parametric sub-interval of an edge inside the slab
+/// `|dot(p, fixed) − plane_mm| ≤ tol`, as `[t0, t1] ⊆ [0, 1]`, or None. `wa` /
+/// `wb` are the edge endpoints' signed offsets from the plane.
+fn edge_slab_interval(wa: f32, wb: f32, tol: f32) -> Option<(f32, f32)> {
     let dw = wb - wa;
     if dw.abs() < 1e-6 {
         // Edge parallel to the slab: fully in or fully out.
@@ -611,8 +677,54 @@ mod tests {
         assert!(
             segs.ghost
                 .iter()
-                .any(|(a, b)| a[1] < 2.0 - 1e-3 || b[1] < 2.0 - 1e-3),
+                .any(|g| g.a[1] < 2.0 - 1e-3 || g.b[1] < 2.0 - 1e-3),
             "ghost must include the y=0 edge below the slab"
+        );
+    }
+
+    /// Every ghost piece carries the signed distance of both its endpoints from
+    /// the displayed plane, which is what the painter shades by. Pieces below
+    /// the slab are negative, above positive, and a piece clipped at the slab
+    /// boundary starts exactly at ±tol.
+    #[test]
+    fn ghost_pieces_carry_signed_offsets() {
+        // Same tilt as above: z = 10 + y/2, plane at z = 12, tol = 1.
+        let cg = contour_geometry(vec![tilted_rect(0.0, 20.0, 0.0, 20.0, 10.0, 20.0)]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 12.0, 1.0, &basis);
+        assert!(!segs.ghost.is_empty());
+
+        for g in &segs.ghost {
+            // The offset is linear in v (= y here): w = 10 + y/2 − 12.
+            for (uv, w) in [(g.a, g.wa), (g.b, g.wb)] {
+                let expected = 10.0 + uv[1] * 0.5 - 12.0;
+                assert!(
+                    (w - expected).abs() < 1e-3,
+                    "offset {w} != {expected} at {uv:?}"
+                );
+            }
+            // No ghost piece may straddle the slab — it was clipped there.
+            assert!(
+                g.wa.min(g.wb) >= 1.0 - 1e-3 || g.wa.max(g.wb) <= -1.0 + 1e-3,
+                "ghost piece crosses the slab: {} .. {}",
+                g.wa,
+                g.wb
+            );
+        }
+        assert!(
+            segs.ghost.iter().any(|g| g.wa < -1.0 + 1e-3),
+            "some ghost lies below the plane"
+        );
+        assert!(
+            segs.ghost.iter().any(|g| g.wa > 1.0 - 1e-3),
+            "some ghost lies above the plane"
+        );
+        // A clipped remainder begins exactly at the slab boundary.
+        assert!(
+            segs.ghost
+                .iter()
+                .any(|g| (g.wa.abs() - 1.0).abs() < 1e-3 || (g.wb.abs() - 1.0).abs() < 1e-3),
+            "no ghost piece starts at the slab edge"
         );
     }
 
@@ -677,8 +789,65 @@ mod tests {
         let verts = raw_contour_vertices(&cg, Plane::Axial, 12.0, 1.0, &basis);
         assert_eq!(verts.len(), 2, "only the two z=12 vertices are in-slab");
         for v in &verts {
-            assert!((v[2] - 12.0).abs() < 1e-3, "in-slab vertex has z=12: {v:?}");
+            let p = v.pos;
+            assert!((p[2] - 12.0).abs() < 1e-3, "in-slab vertex has z=12: {p:?}");
         }
+        // The last stored point (index 4) is in the slab and must be tagged as
+        // such; the interior one (index 2) must not.
+        assert_eq!(verts[0].kind, RawVertexKind::Interior);
+        assert_eq!(verts[1].kind, RawVertexKind::Last);
+    }
+
+    /// A planar axial contour tags exactly one first and one last point; every
+    /// other recorded point is interior.
+    #[test]
+    fn axial_vertices_tag_contour_seam() {
+        let cg = contour_geometry(vec![
+            vec![
+                [0.0, 0.0, 10.0],
+                [20.0, 0.0, 10.0],
+                [20.0, 20.0, 10.0],
+                [0.0, 20.0, 10.0],
+            ],
+            // Second island on the same plane gets its own seam.
+            vec![
+                [50.0, 0.0, 10.0],
+                [60.0, 0.0, 10.0],
+                [60.0, 10.0, 10.0],
+            ],
+        ]);
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let verts = raw_contour_vertices(&cg, Plane::Axial, 10.0, 1.0, &basis);
+        assert_eq!(verts.len(), 7);
+        let kinds: Vec<RawVertexKind> = verts.iter().map(|v| v.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RawVertexKind::First,
+                RawVertexKind::Interior,
+                RawVertexKind::Interior,
+                RawVertexKind::Last,
+                RawVertexKind::First,
+                RawVertexKind::Interior,
+                RawVertexKind::Last,
+            ]
+        );
+    }
+
+    /// Coronal / sagittal dots are interpolated crossings, not recorded points,
+    /// so none of them may claim to be a contour endpoint.
+    #[test]
+    fn perpendicular_vertices_are_never_endpoints() {
+        let cg = contour_geometry(vec![vec![
+            [0.0, -10.0, 5.0],
+            [20.0, -10.0, 5.0],
+            [20.0, 10.0, 5.0],
+            [0.0, 10.0, 5.0],
+        ]]);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let verts = raw_contour_vertices(&cg, Plane::Coronal, 0.0, 0.0, &basis);
+        assert!(!verts.is_empty(), "the contour crosses y = 0");
+        assert!(verts.iter().all(|v| v.kind == RawVertexKind::Interior));
     }
 
     /// A diamond whose left/right vertices lie exactly on the cutting plane

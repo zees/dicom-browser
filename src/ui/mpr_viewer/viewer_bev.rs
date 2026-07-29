@@ -45,7 +45,7 @@ impl MprViewer {
         if scroll_delta == 0.0 {
             return;
         }
-        self.bev_state.zoom = (self.bev_state.zoom * (1.0 + scroll_delta * 0.1)).clamp(0.1, 20.0);
+        self.bev_state.zoom = crate::ui::zoom::zoom_by_scroll(self.bev_state.zoom, scroll_delta);
         self.bev_state.invalidate();
     }
 
@@ -93,7 +93,7 @@ impl MprViewer {
         let iop = self.iop_or_identity();
         let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
         self.bev_state.base_extent_mm = base_extent_mm;
-        let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(5.0);
+        let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(1.0);
         let wc = self.bev_state.window_center;
         let ww = self.bev_state.window_width;
         let (tx, rx) = mpsc::channel();

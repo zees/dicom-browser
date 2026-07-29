@@ -126,7 +126,7 @@ pub(super) fn render_mlc_view(
     .fold(0.0f32, f32::max);
     let base_extent = mlc_max.max(jaw_max).max(50.0) * 1.15;
     let mlc_zoom = viewer.bev_state.mlc_view_zoom;
-    let view_extent = (base_extent / mlc_zoom.max(0.01)).max(5.0);
+    let view_extent = (base_extent / mlc_zoom.max(0.01)).max(1.0);
 
     // iso_center_mm is in absolute patient LPS space.  Structure masks store
     // coordinates shifted by vol.origin (origin-relative), so we must subtract
@@ -304,7 +304,7 @@ pub(super) fn render_mlc_view(
     }
     if ctrl_delta != 0.0 {
         viewer.bev_state.mlc_view_zoom =
-            (mlc_zoom * (1.0 + ctrl_delta.signum() * 0.1)).clamp(0.1, 20.0);
+            crate::ui::zoom::zoom_by_scroll(mlc_zoom, ctrl_delta.signum());
         viewer.bev_state.beam_plane_dirty = true;
         ui.ctx().request_repaint();
     }

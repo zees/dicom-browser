@@ -9,6 +9,7 @@
 
 mod basis;
 mod build;
+mod depth_shade;
 mod estimate;
 mod overlay_draw;
 mod raw_contour;
