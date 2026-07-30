@@ -4,6 +4,7 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::model::{RtMlcDefinition, RtPlan, RtPlanBeam};
+use crate::ui::mlc_fluence;
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 235, 235);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -23,6 +24,10 @@ pub struct MlcViewerDialog {
     /// false it is drawn upright (0°), ignoring the rotation.
     pub apply_collimator: bool,
     pub open: bool,
+    pub fluence: mlc_fluence::FluenceSettings,
+    /// Recomputed lazily by `mlc_fluence::ensure`; `None` until the fluence layer
+    /// is switched on, or when the beam has no usable MLC.
+    fluence_cache: Option<mlc_fluence::FluenceCache>,
 }
 
 impl MlcViewerDialog {
@@ -34,6 +39,8 @@ impl MlcViewerDialog {
             zoom: 1.0,
             apply_collimator: true,
             open: true,
+            fluence: mlc_fluence::FluenceSettings::default(),
+            fluence_cache: None,
         }
     }
 
@@ -51,7 +58,13 @@ impl MlcViewerDialog {
             .show(ctx, |ui| {
                 draw_mlc_view(ui, self);
             });
+        // A sibling window rather than inline controls, so the viewer's centre pane
+        // cannot be widened by them. It never outlives the viewer it belongs to.
+        mlc_fluence::options_window(ctx, &mut self.fluence);
         self.open = open;
+        if !self.open {
+            self.fluence.options_open = false;
+        }
     }
 }
 
@@ -393,6 +406,28 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
     ui.add_space(2.0);
     ui.separator();
 
+    // Fluence controls, kept above the canvas alongside the other beam details.
+    // `ensure` runs first so the strip can show this frame's statistics.
+    {
+        let beam_idx = state.selected_beam;
+        let cp_idx = state.selected_cp;
+        if state.fluence.show {
+            let beam = &state.plan.beams[beam_idx];
+            mlc_fluence::ensure(
+                &mut state.fluence_cache,
+                ui.ctx(),
+                beam_idx,
+                beam,
+                cp_idx,
+                &state.fluence,
+            );
+        } else {
+            state.fluence_cache = None;
+        }
+        mlc_fluence::controls(ui, &mut state.fluence, state.fluence_cache.as_ref());
+    }
+    ui.separator();
+
     draw_mlc_canvas(ui, state);
 }
 
@@ -663,6 +698,29 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         .input(|i| i.pointer.hover_pos())
         .filter(|p| rect.contains(*p));
 
+    // ── Fluence layer (background) ────────────────────────────────────────────
+    // Drawn under the aperture, so the leaves stay readable against it; the
+    // transform matches the one `paint_mlc_aperture` builds, so the layers line up.
+    let bld = mlc_fluence::BldTransform {
+        center: rect.center(),
+        scale,
+        cos_c,
+        sin_c,
+    };
+    let fluence = state
+        .fluence
+        .show
+        .then_some(state.fluence_cache.as_ref())
+        .flatten();
+    if let Some(cache) = fluence {
+        mlc_fluence::paint_layer(&painter, cache, bld);
+    }
+
+    let leaf_style = if fluence.is_some() {
+        LeafStyle::Wireframe
+    } else {
+        LeafStyle::Outline
+    };
     let hovered_tooltip = paint_mlc_aperture(
         &painter,
         rect,
@@ -674,9 +732,29 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         cos_c,
         sin_c,
         scale,
-        LeafStyle::Outline,
+        leaf_style,
         outline_leaf_len,
     );
+
+    // The fluence value under the cursor is appended to the leaf tooltip rather
+    // than competing with it — both are wanted at once when reading a map.
+    let hovered_tooltip = match (fluence, hover_pos) {
+        (Some(cache), Some(pos)) => {
+            let (u, v) = bld.screen_to_bld(pos);
+            match mlc_fluence::hover_readout(cache, u, v) {
+                Some(text) => Some(match hovered_tooltip {
+                    Some((p, leaf)) => (p, format!("{leaf}\n{text}")),
+                    None => (pos, text),
+                }),
+                None => hovered_tooltip,
+            }
+        }
+        _ => hovered_tooltip,
+    };
+
+    if let Some(cache) = fluence {
+        mlc_fluence::paint_color_bar(&painter, rect, cache, cache.norm(&state.fluence));
+    }
 
     // Beam / control-point details are shown above the canvas in this standalone
     // dialog (see `draw_center`), so no on-canvas info overlay is drawn here. The
@@ -748,6 +826,9 @@ pub(crate) enum LeafStyle {
     /// Each leaf is drawn as a hard outline. Used in the standalone viewer where
     /// precise leaf borders matter more than seeing through them.
     Outline,
+    /// As `Outline`, but with no fill at all — for drawing over the fluence layer,
+    /// where even the faint `Outline` shade would tint the map underneath.
+    Wireframe,
 }
 
 /// `outline_leaf_len` is the length each leaf body is drawn back from its tip in
@@ -897,16 +978,16 @@ pub(crate) fn paint_mlc_aperture(
                     }
                 }
                 // Light green shade with a border, open at the far end.
-                LeafStyle::Outline => {
+                LeafStyle::Outline | LeafStyle::Wireframe => {
                     let stroke = if hovered_a {
                         outline_stroke_hovered
                     } else {
                         outline_stroke
                     };
-                    let fill = if hovered_a {
-                        outline_fill_hovered
-                    } else {
-                        outline_fill
+                    let fill = match (style, hovered_a) {
+                        (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                        (_, true) => outline_fill_hovered,
+                        _ => outline_fill,
                     };
                     let (tip, far) = (pos_a, pos_a - outline_leaf_len);
                     let pts = if is_mlcy {
@@ -924,7 +1005,9 @@ pub(crate) fn paint_mlc_aperture(
                             to_screen_bld(far, b1),
                         ]
                     };
-                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    if fill != Color32::TRANSPARENT {
+                        painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    }
                     painter.add(egui::epaint::PathShape::line(pts, stroke));
                 }
             }
@@ -968,16 +1051,16 @@ pub(crate) fn paint_mlc_aperture(
                     }
                 }
                 // Light green shade with a border, open at the far end.
-                LeafStyle::Outline => {
+                LeafStyle::Outline | LeafStyle::Wireframe => {
                     let stroke = if hovered_b {
                         outline_stroke_hovered
                     } else {
                         outline_stroke
                     };
-                    let fill = if hovered_b {
-                        outline_fill_hovered
-                    } else {
-                        outline_fill
+                    let fill = match (style, hovered_b) {
+                        (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                        (_, true) => outline_fill_hovered,
+                        _ => outline_fill,
                     };
                     let (tip, far) = (pos_b, pos_b + outline_leaf_len);
                     let pts = if is_mlcy {
@@ -995,7 +1078,9 @@ pub(crate) fn paint_mlc_aperture(
                             to_screen_bld(far, b1),
                         ]
                     };
-                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    if fill != Color32::TRANSPARENT {
+                        painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    }
                     painter.add(egui::epaint::PathShape::line(pts, stroke));
                 }
             }

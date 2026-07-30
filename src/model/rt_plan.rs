@@ -14,6 +14,17 @@ pub struct RtPlanBeam {
     pub treatment_delivery_type: String,
     pub mlc: Option<RtMlcDefinition>,
     pub control_points: Vec<RtControlPoint>,
+    /// FinalCumulativeMetersetWeight (300A,010E) — the denominator that turns the
+    /// per-control-point cumulative weights into fractions of the beam.
+    pub final_cumulative_meterset_weight: Option<f32>,
+    /// BeamMeterset (300A,0086) in MU, from the fraction group's Referenced Beam
+    /// Sequence. Absent for plans that carry no fraction scheme.
+    pub beam_meterset: Option<f32>,
+    /// BeamDose (300A,0084) per fraction, in Gy.
+    pub beam_dose_gy: Option<f32>,
+    /// NumberOfFractionsPlanned (300A,0078) of the fraction group this beam is
+    /// referenced from.
+    pub fractions: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -27,12 +38,155 @@ pub struct RtControlPoint {
     pub jaws_x_mm: Option<[f32; 2]>,
     pub jaws_y_mm: Option<[f32; 2]>,
     pub mlc_leaf_positions_mm: Option<Vec<f32>>,
+    /// CumulativeMetersetWeight (300A,0134), as written — normalise by the beam's
+    /// `final_cumulative_meterset_weight`, not by assuming it runs 0..1.
+    pub cumulative_meterset_weight: Option<f32>,
+    /// The largest CumulativeDoseReferenceCoefficient (300A,010C) across this
+    /// control point's Referenced Dose Reference Sequence. A monotone 0..1 dose
+    /// weight, used only when the meterset weights are missing.
+    pub cumulative_dose_ref_coeff: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RtMlcDefinition {
     pub device_type: String,
     pub leaf_boundaries_mm: Vec<f32>,
+}
+
+// ── Per-segment meterset ─────────────────────────────────────────────────────
+
+/// What the numbers in [`SegmentMeterset::per_segment`] mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetersetUnit {
+    /// Monitor units — BeamMeterset was available.
+    Mu,
+    /// Fraction of the beam's total meterset; the values sum to 1.
+    FractionOfBeam,
+}
+
+/// Which attribute the weights came from. The UI surfaces anything but
+/// `MetersetWeight` so a physicist knows the numbers are a substitute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetersetSource {
+    /// CumulativeMetersetWeight (300A,0134) — the authoritative source.
+    MetersetWeight,
+    /// CumulativeDoseReferenceCoefficient (300A,010C) — a dose-weight stand-in.
+    DoseReferenceCoefficient,
+    /// Nothing usable in the plan; every segment was given an equal share.
+    Uniform,
+}
+
+/// Largest value in a cumulative series, or 0 for an empty one.
+fn series_max(w: &[f32]) -> f32 {
+    w.iter().fold(0.0_f32, |a, &b| a.max(b))
+}
+
+/// The meterset delivered in each segment `i → i+1` of a beam.
+#[derive(Debug, Clone)]
+pub struct SegmentMeterset {
+    /// One entry per segment, so `control_points.len() - 1` entries.
+    pub per_segment: Vec<f32>,
+    pub unit: MetersetUnit,
+    pub source: MetersetSource,
+}
+
+impl SegmentMeterset {
+    pub fn total(&self) -> f32 {
+        self.per_segment.iter().sum()
+    }
+}
+
+impl RtPlanBeam {
+    /// Resolves how much beam is delivered between each pair of control points.
+    ///
+    /// The fallback ladder is CumulativeMetersetWeight → the cumulative dose
+    /// reference coefficient → an equal share per segment, and it lives here so
+    /// that no caller re-derives it. Scaling to MU needs BeamMeterset, which
+    /// comes from the fraction group; without it the result is a fraction of the
+    /// beam and [`MetersetUnit`] says so.
+    ///
+    /// Cumulative weights must not decrease. A plan that violates that is
+    /// malformed, so the offending segment is clamped to zero rather than
+    /// subtracting meterset back out of the beam.
+    pub fn segment_meterset(&self) -> SegmentMeterset {
+        let n_seg = self.control_points.len().saturating_sub(1);
+        if n_seg == 0 {
+            return SegmentMeterset {
+                per_segment: Vec::new(),
+                unit: MetersetUnit::FractionOfBeam,
+                source: MetersetSource::Uniform,
+            };
+        }
+
+        // Both candidate sources are cumulative series over the control points,
+        // normalised by the value the series ends at. The divisor is the larger
+        // of the declared total and the series maximum: the declared value is
+        // authoritative, but a malformed series that overshoots it must not
+        // normalise to more than the beam's whole meterset.
+        let from_weights = self
+            .collect_cumulative(|cp| cp.cumulative_meterset_weight)
+            .map(|w| {
+                let declared = self.final_cumulative_meterset_weight.unwrap_or(0.0);
+                let denom = declared.max(series_max(&w));
+                (w, denom, MetersetSource::MetersetWeight)
+            });
+        let from_coeff = || {
+            self.collect_cumulative(|cp| cp.cumulative_dose_ref_coeff)
+                .map(|w| {
+                    let denom = series_max(&w);
+                    (w, denom, MetersetSource::DoseReferenceCoefficient)
+                })
+        };
+
+        let resolved = from_weights.or_else(from_coeff).and_then(|(w, denom, src)| {
+            // A flat series carries no information — treat it as missing rather
+            // than dividing by (near) zero and producing an all-zero fluence.
+            if denom <= 1e-6 {
+                return None;
+            }
+            let per_segment: Vec<f32> = w
+                .windows(2)
+                .map(|p| ((p[1] - p[0]) / denom).max(0.0))
+                .collect();
+            (per_segment.iter().sum::<f32>() > 1e-6).then_some((per_segment, src))
+        });
+
+        let (mut per_segment, source) = resolved.unwrap_or_else(|| {
+            log::warn!(
+                "[rtplan] beam '{}': no usable cumulative meterset weights; \
+                 assuming an equal share across {} segments",
+                self.name,
+                n_seg
+            );
+            (
+                vec![1.0 / n_seg as f32; n_seg],
+                MetersetSource::Uniform,
+            )
+        });
+
+        let unit = match self.beam_meterset.filter(|m| *m > 0.0) {
+            Some(mu) => {
+                for v in &mut per_segment {
+                    *v *= mu;
+                }
+                MetersetUnit::Mu
+            }
+            None => MetersetUnit::FractionOfBeam,
+        };
+
+        SegmentMeterset {
+            per_segment,
+            unit,
+            source,
+        }
+    }
+
+    /// Collects a per-control-point cumulative value, but only when *every*
+    /// control point carries it — a partially populated series cannot be
+    /// differenced meaningfully.
+    fn collect_cumulative(&self, get: impl Fn(&RtControlPoint) -> Option<f32>) -> Option<Vec<f32>> {
+        self.control_points.iter().map(get).collect()
+    }
 }
 
 // ── Gantry trajectory ────────────────────────────────────────────────────────
@@ -308,9 +462,26 @@ mod tests {
                     jaws_x_mm: None,
                     jaws_y_mm: None,
                     mlc_leaf_positions_mm: None,
+                    cumulative_meterset_weight: None,
+                    cumulative_dose_ref_coeff: None,
                 })
                 .collect(),
+            final_cumulative_meterset_weight: None,
+            beam_meterset: None,
+            beam_dose_gy: None,
+            fractions: None,
         }
+    }
+
+    /// Attaches a cumulative meterset series (one value per control point) and
+    /// the beam MU, so meterset resolution can be exercised without a fixture.
+    fn with_weights(mut b: RtPlanBeam, cum: &[f32], mu: Option<f32>) -> RtPlanBeam {
+        for (cp, &w) in b.control_points.iter_mut().zip(cum) {
+            cp.cumulative_meterset_weight = Some(w);
+        }
+        b.final_cumulative_meterset_weight = cum.last().copied();
+        b.beam_meterset = mu;
+        b
     }
 
     /// Dense arc from `first` to `last`, `n` control points, direction declared
@@ -394,6 +565,111 @@ mod tests {
         let t = beam("mislabelled", &cps).gantry_trajectory();
         assert!((t.net_sweep_deg() - 40.0).abs() < 0.01, "{t:?}");
         assert_eq!(t.runs.len(), 1);
+    }
+
+    // ── Segment meterset ─────────────────────────────────────────────────────
+
+    #[test]
+    fn meterset_weights_difference_into_segments() {
+        let b = with_weights(
+            beam("mu", &[(0.0, "NONE"), (0.0, "NONE"), (0.0, "NONE")]),
+            &[0.0, 0.25, 1.0],
+            Some(400.0),
+        );
+        let m = b.segment_meterset();
+        assert_eq!(m.source, MetersetSource::MetersetWeight);
+        assert_eq!(m.unit, MetersetUnit::Mu);
+        assert_eq!(m.per_segment.len(), 2);
+        assert!((m.per_segment[0] - 100.0).abs() < 0.01, "{m:?}");
+        assert!((m.per_segment[1] - 300.0).abs() < 0.01);
+        assert!((m.total() - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn weights_are_normalised_by_the_final_weight_not_assumed_to_be_one() {
+        // A plan whose weights run 0..100 rather than 0..1.
+        let mut b = with_weights(
+            beam("scaled", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[0.0, 100.0],
+            Some(250.0),
+        );
+        b.final_cumulative_meterset_weight = Some(100.0);
+        let m = b.segment_meterset();
+        assert!((m.per_segment[0] - 250.0).abs() < 0.01, "{m:?}");
+    }
+
+    #[test]
+    fn without_beam_meterset_the_unit_is_relative() {
+        let b = with_weights(
+            beam("rel", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[0.0, 1.0],
+            None,
+        );
+        let m = b.segment_meterset();
+        assert_eq!(m.unit, MetersetUnit::FractionOfBeam);
+        assert!((m.total() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn falls_back_to_the_dose_reference_coefficient() {
+        let mut b = beam("coeff", &[(0.0, "NONE"), (0.0, "NONE"), (0.0, "NONE")]);
+        for (cp, w) in b.control_points.iter_mut().zip([0.0, 0.4, 1.0]) {
+            cp.cumulative_dose_ref_coeff = Some(w);
+        }
+        b.beam_meterset = Some(100.0);
+        let m = b.segment_meterset();
+        assert_eq!(m.source, MetersetSource::DoseReferenceCoefficient);
+        assert!((m.per_segment[0] - 40.0).abs() < 0.01, "{m:?}");
+        assert!((m.per_segment[1] - 60.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn no_weights_at_all_gives_an_equal_share() {
+        let b = beam("none", &[(0.0, "NONE"), (0.0, "NONE"), (0.0, "NONE")]);
+        let m = b.segment_meterset();
+        assert_eq!(m.source, MetersetSource::Uniform);
+        assert_eq!(m.per_segment.len(), 2);
+        assert!((m.per_segment[0] - 0.5).abs() < 0.01, "{m:?}");
+    }
+
+    #[test]
+    fn a_flat_weight_series_is_treated_as_missing() {
+        // Every CP reports the same cumulative weight: no information, and
+        // dividing by the (zero) span would yield an all-zero beam.
+        let b = with_weights(
+            beam("flat", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[1.0, 1.0],
+            Some(80.0),
+        );
+        let m = b.segment_meterset();
+        assert_eq!(m.source, MetersetSource::Uniform);
+        assert!((m.total() - 80.0).abs() < 0.01, "{m:?}");
+    }
+
+    #[test]
+    fn a_decreasing_weight_is_clamped_and_never_over_delivers() {
+        // Malformed: the series peaks at 0.8 and then falls back to 0.6, so the
+        // declared total (0.6) is inconsistent with the data. The dip must not
+        // subtract meterset, and normalising must not push the beam past its MU.
+        let b = with_weights(
+            beam("bad", &[(0.0, "NONE"), (0.0, "NONE"), (0.0, "NONE")]),
+            &[0.0, 0.8, 0.6],
+            Some(100.0),
+        );
+        let m = b.segment_meterset();
+        assert!(m.per_segment.iter().all(|&v| v >= 0.0), "{m:?}");
+        assert!(m.total() <= 100.01, "over-delivered: {m:?}");
+        assert!((m.per_segment[0] - 100.0).abs() < 0.01, "{m:?}");
+    }
+
+    #[test]
+    fn a_partial_weight_series_does_not_count() {
+        // Only some control points carry the weight: differencing it would
+        // silently invent segment metersets.
+        let mut b = beam("partial", &[(0.0, "NONE"), (0.0, "NONE"), (0.0, "NONE")]);
+        b.control_points[0].cumulative_meterset_weight = Some(0.0);
+        b.control_points[2].cumulative_meterset_weight = Some(1.0);
+        assert_eq!(b.segment_meterset().source, MetersetSource::Uniform);
     }
 
     #[test]

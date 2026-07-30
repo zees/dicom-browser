@@ -137,14 +137,26 @@ Accumulation over the grid:
   `[b_k, b_{k+1}]` rather than a pixel-centre test — leaf widths (2.5/5/10 mm) do
   not align with the grid, and centre-testing produces visible banding at leaf
   boundaries.
-- Along `u`, sample `f_k` at pixel centres; it is piecewise linear and 1 mm is
-  plenty.
+- Along `u`, integrate `f_k` across each pixel's width rather than sampling its
+  centre. **Corrected during implementation:** centre-sampling looked adequate on
+  the assumption that `f` is piecewise linear, but a *stationary* leaf tip puts a
+  step discontinuity in the middle of the edge pixel, so each aperture edge loses
+  half a pixel. That is ~1 % on an 80 mm field and ~20 % on a 5 mm gap — precisely
+  the small apertures whose behaviour is being judged. The exact fix is cheap: the
+  breakpoints of `f(u)` are exactly the four leaf-tip positions `a₀, a₁, b₀, b₁`,
+  so splitting the pixel at whichever of them falls inside and applying the
+  *midpoint* rule to each piece is exact (midpoints, not endpoints, so a step
+  landing on a split point is not straddled). Interior pixels cost one evaluation,
+  the same as centre-sampling. See `open_average`.
 - **Jaws** multiply in as a separable coverage fraction per axis (jaw edges are
   axis-aligned in BLD), so partially covered pixels are handled analytically too.
   Use the current CP's jaws, falling back to the first CP that has them —
-  matching what `draw_mlc_canvas` already does.
+  matching what `draw_mlc_canvas` already does. Jaws are resolved per segment (for
+  dynamic-jaw machines) but deduplicated, since they are normally static.
 - Region outside the MLC's leaf-boundary span but inside the jaws is open jaw
-  field; include it (some plans have Y jaws wider than the MLC).
+  field; include it (some plans have Y jaws wider than the MLC). **Only where a
+  jaw actually bounds that strip**: with no jaw on an axis its extent is undefined,
+  and treating it as open floods the whole grid margin with the full meterset.
 
 ### Collimator rotation
 
@@ -215,12 +227,35 @@ impl FluenceMap {
 }
 ```
 
-Cost: `pairs × nx` per control point ≈ 60 × 400 = 24 k operations, ×180 CPs ≈
-4 M — a few milliseconds. This is bounded compute, not I/O, so it runs inline on
-the UI thread behind a cache rather than going through a worker; the "never block
-the UI thread" rule is about network and disk. The one exception is gamma at
-0.5 mm on a large field (§7), which can reach ~10⁸ operations — that one gets a
-worker.
+**Cost — measured, and the estimate below was wrong.** The first estimate
+(`pairs × nx` per CP ≈ 4 M, "a few milliseconds") omitted that each leaf pair
+spans several grid rows: at 1 mm with 5 mm leaves it is `pairs × rows × nx`
+≈ 60 × 5 × 400 = 120 k per segment, ~22 M for a 178-CP arc. Measured on a release
+build, a full VMAT arc took **194 ms at 1 mm** and **679 ms at 0.5 mm** — too slow
+for a per-frame path and a visible hitch even once. Two structural fixes brought it
+to **22 ms / 80 ms** (8.8×), on 8 cores:
+
+1. **Narrow the inner loop to the span the leaves sweep.** Rewrite
+   `f + τ(1−f)` as `τ + (1−τ)·f`: the flat τ floor is the only reason a closed
+   pixel matters, so with transmission off — the default — everything outside
+   `[min(a₀,a₁), max(b₀,b₁)]` is skipped entirely.
+2. **Parallelise over boundary rows** with `par_chunks_mut`. Accumulate into a
+   boundary-major scratch buffer so rows are contiguous and independent; for an X
+   MLC that is already the storage layout, for a Y MLC it is the transpose and gets
+   folded back afterwards. One physics path either way — worth the scratch buffer
+   to avoid a second copy of the integration that could drift.
+
+At 22 ms a whole beam this is bounded compute, not I/O, so it runs inline on the UI
+thread behind a cache rather than going through a worker; the "never block the UI
+thread" rule is about network and disk. Two consequences worth recording:
+
+- A single incremental segment is ~0.1 ms, so forward scrolling in "up to CP" is
+  free.
+- Backward scrolling rebuilds the prefix from empty, averaging ~11 ms — inside a
+  frame. A signed subtract-the-segment scheme was considered and is **not needed**;
+  measuring first avoided that complexity and its f32 drift problem.
+
+Gamma at 0.5 mm (§7) can still reach ~10⁸ operations and does get a worker.
 
 ## 5. Canvas: a layer stack, not a mode switch
 
@@ -248,6 +283,18 @@ Draw order inside `draw_mlc_canvas`:
 A single `Fluence` checkbox in the header turns layers 2–3 on. Everything else
 in the dialog keeps working exactly as now when it is off, which is what makes
 this safe to ship incrementally.
+
+**Where the controls go — corrected in review.** The first attempt put the whole
+option set inline in the header strip: accumulation selector, two combo boxes, two
+checkboxes and the statistics. That overflowed the ~466 px centre pane and
+ratcheted the window wider every frame — exactly the failure the layout comment in
+`draw_mlc_view` warns about, walked straight into. The strip now carries only the
+toggle, the active mode name, a compact peak/area readout and an **Options…**
+button; everything else lives in a sibling `egui::Window` (`options_window`,
+opened from `MlcViewerDialog::show` at context level). The strip is additionally
+wrapped in a hidden-scrollbar horizontal scroll area so that it clips rather than
+grows. **Any later addition here belongs in that window, not the strip** — which
+also resolves the space pressure that motivated the tabbed right pane in §9.
 
 **Colormap.** Add `Colormap::Viridis` to `src/model/overlay.rs`. It is matched in
 exactly one place (`Colormap::map`) and only ever constructed as `Wash` elsewhere,
@@ -487,9 +534,19 @@ data we do not have, and would turn this into a dose engine.
 
 Each phase ships standalone and is useful on its own.
 
-**A — Fluence.** Weights (§2), `model/fluence.rs` (§3–4), `Colormap::Viridis`,
-`LeafStyle::Wireframe`, the canvas layer, colour bar, hover readout, prefix
-cache. This is the feature as originally asked for.
+**A — Fluence. ✅ Done.** Weights (§2), `model/fluence.rs` (§3–4),
+`Colormap::Viridis`, `LeafStyle::Wireframe`, `src/ui/mlc_fluence.rs` (cache,
+texture, controls, colour bar, hover readout), the canvas layer in
+`draw_mlc_canvas`, and `doc/viewers.md`. 28 unit tests; `cargo clippy
+--all-targets` clean.
+
+Deviations from the plan as written, all recorded above: the travel-axis
+integration had to be exact rather than centre-sampled (§3), the jaw-only strip
+needs a bounding jaw (§3), and the cost estimate was an order of magnitude out and
+drove a parallel restructure (§4). The stats block moved from the right pane into
+the control strip — the right pane is only 210 px and the leaf table is wanted at
+the same time as the map, so the tabbed right pane (§9) is deferred to whichever
+later phase first needs the room.
 
 **B — Complexity.** `model/complexity.rs` (§8), the Complexity tool tab, the new
 beam-table columns. Cheapest phase, no new UI machinery beyond a table, and it

@@ -36,6 +36,9 @@ const TAG_GANTRY_ROTATION_DIRECTION: Tag = Tag(0x300A, 0x011F);
 const TAG_BEAM_LIMITING_DEVICE_ANGLE: Tag = Tag(0x300A, 0x0120);
 const TAG_PATIENT_SUPPORT_ANGLE: Tag = Tag(0x300A, 0x0122);
 const TAG_ISOCENTER_POSITION: Tag = Tag(0x300A, 0x012C);
+const TAG_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x0134);
+const TAG_FINAL_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x010E);
+const TAG_BEAM_METERSET: Tag = Tag(0x300A, 0x0086);
 
 // ── Dose Reference / Fraction Scheme tags (DoseReference Viewer) ──────────────
 const TAG_DOSE_REFERENCE_SEQ: Tag = Tag(0x300A, 0x0010);
@@ -456,7 +459,8 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
         return None;
     };
 
-    let beams: Vec<RtPlanBeam> = beam_seq.items().iter().filter_map(parse_beam).collect();
+    let mut beams: Vec<RtPlanBeam> = beam_seq.items().iter().filter_map(parse_beam).collect();
+    attach_fraction_group_data(obj, &mut beams);
 
     Some(RtPlan { label, beams })
 }
@@ -530,9 +534,15 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
                 }
             }
 
+            // Unlike the geometry above, the cumulative weights are not carried
+            // forward from the previous control point: they are required on every
+            // control point of a beam that has them, and inheriting a stale value
+            // would fabricate a zero-meterset segment.
             control_points.push(RtControlPoint {
                 index: item_i32(item, TAG_CONTROL_POINT_INDEX)
                     .unwrap_or(control_points.len() as i32) as usize,
+                cumulative_meterset_weight: item_f32(item, TAG_CUMULATIVE_METERSET_WEIGHT),
+                cumulative_dose_ref_coeff: max_dose_ref_coeff(item),
                 gantry_angle_deg: state.gantry_angle_deg,
                 gantry_rotation_direction: state.gantry_rotation_direction.clone(),
                 collimator_angle_deg: state.collimator_angle_deg,
@@ -558,7 +568,80 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
         treatment_delivery_type: item_str(obj, TAG_TREATMENT_DELIVERY_TYPE),
         mlc: mlc_definition,
         control_points,
+        final_cumulative_meterset_weight: item_f32(obj, TAG_FINAL_CUMULATIVE_METERSET_WEIGHT),
+        // Filled in by `attach_fraction_group_data`: these live in the fraction
+        // group, not on the beam.
+        beam_meterset: None,
+        beam_dose_gy: None,
+        fractions: None,
     })
+}
+
+/// The largest CumulativeDoseReferenceCoefficient (300A,010C) across a control
+/// point's Referenced Dose Reference Sequence. A beam may reference several dose
+/// references; the largest is the one that tracks the beam's own progress, which
+/// is the same convention `parse_dose_reference_overview` uses.
+fn max_dose_ref_coeff(cp: &InMemDicomObject) -> Option<f32> {
+    let elem = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ).ok()?;
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return None;
+    };
+    seq.items()
+        .iter()
+        .filter_map(|it| item_f32(it, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT))
+        .fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.max(v))))
+}
+
+/// Copies BeamMeterset / BeamDose / NumberOfFractionsPlanned from the fraction
+/// groups onto the beams they reference.
+///
+/// These attributes describe how a beam is *used* in a fraction scheme, so they
+/// sit in FractionGroupSequence → ReferencedBeamSequence rather than on the beam
+/// itself. A beam referenced from several fraction groups keeps the first one
+/// seen; splitting a beam across groups is not something the viewer models.
+fn attach_fraction_group_data(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) {
+    let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ) else {
+        return;
+    };
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return;
+    };
+
+    /// BeamMeterset (MU), BeamDose (Gy per fraction), NumberOfFractionsPlanned.
+    struct FractionUse {
+        meterset: Option<f32>,
+        dose_gy: Option<f32>,
+        fractions: Option<i32>,
+    }
+
+    let mut by_number: HashMap<i32, FractionUse> = HashMap::new();
+    for fg in seq.items() {
+        let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED);
+        let Ok(rb_elem) = fg.element(TAG_REFERENCED_BEAM_SEQ) else {
+            continue;
+        };
+        let DicomValue::Sequence(rb_seq) = rb_elem.value() else {
+            continue;
+        };
+        for rb in rb_seq.items() {
+            let Some(number) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else {
+                continue;
+            };
+            by_number.entry(number).or_insert(FractionUse {
+                meterset: item_f32(rb, TAG_BEAM_METERSET),
+                dose_gy: item_f32(rb, TAG_BEAM_DOSE),
+                fractions,
+            });
+        }
+    }
+
+    for beam in beams {
+        if let Some(use_) = by_number.get(&beam.number) {
+            beam.beam_meterset = use_.meterset;
+            beam.beam_dose_gy = use_.dose_gy;
+            beam.fractions = use_.fractions;
+        }
+    }
 }
 
 fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
