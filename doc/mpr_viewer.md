@@ -1,6 +1,6 @@
 # MPR Viewer
 
-The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetric) series in three orthogonal planes simultaneously. It opens automatically when you choose **View Series** from a series context menu or when RT data (structure sets, dose, registrations) is loaded.
+The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetric) series in three orthogonal planes simultaneously. It opens automatically when you choose **View Series** from an image series' context menu (other modalities offer their own view entry) or when RT data (structure sets, dose, registrations) is loaded.
 
 ---
 

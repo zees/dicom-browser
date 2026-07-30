@@ -126,6 +126,15 @@ pub enum TreeAction {
         ri: usize,
         ii: usize,
     },
+    /// User selected "View Dose" on an RTDOSE instance. Opens the dose grid as
+    /// the primary volume of a new MPR tab (no CT background — for that, open
+    /// the dose from its RT bundle).
+    ViewDose {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
     /// User selected "View MLC Leaves" on an RTPLAN instance.
     ViewMlcLeaves {
         pi: usize,
@@ -372,6 +381,116 @@ fn format_birth_date(raw: &str) -> Option<String> {
     ];
     let month_name = MONTHS.get(month.checked_sub(1)?)?;
     Some(format!("{day} {month_name} {year}"))
+}
+
+// ---------------------------------------------------------------------------
+// Series "view" context-menu entries
+// ---------------------------------------------------------------------------
+
+/// The modality-appropriate "view" entries at the top of a series context menu.
+///
+/// What (if anything) a series can be viewed as comes from
+/// [`crate::backend::series_viewer`]; a series whose modality has no viewer
+/// (SR, PR, …) gets no entry at all rather than one that opens an empty tab.
+fn series_view_entries(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    series: &crate::backend::Series,
+) {
+    use crate::backend::SeriesViewer;
+
+    let Some(viewer) = crate::backend::series_viewer(&series.modality) else {
+        return;
+    };
+    match viewer {
+        // Whole-series viewers: the dispatcher routes ViewSeries by modality.
+        SeriesViewer::ImageStack | SeriesViewer::Segmentation => {
+            let label = if viewer == SeriesViewer::Segmentation {
+                "View Segmentation"
+            } else {
+                "View Series"
+            };
+            if ui.button(label).clicked() {
+                actions.push(TreeAction::ViewSeries(pi, si, ri));
+                ui.close();
+            }
+        }
+        SeriesViewer::StructureSet => {
+            series_instance_entry(ui, actions, series, "View RT Structure Set", |ii| {
+                TreeAction::ViewRtStructureSet(pi, si, ri, ii)
+            });
+        }
+        SeriesViewer::Dose => {
+            series_instance_entry(ui, actions, series, "View Dose", |ii| TreeAction::ViewDose {
+                pi,
+                si,
+                ri,
+                ii,
+            });
+        }
+        SeriesViewer::Registration => {
+            series_instance_entry(ui, actions, series, "View Registration", |ii| {
+                TreeAction::ViewRegistration(pi, si, ri, ii)
+            });
+        }
+        SeriesViewer::KeyObject => {
+            series_instance_entry(ui, actions, series, "View", |ii| {
+                TreeAction::ViewKeyObjectSelection { pi, si, ri, ii }
+            });
+        }
+        SeriesViewer::RtPlan => {
+            series_instance_entry(ui, actions, series, "View MLC Leaves", |ii| {
+                TreeAction::ViewMlcLeaves { pi, si, ri, ii }
+            });
+            series_instance_entry(ui, actions, series, "View Dose References", |ii| {
+                TreeAction::ViewDoseReferences { pi, si, ri, ii }
+            });
+        }
+    }
+}
+
+/// One series-level entry for a viewer that works on a *single* instance
+/// (RTSTRUCT, RTDOSE, REG, KO, RTPLAN). With exactly one instance it acts
+/// directly; with several it opens a submenu listing them. While the instances
+/// are not loaded yet there is nothing to address, so the entry is disabled and
+/// says what to do about it.
+fn series_instance_entry(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    series: &crate::backend::Series,
+    label: &str,
+    make_action: impl Fn(usize) -> TreeAction,
+) {
+    if series.load_state != LoadState::Loaded {
+        ui.add_enabled(false, egui::Button::new(label))
+            .on_disabled_hover_text("Expand the series to load its instances first.");
+        return;
+    }
+    match series.instances.len() {
+        0 => {}
+        1 => {
+            if ui.button(label).clicked() {
+                actions.push(make_action(0));
+                ui.close();
+            }
+        }
+        _ => {
+            ui.menu_button(label, |ui| {
+                for (ii, instance) in series.instances.iter().enumerate() {
+                    let uid = &instance.sop_instance_uid;
+                    let uid_tail = &uid[uid.len().saturating_sub(8)..];
+                    let entry = format!("#{} […{}]", instance.instance_number, uid_tail);
+                    if ui.button(entry).clicked() {
+                        actions.push(make_action(ii));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -773,10 +892,14 @@ pub fn show_tree(
                                         };
                                     }
                                     resp.context_menu(|ui| {
-                                        if ui.button("View Series").clicked() {
-                                            actions.push(TreeAction::ViewSeries(pi, si, ri));
-                                            ui.close();
-                                        }
+                                        series_view_entries(
+                                            ui,
+                                            &mut actions,
+                                            pi,
+                                            si,
+                                            ri,
+                                            series,
+                                        );
                                         if ui.button("Search…").clicked() {
                                             actions.push(TreeAction::OpenSearch {
                                                 pi,
@@ -998,6 +1121,18 @@ pub fn show_tree(
                                                 }
                                                 if ui.button("View Dose References").clicked() {
                                                     actions.push(TreeAction::ViewDoseReferences {
+                                                        pi,
+                                                        si,
+                                                        ri,
+                                                        ii,
+                                                    });
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if crate::backend::is_rtdose(&series.modality) {
+                                                if ui.button("View Dose").clicked() {
+                                                    actions.push(TreeAction::ViewDose {
                                                         pi,
                                                         si,
                                                         ri,

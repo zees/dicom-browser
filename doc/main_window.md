@@ -129,7 +129,7 @@ The right panel hosts one or more viewer tabs. Tabs are added as instances or se
 | Tab | Opened by |
 |---|---|
 | **Attribute Viewer** | Double-clicking an instance; *View DICOM attributes* context menu |
-| **MPR Viewer** | *View Series* context menu; loading an RT dose/structure set |
+| **MPR Viewer** | *View Series* on an image series (or the modality's own view entry — *View Segmentation*, *View RT Structure Set*, *View Dose*, …); loading an RT dose/structure set |
 | **Structured Report** | Double-clicking an SR instance ([details](viewers.md#structured-report-viewer)) |
 | **Dose Reference** | *View Dose References* on an RT Plan ([details](viewers.md#dose-reference-viewer)) |
 | **Diff Viewer** | *Compare with Diff File A* / *Diff against open file* |

@@ -23,6 +23,27 @@ use super::types::{
 };
 use viewer_open::patient_info_of;
 
+/// The instance-level action that opens `viewer` for one instance of a series.
+/// `None` for the whole-series viewers, which are not addressed per instance.
+fn per_instance_view_action(
+    viewer: crate::backend::SeriesViewer,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    ii: usize,
+) -> Option<TreeAction> {
+    use crate::backend::SeriesViewer;
+    match viewer {
+        SeriesViewer::ImageStack | SeriesViewer::Segmentation => None,
+        SeriesViewer::StructureSet => Some(TreeAction::ViewRtStructureSet(pi, si, ri, ii)),
+        SeriesViewer::Dose => Some(TreeAction::ViewDose { pi, si, ri, ii }),
+        SeriesViewer::Registration => Some(TreeAction::ViewRegistration(pi, si, ri, ii)),
+        SeriesViewer::KeyObject => Some(TreeAction::ViewKeyObjectSelection { pi, si, ri, ii }),
+        // An RT Plan has two viewers; the MLC one is the primary.
+        SeriesViewer::RtPlan => Some(TreeAction::ViewMlcLeaves { pi, si, ri, ii }),
+    }
+}
+
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
     pub(super) fn handle_tree_actions(&mut self, actions: Vec<TreeAction>, ui: &mut egui::Ui) {
@@ -60,25 +81,62 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    // A Segmentation series is not a plain image stack — decoding
-                    // its frames as images yields garbage. Route it to the SEG
-                    // viewer, which reconstructs the segments and opens the
-                    // underlying image set.
-                    if crate::backend::is_segmentation(
-                        &self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-                            .modality,
-                    ) {
-                        let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies
-                            [si]
-                            .study_instance_uid
-                            .clone();
-                        let series_uid = self.browser_tabs[self.active_browser].patients[pi]
-                            .studies[si]
-                            .series[ri]
-                            .series_instance_uid
-                            .clone();
-                        self.open_seg_viewer(ui, pi, study_uid, series_uid);
-                        continue;
+                    // Only an image stack can be decoded frame-by-frame into an
+                    // MPR volume. Every other modality either has its own viewer
+                    // (route to it) or none at all (say so instead of opening a
+                    // tab that never finishes loading). The tree menu already
+                    // offers the right entry — this is the guard for every other
+                    // caller of the generic "open this series" action.
+                    let series_modality = self.browser_tabs[self.active_browser].patients[pi]
+                        .studies[si]
+                        .series[ri]
+                        .modality
+                        .clone();
+                    match crate::backend::series_viewer(&series_modality) {
+                        Some(crate::backend::SeriesViewer::ImageStack) => {}
+                        Some(crate::backend::SeriesViewer::Segmentation) => {
+                            // A Segmentation series is not a plain image stack —
+                            // decoding its frames as images yields garbage. The
+                            // SEG viewer reconstructs the segments and opens the
+                            // underlying image set.
+                            let study_uid = self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .study_instance_uid
+                                .clone();
+                            let series_uid = self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .series[ri]
+                                .series_instance_uid
+                                .clone();
+                            self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                            continue;
+                        }
+                        Some(viewer) => {
+                            // Per-instance viewer: usable without a pick only
+                            // when the series holds exactly one instance.
+                            let single = (self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .series[ri]
+                                .instances
+                                .len()
+                                == 1)
+                                .then(|| per_instance_view_action(viewer, pi, si, ri, 0))
+                                .flatten();
+                            match single {
+                                Some(follow_up) => self.handle_tree_actions(vec![follow_up], ui),
+                                None => {
+                                    self.status = format!(
+                                        "{series_modality} has no series-level viewer — pick an instance in the series context menu"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        None => {
+                            self.status =
+                                format!("{series_modality} series cannot be viewed as an image");
+                            continue;
+                        }
                     }
                     let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                     let series = &study.series[ri];
@@ -424,6 +482,64 @@ impl DicomBrowserApp {
                         series.series_instance_uid.clone(),
                     );
                     self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                }
+                TreeAction::ViewDose { pi, si, ri, ii } => {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    // A dose opened straight from the tree has no bundle context:
+                    // no plan, no structure set, no CT. It becomes the primary
+                    // volume of its own tab (the dose-only bundle mode).
+                    let dose = RtDoseInfo {
+                        sop_uid: instance.sop_instance_uid.clone(),
+                        study_uid: study.study_instance_uid.clone(),
+                        series_uid: series.series_instance_uid.clone(),
+                        sop_class_uid: instance.sop_class_uid.clone(),
+                        dose_comment: String::new(),
+                        dose_type: String::new(),
+                        dose_summation_type: String::new(),
+                        referenced_plan_uid: None,
+                        referenced_rtstruct_uid: None,
+                        referenced_beam_number: None,
+                        frame_of_reference_uid: String::new(),
+                        extent_mm: None,
+                    };
+                    let loaded_instance = LoadedInstanceRef {
+                        label: "RTDOSE".to_owned(),
+                        modality: "RTDOSE".to_owned(),
+                        study_uid: dose.study_uid.clone(),
+                        series_uid: dose.series_uid.clone(),
+                        sop_uid: dose.sop_uid.clone(),
+                        sop_class_uid: dose.sop_class_uid.clone(),
+                    };
+                    let tab_idx = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
+                    self.set_loaded_instances(tab_idx, vec![loaded_instance]);
+
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
+                    std::thread::spawn(move || {
+                        load_dose_selection(
+                            backend,
+                            vec![(0, dose)],
+                            std::collections::HashMap::new(),
+                            /* as_primary */ true,
+                            tab_idx,
+                            tx,
+                            ctx,
+                        );
+                    });
+                    self.status = "Loading RT dose…".to_owned();
                 }
                 TreeAction::ViewKeyObjectSelection { pi, si, ri, ii } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {

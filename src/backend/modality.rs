@@ -95,6 +95,67 @@ pub fn is_image_modality(modality: &str) -> bool {
     )
 }
 
+/// What "view this series" means for a given modality — see [`series_viewer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesViewer {
+    /// Decode the instances as an image stack into an MPR volume.
+    ImageStack,
+    /// SEG: reconstruct all segments of the series over their source images.
+    Segmentation,
+    /// RTSTRUCT: contours over the referenced image set (one instance).
+    StructureSet,
+    /// RTDOSE: the dose grid as the primary volume (one instance).
+    Dose,
+    /// REG: the registration-transformed secondary volume (one instance).
+    Registration,
+    /// KO: composite of the referenced content (one instance).
+    KeyObject,
+    /// RTPLAN: MLC leaves and dose references (one instance, two entries).
+    RtPlan,
+}
+
+/// The viewer a series of this modality opens, or `None` when there is no
+/// series-level viewer for it (SR, PR, …) and the context menu should not offer
+/// one.
+///
+/// Unrecognised and empty modality strings fail *open* (`ImageStack`): the
+/// modality vocabulary is open-ended and some backends omit Modality (0008,0060)
+/// entirely, and hiding the only route to the data is worse than a viewer that
+/// reports "no image data". The non-viewable set is therefore an explicit list.
+pub fn series_viewer(modality: &str) -> Option<SeriesViewer> {
+    // RTIMAGE is an image SOP class, it is only kept out of `is_image_modality`
+    // because that predicate also drives ImagePositionPatient-based sorting.
+    if is_image_modality(modality) || is_rtimage(modality) {
+        return Some(SeriesViewer::ImageStack);
+    }
+    if is_segmentation(modality) {
+        return Some(SeriesViewer::Segmentation);
+    }
+    if is_rtstruct(modality) {
+        return Some(SeriesViewer::StructureSet);
+    }
+    if is_rtdose(modality) {
+        return Some(SeriesViewer::Dose);
+    }
+    if is_spatial_reg(modality) {
+        return Some(SeriesViewer::Registration);
+    }
+    if is_kos(modality) {
+        return Some(SeriesViewer::KeyObject);
+    }
+    if is_rtplan(modality) {
+        return Some(SeriesViewer::RtPlan);
+    }
+    match modality.to_uppercase().as_str() {
+        // Known, and known to have no spatial viewer. "RT" is the retired
+        // radiotherapy modality; vendors still put it on raw-data and
+        // parametric-map objects, which are not image stacks.
+        "SR" | "PR" | "KEY" | "AU" | "DOC" | "FID" | "PLAN" | "RESP" | "HD" | "ECG" | "EPS"
+        | "HC" | "LS" | "SMR" | "STAIN" | "TG" | "RT" | "RTRECORD" | "RWV" => None,
+        _ => Some(SeriesViewer::ImageStack),
+    }
+}
+
 /// The parameter an imaging series' instances are ordered (and labelled) by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceSort {
@@ -173,5 +234,42 @@ pub fn sort_instances(instances: &mut [Instance], modality: &str) {
         InstanceSort::SopInstanceUid => {
             instances.sort_by(|a, b| a.sop_instance_uid.cmp(&b.sop_instance_uid))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_modalities_view_as_stack() {
+        for m in ["CT", "MR", "pt", "US", "DX", "SC", "RTIMAGE", "rtimage"] {
+            assert_eq!(series_viewer(m), Some(SeriesViewer::ImageStack), "{m}");
+        }
+    }
+
+    #[test]
+    fn rt_and_derived_objects_map_to_their_viewers() {
+        assert_eq!(series_viewer("SEG"), Some(SeriesViewer::Segmentation));
+        assert_eq!(series_viewer("RTSTRUCT"), Some(SeriesViewer::StructureSet));
+        assert_eq!(series_viewer("RTDOSE"), Some(SeriesViewer::Dose));
+        assert_eq!(series_viewer("REG"), Some(SeriesViewer::Registration));
+        assert_eq!(series_viewer("KO"), Some(SeriesViewer::KeyObject));
+        assert_eq!(series_viewer("RTPLAN"), Some(SeriesViewer::RtPlan));
+        // Case-insensitive, like every other predicate in this module.
+        assert_eq!(series_viewer("rtplan"), Some(SeriesViewer::RtPlan));
+    }
+
+    #[test]
+    fn non_viewable_modalities_have_no_viewer() {
+        for m in ["SR", "sr", "PR", "AU", "DOC", "ECG", "RT", "RTRECORD"] {
+            assert_eq!(series_viewer(m), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_empty_modalities_fail_open() {
+        assert_eq!(series_viewer(""), Some(SeriesViewer::ImageStack));
+        assert_eq!(series_viewer("XYZZY"), Some(SeriesViewer::ImageStack));
     }
 }

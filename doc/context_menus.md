@@ -36,9 +36,27 @@ Right-click a **📋 Study** row.
 
 Right-click a **🗂 Series** row.
 
+The first entry depends on the series' modality: a series is only offered the
+viewer that can actually show it, and a series with no viewer (SR, PR, …) gets no
+view entry at all.
+
+| Entry | When shown | Action |
+|---|---|---|
+| **View Series** | Image modalities (CT, MR, PT, US, DX, RTIMAGE, …) and series whose modality the server did not report | Opens the MPR viewer in the Viewer panel and loads all instances in this series as a 3-D volume. |
+| **View Segmentation** | SEG | Opens the MPR viewer with all segments of the series over their source images. |
+| **View RT Structure Set** | RTSTRUCT | Opens the MPR viewer with the contour structures over the referenced image set. |
+| **View Dose** | RTDOSE | Opens the MPR viewer with the dose grid as the primary volume (no CT background — for that, open the dose from its [RT bundle](viewers.md)). |
+| **View Registration** | REG | Opens the MPR viewer and overlays the registration-transformed secondary volume. |
+| **View** | KO | Composites the objects referenced by the Key Object Selection into one MPR tab. |
+| **View MLC Leaves**, **View Dose References** | RTPLAN | Open the [MLC viewer](viewers.md#mlc-viewer) / [Dose Reference viewer](viewers.md#dose-reference-viewer) for the plan. |
+
+The modality-specific entries above address a *single* instance. When the series
+holds several, the entry becomes a submenu listing them; while the series has not
+been expanded yet its instances are unknown and the entry is greyed out — expand
+the series once and it becomes available.
+
 | Entry | Action |
 |---|---|
-| **View Series** | Opens the MPR viewer in the Viewer panel and loads all instances in this series as a 3-D volume. |
 | **Search…** | Opens the Search panel scoped to this series. |
 | **Trans-Move…** | Opens the Send / Trans-Move dialog scoped to this series. |
 | **Create DicomLocator** | Generates a shareable `dicom://` URI encoding the Series Instance UID and copies it to the clipboard. |
@@ -59,6 +77,7 @@ These entries appear only when the instance belongs to the corresponding SOP cla
 |---|---|---|
 | **View Registration** | Spatial Registration Storage (1.2.840.10008.5.1.4.1.1.66.1) | Opens the MPR viewer and overlays the registration-transformed secondary volume on the primary CT. |
 | **View RT Structure Set** | RT Structure Set Storage | Opens the MPR viewer and renders the RT contour structures as colour overlays. |
+| **View Dose** | RT Dose Storage | Opens the MPR viewer with this dose grid as the primary volume. |
 | **View MLC Leaves** | RT Plan Storage | Opens the [MLC viewer](viewers.md#mlc-viewer) tab for the treatment plan associated with this instance. |
 | **View Dose References** | RT Plan Storage | Opens the [Dose Reference viewer](viewers.md#dose-reference-viewer) listing the plan's dose reference points/prescriptions and per-beam dose contributions. |
 | **View DICOM attributes** | Structured Report Storage (SR) | Opens the attribute viewer for this instance, showing the raw DICOM tree rather than the SR-specific rendering. |
