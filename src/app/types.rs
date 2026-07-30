@@ -200,9 +200,11 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         plan: RtPlan,
     },
-    /// Parsed RT Plan for the standalone MLC viewer dialog (no tab needed).
-    RtPlanForMlcDialog {
-        plan: RtPlan,
+    /// Parsed RT Plan for the in-pane MLC Viewer tab. `None` when the plan could
+    /// not be fetched or parsed — the tab reports that rather than spinning.
+    RtPlanForMlcTab {
+        tab_idx: usize,
+        plan: Option<RtPlan>,
     },
     /// Parsed dose-reference overview ready for the in-pane DoseReference Viewer tab.
     DoseRefOverviewReady {
@@ -464,6 +466,13 @@ pub(super) enum TabContent {
         viewer: Box<DoseRefViewer>,
         loading: bool,
     },
+    /// MLC leaf/aperture inspector for an RT Plan.
+    MlcLeaves {
+        /// SOP Instance UID of the RT Plan – used for deduplication.
+        sop_uid: String,
+        viewer: Box<crate::ui::mlc_view::MlcView>,
+        loading: bool,
+    },
     /// FHIR subscription notifications tree. Singleton — reads its data from the
     /// app's shared `FhirState`, so it holds only view state.
     FhirNotifications {
@@ -482,6 +491,12 @@ pub(super) enum TabContent {
 pub(super) struct ViewerTab {
     /// Short display label shown on the tab strip.
     pub label: String,
+    /// First line of the tab's tooltip: whatever identifying information didn't
+    /// fit into `label` (dates, descriptions, …). `None` while the object is
+    /// still loading or when it carries nothing extra; the SOP Instance UID
+    /// follows on the next line either way. Filled in from
+    /// `crate::app::instance_title` once the object has been parsed.
+    pub detail: Option<String>,
     pub content: TabContent,
 }
 

@@ -7,6 +7,7 @@ use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject, open_file};
 
 use crate::backend::DicomBackend;
+use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, RtControlPoint,
     RtMlcDefinition, RtPlan, RtPlanBeam,
@@ -14,8 +15,11 @@ use crate::model::{
 
 use super::types::TaskResult;
 
+const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
 const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
+const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
+const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
 const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
@@ -104,50 +108,41 @@ pub(super) fn load_rtplan_into_mpr(
     ctx.request_repaint();
 }
 
-pub(super) fn load_rtplan_for_mlc_dialog(
+/// Load an RT Plan and parse it for the in-pane MLC Viewer tab. Always emits a
+/// result — `None` on failure — so the tab's loading spinner is cleared.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_rtplan_for_mlc_tab(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
+    tab_idx: usize,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
-    else {
-        ctx.request_repaint();
-        return;
-    };
+    let plan = backend
+        .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+        .ok()
+        .and_then(|obj| parse_rtplan(&obj));
 
-    let Some(plan) = parse_rtplan(&obj) else {
-        ctx.request_repaint();
-        return;
-    };
-
-    let _ = tx.send(TaskResult::RtPlanForMlcDialog { plan });
+    let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
     ctx.request_repaint();
 }
 
-/// Open a local RT Plan file directly (no backend) and parse it for the
-/// standalone MLC viewer dialog. Used when the plan was loaded from disk (e.g.
-/// double-clicked / passed on the command line) and is therefore not available
-/// through any active backend.
-pub(super) fn load_rtplan_for_mlc_dialog_from_path(
+/// Open a local RT Plan file directly (no backend) and parse it for the MLC
+/// Viewer tab. Used when the plan was loaded from disk (e.g. double-clicked /
+/// passed on the command line) and is therefore not available through any
+/// active backend.
+pub(super) fn load_rtplan_for_mlc_tab_from_path(
     path: PathBuf,
+    tab_idx: usize,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let Ok(obj) = open_file(&path) else {
-        ctx.request_repaint();
-        return;
-    };
+    let plan = open_file(&path).ok().and_then(|obj| parse_rtplan(&obj));
 
-    let Some(plan) = parse_rtplan(&obj) else {
-        ctx.request_repaint();
-        return;
-    };
-
-    let _ = tx.send(TaskResult::RtPlanForMlcDialog { plan });
+    let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
     ctx.request_repaint();
 }
 
@@ -171,6 +166,7 @@ pub(super) fn load_dose_ref_overview(
         .and_then(|obj| parse_dose_reference_overview(&obj))
         .unwrap_or_else(|| DoseReferenceOverview {
             plan_label: "RT Plan".to_owned(),
+            plan_datetime: String::new(),
             references: Vec::new(),
         });
 
@@ -193,6 +189,7 @@ pub(super) fn load_dose_ref_overview_from_path(
         .and_then(|obj| parse_dose_reference_overview(&obj))
         .unwrap_or_else(|| DoseReferenceOverview {
             plan_label: "RT Plan".to_owned(),
+            plan_datetime: String::new(),
             references: Vec::new(),
         });
 
@@ -411,6 +408,10 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
 
     Some(DoseReferenceOverview {
         plan_label,
+        plan_datetime: format_dicom_datetime(
+            &prim_str(obj, TAG_RT_PLAN_DATE),
+            &prim_str(obj, TAG_RT_PLAN_TIME),
+        ),
         references,
     })
 }
@@ -462,7 +463,15 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let mut beams: Vec<RtPlanBeam> = beam_seq.items().iter().filter_map(parse_beam).collect();
     attach_fraction_group_data(obj, &mut beams);
 
-    Some(RtPlan { label, beams })
+    Some(RtPlan {
+        label,
+        sop_instance_uid: prim_str(obj, TAG_SOP_INSTANCE_UID),
+        datetime: format_dicom_datetime(
+            &prim_str(obj, TAG_RT_PLAN_DATE),
+            &prim_str(obj, TAG_RT_PLAN_TIME),
+        ),
+        beams,
+    })
 }
 
 fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
@@ -589,7 +598,9 @@ fn max_dose_ref_coeff(cp: &InMemDicomObject) -> Option<f32> {
     seq.items()
         .iter()
         .filter_map(|it| item_f32(it, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT))
-        .fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.max(v))))
+        .fold(None, |acc: Option<f32>, v| {
+            Some(acc.map_or(v, |a| a.max(v)))
+        })
 }
 
 /// Copies BeamMeterset / BeamDose / NumberOfFractionsPlanned from the fraction

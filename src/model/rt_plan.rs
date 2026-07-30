@@ -1,6 +1,12 @@
 #[derive(Debug, Clone)]
 pub struct RtPlan {
     pub label: String,
+    /// SOP Instance UID (0008,0018) of the plan object. Empty when the plan was
+    /// parsed from an object that carries none.
+    pub sop_instance_uid: String,
+    /// RT Plan Date/Time (300A,0006 / 300A,0007), already formatted for display
+    /// (`YYYY-MM-DD HH:MM:SS`). Empty when the plan carries neither.
+    pub datetime: String,
     pub beams: Vec<RtPlanBeam>,
 }
 
@@ -138,18 +144,20 @@ impl RtPlanBeam {
                 })
         };
 
-        let resolved = from_weights.or_else(from_coeff).and_then(|(w, denom, src)| {
-            // A flat series carries no information — treat it as missing rather
-            // than dividing by (near) zero and producing an all-zero fluence.
-            if denom <= 1e-6 {
-                return None;
-            }
-            let per_segment: Vec<f32> = w
-                .windows(2)
-                .map(|p| ((p[1] - p[0]) / denom).max(0.0))
-                .collect();
-            (per_segment.iter().sum::<f32>() > 1e-6).then_some((per_segment, src))
-        });
+        let resolved = from_weights
+            .or_else(from_coeff)
+            .and_then(|(w, denom, src)| {
+                // A flat series carries no information — treat it as missing rather
+                // than dividing by (near) zero and producing an all-zero fluence.
+                if denom <= 1e-6 {
+                    return None;
+                }
+                let per_segment: Vec<f32> = w
+                    .windows(2)
+                    .map(|p| ((p[1] - p[0]) / denom).max(0.0))
+                    .collect();
+                (per_segment.iter().sum::<f32>() > 1e-6).then_some((per_segment, src))
+            });
 
         let (mut per_segment, source) = resolved.unwrap_or_else(|| {
             log::warn!(
@@ -158,10 +166,7 @@ impl RtPlanBeam {
                 self.name,
                 n_seg
             );
-            (
-                vec![1.0 / n_seg as f32; n_seg],
-                MetersetSource::Uniform,
-            )
+            (vec![1.0 / n_seg as f32; n_seg], MetersetSource::Uniform)
         });
 
         let unit = match self.beam_meterset.filter(|m| *m > 0.0) {

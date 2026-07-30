@@ -39,17 +39,25 @@ Opened from **View Dose References** — available on an **RT Plan** instance's 
   - Prescription information (target prescription / minimum / maximum dose, delivery maximum, calculated dose) where available.
   - A breakdown of **per-beam dose contributions** — beam number and name, fraction group, number of fractions, beam dose per fraction, and total dose — so you can see how each beam contributes to the reference dose.
 
+The tab carries the plan's identity: its label names the tab, and hovering it shows the plan date/time and the SOP Instance UID.
+
 ---
 
 ## MLC Viewer
 
-Opened from **View MLC Leaves** — available on an **RT Plan** instance's context menu, or from the tab menu of an open RT Plan. Unlike the in-viewer [MLC pane](mpr_viewer.md#mlc-pane), this is a dedicated, standalone window for inspecting multi-leaf-collimator apertures in detail.
+Opened from **View MLC Leaves** — available on an **RT Plan** instance's context menu, or from the tab menu of an open RT Plan. It opens as a viewer tab; a plan already open is focused rather than opened twice. Unlike the in-viewer [MLC pane](mpr_viewer.md#mlc-pane), this is a dedicated view for inspecting multi-leaf-collimator apertures in detail.
 
-**Layout (three panes):**
+**Layout (two panes):**
 
-- **Left** — a beam overview table; click a beam to select it.
-- **Centre** — the selected control point's header details and an MLC aperture canvas (jaws + leaf pairs).
-- **Right** — leaf-position tables for Bank A and Bank B, above the jaw-position table.
+- **Left** — the selected control point's header details and an MLC aperture canvas (jaws + leaf pairs).
+- **Right**, top to bottom:
+  - a beam overview table (number, name, technique, gantry start/stop); click a beam to select it;
+  - leaf-position tables for Bank A and Bank B;
+  - the jaw-position table.
+
+  The boundary between the beam table and the leaf table is a **draggable splitter** — pull it down for a long beam list, up for more leaf rows.
+
+The tab carries the plan's identity: its label names the tab, and hovering it shows the plan date/time and the SOP Instance UID.
 
 **Controls:** select the beam and step through its control points; a zoom control enlarges the aperture, and a collimator-rotation option applies the collimator angle to the drawing.
 

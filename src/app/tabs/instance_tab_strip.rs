@@ -455,12 +455,23 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::CreateZip { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
+        TabContent::MlcLeaves { loading, .. } => *loading,
         TabContent::FhirNotifications { .. } => false,
         TabContent::FhirResource { loading, .. } => *loading,
     }
 }
 
+/// The tab's tooltip: the identifying detail line (if the object carried one)
+/// above the SOP Instance UID / file name.
 fn tab_hover_text(tab: &ViewerTab) -> String {
+    let base = tab_hover_base(tab);
+    match tab.detail.as_deref().map(str::trim) {
+        Some(detail) if !detail.is_empty() => format!("{detail}\n{base}"),
+        _ => base,
+    }
+}
+
+fn tab_hover_base(tab: &ViewerTab) -> String {
     match &tab.content {
         // Instances opened from the tree (`ViewInstanceAttributes`) carry an empty
         // `path` — the object is fetched through the backend rather than a known
@@ -483,6 +494,7 @@ fn tab_hover_text(tab: &ViewerTab) -> String {
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
+        TabContent::MlcLeaves { sop_uid, .. } => sop_uid.clone(),
         TabContent::FhirNotifications { .. } => "FHIR notifications".to_owned(),
         TabContent::FhirResource { study_uid, .. } => study_uid.clone(),
     }

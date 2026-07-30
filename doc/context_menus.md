@@ -59,7 +59,7 @@ These entries appear only when the instance belongs to the corresponding SOP cla
 |---|---|---|
 | **View Registration** | Spatial Registration Storage (1.2.840.10008.5.1.4.1.1.66.1) | Opens the MPR viewer and overlays the registration-transformed secondary volume on the primary CT. |
 | **View RT Structure Set** | RT Structure Set Storage | Opens the MPR viewer and renders the RT contour structures as colour overlays. |
-| **View MLC Leaves** | RT Plan Storage | Opens the [MLC viewer](viewers.md#mlc-viewer) window for the treatment plan associated with this instance. |
+| **View MLC Leaves** | RT Plan Storage | Opens the [MLC viewer](viewers.md#mlc-viewer) tab for the treatment plan associated with this instance. |
 | **View Dose References** | RT Plan Storage | Opens the [Dose Reference viewer](viewers.md#dose-reference-viewer) listing the plan's dose reference points/prescriptions and per-beam dose contributions. |
 | **View DICOM attributes** | Structured Report Storage (SR) | Opens the attribute viewer for this instance, showing the raw DICOM tree rather than the SR-specific rendering. |
 

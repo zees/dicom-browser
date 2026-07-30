@@ -49,6 +49,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "RTSTRUCT".to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
                 viewer: Box::new(viewer),
@@ -113,6 +114,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "SEG".to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
                 viewer: Box::new(viewer),
@@ -170,6 +172,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "KOS".to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
                 viewer: Box::new(viewer),
@@ -233,6 +236,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "RTDOSE".to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: tab_series_uid,
                 viewer: Box::new(viewer),
@@ -246,6 +250,61 @@ impl DicomBrowserApp {
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
+
+        tab_idx
+    }
+
+    /// Open (or focus) an in-pane MLC Viewer tab for an RT Plan and spawn the
+    /// background parse. Returns the tab index.
+    ///
+    /// The backend is passed in rather than taken from the active browser tab:
+    /// a plan opened from an instance tab fetches from the backend that tab was
+    /// opened on, which need not be the one in front now.
+    pub(in crate::app) fn open_mlc_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        backend: Arc<dyn crate::backend::DicomBackend>,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            label: "MLC".to_owned(),
+            detail: None,
+            content: TabContent::MlcLeaves {
+                sop_uid: sop_uid.clone(),
+                viewer: Box::new(crate::ui::mlc_view::MlcView::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            super::super::rtplan_worker::load_rtplan_for_mlc_tab(
+                backend,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+                tab_idx,
+                tx,
+                ctx,
+            );
+        });
 
         tab_idx
     }
@@ -272,6 +331,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "Dose Ref".to_owned(),
+            detail: None,
             content: TabContent::DoseReference {
                 sop_uid: sop_uid.clone(),
                 viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
@@ -337,7 +397,11 @@ impl DicomBrowserApp {
         });
     }
 
-    pub(super) fn set_loaded_instances(&mut self, tab_idx: usize, instances: Vec<LoadedInstanceRef>) {
+    pub(super) fn set_loaded_instances(
+        &mut self,
+        tab_idx: usize,
+        instances: Vec<LoadedInstanceRef>,
+    ) {
         if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {

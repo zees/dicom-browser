@@ -152,7 +152,7 @@ A beam's-eye-view (BEV) at the beam isocenter plane:
 
 **Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, plus a read-out of the current **CP** (control point), **Gantry**, **Collimator**, **Table** angles, and **Zoom**.
 
-> For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the standalone [MLC viewer](viewers.md#mlc-viewer) (**View MLC Leaves**).
+> For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the [MLC viewer](viewers.md#mlc-viewer) tab (**View MLC Leaves**).
 
 ### DVH Pane
 

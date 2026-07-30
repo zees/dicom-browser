@@ -16,18 +16,22 @@ const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
 /// point (amber 240/180/50 at ~27% alpha, premultiplied so it can be `const`).
 const CHANGED_BG: Color32 = Color32::from_rgba_premultiplied(66, 49, 14, 70);
 
-// ── Dialog state ─────────────────────────────────────────────────────────────
+// ── Viewer state ─────────────────────────────────────────────────────────────
 
-pub struct MlcViewerDialog {
-    pub plan: RtPlan,
+pub struct MlcView {
+    /// `None` until the worker delivers the parsed plan, and permanently so when
+    /// the plan could not be fetched or parsed.
+    pub plan: Option<RtPlan>,
     pub selected_beam: usize,
     pub selected_cp: usize,
     pub zoom: f32,
     /// When true the aperture is rotated by the planned collimator angle; when
     /// false it is drawn upright (0°), ignoring the rotation.
     pub apply_collimator: bool,
-    pub open: bool,
     pub fluence: mlc_fluence::FluenceSettings,
+    /// Share of the side column's flexible height given to the beam table; the
+    /// leaf table takes the rest. Dragged by the splitter between the two.
+    beam_split: f32,
     /// Recomputed lazily by `mlc_fluence::ensure`; `None` until the fluence layer
     /// is switched on, or when the beam has no usable MLC.
     fluence_cache: Option<mlc_fluence::FluenceCache>,
@@ -37,55 +41,60 @@ pub struct MlcViewerDialog {
     meterset: Option<(usize, SegmentMeterset)>,
 }
 
-impl MlcViewerDialog {
-    pub fn new(plan: RtPlan) -> Self {
+impl Default for MlcView {
+    fn default() -> Self {
         Self {
-            plan,
+            plan: None,
             selected_beam: 0,
             selected_cp: 0,
             zoom: 1.0,
             apply_collimator: true,
-            open: true,
             fluence: mlc_fluence::FluenceSettings::default(),
+            beam_split: 0.35,
             fluence_cache: None,
             meterset: None,
         }
     }
+}
 
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
-        let title = self.plan.label.clone();
-        let mut open = self.open;
-        egui::Window::new(title)
-            .id(egui::Id::new("mlc_viewer_dialog"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([1080.0, 640.0])
-            .show(ctx, |ui| {
-                draw_mlc_view(ui, self);
-            });
-        // A sibling window rather than inline controls, so the viewer's centre pane
-        // cannot be widened by them. It never outlives the viewer it belongs to.
-        mlc_fluence::options_window(ctx, &mut self.fluence);
-        self.open = open;
-        if !self.open {
-            self.fluence.options_open = false;
-        }
+impl MlcView {
+    /// Attach the parsed plan once its worker reports back.
+    pub fn set_plan(&mut self, plan: RtPlan) {
+        self.plan = Some(plan);
+        self.selected_beam = 0;
+        self.selected_cp = 0;
+        self.fluence_cache = None;
+        self.meterset = None;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        draw_mlc_view(ui, self);
+        // A sibling window rather than inline controls, so the viewer's centre
+        // pane cannot be widened by them. Only the active tab draws, so two open
+        // MLC tabs never contend for it.
+        mlc_fluence::options_window(ui.ctx(), &mut self.fluence);
     }
 }
 
-// ── Standalone MLC view renderer ─────────────────────────────────────────────
+// ── MLC view renderer ────────────────────────────────────────────────────────
 //
-// Three-pane layout:
-//   left   — beam overview table (mirrors the RT Plan beam overview); click to
-//            select the beam whose MLC is displayed.
-//   center — control-point detail header + the MLC aperture canvas.
-//   right  — leaf-position table (Bank A / Bank B) over a jaw-position table.
+// Two-pane layout:
+//   left  — control-point detail header + the MLC aperture canvas.
+//   right — plan/beam summary, the beam overview table (click to select the beam
+//           whose MLC is displayed), the leaf-position table (Bank A / Bank B),
+//           and a jaw-position table. The beam/leaf boundary is draggable.
 
-pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    if state.plan.beams.is_empty() {
+fn draw_mlc_view(ui: &mut Ui, state: &mut MlcView) {
+    let Some(plan) = state.plan.as_ref() else {
+        ui.label(
+            RichText::new("Could not read the RT Plan.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
+    if plan.beams.is_empty() {
         ui.label(
             RichText::new("No beams in RT Plan.")
                 .small()
@@ -97,38 +106,31 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     // Keep the selection within bounds (the plan never changes once loaded, but
     // guard anyway so indexing below is always safe).
-    let beam_count = state.plan.beams.len();
+    let beam_count = plan.beams.len();
     if state.selected_beam >= beam_count {
         state.selected_beam = beam_count - 1;
     }
 
-    // Carve the available area into three fixed sub-rects and render each pane
+    // Carve the available area into two fixed sub-rects and render each pane
     // into its own child UI. We then claim exactly `outer` once. Driving the
     // layout from explicit rects (rather than `ui.separator()` between flexible
-    // children) keeps the content size pinned to the available size — otherwise
-    // the separators' spacing makes the content a few pixels wider than the
-    // window each frame, and egui's resizable window ratchets itself wider until
-    // it hits the screen edge.
+    // children) keeps the content size pinned to the available size, so nothing
+    // here can widen the pane it is drawn into.
     let outer = ui.available_rect_before_wrap();
     if outer.width() < 40.0 || outer.height() < 40.0 {
         return;
     }
 
-    // Side panes take a share of the width (capped at a comfortable maximum);
-    // the centre absorbs the remainder. Because the three widths plus the two
-    // gaps sum to exactly `outer.width()`, the sub-rects always fit inside
-    // `outer` and the window can never overflow itself.
+    // The side column takes a share of the width (capped at a comfortable
+    // maximum); the centre absorbs the remainder. Because the two widths plus
+    // the gap sum to exactly `outer.width()`, the sub-rects always fit inside
+    // `outer`.
     let gap = 8.0;
-    let usable = outer.width() - 2.0 * gap;
-    let left_w = (usable * 0.36).min(400.0);
-    let right_w = (usable * 0.20).min(210.0);
-    let center_w = usable - left_w - right_w;
+    let usable = outer.width() - gap;
+    let right_w = (usable * 0.32).clamp(180.0, 330.0).min(usable * 0.6);
+    let center_w = usable - right_w;
 
-    let left_rect = Rect::from_min_size(outer.min, Vec2::new(left_w, outer.height()));
-    let center_rect = Rect::from_min_size(
-        Pos2::new(left_rect.max.x + gap, outer.min.y),
-        Vec2::new(center_w, outer.height()),
-    );
+    let center_rect = Rect::from_min_size(outer.min, Vec2::new(center_w, outer.height()));
     let right_rect = Rect::from_min_size(
         Pos2::new(center_rect.max.x + gap, outer.min.y),
         Vec2::new(right_w, outer.height()),
@@ -136,19 +138,10 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     let td = egui::Layout::top_down(egui::Align::Min);
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(left_rect).layout(td),
-        |ui| draw_beam_table(ui, state),
-    );
-    // Thin divider lines between panes (drawn, not laid out, so they cost no width).
-    ui.painter().vline(
-        left_rect.max.x + gap * 0.5,
-        outer.y_range(),
-        Stroke::new(1.0, TAB_STROKE),
-    );
-    ui.scope_builder(
         egui::UiBuilder::new().max_rect(center_rect).layout(td),
         |ui| draw_center(ui, state),
     );
+    // Thin divider line between the panes (drawn, not laid out, so it costs no width).
     ui.painter().vline(
         center_rect.max.x + gap * 0.5,
         outer.y_range(),
@@ -156,7 +149,7 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
     );
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(right_rect).layout(td),
-        |ui| draw_side_tables(ui, state),
+        |ui| draw_side_column(ui, state),
     );
 
     // Pin the consumed size to exactly the available area.
@@ -195,22 +188,25 @@ fn max_leaf_travel(beam: &RtPlanBeam) -> f32 {
         .fold(0.0_f32, |m, &v| m.max(v.abs()))
 }
 
-// ── Left pane: beam overview table ───────────────────────────────────────────
+// ── Side column: plan summary, beam table, leaf table, jaws ──────────────────
 
-fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    let beam_count = state.plan.beams.len();
-    ui.label(
-        RichText::new(format!(
-            "{} — {} beam{}",
-            state.plan.label,
-            beam_count,
-            if beam_count == 1 { "" } else { "s" }
-        ))
-        .small()
-        .color(TEXT_SECONDARY),
-    );
-    ui.add_space(2.0);
+/// A trimmed value, or an em dash when there is nothing to show.
+fn dash_or(value: &str) -> String {
+    let v = value.trim();
+    if v.is_empty() {
+        "—".to_owned()
+    } else {
+        v.to_owned()
+    }
+}
 
+/// Beam overview table (mirrors the RT Plan beam overview); click to select the
+/// beam whose MLC is displayed. Machine and delivery type are in the detail
+/// header above the canvas — there is no room for them here.
+fn draw_beam_table(ui: &mut Ui, state: &mut MlcView) {
+    let Some(plan) = state.plan.as_ref() else {
+        return;
+    };
     let selected = state.selected_beam;
     let mut clicked: Option<usize> = None;
 
@@ -225,26 +221,17 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .sense(Sense::click())
                 .vscroll(false)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(28.0).at_least(24.0)) // #
-                .column(Column::initial(90.0).at_least(50.0)) // Name
-                .column(Column::initial(80.0).at_least(50.0)) // Delivery
-                .column(Column::initial(80.0).at_least(50.0)) // Machine
-                .column(Column::initial(55.0).at_least(40.0)) // Technique
-                .column(Column::initial(50.0).at_least(40.0)) // Gantry start
-                .column(Column::initial(50.0).at_least(40.0)) // Gantry stop
-                .column(Column::initial(45.0).at_least(40.0)) // PSA
+                .column(Column::initial(26.0).at_least(22.0)) // #
+                .column(Column::initial(78.0).at_least(40.0)) // Name
+                .column(Column::initial(46.0).at_least(36.0)) // Technique
+                .column(Column::initial(48.0).at_least(40.0)) // Gantry start
+                .column(Column::initial(48.0).at_least(40.0)) // Gantry stop
                 .header(22.0, |mut h| {
                     h.col(|ui| {
                         ui.strong("#");
                     });
                     h.col(|ui| {
                         ui.strong("Name");
-                    });
-                    h.col(|ui| {
-                        ui.strong("Delivery");
-                    });
-                    h.col(|ui| {
-                        ui.strong("Machine");
                     });
                     h.col(|ui| {
                         ui.strong("Tech.");
@@ -255,12 +242,9 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                     h.col(|ui| {
                         ui.strong("G-stop°");
                     });
-                    h.col(|ui| {
-                        ui.strong("PSA°");
-                    });
                 })
                 .body(|mut body| {
-                    for (i, beam) in state.plan.beams.iter().enumerate() {
+                    for (i, beam) in plan.beams.iter().enumerate() {
                         let name = beam_display_name(beam);
                         let tech = beam_technique(beam);
                         let g_start = beam
@@ -276,11 +260,6 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                         } else {
                             String::new()
                         };
-                        let psa = beam
-                            .control_points
-                            .first()
-                            .map(|c| format!("{:.1}", c.patient_support_angle_deg))
-                            .unwrap_or_default();
 
                         body.row(20.0, |mut row| {
                             row.set_selected(i == selected);
@@ -291,12 +270,6 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                                 ui.label(RichText::new(name).small());
                             });
                             row.col(|ui| {
-                                ui.label(RichText::new(&beam.treatment_delivery_type).small());
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new(&beam.treatment_machine_name).small());
-                            });
-                            row.col(|ui| {
                                 ui.label(RichText::new(tech).small());
                             });
                             row.col(|ui| {
@@ -304,9 +277,6 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                             });
                             row.col(|ui| {
                                 ui.label(RichText::new(g_stop).small());
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new(psa).small());
                             });
                             if row.response().clicked() {
                                 clicked = Some(i);
@@ -397,14 +367,16 @@ fn meterset_readout(ms: Option<&SegmentMeterset>, cp_idx: usize) -> (String, Str
     (txt, hover)
 }
 
-fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
+fn draw_center(ui: &mut Ui, state: &mut MlcView) {
     let beam_idx = state.selected_beam;
     let cp_idx = state.selected_cp;
 
     // `ensure` runs before the header so the fluence row shows this frame's
     // statistics rather than the previous frame's.
     if state.fluence.show {
-        let beam = &state.plan.beams[beam_idx];
+        let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
+            return;
+        };
         mlc_fluence::ensure(
             &mut state.fluence_cache,
             ui.ctx(),
@@ -417,7 +389,10 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
         state.fluence_cache = None;
     }
     if state.meterset.as_ref().map(|(i, _)| *i) != Some(beam_idx) {
-        state.meterset = Some((beam_idx, state.plan.beams[beam_idx].segment_meterset()));
+        let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
+            return;
+        };
+        state.meterset = Some((beam_idx, beam.segment_meterset()));
     }
 
     // Beam / control-point / fluence details, three rows in one hidden-scrollbar
@@ -432,7 +407,9 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
         let fluence = &mut state.fluence;
         let fluence_cache = state.fluence_cache.as_ref();
         let meterset = state.meterset.as_ref().map(|(_, m)| m);
-        let beam = &state.plan.beams[beam_idx];
+        let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
+            return;
+        };
         let cp_count = beam.control_points.len();
         let cp_idx = cp_idx.min(cp_count.saturating_sub(1));
         let cp = &beam.control_points[cp_idx];
@@ -459,6 +436,10 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
             format!("{:.1}°", cp.gantry_angle_deg)
         };
         let cp_txt = format!("{} / {}", cp_idx + 1, cp_count);
+        // Machine and delivery type belong to the beam, not the control point,
+        // so they sit on row 1 next to the beam they describe.
+        let machine_txt = dash_or(&beam.treatment_machine_name);
+        let delivery_txt = dash_or(&beam.treatment_delivery_type);
         let coll_real_deg = cp.collimator_angle_deg;
         let table_txt = format!("{:.1}°", cp.patient_support_angle_deg);
         let (fluence_txt, fluence_hover) = meterset_readout(meterset, cp_idx);
@@ -471,6 +452,10 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 // Row 1 — what the control-point selection does not change.
                 ui.horizontal(|ui| {
                     detail_pair(ui, "Beam", &beam_label);
+                    detail_sep(ui);
+                    detail_pair(ui, "Machine", &machine_txt);
+                    detail_sep(ui);
+                    detail_pair(ui, "Delivery", &delivery_txt);
                     detail_sep(ui);
                     // Collimator, gated by a checkbox. When disabled the angle is
                     // shown as 0° with the real planned angle in parentheses, and
@@ -513,8 +498,88 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
 // ── Right pane: leaf-position and jaw-position tables ─────────────────────────
 
-fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    let beam = &state.plan.beams[state.selected_beam];
+/// Stacks the beam table, the leaf table and the jaw table. The beam/leaf
+/// boundary is a draggable splitter; the jaw block keeps a fixed height at the
+/// bottom, since it is always exactly two rows. Plan identity is not repeated
+/// here — it is the tab's label and tooltip.
+fn draw_side_column(ui: &mut Ui, state: &mut MlcView) {
+    // Jaws are two rows plus a caption; the rest is shared by the two tables.
+    const JAWS_H: f32 = 104.0;
+    const HANDLE_H: f32 = 8.0;
+    const MIN_TABLE_H: f32 = 44.0;
+
+    let rest = ui.available_rect_before_wrap();
+    if rest.height() < 2.0 * MIN_TABLE_H {
+        return;
+    }
+    let flexible = (rest.height() - JAWS_H - HANDLE_H).max(2.0 * MIN_TABLE_H);
+    let max_beam_h = (flexible - MIN_TABLE_H).max(MIN_TABLE_H);
+    let beam_h = (flexible * state.beam_split).clamp(MIN_TABLE_H.min(max_beam_h), max_beam_h);
+    let leaf_h = (flexible - beam_h).max(0.0);
+
+    let w = rest.width();
+    let beam_rect = Rect::from_min_size(rest.min, Vec2::new(w, beam_h));
+    let handle_rect = Rect::from_min_size(
+        Pos2::new(rest.min.x, beam_rect.max.y),
+        Vec2::new(w, HANDLE_H),
+    );
+    let leaf_rect = Rect::from_min_size(
+        Pos2::new(rest.min.x, handle_rect.max.y),
+        Vec2::new(w, leaf_h),
+    );
+    let jaw_rect = Rect::from_min_size(
+        Pos2::new(rest.min.x, leaf_rect.max.y),
+        Vec2::new(w, (rest.max.y - leaf_rect.max.y).max(0.0)),
+    );
+
+    let td = egui::Layout::top_down(egui::Align::Min);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(beam_rect).layout(td),
+        |ui| draw_beam_table(ui, state),
+    );
+
+    // ── Splitter ─────────────────────────────────────────────────────────────
+    let handle = ui.interact(
+        handle_rect,
+        ui.id().with("mlc_beam_split"),
+        Sense::click_and_drag(),
+    );
+    if handle.dragged() {
+        state.beam_split = ((beam_h + handle.drag_delta().y) / flexible).clamp(0.05, 0.95);
+    }
+    let active = handle.hovered() || handle.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    ui.painter().hline(
+        rest.x_range(),
+        handle_rect.center().y,
+        Stroke::new(
+            if active { 2.0 } else { 1.0 },
+            if active { TEXT_SECONDARY } else { TAB_STROKE },
+        ),
+    );
+
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(leaf_rect).layout(td),
+        |ui| draw_leaf_table(ui, state),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(jaw_rect).layout(td), |ui| {
+        draw_jaw_table(ui, state)
+    });
+
+    // Pin the consumed size to exactly the available area.
+    ui.allocate_rect(rest, Sense::hover());
+}
+
+fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
+    let Some(beam) = state
+        .plan
+        .as_ref()
+        .and_then(|p| p.beams.get(state.selected_beam))
+    else {
+        return;
+    };
     let cp_count = beam.control_points.len();
     let cp_idx = state.selected_cp.min(cp_count.saturating_sub(1));
     let cp = &beam.control_points[cp_idx];
@@ -526,7 +591,6 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
         .and_then(|i| beam.control_points.get(i))
         .and_then(|c| c.mlc_leaf_positions_mm.as_deref());
 
-    // ── Leaf positions (Bank A / Bank B) ──────────────────────────────────────
     ui.label(
         RichText::new("Leaf positions (mm)")
             .small()
@@ -534,14 +598,10 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
     );
     ui.add_space(2.0);
 
-    let jaw_block_h = 110.0;
-    let leaf_scroll_h = (ui.available_height() - jaw_block_h).max(60.0);
-
     if let Some(p) = positions.filter(|p| p.len() >= 2) {
         let pairs = p.len() / 2;
         egui::ScrollArea::vertical()
             .id_salt("mlc_leaf_scroll")
-            .max_height(leaf_scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 TableBuilder::new(ui)
@@ -593,11 +653,23 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .color(TEXT_SECONDARY),
         );
     }
+}
 
-    ui.add_space(4.0);
+/// Jaw positions (X / Y) of the selected control point.
+fn draw_jaw_table(ui: &mut Ui, state: &MlcView) {
+    let Some(beam) = state
+        .plan
+        .as_ref()
+        .and_then(|p| p.beams.get(state.selected_beam))
+    else {
+        return;
+    };
+    let cp_idx = state
+        .selected_cp
+        .min(beam.control_points.len().saturating_sub(1));
+    let cp = &beam.control_points[cp_idx];
+
     ui.separator();
-
-    // ── Jaws (X / Y) ───────────────────────────────────────────────────────────
     ui.label(RichText::new("Jaws (mm)").small().color(TEXT_SECONDARY));
     ui.add_space(2.0);
 
@@ -689,10 +761,12 @@ fn leaf_value_cell(ui: &mut Ui, value: f32, changed: bool) {
 
 // ── MLC aperture canvas ──────────────────────────────────────────────────────
 
-fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    let rt_plan = &state.plan;
-
-    let Some(beam) = rt_plan.beams.get(state.selected_beam) else {
+fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
+    let Some(beam) = state
+        .plan
+        .as_ref()
+        .and_then(|p| p.beams.get(state.selected_beam))
+    else {
         ui.label(
             RichText::new("No beam selected.")
                 .small()

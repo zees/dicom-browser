@@ -3,6 +3,7 @@ use dicom_object::DefaultDicomObject;
 use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
+use super::super::instance_title::instance_title;
 use super::super::types::{BrowseHint, TabContent};
 
 fn patient_sort_key(value: &str) -> String {
@@ -292,20 +293,30 @@ impl DicomBrowserApp {
         match result {
             Ok(obj) => {
                 if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
-                    match &mut tab.content {
+                    // The tab was opened with the modality as a placeholder label,
+                    // since only the retrieved object carries the attributes that
+                    // actually identify it.
+                    let title = instance_title(&obj);
+                    let retitle = match &mut tab.content {
                         TabContent::Attribute {
                             viewer, loading, ..
                         } => {
                             viewer.view_object(obj);
                             *loading = false;
+                            true
                         }
                         TabContent::StructuredReport {
                             viewer, loading, ..
                         } => {
                             viewer.parse_object(&obj);
                             *loading = false;
+                            true
                         }
-                        _ => {}
+                        _ => false,
+                    };
+                    if retitle {
+                        tab.label = title.label;
+                        tab.detail = title.detail;
                     }
                 }
                 self.status = format!(

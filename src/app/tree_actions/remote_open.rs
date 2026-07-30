@@ -7,7 +7,9 @@ use crate::ui::sr_viewer::SrViewer;
 
 use super::super::DicomBrowserApp;
 use super::super::reg_worker::load_registration;
-use super::super::types::{DiffSelection, SpecializedViewAction, TabContent, TaskResult, ViewerTab};
+use super::super::types::{
+    DiffSelection, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
+};
 use super::viewer_open::patient_info_of;
 
 impl DicomBrowserApp {
@@ -107,6 +109,7 @@ impl DicomBrowserApp {
         if backend::is_structured_report(&modality) {
             self.instance_tabs.push(ViewerTab {
                 label: modality.clone(),
+                detail: None,
                 content: TabContent::StructuredReport {
                     sop_uid: sop_uid.clone(),
                     diff_source: self.make_diff_source(pi, si, ri, ii),
@@ -117,6 +120,7 @@ impl DicomBrowserApp {
         } else {
             self.instance_tabs.push(ViewerTab {
                 label: modality.clone(),
+                detail: None,
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),
@@ -188,6 +192,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: series.modality.clone(),
+            detail: None,
             content: TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
                 diff_source: self.make_diff_source(pi, si, ri, ii),
@@ -256,6 +261,7 @@ impl DicomBrowserApp {
 
         self.instance_tabs.push(ViewerTab {
             label: "REG".to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: series_uid.clone(),
                 viewer: Box::new(mpr_viewer),

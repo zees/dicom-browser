@@ -121,6 +121,7 @@ impl DicomBrowserApp {
 
                     self.instance_tabs.push(ViewerTab {
                         label: tab_label,
+                        detail: None,
                         content: TabContent::Mpr {
                             series_uid: series_uid.clone(),
                             viewer: Box::new(mpr_viewer),
@@ -352,19 +353,14 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        super::rtplan_worker::load_rtplan_for_mlc_dialog(
-                            backend,
-                            study_uid,
-                            series_uid,
-                            sop_uid,
-                            sop_class_uid,
-                            tx,
-                            ctx,
-                        );
-                    });
+                    self.open_mlc_viewer(
+                        ui.ctx(),
+                        backend,
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
+                    );
                     self.status = "Loading MLC leaves…".to_owned();
                 }
                 TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
@@ -759,6 +755,7 @@ impl DicomBrowserApp {
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
                         label: modality.clone(),
+                        detail: None,
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
@@ -828,6 +825,7 @@ impl DicomBrowserApp {
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
                         label: modality.clone(),
+                        detail: None,
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
@@ -1030,6 +1028,7 @@ impl DicomBrowserApp {
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
                         label,
+                        detail: None,
                         content: crate::app::types::TabContent::ExtractData {
                             viewer: Box::new(tab),
                         },
@@ -1050,6 +1049,7 @@ impl DicomBrowserApp {
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
                         label,
+                        detail: None,
                         content: crate::app::types::TabContent::ExtractData {
                             viewer: Box::new(tab),
                         },

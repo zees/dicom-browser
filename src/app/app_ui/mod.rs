@@ -268,13 +268,6 @@ impl eframe::App for DicomBrowserApp {
             self.show_recent_items_window(ui.ctx());
         }
 
-        if let Some(dlg) = self.mlc_viewer_dialog.as_mut() {
-            dlg.show(ui.ctx());
-            if !dlg.open {
-                self.mlc_viewer_dialog = None;
-            }
-        }
-
         self.attribute_lookup_dialog.show(ui.ctx());
         let active_fhir_addr = self.active_fhir_config().map(|c| c.address);
         if self.fhir_subscriptions_dialog.show(

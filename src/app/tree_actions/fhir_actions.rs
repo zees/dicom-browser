@@ -79,6 +79,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "FHIR".to_owned(),
+            detail: None,
             content: TabContent::FhirNotifications {
                 viewer: Box::new(
                     crate::ui::fhir_notifications_view::FhirNotificationsView::default(),
@@ -117,6 +118,7 @@ impl DicomBrowserApp {
             let tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
                 label,
+                detail: None,
                 content: TabContent::FhirResource {
                     study_uid,
                     viewer: Box::new(viewer),
@@ -138,6 +140,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "ImagingStudy".to_owned(),
+            detail: None,
             content: TabContent::FhirResource {
                 study_uid: study_uid.clone(),
                 viewer: Box::new(crate::ui::fhir_resource_view::FhirResourceView::default()),

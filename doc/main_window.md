@@ -135,8 +135,23 @@ The right panel hosts one or more viewer tabs. Tabs are added as instances or se
 | **Diff Viewer** | *Compare with Diff File A* / *Diff against open file* |
 | **Extract Data** | *Extract Data…* on a study or series ([details](tools.md#data-extraction)) |
 | **Create ZIP** | *Create Zip file…* on any tree node ([details](tools.md#zip-archives)) |
+| **MLC Viewer** | *View MLC Leaves* on an RT Plan ([details](viewers.md#mlc-viewer)) |
 
-The **MLC viewer** opens as a separate window rather than a tab — see [Viewers → MLC Viewer](viewers.md#mlc-viewer).
+### Tab Labels
+
+A tab is named after whatever identifies its object to a human, which depends on the SOP Class. Hovering the tab shows the rest: an information line (where the object has one) above the SOP Instance UID — or, for a file opened directly from disk, the file name.
+
+| Object | Tab label | Tooltip (1st line) |
+|---|---|---|
+| Images | Modality + Instance Number, e.g. *CT #42* | Series Description |
+| RT Structure Set | Structure Set Label | Structure Set date/time |
+| RT Plan | RT Plan Label | RT Plan date/time |
+| RT Dose | Dose Comment, else Series Description | Dose Type |
+| Spatial Registration | Content Label | Content Description, Content date/time |
+| Segmentation | Segment Label of the first segment | Content date/time |
+| Structured Report / KOS | Report title | Content date/time |
+
+While an instance is still being retrieved the tab shows its modality; the descriptive label appears once the object has arrived. An object that lacks its identifying attribute falls back to modality plus the tail of its SOP Instance UID (e.g. *RTSTRUCT …98765432*), which keeps sibling tabs apart.
 
 ### Tab Menu (…)
 

@@ -1,4 +1,5 @@
 pub mod character_set;
+pub mod datetime;
 pub mod dicom_file;
 pub mod diff;
 pub mod embedded_decode;

@@ -213,7 +213,9 @@ impl DicomBrowserApp {
                 } => self.on_dose_selection_ready(tab_idx, overlay, decoded, shown_indices, label),
                 TaskResult::RtTabLabel { tab_idx, label } => self.on_rt_tab_label(tab_idx, label),
                 TaskResult::RtPlanReady { tab_idx, plan } => self.on_rt_plan_ready(tab_idx, plan),
-                TaskResult::RtPlanForMlcDialog { plan } => self.on_rt_plan_for_mlc_dialog(plan),
+                TaskResult::RtPlanForMlcTab { tab_idx, plan } => {
+                    self.on_rt_plan_for_mlc_tab(tab_idx, plan)
+                }
                 TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
                     self.on_dose_ref_overview_ready(tab_idx, overview)
                 }

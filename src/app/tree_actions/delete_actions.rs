@@ -154,6 +154,7 @@ impl DicomBrowserApp {
         );
         self.instance_tabs.push(ViewerTab {
             label: tab_label,
+            detail: None,
             content: TabContent::Delete {
                 viewer: Box::new(tab),
                 backend: Arc::clone(delete_backend),

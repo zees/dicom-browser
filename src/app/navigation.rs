@@ -693,6 +693,7 @@ impl DicomBrowserApp {
             let tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
                 label: modality.clone(),
+                detail: None,
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),

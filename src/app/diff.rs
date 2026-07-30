@@ -107,10 +107,9 @@ impl DicomBrowserApp {
             return false;
         }
         match (left, right) {
-            (
-                DiffSource::Remote { backend: a, .. },
-                DiffSource::Remote { backend: b, .. },
-            ) => Arc::ptr_eq(a, b),
+            (DiffSource::Remote { backend: a, .. }, DiffSource::Remote { backend: b, .. }) => {
+                Arc::ptr_eq(a, b)
+            }
             (DiffSource::Local { path: a, .. }, DiffSource::Local { path: b, .. }) => a == b,
             _ => false,
         }
@@ -156,6 +155,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             label: "DIFF".to_owned(),
+            detail: None,
             content: TabContent::Diff {
                 left_sop_uid: left_uid.clone(),
                 right_sop_uid: right_uid.clone(),
@@ -228,6 +228,7 @@ impl DicomBrowserApp {
             Ok(viewer) => {
                 self.instance_tabs.push(ViewerTab {
                     label: "DIFF".to_owned(),
+                    detail: None,
                     content: TabContent::Diff {
                         left_sop_uid,
                         right_sop_uid,
