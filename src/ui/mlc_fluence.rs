@@ -12,6 +12,7 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 
 use crate::model::fluence::{self, FluenceMap, FluenceOptions, FluenceStats};
 use crate::model::{Colormap, MetersetSource, MetersetUnit, RtPlanBeam};
+use crate::ui::mlc_view::{TEXT_SECONDARY, detail_pair, detail_sep};
 
 /// Leaf transmission when the user enables it. Machine-dependent; this is a
 /// typical tungsten-MLC figure and is offered as an illustration, not a
@@ -390,100 +391,106 @@ pub fn paint_color_bar(painter: &egui::Painter, rect: Rect, cache: &FluenceCache
 
 // ── Controls ─────────────────────────────────────────────────────────────────
 
-/// The fluence control strip: the toggle, the active mode, and a button opening
-/// [`options_window`].
+/// The fluence row of the detail header: the toggle, a button opening
+/// [`options_window`], the integration mode in force, and the displayed map's
+/// statistics.
 ///
-/// Deliberately narrow. The centre pane is only a few hundred pixels wide, and
-/// this view drives its panes from explicit rects — content wider than the pane
-/// makes egui's resizable window ratchet itself open a little further every frame.
-/// So the settings live in a separate window rather than inline, and what remains
-/// is wrapped in a hidden-scrollbar scroll area to clip rather than grow.
-pub fn controls(ui: &mut Ui, s: &mut FluenceSettings, cache: Option<&FluenceCache>) {
-    const SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
+/// Laid out by the caller inside the header's horizontal layout and clipping
+/// scroll area, and built from the same `detail_pair` as the rows above it, so
+/// the three read as one block. Deliberately narrow: the centre pane is only a
+/// few hundred pixels wide, and this view drives its panes from explicit rects —
+/// content wider than the pane makes egui's resizable window ratchet itself open
+/// a little further every frame. That is why the settings live in a separate
+/// window and the mode appears here only as an indicator.
+pub fn row(ui: &mut Ui, s: &mut FluenceSettings, cache: Option<&FluenceCache>) {
     let before = *s;
+    let show = s.show;
+    if !show {
+        // The options are only reachable while the layer is on, so a window left
+        // open over a hidden layer would take edits that change nothing visible.
+        s.options_open = false;
+    }
 
-    egui::ScrollArea::horizontal()
-        .id_salt("mlc_fluence_strip")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.show, "Fluence");
-                if !s.show {
-                    // The options are only reachable while the layer is on, so a
-                    // window left open over a hidden layer would take edits that
-                    // change nothing visible.
-                    s.options_open = false;
-                    ui.label(
-                        RichText::new("meterset through the aperture — not dose")
-                            .small()
-                            .italics()
-                            .color(SECONDARY),
-                    );
-                    return;
-                }
-                ui.label(RichText::new(s.accum.label()).small().color(SECONDARY));
-                if ui
-                    .small_button("Options…")
-                    .on_hover_text("Accumulation, colour map, grid and modelling options")
-                    .clicked()
-                {
-                    s.options_open = true;
-                }
+    ui.checkbox(
+        &mut s.show,
+        RichText::new("Fluence").small().color(TEXT_SECONDARY),
+    )
+    .on_hover_text("The meterset that passed through the aperture — not a dose calculation.");
+    detail_sep(ui);
 
-                if let Some(c) = cache {
-                    let st = c.stats();
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.3} {} · {:.0} mm²",
-                            st.max,
-                            c.unit_label(),
-                            st.equivalent_area_mm2
-                        ))
-                        .small(),
-                    )
-                    .on_hover_text(
-                        "Peak value, and the equivalent open area — the area of a \
-                         uniform field with the same integral and peak. Much smaller \
-                         than the geometric field area for a heavily modulated beam.",
-                    );
-                }
-            });
-        });
+    ui.add_enabled_ui(show, |ui| {
+        if ui
+            .add(egui::Button::new(RichText::new("Options…").small()).small())
+            .on_hover_text("Accumulation, colour map, grid and modelling options")
+            .clicked()
+        {
+            s.options_open = true;
+        }
+    });
+    detail_sep(ui);
 
-    // Anything that makes the numbers mean something other than "MU of this beam
-    // through the aperture" is called out, rather than being left for the user to
-    // infer from a value that looks plausible.
+    detail_pair(ui, "Integration", s.accum.label())
+        .on_hover_text("The control points the map covers. Change it in the options window.");
+
+    if let Some(c) = cache.filter(|_| show) {
+        let st = c.stats();
+        detail_sep(ui);
+        detail_pair(
+            ui,
+            "Peak",
+            &format!(
+                "{:.3} {} · {:.0} mm²",
+                st.max,
+                c.unit_label(),
+                st.equivalent_area_mm2
+            ),
+        )
+        .on_hover_text(
+            "Peak value, and the equivalent open area — the area of a uniform \
+             field with the same integral and peak. Much smaller than the \
+             geometric field area for a heavily modulated beam.",
+        );
+    }
+
+    if before != *s {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Warnings under the detail header: anything that makes the numbers mean
+/// something other than "MU of this beam through the aperture" is called out,
+/// rather than being left for the user to infer from a value that looks
+/// plausible.
+pub fn notes(ui: &mut Ui, s: &FluenceSettings, cache: Option<&FluenceCache>) {
     if s.show
         && let Some(c) = cache
     {
         let m = c.displayed();
-        let mut notes: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         match m.source {
             MetersetSource::MetersetWeight => {}
-            MetersetSource::DoseReferenceCoefficient => notes.push(
+            MetersetSource::DoseReferenceCoefficient => warnings.push(
                 "no cumulative meterset weights: weighted by the dose reference \
                  coefficient instead"
                     .to_owned(),
             ),
-            MetersetSource::Uniform => notes.push(
+            MetersetSource::Uniform => warnings.push(
                 "no meterset weights in the plan: every segment assumed to carry an \
                  equal share"
                     .to_owned(),
             ),
         }
         if m.unit == MetersetUnit::FractionOfBeam {
-            notes.push("no BeamMeterset: values are fractions of the beam, not MU".to_owned());
+            warnings.push("no BeamMeterset: values are fractions of the beam, not MU".to_owned());
         }
         if m.collimator_varies {
-            notes.push(
+            warnings.push(
                 "the collimator angle varies across these control points; the map is \
                  in the first one's frame"
                     .to_owned(),
             );
         }
-        for n in notes {
+        for n in warnings {
             ui.label(
                 RichText::new(format!("⚠ {n}"))
                     .small()
@@ -491,10 +498,6 @@ pub fn controls(ui: &mut Ui, s: &mut FluenceSettings, cache: Option<&FluenceCach
                     .color(Color32::from_rgb(230, 180, 90)),
             );
         }
-    }
-
-    if before != *s {
-        ui.ctx().request_repaint();
     }
 }
 
@@ -504,7 +507,6 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
     if !s.options_open {
         return;
     }
-    const SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
     let before = *s;
     let mut open = s.options_open;
 
@@ -518,7 +520,7 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
             ui.label(
                 RichText::new("Integrate over")
                     .small()
-                    .color(SECONDARY),
+                    .color(TEXT_SECONDARY),
             );
             for a in [
                 FluenceAccum::WholeBeam,
@@ -548,7 +550,7 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
                 .num_columns(2)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Colour map").small().color(SECONDARY));
+                    ui.label(RichText::new("Colour map").small().color(TEXT_SECONDARY));
                     egui::ComboBox::from_id_salt("mlc_fluence_cmap")
                         .selected_text(colormap_name(s.colormap))
                         .width(110.0)
@@ -559,7 +561,7 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
                         });
                     ui.end_row();
 
-                    ui.label(RichText::new("Grid").small().color(SECONDARY));
+                    ui.label(RichText::new("Grid").small().color(TEXT_SECONDARY));
                     egui::ComboBox::from_id_salt("mlc_fluence_grid")
                         .selected_text(format!("{:.1} mm", s.spacing_mm))
                         .width(110.0)
@@ -594,7 +596,7 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
                 )
                 .small()
                 .italics()
-                .color(SECONDARY),
+                .color(TEXT_SECONDARY),
             );
         });
 

@@ -3,11 +3,13 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::model::{RtMlcDefinition, RtPlan, RtPlanBeam};
+use crate::model::{
+    MetersetSource, MetersetUnit, RtMlcDefinition, RtPlan, RtPlanBeam, SegmentMeterset,
+};
 use crate::ui::mlc_fluence;
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 235, 235);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
+pub(super) const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 235, 235);
+pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
 const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
 /// Cell background for leaf values that changed versus the previous control
 /// point (amber 240/180/50 at ~27% alpha, premultiplied so it can be `const`).
@@ -28,6 +30,10 @@ pub struct MlcViewerDialog {
     /// Recomputed lazily by `mlc_fluence::ensure`; `None` until the fluence layer
     /// is switched on, or when the beam has no usable MLC.
     fluence_cache: Option<mlc_fluence::FluenceCache>,
+    /// Per-segment meterset of the beam it is tagged with. Cached rather than
+    /// derived per frame: `segment_meterset` allocates, and it logs a warning for
+    /// a plan without usable weights — once per frame would fill the log.
+    meterset: Option<(usize, SegmentMeterset)>,
 }
 
 impl MlcViewerDialog {
@@ -41,6 +47,7 @@ impl MlcViewerDialog {
             open: true,
             fluence: mlc_fluence::FluenceSettings::default(),
             fluence_cache: None,
+            meterset: None,
         }
     }
 
@@ -318,32 +325,115 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
 // ── Center pane: detail header + canvas ──────────────────────────────────────
 
-/// One inline "Key value" pair for the single-line detail header.
-fn detail_pair(ui: &mut Ui, key: &str, value: &str) {
+/// One inline "Key value" pair for the detail header. The single source of the
+/// header's typography — every row of it, including the fluence row rendered by
+/// [`mlc_fluence::row`], is built from this so the block reads as one.
+///
+/// Returns the value label's response, for callers that attach a tooltip.
+pub(super) fn detail_pair(ui: &mut Ui, key: &str, value: &str) -> egui::Response {
     ui.label(RichText::new(key).small().color(TEXT_SECONDARY));
-    ui.label(RichText::new(value).small().color(TEXT_PRIMARY));
+    ui.label(RichText::new(value).small().color(TEXT_PRIMARY))
 }
 
 /// Thin divider between inline detail pairs (a glyph, so it never stretches the
 /// row height the way `ui.separator()` would inside a horizontal layout).
-fn detail_sep(ui: &mut Ui) {
+pub(super) fn detail_sep(ui: &mut Ui) {
     ui.add_space(6.0);
     ui.label(RichText::new("|").small().color(TAB_STROKE));
     ui.add_space(6.0);
 }
 
+/// The "delivered / total (+ this segment)" meterset readout for the selected
+/// control point, with a tooltip saying where the numbers came from.
+///
+/// Always cumulative up to the control point, deliberately independent of the
+/// fluence layer's integration mode: this row describes the control point, not
+/// whatever range the map on screen happens to cover.
+fn meterset_readout(ms: Option<&SegmentMeterset>, cp_idx: usize) -> (String, String) {
+    let Some(ms) = ms.filter(|m| !m.per_segment.is_empty()) else {
+        return (
+            "—".to_owned(),
+            "This beam has a single control point, so no meterset is delivered \
+             between control points."
+                .to_owned(),
+        );
+    };
+    // MU are read in tenths; a fraction of the beam needs three decimals to
+    // separate neighbouring control points of a long arc.
+    let (dec, unit) = match ms.unit {
+        MetersetUnit::Mu => (1_usize, "MU"),
+        MetersetUnit::FractionOfBeam => (3, "× beam"),
+    };
+    let total = ms.total();
+    let delivered: f32 = ms.per_segment[..cp_idx.min(ms.per_segment.len())]
+        .iter()
+        .sum();
+    let mut txt = format!("{delivered:.dec$} / {total:.dec$} {unit}");
+    // The increment is the segment *arriving* at this control point, so the
+    // first one has none.
+    if let Some(&inc) = cp_idx.checked_sub(1).and_then(|i| ms.per_segment.get(i)) {
+        txt.push_str(&format!(" (+{inc:.dec$})"));
+    }
+
+    let mut hover = format!(
+        "Meterset delivered by the selected control point, out of the beam's \
+         {total:.dec$} {unit}; in brackets the segment arriving at it."
+    );
+    match ms.source {
+        MetersetSource::MetersetWeight => {}
+        MetersetSource::DoseReferenceCoefficient => hover.push_str(
+            "\nNo cumulative meterset weights in the plan: weighted by the dose \
+             reference coefficient instead.",
+        ),
+        MetersetSource::Uniform => hover.push_str(
+            "\nNo meterset weights in the plan: every segment is assumed to carry \
+             an equal share.",
+        ),
+    }
+    if ms.unit == MetersetUnit::FractionOfBeam {
+        hover.push_str("\nNo BeamMeterset in the plan: these are fractions of the beam, not MU.");
+    }
+    (txt, hover)
+}
+
 fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    // Beam / control-point details, all on one line. Computed in an inner scope
-    // so the immutable borrow of the plan ends before the canvas (which mutates
-    // the selection) runs. Wrapped in a hidden-scrollbar horizontal scroll area
-    // so a long line is clipped to the pane width rather than widening the window.
+    let beam_idx = state.selected_beam;
+    let cp_idx = state.selected_cp;
+
+    // `ensure` runs before the header so the fluence row shows this frame's
+    // statistics rather than the previous frame's.
+    if state.fluence.show {
+        let beam = &state.plan.beams[beam_idx];
+        mlc_fluence::ensure(
+            &mut state.fluence_cache,
+            ui.ctx(),
+            beam_idx,
+            beam,
+            cp_idx,
+            &state.fluence,
+        );
+    } else {
+        state.fluence_cache = None;
+    }
+    if state.meterset.as_ref().map(|(i, _)| *i) != Some(beam_idx) {
+        state.meterset = Some((beam_idx, state.plan.beams[beam_idx].segment_meterset()));
+    }
+
+    // Beam / control-point / fluence details, three rows in one hidden-scrollbar
+    // horizontal scroll area so a long line is clipped to the pane width rather
+    // than widening the window, and so all three clip alike. Computed in an inner
+    // scope so the immutable borrow of the plan ends before the canvas (which
+    // mutates the selection) runs.
     {
-        // Disjoint field borrow: the checkbox below mutates this flag while the
+        // Disjoint field borrows: the checkboxes below mutate these while the
         // plan is borrowed immutably for the rest of the header.
         let apply_coll = &mut state.apply_collimator;
-        let beam = &state.plan.beams[state.selected_beam];
+        let fluence = &mut state.fluence;
+        let fluence_cache = state.fluence_cache.as_ref();
+        let meterset = state.meterset.as_ref().map(|(_, m)| m);
+        let beam = &state.plan.beams[beam_idx];
         let cp_count = beam.control_points.len();
-        let cp_idx = state.selected_cp.min(cp_count.saturating_sub(1));
+        let cp_idx = cp_idx.min(cp_count.saturating_sub(1));
         let cp = &beam.control_points[cp_idx];
         let is_arc = beam_technique(beam) == "ARC";
 
@@ -370,22 +460,16 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
         let cp_txt = format!("{} / {}", cp_idx + 1, cp_count);
         let coll_real_deg = cp.collimator_angle_deg;
         let table_txt = format!("{:.1}°", cp.patient_support_angle_deg);
+        let (fluence_txt, fluence_hover) = meterset_readout(meterset, cp_idx);
 
         egui::ScrollArea::horizontal()
             .id_salt("mlc_detail_scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                // Row 1 — what the control-point selection does not change.
                 ui.horizontal(|ui| {
                     detail_pair(ui, "Beam", &beam_label);
-                    detail_sep(ui);
-                    detail_pair(ui, "CP", &cp_txt);
-                    detail_sep(ui);
-                    detail_pair(
-                        ui,
-                        if is_arc { "Gantry (arc)" } else { "Gantry" },
-                        &gantry_txt,
-                    );
                     detail_sep(ui);
                     // Collimator, gated by a checkbox. When disabled the angle is
                     // shown as 0° with the real planned angle in parentheses, and
@@ -401,31 +485,26 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
                     detail_sep(ui);
                     detail_pair(ui, "Table", &table_txt);
                 });
+                // Row 2 — what it does.
+                ui.horizontal(|ui| {
+                    detail_pair(ui, "CP", &cp_txt);
+                    detail_sep(ui);
+                    detail_pair(
+                        ui,
+                        if is_arc { "Gantry (arc)" } else { "Gantry" },
+                        &gantry_txt,
+                    );
+                    detail_sep(ui);
+                    detail_pair(ui, "Fluence", &fluence_txt).on_hover_text(fluence_hover);
+                });
+                // Row 3 — the fluence layer's own controls.
+                ui.horizontal(|ui| {
+                    mlc_fluence::row(ui, fluence, fluence_cache);
+                });
             });
     }
+    mlc_fluence::notes(ui, &state.fluence, state.fluence_cache.as_ref());
     ui.add_space(2.0);
-    ui.separator();
-
-    // Fluence controls, kept above the canvas alongside the other beam details.
-    // `ensure` runs first so the strip can show this frame's statistics.
-    {
-        let beam_idx = state.selected_beam;
-        let cp_idx = state.selected_cp;
-        if state.fluence.show {
-            let beam = &state.plan.beams[beam_idx];
-            mlc_fluence::ensure(
-                &mut state.fluence_cache,
-                ui.ctx(),
-                beam_idx,
-                beam,
-                cp_idx,
-                &state.fluence,
-            );
-        } else {
-            state.fluence_cache = None;
-        }
-        mlc_fluence::controls(ui, &mut state.fluence, state.fluence_cache.as_ref());
-    }
     ui.separator();
 
     draw_mlc_canvas(ui, state);
