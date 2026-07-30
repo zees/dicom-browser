@@ -10,6 +10,13 @@ use super::super::tabs::{
 };
 use super::super::types::TabContent;
 
+/// The user's answer to the "still querying — keep waiting?" check-in.
+enum CheckinAnswer {
+    KeepWaiting,
+    DontAskAgain,
+    Stop,
+}
+
 impl DicomBrowserApp {
     /// The whole Tree View area: the patient/study tree (plus its tab strip and
     /// connection picker), with the Structure View floating on top of its right
@@ -149,8 +156,10 @@ impl DicomBrowserApp {
             .unwrap_or(360.0)
             .clamp(STRUCTURE_VIEW_MIN, max_width);
 
-        let overlay_rect =
-            egui::Rect::from_min_max(egui::pos2(area_rect.right() - width, area_rect.top()), area_rect.max);
+        let overlay_rect = egui::Rect::from_min_max(
+            egui::pos2(area_rect.right() - width, area_rect.top()),
+            area_rect.max,
+        );
         let content_size = egui::vec2(
             (width - 2.0 * MARGIN_X as f32).max(0.0),
             (overlay_rect.height() - 2.0 * MARGIN_Y as f32).max(0.0),
@@ -246,7 +255,11 @@ impl DicomBrowserApp {
                         // Queue for after current search finishes
                         self.browser_tabs[self.active_browser].search.queued =
                             Some(self.browser_tabs[self.active_browser].search.text.clone());
-                    } else if self.browser_tabs[self.active_browser].search.text.is_empty() {
+                    } else if self.browser_tabs[self.active_browser]
+                        .search
+                        .text
+                        .is_empty()
+                    {
                         // "Clear" pressed
                         self.browser_tabs[self.active_browser].search_marks.clear();
                     } else {
@@ -308,10 +321,8 @@ impl DicomBrowserApp {
         ui.separator();
 
         if self.browser_tabs[self.active_browser].loading_patients {
-            if let Some((processed, total, parsed)) =
-                self.browser_tabs[self.active_browser].patients_load_progress
-            {
-                if total > 0 {
+            match self.browser_tabs[self.active_browser].patients_load_progress {
+                Some((processed, total, parsed)) if total > 0 => {
                     let progress = processed as f32 / total as f32;
                     ui.add(
                         egui::ProgressBar::new(progress)
@@ -320,12 +331,16 @@ impl DicomBrowserApp {
                             ))
                             .animate(true),
                     );
-                } else {
-                    show_loading_spinner(ui, "Querying patients…");
                 }
-            } else {
-                show_loading_spinner(ui, "Querying patients…");
+                // Enumeration phase of a filesystem scan (`total` not known yet):
+                // show the running file count, which on a network share is the
+                // only sign of life for minutes at a time.
+                Some((processed, _, _)) if processed > 0 => {
+                    show_loading_spinner(ui, &format!("Listing files… {processed} found"));
+                }
+                _ => show_loading_spinner(ui, "Querying patients…"),
             }
+            self.show_query_checkin_banner(ui);
             ui.ctx().request_repaint();
         }
 
@@ -346,18 +361,19 @@ impl DicomBrowserApp {
                         .weak(),
                     );
                 }
-                crate::app::types::BrowseHint::TimedOut(secs) => {
+                crate::app::types::BrowseHint::Stopped(secs) => {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ The query took longer than {secs} s and was cancelled."
-                        ))
-                        .color(Color32::from_rgb(0xb0, 0x60, 0x00))
-                        .strong(),
+                        RichText::new(format!("⚠ You stopped the query after {secs} s."))
+                            .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                            .strong(),
                     );
                     ui.label(
-                        RichText::new("Please search for a specific Patient Name or Patient ID.")
-                            .weak(),
+                        RichText::new(
+                            "Press Connect to run it again, or search for a specific Patient \
+                             Name or Patient ID to narrow it down.",
+                        )
+                        .weak(),
                     );
                 }
                 crate::app::types::BrowseHint::None => {}
@@ -418,6 +434,89 @@ impl DicomBrowserApp {
             })
             .inner;
         self.handle_tree_actions(actions, ui);
+    }
+
+    /// "Still running — keep waiting?" prompt for the active tab's query.
+    ///
+    /// Raised by the check-in watchdog in `task_handler` once the configured
+    /// interval passes. The worker thread is *not* touched while this is up, so
+    /// every answer but "Stop" costs nothing: the query has been making progress
+    /// (or not) the whole time and simply carries on.
+    fn show_query_checkin_banner(&mut self, ui: &mut egui::Ui) {
+        let bi = self.active_browser;
+        let Some(checkin) = self.browser_tabs[bi].query_checkin.as_ref() else {
+            return;
+        };
+        if !checkin.prompting {
+            return;
+        }
+        let elapsed = checkin.elapsed_secs();
+        let next_ask = (checkin.interval.as_secs() * 2).min(300);
+        let label = self.browser_tabs[bi].label();
+        // What the query has achieved so far decides whether the user is looking
+        // at a stall or at healthy-but-slow work — that is the whole question
+        // being asked, so lead with it.
+        let detail = match self.browser_tabs[bi].patients_load_progress {
+            Some((processed, total, parsed)) if total > 0 => {
+                format!("{processed} of {total} files scanned, {parsed} DICOM")
+            }
+            Some((processed, _, _)) if processed > 0 => format!("{processed} files listed"),
+            _ => "no results yet".to_owned(),
+        };
+
+        // Snapshot the click, mutate after the closures return (egui borrow rules).
+        let mut action: Option<CheckinAnswer> = None;
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "⏳ {label} is still querying — {elapsed} s, {detail}."
+                ))
+                .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                .strong(),
+            );
+            ui.label(
+                RichText::new(
+                    "Nothing has been cancelled. Large folders on a network share can take \
+                     minutes to index.",
+                )
+                .weak(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Keep waiting")
+                    .on_hover_text(format!("Ask again in {next_ask} s"))
+                    .clicked()
+                {
+                    action = Some(CheckinAnswer::KeepWaiting);
+                }
+                if ui
+                    .button("Keep waiting, don't ask again")
+                    .on_hover_text("Let this query run to completion without further prompts")
+                    .clicked()
+                {
+                    action = Some(CheckinAnswer::DontAskAgain);
+                }
+                if ui
+                    .button("Stop")
+                    .on_hover_text(
+                        "Abandon the query. Indexing work already done is kept, so running it \
+                         again resumes rather than restarts.",
+                    )
+                    .clicked()
+                {
+                    action = Some(CheckinAnswer::Stop);
+                }
+            });
+        });
+
+        match action {
+            Some(CheckinAnswer::KeepWaiting) => self.keep_waiting_for_query(bi, true),
+            Some(CheckinAnswer::DontAskAgain) => self.keep_waiting_for_query(bi, false),
+            Some(CheckinAnswer::Stop) => self.stop_patient_query(bi),
+            None => {}
+        }
     }
 
     /// Body of a blank browser tab (no connection yet): pick one of the saved

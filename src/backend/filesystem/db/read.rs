@@ -126,16 +126,19 @@ pub(in crate::backend::filesystem) fn series_for_study_in_root(
         )
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let rows = stmt
-        .query_map(params![study_instance_uid, root_exact, root_prefix], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4).unwrap_or_default(),
-                row.get::<_, String>(5).unwrap_or_default(),
-            ))
-        })
+        .query_map(
+            params![study_instance_uid, root_exact, root_prefix],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4).unwrap_or_default(),
+                    row.get::<_, String>(5).unwrap_or_default(),
+                ))
+            },
+        )
         .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
@@ -540,7 +543,12 @@ mod tests {
         let root = format!("{sep}data{sep}R");
         let tree = format!("{root}{sep}study{sep}series");
         let export = format!("{root}{sep}Export");
-        for (dir, name) in [(&tree, "1"), (&tree, "2"), (&export, "CT-1"), (&export, "CT-2")] {
+        for (dir, name) in [
+            (&tree, "1"),
+            (&tree, "2"),
+            (&export, "CT-1"),
+            (&export, "CT-2"),
+        ] {
             let sop = if name.ends_with('1') { "s1" } else { "s2" };
             insert_instance(
                 &conn,

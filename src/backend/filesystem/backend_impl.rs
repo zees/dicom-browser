@@ -8,10 +8,6 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, warn};
 
-use crate::backend::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
-    StudyQuery,
-};
 use super::db::{
     file_path_for_sop_in_root, finalize_db_connection, open_db, paths_for_series_in_root,
     root_scope_params, series_for_study_in_root,
@@ -19,7 +15,13 @@ use super::db::{
 use super::parser::{
     InstanceRecord, group_into_patients, instance_attributes_from_record, record_matches_query,
 };
-use super::scan::{FilesystemBackend, fs_series_read_workers, normalize_path_sep, open_series_object};
+use super::scan::{
+    FilesystemBackend, fs_series_read_workers, normalize_path_sep, open_series_object,
+};
+use crate::backend::{
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
+    StudyQuery,
+};
 
 // ---------------------------------------------------------------------------
 // DicomBackend implementation

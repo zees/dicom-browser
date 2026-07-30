@@ -23,8 +23,8 @@ impl DimseBackend {
         self.do_cfind_cancellable(sop_class_uid, identifier, &QueryCancel::none())
     }
 
-    /// Cancellable [`Self::do_cfind`]: bounds the query by the timeout carried in
-    /// `cancel` and aborts the association when it fires.
+    /// Cancellable [`Self::do_cfind`]: aborts the association as soon as
+    /// `cancel` is signalled.
     pub(super) fn do_cfind_cancellable(
         &self,
         sop_class_uid: &str,
@@ -56,10 +56,12 @@ impl DimseBackend {
 
     /// Cancellable [`Self::do_cfind_stream`].
     ///
-    /// When `cancel` carries a deadline, the association's socket read timeout is
-    /// bounded to the remaining budget (so a hung archive unblocks at the
-    /// deadline) and the receive loop checks the cancel flag before each read
-    /// (so a fast-streaming archive is still cut off once the deadline passes).
+    /// The receive loop checks the cancel flag before each read, so a query the
+    /// user stopped is cut off between PDUs even while an archive is streaming
+    /// results fast. An *idle* connection is bounded only by the connection's own
+    /// `response_timeout_secs` (0 = block indefinitely) — deliberately not by the
+    /// UI's check-in interval, since the user may choose to keep waiting and the
+    /// association has to survive that.
     pub(super) fn do_cfind_stream_cancellable(
         &self,
         sop_class_uid: &str,
@@ -67,12 +69,7 @@ impl DimseBackend {
         cancel: &QueryCancel,
         on_dataset: &mut dyn FnMut(InMemDicomObject),
     ) -> Result<(), BackendError> {
-        // A deadline bounds the socket read; otherwise keep the configured
-        // response timeout (0 = block indefinitely).
-        let read_timeout_secs = match cancel.remaining() {
-            Some(d) => d.as_secs().max(1),
-            None => self.config.response_timeout_secs,
-        };
+        let read_timeout_secs = self.config.response_timeout_secs;
         let _permit = self.acquire_assoc_permit();
         let mut assoc = establish_dimse_assoc(
             with_read_timeout(
@@ -116,11 +113,11 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("Send C-FIND-RQ: {e}")))?;
 
         'recv: loop {
-            // Cut off a fast-streaming archive once the deadline passes (the
-            // socket read timeout only bounds an *idle* connection).
+            // Cut off a fast-streaming archive as soon as the user stops the
+            // query (the socket read timeout only bounds an *idle* connection).
             if cancel.is_cancelled() {
                 let _ = assoc.abort();
-                return Err(BackendError("Query cancelled (timed out)".to_owned()));
+                return Err(BackendError("Query stopped".to_owned()));
             }
             match assoc
                 .receive()

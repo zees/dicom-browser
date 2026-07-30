@@ -3,6 +3,7 @@
 
 use log::error;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::backend::delete::DeleteCapable;
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
@@ -13,6 +14,63 @@ use crate::ui::tree_view::{SearchMarks, TreeSelection, TreeViewState};
 use super::TempDirGuard;
 use super::search::SearchUiState;
 use super::types::{BrowseHint, PendingNavigation};
+
+/// Check-in schedule for an in-flight top-level query.
+///
+/// A slow query is never cancelled on a timer — once `due` passes, the tab asks
+/// the user whether to keep waiting while the worker thread keeps running
+/// untouched. Only the user's "Stop" signals `BrowserTab::query_cancel`.
+#[derive(Clone)]
+pub struct QueryCheckin {
+    /// When the query started; the banner reports elapsed time from this.
+    pub started: Instant,
+    /// When to next ask. `None` while the prompt is up (nothing to re-fire) and
+    /// after the user chose "don't ask again", which also covers a check-in
+    /// interval of 0 ("never ask").
+    pub due: Option<Instant>,
+    /// Wait between check-ins; doubles on each "Keep waiting" so a long healthy
+    /// scan asks a handful of times, not every few seconds.
+    pub interval: Duration,
+    /// The "still running — keep waiting?" prompt is currently shown.
+    pub prompting: bool,
+}
+
+impl QueryCheckin {
+    /// Start a schedule for a query beginning now. `interval_secs == 0` never
+    /// asks; the query then runs until it finishes or the tab is closed.
+    pub fn start(interval_secs: u64) -> Self {
+        let now = Instant::now();
+        let interval = Duration::from_secs(interval_secs);
+        Self {
+            started: now,
+            due: (interval_secs > 0).then(|| now + interval),
+            interval,
+            prompting: false,
+        }
+    }
+
+    /// Whole seconds since the query started.
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// Answer the prompt with "keep waiting": schedule the next check-in at
+    /// twice the previous interval, capped so the tab still checks back on a
+    /// query that will never finish.
+    pub fn keep_waiting(&mut self) {
+        const MAX_INTERVAL: Duration = Duration::from_secs(300);
+        self.interval = (self.interval * 2).min(MAX_INTERVAL);
+        self.due = Some(Instant::now() + self.interval);
+        self.prompting = false;
+    }
+
+    /// Answer the prompt with "keep waiting, don't ask again": run to completion
+    /// without further check-ins.
+    pub fn stop_asking(&mut self) {
+        self.due = None;
+        self.prompting = false;
+    }
+}
 
 /// The complete per-connection state cluster. Everything in here is meaningful
 /// only relative to this tab's backend; app-wide state (viewer tabs, dialogs,
@@ -50,13 +108,14 @@ pub(super) struct BrowserTab {
     // Filesystem scan progress: (processed files, total files, parsed files)
     pub patients_load_progress: Option<(usize, usize, usize)>,
     // Bumped on each top-level query; a result whose generation no longer
-    // matches is discarded (superseded or timed out).
+    // matches is discarded (superseded or stopped).
     pub query_generation: u64,
-    // When the in-flight top-level query should be abandoned (if a timeout is set).
-    pub query_deadline: Option<std::time::Instant>,
+    // Check-in schedule for the in-flight top-level query; `None` when no query
+    // is running.
+    pub query_checkin: Option<QueryCheckin>,
     // Cancellation handle for the in-flight top-level query.
     pub query_cancel: Option<QueryCancel>,
-    // Message shown in the empty browser tree (timeout / connect-without-query).
+    // Message shown in the empty browser tree (stopped / connect-without-query).
     pub browse_hint: BrowseHint,
 
     // Deferred navigation extracted from an address with /study.../series.../instance...
@@ -87,7 +146,7 @@ impl BrowserTab {
             loading_patients: false,
             patients_load_progress: None,
             query_generation: 0,
-            query_deadline: None,
+            query_checkin: None,
             query_cancel: None,
             browse_hint: BrowseHint::None,
             pending_navigation: None,
@@ -103,6 +162,7 @@ impl BrowserTab {
         if let Some(cancel) = self.query_cancel.take() {
             cancel.cancel();
         }
+        self.query_checkin = None;
         if let Some(backend) = self.backend.take()
             && let Err(e) = backend.shutdown()
         {

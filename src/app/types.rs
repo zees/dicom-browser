@@ -332,8 +332,9 @@ pub(super) enum BrowseHint {
     /// Connected without querying (per-connection "Query on Connect" is off);
     /// the archive responded to the availability probe.
     Available(String),
-    /// The last top-level query exceeded the configured "Query Time-Out".
-    TimedOut(u64),
+    /// The user stopped the last top-level query at a check-in, after the
+    /// carried number of seconds.
+    Stopped(u64),
 }
 
 #[derive(Clone)]

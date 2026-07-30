@@ -50,12 +50,19 @@ impl DicomBrowserApp {
             return; // late progress from a cancelled/timed-out scan
         }
         self.browser_tabs[bi].patients_load_progress = Some((processed, total, parsed));
-        if total > 0 {
-            self.status = format!(
+        // `total == 0` is the filesystem scan's enumeration phase, where the file
+        // count is not yet known — report the running tally instead of a ratio.
+        self.status = if total > 0 {
+            format!(
                 "{}Scanning filesystem... {processed}/{total} files (parsed {parsed})",
                 self.tab_status_prefix(bi)
-            );
-        }
+            )
+        } else {
+            format!(
+                "{}Listing files... {processed} found",
+                self.tab_status_prefix(bi)
+            )
+        };
     }
 
     pub(super) fn on_patients_loaded(
@@ -74,7 +81,7 @@ impl DicomBrowserApp {
         }
         self.browser_tabs[bi].loading_patients = false;
         self.browser_tabs[bi].patients_load_progress = None;
-        self.browser_tabs[bi].query_deadline = None;
+        self.browser_tabs[bi].query_checkin = None;
         self.browser_tabs[bi].query_cancel = None;
         self.browser_tabs[bi].browse_hint = BrowseHint::None;
         match result {
@@ -125,10 +132,7 @@ impl DicomBrowserApp {
         match result {
             Ok(msg) => {
                 self.browser_tabs[bi].browse_hint = BrowseHint::Available(msg);
-                self.status = format!(
-                    "Connected (not queried): {}",
-                    self.browser_tabs[bi].address
-                );
+                self.status = format!("Connected (not queried): {}", self.browser_tabs[bi].address);
             }
             Err(e) => {
                 self.browser_tabs[bi].browse_hint = BrowseHint::None;
@@ -188,10 +192,8 @@ impl DicomBrowserApp {
                     crate::backend::LoadState::Error(e.to_string());
                 let msg = e.to_string();
                 if bi != self.active_browser || !self.try_open_tls_prompt_for_current_error(&msg) {
-                    self.status = format!(
-                        "{}Error loading series: {e}",
-                        self.tab_status_prefix(bi)
-                    );
+                    self.status =
+                        format!("{}Error loading series: {e}", self.tab_status_prefix(bi));
                 }
                 self.browser_tabs[bi].pending_navigation = None;
             }
@@ -228,8 +230,7 @@ impl DicomBrowserApp {
                 series.instances = instances;
                 series.load_state = crate::backend::LoadState::Loaded;
                 if search_gen.is_none() {
-                    self.status =
-                        format!("{}Loaded {n} instances", self.tab_status_prefix(bi));
+                    self.status = format!("{}Loaded {n} instances", self.tab_status_prefix(bi));
                     self.try_progress_pending_navigation(bi, ui.ctx());
                 }
                 if let Some(generation) = search_gen
@@ -259,8 +260,7 @@ impl DicomBrowserApp {
                         if tab.search.pending == 0 && tab.search.pending_series == 0 {
                             tab.search.running = false;
                             self.finalize_search(bi);
-                            if let Some(queued_text) = self.browser_tabs[bi].search.queued.take()
-                            {
+                            if let Some(queued_text) = self.browser_tabs[bi].search.queued.take() {
                                 self.browser_tabs[bi].search.text = queued_text;
                                 self.start_search_queries(bi, ui.ctx());
                             }
@@ -273,10 +273,8 @@ impl DicomBrowserApp {
                     if bi != self.active_browser
                         || !self.try_open_tls_prompt_for_current_error(&msg)
                     {
-                        self.status = format!(
-                            "{}Error loading instances: {e}",
-                            self.tab_status_prefix(bi)
-                        );
+                        self.status =
+                            format!("{}Error loading instances: {e}", self.tab_status_prefix(bi));
                     }
                     self.browser_tabs[bi].pending_navigation = None;
                 }

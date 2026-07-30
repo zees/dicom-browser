@@ -4,10 +4,10 @@ mod tab_actions;
 use egui::{Color32, RichText};
 use rfd::FileDialog;
 
-use crate::config::AppSettings;
 use super::DicomBrowserApp;
 use super::tabs::{area_title_tab, show_instance_tabs};
 use super::types::TabContent;
+use crate::config::AppSettings;
 
 impl eframe::App for DicomBrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -189,11 +189,11 @@ impl eframe::App for DicomBrowserApp {
             s.disable_splash = self.settings_dialog.applied_disable_splash();
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
-            s.query_timeout_secs = self.settings_dialog.applied_query_timeout_secs();
+            s.query_checkin_secs = self.settings_dialog.applied_query_checkin_secs();
             s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
             s.text_colors = self.settings_dialog.applied_text_colors();
             self.tab_bar_position = s.tab_bar_position;
-            self.query_timeout_secs = s.query_timeout_secs;
+            self.query_checkin_secs = s.query_checkin_secs;
             // Apply the new webhook port live; it rebinds on the next create/refresh.
             self.fhir_state.bind_port = s.webhook_bind_port;
             crate::ui::text_colors::set(&s.text_colors);

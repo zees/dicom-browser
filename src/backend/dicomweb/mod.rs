@@ -85,21 +85,13 @@ impl DicomwebBackend {
         }
     }
 
+    /// Issue a QIDO-RS query. Each request is bounded by the HTTP client's own
+    /// request timeout — not by the UI's query check-in interval, which only
+    /// governs when the user is *asked* whether to keep waiting.
     fn send_json_query(
         &self,
         suffix: &str,
         params: &[(String, String)],
-    ) -> Result<Vec<Value>, BackendError> {
-        self.send_json_query_timed(suffix, params, None)
-    }
-
-    /// [`Self::send_json_query`] with an optional per-request timeout override
-    /// (used to bound the top-level query to the "Query Time-Out" deadline).
-    fn send_json_query_timed(
-        &self,
-        suffix: &str,
-        params: &[(String, String)],
-        timeout: Option<std::time::Duration>,
     ) -> Result<Vec<Value>, BackendError> {
         let url = self.endpoint(suffix);
         let mut request_url = reqwest::Url::parse(&url)
@@ -111,10 +103,7 @@ impl DicomwebBackend {
             }
         }
         debug!("QIDO-RS GET {request_url}");
-        let mut request = self.client.get(request_url.clone());
-        if let Some(t) = timeout {
-            request = request.timeout(t);
-        }
+        let request = self.client.get(request_url.clone());
         let resp = request.send().map_err(|e| {
             error!("QIDO-RS request failed for {request_url}: {e}");
             BackendError(format!(
@@ -141,8 +130,8 @@ impl DicomwebBackend {
     }
 
     /// Shared QIDO-RS study query for both the plain and cancellable entry
-    /// points. Each request is bounded to `cancel.remaining()` and the cancel
-    /// flag is checked before every call so the query aborts at the deadline.
+    /// points. The cancel flag is checked before every request so a query the
+    /// user stopped unwinds at the next page boundary.
     fn query_studies_impl(
         &self,
         query: &StudyQuery,
@@ -196,14 +185,14 @@ impl DicomwebBackend {
 
         if query_terms.is_empty() {
             cancel.check()?;
-            datasets = self.send_json_query_timed("studies", &common_params, cancel.remaining())?;
+            datasets = self.send_json_query("studies", &common_params)?;
         } else {
             for (key, value) in query_terms {
                 cancel.check()?;
                 let mut params = common_params.clone();
                 params.push((key, value));
 
-                for ds in self.send_json_query_timed("studies", &params, cancel.remaining())? {
+                for ds in self.send_json_query("studies", &params)? {
                     let study_uid = get_tag_str(&ds, "0020000D");
                     if study_uid.is_empty() || seen_study_uids.insert(study_uid) {
                         datasets.push(ds);

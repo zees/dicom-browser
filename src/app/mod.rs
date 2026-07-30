@@ -90,9 +90,9 @@ pub struct DicomBrowserApp {
     // holds frames; finalized once the inbox drains.
     pending_done: std::collections::HashSet<usize>,
 
-    // Maximum seconds a top-level query may run before it is cancelled
-    // (0 = no timeout). Mirrors AppSettings::query_timeout_secs.
-    query_timeout_secs: u64,
+    // Seconds a top-level query may run before the tab asks the user whether to
+    // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
+    query_checkin_secs: u64,
 
     // Status bar message
     status: String,
@@ -245,7 +245,7 @@ impl DicomBrowserApp {
             task_tx,
             frame_inbox: std::collections::VecDeque::new(),
             pending_done: std::collections::HashSet::new(),
-            query_timeout_secs: AppSettings::load_or_default().query_timeout_secs,
+            query_checkin_secs: AppSettings::load_or_default().query_checkin_secs,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {

@@ -9,14 +9,14 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, info, trace, warn};
 
-use crate::backend::{BackendError, QueryCancel};
-use crate::config::FileSystemConfig;
 use super::db::{
-    ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance,
-    load_all_for_root, load_file_mtimes_for_root, migrate_db_schema, open_db,
-    recover_db_after_unclean_shutdown, stamp_root, store_references,
+    ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance, load_all_for_root,
+    load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
+    stamp_root, store_references,
 };
 use super::parser::{InstanceRecord, ParsedInstance, file_mtime, now_unix, parse_dicom_file};
+use crate::backend::{BackendError, QueryCancel};
+use crate::config::FileSystemConfig;
 
 // ---------------------------------------------------------------------------
 // Backend struct
@@ -131,9 +131,17 @@ impl FilesystemBackend {
             .filter(|e| e.file_type().is_file())
             .enumerate()
         {
-            // Check for a query timeout every so often during enumeration.
             if i % 256 == 0 {
                 cancel.check()?;
+                // Enumeration is the slow phase on a network share and the total
+                // is not known until it finishes, so report the running count
+                // with `total = 0` — the UI reads that as "still enumerating"
+                // and shows a live file count instead of a bare spinner.
+                on_progress(FsScanProgress {
+                    processed: i,
+                    total: 0,
+                    parsed: 0,
+                });
             }
             let path = entry.path();
             let path_str = normalize_path_sep(path.to_string_lossy().into_owned());
