@@ -154,6 +154,14 @@ impl DicomBackend for FilesystemBackend {
     ) -> Result<Vec<Instance>, BackendError> {
         // Scope to the active root so stale rows for the same study/series under
         // a previous location (shared cache DB) don't produce duplicate instances.
+        //
+        // Root scoping alone isn't enough: the table is keyed by `file_path`, so
+        // a dataset holding two copies of the same SOP instance *under one root*
+        // still yields two rows. `GROUP BY sop_instance_uid` collapses them to
+        // the one instance they represent (mirroring `paths_for_series_in_root`,
+        // which the retrieval path uses); the trailing `MIN(file_path)` is the
+        // single aggregate that makes SQLite draw the bare columns from one
+        // consistent row, and is otherwise unused.
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
         let (root_exact, root_prefix) = root_scope_params(&root_path_str);
         self.with_db_connection(|conn| {
@@ -163,10 +171,11 @@ impl DicomBackend for FilesystemBackend {
                         rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
                         plan_intent, treatment_site,
                         content_date, content_time, dose_type, dose_comment, dose_summation_type,
-                        image_position_patient, rows, columns
+                        image_position_patient, rows, columns, MIN(file_path)
                  FROM instances
                  WHERE study_instance_uid = ?1 AND series_instance_uid = ?2
-                   AND (file_path = ?3 OR file_path LIKE ?4)",
+                   AND (file_path = ?3 OR file_path LIKE ?4)
+                 GROUP BY sop_instance_uid",
             ).map_err(|e| BackendError(e.to_string()))?;
 
             let instances: Vec<Instance> = stmt
