@@ -6,7 +6,8 @@ use crate::ui::tree_view;
 use super::super::DicomBrowserApp;
 use super::super::navigation::TreeNav;
 use super::super::tabs::{
-    BrowserTabAction, area_title_tab, show_browser_tab_strip, show_loading_spinner,
+    BrowserTabAction, StructureTabAction, area_title_tab, show_browser_tab_strip,
+    show_loading_spinner, show_structure_tab_strip,
 };
 use super::super::types::TabContent;
 
@@ -219,9 +220,41 @@ impl DicomBrowserApp {
         ui.ctx().data_mut(|d| d.insert_persisted(width_id, width));
     }
 
-    /// Render the Structure View pane's content and dispatch its search / RT
-    /// bundle actions. Assumes the caller has already drawn the title tab.
+    /// Render the Structure View pane: its tab strip, then the active tab's
+    /// content plus that tab's search / RT bundle actions. Assumes the caller
+    /// has already drawn the area title tab.
     fn show_structure_view_body(&mut self, ui: &mut egui::Ui) {
+        // ── Tab strip ───────────────────────────────────────────────────────
+        // The RT Bundles tab exists exactly while this browser tab has bundle
+        // state; closing it discards that state (the query can be re-run from
+        // the tree's "View RT Data").
+        let bi = self.active_browser;
+        let strip_actions = show_structure_tab_strip(
+            ui,
+            &self.browser_tabs[bi].structure_view_content,
+            self.browser_tabs[bi].rt_bundle_state.is_some(),
+        );
+        for action in strip_actions {
+            match action {
+                StructureTabAction::Select(content) => {
+                    self.browser_tabs[bi].structure_view_content = content;
+                }
+                StructureTabAction::CloseRtBundles => {
+                    self.browser_tabs[bi].rt_bundle_state = None;
+                    self.browser_tabs[bi].structure_view_content =
+                        StructureViewContent::QueryAttributes;
+                }
+            }
+        }
+        // A tab whose state vanished (bundles closed above, or a stale
+        // selection) falls back to the always-present Attributes tab.
+        if self.browser_tabs[bi].structure_view_content == StructureViewContent::RtBundles
+            && self.browser_tabs[bi].rt_bundle_state.is_none()
+        {
+            self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
+        }
+
+        // ── Active tab body ─────────────────────────────────────────────────
         let mut close_request = false;
         let tab = &mut self.browser_tabs[self.active_browser];
         let mut search_ctx = QueryAttributesSearch {
@@ -234,13 +267,13 @@ impl DicomBrowserApp {
             total: tab.search.total,
         };
         let mut rt_bundle_actions = Vec::new();
-        let panel_action = structure_view::show_structure_view(
+        let search_triggered = structure_view::show_structure_view(
             ui,
-            &self.structure_view_content,
+            &tab.structure_view_content,
             &tab.patients,
             &tab.selection,
             &mut search_ctx,
-            self.rt_bundle_state.as_ref(),
+            tab.rt_bundle_state.as_ref(),
             &mut rt_bundle_actions,
         );
         if close_request {
@@ -248,31 +281,20 @@ impl DicomBrowserApp {
             self.browser_tabs[self.active_browser].search.active = false;
             self.browser_tabs[self.active_browser].search_marks.clear();
         }
-        match self.structure_view_content {
-            StructureViewContent::QueryAttributes => {
-                if panel_action {
-                    if self.browser_tabs[self.active_browser].search.running {
-                        // Queue for after current search finishes
-                        self.browser_tabs[self.active_browser].search.queued =
-                            Some(self.browser_tabs[self.active_browser].search.text.clone());
-                    } else if self.browser_tabs[self.active_browser]
-                        .search
-                        .text
-                        .is_empty()
-                    {
-                        // "Clear" pressed
-                        self.browser_tabs[self.active_browser].search_marks.clear();
-                    } else {
-                        self.start_search_queries(self.active_browser, ui.ctx());
-                    }
-                }
-            }
-            StructureViewContent::RtBundles => {
-                if panel_action {
-                    // User clicked "← Back": return to query attributes view.
-                    self.structure_view_content = StructureViewContent::QueryAttributes;
-                    self.rt_bundle_state = None;
-                }
+        if search_triggered {
+            if self.browser_tabs[self.active_browser].search.running {
+                // Queue for after current search finishes
+                self.browser_tabs[self.active_browser].search.queued =
+                    Some(self.browser_tabs[self.active_browser].search.text.clone());
+            } else if self.browser_tabs[self.active_browser]
+                .search
+                .text
+                .is_empty()
+            {
+                // "Clear" pressed
+                self.browser_tabs[self.active_browser].search_marks.clear();
+            } else {
+                self.start_search_queries(self.active_browser, ui.ctx());
             }
         }
         if !rt_bundle_actions.is_empty() {

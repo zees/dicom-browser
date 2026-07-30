@@ -12,12 +12,11 @@ in both the code and the View menu.
 │              │                      │                           │
 │   Browser    │   Structure View     │        Viewer             │
 │              │                      │                           │
-│  Patient /   │  Content determined  │  Tabbed viewer area:      │
-│  Study tree  │  by StructureView-   │  Instance attributes,     │
-│              │  Content enum:       │  Series (2D), MPR (3D),   │
+│  Patient /   │  Tabbed, one tab per │  Tabbed viewer area:      │
+│  Study tree  │  StructureView-      │  Instance attributes,     │
+│              │  Content variant:    │  Series (2D), MPR (3D),   │
 │              │  • QueryAttributes   │  SR, Diff, …              │
-│              │  • (future)          │                           │
-│              │    RtBundles         │                           │
+│              │  • RtBundles         │                           │
 │              │                      │                           │
 ├──────────────┴──────────────────────┴───────────────────────────┤
 │  Status bar                                                     │
@@ -40,23 +39,32 @@ active backend (filesystem, DIMSE, DICOMweb). Unchanged by this refactoring.
 
 ### 2. Structure View (`show_structure_view`)
 
-A context-sensitive panel whose *content* depends on `structure_view_content:
-StructureViewContent`. This is the extension point for different structural
-representations of DICOM data.
+A tabbed panel; each tab is one `StructureViewContent` variant. This is the
+extension point for different structural representations of DICOM data.
 
-Current content variant:
+Content variants:
 - **`QueryAttributes`** — Shows the DICOM attributes of the selected tree node
   (patient / study / series / instance level), plus a search panel for C-FIND queries.
-
-Planned content variants:
 - **`RtBundles`** — Groups RT Dose, RT Plan, RT Structure Set, and image series that
   belong to a single clinical treatment plan. The individual instances are secondary;
   the bundle as a whole is the clinical object of interest.
 
-The active content is switched via `structure_view_content` on `DicomBrowserApp`.
-Only one content type is visible at a time; the View menu shows/hides the whole panel.
+Unlike the Browser and Viewer strips, the tab set is not a `Vec` the user grows:
+a tab exists when its state exists. `QueryAttributes` always applies to the tree
+selection, so it is always present and non-closable; `RtBundles` appears once
+`BrowserTab::rt_bundle_state` is populated, and its ✕ drops that state.
 
-- Rendered by `ui::structure_view::show_structure_view`
+Both `structure_view_content` (the active tab) and `rt_bundle_state` live on
+`BrowserTab`, not on `DicomBrowserApp`: `RtBundleState::pi` indexes *that tab's*
+`patients` and its rows resolve against that tab's backend, so the state is only
+meaningful relative to one connection. `run_rt_bundle_worker` carries the
+originating `browser_id` and every `RtBundles*` `TaskResult` returns it, so a
+late result lands on the tab that asked rather than the active one.
+
+The View menu shows/hides the whole panel (`show_structure_view`, app-wide).
+
+- Tab strip drawn by `app::tabs::show_structure_tab_strip`
+- Active tab's body rendered by `ui::structure_view::show_structure_view`
 - Content dispatch inside `show_structure_view` via match on `StructureViewContent`
 
 ### 3. Viewer (`show_viewer`)
@@ -80,12 +88,15 @@ Current tab types (`TabContent`):
 
 ## Extension: Adding a New Structure View Content Type
 
-1. Add a variant to `StructureViewContent` in `src/app/types.rs`
+1. Add a variant to `StructureViewContent` in `src/ui/structure_view.rs`
 2. Add a `match` arm in `ui::structure_view::show_structure_view`
 3. Implement the rendering logic as a private helper in `structure_view.rs`
-4. In `app::tree_actions` (or wherever the trigger lives), set
-   `self.structure_view_content = StructureViewContent::NewVariant` and
-   `self.show_structure_view = true`
+   (or its own `ui::` module, as `rt_bundle_viewer` does)
+4. Add the tab to `app::tabs::structure_tab_strip`, along with the condition
+   under which it exists and what closing it discards
+5. In `app::tree_actions` (or wherever the trigger lives), set
+   `self.browser_tabs[self.active_browser].structure_view_content =
+   StructureViewContent::NewVariant` and `self.show_structure_view = true`
 
 ## Extension: Adding a New Viewer Tab Type
 

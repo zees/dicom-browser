@@ -273,14 +273,17 @@ pub(super) enum TaskResult {
     /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
     /// Phase 2 (RT Dose) continues in the same background thread.
     RtBundlesPhase1 {
+        browser_id: u64,
         bundles: Vec<RtBundle>,
     },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
+        browser_id: u64,
         bundles: Vec<RtBundle>,
     },
     /// RT bundle query failed unrecoverably (e.g. all series queries failed).
     RtBundlesError {
+        browser_id: u64,
         message: String,
     },
     /// A ZIP file was successfully extracted to a temp directory; ready to open

@@ -39,11 +39,11 @@ pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
 
 use crate::config::{AppSettings, Config};
-use crate::model::{RawFrame, RtBundleState};
+use crate::model::RawFrame;
 use crate::ui::{
     address_bar::AddressBar, attribute_lookup_dialog::AttributeLookupDialog,
     fhir_subscriptions_dialog::FhirSubscriptionsDialog, settings_dialog::SettingsDialog,
-    structure_view::StructureViewContent, trans_move_dialog::TransMoveDialog,
+    trans_move_dialog::TransMoveDialog,
 };
 
 use self::browser_tab::BrowserTab;
@@ -71,8 +71,6 @@ pub struct DicomBrowserApp {
     show_browser: bool,
     show_structure_view: bool,
     show_viewer: bool,
-    // Which content the Structure View panel displays.
-    structure_view_content: StructureViewContent,
 
     // Tabbed viewer (attribute views + series image views)
     instance_tabs: Vec<ViewerTab>,
@@ -112,9 +110,6 @@ pub struct DicomBrowserApp {
 
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
-
-    // RT Bundle viewer state. Populated when the user triggers "View RT Data".
-    rt_bundle_state: Option<RtBundleState>,
 
     // Recent open items (local files now; URL-backed items later).
     recent_items: Option<RecentItemsStore>,
@@ -235,7 +230,6 @@ impl DicomBrowserApp {
             show_browser,
             show_structure_view,
             show_viewer: preload_file.is_some(),
-            structure_view_content: StructureViewContent::default(),
             instance_tabs,
             active_tab: 0,
             tab_bar_position: AppSettings::load_or_default().tab_bar_position,
@@ -254,7 +248,6 @@ impl DicomBrowserApp {
             show_about_dialog: false,
             settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
-            rt_bundle_state: None,
             recent_items,
             recent_items_error,
             show_recent_items_dialog: false,

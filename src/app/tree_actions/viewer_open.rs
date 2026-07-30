@@ -418,7 +418,10 @@ impl DicomBrowserApp {
         dose_sop_uid: Option<&str>,
         ss_sop_uid: Option<&str>,
     ) {
-        let Some(state) = self.rt_bundle_state.as_ref() else {
+        let Some(state) = self.browser_tabs[self.active_browser]
+            .rt_bundle_state
+            .as_ref()
+        else {
             return;
         };
 

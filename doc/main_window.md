@@ -97,9 +97,14 @@ Instances fetched from a filesystem backend expose a **References** child node. 
 
 ## Structure View Panel (centre)
 
-The centre panel displays structured information about the currently selected node. It has two display modes that switch automatically based on context.
+The centre panel displays structured information about the currently selected node. Its contents are split across tabs shown in a strip at the top of the panel; the tabs share the panel's space, so switching between them keeps the other tab's contents intact.
 
-### Query Attributes Mode (default)
+- **Attributes** — always present; shows the DICOM attributes of the selected tree node.
+- **RT Bundles** — appears once **View RT Data** has been run in this browser tab. Its ✕ closes the tab and discards the loaded bundles.
+
+Each browser tab has its own Structure View tabs, so RT bundles loaded from one archive stay with that archive's tab.
+
+### Attributes Tab (default)
 
 Shows the DICOM attribute tree for the selected instance or query result:
 
@@ -110,13 +115,13 @@ Shows the DICOM attribute tree for the selected instance or query result:
 - Double-click a row to open the **Attribute Detail** dialog with the full, untruncated value. For pixel-data tags this renders the image with window/level controls.
 - Right-click a row for value actions such as copying the value, or **Lookup SOP Class** — which opens the matching Information Object Definition in the DICOM standard for an instance's SOP Class UID. See [Tools → SOP Class Lookup](tools.md#sop-class-lookup).
 
-### RT Data Mode
+### RT Bundles Tab
 
-Activated by **View RT Data** from a patient or study context menu. Groups RT objects into _bundles_ (one bundle per treatment plan):
+Opened by **View RT Data** from a patient or study context menu. Groups RT objects into _bundles_ (one bundle per treatment plan):
 
 - Each bundle shows whether a Plan, Structure Set, and Dose instance were found (✓ / missing).
 - Each component has a **View** button to open it in the appropriate viewer.
-- A **Back** button returns to the attribute tree.
+- Switch to the **Attributes** tab to read attributes without losing the bundles; close the tab with ✕ to discard them.
 
 ---
 

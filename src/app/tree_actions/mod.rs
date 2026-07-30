@@ -87,11 +87,10 @@ impl DicomBrowserApp {
                     // tab that never finishes loading). The tree menu already
                     // offers the right entry — this is the guard for every other
                     // caller of the generic "open this series" action.
-                    let series_modality = self.browser_tabs[self.active_browser].patients[pi]
-                        .studies[si]
-                        .series[ri]
-                        .modality
-                        .clone();
+                    let series_modality =
+                        self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
+                            .modality
+                            .clone();
                     match crate::backend::series_viewer(&series_modality) {
                         Some(crate::backend::SeriesViewer::ImageStack) => {}
                         Some(crate::backend::SeriesViewer::Segmentation) => {
@@ -321,7 +320,8 @@ impl DicomBrowserApp {
                         instance_idx: ii,
                     };
                     self.show_structure_view = true;
-                    self.structure_view_content = StructureViewContent::QueryAttributes;
+                    self.browser_tabs[self.active_browser].structure_view_content =
+                        StructureViewContent::QueryAttributes;
                 }
                 TreeAction::OpenTransMove { pi, si, ri, ii } => {
                     if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
@@ -673,7 +673,7 @@ impl DicomBrowserApp {
                     // dose selection UI and the initial load. When the bundle
                     // is not found (should not happen — the action originates
                     // from the bundle panel), fall back to the anchor dose.
-                    let bundle_doses: Vec<RtDoseInfo> = self
+                    let bundle_doses: Vec<RtDoseInfo> = self.browser_tabs[self.active_browser]
                         .rt_bundle_state
                         .as_ref()
                         .and_then(|st| {
@@ -997,7 +997,10 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::ViewRtData { pi, si } => {
-                    let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    let Some(backend) = self.browser_tabs[self.active_browser]
+                        .backend
+                        .as_ref()
+                        .map(Arc::clone)
                     else {
                         self.status = "No active backend".to_owned();
                         continue;
@@ -1032,20 +1035,25 @@ impl DicomBrowserApp {
                         format!("Patient: {}", patient.patient_name)
                     };
 
-                    self.rt_bundle_state = Some(RtBundleState {
+                    let browser_id = self.browser_tabs[self.active_browser].id;
+                    let tab = &mut self.browser_tabs[self.active_browser];
+                    tab.rt_bundle_state = Some(RtBundleState {
                         bundles: vec![],
                         phase: RtBundlePhase::Phase1InProgress,
                         scope_label,
                         pi,
                     });
-                    self.structure_view_content = StructureViewContent::RtBundles;
+                    // The RT Bundles tab appears as soon as the state exists;
+                    // select it so the query is visible while it runs.
+                    tab.structure_view_content = StructureViewContent::RtBundles;
                     self.show_structure_view = true;
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(backend);
                     std::thread::spawn(move || {
-                        super::rt_bundle_worker::run_rt_bundle_worker(backend, study_uids, tx, ctx);
+                        super::rt_bundle_worker::run_rt_bundle_worker(
+                            backend, browser_id, study_uids, tx, ctx,
+                        );
                     });
                     self.status = "Querying RT data…".to_owned();
                 }

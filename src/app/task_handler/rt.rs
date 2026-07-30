@@ -274,15 +274,21 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_phase1(&mut self, bundles: Vec<RtBundle>) {
-        if let Some(state) = self.rt_bundle_state.as_mut() {
+    pub(super) fn on_rt_bundles_phase1(&mut self, browser_id: u64, bundles: Vec<RtBundle>) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
             state.bundles = bundles;
             state.phase = RtBundlePhase::Phase2InProgress;
         }
     }
 
-    pub(super) fn on_rt_bundles_phase2(&mut self, bundles: Vec<RtBundle>) {
-        if let Some(state) = self.rt_bundle_state.as_mut() {
+    pub(super) fn on_rt_bundles_phase2(&mut self, browser_id: u64, bundles: Vec<RtBundle>) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
             let count = bundles.len();
             state.bundles = bundles;
             state.phase = RtBundlePhase::Complete;
@@ -290,8 +296,11 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_error(&mut self, message: String) {
-        if let Some(state) = self.rt_bundle_state.as_mut() {
+    pub(super) fn on_rt_bundles_error(&mut self, browser_id: u64, message: String) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
             state.phase = RtBundlePhase::Error(message.clone());
         }
         self.status = format!("RT data error: {message}");

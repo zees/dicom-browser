@@ -11,7 +11,7 @@ Right-click a **👤 Patient** row.
 | Entry | Action |
 |---|---|
 | **Search…** | Opens the Search panel scoped to this patient. Lets you run a C-FIND query or attribute search within the patient's data. |
-| **View RT Data** | Switches the Structure View panel to RT Data mode and loads all RT bundles (plans, structure sets, dose) associated with this patient. |
+| **View RT Data** | Opens the **RT Bundles** tab in the Structure View panel and loads all RT bundles (plans, structure sets, dose) associated with this patient. |
 | **Trans-Move…** | Opens the Send / Trans-Move dialog scoped to the entire patient. All studies, series, and instances belonging to this patient can be transferred to a destination (see [note below](#the-send--trans-move-dialog)). |
 | **Create Zip file…** | Opens a [Create ZIP tab](tools.md#zip-archives) preselecting all of this patient's studies, series, and instances for packaging into a `.zip` archive. |
 
@@ -24,7 +24,7 @@ Right-click a **📋 Study** row.
 | Entry | Action |
 |---|---|
 | **Search…** | Opens the Search panel scoped to this study. |
-| **View RT Data** | Switches to RT Data mode and loads RT bundles for this study only. |
+| **View RT Data** | Opens the **RT Bundles** tab and loads RT bundles for this study only. |
 | **Trans-Move…** | Opens the Send / Trans-Move dialog scoped to this study. |
 | **Create DicomLocator** | Generates a shareable `dicom://` URI that encodes the Study Instance UID. The URI is copied to the clipboard and can be used to navigate directly to this study in another session. |
 | **Extract Data…** | Opens an [Extract Data tab](tools.md#data-extraction) for this study, letting you pull selected attributes from every instance into a table and export it as CSV. |

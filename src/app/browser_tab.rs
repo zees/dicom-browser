@@ -9,6 +9,8 @@ use crate::backend::delete::DeleteCapable;
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
 use crate::backend::{DicomBackend, Patient, QueryCancel};
 use crate::config::Connection;
+use crate::model::RtBundleState;
+use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{SearchMarks, TreeSelection, TreeViewState};
 
 use super::TempDirGuard;
@@ -125,6 +127,16 @@ pub(super) struct BrowserTab {
     pub search: SearchUiState,
     // Tree node highlights for the last completed search.
     pub search_marks: SearchMarks,
+
+    // Structure View state. Both belong to the tab rather than to the app:
+    // `RtBundleState::pi` indexes *this* tab's `patients`, and its rows resolve
+    // against this tab's backend, so sharing them across tabs would address the
+    // wrong archive.
+    /// RT bundles queried for a scope in this tab; `None` until "View RT Data"
+    /// runs. Its presence is what puts the RT Bundles tab in the strip.
+    pub rt_bundle_state: Option<RtBundleState>,
+    /// Which Structure View tab this browser tab shows.
+    pub structure_view_content: StructureViewContent,
 }
 
 impl BrowserTab {
@@ -152,6 +164,8 @@ impl BrowserTab {
             pending_navigation: None,
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
+            rt_bundle_state: None,
+            structure_view_content: StructureViewContent::default(),
         }
     }
 

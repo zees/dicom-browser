@@ -11,11 +11,12 @@ const VALUE_MAX_CHARS: usize = 80;
 
 const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
 
-/// Determines what the Structure View panel displays.
-/// This is the extension point for adding new structural representations.
+/// Which tab the Structure View panel shows. One variant = one tab in the
+/// panel's tab strip; this is the extension point for adding new structural
+/// representations.
 ///
 /// See `src/ui/doc/three-panel-architecture.md` for the full design.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum StructureViewContent {
     /// DICOM Query/Retrieve attributes for the selected tree node, plus C-FIND search.
     #[default]
@@ -43,13 +44,13 @@ pub struct QueryAttributesSearch<'a> {
     pub total: usize,
 }
 
-/// Render the Structure View panel.
+/// Render the body of the active Structure View tab.
 ///
-/// Dispatches to a content-specific renderer based on `content`.
+/// Dispatches to a content-specific renderer based on `content`; the tab strip
+/// above it is drawn by the caller (`app::tabs::show_structure_tab_strip`).
 ///
-/// Return value semantics differ by content type:
-/// - `QueryAttributes`: returns `true` when the user pressed Search or Clear.
-/// - `RtBundles`: returns `true` when the user clicks the "← Back" button.
+/// Returns `true` when the `QueryAttributes` tab's Search or Clear was pressed;
+/// always `false` for tabs that have no such control.
 pub fn show_structure_view(
     ui: &mut Ui,
     content: &StructureViewContent,
@@ -64,7 +65,8 @@ pub fn show_structure_view(
             show_query_attributes(ui, patients, selection, search)
         }
         StructureViewContent::RtBundles => {
-            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions)
+            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions);
+            false
         }
     }
 }
