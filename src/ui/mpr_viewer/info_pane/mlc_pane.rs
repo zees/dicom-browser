@@ -157,6 +157,15 @@ pub(super) fn render_mlc_view(
     let support_deg = cp.patient_support_angle_deg;
     let mlc_def = beam.mlc.clone();
     let mlc_positions = cp.mlc_leaf_positions_mm.clone();
+    // Leaves parked at the same position for the whole beam are clutter in this
+    // overlay — they hide the anatomy behind them without saying anything about
+    // the delivery — so only the moving ones are drawn. `None` (a static field,
+    // or leaf data that cannot be compared) draws them all.
+    let moving_leaves = beam.moving_leaves();
+    let hidden_leaves = moving_leaves
+        .as_ref()
+        .map(|m| m.iter().filter(|moved| !**moved).count())
+        .unwrap_or(0);
 
     // Allocate the full available content rect.
     let rect = ui.available_rect_before_wrap();
@@ -233,6 +242,7 @@ pub(super) fn render_mlc_view(
         jaws_y,
         mlc_def.as_ref(),
         mlc_positions.as_deref(),
+        moving_leaves.as_deref(),
         cos_c,
         sin_c,
         scale,
@@ -241,17 +251,24 @@ pub(super) fn render_mlc_view(
     );
 
     // ── Info overlay (top-left) ───────────────────────────────────────────────
+    let mut overlay = format!(
+        "CP {}/{} | G:{:.1}° C:{:.1}° T:{:.1}°",
+        cp_idx + 1,
+        cp_count,
+        gantry_deg,
+        coll_deg,
+        support_deg
+    );
+    // The view is deliberately incomplete when leaves are dropped; say so, so a
+    // missing leaf is never read as missing plan data.
+    if hidden_leaves > 0 {
+        let word = if hidden_leaves == 1 { "leaf" } else { "leaves" };
+        overlay.push_str(&format!(" | {hidden_leaves} static {word} hidden"));
+    }
     painter.text(
         rect.min + Vec2::new(6.0, 4.0),
         Align2::LEFT_TOP,
-        format!(
-            "CP {}/{} | G:{:.1}° C:{:.1}° T:{:.1}°",
-            cp_idx + 1,
-            cp_count,
-            gantry_deg,
-            coll_deg,
-            support_deg
-        ),
+        overlay,
         FontId::monospace(10.0),
         Color32::from_gray(170),
     );

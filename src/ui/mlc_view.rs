@@ -4,7 +4,8 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::model::{
-    MetersetSource, MetersetUnit, RtMlcDefinition, RtPlan, RtPlanBeam, SegmentMeterset,
+    LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtMlcDefinition, RtPlan, RtPlanBeam,
+    SegmentMeterset,
 };
 use crate::ui::mlc_fluence;
 
@@ -670,10 +671,10 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
 }
 
 /// True when leaf-position index `idx` differs from the previous control point
-/// by at least the displayed precision (0.1 mm).
+/// by at least the displayed precision.
 fn leaf_changed(prev: Option<&[f32]>, idx: usize, value: f32) -> bool {
     prev.and_then(|pp| pp.get(idx))
-        .map(|&old| (old - value).abs() > 0.05)
+        .map(|&old| (old - value).abs() > LEAF_MOVE_EPS_MM)
         .unwrap_or(false)
 }
 
@@ -808,6 +809,9 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         jaws_y,
         mlc_def,
         mlc_positions,
+        // The standalone viewer is the precision view: every leaf is drawn, even
+        // one parked for the whole beam, so it agrees with the leaf table beside it.
+        None,
         cos_c,
         sin_c,
         scale,
@@ -914,6 +918,10 @@ pub(crate) enum LeafStyle {
 /// the `Outline` style (BLD mm); it is ignored by `Gradient`. Callers size it
 /// from the beam's leaf travel (see `max_leaf_travel`) so a leaf that has crossed
 /// the midline still spans the field.
+///
+/// `visible_leaves` holds one flag per entry of `mlc_positions`; a leaf whose
+/// flag is false is neither drawn nor hoverable. `None` draws them all — see
+/// [`RtPlanBeam::moving_leaves`], which is what callers filter by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mlc_aperture(
     painter: &egui::Painter,
@@ -923,6 +931,7 @@ pub(crate) fn paint_mlc_aperture(
     jaws_y: Option<[f32; 2]>,
     mlc_def: Option<&RtMlcDefinition>,
     mlc_positions: Option<&[f32]>,
+    visible_leaves: Option<&[bool]>,
     cos_c: f32,
     sin_c: f32,
     scale: f32,
@@ -999,168 +1008,187 @@ pub(crate) fn paint_mlc_aperture(
             let pos_a = positions[leaf_idx];
             let pos_b = positions[bank_b_idx];
 
-            let hovered_a = hover_uv_bld
-                .map(|(hu, hv)| {
-                    if is_mlcy {
-                        hu >= b0 && hu <= b1 && hv <= pos_a
-                    } else {
-                        hv >= b0 && hv <= b1 && hu <= pos_a
-                    }
-                })
-                .unwrap_or(false);
-            let hovered_b = hover_uv_bld
-                .map(|(hu, hv)| {
-                    if is_mlcy {
-                        hu >= b0 && hu <= b1 && hv >= pos_b
-                    } else {
-                        hv >= b0 && hv <= b1 && hu >= pos_b
-                    }
-                })
-                .unwrap_or(false);
+            // A leaf the caller filtered out is skipped whole — not drawn, and
+            // not hoverable either, so nothing invisible reports a position.
+            let show_a = visible_leaves.is_none_or(|v| *v.get(leaf_idx).unwrap_or(&true));
+            let show_b = visible_leaves.is_none_or(|v| *v.get(bank_b_idx).unwrap_or(&true));
+
+            let hovered_a = show_a
+                && hover_uv_bld
+                    .map(|(hu, hv)| {
+                        if is_mlcy {
+                            hu >= b0 && hu <= b1 && hv <= pos_a
+                        } else {
+                            hv >= b0 && hv <= b1 && hu <= pos_a
+                        }
+                    })
+                    .unwrap_or(false);
+            let hovered_b = show_b
+                && hover_uv_bld
+                    .map(|(hu, hv)| {
+                        if is_mlcy {
+                            hu >= b0 && hu <= b1 && hv >= pos_b
+                        } else {
+                            hv >= b0 && hv <= b1 && hu >= pos_b
+                        }
+                    })
+                    .unwrap_or(false);
 
             // Bank A: leaf body runs from its far end up to the aperture tip.
-            match style {
-                // Gradient mesh: transparent at far end, opaque at aperture tip.
-                LeafStyle::Gradient => {
-                    let (ax0, ay0, ax1, ay1) = if is_mlcy {
-                        (b0, pos_a - grad_len, b1, pos_a)
-                    } else {
-                        (pos_a - grad_len, b0, pos_a, b1)
-                    };
-                    let fill = if hovered_a {
-                        leaf_fill_hovered
-                    } else {
-                        leaf_fill
-                    };
-                    let (c00, c10, c01, c11) = if is_mlcy {
-                        (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
-                    } else {
-                        (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
-                    };
-                    let mut m = egui::Mesh::default();
-                    m.colored_vertex(to_screen_bld(ax0, ay0), c00);
-                    m.colored_vertex(to_screen_bld(ax1, ay0), c10);
-                    m.colored_vertex(to_screen_bld(ax0, ay1), c01);
-                    m.colored_vertex(to_screen_bld(ax1, ay1), c11);
-                    m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                    painter.add(egui::Shape::Mesh(Arc::new(m)));
-                    if hovered_a {
-                        let (e0, e1) = if is_mlcy {
-                            ((b0, pos_a), (b1, pos_a))
+            if show_a {
+                match style {
+                    // Gradient mesh: transparent at far end, opaque at aperture tip.
+                    LeafStyle::Gradient => {
+                        let (ax0, ay0, ax1, ay1) = if is_mlcy {
+                            (b0, pos_a - grad_len, b1, pos_a)
                         } else {
-                            ((pos_a, b0), (pos_a, b1))
+                            (pos_a - grad_len, b0, pos_a, b1)
                         };
-                        painter.line_segment(
-                            [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                            leaf_stroke_hovered,
-                        );
+                        let fill = if hovered_a {
+                            leaf_fill_hovered
+                        } else {
+                            leaf_fill
+                        };
+                        let (c00, c10, c01, c11) = if is_mlcy {
+                            (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
+                        } else {
+                            (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
+                        };
+                        let mut m = egui::Mesh::default();
+                        m.colored_vertex(to_screen_bld(ax0, ay0), c00);
+                        m.colored_vertex(to_screen_bld(ax1, ay0), c10);
+                        m.colored_vertex(to_screen_bld(ax0, ay1), c01);
+                        m.colored_vertex(to_screen_bld(ax1, ay1), c11);
+                        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                        painter.add(egui::Shape::Mesh(Arc::new(m)));
+                        if hovered_a {
+                            let (e0, e1) = if is_mlcy {
+                                ((b0, pos_a), (b1, pos_a))
+                            } else {
+                                ((pos_a, b0), (pos_a, b1))
+                            };
+                            painter.line_segment(
+                                [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                                leaf_stroke_hovered,
+                            );
+                        }
                     }
-                }
-                // Light green shade with a border, open at the far end.
-                LeafStyle::Outline | LeafStyle::Wireframe => {
-                    let stroke = if hovered_a {
-                        outline_stroke_hovered
-                    } else {
-                        outline_stroke
-                    };
-                    let fill = match (style, hovered_a) {
-                        (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
-                        (_, true) => outline_fill_hovered,
-                        _ => outline_fill,
-                    };
-                    let (tip, far) = (pos_a, pos_a - outline_leaf_len);
-                    let pts = if is_mlcy {
-                        vec![
-                            to_screen_bld(b0, far),
-                            to_screen_bld(b0, tip),
-                            to_screen_bld(b1, tip),
-                            to_screen_bld(b1, far),
-                        ]
-                    } else {
-                        vec![
-                            to_screen_bld(far, b0),
-                            to_screen_bld(tip, b0),
-                            to_screen_bld(tip, b1),
-                            to_screen_bld(far, b1),
-                        ]
-                    };
-                    if fill != Color32::TRANSPARENT {
-                        painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    // Light green shade with a border, open at the far end.
+                    LeafStyle::Outline | LeafStyle::Wireframe => {
+                        let stroke = if hovered_a {
+                            outline_stroke_hovered
+                        } else {
+                            outline_stroke
+                        };
+                        let fill = match (style, hovered_a) {
+                            (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                            (_, true) => outline_fill_hovered,
+                            _ => outline_fill,
+                        };
+                        let (tip, far) = (pos_a, pos_a - outline_leaf_len);
+                        let pts = if is_mlcy {
+                            vec![
+                                to_screen_bld(b0, far),
+                                to_screen_bld(b0, tip),
+                                to_screen_bld(b1, tip),
+                                to_screen_bld(b1, far),
+                            ]
+                        } else {
+                            vec![
+                                to_screen_bld(far, b0),
+                                to_screen_bld(tip, b0),
+                                to_screen_bld(tip, b1),
+                                to_screen_bld(far, b1),
+                            ]
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            painter.add(egui::Shape::convex_polygon(
+                                pts.clone(),
+                                fill,
+                                Stroke::NONE,
+                            ));
+                        }
+                        painter.add(egui::epaint::PathShape::line(pts, stroke));
                     }
-                    painter.add(egui::epaint::PathShape::line(pts, stroke));
                 }
             }
 
             // Bank B: leaf body runs from the aperture tip to its far end.
-            match style {
-                // Gradient mesh: opaque at aperture tip, transparent at far end.
-                LeafStyle::Gradient => {
-                    let (bx0, by0, bx1, by1) = if is_mlcy {
-                        (b0, pos_b, b1, pos_b + grad_len)
-                    } else {
-                        (pos_b, b0, pos_b + grad_len, b1)
-                    };
-                    let fill = if hovered_b {
-                        leaf_fill_hovered
-                    } else {
-                        leaf_fill
-                    };
-                    let (c00, c10, c01, c11) = if is_mlcy {
-                        (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
-                    } else {
-                        (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
-                    };
-                    let mut m = egui::Mesh::default();
-                    m.colored_vertex(to_screen_bld(bx0, by0), c00);
-                    m.colored_vertex(to_screen_bld(bx1, by0), c10);
-                    m.colored_vertex(to_screen_bld(bx0, by1), c01);
-                    m.colored_vertex(to_screen_bld(bx1, by1), c11);
-                    m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                    painter.add(egui::Shape::Mesh(Arc::new(m)));
-                    if hovered_b {
-                        let (e0, e1) = if is_mlcy {
-                            ((b0, pos_b), (b1, pos_b))
+            if show_b {
+                match style {
+                    // Gradient mesh: opaque at aperture tip, transparent at far end.
+                    LeafStyle::Gradient => {
+                        let (bx0, by0, bx1, by1) = if is_mlcy {
+                            (b0, pos_b, b1, pos_b + grad_len)
                         } else {
-                            ((pos_b, b0), (pos_b, b1))
+                            (pos_b, b0, pos_b + grad_len, b1)
                         };
-                        painter.line_segment(
-                            [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                            leaf_stroke_hovered,
-                        );
+                        let fill = if hovered_b {
+                            leaf_fill_hovered
+                        } else {
+                            leaf_fill
+                        };
+                        let (c00, c10, c01, c11) = if is_mlcy {
+                            (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
+                        } else {
+                            (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
+                        };
+                        let mut m = egui::Mesh::default();
+                        m.colored_vertex(to_screen_bld(bx0, by0), c00);
+                        m.colored_vertex(to_screen_bld(bx1, by0), c10);
+                        m.colored_vertex(to_screen_bld(bx0, by1), c01);
+                        m.colored_vertex(to_screen_bld(bx1, by1), c11);
+                        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                        painter.add(egui::Shape::Mesh(Arc::new(m)));
+                        if hovered_b {
+                            let (e0, e1) = if is_mlcy {
+                                ((b0, pos_b), (b1, pos_b))
+                            } else {
+                                ((pos_b, b0), (pos_b, b1))
+                            };
+                            painter.line_segment(
+                                [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                                leaf_stroke_hovered,
+                            );
+                        }
                     }
-                }
-                // Light green shade with a border, open at the far end.
-                LeafStyle::Outline | LeafStyle::Wireframe => {
-                    let stroke = if hovered_b {
-                        outline_stroke_hovered
-                    } else {
-                        outline_stroke
-                    };
-                    let fill = match (style, hovered_b) {
-                        (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
-                        (_, true) => outline_fill_hovered,
-                        _ => outline_fill,
-                    };
-                    let (tip, far) = (pos_b, pos_b + outline_leaf_len);
-                    let pts = if is_mlcy {
-                        vec![
-                            to_screen_bld(b0, far),
-                            to_screen_bld(b0, tip),
-                            to_screen_bld(b1, tip),
-                            to_screen_bld(b1, far),
-                        ]
-                    } else {
-                        vec![
-                            to_screen_bld(far, b0),
-                            to_screen_bld(tip, b0),
-                            to_screen_bld(tip, b1),
-                            to_screen_bld(far, b1),
-                        ]
-                    };
-                    if fill != Color32::TRANSPARENT {
-                        painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    // Light green shade with a border, open at the far end.
+                    LeafStyle::Outline | LeafStyle::Wireframe => {
+                        let stroke = if hovered_b {
+                            outline_stroke_hovered
+                        } else {
+                            outline_stroke
+                        };
+                        let fill = match (style, hovered_b) {
+                            (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                            (_, true) => outline_fill_hovered,
+                            _ => outline_fill,
+                        };
+                        let (tip, far) = (pos_b, pos_b + outline_leaf_len);
+                        let pts = if is_mlcy {
+                            vec![
+                                to_screen_bld(b0, far),
+                                to_screen_bld(b0, tip),
+                                to_screen_bld(b1, tip),
+                                to_screen_bld(b1, far),
+                            ]
+                        } else {
+                            vec![
+                                to_screen_bld(far, b0),
+                                to_screen_bld(tip, b0),
+                                to_screen_bld(tip, b1),
+                                to_screen_bld(far, b1),
+                            ]
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            painter.add(egui::Shape::convex_polygon(
+                                pts.clone(),
+                                fill,
+                                Stroke::NONE,
+                            ));
+                        }
+                        painter.add(egui::epaint::PathShape::line(pts, stroke));
                     }
-                    painter.add(egui::epaint::PathShape::line(pts, stroke));
                 }
             }
 

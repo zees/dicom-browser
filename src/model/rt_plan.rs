@@ -187,7 +187,44 @@ impl RtPlanBeam {
     fn collect_cumulative(&self, get: impl Fn(&RtControlPoint) -> Option<f32>) -> Option<Vec<f32>> {
         self.control_points.iter().map(get).collect()
     }
+
+    /// Which MLC leaves move somewhere in this beam.
+    ///
+    /// One flag per entry of [`RtControlPoint::mlc_leaf_positions_mm`] (bank A
+    /// then bank B), true when the leaf's position differs from its position at
+    /// the first control point in at least one later one. Leaves that stay
+    /// parked for the whole beam carry no information, so a view may hide them.
+    ///
+    /// `None` means *show everything*, because no leaf can be called static:
+    /// fewer than two control points carry leaf positions, their lengths
+    /// disagree, or the MLC never moves at all (a static field, where hiding
+    /// the static leaves would empty the view).
+    pub fn moving_leaves(&self) -> Option<Vec<bool>> {
+        let mut per_cp = self
+            .control_points
+            .iter()
+            .filter_map(|cp| cp.mlc_leaf_positions_mm.as_deref());
+        let first = per_cp.next()?;
+        let mut moving = vec![false; first.len()];
+        let mut any = false;
+        for positions in per_cp {
+            if positions.len() != first.len() {
+                return None;
+            }
+            for (i, (&p, &p0)) in positions.iter().zip(first).enumerate() {
+                if (p - p0).abs() > LEAF_MOVE_EPS_MM {
+                    moving[i] = true;
+                    any = true;
+                }
+            }
+        }
+        any.then_some(moving)
+    }
 }
+
+/// Below this two leaf positions count as the same (mm) — the precision leaf
+/// positions are read and displayed at.
+pub const LEAF_MOVE_EPS_MM: f32 = 0.05;
 
 // ── Gantry trajectory ────────────────────────────────────────────────────────
 
@@ -484,6 +521,15 @@ mod tests {
         b
     }
 
+    /// Attaches one leaf-position vector per control point (bank A then bank B,
+    /// as DICOM writes them).
+    fn with_leaves(mut b: RtPlanBeam, per_cp: &[&[f32]]) -> RtPlanBeam {
+        for (cp, p) in b.control_points.iter_mut().zip(per_cp) {
+            cp.mlc_leaf_positions_mm = Some(p.to_vec());
+        }
+        b
+    }
+
     /// Dense arc from `first` to `last`, `n` control points, direction declared
     /// from the second control point on — the shape Varian writes.
     fn dense_arc(first: f32, sweep: f32, n: usize, dir: &str) -> RtPlanBeam {
@@ -670,6 +716,65 @@ mod tests {
         b.control_points[0].cumulative_meterset_weight = Some(0.0);
         b.control_points[2].cumulative_meterset_weight = Some(1.0);
         assert_eq!(b.segment_meterset().source, MetersetSource::Uniform);
+    }
+
+    // ── Moving leaves ────────────────────────────────────────────────────────
+
+    #[test]
+    fn only_the_leaves_that_travel_are_reported_as_moving() {
+        // Two leaf pairs; the first sweeps open, the second stays parked closed.
+        let b = with_leaves(
+            beam("mlc", &[(0.0, "NONE"), (0.0, "NONE"), (0.0, "NONE")]),
+            &[
+                &[-10.0, 0.0, 10.0, 0.0],
+                &[-20.0, 0.0, 20.0, 0.0],
+                &[-30.0, 0.0, 30.0, 0.0],
+            ],
+        );
+        assert_eq!(b.moving_leaves(), Some(vec![true, false, true, false]));
+    }
+
+    #[test]
+    fn jitter_below_the_displayed_precision_is_still_parked() {
+        let b = with_leaves(
+            beam("jitter", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[&[-10.0, 5.0], &[-10.02, 5.5]],
+        );
+        assert_eq!(b.moving_leaves(), Some(vec![false, true]));
+    }
+
+    #[test]
+    fn a_beam_whose_mlc_never_moves_hides_nothing() {
+        let b = with_leaves(
+            beam("frozen", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[&[-10.0, 10.0], &[-10.0, 10.0]],
+        );
+        assert_eq!(b.moving_leaves(), None);
+    }
+
+    #[test]
+    fn a_single_control_point_hides_nothing() {
+        let b = with_leaves(beam("one", &[(0.0, "NONE")]), &[&[-10.0, 10.0]]);
+        assert_eq!(b.moving_leaves(), None);
+    }
+
+    #[test]
+    fn disagreeing_leaf_counts_hide_nothing() {
+        // Malformed: the banks cannot be compared index by index, so no leaf may
+        // be called static.
+        let b = with_leaves(
+            beam("ragged", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[&[-10.0, 10.0], &[-10.0, 0.0, 10.0, 0.0]],
+        );
+        assert_eq!(b.moving_leaves(), None);
+    }
+
+    #[test]
+    fn a_beam_without_leaf_data_hides_nothing() {
+        assert_eq!(
+            beam("nomlc", &[(0.0, "NONE"), (0.0, "NONE")]).moving_leaves(),
+            None
+        );
     }
 
     #[test]
