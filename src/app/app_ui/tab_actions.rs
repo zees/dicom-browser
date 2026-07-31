@@ -477,6 +477,7 @@ impl DicomBrowserApp {
                         viewer,
                         backend,
                         browser_id,
+                        ..
                     }) = self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
                     else {
                         self.status = "Delete: no delete-capable backend.".to_owned();

@@ -5,7 +5,7 @@
 //! checkbox tree. The set is enumerated on a background thread — either the
 //! hierarchy scope of the selected node, or the transitive reference closure
 //! of a selected instance (filesystem only) — and delivered via
-//! [`DeleteTab::set_targets`]. The user prunes the selection and presses
+//! [`DeleteTab::set_result`]. The user prunes the selection and presses
 //! **Delete selected**; what that physically does (recycle bin vs. permanent
 //! server-side delete) depends on the backend's [`RemovalMode`].
 
@@ -185,6 +185,9 @@ pub struct DeleteTab {
 
     /// True until the delete set has been enumerated on the worker thread.
     computing: bool,
+    /// Set when the enumeration failed; shown in place of the tree, which would
+    /// otherwise be empty for no visible reason.
+    enumeration_error: Option<String>,
     delete_state: DeleteState,
     rx: Option<Receiver<DeleteMsg>>,
 }
@@ -206,14 +209,25 @@ impl DeleteTab {
             removal_mode,
             max_cover,
             computing: true,
+            enumeration_error: None,
             delete_state: DeleteState::Idle,
             rx: None,
         }
     }
 
+    /// Take the enumeration outcome: either populate the tree from the delete
+    /// set, or record the error to show in its place.
+    pub fn set_result(&mut self, result: Result<Vec<DeleteTarget>, String>) {
+        self.computing = false;
+        match result {
+            Ok(targets) => self.set_targets(targets),
+            Err(e) => self.enumeration_error = Some(e),
+        }
+    }
+
     /// Populate the tree from the enumerated delete set. Everything is checked by
     /// default; studies are expanded, series collapsed to keep large sets compact.
-    pub fn set_targets(&mut self, targets: Vec<DeleteTarget>) {
+    fn set_targets(&mut self, targets: Vec<DeleteTarget>) {
         for t in &targets {
             let st = match self
                 .studies
@@ -384,6 +398,23 @@ impl DeleteTab {
                 ui.label("Computing scope…");
             });
             ui.ctx().request_repaint();
+            return None;
+        }
+
+        if let Some(e) = &self.enumeration_error {
+            let msg = format!("Could not determine what to delete: {e}");
+            ui.label(RichText::new(msg).color(Color32::RED));
+            return None;
+        }
+
+        if self.targets.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Nothing to delete — no instances found for {}.",
+                    self.context_label
+                ))
+                .italics(),
+            );
             return None;
         }
 

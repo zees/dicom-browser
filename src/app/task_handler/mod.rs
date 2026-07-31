@@ -290,8 +290,8 @@ impl DicomBrowserApp {
                     zip_name,
                 } => self.on_zip_extracted(temp_guard, zip_name),
                 TaskResult::ZipExtractFailed { error } => self.on_zip_extract_failed(error),
-                TaskResult::DeleteSetReady { tab_idx, targets } => {
-                    self.on_delete_set_ready(tab_idx, targets)
+                TaskResult::DeleteSetReady { delete_id, result } => {
+                    self.on_delete_set_ready(delete_id, result)
                 }
                 TaskResult::DeleteDone {
                     browser_id,

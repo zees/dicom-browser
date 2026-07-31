@@ -135,3 +135,30 @@ extension (`dicom-gateway/doc/openapi.yaml`):
   5. `allow_delete = false` → failure with the 405 message shown in the tab.
   6. Filesystem regression: Delete + Delete tree still work, Recycle-Bin
      wording unchanged.
+
+## Amendment (2026-07-31) — patient scope no longer re-queries the patient
+
+Shipped as planned, but the patient scope (§1 `Patient(String)`, §2 last bullet)
+turned out to be unsound against a real archive: `collect_scope` asked the server
+for the patient's studies with a QIDO `PatientID` query, which
+
+- **returned nothing** on a DICOM Gateway whenever the ID (or name) contains an
+  underscore — exact single-value matching there answers `PatientID=MC_EXAMPLE_02`
+  with 0 results while `PatientID=MC?EXAMPLE?02` and `…_02*` both match. The
+  Delete tab then showed the patient row with no studies under it and nothing to
+  select (server-side bug, but the client should not depend on that matching);
+- could equally return a **superset** on a looser matcher — studies the user never
+  saw, silently added to a patient-level delete;
+- degenerated into an unfiltered whole-archive query when the patient ID is empty
+  (the tree groups such patients by name).
+
+A patient node on a remote backend is a client-side grouping of study results, so
+it has no server-side identity to re-find. `DeleteScope::Patient` therefore now
+carries `{ patient_id, study_uids }`, filled from the tree in
+`handle_delete_scope`; the DICOMweb backend enumerates those study UIDs directly
+(the Study-scope path, which is UID-keyed and unaffected), and the filesystem
+backend still keys on `patient_id` against its own index. Delete-set enumeration
+errors are no longer swallowed into an empty tree: `TaskResult::DeleteSetReady`
+carries a `Result` and the tab shows the failure, or "nothing to delete" for a
+genuinely empty scope. The tab is addressed by a monotonic `delete_id` rather
+than its index, which shifts if a tab closes while the enumeration runs.

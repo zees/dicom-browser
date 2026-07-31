@@ -299,8 +299,11 @@ pub(super) enum TaskResult {
     /// The delete set for a Delete / Delete-tree tab has been enumerated on a
     /// background thread and is ready to seed the confirmation tree.
     DeleteSetReady {
-        tab_idx: usize,
-        targets: Vec<DeleteTarget>,
+        /// Identifies the Delete tab to seed. Not a tab index: tabs may be
+        /// closed or reordered while the enumeration runs.
+        delete_id: u64,
+        /// The enumerated set, or the error to show in place of the tree.
+        result: Result<Vec<DeleteTarget>, String>,
     },
     /// A delete operation finished; the originating browser tab should be
     /// refreshed.
@@ -462,6 +465,9 @@ pub(super) enum TabContent {
         backend: std::sync::Arc<dyn crate::backend::delete::DeleteCapable>,
         /// Browser tab the delete originated from (refreshed on completion).
         browser_id: u64,
+        /// Identity of this tab for `TaskResult::DeleteSetReady`, which is
+        /// delivered after the tab strip may have changed.
+        delete_id: u64,
     },
     DoseReference {
         /// SOP Instance UID of the RT Plan – used for deduplication.
