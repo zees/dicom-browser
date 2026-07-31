@@ -35,8 +35,14 @@ const WARN_COLOR: Color32 = Color32::from_rgb(230, 160, 70);
 pub enum DeleteMsg {
     /// Files processed so far.
     Progress { done: usize, total: usize },
-    /// Deletion finished: counts of removed and failed instances.
-    Done { deleted: usize, failed: usize },
+    /// Deletion finished: counts of removed and failed instances, plus why the
+    /// failed ones failed (distinct messages — a whole batch usually shares one
+    /// cause, e.g. a server that answers 405 to every request).
+    Done {
+        deleted: usize,
+        failed: usize,
+        reasons: Vec<String>,
+    },
     /// Deletion failed before it could complete.
     Error(String),
 }
@@ -162,7 +168,11 @@ enum DeleteState {
     /// Deletion in flight.
     Running { done: usize, total: usize },
     /// Deletion finished.
-    Done { deleted: usize, failed: usize },
+    Done {
+        deleted: usize,
+        failed: usize,
+        reasons: Vec<String>,
+    },
     /// Deletion failed.
     Error(String),
 }
@@ -306,8 +316,16 @@ impl DeleteTab {
                 DeleteMsg::Progress { done, total } => {
                     self.delete_state = DeleteState::Running { done, total };
                 }
-                DeleteMsg::Done { deleted, failed } => {
-                    self.delete_state = DeleteState::Done { deleted, failed };
+                DeleteMsg::Done {
+                    deleted,
+                    failed,
+                    reasons,
+                } => {
+                    self.delete_state = DeleteState::Done {
+                        deleted,
+                        failed,
+                        reasons,
+                    };
                 }
                 DeleteMsg::Error(e) => self.delete_state = DeleteState::Error(e),
             }
@@ -501,7 +519,11 @@ impl DeleteTab {
                         .animate(true),
                 );
             }
-            DeleteState::Done { deleted, failed } => {
+            DeleteState::Done {
+                deleted,
+                failed,
+                reasons,
+            } => {
                 if *failed == 0 {
                     let msg = match self.removal_mode {
                         RemovalMode::RecycleBin => {
@@ -519,6 +541,12 @@ impl DeleteTab {
                         ))
                         .color(Color32::from_rgb(220, 180, 80)),
                     );
+                    // Without the reason a failed delete is indistinguishable
+                    // from a bug in this app — a server with deletion switched
+                    // off answers every request the same way.
+                    for reason in reasons {
+                        ui.label(RichText::new(format!("• {reason}")).color(Color32::RED));
+                    }
                 }
             }
             DeleteState::Error(e) => {
