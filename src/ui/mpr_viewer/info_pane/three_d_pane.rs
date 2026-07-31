@@ -544,11 +544,13 @@ pub(super) fn point_seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// Draws RT plan beam geometry over the 3D viewport as a 2D overlay.
 ///
 /// Static beams: one dashed line from X-ray source to isocenter.
-/// Arc beams: the source path traced along the beam's unwrapped gantry
-/// trajectory ([`RtPlanBeam::gantry_trajectory`]), with a dashed source line at
-/// the start, at the end, and at every point where the gantry turns around. A
-/// beam that reverses draws each leg at a slightly smaller radius so the legs
-/// stay tellable apart instead of falling on top of each other.
+/// Arc beams: the gantry path swept along the beam's unwrapped trajectory
+/// ([`RtPlanBeam::gantry_trajectory`]), with a dashed source line at the start,
+/// at the end, and at every point where the gantry turns around. The spokes run
+/// the full SAD while the arc is pulled in to `ARC_RADIUS_FRAC` of it, so the
+/// annotation stays inside the viewport; a beam that reverses draws each leg at
+/// a slightly smaller radius again so the legs stay tellable apart instead of
+/// falling on top of each other.
 ///
 /// Returns `(hover_pos, tooltip_text)` when the pointer is within 8 px of
 /// any beam line so the caller can display a styled tooltip.
@@ -566,6 +568,11 @@ pub(super) fn draw_beam_overlays_3d(
     const DASH: f32 = 7.0;
     const GAP: f32 = 4.0;
     const LABEL_INSET: f32 = 18.0;
+    /// The arc is drawn at a fraction of the SAD. At the true source distance a
+    /// 1 m orbit dwarfs the patient and leaves the viewport at any normal zoom;
+    /// pulled in it reads as an annotation spanning the source spokes, which do
+    /// keep their full length.
+    const ARC_RADIUS_FRAC: f32 = 0.5;
     /// Each successive leg of a reversing arc is drawn this much closer in.
     const RUN_RADIUS_STEP: f32 = 0.04;
     const MAX_RUN_INSET: usize = 4;
@@ -599,12 +606,13 @@ pub(super) fn draw_beam_overlays_3d(
         // One polyline per run, each a little further in than the last so the
         // return leg of a reversing arc does not hide under the outward leg.
         let step_deg = (traj.traveled_deg() / 128.0).clamp(1.0, 5.0);
+        let arc_radius = sad * ARC_RADIUS_FRAC;
         let legs: Vec<Vec<[f32; 3]>> = traj
             .runs
             .iter()
             .enumerate()
             .map(|(k, run)| {
-                let r = sad * (1.0 - RUN_RADIUS_STEP * k.min(MAX_RUN_INSET) as f32);
+                let r = arc_radius * (1.0 - RUN_RADIUS_STEP * k.min(MAX_RUN_INSET) as f32);
                 traj.sample_range(run.start, run.end, step_deg)
                     .into_iter()
                     .map(|(g, c)| source_at(iso, g, c, r))

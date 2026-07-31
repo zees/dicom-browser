@@ -238,13 +238,22 @@ pub(super) fn render_beam_plane_slice(
     }
 }
 
+/// Unit vector the beam travels along (source → isocenter) in patient LPS for a
+/// head-first supine patient, from the IEC 61217 gantry and patient-support
+/// angles.
+///
+/// The couch turns the patient about the room-vertical axis, which for HFS is
+/// the patient's A-P axis (+Y): the beam direction is the couch-0 direction
+/// `(-sin g, cos g, 0)` rotated about Y by the couch angle. A gantry-0 beam
+/// therefore stays `(0, 1, 0)` for every couch angle, and a couch-90 arc orbits
+/// in the sagittal plane.
 pub(super) fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
     let gantry = gantry_deg.to_radians();
     let couch = couch_deg.to_radians();
     normalize3([
         -gantry.sin() * couch.cos(),
-        gantry.cos() * couch.cos(),
-        -couch.sin(),
+        gantry.cos(),
+        gantry.sin() * couch.sin(),
     ])
 }
 
@@ -397,6 +406,31 @@ mod tests {
         assert_vec3_close(beam_dir, [0.0, 1.0, 0.0]);
         assert_vec3_close(right, [1.0, 0.0, 0.0]);
         assert_vec3_close(up, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn gantry_zero_beam_is_couch_invariant() {
+        // An AP beam travels along the couch rotation axis, so turning the
+        // couch must not move it.
+        for couch in [0.0, 30.0, 90.0, 290.0, 330.0] {
+            assert_vec3_close(beam_direction(0.0, couch), [0.0, 1.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn couch_rotation_tilts_the_arc_plane_about_y() {
+        // Couch 0: a gantry orbit lies in the transverse plane (normal +Z).
+        for g in [30.0, 90.0, 200.0] {
+            assert!(beam_direction(g, 0.0)[2].abs() <= 1e-4);
+        }
+        // Couch 90: the same orbit lies in the sagittal plane (normal +X);
+        // the gantry-90 lateral beam has become a vertex beam along +Z.
+        for g in [30.0, 90.0, 200.0] {
+            assert!(beam_direction(g, 90.0)[0].abs() <= 1e-4);
+        }
+        assert_vec3_close(beam_direction(90.0, 90.0), [0.0, 0.0, 1.0]);
+        // Couch 270 (= -90) mirrors: vertex beam from the other side.
+        assert_vec3_close(beam_direction(90.0, 270.0), [0.0, 0.0, -1.0]);
     }
 
     #[test]
