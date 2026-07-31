@@ -6,8 +6,9 @@ use crate::config::TabBarPosition;
 use crate::model::extract_data::ExtractionRequest;
 use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::tab_strip::{
-    CLOSE_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
-    TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_tab_shape, strip_frame, tab_palette,
+    CLOSE_SIZE, MENU_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH,
+    TAB_MIN_WIDTH, TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_kebab, paint_tab_shape,
+    strip_frame, tab_palette,
 };
 
 use super::tab_content_view::show_active_tab_content;
@@ -251,7 +252,11 @@ fn draw_one_tab(
         .size()
         .x;
     let leading = if loading { CLOSE_SIZE } else { 0.0 };
-    let w = PAD_LEFT + leading + natural + TEXT_CLOSE_GAP + CLOSE_SIZE + PAD_RIGHT;
+    // `MENU_SIZE` is reserved unconditionally even though the ⋮ is only painted
+    // on the active/hovered tab: sizing it in keeps the tab geometry and the
+    // label's elision point constant, so nothing shifts or re-truncates as the
+    // pointer sweeps across the strip.
+    let w = PAD_LEFT + leading + natural + TEXT_CLOSE_GAP + MENU_SIZE + CLOSE_SIZE + PAD_RIGHT;
     let (min, max) = match orientation {
         // Sidebar tabs share a floor so the stacked column reads as a tidy list;
         // they still cap at the panel width so long labels elide.
@@ -278,7 +283,18 @@ fn draw_one_tab(
         Sense::click(),
     );
 
-    let hovered = body_resp.hovered() && !close_resp.hovered();
+    // "More actions" (⋮) hit area, left of the ✕. Registered like the ✕ so it
+    // wins the click over the tab body. It is always interactive; only the glyph
+    // is conditional, and the glyph shows whenever the pointer is anywhere on
+    // the tab — so an invisible ⋮ can never be under the pointer.
+    let menu_rect = Rect::from_center_size(
+        Pos2::new(close_rect.left() - MENU_SIZE / 2.0, rect.center().y),
+        Vec2::new(MENU_SIZE, CLOSE_SIZE),
+    );
+    let menu_resp = ui.interact(menu_rect, ui.id().with("tab_menu").with(i), Sense::click());
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu_resp));
+
+    let hovered = body_resp.hovered() && !close_resp.hovered() && !menu_resp.hovered();
     paint_tab_shape(ui, rect, orientation, is_active, hovered, pal);
 
     // Leading spinner for tabs whose content is still loading.
@@ -293,7 +309,7 @@ fn draw_one_tab(
     }
 
     // Label, elided with an ellipsis when it does not fit.
-    let text_right = close_rect.left() - TEXT_CLOSE_GAP;
+    let text_right = menu_rect.left() - TEXT_CLOSE_GAP;
     let text_w = (text_right - content_left).max(0.0);
     let text_color = if is_active {
         pal.text_active
@@ -328,6 +344,24 @@ fn draw_one_tab(
     );
     let close_resp = close_resp.on_hover_text("Close tab");
 
+    // ⋮ glyph — the visible cue that this tab has a menu. Painted on the active
+    // tab (a stable, always-present example of the affordance) and on whichever
+    // tab the pointer is over, so the strip stays quiet at rest.
+    if is_active || menu_open || body_resp.hovered() || close_resp.hovered() {
+        let col = if menu_resp.hovered() || menu_open {
+            pal.text_active
+        } else {
+            pal.close_idle
+        };
+        paint_kebab(
+            ui,
+            menu_rect,
+            col,
+            menu_resp.hovered().then_some(pal.close_hover_bg),
+        );
+    }
+    let menu_resp = menu_resp.on_hover_text("Tab actions (or right-click the tab)");
+
     let body_resp = if loading {
         body_resp
     } else {
@@ -336,13 +370,15 @@ fn draw_one_tab(
 
     if close_resp.clicked() {
         *close_idx = Some(i);
-    } else if body_resp.clicked() && !loading {
+    } else if body_resp.clicked() && !menu_resp.clicked() && !loading {
+        // The ⋮ opens the popup below — it must not also switch tabs.
         *clicked_tab = Some(i);
     }
 
-    // The old "..." menu actions now live on the tab's right-click menu.
+    // Right-click anywhere on the tab and the ⋮ button open the *same* menu.
     tab_context_menu(
         &body_resp,
+        &menu_resp,
         i,
         tab,
         tab_count,
@@ -355,11 +391,41 @@ fn draw_one_tab(
     rect
 }
 
-/// Right-click menu for a tab: the specialized/diff/trans-move actions that
-/// used to sit behind the inline "..." button, plus a Close entry.
+/// Wires a tab's two menu routes — right-click anywhere on the tab, and the ⋮
+/// button — to one shared menu body, so the routes cannot drift apart.
 #[allow(clippy::too_many_arguments)]
 fn tab_context_menu(
     resp: &egui::Response,
+    menu_resp: &egui::Response,
+    i: usize,
+    tab: &ViewerTab,
+    tab_count: usize,
+    diff_targets: &[(usize, String)],
+    actions: &mut Vec<TabAction>,
+    close_idx: &mut Option<usize>,
+    close_others: &mut Option<usize>,
+) {
+    let mut body = |ui: &mut egui::Ui| {
+        tab_menu_body(
+            ui,
+            i,
+            tab,
+            tab_count,
+            diff_targets,
+            actions,
+            close_idx,
+            close_others,
+        );
+    };
+    resp.context_menu(&mut body);
+    egui::Popup::menu(menu_resp).show(&mut body);
+}
+
+/// The tab menu itself: the specialized/diff/trans-move actions that used to sit
+/// behind the inline "..." button, plus the Close entries.
+#[allow(clippy::too_many_arguments)]
+fn tab_menu_body(
+    ui: &mut egui::Ui,
     i: usize,
     tab: &ViewerTab,
     tab_count: usize,
@@ -369,7 +435,7 @@ fn tab_context_menu(
     close_others: &mut Option<usize>,
 ) {
     let has_menu = tab_has_instance_menu(tab) && !tab_is_loading(tab);
-    resp.context_menu(|ui| {
+    {
         if has_menu {
             if let Some(action) = tab_specialized_action(tab) {
                 match action {
@@ -442,7 +508,7 @@ fn tab_context_menu(
             *close_others = Some(i);
             ui.close();
         }
-    });
+    }
 }
 
 fn tab_is_loading(tab: &ViewerTab) -> bool {
@@ -462,13 +528,15 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
 }
 
 /// The tab's tooltip: the identifying detail line (if the object carried one)
-/// above the SOP Instance UID / file name.
+/// above the SOP Instance UID / file name, closed by the menu hint — the
+/// zero-pixel half of making the tab's actions discoverable.
 fn tab_hover_text(tab: &ViewerTab) -> String {
     let base = tab_hover_base(tab);
-    match tab.detail.as_deref().map(str::trim) {
+    let ident = match tab.detail.as_deref().map(str::trim) {
         Some(detail) if !detail.is_empty() => format!("{detail}\n{base}"),
         _ => base,
-    }
+    };
+    format!("{ident}\n\nRight-click or ⋮ for actions")
 }
 
 fn tab_hover_base(tab: &ViewerTab) -> String {

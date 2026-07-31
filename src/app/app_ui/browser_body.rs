@@ -19,6 +19,94 @@ enum CheckinAnswer {
 }
 
 impl DicomBrowserApp {
+    /// The loaded attribute-viewer tabs that an instance can be diffed against,
+    /// as `(SOP Instance UID, menu label)`. Feeds the "Diff against open file"
+    /// submenu, which is reachable from the tree row's right-click menu, its ⋮
+    /// button and the menu bar's "Actions" entry alike.
+    pub(super) fn open_attribute_files(&self) -> Vec<(String, String)> {
+        self.instance_tabs
+            .iter()
+            .filter_map(|tab| {
+                if let TabContent::Attribute {
+                    sop_uid,
+                    path,
+                    loading,
+                    ..
+                } = &tab.content
+                {
+                    if *loading || path.as_os_str().is_empty() {
+                        return None;
+                    }
+                    let file_name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let label = if file_name.is_empty() {
+                        tab.label.clone()
+                    } else {
+                        format!("{}: {}", tab.label, file_name)
+                    };
+                    Some((sop_uid.clone(), label))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// The menu bar's "Actions" entry — the same menu the selected tree row
+    /// offers on right-click and behind its ⋮ button, sourced from the very same
+    /// builders in [`tree_view`].
+    ///
+    /// A context menu should never be the *only* route to a command: this is the
+    /// durable one, and it advertises the action vocabulary to users who never
+    /// think to right-click. It is disabled, with the reason on hover, while the
+    /// tree has nothing selected.
+    pub(super) fn show_actions_menu(
+        &self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<tree_view::TreeAction>,
+    ) {
+        let open_attribute_files = self.open_attribute_files();
+        let has_fhir_backend = self.active_fhir_config().is_some();
+        let tab = &self.browser_tabs[self.active_browser];
+        let has_ref_backend = tab.reference_backend.is_some();
+        let has_delete_backend = tab.delete_backend.is_some();
+        let enabled = tab.selection.level() != tree_view::SelectionLevel::None;
+
+        let resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                ui.menu_button("Actions", |ui| {
+                    // Name the scope: these entries act on the tree selection,
+                    // which may be scrolled out of sight.
+                    ui.label(
+                        RichText::new(tree_view::selection_scope_label(&tab.selection))
+                            .small()
+                            .weak(),
+                    );
+                    ui.separator();
+                    let drawn = tree_view::selection_menu(
+                        ui,
+                        &tab.patients,
+                        &tab.selection,
+                        &open_attribute_files,
+                        has_ref_backend,
+                        has_delete_backend,
+                        has_fhir_backend,
+                        actions,
+                    );
+                    if !drawn {
+                        ui.label(RichText::new("Selection is no longer available").weak());
+                    }
+                });
+            })
+            .response;
+        if !enabled {
+            resp.on_hover_text("Select a patient, study, series or instance in the tree first");
+        }
+    }
+
     /// The whole Tree View area: the patient/study tree (plus its tab strip and
     /// connection picker), with the Structure View floating on top of its right
     /// side as an opaque drawer.
@@ -402,36 +490,7 @@ impl DicomBrowserApp {
             }
         }
 
-        let open_attribute_files: Vec<(String, String)> = self
-            .instance_tabs
-            .iter()
-            .filter_map(|tab| {
-                if let TabContent::Attribute {
-                    sop_uid,
-                    path,
-                    loading,
-                    ..
-                } = &tab.content
-                {
-                    if *loading || path.as_os_str().is_empty() {
-                        return None;
-                    }
-                    let file_name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let label = if file_name.is_empty() {
-                        tab.label.clone()
-                    } else {
-                        format!("{}: {}", tab.label, file_name)
-                    };
-                    Some((sop_uid.clone(), label))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let open_attribute_files = self.open_attribute_files();
         let has_fhir_backend = self.active_fhir_config().is_some();
         let tab = &mut self.browser_tabs[self.active_browser];
         let has_ref_backend = tab.reference_backend.is_some();

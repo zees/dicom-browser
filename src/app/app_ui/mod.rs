@@ -81,6 +81,10 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         // Top bar: View menu + optional address bar (shown when browser is on)
         // ----------------------------------------------------------------
+        // Tree actions raised from the menu bar's "Actions" entry. Collected
+        // inside the panel closure (which holds `&mut self`) and dispatched once
+        // it returns, per the deferred-changes rule.
+        let mut menu_tree_actions: Vec<crate::ui::tree_view::TreeAction> = Vec::new();
         if !self.mpr_fullscreen {
             egui::Panel::top("top_panel").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
@@ -119,6 +123,7 @@ impl eframe::App for DicomBrowserApp {
                         ui.checkbox(&mut self.show_structure_view, "Structure View");
                         ui.checkbox(&mut self.show_viewer, "Viewer");
                     });
+                    self.show_actions_menu(ui, &mut menu_tree_actions);
                     ui.menu_button("Tools", |ui| {
                         if ui.button("Lookup Attribute...").clicked() {
                             self.attribute_lookup_dialog.open();
@@ -157,6 +162,9 @@ impl eframe::App for DicomBrowserApp {
                     ui.add_space(4.0);
                 }
             });
+            if !menu_tree_actions.is_empty() {
+                self.handle_tree_actions(menu_tree_actions, ui);
+            }
         } // end if !self.mpr_fullscreen (top panel)
 
         if self.show_about_dialog {
