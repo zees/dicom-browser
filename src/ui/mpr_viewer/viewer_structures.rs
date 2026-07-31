@@ -179,6 +179,7 @@ impl MprViewer {
                 kind: MarkerKind::DoseReference {
                     number: dr.number,
                     description: dr.description.clone(),
+                    calculated_dose_gy: dr.calculated_dose_gy,
                 },
             }
         }));

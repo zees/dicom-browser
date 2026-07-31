@@ -24,6 +24,10 @@ pub struct RtDoseRefPoint {
     pub description: String,
     /// Dose Reference Point Coordinates (300A,0018), patient LPS mm.
     pub point_mm: [f32; 3],
+    /// Dose accumulated at this reference over the whole plan, in Gy — the same
+    /// value the DoseReference Viewer shows (see `DoseReferenceEntry`). `None`
+    /// when no beam dose could be attributed to the reference.
+    pub calculated_dose_gy: Option<f32>,
 }
 
 #[derive(Debug, Clone)]

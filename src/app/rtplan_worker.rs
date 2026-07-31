@@ -479,28 +479,31 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
 /// Dose references of structure type COORDINATES that carry Dose Reference Point
 /// Coordinates. Other structure types (POINT/VOLUME/SITE) describe an ROI rather
 /// than a free point, so they are skipped even when they happen to have a point.
+///
+/// Built on top of [`parse_dose_reference_overview`] so the calculated dose is
+/// the very same number the DoseReference Viewer shows.
 fn parse_dose_ref_points(obj: &DefaultDicomObject) -> Vec<RtDoseRefPoint> {
-    let Ok(elem) = obj.element(TAG_DOSE_REFERENCE_SEQ) else {
-        return Vec::new();
-    };
-    let DicomValue::Sequence(seq) = elem.value() else {
+    let Some(overview) = parse_dose_reference_overview(obj) else {
         return Vec::new();
     };
 
     let mut points = Vec::new();
-    for item in seq.items() {
-        if item_str(item, TAG_DOSE_REFERENCE_STRUCTURE_TYPE).trim() != "COORDINATES" {
+    for entry in &overview.references {
+        if entry.structure_type != "COORDINATES" {
             continue;
         }
-        let number = item_i32(item, TAG_DOSE_REFERENCE_NUMBER).unwrap_or_default();
-        let Some(point_mm) = item_vec3(item, TAG_DOSE_REFERENCE_POINT_COORDINATES) else {
-            debug!("dose reference {number} is COORDINATES but carries no (300A,0018) point");
+        let Some(point_mm) = entry.point_coordinates else {
+            debug!(
+                "dose reference {} is COORDINATES but carries no (300A,0018) point",
+                entry.number
+            );
             continue;
         };
         points.push(RtDoseRefPoint {
-            number,
-            description: item_str(item, TAG_DOSE_REFERENCE_DESCRIPTION),
+            number: entry.number,
+            description: entry.description.clone(),
             point_mm,
+            calculated_dose_gy: entry.calculated_dose,
         });
     }
     points
@@ -775,12 +778,7 @@ mod tests {
         InMemDicomObject::from_element_iter(elems)
     }
 
-    fn as_plan(items: Vec<InMemDicomObject>) -> DefaultDicomObject {
-        let inner = InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_DOSE_REFERENCE_SEQ,
-            VR::SQ,
-            DicomValue::Sequence(DataSetSequence::from(items)),
-        )]);
+    fn with_plan_meta(inner: InMemDicomObject) -> DefaultDicomObject {
         let meta = FileMetaTableBuilder::new()
             .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.5")
             .media_storage_sop_instance_uid("1.0.plan")
@@ -788,6 +786,15 @@ mod tests {
             .build()
             .unwrap();
         inner.with_exact_meta(meta)
+    }
+
+    /// A plan carrying nothing but a Dose Reference Sequence.
+    fn as_plan(items: Vec<InMemDicomObject>) -> DefaultDicomObject {
+        with_plan_meta(InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_DOSE_REFERENCE_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(items)),
+        )]))
     }
 
     #[test]
@@ -824,22 +831,81 @@ mod tests {
                 (6, "", [0.0, 0.0, 0.0]),
             ]
         );
+        // No fraction scheme in this plan, so nothing can be attributed.
+        assert!(points.iter().all(|p| p.calculated_dose_gy.is_none()));
+    }
+
+    /// The point's calculated dose is the one the DoseReference Viewer shows:
+    /// `fractions × BeamDose × CumulativeDoseReferenceCoefficient`, summed over
+    /// the beams — here 20 × 2.5 Gy × 1.0 for the single beam.
+    #[test]
+    fn a_coordinates_point_carries_the_calculated_dose() {
+        let dr_item = dose_ref("7", "COORDINATES", "Ref A", Some(&["1", "2", "3"]));
+        let cp = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_REFERENCED_DOSE_REFERENCE_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![
+                InMemDicomObject::from_element_iter(vec![
+                    DataElement::new(TAG_REFERENCED_DOSE_REFERENCE_NUMBER, VR::IS, "7"),
+                    ds(TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT, &["1.0"]),
+                ]),
+            ])),
+        )]);
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_BEAM_NAME, VR::LO, "B1"),
+            DataElement::new(
+                TAG_CONTROL_POINT_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(vec![cp])),
+            ),
+        ]);
+        let fg = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_FRACTION_GROUP_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "20"),
+            DataElement::new(
+                TAG_REFERENCED_BEAM_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(vec![
+                    InMemDicomObject::from_element_iter(vec![
+                        DataElement::new(TAG_REFERENCED_BEAM_NUMBER, VR::IS, "1"),
+                        ds(TAG_BEAM_DOSE, &["2.5"]),
+                    ]),
+                ])),
+            ),
+        ]);
+
+        let inner = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(
+                TAG_DOSE_REFERENCE_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(vec![dr_item])),
+            ),
+            DataElement::new(
+                TAG_BEAM_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(vec![beam])),
+            ),
+            DataElement::new(
+                TAG_FRACTION_GROUP_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(vec![fg])),
+            ),
+        ]);
+
+        let points = parse_dose_ref_points(&with_plan_meta(inner));
+        assert_eq!(points.len(), 1);
+        let dose = points[0].calculated_dose_gy.expect("calculated dose");
+        assert!((dose - 50.0).abs() < 1e-3, "expected 50 Gy, got {dose}");
     }
 
     #[test]
     fn a_plan_without_a_dose_reference_sequence_yields_no_points() {
-        let meta = FileMetaTableBuilder::new()
-            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.5")
-            .media_storage_sop_instance_uid("1.0.plan")
-            .transfer_syntax("1.2.840.10008.1.2.1")
-            .build()
-            .unwrap();
-        let obj = InMemDicomObject::from_element_iter(vec![DataElement::new(
+        let obj = with_plan_meta(InMemDicomObject::from_element_iter(vec![DataElement::new(
             TAG_RT_PLAN_LABEL,
             VR::SH,
             "Plan",
-        )])
-        .with_exact_meta(meta);
+        )]));
 
         assert!(parse_dose_ref_points(&obj).is_empty());
     }

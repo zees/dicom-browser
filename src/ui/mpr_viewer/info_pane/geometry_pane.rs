@@ -96,6 +96,9 @@ pub(super) fn render_geometry_compact(
         z: f32,
         hu: f32,
         dose_gy: Option<f32>,
+        /// Plan-calculated dose at a dose reference point (`None` for every
+        /// other marker kind) — shown next to the sampled `dose_gy`.
+        calc_dose_gy: Option<f32>,
         desc: String,
         deletable: bool,
     }
@@ -108,6 +111,7 @@ pub(super) fn render_geometry_compact(
             z: m.z_mm,
             hu: m.hu,
             dose_gy: m.dose_gy,
+            calc_dose_gy: m.kind.calculated_dose_gy(),
             desc: m.kind.description(),
             deletable: m.kind.is_deletable(),
         })
@@ -120,17 +124,20 @@ pub(super) fn render_geometry_compact(
         let id = ui.make_persistent_id(("marker_compact", i));
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("({:.1}, {:.1}, {:.1})", snap.x, snap.y, snap.z))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new(&snap.desc).small().color(TEXT_MUTED));
+                // Only the description here: plan-derived ones ("Dose ref 3:
+                // Metastases2") are long enough to push the button out of a
+                // narrow sidebar if the coordinates share the line.
+                ui.label(RichText::new(&snap.desc).small().color(TEXT_PRIMARY));
                 if ui.small_button("View").clicked() {
                     to_jump = Some(i);
                 }
             })
             .body(|ui| {
+                ui.label(
+                    RichText::new(format!("({:.1}, {:.1}, {:.1})", snap.x, snap.y, snap.z))
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("HU: {:.0}", snap.hu))
@@ -142,7 +149,16 @@ pub(super) fn render_geometry_compact(
                             RichText::new(format!("{:.3} Gy", dose))
                                 .small()
                                 .color(TEXT_MUTED),
-                        );
+                        )
+                        .on_hover_text("Measured");
+                    }
+                    if let Some(dose) = snap.calc_dose_gy {
+                        ui.label(
+                            RichText::new(format!("{:.3} Gy", dose))
+                                .small()
+                                .color(TEXT_MUTED),
+                        )
+                        .on_hover_text("Calculated");
                     }
                 });
                 if snap.deletable && ui.small_button("×").clicked() {

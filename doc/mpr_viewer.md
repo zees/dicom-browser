@@ -254,6 +254,8 @@ Markers are drawn in the viewports on the slice they lie on: user-placed points 
 | View button | Jump the 3-D cursor to this marker's position (double-clicking the row does the same) |
 | × button | Delete the marker (user-defined markers only; plan isocenters and dose reference points cannot be deleted) |
 
+In the compact sidebar the same markers are collapsible entries: the description on the header line with a **View** button, and — when unfolded — the coordinates, then the HU and dose values. Dose reference points show two dose figures there: the value sampled from the dose overlay (hover: *Measured*) and the plan's accumulated dose at that reference (hover: *Calculated*), the same number the [Dose Reference viewer](viewers.md#dose-reference-viewer) reports.
+
 **Measurements table** — one row per distance or angle, showing its type, value (mm or °), and a delete button. *"No measurements placed."* is shown when nothing has been added.
 
 ---

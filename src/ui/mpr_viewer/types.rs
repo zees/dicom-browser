@@ -252,7 +252,13 @@ pub enum MarkerKind {
     Isocenter(usize),
     /// A plan dose reference of structure type COORDINATES, identified by its
     /// Dose Reference Number and (possibly empty) description.
-    DoseReference { number: i32, description: String },
+    DoseReference {
+        number: i32,
+        description: String,
+        /// Dose the plan accumulates at this reference, Gy — as shown by the
+        /// DoseReference Viewer, not sampled from an RTDOSE grid.
+        calculated_dose_gy: Option<f32>,
+    },
 }
 
 impl MarkerKind {
@@ -264,6 +270,7 @@ impl MarkerKind {
             MarkerKind::DoseReference {
                 number,
                 description,
+                ..
             } => {
                 if description.is_empty() {
                     format!("Dose ref {number}")
@@ -271,6 +278,16 @@ impl MarkerKind {
                     format!("Dose ref {number}: {description}")
                 }
             }
+        }
+    }
+
+    /// The plan's calculated dose at this marker, Gy — dose references only.
+    pub fn calculated_dose_gy(&self) -> Option<f32> {
+        match self {
+            MarkerKind::DoseReference {
+                calculated_dose_gy, ..
+            } => *calculated_dose_gy,
+            _ => None,
         }
     }
 
