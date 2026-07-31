@@ -243,12 +243,41 @@ pub(super) enum StructureBuildMsg {
 // Public types used by callers of MprViewer
 // ---------------------------------------------------------------------------
 
-/// Distinguishes user-placed markers from plan-derived isocenter markers.
+/// Distinguishes user-placed markers from plan-derived ones (isocenters and
+/// COORDINATES dose reference points). Only `UserDefined` markers are deletable.
 #[derive(Clone)]
 pub enum MarkerKind {
     UserDefined,
     /// 1-based isocenter index (plan may have more than one unique isocenter).
     Isocenter(usize),
+    /// A plan dose reference of structure type COORDINATES, identified by its
+    /// Dose Reference Number and (possibly empty) description.
+    DoseReference { number: i32, description: String },
+}
+
+impl MarkerKind {
+    /// Label shown in the Geometry pane's Description column.
+    pub fn description(&self) -> String {
+        match self {
+            MarkerKind::UserDefined => "user-defined".to_owned(),
+            MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
+            MarkerKind::DoseReference {
+                number,
+                description,
+            } => {
+                if description.is_empty() {
+                    format!("Dose ref {number}")
+                } else {
+                    format!("Dose ref {number}: {description}")
+                }
+            }
+        }
+    }
+
+    /// Plan-derived markers are immutable; only user-placed points can be removed.
+    pub fn is_deletable(&self) -> bool {
+        matches!(self, MarkerKind::UserDefined)
+    }
 }
 
 /// Patient demographics shown in the MPR info pane.

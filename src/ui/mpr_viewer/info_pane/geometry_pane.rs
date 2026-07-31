@@ -1,6 +1,5 @@
 use egui::{Color32, RichText, Sense, Ui};
 
-use super::super::MarkerKind;
 use super::super::MprViewer;
 use super::super::geometry::{dot3, normalize3, patient_to_voxel_unclamped};
 use super::super::types::{AnglePhase, DistancePhase, GeometryItem, GeometryTool, PaneDirtyFlags};
@@ -109,11 +108,8 @@ pub(super) fn render_geometry_compact(
             z: m.z_mm,
             hu: m.hu,
             dose_gy: m.dose_gy,
-            desc: match &m.kind {
-                MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
-                MarkerKind::UserDefined => "user-defined".to_owned(),
-            },
-            deletable: matches!(m.kind, MarkerKind::UserDefined),
+            desc: m.kind.description(),
+            deletable: m.kind.is_deletable(),
         })
         .collect();
 
@@ -259,11 +255,8 @@ pub(super) fn render_geometry(
             .markers
             .iter()
             .map(|m| {
-                let desc = match &m.kind {
-                    MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
-                    MarkerKind::UserDefined => "user-defined".to_owned(),
-                };
-                let deletable = matches!(m.kind, MarkerKind::UserDefined);
+                let desc = m.kind.description();
+                let deletable = m.kind.is_deletable();
                 (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
             })
             .collect();

@@ -42,8 +42,8 @@ use types::{
 // ---------------------------------------------------------------------------
 
 pub use types::{
-    GeometryItem, GeometryTool, LoadedInstanceRef, MarkerKind, PatientInfo, PendingVolumeMeta,
-    PointMarker, RtBundleDisplayInfo, RtDoseSelection,
+    GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
+    RtBundleDisplayInfo, RtDoseSelection,
 };
 
 // ---------------------------------------------------------------------------

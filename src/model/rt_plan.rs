@@ -8,6 +8,22 @@ pub struct RtPlan {
     /// (`YYYY-MM-DD HH:MM:SS`). Empty when the plan carries neither.
     pub datetime: String,
     pub beams: Vec<RtPlanBeam>,
+    /// Dose references of structure type COORDINATES (300A,0014) that carry a
+    /// point (300A,0018) — plain points in patient space, shown in the MPR
+    /// viewer next to the isocenters. Empty when the plan has none.
+    pub dose_ref_points: Vec<RtDoseRefPoint>,
+}
+
+/// A Dose Reference Sequence (300A,0010) item of structure type COORDINATES:
+/// a bare point in patient space, without an ROI or a volume behind it.
+#[derive(Debug, Clone)]
+pub struct RtDoseRefPoint {
+    /// Dose Reference Number (300A,0012).
+    pub number: i32,
+    /// Dose Reference Description (300A,0016). May be empty.
+    pub description: String,
+    /// Dose Reference Point Coordinates (300A,0018), patient LPS mm.
+    pub point_mm: [f32; 3],
 }
 
 #[derive(Debug, Clone)]

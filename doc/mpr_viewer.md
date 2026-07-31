@@ -233,6 +233,8 @@ Dose stops are listed in reverse order (highest dose at the top). A label shows 
 
 Provides the measurement tools and lists placed markers and measurements.
 
+Markers are drawn in the viewports on the slice they lie on: user-placed points as a red circle, plan isocenters as a yellow ✕, and RT Plan dose reference points as a green ✚ with a ring. Plan-derived markers appear automatically when an RT Plan is loaded and cannot be edited or deleted.
+
 **Tool selector:**
 
 | Tool | Usage |
@@ -248,9 +250,9 @@ Provides the measurement tools and lists placed markers and measurements.
 | X, Y, Z | Marker position in millimetres |
 | HU | Hounsfield Unit sampled from the CT volume |
 | Dose | Dose (Gy) sampled from the first visible dose overlay, if present |
-| Description | *user-defined* for placed markers; *Isocenter N* for plan-derived isocenters |
+| Description | *user-defined* for placed markers; *Isocenter N* for plan-derived isocenters; *Dose ref N: description* for RT Plan dose references of structure type COORDINATES |
 | View button | Jump the 3-D cursor to this marker's position (double-clicking the row does the same) |
-| × button | Delete the marker (user-defined markers only; plan isocenters cannot be deleted) |
+| × button | Delete the marker (user-defined markers only; plan isocenters and dose reference points cannot be deleted) |
 
 **Measurements table** — one row per distance or angle, showing its type, value (mm or °), and a delete button. *"No measurements placed."* is shown when nothing has been added.
 

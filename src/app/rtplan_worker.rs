@@ -5,12 +5,13 @@ use std::path::PathBuf;
 
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject, open_file};
+use log::debug;
 
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, RtControlPoint,
-    RtMlcDefinition, RtPlan, RtPlanBeam,
+    RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam,
 };
 
 use super::types::TaskResult;
@@ -471,7 +472,38 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
             &prim_str(obj, TAG_RT_PLAN_TIME),
         ),
         beams,
+        dose_ref_points: parse_dose_ref_points(obj),
     })
+}
+
+/// Dose references of structure type COORDINATES that carry Dose Reference Point
+/// Coordinates. Other structure types (POINT/VOLUME/SITE) describe an ROI rather
+/// than a free point, so they are skipped even when they happen to have a point.
+fn parse_dose_ref_points(obj: &DefaultDicomObject) -> Vec<RtDoseRefPoint> {
+    let Ok(elem) = obj.element(TAG_DOSE_REFERENCE_SEQ) else {
+        return Vec::new();
+    };
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return Vec::new();
+    };
+
+    let mut points = Vec::new();
+    for item in seq.items() {
+        if item_str(item, TAG_DOSE_REFERENCE_STRUCTURE_TYPE).trim() != "COORDINATES" {
+            continue;
+        }
+        let number = item_i32(item, TAG_DOSE_REFERENCE_NUMBER).unwrap_or_default();
+        let Some(point_mm) = item_vec3(item, TAG_DOSE_REFERENCE_POINT_COORDINATES) else {
+            debug!("dose reference {number} is COORDINATES but carries no (300A,0018) point");
+            continue;
+        };
+        points.push(RtDoseRefPoint {
+            number,
+            description: item_str(item, TAG_DOSE_REFERENCE_DESCRIPTION),
+            point_mm,
+        });
+    }
+    points
 }
 
 fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
@@ -705,4 +737,110 @@ fn item_vec3(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 3]> {
 
 fn sorted_pair(a: f32, b: f32) -> [f32; 2] {
     if a <= b { [a, b] } else { [b, a] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::value::DataSetSequence;
+    use dicom_core::{DataElement, VR};
+    use dicom_object::FileMetaTableBuilder;
+
+    /// A multi-valued DS element, as a file parsed off disk would carry it
+    /// (`PrimitiveValue::Strs`, one string per value — not one backslash-joined
+    /// string, which `item_float_values` does not split).
+    fn ds(tag: Tag, values: &[&str]) -> DataElement<InMemDicomObject> {
+        let strs: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+        DataElement::new(
+            tag,
+            VR::DS,
+            dicom_core::PrimitiveValue::Strs(dicom_core::value::C::from_vec(strs)),
+        )
+    }
+
+    fn dose_ref(
+        number: &str,
+        structure_type: &str,
+        desc: &str,
+        point: Option<&[&str]>,
+    ) -> InMemDicomObject {
+        let mut elems = vec![
+            DataElement::new(TAG_DOSE_REFERENCE_NUMBER, VR::IS, number),
+            DataElement::new(TAG_DOSE_REFERENCE_STRUCTURE_TYPE, VR::CS, structure_type),
+            DataElement::new(TAG_DOSE_REFERENCE_DESCRIPTION, VR::LO, desc),
+        ];
+        if let Some(p) = point {
+            elems.push(ds(TAG_DOSE_REFERENCE_POINT_COORDINATES, p));
+        }
+        InMemDicomObject::from_element_iter(elems)
+    }
+
+    fn as_plan(items: Vec<InMemDicomObject>) -> DefaultDicomObject {
+        let inner = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_DOSE_REFERENCE_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(items)),
+        )]);
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.5")
+            .media_storage_sop_instance_uid("1.0.plan")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        inner.with_exact_meta(meta)
+    }
+
+    #[test]
+    fn only_coordinates_dose_references_with_a_point_become_marker_points() {
+        let obj = as_plan(vec![
+            // Kept.
+            dose_ref(
+                "1",
+                "COORDINATES",
+                "Ref Point A",
+                Some(&["-12.5", "3", "-70.25"]),
+            ),
+            // Skipped: not a free point.
+            dose_ref("2", "VOLUME", "PTV", None),
+            dose_ref("3", "SITE", "Prostate", None),
+            // Skipped: an ROI point, not COORDINATES.
+            dose_ref("4", "POINT", "ROI point", Some(&["1", "2", "3"])),
+            // Skipped: COORDINATES without the coordinates.
+            dose_ref("5", "COORDINATES", "No point", None),
+            // Kept, description may be empty.
+            dose_ref("6", "COORDINATES", "", Some(&["0", "0", "0"])),
+        ]);
+
+        let points = parse_dose_ref_points(&obj);
+
+        let got: Vec<(i32, &str, [f32; 3])> = points
+            .iter()
+            .map(|p| (p.number, p.description.as_str(), p.point_mm))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "Ref Point A", [-12.5, 3.0, -70.25]),
+                (6, "", [0.0, 0.0, 0.0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plan_without_a_dose_reference_sequence_yields_no_points() {
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.5")
+            .media_storage_sop_instance_uid("1.0.plan")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        let obj = InMemDicomObject::from_element_iter(vec![DataElement::new(
+            TAG_RT_PLAN_LABEL,
+            VR::SH,
+            "Plan",
+        )])
+        .with_exact_meta(meta);
+
+        assert!(parse_dose_ref_points(&obj).is_empty());
+    }
 }

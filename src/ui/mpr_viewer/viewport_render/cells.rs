@@ -271,6 +271,20 @@ pub(super) fn draw_markers(
                         Stroke::new(1.5, color),
                     );
                 }
+                MarkerKind::DoseReference { .. } => {
+                    // Upright cross + ring, to read apart from the isocenter's X.
+                    let arm = 5.0_f32;
+                    let color = Color32::from_rgb(120, 255, 140);
+                    painter.line_segment(
+                        [Pos2::new(sx - arm, sy), Pos2::new(sx + arm, sy)],
+                        Stroke::new(1.5, color),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(sx, sy - arm), Pos2::new(sx, sy + arm)],
+                        Stroke::new(1.5, color),
+                    );
+                    painter.circle_stroke(Pos2::new(sx, sy), arm * 0.6, Stroke::new(1.0, color));
+                }
                 MarkerKind::UserDefined => {
                     painter.circle_stroke(
                         Pos2::new(sx, sy),
