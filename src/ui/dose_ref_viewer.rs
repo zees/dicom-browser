@@ -393,14 +393,23 @@ fn draw_contributions(ui: &mut egui::Ui, idx: usize, entry: &DoseReferenceEntry)
         });
 }
 
+/// Relative slack on the bound comparisons. The value being tested is not read
+/// from the plan but accumulated as an f32 sum of `fractions × BeamDose × CDRC`
+/// over a dose reference's beams, so a plan that delivers exactly its authored
+/// maximum can still land a few ULPs above it (25 × 2.4 Gy over 4 beams at
+/// coefficient 0.25 sums to 60.000004, not 60.0). This tolerance sits far below
+/// clinical significance and well above that accumulation noise.
+const DOSE_BOUND_REL_TOL: f32 = 1e-5;
+
 /// `Some(true/false)` when both bounds (or one of them) are present; `None` when
 /// no bounds are authored.
 fn within_bounds(value: f32, min: Option<f32>, max: Option<f32>) -> Option<bool> {
     if min.is_none() && max.is_none() {
         return None;
     }
-    let lo_ok = min.is_none_or(|m| value >= m);
-    let hi_ok = max.is_none_or(|m| value <= m);
+    let slack = |bound: f32| bound.abs() * DOSE_BOUND_REL_TOL;
+    let lo_ok = min.is_none_or(|m| value >= m - slack(m));
+    let hi_ok = max.is_none_or(|m| value <= m + slack(m));
     Some(lo_ok && hi_ok)
 }
 
@@ -532,5 +541,60 @@ mod tests {
             layout.rows,
             vec![vec![Some(0), Some(1)], vec![None, Some(2)]]
         );
+    }
+
+    /// Reproduces the calculated dose the way the parser does: a running f32 sum
+    /// of `fractions × BeamDose × CDRC` over a dose reference's beams.
+    fn accumulate(fractions: i32, beams: &[(f32, f32)]) -> f32 {
+        beams
+            .iter()
+            .map(|(dose, coeff)| fractions as f32 * dose * coeff)
+            .sum()
+    }
+
+    #[test]
+    fn no_authored_bounds_yields_no_verdict() {
+        assert_eq!(within_bounds(50.0, None, None), None);
+    }
+
+    #[test]
+    fn a_missing_bound_cannot_be_violated() {
+        assert_eq!(within_bounds(1000.0, Some(40.0), None), Some(true));
+        assert_eq!(within_bounds(0.0, None, Some(60.0)), Some(true));
+    }
+
+    #[test]
+    fn doses_outside_the_bounds_are_still_rejected() {
+        assert_eq!(within_bounds(61.0, None, Some(60.0)), Some(false));
+        assert_eq!(within_bounds(39.0, Some(40.0), None), Some(false));
+        assert_eq!(within_bounds(50.0, Some(40.0), Some(60.0)), Some(true));
+    }
+
+    /// A plan delivering exactly its authored maximum must not be flagged just
+    /// because the f32 accumulation landed a few ULPs on the wrong side.
+    #[test]
+    fn accumulation_noise_at_a_bound_does_not_flag_the_plan() {
+        let calculated = accumulate(25, &[(2.4, 0.25); 4]);
+        assert!(
+            calculated > 60.0,
+            "test needs a sum that overshoots, got {calculated}"
+        );
+        assert_eq!(format!("{calculated:.2}"), "60.00");
+        assert_eq!(within_bounds(calculated, None, Some(60.0)), Some(true));
+
+        // The same slack applies to the lower bound.
+        let under = accumulate(33, &[(1.8, 0.5); 2]);
+        assert!(
+            under < 59.4,
+            "test needs a sum that undershoots, got {under}"
+        );
+        assert_eq!(within_bounds(under, Some(59.4), None), Some(true));
+    }
+
+    /// The slack is negligible next to any real dose discrepancy.
+    #[test]
+    fn the_bound_tolerance_stays_clinically_insignificant() {
+        // 1 cGy over a 60 Gy maximum is still a violation.
+        assert_eq!(within_bounds(60.01, None, Some(60.0)), Some(false));
     }
 }
