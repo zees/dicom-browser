@@ -117,6 +117,10 @@ fn build_layout(refs: &[DoseReferenceEntry]) -> Option<PurposeLayout> {
 #[derive(Default)]
 pub struct DoseRefViewer {
     pub overview: Option<DoseReferenceOverview>,
+    /// Per-row card height of the purpose grid, measured on the previous frame so
+    /// every card in a row can be padded to the tallest one. Immediate mode gives
+    /// us no other way to know a sibling's height before laying it out.
+    row_heights: Vec<f32>,
 }
 
 impl DoseRefViewer {
@@ -153,10 +157,12 @@ impl DoseRefViewer {
                 ui.add_space(6.0);
 
                 match build_layout(&overview.references) {
-                    Some(layout) => draw_purpose_grid(ui, overview, &layout),
+                    Some(layout) => {
+                        draw_purpose_grid(ui, overview, &layout, &mut self.row_heights)
+                    }
                     None => {
                         for (i, entry) in overview.references.iter().enumerate() {
-                            draw_reference(ui, i, entry, true);
+                            draw_reference(ui, i, entry, true, 0.0);
                             ui.add_space(8.0);
                         }
                     }
@@ -165,8 +171,17 @@ impl DoseRefViewer {
     }
 }
 
-fn draw_purpose_grid(ui: &mut egui::Ui, overview: &DoseReferenceOverview, layout: &PurposeLayout) {
+fn draw_purpose_grid(
+    ui: &mut egui::Ui,
+    overview: &DoseReferenceOverview,
+    layout: &PurposeLayout,
+    row_heights: &mut Vec<f32>,
+) {
     let n = layout.columns.len();
+    if row_heights.len() != layout.rows.len() {
+        row_heights.clear();
+        row_heights.resize(layout.rows.len(), 0.0);
+    }
 
     ui.columns(n, |cols| {
         for (ci, col) in layout.columns.iter().enumerate() {
@@ -175,40 +190,51 @@ fn draw_purpose_grid(ui: &mut egui::Ui, overview: &DoseReferenceOverview, layout
         }
     });
 
-    for row in &layout.rows {
+    for (ri, row) in layout.rows.iter().enumerate() {
+        // Cards are padded to the row's height as measured on the previous frame;
+        // `natural` re-measures the unpadded height so a card that shrinks (e.g.
+        // the contributions table collapsing again) lets the row shrink with it.
+        let target = row_heights[ri];
+        let mut natural: f32 = 0.0;
         ui.columns(n, |cols| {
             for (ci, cell) in row.iter().enumerate() {
                 if let Some(idx) = *cell {
                     // Purpose is already the column header — don't repeat it per card.
-                    draw_reference(&mut cols[ci], idx, &overview.references[idx], false);
+                    let h =
+                        draw_reference(&mut cols[ci], idx, &overview.references[idx], false, target);
+                    natural = natural.max(h);
                 }
             }
         });
+        if (natural - target).abs() > 0.5 {
+            row_heights[ri] = natural;
+            ui.ctx().request_repaint();
+        }
         ui.add_space(8.0);
     }
 }
 
+/// Draws one reference card and returns the height its content occupied *before*
+/// being padded out to `min_content_height` (0.0 = no padding).
 fn draw_reference(
     ui: &mut egui::Ui,
     idx: usize,
     entry: &DoseReferenceEntry,
     show_purpose: bool,
-) {
+    min_content_height: f32,
+) -> f32 {
     egui::Frame::group(ui.style())
         .stroke(egui::Stroke::new(1.0, Color32::from_gray(80)))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // ── Title ──────────────────────────────────────────────────────────
-            let title = if entry.description.is_empty() {
-                format!("Dose Reference {}", entry.number)
-            } else {
-                format!("Dose Reference {} — {}", entry.number, entry.description)
-            };
-            ui.label(RichText::new(title).strong().size(15.0));
+            // ── Title: the description alone, so cards sharing a row read as one ─
+            if !entry.description.is_empty() {
+                ui.label(RichText::new(&entry.description).strong().size(15.0));
+            }
 
-            // ── Tags row (type / structure / purpose / interpretation) ─────────
-            let mut tags: Vec<String> = Vec::new();
+            // ── Tags row (number / type / structure / purpose / interpretation) ─
+            let mut tags: Vec<String> = vec![format!("Dose Reference {}", entry.number)];
             if !entry.ref_type.is_empty() {
                 tags.push(entry.ref_type.clone());
             }
@@ -224,13 +250,11 @@ fn draw_reference(
                     entry.dose_value_interpretation
                 ));
             }
-            if !tags.is_empty() {
-                ui.label(
-                    RichText::new(tags.join("   ·   "))
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            }
+            ui.label(
+                RichText::new(tags.join("   ·   "))
+                    .small()
+                    .color(TEXT_SECONDARY),
+            );
 
             // ── Identity / authored detail ─────────────────────────────────────
             if let Some(roi) = entry.referenced_roi_number {
@@ -263,7 +287,15 @@ fn draw_reference(
                 .id_salt(("dose_ref_contrib", idx))
                 .show(ui, |ui| draw_contributions(ui, idx, entry));
             }
-        });
+
+            // Measure before padding, so the caller learns the unpadded height.
+            let natural = ui.min_rect().height();
+            if natural < min_content_height {
+                ui.add_space(min_content_height - natural);
+            }
+            natural
+        })
+        .inner
 }
 
 fn draw_dose_summary(ui: &mut egui::Ui, entry: &DoseReferenceEntry) {
