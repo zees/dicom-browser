@@ -3,6 +3,7 @@
 mod delete;
 pub(crate) mod http;
 mod json;
+mod store_gate;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use http::{
     build_http_client, https_mismatch_hint, is_transient_request_error, reqwest_error_chain,
 };
 use json::{collect_attributes, extract_first_multipart_body, get_tag_str};
+use store_gate::StoreGate;
 
 // ---------------------------------------------------------------------------
 // OPTIONS / Capabilities (PS3.18 §8.9 / Annex H)
@@ -70,6 +72,8 @@ pub struct DicomwebBackend {
     /// Retained so a STOW-RS retry can be issued on a freshly built client —
     /// see [`DicomwebBackend::stow_rs_bytes`].
     jwt_token: Option<String>,
+    /// Keeps large uploads off the wire while anything else is on it.
+    store_gate: StoreGate,
 }
 
 impl DicomwebBackend {
@@ -80,6 +84,7 @@ impl DicomwebBackend {
             base_url: config.address.trim_end_matches('/').to_owned(),
             client,
             jwt_token: config.jwt_token,
+            store_gate: StoreGate::new(),
         }
     }
 
@@ -514,6 +519,7 @@ impl DicomBackend for DicomwebBackend {
                         base_url: (*base_url).clone(),
                         client,
                         jwt_token: None,
+                        store_gate: StoreGate::new(),
                     };
                     backend
                         .fetch_instance_bytes(&study_uid, &series_uid, &sop_uid)
@@ -614,10 +620,14 @@ const STOW_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT_ATTEMPTS: usize = 2;
 
 impl DicomwebBackend {
-    /// Store one Part-10 instance via STOW-RS, re-POSTing transport-level
-    /// failures along [`STOW_RETRY_DELAYS_MS`]. Re-POSTing is safe: a receiver
-    /// that did ingest the instance before going quiet sees the retry as an
-    /// ordinary duplicate store of the same SOP Instance UID, not a new one.
+    /// Store one Part-10 instance via STOW-RS.
+    ///
+    /// Each attempt is admitted through [`StoreGate`], so an instance large
+    /// enough to hold the bottleneck queue full runs with nothing else on the
+    /// wire. Transport-level failures are re-POSTed along
+    /// [`STOW_RETRY_DELAYS_MS`]; re-POSTing is safe, since a receiver that did
+    /// ingest the instance before going quiet sees the retry as an ordinary
+    /// duplicate store of the same SOP Instance UID, not a new one.
     fn stow_rs_bytes(&self, file_bytes: Vec<u8>) -> Result<(), BackendError> {
         let url = self.endpoint("studies");
         let mut last_err = String::new();
@@ -649,6 +659,9 @@ impl DicomwebBackend {
                 std::thread::sleep(wait);
             }
             let client = fresh_client.as_ref().unwrap_or(&self.client);
+            // Held for this attempt only: a large upload takes the wire
+            // exclusively, but must not keep holding it across a drain backoff.
+            let _pass = self.store_gate.admit(file_bytes.len());
             match self.stow_rs_attempt(client, &url, &file_bytes) {
                 Ok(()) => return Ok(()),
                 Err(StowError::Retryable(detail)) => last_err = detail,
