@@ -50,7 +50,7 @@ use crate::ui::{
 
 use self::browser_tab::BrowserTab;
 use self::recent_items::RecentItemsStore;
-use self::types::{DiffSource, TaskResult, ViewerTab};
+use self::types::{DiffSource, PatientTag, TabGroup, TaskResult, ViewerTab};
 
 #[derive(Clone)]
 pub(super) struct TlsCertPromptState {
@@ -74,9 +74,15 @@ pub struct DicomBrowserApp {
     show_structure_view: bool,
     show_viewer: bool,
 
-    // Tabbed viewer (attribute views + series image views)
+    // Tabbed viewer (attribute views + series image views). Flat: the Viewer's
+    // patient tabs are a display-time partition of this vector, so every
+    // `tab_idx` in a `TaskResult` stays a valid index into it.
     instance_tabs: Vec<ViewerTab>,
     active_tab: usize,
+    // Per patient group (`None` = "Misc."), the position *within that group* of
+    // the tab last active in it, so switching patient tabs returns to what the
+    // user was looking at. A cache: clamped on use, never authoritative.
+    last_active_in_group: std::collections::HashMap<Option<(String, String)>, usize>,
     // Where the tab bar sits relative to the views (from AppSettings).
     tab_bar_position: crate::config::TabBarPosition,
 
@@ -171,6 +177,15 @@ impl DicomBrowserApp {
             .unwrap_or_default()
     }
 
+    /// The patient group for a tree patient in the active browser tab. Every
+    /// viewer tab opened from the tree is filed under it.
+    pub(in crate::app) fn patient_group(&self, pi: usize) -> TabGroup {
+        match self.browser_tabs[self.active_browser].patients.get(pi) {
+            Some(p) => TabGroup::of(PatientTag::from_patient(p)),
+            None => TabGroup::Unresolved,
+        }
+    }
+
     /// Create the app with explicit panel visibility and an optional file to preload
     /// into the instance viewer.
     pub fn new_with_options(
@@ -257,6 +272,7 @@ impl DicomBrowserApp {
             show_viewer: preload_file.is_some(),
             instance_tabs,
             active_tab: 0,
+            last_active_in_group: std::collections::HashMap::new(),
             tab_bar_position: AppSettings::load_or_default().tab_bar_position,
             task_rx,
             task_tx,

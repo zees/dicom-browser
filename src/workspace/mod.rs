@@ -173,6 +173,25 @@ pub struct TabRecipe {
     /// The two sides, for `TabKind::Diff`.
     #[serde(default)]
     pub diff: Option<DiffRecipe>,
+    /// Demographics of the patient this tab was filed under, so a restored tab
+    /// lands in the right Viewer patient tab without waiting for its object to
+    /// stream back in. `None` for tabs that belong to no single patient.
+    #[serde(default)]
+    pub patient: Option<PatientRecipe>,
+}
+
+/// Saved patient demographics of a viewer tab (see `TabRecipe::patient`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatientRecipe {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    #[serde(default)]
+    pub birth_date: String,
+    #[serde(default)]
+    pub sex: String,
 }
 
 /// Serializable snapshot of an [`crate::ui::mpr_viewer::MprViewer`]'s
@@ -452,6 +471,12 @@ mod tests {
                 ..Default::default()
             }),
             diff: None,
+            patient: Some(PatientRecipe {
+                id: "PID-1".to_owned(),
+                name: "DOE^JANE".to_owned(),
+                birth_date: "19850312".to_owned(),
+                sex: "F".to_owned(),
+            }),
         });
 
         ws.tabs.push(TabRecipe {
@@ -479,6 +504,8 @@ mod tests {
                     label: "other.dcm".to_owned(),
                 },
             }),
+            // A cross-patient diff belongs to no single patient.
+            patient: None,
         });
 
         let json = serde_json::to_string_pretty(&ws).expect("serialize");
@@ -504,6 +531,25 @@ mod tests {
         assert_eq!(mpr.structures.len(), 1);
         assert_eq!(mpr.structures[0].name, "PTV");
         assert!(matches!(mpr.geometry[0], GeometryDto::Distance { .. }));
+        let patient = tab.patient.as_ref().expect("patient");
+        assert_eq!(patient.id, "PID-1");
+        assert_eq!(patient.birth_date, "19850312");
+        assert!(back.tabs[1].patient.is_none());
+    }
+
+    /// A workspace written before patient demographics were saved still loads;
+    /// its tabs simply carry no patient (the Viewer resolves them as they load).
+    #[test]
+    fn tab_recipe_without_patient_loads() {
+        let json = r#"{
+            "connection_address": "dimse://AET@host:104",
+            "kind": "series",
+            "series_uid": "1.2.3",
+            "label": "CT"
+        }"#;
+        let recipe: TabRecipe = serde_json::from_str(json).expect("deserialize");
+        assert!(recipe.patient.is_none());
+        assert_eq!(recipe.label, "CT");
     }
 
     #[test]

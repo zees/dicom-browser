@@ -362,11 +362,16 @@ pub(super) enum DiffSource {
         /// created. Diff sides fetch from their own backend, so two sources
         /// from different browser tabs can be compared.
         backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
+        /// Patient this instance belongs to, captured at creation. Travels with
+        /// the source so a diff can decide between the patient's own tab and
+        /// "Misc." without re-deriving anything.
+        group: TabGroup,
     },
     Local {
         sop_uid: String,
         path: std::path::PathBuf,
         label: String,
+        group: TabGroup,
     },
 }
 
@@ -382,6 +387,12 @@ impl DiffSource {
         match self {
             DiffSource::Remote { selection, .. } => &selection.label,
             DiffSource::Local { label, .. } => label,
+        }
+    }
+
+    pub fn group(&self) -> &TabGroup {
+        match self {
+            DiffSource::Remote { group, .. } | DiffSource::Local { group, .. } => group,
         }
     }
 }
@@ -501,6 +512,107 @@ pub(super) enum TabContent {
     },
 }
 
+/// Patient demographics carried by a viewer tab so the tab can be filed under
+/// a patient tab in the Viewer.
+///
+/// Grouping identity is `(id, name)` — see [`PatientTag::key`]; `birth_date`
+/// and `sex` are display payload for the patient tab's tooltip. The archive a
+/// tab came from is deliberately *not* part of the identity: the same patient
+/// fetched from two connections shares one patient tab, which is what makes a
+/// cross-archive reconciliation diff land in the patient's own tab.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PatientTag {
+    pub id: String,
+    pub name: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
+}
+
+impl PatientTag {
+    pub fn from_patient(p: &crate::backend::Patient) -> Self {
+        Self {
+            id: p.patient_id.clone(),
+            name: p.patient_name.clone(),
+            birth_date: p.birth_date.clone(),
+            sex: p.sex.clone(),
+        }
+    }
+
+    /// Read the four demographic attributes off a parsed instance. Missing or
+    /// unreadable attributes degrade to empty strings.
+    pub fn from_object(obj: &DefaultDicomObject) -> Self {
+        Self {
+            id: prim_str(obj, TAG_PATIENT_ID),
+            name: prim_str(obj, TAG_PATIENT_NAME),
+            birth_date: prim_str(obj, TAG_PATIENT_BIRTH_DATE),
+            sex: prim_str(obj, TAG_PATIENT_SEX),
+        }
+    }
+
+    /// Grouping identity: PatientID + PatientName, both trimmed.
+    pub fn key(&self) -> (&str, &str) {
+        (self.id.trim(), self.name.trim())
+    }
+}
+
+/// Which patient tab a viewer tab is filed under.
+///
+/// The demographics sit behind an `Arc`: a group is cloned at every tab and
+/// diff-source construction, and `TabContent` (which embeds two of them, via
+/// `DiffSource`) is kept small enough that its variants stay balanced.
+#[derive(Clone, Debug, Default)]
+pub(super) enum TabGroup {
+    Patient(std::sync::Arc<PatientTag>),
+    /// Deliberately not a single patient — a diff across two patients, the FHIR
+    /// notifications view, a delete set spanning patients. Shown under "Misc."
+    /// and never re-homed.
+    Misc,
+    /// Patient not known yet. Shown under "Misc." until the object arrives; the
+    /// task handler then re-homes the tab to its patient.
+    #[default]
+    Unresolved,
+}
+
+impl TabGroup {
+    /// File a tab under a patient.
+    pub fn of(tag: PatientTag) -> Self {
+        TabGroup::Patient(std::sync::Arc::new(tag))
+    }
+
+    /// Demographics when this is a patient group, `None` for "Misc.".
+    pub fn patient(&self) -> Option<&PatientTag> {
+        match self {
+            TabGroup::Patient(tag) => Some(tag),
+            _ => None,
+        }
+    }
+
+    /// Whether two groups belong under the same patient tab. `Misc` and
+    /// `Unresolved` share the single "Misc." tab, so they compare equal.
+    pub fn same_tab(&self, other: &TabGroup) -> bool {
+        match (self.patient(), other.patient()) {
+            (Some(a), Some(b)) => a.key() == b.key(),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+const TAG_PATIENT_NAME: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0010);
+const TAG_PATIENT_ID: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0020);
+const TAG_PATIENT_BIRTH_DATE: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0030);
+const TAG_PATIENT_SEX: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0040);
+
+fn prim_str(obj: &DefaultDicomObject, tag: dicom_core::Tag) -> String {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
 pub(super) struct ViewerTab {
     /// Short display label shown on the tab strip.
     pub label: String,
@@ -515,6 +627,10 @@ pub(super) struct ViewerTab {
     /// tab's connection at open time). Used to record which backend a tab came
     /// from when saving a workspace; empty for tabs with no archive origin.
     pub origin_address: String,
+    /// Patient tab this tab is filed under. Purely a display-time partition:
+    /// `instance_tabs` stays flat and every `tab_idx` in `TaskResult` remains a
+    /// global index into it.
+    pub group: TabGroup,
 }
 
 #[derive(Clone)]

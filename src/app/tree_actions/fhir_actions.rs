@@ -1,5 +1,5 @@
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, TaskResult, ViewerTab};
+use super::super::types::{TabContent, TabGroup, TaskResult, ViewerTab};
 
 impl DicomBrowserApp {
     /// The `FhirConfig` of the active browser tab, if it is a FHIR connection.
@@ -79,6 +79,9 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            // Not a patient's object: the notifications view is a singleton fed
+            // by the shared FHIR state.
+            group: TabGroup::Misc,
             label: "FHIR".to_owned(),
             detail: None,
             content: TabContent::FhirNotifications {
@@ -95,7 +98,12 @@ impl DicomBrowserApp {
     /// `study_uid`. Uses the resource already cached by the FHIR backend when the
     /// tree was listed (no network, works on any server); only falls back to a
     /// per-study query if it isn't cached.
-    pub(in crate::app) fn open_fhir_imaging_study(&mut self, ctx: &egui::Context, study_uid: String) {
+    pub(in crate::app) fn open_fhir_imaging_study(
+        &mut self,
+        ctx: &egui::Context,
+        study_uid: String,
+        group: TabGroup,
+    ) {
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::FhirResource { study_uid: u, .. } if *u == study_uid)
         }) {
@@ -119,6 +127,7 @@ impl DicomBrowserApp {
             let tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
                 origin_address: self.active_origin_address(),
+                group,
                 label,
                 detail: None,
                 content: TabContent::FhirResource {
@@ -142,6 +151,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group,
             label: "ImagingStudy".to_owned(),
             detail: None,
             content: TabContent::FhirResource {

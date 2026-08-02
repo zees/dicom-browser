@@ -23,9 +23,21 @@ use crate::workspace::{DiffSideRecipe, MprState, TabKind, Workspace};
 
 use super::DicomBrowserApp;
 use super::browser_tab::BrowserTab;
+use super::tree_actions::patient_info_from_tag;
 use super::types::{
-    DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
+    DiffSelection, DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TaskResult,
+    ViewerTab,
 };
+
+/// The demographics a tab recipe recorded, if any.
+fn recipe_patient(recipe: &crate::workspace::TabRecipe) -> Option<PatientTag> {
+    recipe.patient.as_ref().map(|p| PatientTag {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        birth_date: p.birth_date.clone(),
+        sex: p.sex.clone(),
+    })
+}
 
 /// How a loaded workspace interacts with the current session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,9 +221,32 @@ impl DicomBrowserApp {
         Some(backend)
     }
 
-    /// Open a viewer tab for one recipe, spawning its worker. Returns the new
-    /// tab index, or `None` when the archive isn't connected or a source is gone.
+    /// Open a viewer tab for one recipe, spawning its worker, and file it under
+    /// the patient the workspace recorded. Returns the new tab index, or `None`
+    /// when the archive isn't connected or a source is gone.
     fn open_recipe(
+        &mut self,
+        recipe: &crate::workspace::TabRecipe,
+        ctx: &egui::Context,
+    ) -> Option<usize> {
+        let tab_idx = self.open_recipe_kind(recipe, ctx)?;
+        // Workspaces written before demographics were saved (and tabs that had
+        // none) leave the tab `Unresolved`; it is re-homed when its object
+        // arrives.
+        if let Some(tag) = recipe_patient(recipe)
+            && let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        {
+            // Seed the MPR patient pane too — a restored viewer would otherwise
+            // show empty demographics until the user re-opens the series.
+            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                viewer.patient = patient_info_from_tag(&tag);
+            }
+            tab.group = TabGroup::of(tag);
+        }
+        Some(tab_idx)
+    }
+
+    fn open_recipe_kind(
         &mut self,
         recipe: &crate::workspace::TabRecipe,
         ctx: &egui::Context,
@@ -243,7 +278,7 @@ impl DicomBrowserApp {
             let study_uid = recipe.study_uid.clone()?;
             self.activate_connection(&recipe.connection_address)?;
             let tab_idx = self.instance_tabs.len();
-            self.open_fhir_imaging_study(ctx, study_uid);
+            self.open_fhir_imaging_study(ctx, study_uid, TabGroup::Unresolved);
             return Some(tab_idx);
         }
 
@@ -305,6 +340,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group: TabGroup::Unresolved,
             label: label.to_owned(),
             detail: None,
             content: TabContent::Mpr {
@@ -435,6 +471,10 @@ impl DicomBrowserApp {
                         label: label.clone(),
                     },
                     backend,
+                    // Demographics are not part of a diff-side recipe; the diff
+                    // tab's own patient comes from the tab recipe (or, failing
+                    // that, from the objects once they load).
+                    group: TabGroup::Unresolved,
                 })
             }
             DiffSideRecipe::Local {
@@ -447,6 +487,7 @@ impl DicomBrowserApp {
                     sop_uid: sop_uid.clone(),
                     path,
                     label: label.clone(),
+                    group: TabGroup::Unresolved,
                 })
             }
         }
@@ -524,6 +565,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group: TabGroup::Unresolved,
             label: label.to_owned(),
             detail: None,
             content: TabContent::Mpr {
@@ -582,6 +624,7 @@ impl DicomBrowserApp {
         let diff_source = DiffSource::Remote {
             selection,
             backend: backend.clone(),
+            group: TabGroup::Unresolved,
         };
 
         let tab_idx = self.instance_tabs.len();
@@ -606,6 +649,7 @@ impl DicomBrowserApp {
         };
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group: TabGroup::Unresolved,
             label: label.to_owned(),
             detail: None,
             content,

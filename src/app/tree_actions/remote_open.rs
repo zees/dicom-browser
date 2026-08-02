@@ -109,6 +109,7 @@ impl DicomBrowserApp {
         if backend::is_structured_report(&modality) {
             self.instance_tabs.push(ViewerTab {
                 origin_address: self.active_origin_address(),
+                group: self.patient_group(pi),
                 label: modality.clone(),
                 detail: None,
                 content: TabContent::StructuredReport {
@@ -121,6 +122,7 @@ impl DicomBrowserApp {
         } else {
             self.instance_tabs.push(ViewerTab {
                 origin_address: self.active_origin_address(),
+                group: self.patient_group(pi),
                 label: modality.clone(),
                 detail: None,
                 content: TabContent::Attribute {
@@ -194,6 +196,7 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: series.modality.clone(),
             detail: None,
             content: TabContent::StructuredReport {
@@ -275,6 +278,7 @@ impl DicomBrowserApp {
 
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: "REG".to_owned(),
             detail: None,
             content: TabContent::Mpr {

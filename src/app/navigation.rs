@@ -11,8 +11,8 @@ use super::DicomBrowserApp;
 use super::browser_tab::QueryCheckin;
 use super::recent_items::RecentItemKind;
 use super::types::{
-    BrowseHint, DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
-    TaskResult, ViewerTab,
+    BrowseHint, DiffSelection, DiffSource, PatientTag, PendingNavigation, SpecializedViewAction,
+    TabContent, TabGroup, TaskResult, ViewerTab,
 };
 
 /// Direction of a keyboard arrow-key move over the patient tree.
@@ -663,6 +663,9 @@ impl DicomBrowserApp {
         let modality = series.modality.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
+        let group = TabGroup::of(PatientTag::from_patient(
+            &self.browser_tabs[tab_idx].patients[pi],
+        ));
 
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid),
@@ -671,9 +674,12 @@ impl DicomBrowserApp {
             self.active_tab = idx;
             self.show_viewer = true;
         } else {
-            let tab_idx = self.instance_tabs.len();
+            // Not `tab_idx` — that is the *browser* tab this navigation runs in,
+            // and it is still needed below to reach the right backend.
+            let new_tab_idx = self.instance_tabs.len();
             self.instance_tabs.push(ViewerTab {
                 origin_address: self.active_origin_address(),
+                group: group.clone(),
                 label: modality.clone(),
                 detail: None,
                 content: TabContent::Attribute {
@@ -693,6 +699,7 @@ impl DicomBrowserApp {
                                 .as_ref()
                                 .expect("backend should exist"),
                         ),
+                        group,
                     },
                     specialized_view: SpecializedViewAction::for_instance(
                         &modality,
@@ -702,7 +709,7 @@ impl DicomBrowserApp {
                     loading: true,
                 },
             });
-            self.active_tab = tab_idx;
+            self.active_tab = new_tab_idx;
             self.show_viewer = true;
 
             let tx = self.task_tx.clone();
@@ -719,7 +726,7 @@ impl DicomBrowserApp {
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
-                    tab_idx,
+                    tab_idx: new_tab_idx,
                     result,
                 });
                 ctx.request_repaint();

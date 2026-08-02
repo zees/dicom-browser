@@ -335,7 +335,7 @@ impl TreeViewState {
 /// Turn a DICOM PN value ("Family^Given^Middle^Prefix^Suffix") into a readable
 /// "Given Family" string, dropping the `^` component separators. Falls back to
 /// the raw value (trimmed of trailing separators) when it isn't in PN form.
-fn format_person_name(raw: &str) -> String {
+pub(crate) fn format_person_name(raw: &str) -> String {
     let mut parts = raw.split('^');
     let family = parts.next().unwrap_or("").trim();
     let given = parts.next().unwrap_or("").trim();

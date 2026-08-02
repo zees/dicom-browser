@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ui::mpr_viewer::MprViewer;
-use crate::workspace::{DiffRecipe, DiffSideRecipe, TabKind, TabRecipe, Workspace};
+use crate::workspace::{DiffRecipe, DiffSideRecipe, PatientRecipe, TabKind, TabRecipe, Workspace};
 
 use super::DicomBrowserApp;
 use super::types::{DiffSource, TabContent, ViewerTab};
@@ -124,6 +124,19 @@ impl DicomBrowserApp {
     /// from an archive (local-file tabs, transient operation tabs, tabs whose
     /// identity UIDs are unknown).
     fn tab_to_recipe(&self, tab: &ViewerTab) -> Option<TabRecipe> {
+        let mut recipe = self.tab_to_recipe_kind(tab)?;
+        // Filed once here rather than in every branch below: the patient is a
+        // property of the tab, not of the kind of object it shows.
+        recipe.patient = tab.group.patient().map(|p| PatientRecipe {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            birth_date: p.birth_date.clone(),
+            sex: p.sex.clone(),
+        });
+        Some(recipe)
+    }
+
+    fn tab_to_recipe_kind(&self, tab: &ViewerTab) -> Option<TabRecipe> {
         let origin = tab.origin_address.clone();
         match &tab.content {
             TabContent::Mpr {
@@ -152,6 +165,7 @@ impl DicomBrowserApp {
                 label: tab.label.clone(),
                 mpr: None,
                 diff: None,
+                patient: None,
             }),
 
             TabContent::Diff {
@@ -181,6 +195,7 @@ impl DicomBrowserApp {
                     label: tab.label.clone(),
                     mpr: None,
                     diff: Some(DiffRecipe { left, right }),
+                    patient: None,
                 })
             }
 
@@ -196,7 +211,9 @@ impl DicomBrowserApp {
     /// browser tabs; a local side keeps its file path.
     fn diff_side_recipe(&self, source: &DiffSource) -> DiffSideRecipe {
         match source {
-            DiffSource::Remote { selection, backend } => {
+            DiffSource::Remote {
+                selection, backend, ..
+            } => {
                 let connection_address = self
                     .browser_tabs
                     .iter()
@@ -213,9 +230,7 @@ impl DicomBrowserApp {
                 }
             }
             DiffSource::Local {
-                sop_uid,
-                path,
-                label,
+                sop_uid, path, label, ..
             } => DiffSideRecipe::Local {
                 path: path.to_string_lossy().into_owned(),
                 sop_uid: sop_uid.clone(),
@@ -294,6 +309,7 @@ impl DicomBrowserApp {
             label: label.to_owned(),
             mpr: Some(viewer.capture_state()),
             diff: None,
+            patient: None,
         })
     }
 }
@@ -319,6 +335,7 @@ fn remote_recipe(
             label: label.to_owned(),
             mpr: None,
             diff: None,
+            patient: None,
         }),
         DiffSource::Local { .. } => None,
     }

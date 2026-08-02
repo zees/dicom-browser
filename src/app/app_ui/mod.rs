@@ -1,12 +1,12 @@
 mod browser_body;
 mod tab_actions;
+mod viewer_area;
 mod workspace_dialogs;
 
 use egui::{Color32, RichText};
 use rfd::FileDialog;
 
 use super::DicomBrowserApp;
-use super::tabs::{area_title_tab, show_instance_tabs};
 use super::types::TabContent;
 use crate::config::AppSettings;
 
@@ -396,17 +396,7 @@ impl eframe::App for DicomBrowserApp {
                     .min_size(viewer_min)
                     .max_size(viewer_max)
                     .show(ui, |ui| {
-                        if area_title_tab(ui, "Viewer") {
-                            self.show_viewer = false;
-                        }
-                        let actions = show_instance_tabs(
-                            &mut self.instance_tabs,
-                            &mut self.active_tab,
-                            self.tab_bar_position,
-                            &mut self.fhir_state,
-                            ui,
-                        );
-                        self.handle_tab_actions(actions, ui.ctx());
+                        self.show_viewer_area(ui);
                     });
             }
         } // end if !self.mpr_fullscreen (status bar + side panels)
@@ -437,17 +427,7 @@ impl eframe::App for DicomBrowserApp {
                     self.show_tree_view_area(ui);
                 } else if self.show_viewer {
                     // Browser is off — viewer fills the full central panel.
-                    if area_title_tab(ui, "Viewer") {
-                        self.show_viewer = false;
-                    }
-                    let actions = show_instance_tabs(
-                        &mut self.instance_tabs,
-                        &mut self.active_tab,
-                        self.tab_bar_position,
-                        &mut self.fhir_state,
-                        ui,
-                    );
-                    self.handle_tab_actions(actions, ui.ctx());
+                    self.show_viewer_area(ui);
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label(

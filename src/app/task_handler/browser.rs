@@ -4,7 +4,7 @@ use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
 use super::super::instance_title::instance_title;
-use super::super::types::{BrowseHint, TabContent};
+use super::super::types::{BrowseHint, PatientTag, TabContent, TabGroup};
 
 fn patient_sort_key(value: &str) -> String {
     value.trim().to_lowercase()
@@ -297,6 +297,11 @@ impl DicomBrowserApp {
                     // since only the retrieved object carries the attributes that
                     // actually identify it.
                     let title = instance_title(&obj);
+                    // A tab opened before its patient was known (deep link,
+                    // restored workspace) is filed now that the object is here.
+                    if matches!(tab.group, TabGroup::Unresolved) {
+                        tab.group = TabGroup::of(PatientTag::from_object(&obj));
+                    }
                     let retitle = match &mut tab.content {
                         TabContent::Attribute {
                             viewer, loading, ..

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, TaskResult, ViewerTab};
+use super::super::types::{TabContent, TabGroup, TaskResult, ViewerTab};
 
 /// Next id handed to a Delete tab. Monotonic and never reused, so the
 /// enumeration result finds its tab even if the tab strip has been reordered
@@ -96,8 +96,7 @@ impl DicomBrowserApp {
             DeleteRequest::Scope(scope),
             context_label,
             tab_label,
-            patient_name,
-            patient_id,
+            self.patient_group(pi),
             ui,
         );
     }
@@ -113,8 +112,6 @@ impl DicomBrowserApp {
         ui: &mut egui::Ui,
     ) {
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let patient_name = patient.patient_name.clone();
-        let patient_id = patient.patient_id.clone();
         let series = &patient.studies[si].series[ri];
         let inst = &series.instances[ii];
         let context_label = format!(
@@ -127,8 +124,7 @@ impl DicomBrowserApp {
             DeleteRequest::ReferenceTree(sop_uid),
             context_label,
             tab_label,
-            patient_name,
-            patient_id,
+            self.patient_group(pi),
             ui,
         );
     }
@@ -141,8 +137,9 @@ impl DicomBrowserApp {
         request: DeleteRequest,
         context_label: String,
         tab_label: String,
-        patient_name: String,
-        patient_id: String,
+        // Patient whose objects are being deleted; also files the tab under
+        // that patient in the Viewer.
+        group: TabGroup,
         ui: &mut egui::Ui,
     ) {
         use crate::backend::delete::CoverLevel;
@@ -161,6 +158,10 @@ impl DicomBrowserApp {
             // it into series/study-level requests (filesystem-only anyway).
             DeleteRequest::ReferenceTree(_) => CoverLevel::Instance,
         };
+        let (patient_name, patient_id) = match group.patient() {
+            Some(p) => (p.name.clone(), p.id.clone()),
+            None => (String::new(), String::new()),
+        };
         let tab = crate::ui::delete_tab::DeleteTab::new(
             context_label,
             patient_name,
@@ -171,6 +172,7 @@ impl DicomBrowserApp {
         let delete_id = NEXT_DELETE_ID.fetch_add(1, Ordering::Relaxed);
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group,
             label: tab_label,
             detail: None,
             content: TabContent::Delete {

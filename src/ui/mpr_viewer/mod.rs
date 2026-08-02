@@ -784,7 +784,7 @@ pub(super) fn format_patient_name(raw: &str) -> String {
 
 /// Format a raw DICOM date string `YYYYMMDD` as `DD.MM.YYYY`.
 /// Returns the original string unchanged if it doesn't match the expected length.
-pub(super) fn format_dicom_date(raw: &str) -> String {
+pub(crate) fn format_dicom_date(raw: &str) -> String {
     let s = raw.trim();
     if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
         format!("{}.{}.{}", &s[6..8], &s[4..6], &s[0..4])

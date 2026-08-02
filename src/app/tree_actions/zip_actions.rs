@@ -179,6 +179,7 @@ impl DicomBrowserApp {
 
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: tab_label,
             detail: None,
             content: TabContent::CreateZip {
