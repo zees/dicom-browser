@@ -50,10 +50,15 @@ pub struct AppSettings {
     /// SpecificCharacterSet (0008,0005). Defaults to ISO_IR 192 (UTF-8).
     #[serde(default)]
     pub cfind_charset: CFindCharacterSet,
-    /// Maximum time (seconds) to wait for a top-level patient/study query before
-    /// it is cancelled. Applies to every backend. `0` disables the timeout.
-    #[serde(default = "default_query_timeout_secs")]
-    pub query_timeout_secs: u64,
+    /// How long (seconds) a top-level patient/study query may run before the UI
+    /// checks back with the user. A slow query is never cancelled behind the
+    /// user's back — the browser tab asks whether to keep waiting, and only the
+    /// user's "Stop" ends it. The interval doubles after each "keep waiting", so
+    /// a genuinely long scan does not nag. Applies to every backend; `0` never
+    /// asks. Read under its former name (`query_timeout_secs`) for configs
+    /// written before the check-in behaviour replaced the hard timeout.
+    #[serde(default = "default_query_checkin_secs", alias = "query_timeout_secs")]
+    pub query_checkin_secs: u64,
     /// Stable per-install identifier embedded in FHIR subscription webhook paths
     /// (`.../webhook/fhir/{client_id}/{sub_id}`). Lets us recognize which
     /// server-side subscriptions belong to this client regardless of host/port.
@@ -119,16 +124,12 @@ fn default_vr_rules() -> Vec<VrColorRule> {
     vec![
         VrColorRule {
             description: "Strings".to_owned(),
-            vrs: vrs(&[
-                "AE", "AS", "CS", "LO", "LT", "SH", "ST", "UC", "UR", "UT",
-            ]),
+            vrs: vrs(&["AE", "AS", "CS", "LO", "LT", "SH", "ST", "UC", "UR", "UT"]),
             color: [0xCE, 0x91, 0x78],
         },
         VrColorRule {
             description: "Numbers".to_owned(),
-            vrs: vrs(&[
-                "DS", "IS", "FL", "FD", "SL", "SS", "SV", "UL", "US", "UV",
-            ]),
+            vrs: vrs(&["DS", "IS", "FL", "FD", "SL", "SS", "SV", "UL", "US", "UV"]),
             color: [0xB5, 0xCE, 0xA8],
         },
         VrColorRule {
@@ -162,7 +163,7 @@ fn default_contour_capture_mm() -> f32 {
     1.0
 }
 
-fn default_query_timeout_secs() -> u64 {
+fn default_query_checkin_secs() -> u64 {
     10
 }
 
@@ -180,7 +181,7 @@ impl Default for AppSettings {
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
-            query_timeout_secs: default_query_timeout_secs(),
+            query_checkin_secs: default_query_checkin_secs(),
             client_id: String::new(),
             webhook_bind_port: default_webhook_bind_port(),
             text_colors: TextColors::default(),
@@ -238,7 +239,10 @@ mod tests {
 
         assert_eq!(back.text_colors.attribute_default, Some([0xD4, 0xD4, 0xD4]));
         assert!(back.text_colors.colorize_values);
-        assert_eq!(back.text_colors.vr_rules.len(), s.text_colors.vr_rules.len());
+        assert_eq!(
+            back.text_colors.vr_rules.len(),
+            s.text_colors.vr_rules.len()
+        );
     }
 
     #[test]

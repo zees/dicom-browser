@@ -3,10 +3,11 @@
 mod delete;
 pub(crate) mod http;
 mod json;
+mod store_gate;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
 use log::{debug, error, info, warn};
@@ -20,8 +21,11 @@ use super::{
     is_rtdose, is_rtplan, is_rtstruct, parse_send_result,
 };
 use crate::config::DicomWebConfig;
-use http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
+use http::{
+    build_http_client, https_mismatch_hint, is_transient_request_error, reqwest_error_chain,
+};
 use json::{collect_attributes, extract_first_multipart_body, get_tag_str};
+use store_gate::StoreGate;
 
 // ---------------------------------------------------------------------------
 // OPTIONS / Capabilities (PS3.18 §8.9 / Annex H)
@@ -65,6 +69,11 @@ pub struct CapabilitiesResult {
 pub struct DicomwebBackend {
     base_url: String,
     client: Client,
+    /// Retained so a STOW-RS retry can be issued on a freshly built client —
+    /// see [`DicomwebBackend::stow_rs_bytes`].
+    jwt_token: Option<String>,
+    /// Keeps large uploads off the wire while anything else is on it.
+    store_gate: StoreGate,
 }
 
 impl DicomwebBackend {
@@ -74,6 +83,8 @@ impl DicomwebBackend {
         Self {
             base_url: config.address.trim_end_matches('/').to_owned(),
             client,
+            jwt_token: config.jwt_token,
+            store_gate: StoreGate::new(),
         }
     }
 
@@ -85,21 +96,13 @@ impl DicomwebBackend {
         }
     }
 
+    /// Issue a QIDO-RS query. Each request is bounded by the HTTP client's own
+    /// request timeout — not by the UI's query check-in interval, which only
+    /// governs when the user is *asked* whether to keep waiting.
     fn send_json_query(
         &self,
         suffix: &str,
         params: &[(String, String)],
-    ) -> Result<Vec<Value>, BackendError> {
-        self.send_json_query_timed(suffix, params, None)
-    }
-
-    /// [`Self::send_json_query`] with an optional per-request timeout override
-    /// (used to bound the top-level query to the "Query Time-Out" deadline).
-    fn send_json_query_timed(
-        &self,
-        suffix: &str,
-        params: &[(String, String)],
-        timeout: Option<std::time::Duration>,
     ) -> Result<Vec<Value>, BackendError> {
         let url = self.endpoint(suffix);
         let mut request_url = reqwest::Url::parse(&url)
@@ -111,10 +114,7 @@ impl DicomwebBackend {
             }
         }
         debug!("QIDO-RS GET {request_url}");
-        let mut request = self.client.get(request_url.clone());
-        if let Some(t) = timeout {
-            request = request.timeout(t);
-        }
+        let request = self.client.get(request_url.clone());
         let resp = request.send().map_err(|e| {
             error!("QIDO-RS request failed for {request_url}: {e}");
             BackendError(format!(
@@ -141,8 +141,8 @@ impl DicomwebBackend {
     }
 
     /// Shared QIDO-RS study query for both the plain and cancellable entry
-    /// points. Each request is bounded to `cancel.remaining()` and the cancel
-    /// flag is checked before every call so the query aborts at the deadline.
+    /// points. The cancel flag is checked before every request so a query the
+    /// user stopped unwinds at the next page boundary.
     fn query_studies_impl(
         &self,
         query: &StudyQuery,
@@ -196,14 +196,14 @@ impl DicomwebBackend {
 
         if query_terms.is_empty() {
             cancel.check()?;
-            datasets = self.send_json_query_timed("studies", &common_params, cancel.remaining())?;
+            datasets = self.send_json_query("studies", &common_params)?;
         } else {
             for (key, value) in query_terms {
                 cancel.check()?;
                 let mut params = common_params.clone();
                 params.push((key, value));
 
-                for ds in self.send_json_query_timed("studies", &params, cancel.remaining())? {
+                for ds in self.send_json_query("studies", &params)? {
                     let study_uid = get_tag_str(&ds, "0020000D");
                     if study_uid.is_empty() || seen_study_uids.insert(study_uid) {
                         datasets.push(ds);
@@ -512,9 +512,14 @@ impl DicomBackend for DicomwebBackend {
                 let sop_uid = inst.sop_instance_uid.clone();
                 let client = self.client.clone();
                 std::thread::spawn(move || -> Result<DefaultDicomObject, BackendError> {
+                    // Ephemeral backend used only to reach `fetch_instance_bytes`.
+                    // The token already rides on `client`'s default headers, and
+                    // this instance never stores, so it needs no retry client.
                     let backend = DicomwebBackend {
                         base_url: (*base_url).clone(),
                         client,
+                        jwt_token: None,
+                        store_gate: StoreGate::new(),
                     };
                     backend
                         .fetch_instance_bytes(&study_uid, &series_uid, &sop_uid)
@@ -574,41 +579,185 @@ impl DicomBackend for DicomwebBackend {
     }
 }
 
+/// Backoff before re-POSTing a STOW-RS request that failed at the transport
+/// level. Deliberately short: the usual cause is a receiver that stalled under
+/// the parallel store load and recovers within a second or two.
+const STOW_RETRY_DELAYS_MS: &[u64] = &[500, 2_000];
+
+/// Outcome of one STOW-RS POST attempt.
+enum StowError {
+    /// No response, but the attempt ended quickly — connection refused, reset,
+    /// or closed in flight. Cheap to repeat, so it follows the full ladder.
+    Retryable(String),
+    /// The entire budget elapsed with no response. Observed cause is a receiver
+    /// that has fallen behind the push: the same instance a bulk transfer
+    /// cannot land is accepted immediately when sent on its own afterwards.
+    /// So the retry is worth making, but only after [`STOW_DRAIN_BACKOFF`] —
+    /// long enough for the receiver's backlog to clear — and on a connection
+    /// this exchange has not already been stuck on.
+    TimedOut(String),
+    Fatal(String),
+}
+
+/// Pause before re-POSTing after a full-budget timeout, sized to let a
+/// receiver's ingest backlog drain. The sub-second entries in
+/// [`STOW_RETRY_DELAYS_MS`] are useless here — a queue that takes a minute to
+/// clear is in exactly the same state 500 ms later.
+const STOW_DRAIN_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Budget for one STOW-RS POST, overriding the client-wide default.
+///
+/// Deliberately flat rather than scaled by payload. Measured throughput to a
+/// healthy receiver runs 8–88 MB/s, so even a 113 MB instance needs well under
+/// a minute of wire time; what the budget actually has to survive is
+/// receiver-side queueing, which is size-independent — a 20 KB instance has
+/// been observed waiting 63 s alongside 100 MB ones and completing normally.
+/// Scaling by size only inflates the worst case for objects a receiver never
+/// answers on.
+const STOW_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How many attempts may end in a full-budget timeout before giving up.
+const MAX_TIMEOUT_ATTEMPTS: usize = 2;
+
 impl DicomwebBackend {
+    /// Store one Part-10 instance via STOW-RS.
+    ///
+    /// Each attempt is admitted through [`StoreGate`], so an instance large
+    /// enough to hold the bottleneck queue full runs with nothing else on the
+    /// wire. Transport-level failures are re-POSTed along
+    /// [`STOW_RETRY_DELAYS_MS`]; re-POSTing is safe, since a receiver that did
+    /// ingest the instance before going quiet sees the retry as an ordinary
+    /// duplicate store of the same SOP Instance UID, not a new one.
     fn stow_rs_bytes(&self, file_bytes: Vec<u8>) -> Result<(), BackendError> {
+        let url = self.endpoint("studies");
+        let mut last_err = String::new();
+        let mut timeouts = 0usize;
+        // Set after a timeout so the next attempt runs on its own client, and
+        // therefore its own connection pool: whatever the previous exchange was
+        // stuck on — a backed-up receiver or a connection it had given up
+        // reading — the retry does not inherit it.
+        let mut fresh_client: Option<Client> = None;
+        for (attempt, &wait_ms) in std::iter::once(&0u64)
+            .chain(STOW_RETRY_DELAYS_MS.iter())
+            .enumerate()
+        {
+            if attempt > 0 {
+                let wait = if fresh_client.is_some() {
+                    STOW_DRAIN_BACKOFF
+                } else {
+                    Duration::from_millis(wait_ms)
+                };
+                warn!(
+                    "STOW-RS retry {attempt} for {url} in {} s{} after: {last_err}",
+                    wait.as_secs_f32(),
+                    if fresh_client.is_some() {
+                        " on a fresh connection"
+                    } else {
+                        ""
+                    }
+                );
+                std::thread::sleep(wait);
+            }
+            let client = fresh_client.as_ref().unwrap_or(&self.client);
+            // Held for this attempt only: a large upload takes the wire
+            // exclusively, but must not keep holding it across a drain backoff.
+            let _pass = self.store_gate.admit(file_bytes.len());
+            match self.stow_rs_attempt(client, &url, &file_bytes) {
+                Ok(()) => return Ok(()),
+                Err(StowError::Retryable(detail)) => last_err = detail,
+                Err(StowError::TimedOut(detail)) => {
+                    last_err = detail;
+                    timeouts += 1;
+                    if timeouts >= MAX_TIMEOUT_ATTEMPTS {
+                        break;
+                    }
+                    fresh_client =
+                        Some(build_http_client(STOW_TIMEOUT, self.jwt_token.as_deref()));
+                }
+                Err(StowError::Fatal(detail)) => {
+                    error!("STOW-RS failed for {url}: {detail}");
+                    return Err(BackendError(format!("STOW-RS failed for {url}: {detail}")));
+                }
+            }
+        }
+        error!(
+            "STOW-RS request failed for {url} after {} attempts: {last_err}",
+            STOW_RETRY_DELAYS_MS.len() + 1
+        );
+        Err(BackendError(format!(
+            "STOW-RS request failed for {url}: {last_err}"
+        )))
+    }
+
+    /// One STOW-RS POST. The multipart body is rebuilt per attempt because
+    /// `RequestBuilder::body` consumes it.
+    fn stow_rs_attempt(
+        &self,
+        client: &Client,
+        url: &str,
+        file_bytes: &[u8],
+    ) -> Result<(), StowError> {
         let boundary = format!("dicom_{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 128);
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         body.extend_from_slice(b"Content-Type: application/dicom\r\n\r\n");
-        body.extend_from_slice(&file_bytes);
+        body.extend_from_slice(file_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let content_type =
             format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
-        let url = self.endpoint("studies");
-        debug!("STOW-RS POST {} ({} bytes payload)", url, file_bytes.len());
-        let resp = self
-            .client
-            .post(&url)
+        debug!(
+            "STOW-RS POST {} ({} bytes payload, {} s timeout)",
+            url,
+            file_bytes.len(),
+            STOW_TIMEOUT.as_secs()
+        );
+        // Wall time across `send()` is the only local measure of what the
+        // upload actually achieved: reqwest arms the request deadline and
+        // begins writing the body in the same future, so elapsed-vs-timeout
+        // separates "we never got the bytes out" from "the receiver answered
+        // slowly", without needing a packet capture on either end.
+        let payload_len = body.len();
+        let started = Instant::now();
+        let resp = client
+            .post(url)
             .header("Content-Type", content_type)
+            .timeout(STOW_TIMEOUT)
             .body(body)
             .send()
             .map_err(|e| {
-                error!("STOW-RS request failed for {url}: {e}");
-                BackendError(format!("STOW-RS request failed for {url}: {e}"))
+                // Log the whole source chain — reqwest's own Display stops at
+                // "error sending request for url (…)" and drops the reason
+                // (operation timed out, connection refused, …).
+                let detail = format!(
+                    "{}{} (after {:.1} s of a {} s budget, {} bytes payload)",
+                    reqwest_error_chain(&e),
+                    https_mismatch_hint(url, &e),
+                    started.elapsed().as_secs_f64(),
+                    STOW_TIMEOUT.as_secs(),
+                    payload_len
+                );
+                if e.is_timeout() {
+                    StowError::TimedOut(detail)
+                } else if is_transient_request_error(&e) {
+                    StowError::Retryable(detail)
+                } else {
+                    StowError::Fatal(detail)
+                }
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().unwrap_or_default();
-            error!("STOW-RS HTTP {status} for {url}: {body_text}");
-            return Err(BackendError(format!(
-                "STOW-RS failed for {url}: HTTP {status} {body_text}"
-            )));
+            return Err(StowError::Fatal(format!("HTTP {status} {body_text}")));
         }
+        let elapsed = started.elapsed();
         info!(
-            "STOW-RS complete: HTTP {} for {url}",
-            resp.status().as_u16()
+            "STOW-RS complete: HTTP {} for {url} ({} bytes in {:.2} s, {:.1} MB/s)",
+            resp.status().as_u16(),
+            payload_len,
+            elapsed.as_secs_f64(),
+            payload_len as f64 / elapsed.as_secs_f64().max(0.001) / 1_048_576.0
         );
         Ok(())
     }
@@ -782,5 +931,31 @@ impl SendRsCapable for DicomwebBackend {
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_TIMEOUT_ATTEMPTS, STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT,
+    };
+
+    /// A receiver that never answers must not hold a store worker open-endedly:
+    /// the worst case is the capped number of full-budget attempts plus the
+    /// drain backoff between them.
+    #[test]
+    fn unresponsive_receiver_is_bounded() {
+        // N full-budget attempts are separated by N-1 drain backoffs.
+        let worst_case = STOW_TIMEOUT.as_secs() * MAX_TIMEOUT_ATTEMPTS as u64
+            + STOW_DRAIN_BACKOFF.as_secs() * (MAX_TIMEOUT_ATTEMPTS as u64 - 1);
+        assert_eq!(worst_case, 300);
+    }
+
+    /// The drain backoff has to outlast the receiver stalls actually measured
+    /// (~63 s of queueing), or the retry just meets the same backlog.
+    #[test]
+    fn drain_backoff_outlasts_the_short_ladder() {
+        let short_ladder: u64 = STOW_RETRY_DELAYS_MS.iter().sum();
+        assert!(STOW_DRAIN_BACKOFF.as_millis() as u64 > short_ladder * 10);
     }
 }

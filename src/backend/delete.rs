@@ -49,8 +49,22 @@ pub struct DeleteTarget {
 /// parent UIDs to build resource URLs, while the filesystem backend keys on
 /// the last element only.
 pub enum DeleteScope {
-    /// Every instance of a patient (`patient_id`).
-    Patient(String),
+    /// Every instance of a patient, given as the studies the browser tree
+    /// shows for that patient.
+    ///
+    /// The study UIDs are carried rather than re-derived from `patient_id`
+    /// because a patient node on a remote backend is a client-side grouping of
+    /// study query results — it has no server-side identity. Re-finding it with
+    /// a QIDO `PatientID` query depends on the server's matching semantics,
+    /// which are not dependable: one gateway returns nothing at all for IDs
+    /// containing `_`, and a looser matcher would return studies the user never
+    /// saw. Enumerating the listed studies is exact on every backend and keeps
+    /// the delete set equal to what the user is looking at. The filesystem
+    /// backend ignores the list and keys on `patient_id` against its own index.
+    Patient {
+        patient_id: String,
+        study_uids: Vec<String>,
+    },
     /// Every instance of a study.
     Study { study_uid: String },
     /// Every instance of a series.
@@ -73,7 +87,7 @@ impl DeleteScope {
     /// no license to delete the whole series.
     pub fn max_cover(&self) -> CoverLevel {
         match self {
-            DeleteScope::Patient(_) | DeleteScope::Study { .. } => CoverLevel::Study,
+            DeleteScope::Patient { .. } | DeleteScope::Study { .. } => CoverLevel::Study,
             DeleteScope::Series { .. } => CoverLevel::Series,
             DeleteScope::Instance { .. } => CoverLevel::Instance,
         }

@@ -4,10 +4,10 @@ mod tab_actions;
 use egui::{Color32, RichText};
 use rfd::FileDialog;
 
-use crate::config::AppSettings;
 use super::DicomBrowserApp;
 use super::tabs::{area_title_tab, show_instance_tabs};
 use super::types::TabContent;
+use crate::config::AppSettings;
 
 impl eframe::App for DicomBrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -81,6 +81,10 @@ impl eframe::App for DicomBrowserApp {
         // ----------------------------------------------------------------
         // Top bar: View menu + optional address bar (shown when browser is on)
         // ----------------------------------------------------------------
+        // Tree actions raised from the menu bar's "Actions" entry. Collected
+        // inside the panel closure (which holds `&mut self`) and dispatched once
+        // it returns, per the deferred-changes rule.
+        let mut menu_tree_actions: Vec<crate::ui::tree_view::TreeAction> = Vec::new();
         if !self.mpr_fullscreen {
             egui::Panel::top("top_panel").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
@@ -119,6 +123,7 @@ impl eframe::App for DicomBrowserApp {
                         ui.checkbox(&mut self.show_structure_view, "Structure View");
                         ui.checkbox(&mut self.show_viewer, "Viewer");
                     });
+                    self.show_actions_menu(ui, &mut menu_tree_actions);
                     ui.menu_button("Tools", |ui| {
                         if ui.button("Lookup Attribute...").clicked() {
                             self.attribute_lookup_dialog.open();
@@ -157,6 +162,9 @@ impl eframe::App for DicomBrowserApp {
                     ui.add_space(4.0);
                 }
             });
+            if !menu_tree_actions.is_empty() {
+                self.handle_tree_actions(menu_tree_actions, ui);
+            }
         } // end if !self.mpr_fullscreen (top panel)
 
         if self.show_about_dialog {
@@ -189,11 +197,11 @@ impl eframe::App for DicomBrowserApp {
             s.disable_splash = self.settings_dialog.applied_disable_splash();
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
-            s.query_timeout_secs = self.settings_dialog.applied_query_timeout_secs();
+            s.query_checkin_secs = self.settings_dialog.applied_query_checkin_secs();
             s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
             s.text_colors = self.settings_dialog.applied_text_colors();
             self.tab_bar_position = s.tab_bar_position;
-            self.query_timeout_secs = s.query_timeout_secs;
+            self.query_checkin_secs = s.query_checkin_secs;
             // Apply the new webhook port live; it rebinds on the next create/refresh.
             self.fhir_state.bind_port = s.webhook_bind_port;
             crate::ui::text_colors::set(&s.text_colors);
@@ -266,13 +274,6 @@ impl eframe::App for DicomBrowserApp {
 
         if self.show_recent_items_dialog {
             self.show_recent_items_window(ui.ctx());
-        }
-
-        if let Some(dlg) = self.mlc_viewer_dialog.as_mut() {
-            dlg.show(ui.ctx());
-            if !dlg.open {
-                self.mlc_viewer_dialog = None;
-            }
         }
 
         self.attribute_lookup_dialog.show(ui.ctx());

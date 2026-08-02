@@ -105,9 +105,9 @@ pub struct SettingsDialog {
     disable_splash: bool,
     tab_bar_position: TabBarPosition,
     cfind_charset: CFindCharacterSet,
-    /// Last valid parsed value; `query_timeout_text` is the editable buffer.
-    query_timeout_secs: u64,
-    query_timeout_text: String,
+    /// Last valid parsed value; `query_checkin_text` is the editable buffer.
+    query_checkin_secs: u64,
+    query_checkin_text: String,
     /// Local port for the FHIR subscription webhook listener. `_text` is the
     /// editable buffer; `webhook_bind_port` holds the last valid parse.
     webhook_bind_port: u16,
@@ -152,8 +152,8 @@ impl Default for SettingsDialog {
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
-            query_timeout_secs: 10,
-            query_timeout_text: "10".to_owned(),
+            query_checkin_secs: 10,
+            query_checkin_text: "10".to_owned(),
             webhook_bind_port: 9090,
             webhook_bind_port_text: "9090".to_owned(),
             log_level_changed: false,
@@ -177,8 +177,8 @@ impl SettingsDialog {
         self.iso_smoothing = s.iso_smoothing;
         self.show_bone_surface = s.show_bone_surface;
         self.cfind_charset = s.cfind_charset;
-        self.query_timeout_secs = s.query_timeout_secs;
-        self.query_timeout_text = s.query_timeout_secs.to_string();
+        self.query_checkin_secs = s.query_checkin_secs;
+        self.query_checkin_text = s.query_checkin_secs.to_string();
         self.webhook_bind_port = s.webhook_bind_port;
         self.webhook_bind_port_text = s.webhook_bind_port.to_string();
         self.text_colors = s.text_colors.clone();
@@ -371,14 +371,14 @@ impl SettingsDialog {
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Query time-out (s):");
-                let before = self.query_timeout_text.clone();
+                ui.label("Ask if query exceeds (s):");
+                let before = self.query_checkin_text.clone();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.query_timeout_text).desired_width(60.0),
+                    egui::TextEdit::singleline(&mut self.query_checkin_text).desired_width(60.0),
                 );
-                if self.query_timeout_text != before {
-                    if let Ok(v) = self.query_timeout_text.trim().parse::<u64>() {
-                        self.query_timeout_secs = v;
+                if self.query_checkin_text != before {
+                    if let Ok(v) = self.query_checkin_text.trim().parse::<u64>() {
+                        self.query_checkin_secs = v;
                     }
                     self.dirty = true;
                 }
@@ -408,9 +408,10 @@ impl SettingsDialog {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "A query that runs longer than the time-out is cancelled on any backend, and \
-                 you are asked to search for a specific patient name or ID. Use 0 to disable \
-                 the time-out.",
+                "A query is never cancelled automatically: once it has run this long the \
+                 browser tab asks whether to keep waiting or stop. Each \"Keep waiting\" \
+                 doubles the interval, so a slow but healthy query (e.g. indexing a large \
+                 folder on a network share) does not keep asking. Use 0 to never ask.",
             )
             .small()
             .weak(),
@@ -585,13 +586,23 @@ impl SettingsDialog {
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Attribute viewer text:");
-                if show_default_color_row(ui, "attr_default", &mut self.text_colors.attribute_default, theme_rgb) {
+                if show_default_color_row(
+                    ui,
+                    "attr_default",
+                    &mut self.text_colors.attribute_default,
+                    theme_rgb,
+                ) {
                     self.dirty = true;
                 }
                 ui.end_row();
 
                 ui.label("Tree view text:");
-                if show_default_color_row(ui, "tree_default", &mut self.text_colors.tree_default, theme_rgb) {
+                if show_default_color_row(
+                    ui,
+                    "tree_default",
+                    &mut self.text_colors.tree_default,
+                    theme_rgb,
+                ) {
                     self.dirty = true;
                 }
                 ui.end_row();
@@ -686,8 +697,7 @@ impl SettingsDialog {
                                             if ui.small_button("▲").clicked() && idx > 0 {
                                                 pending_edit = Some(VrRowEdit::MoveUp(idx));
                                             }
-                                            if ui.small_button("▼").clicked()
-                                                && idx + 1 < row_count
+                                            if ui.small_button("▼").clicked() && idx + 1 < row_count
                                             {
                                                 pending_edit = Some(VrRowEdit::MoveDown(idx));
                                             }
@@ -836,8 +846,8 @@ impl SettingsDialog {
         self.cfind_charset
     }
 
-    pub fn applied_query_timeout_secs(&self) -> u64 {
-        self.query_timeout_secs
+    pub fn applied_query_checkin_secs(&self) -> u64 {
+        self.query_checkin_secs
     }
 
     pub fn applied_webhook_bind_port(&self) -> u16 {

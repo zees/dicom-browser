@@ -1,7 +1,13 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, TaskResult, ViewerTab};
+
+/// Next id handed to a Delete tab. Monotonic and never reused, so the
+/// enumeration result finds its tab even if the tab strip has been reordered
+/// or shortened while the worker ran.
+static NEXT_DELETE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What a Delete tab should enumerate on its worker thread.
 enum DeleteRequest {
@@ -71,7 +77,17 @@ impl DicomBrowserApp {
                 )
             }
             _ => (
-                DeleteScope::Patient(patient_id.clone()),
+                DeleteScope::Patient {
+                    patient_id: patient_id.clone(),
+                    // The studies the tree shows for this patient; remote
+                    // backends cannot re-find the patient reliably on their own
+                    // (see `DeleteScope::Patient`).
+                    study_uids: patient
+                        .studies
+                        .iter()
+                        .map(|s| s.study_instance_uid.clone())
+                        .collect(),
+                },
                 format!("Patient {patient_name} [{patient_id}]"),
                 format!("Delete: {patient_name}"),
             ),
@@ -152,17 +168,19 @@ impl DicomBrowserApp {
             delete_backend.removal_mode(),
             max_cover,
         );
+        let delete_id = NEXT_DELETE_ID.fetch_add(1, Ordering::Relaxed);
         self.instance_tabs.push(ViewerTab {
             label: tab_label,
+            detail: None,
             content: TabContent::Delete {
                 viewer: Box::new(tab),
                 backend: Arc::clone(delete_backend),
                 browser_id: self.browser_tabs[self.active_browser].id,
+                delete_id,
             },
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
-        let tab_idx = self.active_tab;
 
         let delete_backend = Arc::clone(delete_backend);
         let tx = self.task_tx.clone();
@@ -174,14 +192,14 @@ impl DicomBrowserApp {
                     delete_backend.collect_reference_closure(&sop_uid)
                 }
             };
-            let targets = match result {
-                Ok(targets) => targets,
-                Err(e) => {
-                    log::warn!("[APP] delete enumeration failed: {e}");
-                    Vec::new()
-                }
-            };
-            let _ = tx.send(TaskResult::DeleteSetReady { tab_idx, targets });
+            // An enumeration failure is shown in the tab: an empty tree the user
+            // cannot act on is otherwise indistinguishable from a scope that
+            // genuinely holds nothing.
+            let result = result.map_err(|e| {
+                log::warn!("[APP] delete enumeration failed: {e}");
+                e.0
+            });
+            let _ = tx.send(TaskResult::DeleteSetReady { delete_id, result });
             ctx.request_repaint();
         });
     }

@@ -12,6 +12,7 @@ mod dose_worker;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
 mod for_graph;
+mod instance_title;
 mod kos_worker;
 mod local_files;
 mod navigation;
@@ -38,11 +39,11 @@ pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
 
 use crate::config::{AppSettings, Config};
-use crate::model::{RawFrame, RtBundleState};
+use crate::model::RawFrame;
 use crate::ui::{
     address_bar::AddressBar, attribute_lookup_dialog::AttributeLookupDialog,
     fhir_subscriptions_dialog::FhirSubscriptionsDialog, settings_dialog::SettingsDialog,
-    structure_view::StructureViewContent, trans_move_dialog::TransMoveDialog,
+    trans_move_dialog::TransMoveDialog,
 };
 
 use self::browser_tab::BrowserTab;
@@ -70,8 +71,6 @@ pub struct DicomBrowserApp {
     show_browser: bool,
     show_structure_view: bool,
     show_viewer: bool,
-    // Which content the Structure View panel displays.
-    structure_view_content: StructureViewContent,
 
     // Tabbed viewer (attribute views + series image views)
     instance_tabs: Vec<ViewerTab>,
@@ -90,9 +89,9 @@ pub struct DicomBrowserApp {
     // holds frames; finalized once the inbox drains.
     pending_done: std::collections::HashSet<usize>,
 
-    // Maximum seconds a top-level query may run before it is cancelled
-    // (0 = no timeout). Mirrors AppSettings::query_timeout_secs.
-    query_timeout_secs: u64,
+    // Seconds a top-level query may run before the tab asks the user whether to
+    // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
+    query_checkin_secs: u64,
 
     // Status bar message
     status: String,
@@ -111,12 +110,6 @@ pub struct DicomBrowserApp {
 
     // Trans-Move dialog.
     trans_move_dialog: TransMoveDialog,
-
-    // RT Bundle viewer state. Populated when the user triggers "View RT Data".
-    rt_bundle_state: Option<RtBundleState>,
-
-    // Standalone MLC leaf position viewer dialog.
-    mlc_viewer_dialog: Option<crate::ui::mlc_view::MlcViewerDialog>,
 
     // Recent open items (local files now; URL-backed items later).
     recent_items: Option<RecentItemsStore>,
@@ -237,7 +230,6 @@ impl DicomBrowserApp {
             show_browser,
             show_structure_view,
             show_viewer: preload_file.is_some(),
-            structure_view_content: StructureViewContent::default(),
             instance_tabs,
             active_tab: 0,
             tab_bar_position: AppSettings::load_or_default().tab_bar_position,
@@ -245,7 +237,7 @@ impl DicomBrowserApp {
             task_tx,
             frame_inbox: std::collections::VecDeque::new(),
             pending_done: std::collections::HashSet::new(),
-            query_timeout_secs: AppSettings::load_or_default().query_timeout_secs,
+            query_checkin_secs: AppSettings::load_or_default().query_checkin_secs,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {
@@ -256,8 +248,6 @@ impl DicomBrowserApp {
             show_about_dialog: false,
             settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
-            rt_bundle_state: None,
-            mlc_viewer_dialog: None,
             recent_items,
             recent_items_error,
             show_recent_items_dialog: false,

@@ -49,6 +49,14 @@ pub(crate) fn reqwest_error_chain(e: &reqwest::Error) -> String {
     msg
 }
 
+/// True when a request failed before any response was received: a connect
+/// failure, a receiver that stalled past the client timeout, or a connection
+/// dropped in flight. Those are worth re-sending; a status, redirect or decode
+/// error means the server did answer and a retry would only repeat it.
+pub(crate) fn is_transient_request_error(e: &reqwest::Error) -> bool {
+    e.is_timeout() || e.is_connect() || e.is_request()
+}
+
 pub(crate) fn https_mismatch_hint(url: &str, e: &reqwest::Error) -> &'static str {
     let is_http = url.trim_start().to_ascii_lowercase().starts_with("http://");
     let is_transport_error =

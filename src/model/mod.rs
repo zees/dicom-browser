@@ -1,5 +1,6 @@
 pub mod cursor;
 pub mod extract_data;
+pub mod fluence;
 pub mod image_volume;
 pub mod overlay;
 pub mod raw_frame;
@@ -11,6 +12,9 @@ pub mod windowing;
 
 // Convenient re-exports used throughout the crate.
 pub use cursor::Cursor3D;
+pub use fluence::{
+    FluenceGrid, FluenceMap, FluenceOptions, FluenceStats, compute_fluence, empty_map,
+};
 pub use image_volume::ImageVolume;
 pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
@@ -22,7 +26,10 @@ pub use rt_bundle::{
     classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
-pub use rt_plan::{BeamTrajectory, RtControlPoint, RtMlcDefinition, RtPlan, RtPlanBeam, Run};
+pub use rt_plan::{
+    BeamTrajectory, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtControlPoint,
+    RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam, Run, SegmentMeterset,
+};
 pub use structures::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource, SegMask,
     Structure3D, StructureGeometry, StructureSource,

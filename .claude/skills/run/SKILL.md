@@ -36,6 +36,7 @@ CLI argument forms (see `src/main.rs`):
 
 1. Pick the connection (dropdown, top of the Browser panel).
 2. Tree: Patient → Study → Series → Instance; right-click for context actions
-   (`View Series` on a series, `View` on KOS/RTSTRUCT/SEG instances → MPR viewer).
+   (`View Series` on an image series — other modalities show their own view entry
+   instead; `View` on KOS/RTSTRUCT/SEG instances → MPR viewer).
 3. MPR viewer: info panes (ROIs, DVH, 3D, …) via the pane buttons; the sidebar has a
    compact variant of the same panes.

@@ -24,6 +24,10 @@ pub const PAD_LEFT: f32 = 9.0;
 pub const PAD_RIGHT: f32 = 7.0;
 pub const CLOSE_SIZE: f32 = 16.0;
 pub const TEXT_CLOSE_GAP: f32 = 5.0;
+/// Width of the "more actions" (⋮) hit area sitting left of the ✕. Narrower than
+/// `CLOSE_SIZE` because the glyph is only three dots — the slot is reserved in
+/// every tab's width so the label never re-elides when the ⋮ fades in on hover.
+pub const MENU_SIZE: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Orientation {
@@ -92,6 +96,32 @@ pub fn tab_palette(ui: &egui::Ui) -> TabPalette {
             Color32::from_gray(198)
         },
         close_hover_fg: Color32::from_rgb(230, 90, 90),
+    }
+}
+
+/// Paint the "more actions" affordance — a vertical kebab (⋮) centred in `rect`.
+///
+/// The three dots are drawn directly rather than rendered as U+22EE so the
+/// affordance does not depend on the bundled font carrying that glyph. A kebab
+/// (vertical dots) is the conventional marker for "more actions **on this
+/// item**"; three lines (☰) would read as an app-level navigation menu instead.
+///
+/// `hover_bg` paints a rounded backdrop behind the dots (pass the ✕'s hover fill
+/// on a tab, the widget hover fill on a tree row) so the affordance reacts to the
+/// pointer like every other button; `None` leaves it flat.
+///
+/// Shared by the viewer tab strip and the browser tree so both draw an identical
+/// mark — the affordance has to be recognisably the same thing in both places.
+pub fn paint_kebab(ui: &egui::Ui, rect: Rect, color: Color32, hover_bg: Option<Color32>) {
+    let painter = ui.painter();
+    if let Some(bg) = hover_bg {
+        painter.rect_filled(rect.shrink(1.0), 3.0, bg);
+    }
+    let c = rect.center();
+    const DOT_R: f32 = 1.3;
+    const DOT_GAP: f32 = 3.8;
+    for k in [-1.0f32, 0.0, 1.0] {
+        painter.circle_filled(Pos2::new(c.x, c.y + k * DOT_GAP), DOT_R, color);
     }
 }
 

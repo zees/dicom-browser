@@ -6,11 +6,107 @@ use crate::ui::tree_view;
 use super::super::DicomBrowserApp;
 use super::super::navigation::TreeNav;
 use super::super::tabs::{
-    BrowserTabAction, area_title_tab, show_browser_tab_strip, show_loading_spinner,
+    BrowserTabAction, StructureTabAction, area_title_tab, show_browser_tab_strip,
+    show_loading_spinner, show_structure_tab_strip,
 };
 use super::super::types::TabContent;
 
+/// The user's answer to the "still querying — keep waiting?" check-in.
+enum CheckinAnswer {
+    KeepWaiting,
+    DontAskAgain,
+    Stop,
+}
+
 impl DicomBrowserApp {
+    /// The loaded attribute-viewer tabs that an instance can be diffed against,
+    /// as `(SOP Instance UID, menu label)`. Feeds the "Diff against open file"
+    /// submenu, which is reachable from the tree row's right-click menu, its ⋮
+    /// button and the menu bar's "Actions" entry alike.
+    pub(super) fn open_attribute_files(&self) -> Vec<(String, String)> {
+        self.instance_tabs
+            .iter()
+            .filter_map(|tab| {
+                if let TabContent::Attribute {
+                    sop_uid,
+                    path,
+                    loading,
+                    ..
+                } = &tab.content
+                {
+                    if *loading || path.as_os_str().is_empty() {
+                        return None;
+                    }
+                    let file_name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let label = if file_name.is_empty() {
+                        tab.label.clone()
+                    } else {
+                        format!("{}: {}", tab.label, file_name)
+                    };
+                    Some((sop_uid.clone(), label))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// The menu bar's "Actions" entry — the same menu the selected tree row
+    /// offers on right-click and behind its ⋮ button, sourced from the very same
+    /// builders in [`tree_view`].
+    ///
+    /// A context menu should never be the *only* route to a command: this is the
+    /// durable one, and it advertises the action vocabulary to users who never
+    /// think to right-click. It is disabled, with the reason on hover, while the
+    /// tree has nothing selected.
+    pub(super) fn show_actions_menu(
+        &self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<tree_view::TreeAction>,
+    ) {
+        let open_attribute_files = self.open_attribute_files();
+        let has_fhir_backend = self.active_fhir_config().is_some();
+        let tab = &self.browser_tabs[self.active_browser];
+        let has_ref_backend = tab.reference_backend.is_some();
+        let has_delete_backend = tab.delete_backend.is_some();
+        let enabled = tab.selection.level() != tree_view::SelectionLevel::None;
+
+        let resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                ui.menu_button("Actions", |ui| {
+                    // Name the scope: these entries act on the tree selection,
+                    // which may be scrolled out of sight.
+                    ui.label(
+                        RichText::new(tree_view::selection_scope_label(&tab.selection))
+                            .small()
+                            .weak(),
+                    );
+                    ui.separator();
+                    let drawn = tree_view::selection_menu(
+                        ui,
+                        &tab.patients,
+                        &tab.selection,
+                        &open_attribute_files,
+                        has_ref_backend,
+                        has_delete_backend,
+                        has_fhir_backend,
+                        actions,
+                    );
+                    if !drawn {
+                        ui.label(RichText::new("Selection is no longer available").weak());
+                    }
+                });
+            })
+            .response;
+        if !enabled {
+            resp.on_hover_text("Select a patient, study, series or instance in the tree first");
+        }
+    }
+
     /// The whole Tree View area: the patient/study tree (plus its tab strip and
     /// connection picker), with the Structure View floating on top of its right
     /// side as an opaque drawer.
@@ -149,8 +245,10 @@ impl DicomBrowserApp {
             .unwrap_or(360.0)
             .clamp(STRUCTURE_VIEW_MIN, max_width);
 
-        let overlay_rect =
-            egui::Rect::from_min_max(egui::pos2(area_rect.right() - width, area_rect.top()), area_rect.max);
+        let overlay_rect = egui::Rect::from_min_max(
+            egui::pos2(area_rect.right() - width, area_rect.top()),
+            area_rect.max,
+        );
         let content_size = egui::vec2(
             (width - 2.0 * MARGIN_X as f32).max(0.0),
             (overlay_rect.height() - 2.0 * MARGIN_Y as f32).max(0.0),
@@ -210,9 +308,41 @@ impl DicomBrowserApp {
         ui.ctx().data_mut(|d| d.insert_persisted(width_id, width));
     }
 
-    /// Render the Structure View pane's content and dispatch its search / RT
-    /// bundle actions. Assumes the caller has already drawn the title tab.
+    /// Render the Structure View pane: its tab strip, then the active tab's
+    /// content plus that tab's search / RT bundle actions. Assumes the caller
+    /// has already drawn the area title tab.
     fn show_structure_view_body(&mut self, ui: &mut egui::Ui) {
+        // ── Tab strip ───────────────────────────────────────────────────────
+        // The RT Bundles tab exists exactly while this browser tab has bundle
+        // state; closing it discards that state (the query can be re-run from
+        // the tree's "View RT Data").
+        let bi = self.active_browser;
+        let strip_actions = show_structure_tab_strip(
+            ui,
+            &self.browser_tabs[bi].structure_view_content,
+            self.browser_tabs[bi].rt_bundle_state.is_some(),
+        );
+        for action in strip_actions {
+            match action {
+                StructureTabAction::Select(content) => {
+                    self.browser_tabs[bi].structure_view_content = content;
+                }
+                StructureTabAction::CloseRtBundles => {
+                    self.browser_tabs[bi].rt_bundle_state = None;
+                    self.browser_tabs[bi].structure_view_content =
+                        StructureViewContent::QueryAttributes;
+                }
+            }
+        }
+        // A tab whose state vanished (bundles closed above, or a stale
+        // selection) falls back to the always-present Attributes tab.
+        if self.browser_tabs[bi].structure_view_content == StructureViewContent::RtBundles
+            && self.browser_tabs[bi].rt_bundle_state.is_none()
+        {
+            self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
+        }
+
+        // ── Active tab body ─────────────────────────────────────────────────
         let mut close_request = false;
         let tab = &mut self.browser_tabs[self.active_browser];
         let mut search_ctx = QueryAttributesSearch {
@@ -225,13 +355,13 @@ impl DicomBrowserApp {
             total: tab.search.total,
         };
         let mut rt_bundle_actions = Vec::new();
-        let panel_action = structure_view::show_structure_view(
+        let search_triggered = structure_view::show_structure_view(
             ui,
-            &self.structure_view_content,
+            &tab.structure_view_content,
             &tab.patients,
             &tab.selection,
             &mut search_ctx,
-            self.rt_bundle_state.as_ref(),
+            tab.rt_bundle_state.as_ref(),
             &mut rt_bundle_actions,
         );
         if close_request {
@@ -239,27 +369,20 @@ impl DicomBrowserApp {
             self.browser_tabs[self.active_browser].search.active = false;
             self.browser_tabs[self.active_browser].search_marks.clear();
         }
-        match self.structure_view_content {
-            StructureViewContent::QueryAttributes => {
-                if panel_action {
-                    if self.browser_tabs[self.active_browser].search.running {
-                        // Queue for after current search finishes
-                        self.browser_tabs[self.active_browser].search.queued =
-                            Some(self.browser_tabs[self.active_browser].search.text.clone());
-                    } else if self.browser_tabs[self.active_browser].search.text.is_empty() {
-                        // "Clear" pressed
-                        self.browser_tabs[self.active_browser].search_marks.clear();
-                    } else {
-                        self.start_search_queries(self.active_browser, ui.ctx());
-                    }
-                }
-            }
-            StructureViewContent::RtBundles => {
-                if panel_action {
-                    // User clicked "← Back": return to query attributes view.
-                    self.structure_view_content = StructureViewContent::QueryAttributes;
-                    self.rt_bundle_state = None;
-                }
+        if search_triggered {
+            if self.browser_tabs[self.active_browser].search.running {
+                // Queue for after current search finishes
+                self.browser_tabs[self.active_browser].search.queued =
+                    Some(self.browser_tabs[self.active_browser].search.text.clone());
+            } else if self.browser_tabs[self.active_browser]
+                .search
+                .text
+                .is_empty()
+            {
+                // "Clear" pressed
+                self.browser_tabs[self.active_browser].search_marks.clear();
+            } else {
+                self.start_search_queries(self.active_browser, ui.ctx());
             }
         }
         if !rt_bundle_actions.is_empty() {
@@ -308,10 +431,8 @@ impl DicomBrowserApp {
         ui.separator();
 
         if self.browser_tabs[self.active_browser].loading_patients {
-            if let Some((processed, total, parsed)) =
-                self.browser_tabs[self.active_browser].patients_load_progress
-            {
-                if total > 0 {
+            match self.browser_tabs[self.active_browser].patients_load_progress {
+                Some((processed, total, parsed)) if total > 0 => {
                     let progress = processed as f32 / total as f32;
                     ui.add(
                         egui::ProgressBar::new(progress)
@@ -320,12 +441,16 @@ impl DicomBrowserApp {
                             ))
                             .animate(true),
                     );
-                } else {
-                    show_loading_spinner(ui, "Querying patients…");
                 }
-            } else {
-                show_loading_spinner(ui, "Querying patients…");
+                // Enumeration phase of a filesystem scan (`total` not known yet):
+                // show the running file count, which on a network share is the
+                // only sign of life for minutes at a time.
+                Some((processed, _, _)) if processed > 0 => {
+                    show_loading_spinner(ui, &format!("Listing files… {processed} found"));
+                }
+                _ => show_loading_spinner(ui, "Querying patients…"),
             }
+            self.show_query_checkin_banner(ui);
             ui.ctx().request_repaint();
         }
 
@@ -346,54 +471,26 @@ impl DicomBrowserApp {
                         .weak(),
                     );
                 }
-                crate::app::types::BrowseHint::TimedOut(secs) => {
+                crate::app::types::BrowseHint::Stopped(secs) => {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ The query took longer than {secs} s and was cancelled."
-                        ))
-                        .color(Color32::from_rgb(0xb0, 0x60, 0x00))
-                        .strong(),
+                        RichText::new(format!("⚠ You stopped the query after {secs} s."))
+                            .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                            .strong(),
                     );
                     ui.label(
-                        RichText::new("Please search for a specific Patient Name or Patient ID.")
-                            .weak(),
+                        RichText::new(
+                            "Press Connect to run it again, or search for a specific Patient \
+                             Name or Patient ID to narrow it down.",
+                        )
+                        .weak(),
                     );
                 }
                 crate::app::types::BrowseHint::None => {}
             }
         }
 
-        let open_attribute_files: Vec<(String, String)> = self
-            .instance_tabs
-            .iter()
-            .filter_map(|tab| {
-                if let TabContent::Attribute {
-                    sop_uid,
-                    path,
-                    loading,
-                    ..
-                } = &tab.content
-                {
-                    if *loading || path.as_os_str().is_empty() {
-                        return None;
-                    }
-                    let file_name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let label = if file_name.is_empty() {
-                        tab.label.clone()
-                    } else {
-                        format!("{}: {}", tab.label, file_name)
-                    };
-                    Some((sop_uid.clone(), label))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let open_attribute_files = self.open_attribute_files();
         let has_fhir_backend = self.active_fhir_config().is_some();
         let tab = &mut self.browser_tabs[self.active_browser];
         let has_ref_backend = tab.reference_backend.is_some();
@@ -418,6 +515,89 @@ impl DicomBrowserApp {
             })
             .inner;
         self.handle_tree_actions(actions, ui);
+    }
+
+    /// "Still running — keep waiting?" prompt for the active tab's query.
+    ///
+    /// Raised by the check-in watchdog in `task_handler` once the configured
+    /// interval passes. The worker thread is *not* touched while this is up, so
+    /// every answer but "Stop" costs nothing: the query has been making progress
+    /// (or not) the whole time and simply carries on.
+    fn show_query_checkin_banner(&mut self, ui: &mut egui::Ui) {
+        let bi = self.active_browser;
+        let Some(checkin) = self.browser_tabs[bi].query_checkin.as_ref() else {
+            return;
+        };
+        if !checkin.prompting {
+            return;
+        }
+        let elapsed = checkin.elapsed_secs();
+        let next_ask = (checkin.interval.as_secs() * 2).min(300);
+        let label = self.browser_tabs[bi].label();
+        // What the query has achieved so far decides whether the user is looking
+        // at a stall or at healthy-but-slow work — that is the whole question
+        // being asked, so lead with it.
+        let detail = match self.browser_tabs[bi].patients_load_progress {
+            Some((processed, total, parsed)) if total > 0 => {
+                format!("{processed} of {total} files scanned, {parsed} DICOM")
+            }
+            Some((processed, _, _)) if processed > 0 => format!("{processed} files listed"),
+            _ => "no results yet".to_owned(),
+        };
+
+        // Snapshot the click, mutate after the closures return (egui borrow rules).
+        let mut action: Option<CheckinAnswer> = None;
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "⏳ {label} is still querying — {elapsed} s, {detail}."
+                ))
+                .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                .strong(),
+            );
+            ui.label(
+                RichText::new(
+                    "Nothing has been cancelled. Large folders on a network share can take \
+                     minutes to index.",
+                )
+                .weak(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Keep waiting")
+                    .on_hover_text(format!("Ask again in {next_ask} s"))
+                    .clicked()
+                {
+                    action = Some(CheckinAnswer::KeepWaiting);
+                }
+                if ui
+                    .button("Keep waiting, don't ask again")
+                    .on_hover_text("Let this query run to completion without further prompts")
+                    .clicked()
+                {
+                    action = Some(CheckinAnswer::DontAskAgain);
+                }
+                if ui
+                    .button("Stop")
+                    .on_hover_text(
+                        "Abandon the query. Indexing work already done is kept, so running it \
+                         again resumes rather than restarts.",
+                    )
+                    .clicked()
+                {
+                    action = Some(CheckinAnswer::Stop);
+                }
+            });
+        });
+
+        match action {
+            Some(CheckinAnswer::KeepWaiting) => self.keep_waiting_for_query(bi, true),
+            Some(CheckinAnswer::DontAskAgain) => self.keep_waiting_for_query(bi, false),
+            Some(CheckinAnswer::Stop) => self.stop_patient_query(bi),
+            None => {}
+        }
     }
 
     /// Body of a blank browser tab (no connection yet): pick one of the saved

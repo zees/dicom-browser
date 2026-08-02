@@ -258,6 +258,7 @@ impl DicomBrowserApp {
                     };
                     self.instance_tabs.push(super::super::types::ViewerTab {
                         label: inst.modality.clone(),
+                        detail: None,
                         content: super::super::types::TabContent::Attribute {
                             sop_uid: inst.sop_uid.clone(),
                             path: std::path::PathBuf::new(),
@@ -276,10 +277,11 @@ impl DicomBrowserApp {
                                         .unwrap(),
                                 ),
                             },
-                            specialized_view: super::super::types::SpecializedViewAction::for_instance(
-                                &inst.modality,
-                                &inst.sop_class_uid,
-                            ),
+                            specialized_view:
+                                super::super::types::SpecializedViewAction::for_instance(
+                                    &inst.modality,
+                                    &inst.sop_class_uid,
+                                ),
                             viewer: Box::new(
                                 crate::ui::attribute_editor::AttributeEditorDialog::default(),
                             ),
@@ -326,30 +328,19 @@ impl DicomBrowserApp {
                             selection: sel,
                             backend,
                         } => {
-                            let tx = self.task_tx.clone();
-                            let ctx2 = ctx.clone();
-                            std::thread::spawn(move || {
-                                super::super::rtplan_worker::load_rtplan_for_mlc_dialog(
-                                    backend,
-                                    sel.study_uid,
-                                    sel.series_uid,
-                                    sel.sop_uid,
-                                    sel.sop_class_uid,
-                                    tx,
-                                    ctx2,
-                                );
-                            });
+                            self.open_mlc_viewer(
+                                ctx,
+                                backend,
+                                sel.study_uid,
+                                sel.series_uid,
+                                sel.sop_uid,
+                                sel.sop_class_uid,
+                            );
                         }
                         // Plans loaded from disk aren't in any backend — open the
                         // file directly by path instead.
-                        DiffSource::Local { path, .. } => {
-                            let tx = self.task_tx.clone();
-                            let ctx2 = ctx.clone();
-                            std::thread::spawn(move || {
-                                super::super::rtplan_worker::load_rtplan_for_mlc_dialog_from_path(
-                                    path, tx, ctx2,
-                                );
-                            });
+                        DiffSource::Local { sop_uid, path, .. } => {
+                            self.open_local_mlc_viewer(ctx, sop_uid, path);
                         }
                     }
                     self.status = "Loading MLC leaves…".to_owned();
@@ -486,6 +477,7 @@ impl DicomBrowserApp {
                         viewer,
                         backend,
                         browser_id,
+                        ..
                     }) = self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
                     else {
                         self.status = "Delete: no delete-capable backend.".to_owned();

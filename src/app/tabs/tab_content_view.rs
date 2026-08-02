@@ -172,6 +172,12 @@ pub(super) fn show_active_tab_content(
             TabContent::DoseReference { viewer, .. } => {
                 viewer.show(ui);
             }
+            TabContent::MlcLeaves { loading: true, .. } => {
+                show_loading_spinner(ui, "Loading MLC leaf positions...");
+            }
+            TabContent::MlcLeaves { viewer, .. } => {
+                viewer.show(ui);
+            }
             TabContent::FhirNotifications { viewer } => {
                 viewer.show(ui, fhir);
             }

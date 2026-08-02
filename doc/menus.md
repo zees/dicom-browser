@@ -23,7 +23,7 @@ The View menu controls which of the three main panels are visible. Each item is 
 | Item | Panel toggled |
 |---|---|
 | **Browser** | Left panel — the patient/study/series/instance tree |
-| **Structure View** | Centre panel — the DICOM attribute tree and RT data view |
+| **Structure View** | Centre panel — the tabbed Attributes / RT Bundles view |
 | **Viewer** | Right panel — the tabbed attribute, MPR, SR, and diff viewers |
 
 Hiding a panel gives more horizontal space to the remaining ones. Hiding the Browser also hides the address bar.

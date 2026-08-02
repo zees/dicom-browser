@@ -1,6 +1,6 @@
 # MPR Viewer
 
-The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetric) series in three orthogonal planes simultaneously. It opens automatically when you choose **View Series** from a series context menu or when RT data (structure sets, dose, registrations) is loaded.
+The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetric) series in three orthogonal planes simultaneously. It opens automatically when you choose **View Series** from an image series' context menu (other modalities offer their own view entry) or when RT data (structure sets, dose, registrations) is loaded.
 
 ---
 
@@ -152,7 +152,7 @@ A beam's-eye-view (BEV) at the beam isocenter plane:
 
 **Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, plus a read-out of the current **CP** (control point), **Gantry**, **Collimator**, **Table** angles, and **Zoom**.
 
-> For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the standalone [MLC viewer](viewers.md#mlc-viewer) (**View MLC Leaves**).
+> For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the [MLC viewer](viewers.md#mlc-viewer) tab (**View MLC Leaves**).
 
 ### DVH Pane
 
@@ -233,6 +233,8 @@ Dose stops are listed in reverse order (highest dose at the top). A label shows 
 
 Provides the measurement tools and lists placed markers and measurements.
 
+Markers are drawn in the viewports on the slice they lie on: user-placed points as a red circle, plan isocenters as a yellow ✕, and RT Plan dose reference points as a green ✚ with a ring. Plan-derived markers appear automatically when an RT Plan is loaded and cannot be edited or deleted.
+
 **Tool selector:**
 
 | Tool | Usage |
@@ -248,9 +250,11 @@ Provides the measurement tools and lists placed markers and measurements.
 | X, Y, Z | Marker position in millimetres |
 | HU | Hounsfield Unit sampled from the CT volume |
 | Dose | Dose (Gy) sampled from the first visible dose overlay, if present |
-| Description | *user-defined* for placed markers; *Isocenter N* for plan-derived isocenters |
+| Description | *user-defined* for placed markers; *Isocenter N* for plan-derived isocenters; *Dose ref N: description* for RT Plan dose references of structure type COORDINATES |
 | View button | Jump the 3-D cursor to this marker's position (double-clicking the row does the same) |
-| × button | Delete the marker (user-defined markers only; plan isocenters cannot be deleted) |
+| × button | Delete the marker (user-defined markers only; plan isocenters and dose reference points cannot be deleted) |
+
+In the compact sidebar the same markers are collapsible entries: the description on the header line with a **View** button, and — when unfolded — the coordinates, then the HU and dose values. Dose reference points show two dose figures there: the value sampled from the dose overlay (hover: *Measured*) and the plan's accumulated dose at that reference (hover: *Calculated*), the same number the [Dose Reference viewer](viewers.md#dose-reference-viewer) reports.
 
 **Measurements table** — one row per distance or angle, showing its type, value (mm or °), and a delete button. *"No measurements placed."* is shown when nothing has been added.
 

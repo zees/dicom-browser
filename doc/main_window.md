@@ -97,9 +97,14 @@ Instances fetched from a filesystem backend expose a **References** child node. 
 
 ## Structure View Panel (centre)
 
-The centre panel displays structured information about the currently selected node. It has two display modes that switch automatically based on context.
+The centre panel displays structured information about the currently selected node. Its contents are split across tabs shown in a strip at the top of the panel; the tabs share the panel's space, so switching between them keeps the other tab's contents intact.
 
-### Query Attributes Mode (default)
+- **Attributes** — always present; shows the DICOM attributes of the selected tree node.
+- **RT Bundles** — appears once **View RT Data** has been run in this browser tab. Its ✕ closes the tab and discards the loaded bundles.
+
+Each browser tab has its own Structure View tabs, so RT bundles loaded from one archive stay with that archive's tab.
+
+### Attributes Tab (default)
 
 Shows the DICOM attribute tree for the selected instance or query result:
 
@@ -110,13 +115,13 @@ Shows the DICOM attribute tree for the selected instance or query result:
 - Double-click a row to open the **Attribute Detail** dialog with the full, untruncated value. For pixel-data tags this renders the image with window/level controls.
 - Right-click a row for value actions such as copying the value, or **Lookup SOP Class** — which opens the matching Information Object Definition in the DICOM standard for an instance's SOP Class UID. See [Tools → SOP Class Lookup](tools.md#sop-class-lookup).
 
-### RT Data Mode
+### RT Bundles Tab
 
-Activated by **View RT Data** from a patient or study context menu. Groups RT objects into _bundles_ (one bundle per treatment plan):
+Opened by **View RT Data** from a patient or study context menu. Groups RT objects into _bundles_ (one bundle per treatment plan):
 
 - Each bundle shows whether a Plan, Structure Set, and Dose instance were found (✓ / missing).
 - Each component has a **View** button to open it in the appropriate viewer.
-- A **Back** button returns to the attribute tree.
+- Switch to the **Attributes** tab to read attributes without losing the bundles; close the tab with ✕ to discard them.
 
 ---
 
@@ -129,14 +134,29 @@ The right panel hosts one or more viewer tabs. Tabs are added as instances or se
 | Tab | Opened by |
 |---|---|
 | **Attribute Viewer** | Double-clicking an instance; *View DICOM attributes* context menu |
-| **MPR Viewer** | *View Series* context menu; loading an RT dose/structure set |
+| **MPR Viewer** | *View Series* on an image series (or the modality's own view entry — *View Segmentation*, *View RT Structure Set*, *View Dose*, …); loading an RT dose/structure set |
 | **Structured Report** | Double-clicking an SR instance ([details](viewers.md#structured-report-viewer)) |
 | **Dose Reference** | *View Dose References* on an RT Plan ([details](viewers.md#dose-reference-viewer)) |
 | **Diff Viewer** | *Compare with Diff File A* / *Diff against open file* |
 | **Extract Data** | *Extract Data…* on a study or series ([details](tools.md#data-extraction)) |
 | **Create ZIP** | *Create Zip file…* on any tree node ([details](tools.md#zip-archives)) |
+| **MLC Viewer** | *View MLC Leaves* on an RT Plan ([details](viewers.md#mlc-viewer)) |
 
-The **MLC viewer** opens as a separate window rather than a tab — see [Viewers → MLC Viewer](viewers.md#mlc-viewer).
+### Tab Labels
+
+A tab is named after whatever identifies its object to a human, which depends on the SOP Class. Hovering the tab shows the rest: an information line (where the object has one) above the SOP Instance UID — or, for a file opened directly from disk, the file name.
+
+| Object | Tab label | Tooltip (1st line) |
+|---|---|---|
+| Images | Modality + Instance Number, e.g. *CT #42* | Series Description |
+| RT Structure Set | Structure Set Label | Structure Set date/time |
+| RT Plan | RT Plan Label | RT Plan date/time |
+| RT Dose | Dose Comment, else Series Description | Dose Type |
+| Spatial Registration | Content Label | Content Description, Content date/time |
+| Segmentation | Segment Label of the first segment | Content date/time |
+| Structured Report / KOS | Report title | Content date/time |
+
+While an instance is still being retrieved the tab shows its modality; the descriptive label appears once the object has arrived. An object that lacks its identifying attribute falls back to modality plus the tail of its SOP Instance UID (e.g. *RTSTRUCT …98765432*), which keeps sibling tabs apart.
 
 ### Tab Menu (…)
 

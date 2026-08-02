@@ -34,24 +34,11 @@ const GRAY: Color32 = Color32::from_gray(140);
 
 /// Render the RT Bundle panel inside the Structure View.
 ///
-/// Returns `true` when the user clicks the "<- Back" button (caller should
-/// switch back to `StructureViewContent::QueryAttributes`).
-pub fn show_rt_bundles(
-    ui: &mut Ui,
-    state: Option<&RtBundleState>,
-    actions: &mut Vec<TreeAction>,
-) -> bool {
-    let mut back_clicked = false;
-
+/// This is the body of the "RT Bundles" Structure View tab; leaving it is the
+/// tab strip's job (select another tab, or close this one to discard `state`).
+pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut Vec<TreeAction>) {
     // ── Header ──────────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.heading("RT Bundles");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("<- Back").clicked() {
-                back_clicked = true;
-            }
-        });
-    });
+    ui.heading("RT Bundles");
     // Scope (e.g. patient name) on its own line below the heading, left-aligned.
     if let Some(state) = state {
         ui.label(RichText::new(&state.scope_label).small().color(ACCENT));
@@ -63,14 +50,14 @@ pub fn show_rt_bundles(
         ui.centered_and_justified(|ui| {
             ui.add(egui::Spinner::new());
         });
-        return back_clicked;
+        return;
     };
 
     // ── Loading / error states ───────────────────────────────────────────────
     match &state.phase {
         RtBundlePhase::Error(msg) => {
             ui.label(RichText::new(format!("⚠ {msg}")).color(Color32::from_rgb(200, 60, 60)));
-            return back_clicked;
+            return;
         }
         RtBundlePhase::Phase1InProgress if state.bundles.is_empty() => {
             ui.horizontal(|ui| {
@@ -82,7 +69,7 @@ pub fn show_rt_bundles(
                 );
             });
             ui.ctx().request_repaint();
-            return back_clicked;
+            return;
         }
         _ => {}
     }
@@ -139,8 +126,6 @@ pub fn show_rt_bundles(
                 }
             });
     }
-
-    back_clicked
 }
 
 // ---------------------------------------------------------------------------

@@ -179,6 +179,7 @@ impl DicomBrowserApp {
 
         self.instance_tabs.push(ViewerTab {
             label: tab_label,
+            detail: None,
             content: TabContent::CreateZip {
                 viewer: Box::new(tab),
             },

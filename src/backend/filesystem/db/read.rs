@@ -61,6 +61,15 @@ pub(in crate::backend::filesystem) fn file_path_for_sop_in_root(
 /// in a single DB round-trip instead of one path lookup per instance.
 /// Reachable from `backend_impl.rs` (`get_series_objects`, `local_series_paths`),
 /// outside the `db` module.
+///
+/// The `instances` table is keyed by `file_path`, so a dataset that stores the
+/// same SOP instance twice under one root (e.g. an original tree plus a flat
+/// `Export/` copy) has one row per copy. Returning both would hand the caller
+/// the same slice twice — for `get_series_objects` that means a volume with
+/// double the slices at unchanged spacing, i.e. an image stretched along the
+/// slice axis. `GROUP BY sop_instance_uid` collapses the copies; the single
+/// `MIN()` aggregate makes SQLite take the bare columns from the same row, so
+/// the chosen path is deterministic rather than whichever row it scanned first.
 pub(in crate::backend::filesystem) fn paths_for_series_in_root(
     conn: &Connection,
     study_instance_uid: &str,
@@ -70,9 +79,10 @@ pub(in crate::backend::filesystem) fn paths_for_series_in_root(
     let (root_exact, root_prefix) = root_scope_params(root_path_str);
     let mut stmt = conn
         .prepare(
-            "SELECT sop_instance_uid, file_path FROM instances \
+            "SELECT sop_instance_uid, MIN(file_path) FROM instances \
              WHERE study_instance_uid = ?1 AND series_instance_uid = ?2 \
-               AND (file_path = ?3 OR file_path LIKE ?4)",
+               AND (file_path = ?3 OR file_path LIKE ?4) \
+             GROUP BY sop_instance_uid",
         )
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let rows = stmt
@@ -116,16 +126,19 @@ pub(in crate::backend::filesystem) fn series_for_study_in_root(
         )
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let rows = stmt
-        .query_map(params![study_instance_uid, root_exact, root_prefix], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4).unwrap_or_default(),
-                row.get::<_, String>(5).unwrap_or_default(),
-            ))
-        })
+        .query_map(
+            params![study_instance_uid, root_exact, root_prefix],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4).unwrap_or_default(),
+                    row.get::<_, String>(5).unwrap_or_default(),
+                ))
+            },
+        )
         .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
@@ -517,5 +530,69 @@ mod tests {
             .collect();
         series.sort();
         assert_eq!(series, vec!["se1".to_owned(), "se2".to_owned()]);
+    }
+
+    #[test]
+    fn paths_for_series_returns_one_path_per_sop() {
+        // Two copies of the same series under one root (an original tree plus a
+        // flat export). Each SOP must be resolved exactly once: returning both
+        // copies would build a volume with twice the slices at unchanged
+        // spacing, stretching the image along the slice axis.
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_full_schema();
+        let root = format!("{sep}data{sep}R");
+        let tree = format!("{root}{sep}study{sep}series");
+        let export = format!("{root}{sep}Export");
+        for (dir, name) in [
+            (&tree, "1"),
+            (&tree, "2"),
+            (&export, "CT-1"),
+            (&export, "CT-2"),
+        ] {
+            let sop = if name.ends_with('1') { "s1" } else { "s2" };
+            insert_instance(
+                &conn,
+                &rec(&format!("{dir}{sep}{name}.dcm"), "p", "st", "se", sop),
+                1,
+            );
+        }
+
+        let mut resolved = paths_for_series_in_root(&conn, "st", "se", &root).unwrap();
+        resolved.sort();
+        let sops: Vec<&str> = resolved.iter().map(|(sop, _)| sop.as_str()).collect();
+        assert_eq!(sops, vec!["s1", "s2"], "one row per SOP instance");
+        // Deterministic pick: the lexicographically smallest path of each group.
+        assert_eq!(
+            resolved.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>(),
+            vec![
+                format!("{export}{sep}CT-1.dcm").as_str(),
+                format!("{export}{sep}CT-2.dcm").as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn paths_for_series_is_root_scoped() {
+        // A copy of the same series under a different root must not be picked up.
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_full_schema();
+        let root = format!("{sep}data{sep}R");
+        let other = format!("{sep}data{sep}Other");
+        insert_instance(
+            &conn,
+            &rec(&format!("{root}{sep}a.dcm"), "p", "st", "se", "s1"),
+            1,
+        );
+        insert_instance(
+            &conn,
+            &rec(&format!("{other}{sep}b.dcm"), "p", "st", "se", "s2"),
+            1,
+        );
+
+        let resolved = paths_for_series_in_root(&conn, "st", "se", &root).unwrap();
+        assert_eq!(
+            resolved,
+            vec![("s1".to_owned(), format!("{root}{sep}a.dcm"))]
+        );
     }
 }

@@ -69,12 +69,12 @@ impl MprViewer {
         self.refresh_isocenter_markers();
     }
 
-    fn compute_isocenter_markers(&self) -> Vec<PointMarker> {
-        let Some(plan) = &self.rt_plan else {
-            return Vec::new();
-        };
+    /// HU from the primary volume plus dose from the first visible overlay at a
+    /// patient-space point. Out-of-volume points sample as 0 HU / no dose.
+    /// Shared by the isocenter and dose-reference plan markers.
+    fn sample_point(&self, p: [f32; 3]) -> (f32, Option<f32>) {
         let Some(vol) = &self.volume else {
-            return Vec::new();
+            return (0.0, None);
         };
 
         let iop = self.iop_or_identity();
@@ -83,7 +83,56 @@ impl MprViewer {
         let normal = geometry::cross3(col_dir, row_dir);
         let (dz, dy, dx) = vol.spacing;
 
-        let dose_overlay = self.overlays.iter().find(|o| o.visible);
+        let off = [
+            p[0] - vol.origin[0],
+            p[1] - vol.origin[1],
+            p[2] - vol.origin[2],
+        ];
+        let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
+        let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
+        let zi = (geometry::dot3(off, normal) / dz).round() as isize;
+        let nx = vol.cols() as isize;
+        let ny = vol.rows() as isize;
+        let nz = vol.n_slices() as isize;
+        let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
+            vol.data[[zi as usize, yi as usize, xi as usize]]
+        } else {
+            0.0
+        };
+
+        // Sample dose at the patient-space position.
+        let dose_gy = self.overlays.iter().find(|o| o.visible).and_then(|ov| {
+            let d_iop = ov.iop;
+            let d_col = [d_iop[0], d_iop[1], d_iop[2]];
+            let d_row = [d_iop[3], d_iop[4], d_iop[5]];
+            let d_nrm = geometry::cross3(d_col, d_row);
+            let (d_dz, d_dy, d_dx) = ov.volume.spacing;
+            let d_orig = ov.volume.origin;
+            let doff = [p[0] - d_orig[0], p[1] - d_orig[1], p[2] - d_orig[2]];
+            let dc = geometry::dot3(doff, d_col) / d_dx;
+            let dr = geometry::dot3(doff, d_row) / d_dy;
+            let dz_f = geometry::dot3(doff, d_nrm) / d_dz;
+            let vnz = ov.volume.n_slices() as f32;
+            let vnr = ov.volume.rows() as f32;
+            let vnc = ov.volume.cols() as f32;
+            if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
+                return None;
+            }
+            Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+        });
+
+        (hu, dose_gy)
+    }
+
+    /// Immutable markers derived from the RT plan: one per unique beam isocenter,
+    /// followed by one per COORDINATES dose reference point.
+    fn compute_plan_markers(&self) -> Vec<PointMarker> {
+        let Some(plan) = &self.rt_plan else {
+            return Vec::new();
+        };
+        if self.volume.is_none() {
+            return Vec::new();
+        }
 
         // Collect unique patient-space isocenters (< 0.5 mm tolerance per axis).
         let mut unique: Vec<[f32; 3]> = Vec::new();
@@ -103,49 +152,11 @@ impl MprViewer {
             }
         }
 
-        unique
+        let mut markers: Vec<PointMarker> = unique
             .into_iter()
             .enumerate()
             .map(|(i, iso)| {
-                let off = [
-                    iso[0] - vol.origin[0],
-                    iso[1] - vol.origin[1],
-                    iso[2] - vol.origin[2],
-                ];
-
-                let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
-                let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
-                let zi = (geometry::dot3(off, normal) / dz).round() as isize;
-                let nx = vol.cols() as isize;
-                let ny = vol.rows() as isize;
-                let nz = vol.n_slices() as isize;
-                let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
-                    vol.data[[zi as usize, yi as usize, xi as usize]]
-                } else {
-                    0.0
-                };
-
-                // Sample dose at the patient-space isocenter position.
-                let dose_gy = dose_overlay.and_then(|ov| {
-                    let d_iop = ov.iop;
-                    let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-                    let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-                    let d_nrm = geometry::cross3(d_col, d_row);
-                    let (d_dz, d_dy, d_dx) = ov.volume.spacing;
-                    let d_orig = ov.volume.origin;
-                    let doff = [iso[0] - d_orig[0], iso[1] - d_orig[1], iso[2] - d_orig[2]];
-                    let dc = geometry::dot3(doff, d_col) / d_dx;
-                    let dr = geometry::dot3(doff, d_row) / d_dy;
-                    let dz_f = geometry::dot3(doff, d_nrm) / d_dz;
-                    let vnz = ov.volume.n_slices() as f32;
-                    let vnr = ov.volume.rows() as f32;
-                    let vnc = ov.volume.cols() as f32;
-                    if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
-                        return None;
-                    }
-                    Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
-                });
-
+                let (hu, dose_gy) = self.sample_point(iso);
                 PointMarker {
                     x_mm: iso[0],
                     y_mm: iso[1],
@@ -155,7 +166,25 @@ impl MprViewer {
                     kind: MarkerKind::Isocenter(i + 1),
                 }
             })
-            .collect()
+            .collect();
+
+        markers.extend(plan.dose_ref_points.iter().map(|dr| {
+            let (hu, dose_gy) = self.sample_point(dr.point_mm);
+            PointMarker {
+                x_mm: dr.point_mm[0],
+                y_mm: dr.point_mm[1],
+                z_mm: dr.point_mm[2],
+                hu,
+                dose_gy,
+                kind: MarkerKind::DoseReference {
+                    number: dr.number,
+                    description: dr.description.clone(),
+                    calculated_dose_gy: dr.calculated_dose_gy,
+                },
+            }
+        }));
+
+        markers
     }
 
     pub(super) fn invalidate_dvh_cache(&mut self) {
@@ -209,14 +238,16 @@ impl MprViewer {
         }
     }
 
+    /// Rebuilds the plan-derived markers (isocenters, COORDINATES dose reference
+    /// points) while keeping the user-placed ones, which always sort last.
     pub(super) fn refresh_isocenter_markers(&mut self) {
         let user_markers: Vec<PointMarker> = self
             .markers
             .drain(..)
             .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
             .collect();
-        let mut iso_markers = self.compute_isocenter_markers();
-        iso_markers.extend(user_markers);
-        self.markers = iso_markers;
+        let mut plan_markers = self.compute_plan_markers();
+        plan_markers.extend(user_markers);
+        self.markers = plan_markers;
     }
 }

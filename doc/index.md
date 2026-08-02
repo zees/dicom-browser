@@ -29,7 +29,9 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
    - `/path/to/folder` — local filesystem
 3. Expand the tree on the left to navigate patients → studies → series → instances.
 4. Double-click an instance to open its DICOM attributes.
-5. Right-click a series and choose **View Series** to open the MPR viewer.
+5. Right-click an image series and choose **View Series** to open the MPR viewer.
+   Other modalities offer their own view entry instead (see
+   [Context Menus](context_menus.md#series-level)).
 
 ---
 

@@ -4,65 +4,55 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use crate::backend::BackendError;
 
 /// Cooperative cancellation handle for a top-level patient/study query.
 ///
-/// Carries an optional deadline (the "Query Time-Out" setting) plus an explicit
-/// cancel flag. Backends check [`QueryCancel::check`] at natural boundaries and
-/// bound their blocking network reads to [`QueryCancel::remaining`] so a slow or
-/// hung query is aborted rather than left running.
-#[derive(Clone)]
+/// Cancellation is **explicit only** — this handle carries no deadline. A query
+/// that is merely slow (a filesystem scan over a network share can legitimately
+/// run for minutes) is never killed behind the user's back. Instead the UI
+/// checks back once the configured interval passes (see
+/// `app::browser_tab::QueryCheckin`) and lets the user decide; only "Stop" sets
+/// this flag.
+///
+/// Backends call [`QueryCancel::check`] at natural boundaries so a stopped query
+/// unwinds promptly. Bounding a single blocking read is a *separate* concern and
+/// is each backend's own per-connection setting (DIMSE `response_timeout_secs`,
+/// the HTTP clients' request timeout) — deliberately not tied to this handle, so
+/// that "keep waiting" cannot be undermined by a socket dying underneath it.
+#[derive(Clone, Default)]
 pub struct QueryCancel {
-    deadline: Option<Instant>,
     flag: Arc<AtomicBool>,
 }
 
 impl QueryCancel {
-    /// A handle that times out `secs` from now. `0` means no timeout.
-    pub fn with_timeout(secs: u64) -> Self {
-        Self {
-            deadline: (secs > 0).then(|| Instant::now() + Duration::from_secs(secs)),
-            flag: Arc::new(AtomicBool::new(false)),
-        }
+    /// A fresh handle for a cancellable query.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// A handle that never times out and is never cancelled (used by the
-    /// non-cancellable query paths).
+    /// A handle that is never cancelled (used by the non-cancellable query
+    /// paths, which have no UI attached to stop them).
     pub fn none() -> Self {
-        Self {
-            deadline: None,
-            flag: Arc::new(AtomicBool::new(false)),
-        }
+        Self::default()
     }
 
-    /// Signal cancellation from another thread (e.g. the UI timeout watchdog).
+    /// Signal cancellation from another thread (the UI, when the user stops a
+    /// query or closes the tab).
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Relaxed);
     }
 
-    /// `true` once cancelled explicitly or the deadline has elapsed.
+    /// `true` once cancelled explicitly.
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) || self.deadline.is_some_and(|dl| Instant::now() >= dl)
+        self.flag.load(Ordering::Relaxed)
     }
 
-    /// The instant this query should be abandoned, if a timeout was set.
-    pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
-
-    /// Time left until the deadline (`None` = no deadline). Saturates at zero.
-    pub fn remaining(&self) -> Option<Duration> {
-        self.deadline
-            .map(|dl| dl.saturating_duration_since(Instant::now()))
-    }
-
-    /// Returns `Err` when the query has been cancelled or timed out.
+    /// Returns `Err` when the query has been stopped.
     pub fn check(&self) -> Result<(), BackendError> {
         if self.is_cancelled() {
-            Err(BackendError("Query cancelled (timed out)".to_owned()))
+            Err(BackendError("Query stopped".to_owned()))
         } else {
             Ok(())
         }
