@@ -48,6 +48,15 @@ pub(super) enum RestoreMode {
     Merge,
 }
 
+/// Result of attaching a workspace connection to a browser tab.
+enum Attached {
+    /// A new tab was created for this connection.
+    Created(usize),
+    /// An existing tab on the same address was reused (Merge mode); its tree and
+    /// any in-flight query are left untouched.
+    Reused,
+}
+
 /// MPR settings awaiting application after a restored tab's data loads.
 pub(super) struct PendingMpr {
     pub state: Box<MprState>,
@@ -123,6 +132,10 @@ impl DicomBrowserApp {
         // Make the workspace connections resolvable and persisted, then attach a
         // browser tab per connection (reusing an existing tab in Merge mode).
         let mut skipped = Vec::new();
+        // Tabs created here, to be queried/probed below. A reused tab (Merge) is
+        // deliberately absent: it may already hold a populated tree or an
+        // in-flight query that a refresh would discard.
+        let mut fresh_tabs: Vec<(usize, Connection)> = Vec::new();
         for conn in &ws.connections {
             if !self
                 .address_bar
@@ -132,7 +145,9 @@ impl DicomBrowserApp {
             {
                 self.address_bar.history.push(conn.clone());
             }
-            self.attach_connection(conn.clone());
+            if let Attached::Created(idx) = self.attach_connection(conn.clone()) {
+                fresh_tabs.push((idx, conn.clone()));
+            }
         }
 
         // The app requires at least one browser tab.
@@ -143,6 +158,24 @@ impl DicomBrowserApp {
         }
         if self.active_browser >= self.browser_tabs.len() {
             self.active_browser = 0;
+        }
+
+        // A restored browser tab is an ordinary connected tab, so honor the same
+        // "Query on Connect" preference the address-bar path does: query now, or
+        // just verify the archive is reachable and let the user search. Runs
+        // after `active_browser` is valid because `refresh_tab_from_backend`
+        // applies the address-bar search term to the active tab only.
+        if mode == RestoreMode::Replace {
+            // The search term belonged to the session just discarded; leaving it
+            // set would silently filter the restored tree.
+            self.address_bar.search.clear();
+        }
+        for (idx, conn) in fresh_tabs {
+            if conn.query_on_connect() {
+                self.refresh_tab_from_backend(idx);
+            } else {
+                self.verify_availability_without_query(idx, conn);
+            }
         }
 
         // Re-open each viewer tab. `open_recipe` resolves the archive(s) itself
@@ -188,15 +221,15 @@ impl DicomBrowserApp {
         RestoreReport { restored, skipped }
     }
 
-    /// Ensure a connected browser tab exists for `conn`, returning its index.
-    /// Reuses a tab already on the same address (Merge mode).
-    fn attach_connection(&mut self, conn: Connection) -> usize {
-        if let Some(idx) = self
+    /// Ensure a connected browser tab exists for `conn`, reporting whether one
+    /// had to be created. Reuses a tab already on the same address (Merge mode).
+    fn attach_connection(&mut self, conn: Connection) -> Attached {
+        if self
             .browser_tabs
             .iter()
-            .position(|b| b.address == conn.address())
+            .any(|b| b.address == conn.address())
         {
-            return idx;
+            return Attached::Reused;
         }
         let id = self.next_browser_id;
         self.next_browser_id += 1;
@@ -208,7 +241,7 @@ impl DicomBrowserApp {
         bt.backend = Some(built.backend);
         bt.connection = Some(conn);
         self.browser_tabs.push(bt);
-        self.browser_tabs.len() - 1
+        Attached::Created(self.browser_tabs.len() - 1)
     }
 
     /// Resolve a connection address to its live backend, making that browser tab
