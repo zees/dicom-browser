@@ -30,10 +30,7 @@ impl DicomBrowserApp {
         // Connections, in browser-tab order, de-duplicated by address.
         for bt in &self.browser_tabs {
             if let Some(conn) = &bt.connection
-                && !ws
-                    .connections
-                    .iter()
-                    .any(|c| c.address() == conn.address())
+                && !ws.connections.iter().any(|c| c.address() == conn.address())
             {
                 ws.connections.push(conn.clone());
             }
@@ -58,7 +55,9 @@ impl DicomBrowserApp {
     /// Open the Save-Workspace dialog, pre-filling a suggested name.
     pub(super) fn open_save_workspace_dialog(&mut self) {
         if self.workspace_save_name.trim().is_empty() {
-            self.workspace_save_name = chrono::Local::now().format("Workspace %Y-%m-%d").to_string();
+            self.workspace_save_name = chrono::Local::now()
+                .format("Workspace %Y-%m-%d")
+                .to_string();
         }
         self.show_workspace_save = true;
     }
@@ -144,7 +143,13 @@ impl DicomBrowserApp {
                 viewer,
                 reg_sop_uid,
                 ..
-            } => self.mpr_recipe(origin, series_uid, reg_sop_uid.as_deref(), viewer, &tab.label),
+            } => self.mpr_recipe(
+                origin,
+                series_uid,
+                reg_sop_uid.as_deref(),
+                viewer,
+                &tab.label,
+            ),
 
             TabContent::Attribute { diff_source, .. } => {
                 remote_recipe(origin, TabKind::Attribute, diff_source, &tab.label)
@@ -168,9 +173,7 @@ impl DicomBrowserApp {
                 patient: None,
             }),
 
-            TabContent::Diff {
-                left, right, ..
-            } => {
+            TabContent::Diff { left, right, .. } => {
                 let left = self.diff_side_recipe(left);
                 let right = self.diff_side_recipe(right);
                 // The tab-level address is only a hint; the diff sides carry the
@@ -217,7 +220,11 @@ impl DicomBrowserApp {
                 let connection_address = self
                     .browser_tabs
                     .iter()
-                    .find(|b| b.backend.as_ref().is_some_and(|bb| Arc::ptr_eq(bb, backend)))
+                    .find(|b| {
+                        b.backend
+                            .as_ref()
+                            .is_some_and(|bb| Arc::ptr_eq(bb, backend))
+                    })
                     .map(|b| b.address.clone())
                     .unwrap_or_default();
                 DiffSideRecipe::Remote {
@@ -230,7 +237,10 @@ impl DicomBrowserApp {
                 }
             }
             DiffSource::Local {
-                sop_uid, path, label, ..
+                sop_uid,
+                path,
+                label,
+                ..
             } => DiffSideRecipe::Local {
                 path: path.to_string_lossy().into_owned(),
                 sop_uid: sop_uid.clone(),

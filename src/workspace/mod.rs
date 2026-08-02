@@ -340,8 +340,15 @@ pub struct MarkerDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GeometryDto {
-    Distance { p1: [f32; 3], p2: [f32; 3] },
-    Angle { arm1: [f32; 3], apex: [f32; 3], arm2: [f32; 3] },
+    Distance {
+        p1: [f32; 3],
+        p2: [f32; 3],
+    },
+    Angle {
+        arm1: [f32; 3],
+        apex: [f32; 3],
+        arm2: [f32; 3],
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +413,9 @@ pub fn save(ws: &Workspace) -> std::io::Result<PathBuf> {
 /// True if the file at `path` is a workspace with the same name (so re-saving
 /// under the same name overwrites rather than spawning `-2` duplicates).
 fn overwrites_same_name(path: &Path, name: &str) -> bool {
-    load_from_path(path).map(|w| w.name == name).unwrap_or(false)
+    load_from_path(path)
+        .map(|w| w.name == name)
+        .unwrap_or(false)
 }
 
 /// Load and validate a workspace from `path`.

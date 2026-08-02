@@ -50,13 +50,8 @@ impl DicomBrowserApp {
     ) {
         // Buffer — released in batches below so the progress bar
         // advances across multiple repaints.
-        self.frame_inbox.push_back((
-            tab_idx,
-            instance_order,
-            frame_in_instance,
-            frame,
-            sop_uid,
-        ));
+        self.frame_inbox
+            .push_back((tab_idx, instance_order, frame_in_instance, frame, sop_uid));
     }
 
     pub(super) fn on_series_viewer_error(&mut self, tab_idx: usize, error: String) {

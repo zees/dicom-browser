@@ -671,8 +671,7 @@ impl DicomwebBackend {
                     if timeouts >= MAX_TIMEOUT_ATTEMPTS {
                         break;
                     }
-                    fresh_client =
-                        Some(build_http_client(STOW_TIMEOUT, self.jwt_token.as_deref()));
+                    fresh_client = Some(build_http_client(STOW_TIMEOUT, self.jwt_token.as_deref()));
                 }
                 Err(StowError::Fatal(detail)) => {
                     error!("STOW-RS failed for {url}: {detail}");
@@ -936,9 +935,7 @@ impl SendRsCapable for DicomwebBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_TIMEOUT_ATTEMPTS, STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT,
-    };
+    use super::{MAX_TIMEOUT_ATTEMPTS, STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT};
 
     /// A receiver that never answers must not hold a store worker open-endedly:
     /// the worst case is the capped number of full-budget attempts plus the

@@ -24,7 +24,12 @@ pub(super) fn dose_sample_nearest(vol: &ImageVolume, zf: f32, rf: f32, cf: f32) 
 }
 
 /// Trilinear sample of the dose volume at a continuous voxel position.
-pub(in crate::ui::mpr_viewer) fn dose_sample_trilinear(vol: &ImageVolume, zf: f32, rf: f32, cf: f32) -> f32 {
+pub(in crate::ui::mpr_viewer) fn dose_sample_trilinear(
+    vol: &ImageVolume,
+    zf: f32,
+    rf: f32,
+    cf: f32,
+) -> f32 {
     let nz = vol.n_slices() as isize;
     let nr = vol.rows() as isize;
     let nc = vol.cols() as isize;

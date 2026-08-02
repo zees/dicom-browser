@@ -215,7 +215,10 @@ impl DicomBrowserApp {
     /// active so newly opened viewer tabs record the right origin. `None` if no
     /// connected browser tab has that address.
     fn activate_connection(&mut self, address: &str) -> Option<Arc<dyn DicomBackend>> {
-        let idx = self.browser_tabs.iter().position(|b| b.address == address)?;
+        let idx = self
+            .browser_tabs
+            .iter()
+            .position(|b| b.address == address)?;
         let backend = self.browser_tabs[idx].backend.clone()?;
         self.active_browser = idx;
         Some(backend)
@@ -292,7 +295,15 @@ impl DicomBrowserApp {
             TabKind::Rtstruct => {
                 let sop = recipe.sop_uid.clone()?;
                 let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
-                Some(self.ws_open_rtstruct(backend, study, series, sop, sop_class, &recipe.label, ctx))
+                Some(self.ws_open_rtstruct(
+                    backend,
+                    study,
+                    series,
+                    sop,
+                    sop_class,
+                    &recipe.label,
+                    ctx,
+                ))
             }
             TabKind::Seg => Some(self.ws_open_seg(backend, study, series, &recipe.label, ctx)),
             TabKind::Reg => {
@@ -335,7 +346,11 @@ impl DicomBrowserApp {
         dedup_series_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> (usize, std::sync::mpsc::Sender<super::types::TaskResult>, egui::Context) {
+    ) -> (
+        usize,
+        std::sync::mpsc::Sender<super::types::TaskResult>,
+        egui::Context,
+    ) {
         let viewer = MprViewer::new(PatientInfo::default());
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
@@ -368,7 +383,9 @@ impl DicomBrowserApp {
     ) -> usize {
         let (tab_idx, tx, ctx) = self.push_mpr_shell(series_uid.clone(), label, ctx);
         std::thread::spawn(move || {
-            super::series_worker::decode_series_frames(backend, study_uid, series_uid, tab_idx, tx, ctx);
+            super::series_worker::decode_series_frames(
+                backend, study_uid, series_uid, tab_idx, tx, ctx,
+            );
         });
         tab_idx
     }
@@ -426,7 +443,9 @@ impl DicomBrowserApp {
         label: &str,
         ctx: &egui::Context,
     ) -> usize {
-        let reference_backend = self.browser_tabs[self.active_browser].reference_backend.clone();
+        let reference_backend = self.browser_tabs[self.active_browser]
+            .reference_backend
+            .clone();
         let (tab_idx, tx, ctx) = self.push_mpr_shell(format!("KOS:{sop_uid}"), label, ctx);
         std::thread::spawn(move || {
             super::kos_worker::load_kos_into_mpr(

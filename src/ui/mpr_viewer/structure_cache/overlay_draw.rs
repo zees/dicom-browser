@@ -554,7 +554,11 @@ fn draw_raw_vertex_dots_and_tooltip(
             // Filled dot + ring, so a propagated point reads as a highlighted
             // vertex even in views that draw crossings rather than dots.
             painter.circle_filled(dot_screen, DOT_RADIUS, structure.color);
-            painter.circle_stroke(dot_screen, DOT_RADIUS + 2.5, Stroke::new(1.5, structure.color));
+            painter.circle_stroke(
+                dot_screen,
+                DOT_RADIUS + 2.5,
+                Stroke::new(1.5, structure.color),
+            );
         }
     }
 

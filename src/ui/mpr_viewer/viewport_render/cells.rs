@@ -1,5 +1,6 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
 
+use super::super::MprViewer;
 use super::super::geometry;
 use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
 use super::super::structure_cache::{OverlayHover, draw_structure_overlays};
@@ -7,9 +8,10 @@ use super::super::types::{
     AnglePhase, ContourViewSettings, DistancePhase, GeometryItem, GeometryTool, MarkerKind,
     MaximizedQuadrant, Plane,
 };
-use super::super::MprViewer;
-use super::labels::{draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button};
 use super::ViewportTransform;
+use super::labels::{
+    draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button,
+};
 
 // ---------------------------------------------------------------------------
 // Drawing-only helpers for a single viewport cell.
@@ -360,9 +362,8 @@ pub(super) fn draw_geometry_overlay(
                 painter.circle_filled(sa2, 3.0, geom_color);
                 let v1 = [arm1[0] - apex[0], arm1[1] - apex[1], arm1[2] - apex[2]];
                 let v2 = [arm2[0] - apex[0], arm2[1] - apex[1], arm2[2] - apex[2]];
-                let cos_a =
-                    geometry::dot3(geometry::normalize3(v1), geometry::normalize3(v2))
-                        .clamp(-1.0, 1.0);
+                let cos_a = geometry::dot3(geometry::normalize3(v1), geometry::normalize3(v2))
+                    .clamp(-1.0, 1.0);
                 let angle_deg = cos_a.acos().to_degrees();
                 painter.text(
                     sapex + Vec2::new(6.0, -6.0),
@@ -475,7 +476,12 @@ pub(super) fn draw_maximize_button(
 
 /// Eye button — only on the Axial (native-plane) viewport. Opens the current
 /// slice's native instance in an Attribute Viewer tab.
-pub(super) fn draw_eye_button(ui: &mut egui::Ui, rect: Rect, vp_idx: usize, viewer: &mut MprViewer) {
+pub(super) fn draw_eye_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    vp_idx: usize,
+    viewer: &mut MprViewer,
+) {
     if vp_idx == 0
         && let Some(ref native_ref) = viewer.native_instance_ref.clone()
     {

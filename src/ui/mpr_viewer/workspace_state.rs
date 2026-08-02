@@ -11,7 +11,9 @@
 
 use egui::Color32;
 
-use crate::workspace::{BevCamera, GeometryDto, MarkerDto, MprState, StructureSetting, ThreeDCamera};
+use crate::workspace::{
+    BevCamera, GeometryDto, MarkerDto, MprState, StructureSetting, ThreeDCamera,
+};
 
 use super::MprViewer;
 use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant};
@@ -120,7 +122,9 @@ impl MprViewer {
             window_width: self.window_width,
             cursor: [self.cursor.x, self.cursor.y, self.cursor.z],
             zoom: self.zoom,
-            maximized_quadrant: self.maximized_quadrant.map(|q| quadrant_to_str(q).to_owned()),
+            maximized_quadrant: self
+                .maximized_quadrant
+                .map(|q| quadrant_to_str(q).to_owned()),
             active_info_pane: Some(info_pane_to_str(self.active_info_pane).to_owned()),
             image_interpolation: self.image_interpolation,
             contour_display: self.contour_display,
@@ -172,10 +176,7 @@ impl MprViewer {
         if st.zoom > 0.0 {
             self.zoom = st.zoom;
         }
-        self.maximized_quadrant = st
-            .maximized_quadrant
-            .as_deref()
-            .and_then(quadrant_from_str);
+        self.maximized_quadrant = st.maximized_quadrant.as_deref().and_then(quadrant_from_str);
         if let Some(pane) = st.active_info_pane.as_deref().and_then(info_pane_from_str) {
             self.active_info_pane = pane;
         }

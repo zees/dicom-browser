@@ -157,9 +157,7 @@ impl DoseRefViewer {
                 ui.add_space(6.0);
 
                 match build_layout(&overview.references) {
-                    Some(layout) => {
-                        draw_purpose_grid(ui, overview, &layout, &mut self.row_heights)
-                    }
+                    Some(layout) => draw_purpose_grid(ui, overview, &layout, &mut self.row_heights),
                     None => {
                         for (i, entry) in overview.references.iter().enumerate() {
                             draw_reference(ui, i, entry, true, 0.0);
@@ -200,8 +198,13 @@ fn draw_purpose_grid(
             for (ci, cell) in row.iter().enumerate() {
                 if let Some(idx) = *cell {
                     // Purpose is already the column header — don't repeat it per card.
-                    let h =
-                        draw_reference(&mut cols[ci], idx, &overview.references[idx], false, target);
+                    let h = draw_reference(
+                        &mut cols[ci],
+                        idx,
+                        &overview.references[idx],
+                        false,
+                        target,
+                    );
                     natural = natural.max(h);
                 }
             }
@@ -479,7 +482,10 @@ mod tests {
             layout.columns,
             vec![PurposeColumn::Tracking, PurposeColumn::Qa]
         );
-        assert_eq!(layout.rows, vec![vec![Some(0), Some(1)], vec![Some(2), None]]);
+        assert_eq!(
+            layout.rows,
+            vec![vec![Some(0), Some(1)], vec![Some(2), None]]
+        );
     }
 
     #[test]

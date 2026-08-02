@@ -1,6 +1,6 @@
 use dicom_core::Tag;
 
-use super::{label_row, AttributeRenderer};
+use super::{AttributeRenderer, label_row};
 
 // ---------------------------------------------------------------------------
 // PN – Person Name  (VR = "PN")

@@ -26,7 +26,9 @@ use dicom_core::Tag;
 use dicom_object::file::ReadPreamble;
 use dicom_object::meta::FileMetaTableBuilder;
 use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions};
-use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
+use dicom_transfer_syntax_registry::entries::{
+    EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN,
+};
 use log::{debug, warn};
 
 /// Open a full DICOM object, tolerating dumped-message encodings. See the module
@@ -95,9 +97,15 @@ fn open_headerless(path: &Path) -> Option<DefaultDicomObject> {
     // then the other as a safety net.
     let explicit_first = looks_like_vr(&head[4..6]);
     let candidates = if explicit_first {
-        [EXPLICIT_VR_LITTLE_ENDIAN.erased(), IMPLICIT_VR_LITTLE_ENDIAN.erased()]
+        [
+            EXPLICIT_VR_LITTLE_ENDIAN.erased(),
+            IMPLICIT_VR_LITTLE_ENDIAN.erased(),
+        ]
     } else {
-        [IMPLICIT_VR_LITTLE_ENDIAN.erased(), EXPLICIT_VR_LITTLE_ENDIAN.erased()]
+        [
+            IMPLICIT_VR_LITTLE_ENDIAN.erased(),
+            EXPLICIT_VR_LITTLE_ENDIAN.erased(),
+        ]
     };
 
     for ts in candidates {

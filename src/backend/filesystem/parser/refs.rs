@@ -176,9 +176,7 @@ pub(super) fn extract_common_instance_refs(
 /// Extract image references from an RTSTRUCT via the 4-level nested path:
 /// ReferencedFrameOfReferenceSequence → RTReferencedStudySequence
 ///   → RTReferencedSeriesSequence → ContourImageSequence
-pub(super) fn extract_rtstruct_image_refs(
-    obj: &dicom_object::DefaultDicomObject,
-) -> Vec<RefTuple> {
+pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject) -> Vec<RefTuple> {
     use std::collections::HashSet;
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();

@@ -424,11 +424,8 @@ fn series_view_entries(
             });
         }
         SeriesViewer::Dose => {
-            series_instance_entry(ui, actions, series, "View Dose", |ii| TreeAction::ViewDose {
-                pi,
-                si,
-                ri,
-                ii,
+            series_instance_entry(ui, actions, series, "View Dose", |ii| {
+                TreeAction::ViewDose { pi, si, ri, ii }
             });
         }
         SeriesViewer::Registration => {
@@ -1143,12 +1140,8 @@ pub fn show_tree(
                                     instance_idx: None,
                                 };
                             }
-                            let menu_resp = row_menu_button(
-                                ui,
-                                ("stu_menu", pi, si),
-                                &resp,
-                                study_selected,
-                            );
+                            let menu_resp =
+                                row_menu_button(ui, ("stu_menu", pi, si), &resp, study_selected);
                             wire_row_menu(&resp, &menu_resp, |ui| {
                                 study_menu(
                                     ui,
@@ -1262,7 +1255,9 @@ pub fn show_tree(
                                         );
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
-                                    if ser_selected && state.scroll_to_selection != PendingScroll::None {
+                                    if ser_selected
+                                        && state.scroll_to_selection != PendingScroll::None
+                                    {
                                         resp.scroll_to_me(state.scroll_to_selection.align());
                                         state.scroll_to_selection = PendingScroll::None;
                                     }
@@ -1408,8 +1403,8 @@ pub fn show_tree(
                                                             .small(),
                                                     );
                                                 }
-                                                let resp = ui
-                                                    .selectable_label(inst_selected, &inst_label);
+                                                let resp =
+                                                    ui.selectable_label(inst_selected, &inst_label);
                                                 let menu_resp = row_menu_button(
                                                     ui,
                                                     ("inst_menu", pi, si, ri, ii),
@@ -1419,7 +1414,9 @@ pub fn show_tree(
                                                 (resp, menu_resp)
                                             })
                                             .inner;
-                                        if inst_selected && state.scroll_to_selection != PendingScroll::None {
+                                        if inst_selected
+                                            && state.scroll_to_selection != PendingScroll::None
+                                        {
                                             resp.scroll_to_me(state.scroll_to_selection.align());
                                             state.scroll_to_selection = PendingScroll::None;
                                         }

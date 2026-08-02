@@ -433,12 +433,16 @@ fn raw_perpendicular_segments(
             let (a, b) = (&pair[0], &pair[1]);
             let mut connected: Vec<(usize, usize)> = Vec::new();
             for (ai, ra) in a.iter().enumerate() {
-                if let Some(bi) = best_u_overlap(ra, b) && !connected.contains(&(ai, bi)) {
+                if let Some(bi) = best_u_overlap(ra, b)
+                    && !connected.contains(&(ai, bi))
+                {
                     connected.push((ai, bi));
                 }
             }
             for (bi, rb) in b.iter().enumerate() {
-                if let Some(ai) = best_u_overlap(rb, a) && !connected.contains(&(ai, bi)) {
+                if let Some(ai) = best_u_overlap(rb, a)
+                    && !connected.contains(&(ai, bi))
+                {
                     connected.push((ai, bi));
                 }
             }
@@ -766,8 +770,14 @@ mod tests {
         assert_eq!(segs.solid.len(), 1, "one rib expected");
         let (a, b) = segs.solid[0];
         let (lo, hi) = if a[0] <= b[0] { (a, b) } else { (b, a) };
-        assert!((lo[0] - 0.0).abs() < 1e-3 && (lo[1] - 10.0).abs() < 1e-3, "{lo:?}");
-        assert!((hi[0] - 20.0).abs() < 1e-3 && (hi[1] - 20.0).abs() < 1e-3, "{hi:?}");
+        assert!(
+            (lo[0] - 0.0).abs() < 1e-3 && (lo[1] - 10.0).abs() < 1e-3,
+            "{lo:?}"
+        );
+        assert!(
+            (hi[0] - 20.0).abs() < 1e-3 && (hi[1] - 20.0).abs() < 1e-3,
+            "{hi:?}"
+        );
         assert!(
             (a[1] - b[1]).abs() > 1.0,
             "rib must be slanted, not flat: {a:?} {b:?}"
@@ -810,11 +820,7 @@ mod tests {
                 [0.0, 20.0, 10.0],
             ],
             // Second island on the same plane gets its own seam.
-            vec![
-                [50.0, 0.0, 10.0],
-                [60.0, 0.0, 10.0],
-                [60.0, 10.0, 10.0],
-            ],
+            vec![[50.0, 0.0, 10.0], [60.0, 0.0, 10.0], [60.0, 10.0, 10.0]],
         ]);
         let basis = PlaneBasis::for_plane(Plane::Axial, None);
         let verts = raw_contour_vertices(&cg, Plane::Axial, 10.0, 1.0, &basis);
@@ -865,11 +871,22 @@ mod tests {
         ]]);
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
         let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
-        assert_eq!(segs.solid.len(), 1, "one rib expected, got {:?}", segs.solid);
+        assert_eq!(
+            segs.solid.len(),
+            1,
+            "one rib expected, got {:?}",
+            segs.solid
+        );
         let (a, b) = segs.solid[0];
         let (lo, hi) = if a[0] <= b[0] { (a, b) } else { (b, a) };
-        assert!((lo[0] - 0.0).abs() < 1e-3 && (lo[1] - 5.0).abs() < 1e-3, "{lo:?}");
-        assert!((hi[0] - 20.0).abs() < 1e-3 && (hi[1] - 5.0).abs() < 1e-3, "{hi:?}");
+        assert!(
+            (lo[0] - 0.0).abs() < 1e-3 && (lo[1] - 5.0).abs() < 1e-3,
+            "{lo:?}"
+        );
+        assert!(
+            (hi[0] - 20.0).abs() < 1e-3 && (hi[1] - 5.0).abs() < 1e-3,
+            "{hi:?}"
+        );
     }
 
     /// Two islands recorded on the same slice must NOT be laddered to each
@@ -919,7 +936,12 @@ mod tests {
         let basis = PlaneBasis::for_plane(Plane::Coronal, None);
         let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
         assert_eq!(segs.solid.len(), 2, "two ribs: {:?}", segs.solid);
-        assert_eq!(segs.dashed.len(), 2, "two dashed ladder walls: {:?}", segs.dashed);
+        assert_eq!(
+            segs.dashed.len(),
+            2,
+            "two dashed ladder walls: {:?}",
+            segs.dashed
+        );
         for (a, b) in &segs.dashed {
             assert!(
                 (a[1] - b[1]).abs() > 1e-3 && (a[0] - b[0]).abs() > 1e-3,
@@ -959,7 +981,10 @@ mod tests {
         let cor = PlaneBasis::for_plane(Plane::Coronal, None);
         let cs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &cor);
         for (a, b) in &cs.solid {
-            assert!((a[1] - b[1]).abs() < 1e-3, "coronal rib must be flat: {a:?}-{b:?}");
+            assert!(
+                (a[1] - b[1]).abs() < 1e-3,
+                "coronal rib must be flat: {a:?}-{b:?}"
+            );
         }
         assert!(cs.dashed.is_empty(), "flat ribs must not be laddered");
 
@@ -991,7 +1016,8 @@ mod tests {
         let near = raw_contour_segments(&cg, Plane::Axial, 1.0, auto, &basis);
         assert_eq!(near.solid.len(), 4, "only the z=1.0 ring is in range");
 
-        let legacy = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::SliceSpacing, 1.0);
+        let legacy =
+            axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::SliceSpacing, 1.0);
         let wide = raw_contour_segments(&cg, Plane::Axial, 1.0, legacy, &basis);
         assert!(
             wide.solid.len() > 4,
@@ -1010,8 +1036,12 @@ mod tests {
             .collect();
         let cg = contour_geometry(contours);
         let auto = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::Auto, 1.0);
-        let legacy = axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::SliceSpacing, 1.0);
-        assert!((auto - legacy).abs() < 1e-6 && (auto - 1.0).abs() < 1e-6, "auto {auto}");
+        let legacy =
+            axial_capture_tolerance_mm(&cg, dz, basis.fixed, ContourCapture::SliceSpacing, 1.0);
+        assert!(
+            (auto - legacy).abs() < 1e-6 && (auto - 1.0).abs() < 1e-6,
+            "auto {auto}"
+        );
     }
 
     /// Auto prefers the declared Source-Pixel-Planes slice spacing when present,

@@ -1,12 +1,12 @@
 use egui::Rect;
 
+use super::super::MprViewer;
 use super::super::geometry;
 use super::super::slice_extraction::{dose_sample_trilinear, fit_scale_phys, plane_phys_size};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags, Plane,
     PointMarker,
 };
-use super::super::MprViewer;
 use super::ViewportTransform;
 
 // ---------------------------------------------------------------------------
@@ -65,15 +65,12 @@ pub(super) fn handle_geometry_drag_claim(
 
     // Claim the drag target at button-press time using the hover state
     // computed above — before any cursor movement can stale the hit.
-    if matches!(viewer.active_geometry_tool, GeometryTool::None) && viewer.geometry_drag.is_none()
-    {
+    if matches!(viewer.active_geometry_tool, GeometryTool::None) && viewer.geometry_drag.is_none() {
         let pressed_here = ui.input(|i| {
             i.pointer.primary_pressed()
                 && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
         });
-        if pressed_here
-            && let Some(ep) = hover_endpoint
-        {
+        if pressed_here && let Some(ep) = hover_endpoint {
             viewer.geometry_drag = Some(ep);
         }
     }
@@ -270,8 +267,7 @@ pub(super) fn handle_double_click_marker(
                     let nz = ov.volume.n_slices() as f32;
                     let nr = ov.volume.rows() as f32;
                     let nc = ov.volume.cols() as f32;
-                    if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc
-                    {
+                    if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
                         return None;
                     }
                     Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))

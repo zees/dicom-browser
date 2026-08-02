@@ -18,9 +18,9 @@ use dicom_core::Tag;
 use dicom_core::header::Header;
 use dicom_object::mem::InMemElement;
 
-use super::dicom_file::{AttrNode, EmbeddedFormat};
 #[cfg(test)]
 use super::dicom_file::NodeValue;
+use super::dicom_file::{AttrNode, EmbeddedFormat};
 
 mod json;
 mod xml;
@@ -342,8 +342,7 @@ mod tests {
             VR::OB,
             PrimitiveValue::U8(payload.into()),
         );
-        let dec =
-            decode_embedded(&elem, "OB", multiplicity, "").expect("json in OB bytes");
+        let dec = decode_embedded(&elem, "OB", multiplicity, "").expect("json in OB bytes");
         assert_eq!(dec.format, EmbeddedFormat::Json);
         assert_eq!(dec.nodes.len(), 2);
         assert!(dec.preview.starts_with('{'));

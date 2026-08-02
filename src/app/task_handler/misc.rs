@@ -84,9 +84,7 @@ impl DicomBrowserApp {
         result: Result<Vec<DeleteTarget>, String>,
     ) {
         self.status = match &result {
-            Ok(targets) if targets.is_empty() => {
-                "Delete: nothing found for this scope.".to_owned()
-            }
+            Ok(targets) if targets.is_empty() => "Delete: nothing found for this scope.".to_owned(),
             Ok(targets) => format!("Delete: {} instance(s) to review.", targets.len()),
             Err(e) => format!("Delete: could not determine what to delete: {e}"),
         };
