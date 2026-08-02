@@ -221,7 +221,9 @@ pub(in crate::backend::filesystem) fn finalize_db_connection(
 /// Close a per-call connection without checkpointing; the WAL is checkpointed
 /// once at shutdown via [`finalize_db_connection`].
 /// Reachable from `scan.rs` (`with_db_connection`), outside the `db` module.
-pub(in crate::backend::filesystem) fn close_db_connection(conn: Connection) -> Result<(), BackendError> {
+pub(in crate::backend::filesystem) fn close_db_connection(
+    conn: Connection,
+) -> Result<(), BackendError> {
     match conn.close() {
         Ok(()) => Ok(()),
         Err((_conn, e)) => Err(BackendError(format!("Cannot close SQLite DB: {e}"))),

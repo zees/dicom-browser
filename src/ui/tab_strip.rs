@@ -235,8 +235,9 @@ pub fn draw_baseline(
 // Per-area title tab
 // ---------------------------------------------------------------------------
 
-/// Draws a tab-styled title header attached to the top of one of the three
-/// main areas (Browser / Structure View / Viewer). It reuses the viewer tab's
+/// Draws a tab-styled title header attached to the top of a main area. Only the
+/// Viewer still uses one, and only while it has no tabs to show — everywhere
+/// else the area's own tab strip occupies this level. It reuses the viewer tab's
 /// shape: a bordered, rounded-top tab that merges into the content below it via
 /// the baseline line, so the area reads as titled by an attached tab. There is
 /// no contrasting "shelf" behind it — a title tab is always the active tab, so

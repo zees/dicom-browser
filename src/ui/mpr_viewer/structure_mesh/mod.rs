@@ -28,11 +28,11 @@ pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh};
 pub(super) use types::StructureMesh;
 
 #[cfg(test)]
+use super::types::Plane;
+#[cfg(test)]
 use query::intersect_mesh_with_axis_plane;
 #[cfg(test)]
 use sdf_contour::{MAX_SDF_VOXELS, build_sdf_with_budget};
-#[cfg(test)]
-use super::types::Plane;
 
 // ── Orchestrator ─────────────────────────────────────────────────────────────
 
@@ -573,7 +573,10 @@ mod tests {
             c0[2] + mid * step * w[2],
         ];
         let segments = intersect_mesh_with_oblique_plane(&mesh, iso, u, v);
-        assert!(!segments.is_empty(), "contour-plane slice produced no segments");
+        assert!(
+            !segments.is_empty(),
+            "contour-plane slice produced no segments"
+        );
 
         // Segments are measured from `iso` in (u, v), so the ring is a circle of
         // radius r centred at the origin.

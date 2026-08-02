@@ -98,7 +98,10 @@ pub(super) fn show_active_tab_content(
                     }
                     viewer.show(ui);
                     if let Some(inst) = viewer.pending_open_instance.take() {
-                        actions.push(TabAction::OpenInstanceByUid(inst));
+                        actions.push(TabAction::OpenInstanceByUid {
+                            tab_idx: active,
+                            inst,
+                        });
                     }
                     if let Some(indices) = viewer
                         .rt_dose_selection

@@ -10,7 +10,7 @@ use crate::ui::diff_viewer::DicomDiffViewer;
 use crate::ui::mpr_viewer::BaseImageSet;
 
 use super::super::DicomBrowserApp;
-use super::super::types::{BaseImageSetMsg, TabContent};
+use super::super::types::{BaseImageSetMsg, PatientTag, TabContent, TabGroup};
 
 impl DicomBrowserApp {
     pub(super) fn on_structures3d_ready(
@@ -27,6 +27,9 @@ impl DicomBrowserApp {
             }
             viewer.set_structures(structures);
         }
+        // Structures are present now — apply and clear any workspace-restored
+        // settings (including per-structure visibility/color/DVH).
+        self.apply_pending_workspace_mpr(tab_idx, true);
     }
 
     // `overlay` is boxed because that's how `TaskResult::DoseOverlayReady`
@@ -238,6 +241,26 @@ impl DicomBrowserApp {
         boxed_result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
     ) {
         let result = *boxed_result;
+        // Both objects are in hand: a diff opened before its patients were known
+        // (a deep link, a restored workspace) can now be filed — under the one
+        // patient when the sides agree, under "Misc." when they don't.
+        let resolved = match &result {
+            Ok((_, lo, _, ro)) => {
+                let (left, right) = (PatientTag::from_object(lo), PatientTag::from_object(ro));
+                Some(if left.key() == right.key() {
+                    TabGroup::of(left)
+                } else {
+                    TabGroup::Misc
+                })
+            }
+            Err(_) => None,
+        };
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && matches!(tab.group, TabGroup::Unresolved)
+            && let Some(group) = resolved
+        {
+            tab.group = group;
+        }
         if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
             && let TabContent::Diff {
                 viewer,

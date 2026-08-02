@@ -309,5 +309,10 @@ pub(super) fn render_viewport_cells(
         );
     }
 
-    (dirty, next_hover, next_hovered_vertex, cursor_in_any_viewport)
+    (
+        dirty,
+        next_hover,
+        next_hovered_vertex,
+        cursor_in_any_viewport,
+    )
 }

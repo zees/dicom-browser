@@ -1,4 +1,5 @@
-//! Tab strip for the Structure View panel.
+//! Tab strip for the Structure View panel — its top level, drawn where the
+//! browser and viewer areas draw theirs so all three lines up.
 //!
 //! Unlike the browser and viewer strips, the tab set here is not a `Vec` the
 //! user grows: each tab *is* a `StructureViewContent` variant, and a variant is
@@ -21,6 +22,8 @@ pub(in crate::app) enum StructureTabAction {
     /// Close the RT Bundles tab: drops the bundle state and falls back to the
     /// Query Attributes tab.
     CloseRtBundles,
+    /// Hide the whole Structure View panel (the old title tab's ✕).
+    HidePanel,
 }
 
 /// Draw the strip and return the user's actions for the caller to apply once
@@ -37,50 +40,88 @@ pub(in crate::app) fn show_structure_tab_strip(
     let font = FontId::proportional(13.0);
     let mut active_rect: Option<Rect> = None;
 
-    // Breathing room below the area title tab, matching the browser strip.
+    // Breathing room above the tabs, matching the browser and viewer strips —
+    // this strip sits at the same level as theirs, so the three baselines have
+    // to come out at the same y.
     ui.add_space(4.0);
-    // The drawer can be as narrow as 190 px, which two tabs at their minimum
-    // width already exceed — scroll rather than let them spill out of the panel.
-    egui::ScrollArea::horizontal()
-        .id_salt("structure_tab_scroll")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let rect = draw_one_tab(
-                    ui,
-                    "Attributes",
-                    "DICOM attributes of the selected tree node",
-                    *active == StructureViewContent::QueryAttributes,
-                    false,
-                    &pal,
-                    &font,
-                    &mut actions,
-                    StructureViewContent::QueryAttributes,
-                );
-                if *active == StructureViewContent::QueryAttributes {
-                    active_rect = Some(rect);
-                }
-                if has_rt_bundles {
+    ui.horizontal(|ui| {
+        // The hide button sits at the right edge; the tabs scroll in what's
+        // left. The drawer can be as narrow as 190 px, which two tabs at their
+        // minimum width already exceed — scroll rather than let them spill out.
+        let hide_w = CLOSE_SIZE + 8.0;
+        let strip_w = (ui.available_width() - hide_w).max(0.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("structure_tab_scroll")
+            .max_width(strip_w)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     let rect = draw_one_tab(
                         ui,
-                        "RT Bundles",
-                        "RT plans, structure sets and dose grouped into treatment bundles",
-                        *active == StructureViewContent::RtBundles,
-                        true,
+                        "Attributes",
+                        "DICOM attributes of the selected tree node",
+                        *active == StructureViewContent::QueryAttributes,
+                        false,
                         &pal,
                         &font,
                         &mut actions,
-                        StructureViewContent::RtBundles,
+                        StructureViewContent::QueryAttributes,
                     );
-                    if *active == StructureViewContent::RtBundles {
+                    if *active == StructureViewContent::QueryAttributes {
                         active_rect = Some(rect);
                     }
-                }
+                    if has_rt_bundles {
+                        let rect = draw_one_tab(
+                            ui,
+                            "RT Bundles",
+                            "RT plans, structure sets and dose grouped into treatment bundles",
+                            *active == StructureViewContent::RtBundles,
+                            true,
+                            &pal,
+                            &font,
+                            &mut actions,
+                            StructureViewContent::RtBundles,
+                        );
+                        if *active == StructureViewContent::RtBundles {
+                            active_rect = Some(rect);
+                        }
+                    }
+                });
             });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            draw_hide_button(ui, &pal, &mut actions);
         });
+    });
 
     draw_baseline(ui, Orientation::Horizontal, active_rect, pal.border);
     actions
+}
+
+/// The trailing ✕ that hides the whole panel (re-shown via the View menu).
+/// Mirrors the Viewer strip's hide button, which replaced that area's title tab
+/// for the same reason.
+fn draw_hide_button(ui: &mut egui::Ui, pal: &TabPalette, actions: &mut Vec<StructureTabAction>) {
+    let size = Vec2::splat(CLOSE_SIZE + 4.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect.shrink(1.5), 3.0, pal.close_hover_bg);
+    }
+    let col = if resp.hovered() {
+        pal.close_hover_fg
+    } else {
+        pal.close_idle
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "✕",
+        FontId::proportional(11.0),
+        col,
+    );
+    if resp.on_hover_text("Hide Structure View").clicked() {
+        actions.push(StructureTabAction::HidePanel);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

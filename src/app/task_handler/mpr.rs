@@ -50,13 +50,8 @@ impl DicomBrowserApp {
     ) {
         // Buffer — released in batches below so the progress bar
         // advances across multiple repaints.
-        self.frame_inbox.push_back((
-            tab_idx,
-            instance_order,
-            frame_in_instance,
-            frame,
-            sop_uid,
-        ));
+        self.frame_inbox
+            .push_back((tab_idx, instance_order, frame_in_instance, frame, sop_uid));
     }
 
     pub(super) fn on_series_viewer_error(&mut self, tab_idx: usize, error: String) {
@@ -150,6 +145,10 @@ impl DicomBrowserApp {
             *loading = false;
             self.status = "MPR volume ready".to_owned();
         }
+        // Apply workspace-restored settings now the volume exists. RT tabs also
+        // wait for their structures (see `on_structures3d_ready`) before the
+        // entry is dropped so per-structure settings land too.
+        self.apply_pending_workspace_mpr(tab_idx, false);
     }
 
     pub(super) fn on_mpr_slice_sop_uids(&mut self, tab_idx: usize, sop_uids: Vec<String>) {

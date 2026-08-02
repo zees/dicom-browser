@@ -1,0 +1,305 @@
+//! Capture / restore of user-adjustable [`MprViewer`] settings for workspaces.
+//!
+//! Lives inside the `mpr_viewer` module so it can read the viewer's private
+//! fields (layout, info pane, per-structure side-arrays, BEV/3D state) without
+//! widening their visibility. Only settings are captured — never the derived
+//! caches (volume, masks, meshes, textures), which are rebuilt on load.
+//!
+//! Structure settings are matched by the stable identity `(source.key, name)`,
+//! never the array index, which is not stable across a fresh load (see the
+//! "Structure index i is identity" invariant).
+
+use egui::Color32;
+
+use crate::workspace::{
+    BevCamera, GeometryDto, MarkerDto, MprState, StructureSetting, ThreeDCamera,
+};
+
+use super::MprViewer;
+use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant};
+
+fn info_pane_to_str(p: InfoPaneKind) -> &'static str {
+    match p {
+        InfoPaneKind::RoiTable => "roi",
+        InfoPaneKind::DoseWash => "dose",
+        InfoPaneKind::Markers => "markers",
+        InfoPaneKind::Registration => "registration",
+        InfoPaneKind::Bev => "bev",
+        InfoPaneKind::Dvh => "dvh",
+        InfoPaneKind::MlcView => "mlc",
+        InfoPaneKind::ThreeD => "three_d",
+    }
+}
+
+fn info_pane_from_str(s: &str) -> Option<InfoPaneKind> {
+    Some(match s {
+        "roi" => InfoPaneKind::RoiTable,
+        "dose" => InfoPaneKind::DoseWash,
+        "markers" => InfoPaneKind::Markers,
+        "registration" => InfoPaneKind::Registration,
+        "bev" => InfoPaneKind::Bev,
+        "dvh" => InfoPaneKind::Dvh,
+        "mlc" => InfoPaneKind::MlcView,
+        "three_d" => InfoPaneKind::ThreeD,
+        _ => return None,
+    })
+}
+
+fn quadrant_to_str(q: MaximizedQuadrant) -> &'static str {
+    match q {
+        MaximizedQuadrant::Axial => "axial",
+        MaximizedQuadrant::Coronal => "coronal",
+        MaximizedQuadrant::Sagittal => "sagittal",
+        MaximizedQuadrant::InfoPane => "info",
+    }
+}
+
+fn quadrant_from_str(s: &str) -> Option<MaximizedQuadrant> {
+    Some(match s {
+        "axial" => MaximizedQuadrant::Axial,
+        "coronal" => MaximizedQuadrant::Coronal,
+        "sagittal" => MaximizedQuadrant::Sagittal,
+        "info" => MaximizedQuadrant::InfoPane,
+        _ => return None,
+    })
+}
+
+impl MprViewer {
+    /// Snapshot the user-adjustable settings into a serializable [`MprState`].
+    pub fn capture_state(&self) -> MprState {
+        let structures = self
+            .structures
+            .iter()
+            .enumerate()
+            .map(|(i, s)| StructureSetting {
+                source_key: s.source.key.clone(),
+                name: s.name.clone(),
+                visible: s.visible,
+                color: s.color.to_array(),
+                dvh_selected: self.structure_dvh_selected.get(i).copied().unwrap_or(false),
+                visibility_touched: self
+                    .structure_visibility_touched
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false),
+            })
+            .collect();
+
+        // Only user-placed markers are persisted; isocenter markers are
+        // re-derived from the plan on load.
+        let markers = self
+            .markers
+            .iter()
+            .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
+            .map(|m| MarkerDto {
+                pos_mm: [m.x_mm, m.y_mm, m.z_mm],
+            })
+            .collect();
+
+        let geometry = self
+            .geometry_items
+            .iter()
+            .map(|g| match g {
+                GeometryItem::Distance { p1, p2 } => GeometryDto::Distance { p1: *p1, p2: *p2 },
+                GeometryItem::Angle { arm1, apex, arm2 } => GeometryDto::Angle {
+                    arm1: *arm1,
+                    apex: *apex,
+                    arm2: *arm2,
+                },
+            })
+            .collect();
+
+        let selected_base_label = if self.selected_base > 0 {
+            self.alt_bases
+                .get(self.selected_base - 1)
+                .map(|b| b.label.clone())
+        } else {
+            None
+        };
+
+        MprState {
+            window_center: self.window_center,
+            window_width: self.window_width,
+            cursor: [self.cursor.x, self.cursor.y, self.cursor.z],
+            zoom: self.zoom,
+            maximized_quadrant: self
+                .maximized_quadrant
+                .map(|q| quadrant_to_str(q).to_owned()),
+            active_info_pane: Some(info_pane_to_str(self.active_info_pane).to_owned()),
+            image_interpolation: self.image_interpolation,
+            contour_display: self.contour_display,
+            show_contour_vertices: self.show_contour_vertices,
+            contour_capture: self.contour_capture,
+            contour_capture_mm: self.contour_capture_mm,
+            iso_smoothing: self.iso_smoothing,
+            show_bone_surface: self.show_bone_surface,
+            show_skin_surface: self.show_skin_surface,
+            show_treatment_beams: self.show_treatment_beams,
+            show_setup_beams: self.show_setup_beams,
+            dvh_sort_alphabetical: self.dvh_sort_alphabetical,
+            selected_base_label,
+            dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
+            reg_blend: Some(self.reg_blend),
+            reg_show_primary: Some(self.reg_show_primary),
+            reg_show_secondary: Some(self.reg_show_secondary),
+            bev: Some(BevCamera {
+                active_beam: self.bev_state.active_beam,
+                active_control_point: self.bev_state.active_control_point,
+                extent_mm: self.bev_state.extent_mm,
+                zoom: self.bev_state.zoom,
+                window_center: self.bev_state.window_center,
+                window_width: self.bev_state.window_width,
+                mlc_view_zoom: self.bev_state.mlc_view_zoom,
+            }),
+            three_d: Some(ThreeDCamera {
+                azimuth_deg: self.three_d_state.azimuth_deg,
+                elevation_deg: self.three_d_state.elevation_deg,
+                radius: self.three_d_state.radius,
+                target: self.three_d_state.target,
+            }),
+            structures,
+            markers,
+            geometry,
+        }
+    }
+
+    /// Restore user-adjustable settings from a workspace [`MprState`]. Call
+    /// after the volume and structures have been populated so per-structure
+    /// settings can be matched by identity; derived caches are invalidated so
+    /// the restored settings take visual effect.
+    pub fn apply_state(&mut self, st: &MprState) {
+        self.window_center = st.window_center;
+        self.window_width = st.window_width;
+        self.cursor.x = st.cursor[0];
+        self.cursor.y = st.cursor[1];
+        self.cursor.z = st.cursor[2];
+        if st.zoom > 0.0 {
+            self.zoom = st.zoom;
+        }
+        self.maximized_quadrant = st.maximized_quadrant.as_deref().and_then(quadrant_from_str);
+        if let Some(pane) = st.active_info_pane.as_deref().and_then(info_pane_from_str) {
+            self.active_info_pane = pane;
+        }
+
+        self.image_interpolation = st.image_interpolation;
+        self.contour_display = st.contour_display;
+        self.show_contour_vertices = st.show_contour_vertices;
+        self.contour_capture = st.contour_capture;
+        self.contour_capture_mm = st.contour_capture_mm;
+        self.iso_smoothing = st.iso_smoothing;
+        self.show_bone_surface = st.show_bone_surface;
+        self.show_skin_surface = st.show_skin_surface;
+        self.show_treatment_beams = st.show_treatment_beams;
+        self.show_setup_beams = st.show_setup_beams;
+        self.dvh_sort_alphabetical = st.dvh_sort_alphabetical;
+
+        if let Some(b) = st.reg_blend {
+            self.reg_blend = b;
+        }
+        if let Some(v) = st.reg_show_primary {
+            self.reg_show_primary = v;
+        }
+        if let Some(v) = st.reg_show_secondary {
+            self.reg_show_secondary = v;
+        }
+
+        if let Some(bev) = &st.bev {
+            self.bev_state.active_beam = bev.active_beam;
+            self.bev_state.active_control_point = bev.active_control_point;
+            if bev.extent_mm > 0.0 {
+                self.bev_state.extent_mm = bev.extent_mm;
+            }
+            if bev.zoom > 0.0 {
+                self.bev_state.zoom = bev.zoom;
+            }
+            self.bev_state.window_center = bev.window_center;
+            self.bev_state.window_width = bev.window_width;
+            if bev.mlc_view_zoom > 0.0 {
+                self.bev_state.mlc_view_zoom = bev.mlc_view_zoom;
+            }
+            self.bev_state.invalidate();
+        }
+        if let Some(td) = &st.three_d {
+            self.three_d_state.azimuth_deg = td.azimuth_deg;
+            self.three_d_state.elevation_deg = td.elevation_deg;
+            if td.radius > 0.0 {
+                self.three_d_state.radius = td.radius;
+            }
+            self.three_d_state.target = td.target;
+        }
+
+        // Per-structure settings, matched by stable identity.
+        if !st.structures.is_empty() && !self.structures.is_empty() {
+            for (i, s) in self.structures.iter_mut().enumerate() {
+                if let Some(setting) = st
+                    .structures
+                    .iter()
+                    .find(|ws| ws.source_key == s.source.key && ws.name == s.name)
+                {
+                    s.visible = setting.visible;
+                    let [r, g, b, a] = setting.color;
+                    s.color = Color32::from_rgba_premultiplied(r, g, b, a);
+                    if let Some(slot) = self.structure_dvh_selected.get_mut(i) {
+                        *slot = setting.dvh_selected;
+                    }
+                    if let Some(slot) = self.structure_visibility_touched.get_mut(i) {
+                        *slot = setting.visibility_touched;
+                    }
+                }
+            }
+            // Honor the restored DVH selection instead of re-mirroring visibility,
+            // and rebuild masks/DVH so the restored visibility/colors show.
+            self.structure_dvh_selection_initialized = true;
+            self.structure_masks_dirty = true;
+            self.dvh_dirty = true;
+        }
+
+        // Restore the placed markers and measurements (drawing-only state).
+        self.markers = st
+            .markers
+            .iter()
+            .map(|m| super::types::PointMarker {
+                x_mm: m.pos_mm[0],
+                y_mm: m.pos_mm[1],
+                z_mm: m.pos_mm[2],
+                hu: 0.0,
+                dose_gy: None,
+                kind: MarkerKind::UserDefined,
+            })
+            .collect();
+        self.geometry_items = st
+            .geometry
+            .iter()
+            .map(|g| match g {
+                GeometryDto::Distance { p1, p2 } => GeometryItem::Distance { p1: *p1, p2: *p2 },
+                GeometryDto::Angle { arm1, apex, arm2 } => GeometryItem::Angle {
+                    arm1: *arm1,
+                    apex: *apex,
+                    arm2: *arm2,
+                },
+            })
+            .collect();
+
+        // Alternate base swap (needs the alternate volumes to be loaded).
+        if let Some(label) = &st.selected_base_label
+            && let Some(idx) = self.alt_bases.iter().position(|b| &b.label == label)
+        {
+            self.select_base(idx + 1);
+        }
+
+        // Dose selection: re-apply the shown subset through the normal pipeline.
+        if let Some(shown) = &st.dose_shown
+            && let Some(sel) = self.rt_dose_selection.as_mut()
+            && shown.len() == sel.available.len()
+        {
+            sel.shown = shown.clone();
+            sel.staged = shown.clone();
+            let indices: Vec<usize> = shown
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &s)| s.then_some(i))
+                .collect();
+            sel.pending_apply = Some(indices);
+        }
+    }
+}

@@ -10,8 +10,18 @@ impl DicomBrowserApp {
     /// is visible and holds more than one tab. The two shortcuts are consumed so
     /// they never fall through to egui's Tab focus navigation.
     pub(super) fn handle_viewer_tab_shortcuts(&mut self, ctx: &egui::Context) {
-        let n = self.instance_tabs.len();
-        if !self.show_viewer || n < 2 {
+        if !self.show_viewer || self.instance_tabs.len() < 2 {
+            return;
+        }
+        // Cycle within the patient tab on screen — the other patients' tabs are
+        // not visible, so stepping into them would look like the strip jumped.
+        let visible: Vec<usize> = super::super::tabs::derive_groups(&self.instance_tabs)
+            .into_iter()
+            .find(|g| g.tabs.contains(&self.active_tab))
+            .map(|g| g.tabs)
+            .unwrap_or_default();
+        let n = visible.len();
+        if n < 2 {
             return;
         }
         let (forward, backward) = ctx.input_mut(|i| {
@@ -23,10 +33,13 @@ impl DicomBrowserApp {
                 ),
             )
         });
+        let Some(pos) = visible.iter().position(|&i| i == self.active_tab) else {
+            return;
+        };
         if forward {
-            self.active_tab = (self.active_tab + 1) % n;
+            self.active_tab = visible[(pos + 1) % n];
         } else if backward {
-            self.active_tab = (self.active_tab + n - 1) % n;
+            self.active_tab = visible[(pos + n - 1) % n];
         }
     }
 
@@ -238,11 +251,18 @@ impl DicomBrowserApp {
                         }
                     }
                 }
-                TabAction::OpenInstanceByUid(inst) => {
+                TabAction::OpenInstanceByUid { tab_idx, inst } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
+                    // File the new tab under the patient of the viewer the
+                    // "View" button was clicked in.
+                    let group = self
+                        .instance_tabs
+                        .get(tab_idx)
+                        .map(|t| t.group.clone())
+                        .unwrap_or_default();
                     let already_open = self.instance_tabs.iter().position(|t| {
                         matches!(&t.content, super::super::types::TabContent::Attribute { sop_uid: u, .. } if *u == inst.sop_uid)
                     });
@@ -257,6 +277,8 @@ impl DicomBrowserApp {
                         format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
                     };
                     self.instance_tabs.push(super::super::types::ViewerTab {
+                        origin_address: self.active_origin_address(),
+                        group: group.clone(),
                         label: inst.modality.clone(),
                         detail: None,
                         content: super::super::types::TabContent::Attribute {
@@ -276,6 +298,7 @@ impl DicomBrowserApp {
                                         .as_ref()
                                         .unwrap(),
                                 ),
+                                group,
                             },
                             specialized_view:
                                 super::super::types::SpecializedViewAction::for_instance(
@@ -327,6 +350,7 @@ impl DicomBrowserApp {
                         DiffSource::Remote {
                             selection: sel,
                             backend,
+                            group,
                         } => {
                             self.open_mlc_viewer(
                                 ctx,
@@ -335,12 +359,18 @@ impl DicomBrowserApp {
                                 sel.series_uid,
                                 sel.sop_uid,
                                 sel.sop_class_uid,
+                                group,
                             );
                         }
                         // Plans loaded from disk aren't in any backend — open the
                         // file directly by path instead.
-                        DiffSource::Local { sop_uid, path, .. } => {
-                            self.open_local_mlc_viewer(ctx, sop_uid, path);
+                        DiffSource::Local {
+                            sop_uid,
+                            path,
+                            group,
+                            ..
+                        } => {
+                            self.open_local_mlc_viewer(ctx, sop_uid, path, group);
                         }
                     }
                     self.status = "Loading MLC leaves…".to_owned();
@@ -354,7 +384,11 @@ impl DicomBrowserApp {
                         _ => continue,
                     };
                     match source {
-                        DiffSource::Remote { selection: sel, .. } => {
+                        DiffSource::Remote {
+                            selection: sel,
+                            group,
+                            ..
+                        } => {
                             if self.browser_tabs[self.active_browser].backend.is_none() {
                                 self.status = "No active backend".to_owned();
                                 continue;
@@ -365,12 +399,18 @@ impl DicomBrowserApp {
                                 sel.series_uid,
                                 sel.sop_uid,
                                 sel.sop_class_uid,
+                                group,
                             );
                         }
                         // Plans loaded from disk aren't in any backend — open the
                         // file directly by path instead.
-                        DiffSource::Local { sop_uid, path, .. } => {
-                            self.open_local_dose_ref_viewer(ctx, sop_uid, path);
+                        DiffSource::Local {
+                            sop_uid,
+                            path,
+                            group,
+                            ..
+                        } => {
+                            self.open_local_dose_ref_viewer(ctx, sop_uid, path, group);
                         }
                     }
                     self.status = "Loading dose references…".to_owned();

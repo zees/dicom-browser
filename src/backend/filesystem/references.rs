@@ -1,7 +1,7 @@
-use crate::backend::BackendError;
-use crate::backend::references::{InstanceReference, ReferenceQueryable};
 use super::db::{REFERENCES_FROM_SQL, query_references, record_for_sop_in_root};
 use super::scan::FilesystemBackend;
+use crate::backend::BackendError;
+use crate::backend::references::{InstanceReference, ReferenceQueryable};
 
 // ---------------------------------------------------------------------------
 // ReferenceQueryable implementation

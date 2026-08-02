@@ -75,10 +75,9 @@ pub(super) fn render_dose_wash(
 
     // Note when the palette carries the dynamic top-of-scale extension
     // (summed dose exceeding the base scale → magenta/white).
-    let has_extension = ov
-        .dose_stops
-        .iter()
-        .any(|s| s.color == crate::model::DOSE_EXT_MAGENTA || s.color == crate::model::DOSE_EXT_WHITE);
+    let has_extension = ov.dose_stops.iter().any(|s| {
+        s.color == crate::model::DOSE_EXT_MAGENTA || s.color == crate::model::DOSE_EXT_WHITE
+    });
     if has_extension {
         let base_top = ov
             .dose_stops

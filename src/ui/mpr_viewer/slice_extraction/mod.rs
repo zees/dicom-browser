@@ -16,7 +16,9 @@ mod params;
 mod registration;
 
 pub(super) use dose::{composite_dose_wash_pixel, dose_sample_trilinear};
-pub(super) use params::{BaseOverrideParams, DoseOverlayParams, DoseSamplingMode, RegOverlayParams};
+pub(super) use params::{
+    BaseOverrideParams, DoseOverlayParams, DoseSamplingMode, RegOverlayParams,
+};
 
 // ── Public slice extraction API ──────────────────────────────────────────────
 
@@ -41,7 +43,15 @@ pub(super) fn extract_slice_image(
     let mut img = if let Some(base) = base_override {
         // An alternate image set is selected: fill the base from it, resampled
         // onto the reference grid. (Mutually exclusive with the fusion overlay.)
-        base_swap::extract_slice_image_base_transformed(vol, primary_iop, cursor, plane, wc, ww, base)
+        base_swap::extract_slice_image_base_transformed(
+            vol,
+            primary_iop,
+            cursor,
+            plane,
+            wc,
+            ww,
+            base,
+        )
     } else if let Some(ov) = reg_overlay {
         registration::extract_slice_image_overlay(vol, primary_iop, cursor, plane, wc, ww, ov)
     } else {

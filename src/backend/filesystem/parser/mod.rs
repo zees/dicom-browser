@@ -9,7 +9,9 @@ use std::time::UNIX_EPOCH;
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
-use crate::backend::{is_rtdose, is_rtimage, is_rtplan, is_rtstruct, is_spatial_reg, is_structured_report};
+use crate::backend::{
+    is_rtdose, is_rtimage, is_rtplan, is_rtstruct, is_spatial_reg, is_structured_report,
+};
 
 use record::{
     TAG_ACCESSION_NUMBER, TAG_COLUMNS, TAG_CONTENT_DATE, TAG_CONTENT_TIME, TAG_DOSE_COMMENT,
@@ -18,8 +20,8 @@ use record::{
     TAG_PLAN_INTENT, TAG_ROWS, TAG_RT_PLAN_DATE, TAG_RT_PLAN_DESCRIPTION, TAG_RT_PLAN_LABEL,
     TAG_RT_PLAN_NAME, TAG_RT_PLAN_TIME, TAG_SERIES_DESCRIPTION, TAG_SERIES_INSTANCE_UID,
     TAG_SERIES_NUMBER, TAG_SOP_CLASS_UID, TAG_SOP_INSTANCE_UID, TAG_STRUCTURE_SET_DATE,
-    TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME, TAG_STRUCTURE_SET_TIME,
-    TAG_STUDY_DATE, TAG_STUDY_DESCRIPTION, TAG_STUDY_INSTANCE_UID, TAG_TREATMENT_SITE,
+    TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME, TAG_STRUCTURE_SET_TIME, TAG_STUDY_DATE,
+    TAG_STUDY_DESCRIPTION, TAG_STUDY_INSTANCE_UID, TAG_TREATMENT_SITE,
 };
 use refs::{
     TAG_PLANNED_VERIF_IMAGE_SEQ, TAG_REF_REF_IMAGE_SEQ, TAG_REF_RT_PLAN_SEQ,
@@ -28,9 +30,11 @@ use refs::{
     extract_sequence_refs, extract_spatial_reg_refs, extract_sr_content_refs,
 };
 
-pub(super) use record::{InstanceRecord, ParsedInstance, RefTuple};
-pub(in crate::backend::filesystem) use group::{group_into_patients, instance_attributes_from_record};
+pub(in crate::backend::filesystem) use group::{
+    group_into_patients, instance_attributes_from_record,
+};
 pub(in crate::backend::filesystem) use query::record_matches_query;
+pub(super) use record::{InstanceRecord, ParsedInstance, RefTuple};
 
 // ---------------------------------------------------------------------------
 // Filesystem helper

@@ -233,10 +233,9 @@ impl StructurePreview {
             (min[1] + max[1]) * 0.5,
             (min[2] + max[2]) * 0.5,
         ];
-        let diag = ((max[0] - min[0]).powi(2)
-            + (max[1] - min[1]).powi(2)
-            + (max[2] - min[2]).powi(2))
-        .sqrt();
+        let diag =
+            ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2))
+                .sqrt();
         self.radius = (diag * 0.5).max(1.0) * 2.5;
         self.base_radius = self.radius;
         self.camera_initialized = true;

@@ -8,7 +8,9 @@ use crate::ui::sr_viewer::SrViewer;
 use super::DicomBrowserApp;
 use super::instance_title::instance_title;
 use super::recent_items::RecentItemMetadata;
-use super::types::{DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab};
+use super::types::{
+    DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TaskResult, ViewerTab,
+};
 
 impl DicomBrowserApp {
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
@@ -46,6 +48,13 @@ impl DicomBrowserApp {
             })
             .unwrap_or_default();
         let specialized_view = SpecializedViewAction::for_instance(&modality, &sop_class_uid);
+        // A file that would not parse has no demographics either; such a tab is
+        // filed under the empty patient rather than guessed at.
+        let group = TabGroup::of(
+            obj.as_ref()
+                .map(PatientTag::from_object)
+                .unwrap_or_default(),
+        );
         // A file that wouldn't parse at all has no attributes to title the tab
         // with; "FS" then marks it as a local-filesystem object.
         let title = obj.as_ref().map(instance_title);
@@ -68,6 +77,8 @@ impl DicomBrowserApp {
             None => ("FS".to_owned(), None),
         };
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: group.clone(),
             label,
             detail,
             content: TabContent::Attribute {
@@ -81,6 +92,7 @@ impl DicomBrowserApp {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
+                    group,
                 },
                 specialized_view,
                 viewer: Box::new(viewer),
@@ -115,8 +127,11 @@ impl DicomBrowserApp {
         let mut viewer = SrViewer::default();
         viewer.parse_object(&obj);
         let title = instance_title(&obj);
+        let group = TabGroup::of(PatientTag::from_object(&obj));
 
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: group.clone(),
             label: title.label,
             detail: title.detail,
             content: TabContent::StructuredReport {
@@ -129,6 +144,7 @@ impl DicomBrowserApp {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
+                    group,
                 },
                 viewer,
                 loading: false,
@@ -146,6 +162,8 @@ impl DicomBrowserApp {
         ctx: &egui::Context,
         sop_uid: String,
         path: std::path::PathBuf,
+        // Patient of the plan tab this was opened from.
+        group: TabGroup,
     ) -> usize {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
@@ -158,6 +176,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group,
             label: "MLC".to_owned(),
             detail: None,
             content: TabContent::MlcLeaves {
@@ -186,6 +206,8 @@ impl DicomBrowserApp {
         ctx: &egui::Context,
         sop_uid: String,
         path: std::path::PathBuf,
+        // Patient of the plan tab this was opened from.
+        group: TabGroup,
     ) -> usize {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
@@ -198,6 +220,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group,
             label: "Dose Ref".to_owned(),
             detail: None,
             content: TabContent::DoseReference {

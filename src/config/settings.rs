@@ -74,6 +74,33 @@ pub struct AppSettings {
     /// Attribute viewer / tree view text colours.
     #[serde(default)]
     pub text_colors: TextColors,
+    /// Most-recently saved/loaded workspaces, newest first. Powers the
+    /// File → Recent Workspaces menu.
+    #[serde(default)]
+    pub recent_workspaces: Vec<RecentWorkspace>,
+}
+
+/// One entry in the File → Recent Workspaces list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentWorkspace {
+    /// Absolute path to the workspace JSON file.
+    pub path: String,
+    /// Workspace name (for the menu label).
+    pub name: String,
+    /// RFC 3339 save timestamp (shown as a tooltip / secondary label).
+    #[serde(default)]
+    pub saved: String,
+}
+
+impl AppSettings {
+    /// Record a workspace at the front of the recent list (de-duplicated by
+    /// path), capped at a small maximum.
+    pub fn record_recent_workspace(&mut self, entry: RecentWorkspace) {
+        const MAX_RECENT: usize = 10;
+        self.recent_workspaces.retain(|w| w.path != entry.path);
+        self.recent_workspaces.insert(0, entry);
+        self.recent_workspaces.truncate(MAX_RECENT);
+    }
 }
 
 fn default_webhook_bind_port() -> u16 {
@@ -185,6 +212,7 @@ impl Default for AppSettings {
             client_id: String::new(),
             webhook_bind_port: default_webhook_bind_port(),
             text_colors: TextColors::default(),
+            recent_workspaces: Vec::new(),
         }
     }
 }

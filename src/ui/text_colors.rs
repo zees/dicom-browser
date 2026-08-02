@@ -112,7 +112,10 @@ mod tests {
         expect_color(&["UI"], [0x4E, 0xC9, 0xB0]);
         expect_color(&["PN"], [0xDC, 0xDC, 0xAA]);
         expect_color(&["DA", "DT", "TM"], [0x56, 0x9C, 0xD6]);
-        expect_color(&["OB", "OD", "OF", "OL", "OV", "OW", "UN"], [0x80, 0x80, 0x80]);
+        expect_color(
+            &["OB", "OD", "OF", "OL", "OV", "OW", "UN"],
+            [0x80, 0x80, 0x80],
+        );
     }
 
     #[test]

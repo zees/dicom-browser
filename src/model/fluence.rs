@@ -383,7 +383,12 @@ impl FluenceMap {
             let (b0, b1) = (layout.boundaries[k], layout.boundaries[k + 1]);
             let mut rows = Vec::new();
             for (bi, cov) in covered.iter_mut().enumerate() {
-                let c = pixel_overlap(bound_origin + bi as f32 * g.spacing_mm, g.spacing_mm, b0, b1);
+                let c = pixel_overlap(
+                    bound_origin + bi as f32 * g.spacing_mm,
+                    g.spacing_mm,
+                    b0,
+                    b1,
+                );
                 if c > 1e-4 {
                     rows.push((bi, c));
                     *cov += c;
@@ -568,7 +573,11 @@ impl FluenceMap {
             }
         };
         let (jx, jy) = (pick(|c| c.jaws_x_mm), pick(|c| c.jaws_y_mm));
-        if layout.travel_is_y { (jy, jx) } else { (jx, jy) }
+        if layout.travel_is_y {
+            (jy, jx)
+        } else {
+            (jx, jy)
+        }
     }
 
     /// Per-axis jaw coverage fractions, and whether the jaws bound the field on
@@ -629,7 +638,11 @@ pub fn open_fraction(a0: f32, a1: f32, b0: f32, b1: f32, u: f32) -> f32 {
     } else {
         let t = (u - a0) / da;
         // Dividing by a negative flips the inequality, hence the branch.
-        if da > 0.0 { hi = hi.min(t) } else { lo = lo.max(t) }
+        if da > 0.0 {
+            hi = hi.min(t)
+        } else {
+            lo = lo.max(t)
+        }
     }
 
     let db = b1 - b0;
@@ -639,7 +652,11 @@ pub fn open_fraction(a0: f32, a1: f32, b0: f32, b1: f32, u: f32) -> f32 {
         }
     } else {
         let t = (u - b0) / db;
-        if db > 0.0 { lo = lo.max(t) } else { hi = hi.min(t) }
+        if db > 0.0 {
+            lo = lo.max(t)
+        } else {
+            hi = hi.min(t)
+        }
     }
 
     (hi - lo).max(0.0)
@@ -695,13 +712,7 @@ fn open_average(a0: f32, a1: f32, b0: f32, b1: f32, u_lo: f32, u_hi: f32) -> f32
 /// Outside the span the leaves sweep, the open fraction is identically zero, so
 /// narrowing to it skips most of a wide grid — the reason a full arc is tens of
 /// milliseconds rather than hundreds.
-fn span_indices(
-    lo: f32,
-    hi: f32,
-    origin: f32,
-    spacing: f32,
-    n: usize,
-) -> (usize, usize) {
+fn span_indices(lo: f32, hi: f32, origin: f32, spacing: f32, n: usize) -> (usize, usize) {
     if !(lo.is_finite() && hi.is_finite()) || hi < lo {
         return (0, 0);
     }
@@ -967,7 +978,10 @@ mod tests {
                 "MLCX",
                 pairs,
                 5.0,
-                vec![cp(aperture(pairs, a, b), 0.0), cp(aperture(pairs, a, b), 1.0)],
+                vec![
+                    cp(aperture(pairs, a, b), 0.0),
+                    cp(aperture(pairs, a, b), 1.0),
+                ],
             );
             let m = full(&bm, &FluenceOptions::default());
             // Integral / (MU × leaf-stack height) recovers the gap width.
@@ -985,7 +999,10 @@ mod tests {
             "MLCX",
             10,
             5.0,
-            vec![cp(aperture(10, 0.0, 0.0), 0.0), cp(aperture(10, 0.0, 0.0), 1.0)],
+            vec![
+                cp(aperture(10, 0.0, 0.0), 0.0),
+                cp(aperture(10, 0.0, 0.0), 1.0),
+            ],
         );
         let m = full(&b, &FluenceOptions::default());
         assert!(m.max() < 1e-4, "{}", m.max());
@@ -995,7 +1012,11 @@ mod tests {
             ..Default::default()
         };
         let m = full(&b, &opts);
-        assert!((m.sample_mm(0.0, 0.0).unwrap() - 2.0).abs() < 0.01, "{:?}", m.max());
+        assert!(
+            (m.sample_mm(0.0, 0.0).unwrap() - 2.0).abs() < 0.01,
+            "{:?}",
+            m.max()
+        );
     }
 
     // ── Dynamic delivery ─────────────────────────────────────────────────────
@@ -1040,7 +1061,12 @@ mod tests {
             p0.push(-20.0 + k as f32 * 2.0);
             p1.push(35.0 - k as f32 * 2.5);
         }
-        let b = beam("MLCX", pairs, 5.0, vec![cp(p0.clone(), 0.0), cp(p1.clone(), 1.0)]);
+        let b = beam(
+            "MLCX",
+            pairs,
+            5.0,
+            vec![cp(p0.clone(), 0.0), cp(p1.clone(), 1.0)],
+        );
         let opts = FluenceOptions::default();
         let m = full(&b, &opts);
 
@@ -1065,15 +1091,23 @@ mod tests {
         // Each sub-segment holds the aperture of its start point, so the two
         // agree only if the analytic form really is the meterset-average.
         let bf_map = {
-            let mut acc = empty_map(&bf, 0..=bf.control_points.len() - 1, &FluenceOptions {
-                grid: Some(m.grid),
-                ..opts
-            })
+            let mut acc = empty_map(
+                &bf,
+                0..=bf.control_points.len() - 1,
+                &FluenceOptions {
+                    grid: Some(m.grid),
+                    ..opts
+                },
+            )
             .unwrap();
-            acc.accumulate(&bf, 0..=bf.control_points.len() - 1, &FluenceOptions {
-                grid: Some(m.grid),
-                ..opts
-            });
+            acc.accumulate(
+                &bf,
+                0..=bf.control_points.len() - 1,
+                &FluenceOptions {
+                    grid: Some(m.grid),
+                    ..opts
+                },
+            );
             acc
         };
 
@@ -1082,7 +1116,10 @@ mod tests {
         for (a, c) in m.data.iter().zip(&bf_map.data) {
             worst = worst.max((a - c).abs());
         }
-        assert!(worst / peak < 0.01, "worst deviation {worst} of peak {peak}");
+        assert!(
+            worst / peak < 0.01,
+            "worst deviation {worst} of peak {peak}"
+        );
     }
 
     #[test]
@@ -1102,7 +1139,10 @@ mod tests {
             ],
         );
         let m = full(&b, &FluenceOptions::default());
-        assert!((m.sample_mm(-25.0, 0.0).unwrap() - 30.0).abs() < 0.1, "{m:?}");
+        assert!(
+            (m.sample_mm(-25.0, 0.0).unwrap() - 30.0).abs() < 0.1,
+            "{m:?}"
+        );
         assert!((m.sample_mm(25.0, 0.0).unwrap() - 70.0).abs() < 0.1);
         // The gap between the two apertures gets nothing.
         assert!(m.sample_mm(0.0, 0.0).unwrap() < 0.1);
@@ -1234,7 +1274,10 @@ mod tests {
             "MLCX",
             10,
             5.0,
-            vec![cp(aperture(10, -10.0, 10.0), 0.0), cp(aperture(10, -10.0, 10.0), 1.0)],
+            vec![
+                cp(aperture(10, -10.0, 10.0), 0.0),
+                cp(aperture(10, -10.0, 10.0), 1.0),
+            ],
         );
         b.mlc = None;
         assert!(compute_fluence(&b, 0..=1, &FluenceOptions::default()).is_none());
@@ -1320,7 +1363,6 @@ mod tests {
         assert!((open_fraction(10.0, -10.0, 100.0, 100.0, 0.0) - 0.5).abs() < 1e-5);
     }
 
-
     #[test]
     #[ignore = "timing probe, run with --ignored --release"]
     fn timing_probe_realistic_vmat() {
@@ -1344,7 +1386,10 @@ mod tests {
         let b = beam("MLCX", pairs, 5.0, cps);
 
         for spacing in [1.0_f32, 0.5] {
-            let opts = FluenceOptions { spacing_mm: spacing, ..Default::default() };
+            let opts = FluenceOptions {
+                spacing_mm: spacing,
+                ..Default::default()
+            };
             let t0 = std::time::Instant::now();
             let m = compute_fluence(&b, 0..=n_cp - 1, &opts).unwrap();
             let dt = t0.elapsed();

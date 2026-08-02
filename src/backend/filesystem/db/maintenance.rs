@@ -32,7 +32,11 @@ pub(in crate::backend::filesystem) fn stamp_root(conn: &Connection, root_path_st
 /// even when the underlying volume is offline. All deletes run in one
 /// transaction.
 /// Reachable from `scan.rs` (`scan_and_sync`), outside the `db` module.
-pub(in crate::backend::filesystem) fn evict_stale_roots(conn: &Connection, now: i64, max_age_secs: i64) {
+pub(in crate::backend::filesystem) fn evict_stale_roots(
+    conn: &Connection,
+    now: i64,
+    max_age_secs: i64,
+) {
     let cutoff = now - max_age_secs;
     let stale: Vec<String> = {
         let mut stmt = match conn.prepare("SELECT root_path FROM roots WHERE access_time < ?1") {

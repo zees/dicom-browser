@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::backend;
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer};
 use crate::ui::sr_viewer::SrViewer;
 
 use super::super::DicomBrowserApp;
@@ -108,6 +108,8 @@ impl DicomBrowserApp {
         let tab_idx = self.instance_tabs.len();
         if backend::is_structured_report(&modality) {
             self.instance_tabs.push(ViewerTab {
+                origin_address: self.active_origin_address(),
+                group: self.patient_group(pi),
                 label: modality.clone(),
                 detail: None,
                 content: TabContent::StructuredReport {
@@ -119,6 +121,8 @@ impl DicomBrowserApp {
             });
         } else {
             self.instance_tabs.push(ViewerTab {
+                origin_address: self.active_origin_address(),
+                group: self.patient_group(pi),
                 label: modality.clone(),
                 detail: None,
                 content: TabContent::Attribute {
@@ -191,6 +195,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: series.modality.clone(),
             detail: None,
             content: TabContent::StructuredReport {
@@ -257,9 +263,22 @@ impl DicomBrowserApp {
         }
 
         let tab_idx = self.instance_tabs.len();
-        let mpr_viewer = MprViewer::new(patient_info_of(patient));
+        let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
+        // Record the REG object's own identity as a loaded source instance so a
+        // workspace save can recover its study/SOP-class UIDs (which are moved
+        // into the worker below and otherwise not retained on the tab).
+        mpr_viewer.loaded_instances.push(LoadedInstanceRef {
+            label: "REG".to_owned(),
+            modality: "REG".to_owned(),
+            study_uid: study_uid.clone(),
+            series_uid: series_uid.clone(),
+            sop_uid: sop_uid.clone(),
+            sop_class_uid: sop_class_uid.clone(),
+        });
 
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: "REG".to_owned(),
             detail: None,
             content: TabContent::Mpr {

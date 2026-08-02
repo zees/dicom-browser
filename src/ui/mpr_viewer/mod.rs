@@ -10,10 +10,10 @@ mod dvh;
 mod geometry;
 mod info_pane;
 mod slice_extraction;
-pub mod structure_preview;
 mod structure_cache;
 mod structure_masks;
 mod structure_mesh;
+pub mod structure_preview;
 mod three_d;
 mod types;
 mod viewer_bev;
@@ -21,6 +21,7 @@ mod viewer_dose;
 mod viewer_structures;
 mod viewer_volume;
 mod viewport_render;
+mod workspace_state;
 
 /// One-time GPU resource setup for the 3D info pane. Call at app start with
 /// `cc.wgpu_render_state`.
@@ -783,7 +784,7 @@ pub(super) fn format_patient_name(raw: &str) -> String {
 
 /// Format a raw DICOM date string `YYYYMMDD` as `DD.MM.YYYY`.
 /// Returns the original string unchanged if it doesn't match the expected length.
-pub(super) fn format_dicom_date(raw: &str) -> String {
+pub(crate) fn format_dicom_date(raw: &str) -> String {
     let s = raw.trim();
     if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
         format!("{}.{}.{}", &s[6..8], &s[4..6], &s[0..4])

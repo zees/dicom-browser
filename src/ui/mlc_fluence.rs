@@ -306,7 +306,10 @@ impl BldTransform {
             u * self.cos_c - v * self.sin_c,
             u * self.sin_c + v * self.cos_c,
         );
-        Pos2::new(self.center.x + x * self.scale, self.center.y - y * self.scale)
+        Pos2::new(
+            self.center.x + x * self.scale,
+            self.center.y - y * self.scale,
+        )
     }
 
     /// Screen back to unrotated BLD mm.

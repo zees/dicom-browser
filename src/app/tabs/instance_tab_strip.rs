@@ -32,8 +32,13 @@ pub(in crate::app) enum TabAction {
         request: crate::ui::delete_tab::ConfirmedDelete,
     },
     /// Open an attribute-viewer tab for an instance identified by its UIDs.
-    /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances section.
-    OpenInstanceByUid(LoadedInstanceRef),
+    /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances
+    /// section; `tab_idx` is the viewer it was clicked in, whose patient the new
+    /// tab is filed under.
+    OpenInstanceByUid {
+        tab_idx: usize,
+        inst: LoadedInstanceRef,
+    },
     ViewMlcLeaves(usize),
     ViewDoseReferences(usize),
     /// Apply a new RT Dose selection (indices into the viewer's
@@ -44,15 +49,22 @@ pub(in crate::app) enum TabAction {
     },
 }
 
+/// Draw the instance tab strip and the active tab's content.
+///
+/// `visible` holds the *global* `tabs` indices of the active patient group, in
+/// tab order; only those are drawn. Every index that leaves this function —
+/// in a `TabAction`, in `active_tab`, in a widget id — stays a global index
+/// into `tabs`, which is what keeps the `tab_idx` in every `TaskResult` valid.
 pub(in crate::app) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
+    visible: &[usize],
     position: TabBarPosition,
     fhir: &mut crate::app::fhir_state::FhirState,
     ui: &mut egui::Ui,
 ) -> Vec<TabAction> {
     let mut actions = Vec::new();
-    if tabs.is_empty() {
+    if visible.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(
                 RichText::new("Double-click an instance in the tree to view it here.")
@@ -88,6 +100,7 @@ pub(in crate::app) fn show_instance_tabs(
                                 ui,
                                 Orientation::Vertical,
                                 tabs,
+                                visible,
                                 *active_tab,
                                 &diff_targets,
                                 &mut actions,
@@ -111,6 +124,7 @@ pub(in crate::app) fn show_instance_tabs(
                                 ui,
                                 Orientation::Horizontal,
                                 tabs,
+                                visible,
                                 *active_tab,
                                 &diff_targets,
                                 &mut actions,
@@ -125,17 +139,24 @@ pub(in crate::app) fn show_instance_tabs(
 
     egui::CentralPanel::default().show(ui, |ui| {
         if let Some(idx) = close_idx {
-            tabs.remove(idx);
-            if !tabs.is_empty() && *active_tab >= tabs.len() {
-                *active_tab = tabs.len() - 1;
-            }
+            close_tab(tabs, active_tab, visible, idx);
         }
+        // Group-scoped: "close all other tabs" leaves the other patients' tabs
+        // alone — they are not even on screen when the menu is used.
         if let Some(keep) = close_others
             && keep < tabs.len()
         {
-            tabs.swap(0, keep);
-            tabs.truncate(1);
-            *active_tab = 0;
+            let mut keep = keep;
+            for &i in visible.iter().rev() {
+                if i == keep {
+                    continue;
+                }
+                tabs.remove(i);
+                if i < keep {
+                    keep -= 1;
+                }
+            }
+            *active_tab = keep;
         }
         if let Some(i) = clicked_tab {
             *active_tab = i;
@@ -144,6 +165,36 @@ pub(in crate::app) fn show_instance_tabs(
     });
 
     actions
+}
+
+/// Remove tab `idx` and keep `active_tab` pointing at a sensible neighbour:
+/// the next tab of the same patient group, else the previous one, else whatever
+/// is left. Indices above the removed one shift down by one.
+fn close_tab(tabs: &mut Vec<ViewerTab>, active_tab: &mut usize, visible: &[usize], idx: usize) {
+    if idx >= tabs.len() {
+        return;
+    }
+    // Pick the successor *before* the removal shifts the indices.
+    let successor = visible.iter().position(|&v| v == idx).and_then(|p| {
+        visible
+            .get(p + 1)
+            .or_else(|| p.checked_sub(1).and_then(|q| visible.get(q)))
+            .copied()
+    });
+    tabs.remove(idx);
+    if tabs.is_empty() {
+        *active_tab = 0;
+        return;
+    }
+    let mut next = if *active_tab == idx {
+        successor.unwrap_or(idx)
+    } else {
+        *active_tab
+    };
+    if next > idx {
+        next -= 1;
+    }
+    *active_tab = next.min(tabs.len() - 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +206,7 @@ fn draw_tab_strip(
     ui: &mut egui::Ui,
     orientation: Orientation,
     tabs: &[ViewerTab],
+    visible: &[usize],
     active_tab: usize,
     diff_targets: &[(usize, String)],
     actions: &mut Vec<TabAction>,
@@ -165,13 +217,14 @@ fn draw_tab_strip(
     let pal = tab_palette(ui);
     let font = FontId::proportional(13.0);
     let mut active_rect: Option<Rect> = None;
-    let tab_count = tabs.len();
+    let tab_count = visible.len();
 
     match orientation {
         Orientation::Horizontal => {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                for (i, tab) in tabs.iter().enumerate() {
+                for &i in visible {
+                    let tab = &tabs[i];
                     let rect = draw_one_tab(
                         ui,
                         orientation,
@@ -195,7 +248,8 @@ fn draw_tab_strip(
         }
         Orientation::Vertical => {
             ui.spacing_mut().item_spacing.y = 3.0;
-            for (i, tab) in tabs.iter().enumerate() {
+            for &i in visible {
+                let tab = &tabs[i];
                 let rect = draw_one_tab(
                     ui,
                     orientation,
@@ -586,8 +640,16 @@ fn tab_specialized_action(tab: &ViewerTab) -> Option<SpecializedViewAction> {
     }
 }
 
+/// The open instances that can be diffed against, as `(global tab index,
+/// menu label)`.
+///
+/// Deliberately spans *all* patients, not just the active group: diffing an
+/// instance against another patient's is exactly the workflow that produces a
+/// "Misc." tab. When the targets span more than one patient, each label is
+/// suffixed with its patient so the menu cannot be misread.
 fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
-    tabs.iter()
+    let mut targets: Vec<(usize, String)> = tabs
+        .iter()
         .enumerate()
         .filter_map(|(idx, tab)| match &tab.content {
             TabContent::Attribute { loading, path, .. } if !*loading => {
@@ -604,5 +666,93 @@ fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
             } if !*loading => Some((idx, format!("{}: {}", tab.label, sop_uid))),
             _ => None,
         })
-        .collect()
+        .collect();
+
+    let mut keys: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|(idx, _)| match tabs[*idx].group.patient() {
+            Some(p) => p.key(),
+            None => ("", ""),
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.len() > 1 {
+        for (idx, label) in &mut targets {
+            if let Some(p) = tabs[*idx].group.patient() {
+                let name = crate::ui::tree_view::format_person_name(&p.name);
+                if !name.is_empty() {
+                    label.push_str(&format!(" · {name}"));
+                }
+            }
+        }
+    }
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::types::TabGroup;
+
+    fn tab(label: &str) -> ViewerTab {
+        ViewerTab {
+            label: label.to_owned(),
+            detail: None,
+            origin_address: String::new(),
+            group: TabGroup::Unresolved,
+            content: TabContent::FhirNotifications {
+                viewer: Box::new(
+                    crate::ui::fhir_notifications_view::FhirNotificationsView::default(),
+                ),
+            },
+        }
+    }
+
+    fn labels(tabs: &[ViewerTab]) -> Vec<&str> {
+        tabs.iter().map(|t| t.label.as_str()).collect()
+    }
+
+    /// Closing the active tab selects the next tab *of the same patient group*,
+    /// not the neighbour in the flat vector.
+    #[test]
+    fn close_active_tab_selects_next_in_group() {
+        let mut tabs = vec![tab("A1"), tab("B1"), tab("A2"), tab("A3")];
+        let visible = vec![0, 2, 3]; // group A
+        let mut active = 2; // A2
+        close_tab(&mut tabs, &mut active, &visible, 2);
+        assert_eq!(labels(&tabs), ["A1", "B1", "A3"]);
+        assert_eq!(tabs[active].label, "A3");
+    }
+
+    /// With no later tab in the group, the previous one takes over.
+    #[test]
+    fn close_last_tab_in_group_selects_previous() {
+        let mut tabs = vec![tab("A1"), tab("B1"), tab("A2")];
+        let visible = vec![0, 2];
+        let mut active = 2;
+        close_tab(&mut tabs, &mut active, &visible, 2);
+        assert_eq!(labels(&tabs), ["A1", "B1"]);
+        assert_eq!(tabs[active].label, "A1");
+    }
+
+    /// Closing an inactive tab below the active one keeps the same tab active.
+    #[test]
+    fn close_earlier_tab_keeps_active_tab() {
+        let mut tabs = vec![tab("A1"), tab("B1"), tab("A2")];
+        let visible = vec![0, 2];
+        let mut active = 2;
+        close_tab(&mut tabs, &mut active, &visible, 0);
+        assert_eq!(labels(&tabs), ["B1", "A2"]);
+        assert_eq!(tabs[active].label, "A2");
+    }
+
+    #[test]
+    fn closing_the_only_tab_leaves_an_empty_strip() {
+        let mut tabs = vec![tab("A1")];
+        let mut active = 0;
+        close_tab(&mut tabs, &mut active, &[0], 0);
+        assert!(tabs.is_empty());
+        assert_eq!(active, 0);
+    }
 }

@@ -1,16 +1,11 @@
 use std::sync::Arc;
 
 use crate::app::trans_move_worker::spawn_trans_move_worker;
-use crate::backend::dicomweb::DicomwebBackend;
-use crate::backend::dimse::DimseBackend;
-use crate::backend::fhir::FhirBackend;
-use crate::backend::filesystem::FilesystemBackend;
 use crate::backend::trans_move::{
     LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveRequest,
     TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
 };
 use crate::backend::{DicomBackend, resolve_address};
-use crate::config::Connection;
 use dicom_object::open_file as dicom_open_file;
 
 use super::DicomBrowserApp;
@@ -261,16 +256,7 @@ impl DicomBrowserApp {
         let target: Option<Arc<dyn DicomBackend>> = match &req.transport {
             TransMoveTransport::Direct => {
                 let resolved = resolve_address(&req.target_address, &self.address_bar.history);
-                let backend: Arc<dyn DicomBackend> = match resolved.connection {
-                    Connection::Dimse(cfg) => Arc::new(DimseBackend::new(cfg)),
-                    Connection::DicomWeb(cfg) => Arc::new(DicomwebBackend::new(cfg)),
-                    Connection::Fhir(cfg) => Arc::new(FhirBackend::new(cfg)),
-                    Connection::FileSystem(cfg) => {
-                        let db = crate::config::config_dir().join("filesystem_cache.db");
-                        Arc::new(FilesystemBackend::new(cfg, db))
-                    }
-                };
-                Some(backend)
+                Some(crate::backend::build_backend(resolved.connection).backend)
             }
             TransMoveTransport::CMovePush { .. } | TransMoveTransport::SendRsPush { .. } => None,
         };

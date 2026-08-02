@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use log::warn;
 
-use crate::backend::BackendError;
-use crate::backend::delete::{DeleteCapable, DeleteReport, DeleteScope, DeleteTarget};
 use super::db::{
-    REFERENCES_FROM_SQL, delete_sops_in_root_txn, file_path_for_sop_in_root,
-    query_references, record_for_sop_in_root, records_for_scope, referrers_in_root,
+    REFERENCES_FROM_SQL, delete_sops_in_root_txn, file_path_for_sop_in_root, query_references,
+    record_for_sop_in_root, records_for_scope, referrers_in_root,
 };
 use super::parser::InstanceRecord;
 use super::scan::FilesystemBackend;
+use crate::backend::BackendError;
+use crate::backend::delete::{DeleteCapable, DeleteReport, DeleteScope, DeleteTarget};
 
 // ---------------------------------------------------------------------------
 // DeleteCapable implementation
@@ -183,9 +183,9 @@ impl DeleteCapable for FilesystemBackend {
 
 #[cfg(test)]
 mod delete_tests {
+    use crate::backend::delete::{DeleteCapable, DeleteTarget};
     use crate::backend::filesystem::FilesystemBackend;
     use crate::backend::filesystem::db::{finalize_db_connection, open_db};
-    use crate::backend::delete::{DeleteCapable, DeleteTarget};
     use crate::config::FileSystemConfig;
     use rusqlite::params;
     use std::path::{Path, PathBuf};

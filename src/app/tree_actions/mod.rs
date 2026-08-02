@@ -3,6 +3,8 @@ mod fhir_actions;
 mod locator_actions;
 mod remote_open;
 mod viewer_open;
+
+pub(in crate::app) use viewer_open::patient_info_from_tag;
 mod zip_actions;
 
 use std::sync::Arc;
@@ -177,6 +179,8 @@ impl DicomBrowserApp {
                     mpr_viewer.series_time = series_time;
 
                     self.instance_tabs.push(ViewerTab {
+                        origin_address: self.active_origin_address(),
+                        group: self.patient_group(pi),
                         label: tab_label,
                         detail: None,
                         content: TabContent::Mpr {
@@ -418,6 +422,7 @@ impl DicomBrowserApp {
                         series_uid,
                         sop_uid,
                         sop_class_uid,
+                        self.patient_group(pi),
                     );
                     self.status = "Loading MLC leaves…".to_owned();
                 }
@@ -442,6 +447,7 @@ impl DicomBrowserApp {
                         series_uid,
                         sop_uid,
                         sop_class_uid,
+                        self.patient_group(pi),
                     );
                     self.status = "Loading dose references…".to_owned();
                 }
@@ -870,6 +876,8 @@ impl DicomBrowserApp {
 
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
+                        origin_address: self.active_origin_address(),
+                        group: self.patient_group(pi),
                         label: modality.clone(),
                         detail: None,
                         content: TabContent::Attribute {
@@ -912,7 +920,7 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::OpenInstanceAttributesByUid {
-                    pi: _pi,
+                    pi,
                     study_uid,
                     series_uid,
                     sop_uid,
@@ -940,6 +948,8 @@ impl DicomBrowserApp {
 
                     let tab_idx = self.instance_tabs.len();
                     self.instance_tabs.push(ViewerTab {
+                        origin_address: self.active_origin_address(),
+                        group: self.patient_group(pi),
                         label: modality.clone(),
                         detail: None,
                         content: TabContent::Attribute {
@@ -959,6 +969,7 @@ impl DicomBrowserApp {
                                         .as_ref()
                                         .unwrap(),
                                 ),
+                                group: self.patient_group(pi),
                             },
                             specialized_view: SpecializedViewAction::for_instance(
                                 &modality,
@@ -1151,6 +1162,8 @@ impl DicomBrowserApp {
                         label.clone(),
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
+                        origin_address: self.active_origin_address(),
+                        group: self.patient_group(pi),
                         label,
                         detail: None,
                         content: crate::app::types::TabContent::ExtractData {
@@ -1172,6 +1185,8 @@ impl DicomBrowserApp {
                         label.clone(),
                     );
                     self.instance_tabs.push(crate::app::types::ViewerTab {
+                        origin_address: self.active_origin_address(),
+                        group: self.patient_group(pi),
                         label,
                         detail: None,
                         content: crate::app::types::TabContent::ExtractData {
@@ -1201,7 +1216,7 @@ impl DicomBrowserApp {
                         .map(|s| s.study_instance_uid.clone())
                         .filter(|u| !u.is_empty())
                     {
-                        self.open_fhir_imaging_study(ui.ctx(), uid);
+                        self.open_fhir_imaging_study(ui.ctx(), uid, self.patient_group(pi));
                     } else {
                         self.status = "Study has no Study Instance UID.".to_owned();
                     }

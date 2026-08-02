@@ -7,17 +7,23 @@ use super::super::DicomBrowserApp;
 use super::super::kos_worker::load_kos_into_mpr;
 use super::super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::super::seg_worker::load_seg_into_mpr;
-use super::super::types::{TabContent, ViewerTab};
+use super::super::types::{PatientTag, TabContent, TabGroup, ViewerTab};
 
 /// Bundle the four patient-demographic fields from a `Patient` into the
 /// `PatientInfo` the MPR viewer expects. Used at every MPR tab construction
 /// site so we don't have to repeat four `clone()` lines.
 pub(super) fn patient_info_of(p: &backend::Patient) -> PatientInfo {
+    patient_info_from_tag(&PatientTag::from_patient(p))
+}
+
+/// The same conversion from the demographics a viewer tab already carries, so
+/// the tab's patient group and the MPR viewer's patient pane cannot drift.
+pub(in crate::app) fn patient_info_from_tag(t: &PatientTag) -> PatientInfo {
     PatientInfo {
-        name: p.patient_name.clone(),
-        id: p.patient_id.clone(),
-        birth_date: p.birth_date.clone(),
-        sex: p.sex.clone(),
+        name: t.name.clone(),
+        id: t.id.clone(),
+        birth_date: t.birth_date.clone(),
+        sex: t.sex.clone(),
     }
 }
 
@@ -48,6 +54,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: "RTSTRUCT".to_owned(),
             detail: None,
             content: TabContent::Mpr {
@@ -113,6 +121,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: "SEG".to_owned(),
             detail: None,
             content: TabContent::Mpr {
@@ -171,6 +181,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: "KOS".to_owned(),
             detail: None,
             content: TabContent::Mpr {
@@ -235,6 +247,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
             label: "RTDOSE".to_owned(),
             detail: None,
             content: TabContent::Mpr {
@@ -260,6 +274,7 @@ impl DicomBrowserApp {
     /// The backend is passed in rather than taken from the active browser tab:
     /// a plan opened from an instance tab fetches from the backend that tab was
     /// opened on, which need not be the one in front now.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn open_mlc_viewer(
         &mut self,
         ctx: &egui::Context,
@@ -268,6 +283,9 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
+        // Patient of the plan this was opened from: the tree node's patient, or
+        // the originating tab's group when opened from a tab menu.
+        group: TabGroup,
     ) -> usize {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
@@ -280,6 +298,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group,
             label: "MLC".to_owned(),
             detail: None,
             content: TabContent::MlcLeaves {
@@ -318,6 +338,8 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
+        // Patient of the plan this was opened from (see `open_mlc_viewer`).
+        group: TabGroup,
     ) -> usize {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
@@ -330,6 +352,8 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group,
             label: "Dose Ref".to_owned(),
             detail: None,
             content: TabContent::DoseReference {

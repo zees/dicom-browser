@@ -26,9 +26,60 @@ pub use store::*;
 
 use dicom_object::DefaultDicomObject;
 use std::path::PathBuf;
+use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::backend::delete::DeleteCapable;
+use crate::backend::references::ReferenceQueryable;
 use crate::config::Connection;
+
+// ---------------------------------------------------------------------------
+// Backend factory
+// ---------------------------------------------------------------------------
+
+/// The runtime backend handles built from a [`Connection`]. `reference` is only
+/// populated for the filesystem backend; `delete` for backends that support
+/// deletion (DICOMweb via a non-standard extension, filesystem).
+pub struct BuiltBackend {
+    pub backend: Arc<dyn DicomBackend>,
+    pub reference: Option<Arc<dyn ReferenceQueryable>>,
+    pub delete: Option<Arc<dyn DeleteCapable>>,
+}
+
+/// Instantiate the runtime backend(s) for a connection. Centralizes the
+/// per-variant construction that was previously duplicated across navigation
+/// and trans-move (and is now also used by the workspace loader).
+pub fn build_backend(connection: Connection) -> BuiltBackend {
+    match connection {
+        Connection::Dimse(cfg) => BuiltBackend {
+            backend: Arc::new(dimse::DimseBackend::new(cfg)),
+            reference: None,
+            delete: None,
+        },
+        Connection::DicomWeb(cfg) => {
+            let dw = Arc::new(dicomweb::DicomwebBackend::new(cfg));
+            BuiltBackend {
+                delete: Some(Arc::clone(&dw) as Arc<dyn DeleteCapable>),
+                backend: dw as Arc<dyn DicomBackend>,
+                reference: None,
+            }
+        }
+        Connection::Fhir(cfg) => BuiltBackend {
+            backend: Arc::new(fhir::FhirBackend::new(cfg)),
+            reference: None,
+            delete: None,
+        },
+        Connection::FileSystem(cfg) => {
+            let db_path = crate::config::config_dir().join("filesystem_cache.db");
+            let fs = Arc::new(filesystem::FilesystemBackend::new(cfg, db_path));
+            BuiltBackend {
+                reference: Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>),
+                delete: Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>),
+                backend: fs as Arc<dyn DicomBackend>,
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Backend trait

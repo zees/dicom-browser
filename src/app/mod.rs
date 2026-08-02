@@ -33,6 +33,8 @@ mod trans_move;
 mod trans_move_worker;
 mod tree_actions;
 mod types;
+mod workspace_ops;
+mod workspace_restore;
 mod zip_extract;
 
 pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
@@ -48,7 +50,7 @@ use crate::ui::{
 
 use self::browser_tab::BrowserTab;
 use self::recent_items::RecentItemsStore;
-use self::types::{DiffSource, TaskResult, ViewerTab};
+use self::types::{DiffSource, PatientTag, TabGroup, TaskResult, ViewerTab};
 
 #[derive(Clone)]
 pub(super) struct TlsCertPromptState {
@@ -72,9 +74,15 @@ pub struct DicomBrowserApp {
     show_structure_view: bool,
     show_viewer: bool,
 
-    // Tabbed viewer (attribute views + series image views)
+    // Tabbed viewer (attribute views + series image views). Flat: the Viewer's
+    // patient tabs are a display-time partition of this vector, so every
+    // `tab_idx` in a `TaskResult` stays a valid index into it.
     instance_tabs: Vec<ViewerTab>,
     active_tab: usize,
+    // Per patient group (`None` = "Misc."), the position *within that group* of
+    // the tab last active in it, so switching patient tabs returns to what the
+    // user was looking at. A cache: clamped on use, never authoritative.
+    last_active_in_group: std::collections::HashMap<Option<(String, String)>, usize>,
     // Where the tab bar sits relative to the views (from AppSettings).
     tab_bar_position: crate::config::TabBarPosition,
 
@@ -88,6 +96,10 @@ pub struct DicomBrowserApp {
     // Tab indices for which SeriesViewerDone arrived but frame_inbox still
     // holds frames; finalized once the inbox drains.
     pending_done: std::collections::HashSet<usize>,
+
+    // MPR viewer settings from a workspace restore, keyed by tab index, applied
+    // once the tab's volume (and structures, for RT tabs) have loaded.
+    pending_workspace_mpr: std::collections::HashMap<usize, workspace_restore::PendingMpr>,
 
     // Seconds a top-level query may run before the tab asks the user whether to
     // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
@@ -104,6 +116,15 @@ pub struct DicomBrowserApp {
 
     // About window visibility.
     show_about_dialog: bool,
+
+    // Workspace save/load UI state.
+    show_workspace_save: bool,
+    workspace_save_name: String,
+    workspace_save_description: String,
+    /// A loaded workspace (with its file path) awaiting the Replace-vs-Merge choice.
+    workspace_load_pending: Option<(std::path::PathBuf, crate::workspace::Workspace)>,
+    /// Recent workspaces (File → Recent Workspaces); mirrors AppSettings.
+    recent_workspaces: Vec<crate::config::RecentWorkspace>,
 
     // Settings dialog.
     settings_dialog: SettingsDialog,
@@ -144,6 +165,25 @@ pub struct DicomBrowserApp {
 impl DicomBrowserApp {
     pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
         Self::new_with_options(cc, true, true, ipc_rx, None, None, false)
+    }
+
+    /// Address of the archive the active browser tab is connected to. Recorded
+    /// as the origin on newly opened viewer tabs so a workspace save knows which
+    /// backend each tab came from. Empty when there is no connected browser tab.
+    pub(super) fn active_origin_address(&self) -> String {
+        self.browser_tabs
+            .get(self.active_browser)
+            .map(|t| t.address.clone())
+            .unwrap_or_default()
+    }
+
+    /// The patient group for a tree patient in the active browser tab. Every
+    /// viewer tab opened from the tree is filed under it.
+    pub(in crate::app) fn patient_group(&self, pi: usize) -> TabGroup {
+        match self.browser_tabs[self.active_browser].patients.get(pi) {
+            Some(p) => TabGroup::of(PatientTag::from_patient(p)),
+            None => TabGroup::Unresolved,
+        }
     }
 
     /// Create the app with explicit panel visibility and an optional file to preload
@@ -232,11 +272,13 @@ impl DicomBrowserApp {
             show_viewer: preload_file.is_some(),
             instance_tabs,
             active_tab: 0,
+            last_active_in_group: std::collections::HashMap::new(),
             tab_bar_position: AppSettings::load_or_default().tab_bar_position,
             task_rx,
             task_tx,
             frame_inbox: std::collections::VecDeque::new(),
             pending_done: std::collections::HashSet::new(),
+            pending_workspace_mpr: std::collections::HashMap::new(),
             query_checkin_secs: AppSettings::load_or_default().query_checkin_secs,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
@@ -246,6 +288,11 @@ impl DicomBrowserApp {
             tls_cert_prompt: None,
             diff_base: None,
             show_about_dialog: false,
+            show_workspace_save: false,
+            workspace_save_name: String::new(),
+            workspace_save_description: String::new(),
+            workspace_load_pending: None,
+            recent_workspaces: AppSettings::load_or_default().recent_workspaces,
             settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
             recent_items,

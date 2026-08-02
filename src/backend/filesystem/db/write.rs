@@ -39,7 +39,11 @@ pub(in crate::backend::filesystem) fn store_references(
 }
 
 /// Reachable from `scan.rs` (`scan_and_sync`), outside the `db` module.
-pub(in crate::backend::filesystem) fn insert_instance(conn: &Connection, rec: &InstanceRecord, mtime: i64) {
+pub(in crate::backend::filesystem) fn insert_instance(
+    conn: &Connection,
+    rec: &InstanceRecord,
+    mtime: i64,
+) {
     let result = conn.execute(
         "INSERT OR REPLACE INTO instances (\
             file_path, file_mtime, patient_id, patient_name, patient_birth_date, patient_sex, \

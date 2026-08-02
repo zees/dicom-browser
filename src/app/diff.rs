@@ -6,7 +6,9 @@ use dicom_object::open_file as dicom_open_file;
 use crate::ui::diff_viewer::DicomDiffViewer;
 
 use super::DicomBrowserApp;
-use super::types::{DiffSelection, DiffSource, TabContent, TaskResult, ViewerTab};
+use super::types::{
+    DiffSelection, DiffSource, PatientTag, TabContent, TabGroup, TaskResult, ViewerTab,
+};
 
 impl DicomBrowserApp {
     pub(super) fn make_diff_selection(
@@ -56,6 +58,7 @@ impl DicomBrowserApp {
                     .as_ref()
                     .expect("tree instances exist only with a connected backend"),
             ),
+            group: self.patient_group(pi),
         }
     }
 
@@ -154,11 +157,15 @@ impl DicomBrowserApp {
 
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            group: Self::diff_group(&left, &right),
             label: "DIFF".to_owned(),
             detail: None,
             content: TabContent::Diff {
                 left_sop_uid: left_uid.clone(),
                 right_sop_uid: right_uid.clone(),
+                left: left.clone(),
+                right: right.clone(),
                 viewer: None,
                 loading: true,
                 error: None,
@@ -186,16 +193,30 @@ impl DicomBrowserApp {
         self.status = status_label;
     }
 
-    pub(super) fn sop_uid_or_path(path: &std::path::Path) -> String {
-        dicom_open_file(path)
+    /// A local file's SOP Instance UID (falling back to its path, which is what
+    /// the diff tab dedups on) and the patient it belongs to. Unparseable files
+    /// degrade to an empty patient rather than failing the diff.
+    pub(super) fn identify_local_file(path: &std::path::Path) -> (String, PatientTag) {
+        let Ok(obj) = dicom_open_file(path) else {
+            return (path.to_string_lossy().into_owned(), PatientTag::default());
+        };
+        let sop_uid = obj
+            .element_by_name("SOPInstanceUID")
             .ok()
-            .and_then(|obj| {
-                obj.element_by_name("SOPInstanceUID")
-                    .ok()
-                    .and_then(|e| e.to_str().ok())
-                    .map(|s| s.into_owned())
-            })
-            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        (sop_uid, PatientTag::from_object(&obj))
+    }
+
+    /// The patient tab a diff belongs under: the shared patient when both sides
+    /// are the same patient, "Misc." when they are not.
+    fn diff_group(left: &DiffSource, right: &DiffSource) -> TabGroup {
+        if left.group().same_tab(right.group()) {
+            left.group().clone()
+        } else {
+            TabGroup::Misc
+        }
     }
 
     pub(super) fn open_local_diff_files(
@@ -205,8 +226,8 @@ impl DicomBrowserApp {
     ) {
         self.record_recent_local_file(&left_path, None);
         self.record_recent_local_file(&right_path, None);
-        let left_sop_uid = Self::sop_uid_or_path(&left_path);
-        let right_sop_uid = Self::sop_uid_or_path(&right_path);
+        let (left_sop_uid, left_patient) = Self::identify_local_file(&left_path);
+        let (right_sop_uid, right_patient) = Self::identify_local_file(&right_path);
 
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(
@@ -226,12 +247,28 @@ impl DicomBrowserApp {
 
         match DicomDiffViewer::from_files(&left_path, &right_path) {
             Ok(viewer) => {
+                let left = DiffSource::Local {
+                    sop_uid: left_sop_uid.clone(),
+                    path: left_path.clone(),
+                    label: left_path.to_string_lossy().into_owned(),
+                    group: TabGroup::of(left_patient),
+                };
+                let right = DiffSource::Local {
+                    sop_uid: right_sop_uid.clone(),
+                    path: right_path.clone(),
+                    label: right_path.to_string_lossy().into_owned(),
+                    group: TabGroup::of(right_patient),
+                };
                 self.instance_tabs.push(ViewerTab {
+                    origin_address: self.active_origin_address(),
+                    group: Self::diff_group(&left, &right),
                     label: "DIFF".to_owned(),
                     detail: None,
                     content: TabContent::Diff {
                         left_sop_uid,
                         right_sop_uid,
+                        left,
+                        right,
                         viewer: Some(viewer),
                         loading: false,
                         error: None,
@@ -254,7 +291,9 @@ impl DicomBrowserApp {
 
 fn load_diff_source(source: &DiffSource) -> Result<(String, DefaultDicomObject), String> {
     match source {
-        DiffSource::Remote { selection, backend } => {
+        DiffSource::Remote {
+            selection, backend, ..
+        } => {
             // Each side fetches from its own backend, so the two sides of a
             // diff may come from different browser tabs / servers.
             let obj = backend
@@ -272,5 +311,58 @@ fn load_diff_source(source: &DiffSource) -> Result<(String, DefaultDicomObject),
                 .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
             Ok((label.clone(), obj))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(sop: &str, group: TabGroup) -> DiffSource {
+        DiffSource::Local {
+            sop_uid: sop.to_owned(),
+            path: std::path::PathBuf::from("/tmp/x.dcm"),
+            label: "x.dcm".to_owned(),
+            group,
+        }
+    }
+
+    fn patient(id: &str, name: &str) -> TabGroup {
+        TabGroup::of(PatientTag {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            birth_date: String::new(),
+            sex: String::new(),
+        })
+    }
+
+    #[test]
+    fn same_patient_diff_stays_with_the_patient() {
+        let group = DicomBrowserApp::diff_group(
+            &local("1.1", patient("P1", "DOE^JANE")),
+            &local("1.2", patient("P1", "DOE^JANE")),
+        );
+        assert_eq!(group.patient().map(|p| p.id.clone()), Some("P1".to_owned()));
+    }
+
+    #[test]
+    fn cross_patient_diff_goes_to_misc() {
+        let group = DicomBrowserApp::diff_group(
+            &local("1.1", patient("P1", "DOE^JANE")),
+            &local("2.1", patient("P2", "ROE^RICHARD")),
+        );
+        assert!(matches!(group, TabGroup::Misc));
+        assert!(group.patient().is_none());
+    }
+
+    /// Both sides unknown (a restored workspace): stay unresolved so the tab is
+    /// re-homed once the objects arrive, rather than being pinned to "Misc.".
+    #[test]
+    fn unresolved_sides_stay_unresolved() {
+        let group = DicomBrowserApp::diff_group(
+            &local("1.1", TabGroup::Unresolved),
+            &local("2.1", TabGroup::Unresolved),
+        );
+        assert!(matches!(group, TabGroup::Unresolved));
     }
 }

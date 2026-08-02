@@ -9,6 +9,7 @@ mod logging;
 pub mod model;
 mod single_instance;
 mod ui;
+mod workspace;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,34 @@ fn configure_fonts(ctx: &egui::Context) {
         ("cjk_mac_sc", "/System/Library/Fonts/PingFang.ttc"), // PingFang (Simp./Trad. Chinese)
         ("cjk_mac_jp", "/System/Library/Fonts/Hiragino Sans GB.ttc"),
         ("cjk_mac_kr", "/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+        // --- Mathematical Operators / misc symbols (U+2200..U+22FF and friends) ---
+        // egui's bundled Ubuntu/Hack only cover scattered codepoints in this block —
+        // notably not U+22EE VERTICAL ELLIPSIS "⋮", which we use for overflow menus.
+        // Noto Sans Symbols 2 does *not* cover it either (math lives in Noto Sans
+        // Math). Listed last so these broad-coverage faces only fill real gaps and
+        // never preempt the emoji/CJK fonts above.
+        (
+            "math_noto",
+            "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+        ),
+        (
+            "math_noto_alt",
+            "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
+        ),
+        (
+            "sym_dejavu",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        ("sym_dejavu_alt", "/usr/share/fonts/TTF/DejaVuSans.ttf"), // Arch/Fedora
+        (
+            "sym_freefont",
+            "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+        ),
+        ("sym_mac", "/System/Library/Fonts/Apple Symbols.ttf"),
+        (
+            "sym_mac_alt",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ),
     ];
 
     for (name, path) in candidates {
