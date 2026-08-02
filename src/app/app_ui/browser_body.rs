@@ -6,8 +6,8 @@ use crate::ui::tree_view;
 use super::super::DicomBrowserApp;
 use super::super::navigation::TreeNav;
 use super::super::tabs::{
-    BrowserTabAction, StructureTabAction, area_title_tab, show_browser_tab_strip,
-    show_loading_spinner, show_structure_tab_strip,
+    BrowserTabAction, StructureTabAction, show_browser_tab_strip, show_loading_spinner,
+    show_structure_tab_strip,
 };
 use super::super::types::TabContent;
 
@@ -226,13 +226,28 @@ impl DicomBrowserApp {
 
     /// Draw the Structure View as an opaque overlay covering the right side of
     /// `area_rect` (the Tree View), with a draggable left edge to resize it.
+    ///
+    /// Its content starts flush with the top of `area_rect`, so its tab strip
+    /// draws at the same height as the browser strip it covers and as the
+    /// Viewer's patient strip next door — the three baselines then read as one
+    /// horizontal line across the window.
     fn show_structure_view_overlay(&mut self, ui: &mut egui::Ui, area_rect: egui::Rect) {
         // Absolute floor so the drawer stays usable on a narrow Tree View (its
         // attribute table scrolls horizontally when it can't fit — see
         // `structure_view.rs`). The drawer may occupy at most half the Tree View.
         const STRUCTURE_VIEW_MIN: f32 = 190.0;
         const MARGIN_X: i8 = 8;
-        const MARGIN_Y: i8 = 4;
+        // No top margin: the drawer's tab strip has to start at the very top of
+        // the Tree View content rect, which is where the browser strip (and, in
+        // the panel next door, the patient strip) starts — that is what puts all
+        // three tab baselines on one continuous line.
+        const MARGIN_BOTTOM: i8 = 4;
+
+        // The Tree View's own clip rect reaches past its content margin, out to
+        // the panel edge, so the browser strip's baseline runs edge to edge. The
+        // drawer's baseline is extended to the same right edge below, otherwise
+        // the shared line would break a margin's width short of the Viewer.
+        let parent_right = ui.clip_rect().right();
 
         // Width is user-controlled via the drag handle and persisted across
         // sessions in egui's data store. Clamped to the current half-width cap
@@ -251,7 +266,7 @@ impl DicomBrowserApp {
         );
         let content_size = egui::vec2(
             (width - 2.0 * MARGIN_X as f32).max(0.0),
-            (overlay_rect.height() - 2.0 * MARGIN_Y as f32).max(0.0),
+            (overlay_rect.height() - MARGIN_BOTTOM as f32).max(0.0),
         );
 
         // A `Middle`-order Area paints above the (background-layer) tree and,
@@ -266,15 +281,30 @@ impl DicomBrowserApp {
                 // Bound the drawer to the Tree View rect so a long attribute list
                 // scrolls inside it instead of growing the overlay past the tree.
                 ui.set_max_size(overlay_rect.size());
+                // Clip to the drawer (plus the sliver its left separator sits on,
+                // and the Tree View's right margin the baseline reaches into).
+                // Without this the tab strip's baseline — drawn across the clip
+                // rect, which an `Area` sets to the whole Tree View — would paint
+                // over the browser strip's line, filling in the gap under the
+                // active browser tab.
+                ui.set_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(overlay_rect.left() - 1.0, overlay_rect.top()),
+                    egui::pos2(
+                        parent_right.max(overlay_rect.right()),
+                        overlay_rect.bottom(),
+                    ),
+                ));
                 egui::Frame::new()
                     .fill(ui.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin::symmetric(MARGIN_X, MARGIN_Y))
+                    .inner_margin(egui::Margin {
+                        left: MARGIN_X,
+                        right: MARGIN_X,
+                        top: 0,
+                        bottom: MARGIN_BOTTOM,
+                    })
                     .show(ui, |ui| {
                         ui.set_min_size(content_size);
                         ui.set_max_width(content_size.x);
-                        if area_title_tab(ui, "Structure View") {
-                            self.show_structure_view = false;
-                        }
                         self.show_structure_view_body(ui);
                     });
 
@@ -309,10 +339,14 @@ impl DicomBrowserApp {
     }
 
     /// Render the Structure View pane: its tab strip, then the active tab's
-    /// content plus that tab's search / RT bundle actions. Assumes the caller
-    /// has already drawn the area title tab.
+    /// content plus that tab's search / RT bundle actions.
     fn show_structure_view_body(&mut self, ui: &mut egui::Ui) {
         // ── Tab strip ───────────────────────────────────────────────────────
+        // The panel has no title tab of its own: "Structure View" named the
+        // container and nothing else, so the content tabs are the top level
+        // here, level with the browser and patient strips. The strip's trailing
+        // ✕ carries what the title tab's did — hide the panel.
+        //
         // The RT Bundles tab exists exactly while this browser tab has bundle
         // state; closing it discards that state (the query can be re-run from
         // the tree's "View RT Data").
@@ -332,6 +366,7 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].structure_view_content =
                         StructureViewContent::QueryAttributes;
                 }
+                StructureTabAction::HidePanel => self.show_structure_view = false,
             }
         }
         // A tab whose state vanished (bundles closed above, or a stale
