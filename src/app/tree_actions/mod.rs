@@ -23,6 +23,27 @@ use super::types::{
 };
 use viewer_open::patient_info_of;
 
+/// The instance-level action that opens `viewer` for one instance of a series.
+/// `None` for the whole-series viewers, which are not addressed per instance.
+fn per_instance_view_action(
+    viewer: crate::backend::SeriesViewer,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    ii: usize,
+) -> Option<TreeAction> {
+    use crate::backend::SeriesViewer;
+    match viewer {
+        SeriesViewer::ImageStack | SeriesViewer::Segmentation => None,
+        SeriesViewer::StructureSet => Some(TreeAction::ViewRtStructureSet(pi, si, ri, ii)),
+        SeriesViewer::Dose => Some(TreeAction::ViewDose { pi, si, ri, ii }),
+        SeriesViewer::Registration => Some(TreeAction::ViewRegistration(pi, si, ri, ii)),
+        SeriesViewer::KeyObject => Some(TreeAction::ViewKeyObjectSelection { pi, si, ri, ii }),
+        // An RT Plan has two viewers; the MLC one is the primary.
+        SeriesViewer::RtPlan => Some(TreeAction::ViewMlcLeaves { pi, si, ri, ii }),
+    }
+}
+
 impl DicomBrowserApp {
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
     pub(super) fn handle_tree_actions(&mut self, actions: Vec<TreeAction>, ui: &mut egui::Ui) {
@@ -60,25 +81,61 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     };
-                    // A Segmentation series is not a plain image stack — decoding
-                    // its frames as images yields garbage. Route it to the SEG
-                    // viewer, which reconstructs the segments and opens the
-                    // underlying image set.
-                    if crate::backend::is_segmentation(
-                        &self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-                            .modality,
-                    ) {
-                        let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies
-                            [si]
-                            .study_instance_uid
+                    // Only an image stack can be decoded frame-by-frame into an
+                    // MPR volume. Every other modality either has its own viewer
+                    // (route to it) or none at all (say so instead of opening a
+                    // tab that never finishes loading). The tree menu already
+                    // offers the right entry — this is the guard for every other
+                    // caller of the generic "open this series" action.
+                    let series_modality =
+                        self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
+                            .modality
                             .clone();
-                        let series_uid = self.browser_tabs[self.active_browser].patients[pi]
-                            .studies[si]
-                            .series[ri]
-                            .series_instance_uid
-                            .clone();
-                        self.open_seg_viewer(ui, pi, study_uid, series_uid);
-                        continue;
+                    match crate::backend::series_viewer(&series_modality) {
+                        Some(crate::backend::SeriesViewer::ImageStack) => {}
+                        Some(crate::backend::SeriesViewer::Segmentation) => {
+                            // A Segmentation series is not a plain image stack —
+                            // decoding its frames as images yields garbage. The
+                            // SEG viewer reconstructs the segments and opens the
+                            // underlying image set.
+                            let study_uid = self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .study_instance_uid
+                                .clone();
+                            let series_uid = self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .series[ri]
+                                .series_instance_uid
+                                .clone();
+                            self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                            continue;
+                        }
+                        Some(viewer) => {
+                            // Per-instance viewer: usable without a pick only
+                            // when the series holds exactly one instance.
+                            let single = (self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .series[ri]
+                                .instances
+                                .len()
+                                == 1)
+                                .then(|| per_instance_view_action(viewer, pi, si, ri, 0))
+                                .flatten();
+                            match single {
+                                Some(follow_up) => self.handle_tree_actions(vec![follow_up], ui),
+                                None => {
+                                    self.status = format!(
+                                        "{series_modality} has no series-level viewer — pick an instance in the series context menu"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        None => {
+                            self.status =
+                                format!("{series_modality} series cannot be viewed as an image");
+                            continue;
+                        }
                     }
                     let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                     let series = &study.series[ri];
@@ -122,6 +179,7 @@ impl DicomBrowserApp {
                     self.instance_tabs.push(ViewerTab {
                         origin_address: self.active_origin_address(),
                         label: tab_label,
+                        detail: None,
                         content: TabContent::Mpr {
                             series_uid: series_uid.clone(),
                             viewer: Box::new(mpr_viewer),
@@ -263,7 +321,8 @@ impl DicomBrowserApp {
                         instance_idx: ii,
                     };
                     self.show_structure_view = true;
-                    self.structure_view_content = StructureViewContent::QueryAttributes;
+                    self.browser_tabs[self.active_browser].structure_view_content =
+                        StructureViewContent::QueryAttributes;
                 }
                 TreeAction::OpenTransMove { pi, si, ri, ii } => {
                     if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
@@ -353,19 +412,14 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        super::rtplan_worker::load_rtplan_for_mlc_dialog(
-                            backend,
-                            study_uid,
-                            series_uid,
-                            sop_uid,
-                            sop_class_uid,
-                            tx,
-                            ctx,
-                        );
-                    });
+                    self.open_mlc_viewer(
+                        ui.ctx(),
+                        backend,
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
+                    );
                     self.status = "Loading MLC leaves…".to_owned();
                 }
                 TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
@@ -429,6 +483,64 @@ impl DicomBrowserApp {
                         series.series_instance_uid.clone(),
                     );
                     self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                }
+                TreeAction::ViewDose { pi, si, ri, ii } => {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
+                    let study = &patient.studies[si];
+                    let series = &study.series[ri];
+                    let instance = &series.instances[ii];
+                    // A dose opened straight from the tree has no bundle context:
+                    // no plan, no structure set, no CT. It becomes the primary
+                    // volume of its own tab (the dose-only bundle mode).
+                    let dose = RtDoseInfo {
+                        sop_uid: instance.sop_instance_uid.clone(),
+                        study_uid: study.study_instance_uid.clone(),
+                        series_uid: series.series_instance_uid.clone(),
+                        sop_class_uid: instance.sop_class_uid.clone(),
+                        dose_comment: String::new(),
+                        dose_type: String::new(),
+                        dose_summation_type: String::new(),
+                        referenced_plan_uid: None,
+                        referenced_rtstruct_uid: None,
+                        referenced_beam_number: None,
+                        frame_of_reference_uid: String::new(),
+                        extent_mm: None,
+                    };
+                    let loaded_instance = LoadedInstanceRef {
+                        label: "RTDOSE".to_owned(),
+                        modality: "RTDOSE".to_owned(),
+                        study_uid: dose.study_uid.clone(),
+                        series_uid: dose.series_uid.clone(),
+                        sop_uid: dose.sop_uid.clone(),
+                        sop_class_uid: dose.sop_class_uid.clone(),
+                    };
+                    let tab_idx = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
+                    self.set_loaded_instances(tab_idx, vec![loaded_instance]);
+
+                    let tx = self.task_tx.clone();
+                    let ctx = ui.ctx().clone();
+                    let backend = Arc::clone(
+                        self.browser_tabs[self.active_browser]
+                            .backend
+                            .as_ref()
+                            .unwrap(),
+                    );
+                    std::thread::spawn(move || {
+                        load_dose_selection(
+                            backend,
+                            vec![(0, dose)],
+                            std::collections::HashMap::new(),
+                            /* as_primary */ true,
+                            tab_idx,
+                            tx,
+                            ctx,
+                        );
+                    });
+                    self.status = "Loading RT dose…".to_owned();
                 }
                 TreeAction::ViewKeyObjectSelection { pi, si, ri, ii } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
@@ -562,7 +674,7 @@ impl DicomBrowserApp {
                     // dose selection UI and the initial load. When the bundle
                     // is not found (should not happen — the action originates
                     // from the bundle panel), fall back to the anchor dose.
-                    let bundle_doses: Vec<RtDoseInfo> = self
+                    let bundle_doses: Vec<RtDoseInfo> = self.browser_tabs[self.active_browser]
                         .rt_bundle_state
                         .as_ref()
                         .and_then(|st| {
@@ -761,6 +873,7 @@ impl DicomBrowserApp {
                     self.instance_tabs.push(ViewerTab {
                         origin_address: self.active_origin_address(),
                         label: modality.clone(),
+                        detail: None,
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
@@ -831,6 +944,7 @@ impl DicomBrowserApp {
                     self.instance_tabs.push(ViewerTab {
                         origin_address: self.active_origin_address(),
                         label: modality.clone(),
+                        detail: None,
                         content: TabContent::Attribute {
                             sop_uid: sop_uid.clone(),
                             path: std::path::PathBuf::new(),
@@ -886,7 +1000,10 @@ impl DicomBrowserApp {
                     });
                 }
                 TreeAction::ViewRtData { pi, si } => {
-                    let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
+                    let Some(backend) = self.browser_tabs[self.active_browser]
+                        .backend
+                        .as_ref()
+                        .map(Arc::clone)
                     else {
                         self.status = "No active backend".to_owned();
                         continue;
@@ -921,20 +1038,25 @@ impl DicomBrowserApp {
                         format!("Patient: {}", patient.patient_name)
                     };
 
-                    self.rt_bundle_state = Some(RtBundleState {
+                    let browser_id = self.browser_tabs[self.active_browser].id;
+                    let tab = &mut self.browser_tabs[self.active_browser];
+                    tab.rt_bundle_state = Some(RtBundleState {
                         bundles: vec![],
                         phase: RtBundlePhase::Phase1InProgress,
                         scope_label,
                         pi,
                     });
-                    self.structure_view_content = StructureViewContent::RtBundles;
+                    // The RT Bundles tab appears as soon as the state exists;
+                    // select it so the query is visible while it runs.
+                    tab.structure_view_content = StructureViewContent::RtBundles;
                     self.show_structure_view = true;
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(backend);
                     std::thread::spawn(move || {
-                        super::rt_bundle_worker::run_rt_bundle_worker(backend, study_uids, tx, ctx);
+                        super::rt_bundle_worker::run_rt_bundle_worker(
+                            backend, browser_id, study_uids, tx, ctx,
+                        );
                     });
                     self.status = "Querying RT data…".to_owned();
                 }
@@ -1034,6 +1156,7 @@ impl DicomBrowserApp {
                     self.instance_tabs.push(crate::app::types::ViewerTab {
                         origin_address: self.active_origin_address(),
                         label,
+                        detail: None,
                         content: crate::app::types::TabContent::ExtractData {
                             viewer: Box::new(tab),
                         },
@@ -1055,6 +1178,7 @@ impl DicomBrowserApp {
                     self.instance_tabs.push(crate::app::types::ViewerTab {
                         origin_address: self.active_origin_address(),
                         label,
+                        detail: None,
                         content: crate::app::types::TabContent::ExtractData {
                             viewer: Box::new(tab),
                         },

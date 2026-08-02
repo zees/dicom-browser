@@ -3,68 +3,98 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::model::{RtMlcDefinition, RtPlan, RtPlanBeam};
+use crate::model::{
+    LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtMlcDefinition, RtPlan, RtPlanBeam,
+    SegmentMeterset,
+};
+use crate::ui::mlc_fluence;
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 235, 235);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
+pub(super) const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 235, 235);
+pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
 const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
 /// Cell background for leaf values that changed versus the previous control
 /// point (amber 240/180/50 at ~27% alpha, premultiplied so it can be `const`).
 const CHANGED_BG: Color32 = Color32::from_rgba_premultiplied(66, 49, 14, 70);
 
-// ── Dialog state ─────────────────────────────────────────────────────────────
+// ── Viewer state ─────────────────────────────────────────────────────────────
 
-pub struct MlcViewerDialog {
-    pub plan: RtPlan,
+pub struct MlcView {
+    /// `None` until the worker delivers the parsed plan, and permanently so when
+    /// the plan could not be fetched or parsed.
+    pub plan: Option<RtPlan>,
     pub selected_beam: usize,
     pub selected_cp: usize,
     pub zoom: f32,
     /// When true the aperture is rotated by the planned collimator angle; when
     /// false it is drawn upright (0°), ignoring the rotation.
     pub apply_collimator: bool,
-    pub open: bool,
+    pub fluence: mlc_fluence::FluenceSettings,
+    /// Share of the side column's flexible height given to the beam table; the
+    /// leaf table takes the rest. Dragged by the splitter between the two.
+    beam_split: f32,
+    /// Recomputed lazily by `mlc_fluence::ensure`; `None` until the fluence layer
+    /// is switched on, or when the beam has no usable MLC.
+    fluence_cache: Option<mlc_fluence::FluenceCache>,
+    /// Per-segment meterset of the beam it is tagged with. Cached rather than
+    /// derived per frame: `segment_meterset` allocates, and it logs a warning for
+    /// a plan without usable weights — once per frame would fill the log.
+    meterset: Option<(usize, SegmentMeterset)>,
 }
 
-impl MlcViewerDialog {
-    pub fn new(plan: RtPlan) -> Self {
+impl Default for MlcView {
+    fn default() -> Self {
         Self {
-            plan,
+            plan: None,
             selected_beam: 0,
             selected_cp: 0,
             zoom: 1.0,
             apply_collimator: true,
-            open: true,
+            fluence: mlc_fluence::FluenceSettings::default(),
+            beam_split: 0.35,
+            fluence_cache: None,
+            meterset: None,
         }
-    }
-
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
-        let title = self.plan.label.clone();
-        let mut open = self.open;
-        egui::Window::new(title)
-            .id(egui::Id::new("mlc_viewer_dialog"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([1080.0, 640.0])
-            .show(ctx, |ui| {
-                draw_mlc_view(ui, self);
-            });
-        self.open = open;
     }
 }
 
-// ── Standalone MLC view renderer ─────────────────────────────────────────────
-//
-// Three-pane layout:
-//   left   — beam overview table (mirrors the RT Plan beam overview); click to
-//            select the beam whose MLC is displayed.
-//   center — control-point detail header + the MLC aperture canvas.
-//   right  — leaf-position table (Bank A / Bank B) over a jaw-position table.
+impl MlcView {
+    /// Attach the parsed plan once its worker reports back.
+    pub fn set_plan(&mut self, plan: RtPlan) {
+        self.plan = Some(plan);
+        self.selected_beam = 0;
+        self.selected_cp = 0;
+        self.fluence_cache = None;
+        self.meterset = None;
+    }
 
-pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    if state.plan.beams.is_empty() {
+    pub fn show(&mut self, ui: &mut Ui) {
+        draw_mlc_view(ui, self);
+        // A sibling window rather than inline controls, so the viewer's centre
+        // pane cannot be widened by them. Only the active tab draws, so two open
+        // MLC tabs never contend for it.
+        mlc_fluence::options_window(ui.ctx(), &mut self.fluence);
+    }
+}
+
+// ── MLC view renderer ────────────────────────────────────────────────────────
+//
+// Two-pane layout:
+//   left  — control-point detail header + the MLC aperture canvas.
+//   right — plan/beam summary, the beam overview table (click to select the beam
+//           whose MLC is displayed), the leaf-position table (Bank A / Bank B),
+//           and a jaw-position table. The beam/leaf boundary is draggable.
+
+fn draw_mlc_view(ui: &mut Ui, state: &mut MlcView) {
+    let Some(plan) = state.plan.as_ref() else {
+        ui.label(
+            RichText::new("Could not read the RT Plan.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
+    if plan.beams.is_empty() {
         ui.label(
             RichText::new("No beams in RT Plan.")
                 .small()
@@ -76,38 +106,31 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     // Keep the selection within bounds (the plan never changes once loaded, but
     // guard anyway so indexing below is always safe).
-    let beam_count = state.plan.beams.len();
+    let beam_count = plan.beams.len();
     if state.selected_beam >= beam_count {
         state.selected_beam = beam_count - 1;
     }
 
-    // Carve the available area into three fixed sub-rects and render each pane
+    // Carve the available area into two fixed sub-rects and render each pane
     // into its own child UI. We then claim exactly `outer` once. Driving the
     // layout from explicit rects (rather than `ui.separator()` between flexible
-    // children) keeps the content size pinned to the available size — otherwise
-    // the separators' spacing makes the content a few pixels wider than the
-    // window each frame, and egui's resizable window ratchets itself wider until
-    // it hits the screen edge.
+    // children) keeps the content size pinned to the available size, so nothing
+    // here can widen the pane it is drawn into.
     let outer = ui.available_rect_before_wrap();
     if outer.width() < 40.0 || outer.height() < 40.0 {
         return;
     }
 
-    // Side panes take a share of the width (capped at a comfortable maximum);
-    // the centre absorbs the remainder. Because the three widths plus the two
-    // gaps sum to exactly `outer.width()`, the sub-rects always fit inside
-    // `outer` and the window can never overflow itself.
+    // The side column takes a share of the width (capped at a comfortable
+    // maximum); the centre absorbs the remainder. Because the two widths plus
+    // the gap sum to exactly `outer.width()`, the sub-rects always fit inside
+    // `outer`.
     let gap = 8.0;
-    let usable = outer.width() - 2.0 * gap;
-    let left_w = (usable * 0.36).min(400.0);
-    let right_w = (usable * 0.20).min(210.0);
-    let center_w = usable - left_w - right_w;
+    let usable = outer.width() - gap;
+    let right_w = (usable * 0.32).clamp(180.0, 330.0).min(usable * 0.6);
+    let center_w = usable - right_w;
 
-    let left_rect = Rect::from_min_size(outer.min, Vec2::new(left_w, outer.height()));
-    let center_rect = Rect::from_min_size(
-        Pos2::new(left_rect.max.x + gap, outer.min.y),
-        Vec2::new(center_w, outer.height()),
-    );
+    let center_rect = Rect::from_min_size(outer.min, Vec2::new(center_w, outer.height()));
     let right_rect = Rect::from_min_size(
         Pos2::new(center_rect.max.x + gap, outer.min.y),
         Vec2::new(right_w, outer.height()),
@@ -115,19 +138,10 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
     let td = egui::Layout::top_down(egui::Align::Min);
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(left_rect).layout(td),
-        |ui| draw_beam_table(ui, state),
-    );
-    // Thin divider lines between panes (drawn, not laid out, so they cost no width).
-    ui.painter().vline(
-        left_rect.max.x + gap * 0.5,
-        outer.y_range(),
-        Stroke::new(1.0, TAB_STROKE),
-    );
-    ui.scope_builder(
         egui::UiBuilder::new().max_rect(center_rect).layout(td),
         |ui| draw_center(ui, state),
     );
+    // Thin divider line between the panes (drawn, not laid out, so it costs no width).
     ui.painter().vline(
         center_rect.max.x + gap * 0.5,
         outer.y_range(),
@@ -135,7 +149,7 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
     );
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(right_rect).layout(td),
-        |ui| draw_side_tables(ui, state),
+        |ui| draw_side_column(ui, state),
     );
 
     // Pin the consumed size to exactly the available area.
@@ -143,25 +157,14 @@ pub fn draw_mlc_view(ui: &mut Ui, state: &mut MlcViewerDialog) {
 }
 
 /// Classify a beam as a rotating arc or a static field. The model carries no
-/// Beam Type tag, so the technique is derived: a beam is an arc if any control
-/// point declares a gantry rotation direction other than NONE, or if the gantry
-/// angle varies across control points.
+/// Beam Type tag, so the technique is derived from how far the gantry actually
+/// travels across the control points.
 fn beam_technique(beam: &RtPlanBeam) -> &'static str {
-    let rotating = beam.control_points.iter().any(|cp| {
-        let d = cp.gantry_rotation_direction.trim();
-        !d.is_empty() && !d.eq_ignore_ascii_case("NONE")
-    });
-    let varies = beam
-        .control_points
-        .first()
-        .map(|first| {
-            let g0 = first.gantry_angle_deg;
-            beam.control_points
-                .iter()
-                .any(|cp| (cp.gantry_angle_deg - g0).abs() > 0.1)
-        })
-        .unwrap_or(false);
-    if rotating || varies { "ARC" } else { "STATIC" }
+    if beam.gantry_trajectory().is_arc() {
+        "ARC"
+    } else {
+        "STATIC"
+    }
 }
 
 fn beam_display_name(beam: &RtPlanBeam) -> String {
@@ -185,22 +188,25 @@ fn max_leaf_travel(beam: &RtPlanBeam) -> f32 {
         .fold(0.0_f32, |m, &v| m.max(v.abs()))
 }
 
-// ── Left pane: beam overview table ───────────────────────────────────────────
+// ── Side column: plan summary, beam table, leaf table, jaws ──────────────────
 
-fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    let beam_count = state.plan.beams.len();
-    ui.label(
-        RichText::new(format!(
-            "{} — {} beam{}",
-            state.plan.label,
-            beam_count,
-            if beam_count == 1 { "" } else { "s" }
-        ))
-        .small()
-        .color(TEXT_SECONDARY),
-    );
-    ui.add_space(2.0);
+/// A trimmed value, or an em dash when there is nothing to show.
+fn dash_or(value: &str) -> String {
+    let v = value.trim();
+    if v.is_empty() {
+        "—".to_owned()
+    } else {
+        v.to_owned()
+    }
+}
 
+/// Beam overview table (mirrors the RT Plan beam overview); click to select the
+/// beam whose MLC is displayed. Machine and delivery type are in the detail
+/// header above the canvas — there is no room for them here.
+fn draw_beam_table(ui: &mut Ui, state: &mut MlcView) {
+    let Some(plan) = state.plan.as_ref() else {
+        return;
+    };
     let selected = state.selected_beam;
     let mut clicked: Option<usize> = None;
 
@@ -215,26 +221,17 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .sense(Sense::click())
                 .vscroll(false)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(28.0).at_least(24.0)) // #
-                .column(Column::initial(90.0).at_least(50.0)) // Name
-                .column(Column::initial(80.0).at_least(50.0)) // Delivery
-                .column(Column::initial(80.0).at_least(50.0)) // Machine
-                .column(Column::initial(55.0).at_least(40.0)) // Technique
-                .column(Column::initial(50.0).at_least(40.0)) // Gantry start
-                .column(Column::initial(50.0).at_least(40.0)) // Gantry stop
-                .column(Column::initial(45.0).at_least(40.0)) // PSA
+                .column(Column::initial(26.0).at_least(22.0)) // #
+                .column(Column::initial(78.0).at_least(40.0)) // Name
+                .column(Column::initial(46.0).at_least(36.0)) // Technique
+                .column(Column::initial(48.0).at_least(40.0)) // Gantry start
+                .column(Column::initial(48.0).at_least(40.0)) // Gantry stop
                 .header(22.0, |mut h| {
                     h.col(|ui| {
                         ui.strong("#");
                     });
                     h.col(|ui| {
                         ui.strong("Name");
-                    });
-                    h.col(|ui| {
-                        ui.strong("Delivery");
-                    });
-                    h.col(|ui| {
-                        ui.strong("Machine");
                     });
                     h.col(|ui| {
                         ui.strong("Tech.");
@@ -245,12 +242,9 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                     h.col(|ui| {
                         ui.strong("G-stop°");
                     });
-                    h.col(|ui| {
-                        ui.strong("PSA°");
-                    });
                 })
                 .body(|mut body| {
-                    for (i, beam) in state.plan.beams.iter().enumerate() {
+                    for (i, beam) in plan.beams.iter().enumerate() {
                         let name = beam_display_name(beam);
                         let tech = beam_technique(beam);
                         let g_start = beam
@@ -266,11 +260,6 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                         } else {
                             String::new()
                         };
-                        let psa = beam
-                            .control_points
-                            .first()
-                            .map(|c| format!("{:.1}", c.patient_support_angle_deg))
-                            .unwrap_or_default();
 
                         body.row(20.0, |mut row| {
                             row.set_selected(i == selected);
@@ -281,12 +270,6 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                                 ui.label(RichText::new(name).small());
                             });
                             row.col(|ui| {
-                                ui.label(RichText::new(&beam.treatment_delivery_type).small());
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new(&beam.treatment_machine_name).small());
-                            });
-                            row.col(|ui| {
                                 ui.label(RichText::new(tech).small());
                             });
                             row.col(|ui| {
@@ -294,9 +277,6 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
                             });
                             row.col(|ui| {
                                 ui.label(RichText::new(g_stop).small());
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new(psa).small());
                             });
                             if row.response().clicked() {
                                 clicked = Some(i);
@@ -316,32 +296,122 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
 // ── Center pane: detail header + canvas ──────────────────────────────────────
 
-/// One inline "Key value" pair for the single-line detail header.
-fn detail_pair(ui: &mut Ui, key: &str, value: &str) {
+/// One inline "Key value" pair for the detail header. The single source of the
+/// header's typography — every row of it, including the fluence row rendered by
+/// [`mlc_fluence::row`], is built from this so the block reads as one.
+///
+/// Returns the value label's response, for callers that attach a tooltip.
+pub(super) fn detail_pair(ui: &mut Ui, key: &str, value: &str) -> egui::Response {
     ui.label(RichText::new(key).small().color(TEXT_SECONDARY));
-    ui.label(RichText::new(value).small().color(TEXT_PRIMARY));
+    ui.label(RichText::new(value).small().color(TEXT_PRIMARY))
 }
 
 /// Thin divider between inline detail pairs (a glyph, so it never stretches the
 /// row height the way `ui.separator()` would inside a horizontal layout).
-fn detail_sep(ui: &mut Ui) {
+pub(super) fn detail_sep(ui: &mut Ui) {
     ui.add_space(6.0);
     ui.label(RichText::new("|").small().color(TAB_STROKE));
     ui.add_space(6.0);
 }
 
-fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    // Beam / control-point details, all on one line. Computed in an inner scope
-    // so the immutable borrow of the plan ends before the canvas (which mutates
-    // the selection) runs. Wrapped in a hidden-scrollbar horizontal scroll area
-    // so a long line is clipped to the pane width rather than widening the window.
+/// The "delivered / total (+ this segment)" meterset readout for the selected
+/// control point, with a tooltip saying where the numbers came from.
+///
+/// Always cumulative up to the control point, deliberately independent of the
+/// fluence layer's integration mode: this row describes the control point, not
+/// whatever range the map on screen happens to cover.
+fn meterset_readout(ms: Option<&SegmentMeterset>, cp_idx: usize) -> (String, String) {
+    let Some(ms) = ms.filter(|m| !m.per_segment.is_empty()) else {
+        return (
+            "—".to_owned(),
+            "This beam has a single control point, so no meterset is delivered \
+             between control points."
+                .to_owned(),
+        );
+    };
+    // MU are read in tenths; a fraction of the beam needs three decimals to
+    // separate neighbouring control points of a long arc.
+    let (dec, unit) = match ms.unit {
+        MetersetUnit::Mu => (1_usize, "MU"),
+        MetersetUnit::FractionOfBeam => (3, "× beam"),
+    };
+    let total = ms.total();
+    let delivered: f32 = ms.per_segment[..cp_idx.min(ms.per_segment.len())]
+        .iter()
+        .sum();
+    let mut txt = format!("{delivered:.dec$} / {total:.dec$} {unit}");
+    // The increment is the segment *arriving* at this control point, so the
+    // first one has none.
+    if let Some(&inc) = cp_idx.checked_sub(1).and_then(|i| ms.per_segment.get(i)) {
+        txt.push_str(&format!(" (+{inc:.dec$})"));
+    }
+
+    let mut hover = format!(
+        "Meterset delivered by the selected control point, out of the beam's \
+         {total:.dec$} {unit}; in brackets the segment arriving at it."
+    );
+    match ms.source {
+        MetersetSource::MetersetWeight => {}
+        MetersetSource::DoseReferenceCoefficient => hover.push_str(
+            "\nNo cumulative meterset weights in the plan: weighted by the dose \
+             reference coefficient instead.",
+        ),
+        MetersetSource::Uniform => hover.push_str(
+            "\nNo meterset weights in the plan: every segment is assumed to carry \
+             an equal share.",
+        ),
+    }
+    if ms.unit == MetersetUnit::FractionOfBeam {
+        hover.push_str("\nNo BeamMeterset in the plan: these are fractions of the beam, not MU.");
+    }
+    (txt, hover)
+}
+
+fn draw_center(ui: &mut Ui, state: &mut MlcView) {
+    let beam_idx = state.selected_beam;
+    let cp_idx = state.selected_cp;
+
+    // `ensure` runs before the header so the fluence row shows this frame's
+    // statistics rather than the previous frame's.
+    if state.fluence.show {
+        let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
+            return;
+        };
+        mlc_fluence::ensure(
+            &mut state.fluence_cache,
+            ui.ctx(),
+            beam_idx,
+            beam,
+            cp_idx,
+            &state.fluence,
+        );
+    } else {
+        state.fluence_cache = None;
+    }
+    if state.meterset.as_ref().map(|(i, _)| *i) != Some(beam_idx) {
+        let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
+            return;
+        };
+        state.meterset = Some((beam_idx, beam.segment_meterset()));
+    }
+
+    // Beam / control-point / fluence details, three rows in one hidden-scrollbar
+    // horizontal scroll area so a long line is clipped to the pane width rather
+    // than widening the window, and so all three clip alike. Computed in an inner
+    // scope so the immutable borrow of the plan ends before the canvas (which
+    // mutates the selection) runs.
     {
-        // Disjoint field borrow: the checkbox below mutates this flag while the
+        // Disjoint field borrows: the checkboxes below mutate these while the
         // plan is borrowed immutably for the rest of the header.
         let apply_coll = &mut state.apply_collimator;
-        let beam = &state.plan.beams[state.selected_beam];
+        let fluence = &mut state.fluence;
+        let fluence_cache = state.fluence_cache.as_ref();
+        let meterset = state.meterset.as_ref().map(|(_, m)| m);
+        let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
+            return;
+        };
         let cp_count = beam.control_points.len();
-        let cp_idx = state.selected_cp.min(cp_count.saturating_sub(1));
+        let cp_idx = cp_idx.min(cp_count.saturating_sub(1));
         let cp = &beam.control_points[cp_idx];
         let is_arc = beam_technique(beam) == "ARC";
 
@@ -358,7 +428,7 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .as_str()
             {
                 "CW" => " CW",
-                "CC" | "CCW" => " CCW",
+                "CC" => " CC",
                 _ => "",
             };
             format!("{:.1}°{}", cp.gantry_angle_deg, dir)
@@ -366,24 +436,26 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
             format!("{:.1}°", cp.gantry_angle_deg)
         };
         let cp_txt = format!("{} / {}", cp_idx + 1, cp_count);
+        // Machine and delivery type belong to the beam, not the control point,
+        // so they sit on row 1 next to the beam they describe.
+        let machine_txt = dash_or(&beam.treatment_machine_name);
+        let delivery_txt = dash_or(&beam.treatment_delivery_type);
         let coll_real_deg = cp.collimator_angle_deg;
         let table_txt = format!("{:.1}°", cp.patient_support_angle_deg);
+        let (fluence_txt, fluence_hover) = meterset_readout(meterset, cp_idx);
 
         egui::ScrollArea::horizontal()
             .id_salt("mlc_detail_scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                // Row 1 — what the control-point selection does not change.
                 ui.horizontal(|ui| {
                     detail_pair(ui, "Beam", &beam_label);
                     detail_sep(ui);
-                    detail_pair(ui, "CP", &cp_txt);
+                    detail_pair(ui, "Machine", &machine_txt);
                     detail_sep(ui);
-                    detail_pair(
-                        ui,
-                        if is_arc { "Gantry (arc)" } else { "Gantry" },
-                        &gantry_txt,
-                    );
+                    detail_pair(ui, "Delivery", &delivery_txt);
                     detail_sep(ui);
                     // Collimator, gated by a checkbox. When disabled the angle is
                     // shown as 0° with the real planned angle in parentheses, and
@@ -399,8 +471,25 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
                     detail_sep(ui);
                     detail_pair(ui, "Table", &table_txt);
                 });
+                // Row 2 — what it does.
+                ui.horizontal(|ui| {
+                    detail_pair(ui, "CP", &cp_txt);
+                    detail_sep(ui);
+                    detail_pair(
+                        ui,
+                        if is_arc { "Gantry (arc)" } else { "Gantry" },
+                        &gantry_txt,
+                    );
+                    detail_sep(ui);
+                    detail_pair(ui, "Fluence", &fluence_txt).on_hover_text(fluence_hover);
+                });
+                // Row 3 — the fluence layer's own controls.
+                ui.horizontal(|ui| {
+                    mlc_fluence::row(ui, fluence, fluence_cache);
+                });
             });
     }
+    mlc_fluence::notes(ui, &state.fluence, state.fluence_cache.as_ref());
     ui.add_space(2.0);
     ui.separator();
 
@@ -409,8 +498,88 @@ fn draw_center(ui: &mut Ui, state: &mut MlcViewerDialog) {
 
 // ── Right pane: leaf-position and jaw-position tables ─────────────────────────
 
-fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    let beam = &state.plan.beams[state.selected_beam];
+/// Stacks the beam table, the leaf table and the jaw table. The beam/leaf
+/// boundary is a draggable splitter; the jaw block keeps a fixed height at the
+/// bottom, since it is always exactly two rows. Plan identity is not repeated
+/// here — it is the tab's label and tooltip.
+fn draw_side_column(ui: &mut Ui, state: &mut MlcView) {
+    // Jaws are two rows plus a caption; the rest is shared by the two tables.
+    const JAWS_H: f32 = 104.0;
+    const HANDLE_H: f32 = 8.0;
+    const MIN_TABLE_H: f32 = 44.0;
+
+    let rest = ui.available_rect_before_wrap();
+    if rest.height() < 2.0 * MIN_TABLE_H {
+        return;
+    }
+    let flexible = (rest.height() - JAWS_H - HANDLE_H).max(2.0 * MIN_TABLE_H);
+    let max_beam_h = (flexible - MIN_TABLE_H).max(MIN_TABLE_H);
+    let beam_h = (flexible * state.beam_split).clamp(MIN_TABLE_H.min(max_beam_h), max_beam_h);
+    let leaf_h = (flexible - beam_h).max(0.0);
+
+    let w = rest.width();
+    let beam_rect = Rect::from_min_size(rest.min, Vec2::new(w, beam_h));
+    let handle_rect = Rect::from_min_size(
+        Pos2::new(rest.min.x, beam_rect.max.y),
+        Vec2::new(w, HANDLE_H),
+    );
+    let leaf_rect = Rect::from_min_size(
+        Pos2::new(rest.min.x, handle_rect.max.y),
+        Vec2::new(w, leaf_h),
+    );
+    let jaw_rect = Rect::from_min_size(
+        Pos2::new(rest.min.x, leaf_rect.max.y),
+        Vec2::new(w, (rest.max.y - leaf_rect.max.y).max(0.0)),
+    );
+
+    let td = egui::Layout::top_down(egui::Align::Min);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(beam_rect).layout(td),
+        |ui| draw_beam_table(ui, state),
+    );
+
+    // ── Splitter ─────────────────────────────────────────────────────────────
+    let handle = ui.interact(
+        handle_rect,
+        ui.id().with("mlc_beam_split"),
+        Sense::click_and_drag(),
+    );
+    if handle.dragged() {
+        state.beam_split = ((beam_h + handle.drag_delta().y) / flexible).clamp(0.05, 0.95);
+    }
+    let active = handle.hovered() || handle.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    ui.painter().hline(
+        rest.x_range(),
+        handle_rect.center().y,
+        Stroke::new(
+            if active { 2.0 } else { 1.0 },
+            if active { TEXT_SECONDARY } else { TAB_STROKE },
+        ),
+    );
+
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(leaf_rect).layout(td),
+        |ui| draw_leaf_table(ui, state),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(jaw_rect).layout(td), |ui| {
+        draw_jaw_table(ui, state)
+    });
+
+    // Pin the consumed size to exactly the available area.
+    ui.allocate_rect(rest, Sense::hover());
+}
+
+fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
+    let Some(beam) = state
+        .plan
+        .as_ref()
+        .and_then(|p| p.beams.get(state.selected_beam))
+    else {
+        return;
+    };
     let cp_count = beam.control_points.len();
     let cp_idx = state.selected_cp.min(cp_count.saturating_sub(1));
     let cp = &beam.control_points[cp_idx];
@@ -422,7 +591,6 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
         .and_then(|i| beam.control_points.get(i))
         .and_then(|c| c.mlc_leaf_positions_mm.as_deref());
 
-    // ── Leaf positions (Bank A / Bank B) ──────────────────────────────────────
     ui.label(
         RichText::new("Leaf positions (mm)")
             .small()
@@ -430,14 +598,10 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
     );
     ui.add_space(2.0);
 
-    let jaw_block_h = 110.0;
-    let leaf_scroll_h = (ui.available_height() - jaw_block_h).max(60.0);
-
     if let Some(p) = positions.filter(|p| p.len() >= 2) {
         let pairs = p.len() / 2;
         egui::ScrollArea::vertical()
             .id_salt("mlc_leaf_scroll")
-            .max_height(leaf_scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 TableBuilder::new(ui)
@@ -489,11 +653,23 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
                 .color(TEXT_SECONDARY),
         );
     }
+}
 
-    ui.add_space(4.0);
+/// Jaw positions (X / Y) of the selected control point.
+fn draw_jaw_table(ui: &mut Ui, state: &MlcView) {
+    let Some(beam) = state
+        .plan
+        .as_ref()
+        .and_then(|p| p.beams.get(state.selected_beam))
+    else {
+        return;
+    };
+    let cp_idx = state
+        .selected_cp
+        .min(beam.control_points.len().saturating_sub(1));
+    let cp = &beam.control_points[cp_idx];
+
     ui.separator();
-
-    // ── Jaws (X / Y) ───────────────────────────────────────────────────────────
     ui.label(RichText::new("Jaws (mm)").small().color(TEXT_SECONDARY));
     ui.add_space(2.0);
 
@@ -567,10 +743,10 @@ fn draw_side_tables(ui: &mut Ui, state: &mut MlcViewerDialog) {
 }
 
 /// True when leaf-position index `idx` differs from the previous control point
-/// by at least the displayed precision (0.1 mm).
+/// by at least the displayed precision.
 fn leaf_changed(prev: Option<&[f32]>, idx: usize, value: f32) -> bool {
     prev.and_then(|pp| pp.get(idx))
-        .map(|&old| (old - value).abs() > 0.05)
+        .map(|&old| (old - value).abs() > LEAF_MOVE_EPS_MM)
         .unwrap_or(false)
 }
 
@@ -585,10 +761,12 @@ fn leaf_value_cell(ui: &mut Ui, value: f32, changed: bool) {
 
 // ── MLC aperture canvas ──────────────────────────────────────────────────────
 
-fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
-    let rt_plan = &state.plan;
-
-    let Some(beam) = rt_plan.beams.get(state.selected_beam) else {
+fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
+    let Some(beam) = state
+        .plan
+        .as_ref()
+        .and_then(|p| p.beams.get(state.selected_beam))
+    else {
         ui.label(
             RichText::new("No beam selected.")
                 .small()
@@ -634,7 +812,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
     // the leaf-travel axis (e.g. ASYMY plans with an X MLC).
     let leaf_travel = max_leaf_travel(beam);
     let base_extent = mlc_max.max(jaw_max).max(leaf_travel).max(50.0) * 1.15;
-    let view_extent = (base_extent / state.zoom.max(0.01)).max(5.0);
+    let view_extent = (base_extent / state.zoom.max(0.01)).max(1.0);
     // Draw each leaf body back twice its farthest travel, so a leaf that has
     // crossed the midline still spans the whole field. Floored so a fully-closed
     // beam still renders visible leaves.
@@ -674,6 +852,29 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         .input(|i| i.pointer.hover_pos())
         .filter(|p| rect.contains(*p));
 
+    // ── Fluence layer (background) ────────────────────────────────────────────
+    // Drawn under the aperture, so the leaves stay readable against it; the
+    // transform matches the one `paint_mlc_aperture` builds, so the layers line up.
+    let bld = mlc_fluence::BldTransform {
+        center: rect.center(),
+        scale,
+        cos_c,
+        sin_c,
+    };
+    let fluence = state
+        .fluence
+        .show
+        .then_some(state.fluence_cache.as_ref())
+        .flatten();
+    if let Some(cache) = fluence {
+        mlc_fluence::paint_layer(&painter, cache, bld);
+    }
+
+    let leaf_style = if fluence.is_some() {
+        LeafStyle::Wireframe
+    } else {
+        LeafStyle::Outline
+    };
     let hovered_tooltip = paint_mlc_aperture(
         &painter,
         rect,
@@ -682,12 +883,35 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         jaws_y,
         mlc_def,
         mlc_positions,
+        // The standalone viewer is the precision view: every leaf is drawn, even
+        // one parked for the whole beam, so it agrees with the leaf table beside it.
+        None,
         cos_c,
         sin_c,
         scale,
-        LeafStyle::Outline,
+        leaf_style,
         outline_leaf_len,
     );
+
+    // The fluence value under the cursor is appended to the leaf tooltip rather
+    // than competing with it — both are wanted at once when reading a map.
+    let hovered_tooltip = match (fluence, hover_pos) {
+        (Some(cache), Some(pos)) => {
+            let (u, v) = bld.screen_to_bld(pos);
+            match mlc_fluence::hover_readout(cache, u, v) {
+                Some(text) => Some(match hovered_tooltip {
+                    Some((p, leaf)) => (p, format!("{leaf}\n{text}")),
+                    None => (pos, text),
+                }),
+                None => hovered_tooltip,
+            }
+        }
+        _ => hovered_tooltip,
+    };
+
+    if let Some(cache) = fluence {
+        mlc_fluence::paint_color_bar(&painter, rect, cache, cache.norm(&state.fluence));
+    }
 
     // Beam / control-point details are shown above the canvas in this standalone
     // dialog (see `draw_center`), so no on-canvas info overlay is drawn here. The
@@ -741,7 +965,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcViewerDialog) {
         ui.ctx().request_repaint();
     }
     if ctrl_delta != 0.0 {
-        state.zoom = (state.zoom * (1.0 + ctrl_delta.signum() * 0.1)).clamp(0.1, 20.0);
+        state.zoom = crate::ui::zoom::zoom_by_scroll(state.zoom, ctrl_delta.signum());
         ui.ctx().request_repaint();
     }
 }
@@ -759,12 +983,19 @@ pub(crate) enum LeafStyle {
     /// Each leaf is drawn as a hard outline. Used in the standalone viewer where
     /// precise leaf borders matter more than seeing through them.
     Outline,
+    /// As `Outline`, but with no fill at all — for drawing over the fluence layer,
+    /// where even the faint `Outline` shade would tint the map underneath.
+    Wireframe,
 }
 
 /// `outline_leaf_len` is the length each leaf body is drawn back from its tip in
 /// the `Outline` style (BLD mm); it is ignored by `Gradient`. Callers size it
 /// from the beam's leaf travel (see `max_leaf_travel`) so a leaf that has crossed
 /// the midline still spans the field.
+///
+/// `visible_leaves` holds one flag per entry of `mlc_positions`; a leaf whose
+/// flag is false is neither drawn nor hoverable. `None` draws them all — see
+/// [`RtPlanBeam::moving_leaves`], which is what callers filter by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mlc_aperture(
     painter: &egui::Painter,
@@ -774,6 +1005,7 @@ pub(crate) fn paint_mlc_aperture(
     jaws_y: Option<[f32; 2]>,
     mlc_def: Option<&RtMlcDefinition>,
     mlc_positions: Option<&[f32]>,
+    visible_leaves: Option<&[bool]>,
     cos_c: f32,
     sin_c: f32,
     scale: f32,
@@ -850,164 +1082,187 @@ pub(crate) fn paint_mlc_aperture(
             let pos_a = positions[leaf_idx];
             let pos_b = positions[bank_b_idx];
 
-            let hovered_a = hover_uv_bld
-                .map(|(hu, hv)| {
-                    if is_mlcy {
-                        hu >= b0 && hu <= b1 && hv <= pos_a
-                    } else {
-                        hv >= b0 && hv <= b1 && hu <= pos_a
-                    }
-                })
-                .unwrap_or(false);
-            let hovered_b = hover_uv_bld
-                .map(|(hu, hv)| {
-                    if is_mlcy {
-                        hu >= b0 && hu <= b1 && hv >= pos_b
-                    } else {
-                        hv >= b0 && hv <= b1 && hu >= pos_b
-                    }
-                })
-                .unwrap_or(false);
+            // A leaf the caller filtered out is skipped whole — not drawn, and
+            // not hoverable either, so nothing invisible reports a position.
+            let show_a = visible_leaves.is_none_or(|v| *v.get(leaf_idx).unwrap_or(&true));
+            let show_b = visible_leaves.is_none_or(|v| *v.get(bank_b_idx).unwrap_or(&true));
+
+            let hovered_a = show_a
+                && hover_uv_bld
+                    .map(|(hu, hv)| {
+                        if is_mlcy {
+                            hu >= b0 && hu <= b1 && hv <= pos_a
+                        } else {
+                            hv >= b0 && hv <= b1 && hu <= pos_a
+                        }
+                    })
+                    .unwrap_or(false);
+            let hovered_b = show_b
+                && hover_uv_bld
+                    .map(|(hu, hv)| {
+                        if is_mlcy {
+                            hu >= b0 && hu <= b1 && hv >= pos_b
+                        } else {
+                            hv >= b0 && hv <= b1 && hu >= pos_b
+                        }
+                    })
+                    .unwrap_or(false);
 
             // Bank A: leaf body runs from its far end up to the aperture tip.
-            match style {
-                // Gradient mesh: transparent at far end, opaque at aperture tip.
-                LeafStyle::Gradient => {
-                    let (ax0, ay0, ax1, ay1) = if is_mlcy {
-                        (b0, pos_a - grad_len, b1, pos_a)
-                    } else {
-                        (pos_a - grad_len, b0, pos_a, b1)
-                    };
-                    let fill = if hovered_a {
-                        leaf_fill_hovered
-                    } else {
-                        leaf_fill
-                    };
-                    let (c00, c10, c01, c11) = if is_mlcy {
-                        (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
-                    } else {
-                        (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
-                    };
-                    let mut m = egui::Mesh::default();
-                    m.colored_vertex(to_screen_bld(ax0, ay0), c00);
-                    m.colored_vertex(to_screen_bld(ax1, ay0), c10);
-                    m.colored_vertex(to_screen_bld(ax0, ay1), c01);
-                    m.colored_vertex(to_screen_bld(ax1, ay1), c11);
-                    m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                    painter.add(egui::Shape::Mesh(Arc::new(m)));
-                    if hovered_a {
-                        let (e0, e1) = if is_mlcy {
-                            ((b0, pos_a), (b1, pos_a))
+            if show_a {
+                match style {
+                    // Gradient mesh: transparent at far end, opaque at aperture tip.
+                    LeafStyle::Gradient => {
+                        let (ax0, ay0, ax1, ay1) = if is_mlcy {
+                            (b0, pos_a - grad_len, b1, pos_a)
                         } else {
-                            ((pos_a, b0), (pos_a, b1))
+                            (pos_a - grad_len, b0, pos_a, b1)
                         };
-                        painter.line_segment(
-                            [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                            leaf_stroke_hovered,
-                        );
+                        let fill = if hovered_a {
+                            leaf_fill_hovered
+                        } else {
+                            leaf_fill
+                        };
+                        let (c00, c10, c01, c11) = if is_mlcy {
+                            (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
+                        } else {
+                            (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
+                        };
+                        let mut m = egui::Mesh::default();
+                        m.colored_vertex(to_screen_bld(ax0, ay0), c00);
+                        m.colored_vertex(to_screen_bld(ax1, ay0), c10);
+                        m.colored_vertex(to_screen_bld(ax0, ay1), c01);
+                        m.colored_vertex(to_screen_bld(ax1, ay1), c11);
+                        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                        painter.add(egui::Shape::Mesh(Arc::new(m)));
+                        if hovered_a {
+                            let (e0, e1) = if is_mlcy {
+                                ((b0, pos_a), (b1, pos_a))
+                            } else {
+                                ((pos_a, b0), (pos_a, b1))
+                            };
+                            painter.line_segment(
+                                [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                                leaf_stroke_hovered,
+                            );
+                        }
                     }
-                }
-                // Light green shade with a border, open at the far end.
-                LeafStyle::Outline => {
-                    let stroke = if hovered_a {
-                        outline_stroke_hovered
-                    } else {
-                        outline_stroke
-                    };
-                    let fill = if hovered_a {
-                        outline_fill_hovered
-                    } else {
-                        outline_fill
-                    };
-                    let (tip, far) = (pos_a, pos_a - outline_leaf_len);
-                    let pts = if is_mlcy {
-                        vec![
-                            to_screen_bld(b0, far),
-                            to_screen_bld(b0, tip),
-                            to_screen_bld(b1, tip),
-                            to_screen_bld(b1, far),
-                        ]
-                    } else {
-                        vec![
-                            to_screen_bld(far, b0),
-                            to_screen_bld(tip, b0),
-                            to_screen_bld(tip, b1),
-                            to_screen_bld(far, b1),
-                        ]
-                    };
-                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
-                    painter.add(egui::epaint::PathShape::line(pts, stroke));
+                    // Light green shade with a border, open at the far end.
+                    LeafStyle::Outline | LeafStyle::Wireframe => {
+                        let stroke = if hovered_a {
+                            outline_stroke_hovered
+                        } else {
+                            outline_stroke
+                        };
+                        let fill = match (style, hovered_a) {
+                            (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                            (_, true) => outline_fill_hovered,
+                            _ => outline_fill,
+                        };
+                        let (tip, far) = (pos_a, pos_a - outline_leaf_len);
+                        let pts = if is_mlcy {
+                            vec![
+                                to_screen_bld(b0, far),
+                                to_screen_bld(b0, tip),
+                                to_screen_bld(b1, tip),
+                                to_screen_bld(b1, far),
+                            ]
+                        } else {
+                            vec![
+                                to_screen_bld(far, b0),
+                                to_screen_bld(tip, b0),
+                                to_screen_bld(tip, b1),
+                                to_screen_bld(far, b1),
+                            ]
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            painter.add(egui::Shape::convex_polygon(
+                                pts.clone(),
+                                fill,
+                                Stroke::NONE,
+                            ));
+                        }
+                        painter.add(egui::epaint::PathShape::line(pts, stroke));
+                    }
                 }
             }
 
             // Bank B: leaf body runs from the aperture tip to its far end.
-            match style {
-                // Gradient mesh: opaque at aperture tip, transparent at far end.
-                LeafStyle::Gradient => {
-                    let (bx0, by0, bx1, by1) = if is_mlcy {
-                        (b0, pos_b, b1, pos_b + grad_len)
-                    } else {
-                        (pos_b, b0, pos_b + grad_len, b1)
-                    };
-                    let fill = if hovered_b {
-                        leaf_fill_hovered
-                    } else {
-                        leaf_fill
-                    };
-                    let (c00, c10, c01, c11) = if is_mlcy {
-                        (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
-                    } else {
-                        (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
-                    };
-                    let mut m = egui::Mesh::default();
-                    m.colored_vertex(to_screen_bld(bx0, by0), c00);
-                    m.colored_vertex(to_screen_bld(bx1, by0), c10);
-                    m.colored_vertex(to_screen_bld(bx0, by1), c01);
-                    m.colored_vertex(to_screen_bld(bx1, by1), c11);
-                    m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                    painter.add(egui::Shape::Mesh(Arc::new(m)));
-                    if hovered_b {
-                        let (e0, e1) = if is_mlcy {
-                            ((b0, pos_b), (b1, pos_b))
+            if show_b {
+                match style {
+                    // Gradient mesh: opaque at aperture tip, transparent at far end.
+                    LeafStyle::Gradient => {
+                        let (bx0, by0, bx1, by1) = if is_mlcy {
+                            (b0, pos_b, b1, pos_b + grad_len)
                         } else {
-                            ((pos_b, b0), (pos_b, b1))
+                            (pos_b, b0, pos_b + grad_len, b1)
                         };
-                        painter.line_segment(
-                            [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                            leaf_stroke_hovered,
-                        );
+                        let fill = if hovered_b {
+                            leaf_fill_hovered
+                        } else {
+                            leaf_fill
+                        };
+                        let (c00, c10, c01, c11) = if is_mlcy {
+                            (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
+                        } else {
+                            (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
+                        };
+                        let mut m = egui::Mesh::default();
+                        m.colored_vertex(to_screen_bld(bx0, by0), c00);
+                        m.colored_vertex(to_screen_bld(bx1, by0), c10);
+                        m.colored_vertex(to_screen_bld(bx0, by1), c01);
+                        m.colored_vertex(to_screen_bld(bx1, by1), c11);
+                        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+                        painter.add(egui::Shape::Mesh(Arc::new(m)));
+                        if hovered_b {
+                            let (e0, e1) = if is_mlcy {
+                                ((b0, pos_b), (b1, pos_b))
+                            } else {
+                                ((pos_b, b0), (pos_b, b1))
+                            };
+                            painter.line_segment(
+                                [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
+                                leaf_stroke_hovered,
+                            );
+                        }
                     }
-                }
-                // Light green shade with a border, open at the far end.
-                LeafStyle::Outline => {
-                    let stroke = if hovered_b {
-                        outline_stroke_hovered
-                    } else {
-                        outline_stroke
-                    };
-                    let fill = if hovered_b {
-                        outline_fill_hovered
-                    } else {
-                        outline_fill
-                    };
-                    let (tip, far) = (pos_b, pos_b + outline_leaf_len);
-                    let pts = if is_mlcy {
-                        vec![
-                            to_screen_bld(b0, far),
-                            to_screen_bld(b0, tip),
-                            to_screen_bld(b1, tip),
-                            to_screen_bld(b1, far),
-                        ]
-                    } else {
-                        vec![
-                            to_screen_bld(far, b0),
-                            to_screen_bld(tip, b0),
-                            to_screen_bld(tip, b1),
-                            to_screen_bld(far, b1),
-                        ]
-                    };
-                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
-                    painter.add(egui::epaint::PathShape::line(pts, stroke));
+                    // Light green shade with a border, open at the far end.
+                    LeafStyle::Outline | LeafStyle::Wireframe => {
+                        let stroke = if hovered_b {
+                            outline_stroke_hovered
+                        } else {
+                            outline_stroke
+                        };
+                        let fill = match (style, hovered_b) {
+                            (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                            (_, true) => outline_fill_hovered,
+                            _ => outline_fill,
+                        };
+                        let (tip, far) = (pos_b, pos_b + outline_leaf_len);
+                        let pts = if is_mlcy {
+                            vec![
+                                to_screen_bld(b0, far),
+                                to_screen_bld(b0, tip),
+                                to_screen_bld(b1, tip),
+                                to_screen_bld(b1, far),
+                            ]
+                        } else {
+                            vec![
+                                to_screen_bld(far, b0),
+                                to_screen_bld(tip, b0),
+                                to_screen_bld(tip, b1),
+                                to_screen_bld(far, b1),
+                            ]
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            painter.add(egui::Shape::convex_polygon(
+                                pts.clone(),
+                                fill,
+                                Stroke::NONE,
+                            ));
+                        }
+                        painter.add(egui::epaint::PathShape::line(pts, stroke));
+                    }
                 }
             }
 

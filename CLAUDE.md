@@ -60,9 +60,10 @@ the UI thread on network/disk.
 
 ## Workflow
 
-- Verify with `cargo build`, `cargo clippy --all-targets`, `cargo test`.
-  Two `backend::filesystem` tests fail on the Windows machine only (fixtures live at
-  `/mnt/data/dcm/` on the Linux machine) — pre-existing, not a regression.
+- Verify with `cargo build`, `cargo clippy --all-targets`, `cargo test`. The suite is
+  machine-independent; tests that need real clinical files are opt-in via env var
+  (`KO_TEST_FILE`, `SEG_TEST_FILE`) and no-op when unset. Keep it that way — never
+  hardcode a fixture path. Two DIMSE tests are `#[ignore]`d without dcmtk `storescp`.
 - GUI changes are verified **manually by the user** — give a test checklist, don't
   automate the GUI. See `.claude/skills/`: `verify` (protocol), `run` (launching),
   `find-test-data` (locating datasets in the filesystem index).

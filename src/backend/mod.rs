@@ -114,11 +114,13 @@ pub trait DicomBackend: Send + Sync {
 
     /// Cancellable, progress-aware variant of the top-level query.
     ///
-    /// The `cancel` handle carries the "Query Time-Out" deadline plus an explicit
-    /// cancel flag set by the UI watchdog. Backends override this to bound their
-    /// blocking reads to [`QueryCancel::remaining`] and to abort promptly when
-    /// [`QueryCancel::is_cancelled`] becomes true. The default implementation
-    /// ignores cancellation and simply runs to completion.
+    /// The `cancel` handle carries an explicit stop, set only when the user
+    /// stops the query — nothing cancels it on a timer, so a slow-but-healthy
+    /// query (indexing a large folder on a network share) runs to completion.
+    /// Backends override this to abort promptly once
+    /// [`QueryCancel::is_cancelled`] becomes true and to report progress, which
+    /// is what the UI shows the user when it checks back. The default
+    /// implementation ignores cancellation and simply runs to completion.
     fn query_studies_cancellable(
         &self,
         query: &StudyQuery,

@@ -369,9 +369,16 @@ fn show_meta_info_section(
     ui.add_space(4.0);
     ui.separator();
 
+    // The meta section is the last thing in the sidebar, so it may use all the
+    // room left below it: a fixed cap would scroll the pane while empty space
+    // sits underneath. `auto_shrink` is off on the x-axis so the content (and
+    // the scrollbar) spans the full sidebar width instead of hugging the
+    // widest row; it stays on for y so a short table doesn't claim the space.
+    let max_height = ui.available_height().max(120.0);
     egui::ScrollArea::vertical()
         .id_salt(("meta_pane_content", meta_plugin.label))
-        .max_height(240.0)
+        .auto_shrink([false, true])
+        .max_height(max_height)
         .show(ui, |ui| match meta_kind {
             InfoPaneKind::RoiTable => {
                 render_roi_table_compact(viewer, ui, vol_dims, spacing, dirty)

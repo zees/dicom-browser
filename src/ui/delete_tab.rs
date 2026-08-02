@@ -5,7 +5,7 @@
 //! checkbox tree. The set is enumerated on a background thread — either the
 //! hierarchy scope of the selected node, or the transitive reference closure
 //! of a selected instance (filesystem only) — and delivered via
-//! [`DeleteTab::set_targets`]. The user prunes the selection and presses
+//! [`DeleteTab::set_result`]. The user prunes the selection and presses
 //! **Delete selected**; what that physically does (recycle bin vs. permanent
 //! server-side delete) depends on the backend's [`RemovalMode`].
 
@@ -35,8 +35,14 @@ const WARN_COLOR: Color32 = Color32::from_rgb(230, 160, 70);
 pub enum DeleteMsg {
     /// Files processed so far.
     Progress { done: usize, total: usize },
-    /// Deletion finished: counts of removed and failed instances.
-    Done { deleted: usize, failed: usize },
+    /// Deletion finished: counts of removed and failed instances, plus why the
+    /// failed ones failed (distinct messages — a whole batch usually shares one
+    /// cause, e.g. a server that answers 405 to every request).
+    Done {
+        deleted: usize,
+        failed: usize,
+        reasons: Vec<String>,
+    },
     /// Deletion failed before it could complete.
     Error(String),
 }
@@ -162,7 +168,11 @@ enum DeleteState {
     /// Deletion in flight.
     Running { done: usize, total: usize },
     /// Deletion finished.
-    Done { deleted: usize, failed: usize },
+    Done {
+        deleted: usize,
+        failed: usize,
+        reasons: Vec<String>,
+    },
     /// Deletion failed.
     Error(String),
 }
@@ -185,6 +195,9 @@ pub struct DeleteTab {
 
     /// True until the delete set has been enumerated on the worker thread.
     computing: bool,
+    /// Set when the enumeration failed; shown in place of the tree, which would
+    /// otherwise be empty for no visible reason.
+    enumeration_error: Option<String>,
     delete_state: DeleteState,
     rx: Option<Receiver<DeleteMsg>>,
 }
@@ -206,14 +219,25 @@ impl DeleteTab {
             removal_mode,
             max_cover,
             computing: true,
+            enumeration_error: None,
             delete_state: DeleteState::Idle,
             rx: None,
         }
     }
 
+    /// Take the enumeration outcome: either populate the tree from the delete
+    /// set, or record the error to show in its place.
+    pub fn set_result(&mut self, result: Result<Vec<DeleteTarget>, String>) {
+        self.computing = false;
+        match result {
+            Ok(targets) => self.set_targets(targets),
+            Err(e) => self.enumeration_error = Some(e),
+        }
+    }
+
     /// Populate the tree from the enumerated delete set. Everything is checked by
     /// default; studies are expanded, series collapsed to keep large sets compact.
-    pub fn set_targets(&mut self, targets: Vec<DeleteTarget>) {
+    fn set_targets(&mut self, targets: Vec<DeleteTarget>) {
         for t in &targets {
             let st = match self
                 .studies
@@ -292,8 +316,16 @@ impl DeleteTab {
                 DeleteMsg::Progress { done, total } => {
                     self.delete_state = DeleteState::Running { done, total };
                 }
-                DeleteMsg::Done { deleted, failed } => {
-                    self.delete_state = DeleteState::Done { deleted, failed };
+                DeleteMsg::Done {
+                    deleted,
+                    failed,
+                    reasons,
+                } => {
+                    self.delete_state = DeleteState::Done {
+                        deleted,
+                        failed,
+                        reasons,
+                    };
                 }
                 DeleteMsg::Error(e) => self.delete_state = DeleteState::Error(e),
             }
@@ -387,6 +419,23 @@ impl DeleteTab {
             return None;
         }
 
+        if let Some(e) = &self.enumeration_error {
+            let msg = format!("Could not determine what to delete: {e}");
+            ui.label(RichText::new(msg).color(Color32::RED));
+            return None;
+        }
+
+        if self.targets.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Nothing to delete — no instances found for {}.",
+                    self.context_label
+                ))
+                .italics(),
+            );
+            return None;
+        }
+
         let (total, checked) = self.counts();
         let editable = matches!(self.delete_state, DeleteState::Idle);
         let mut confirmed: Option<ConfirmedDelete> = None;
@@ -470,7 +519,11 @@ impl DeleteTab {
                         .animate(true),
                 );
             }
-            DeleteState::Done { deleted, failed } => {
+            DeleteState::Done {
+                deleted,
+                failed,
+                reasons,
+            } => {
                 if *failed == 0 {
                     let msg = match self.removal_mode {
                         RemovalMode::RecycleBin => {
@@ -488,6 +541,12 @@ impl DeleteTab {
                         ))
                         .color(Color32::from_rgb(220, 180, 80)),
                     );
+                    // Without the reason a failed delete is indistinguishable
+                    // from a bug in this app — a server with deletion switched
+                    // off answers every request the same way.
+                    for reason in reasons {
+                        ui.label(RichText::new(format!("• {reason}")).color(Color32::RED));
+                    }
                 }
             }
             DeleteState::Error(e) => {

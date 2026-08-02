@@ -381,8 +381,12 @@ fn fetch_rtstruct(
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// `browser_id` identifies the browser tab that asked for these bundles; every
+/// result carries it back so a late reply lands on the tab that started the
+/// query rather than on whichever tab happens to be active when it arrives.
 pub(super) fn run_rt_bundle_worker(
     backend: Arc<dyn DicomBackend>,
+    browser_id: u64,
     study_uids: Vec<String>,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
@@ -408,6 +412,7 @@ pub(super) fn run_rt_bundle_worker(
 
     if series_by_study.is_empty() {
         let _ = tx.send(TaskResult::RtBundlesError {
+            browser_id,
             message: "No series could be queried for the selected scope.".to_owned(),
         });
         ctx.request_repaint();
@@ -550,6 +555,7 @@ pub(super) fn run_rt_bundle_worker(
 
     // Send Phase 1 result while Phase 2 starts loading.
     let _ = tx.send(TaskResult::RtBundlesPhase1 {
+        browser_id,
         bundles: bundles.clone(),
     });
     ctx.request_repaint();
@@ -689,7 +695,10 @@ pub(super) fn run_rt_bundle_worker(
         }
     }
 
-    let _ = tx.send(TaskResult::RtBundlesPhase2 { bundles });
+    let _ = tx.send(TaskResult::RtBundlesPhase2 {
+        browser_id,
+        bundles,
+    });
     ctx.request_repaint();
 }
 

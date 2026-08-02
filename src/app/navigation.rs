@@ -8,6 +8,7 @@ use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{PendingScroll, TreeSelection, TreeViewState};
 
 use super::DicomBrowserApp;
+use super::browser_tab::QueryCheckin;
 use super::recent_items::RecentItemKind;
 use super::types::{
     BrowseHint, DiffSelection, DiffSource, PendingNavigation, SpecializedViewAction, TabContent,
@@ -265,7 +266,7 @@ impl DicomBrowserApp {
         tab.tree_state = TreeViewState::from_patients(&tab.patients);
         tab.selection = TreeSelection::default();
         tab.patients_load_progress = None;
-        tab.query_deadline = None;
+        tab.query_checkin = None;
         tab.query_cancel = None;
         tab.browse_hint = BrowseHint::None;
         tab.query_generation += 1;
@@ -377,7 +378,7 @@ impl DicomBrowserApp {
             None
         };
 
-        let query_timeout_secs = self.query_timeout_secs;
+        let query_checkin_secs = self.query_checkin_secs;
         let tab = &mut self.browser_tabs[tab_idx];
         let Some(backend) = tab.backend.clone() else {
             self.status = "No active backend".to_owned();
@@ -397,10 +398,10 @@ impl DicomBrowserApp {
         tab.query_generation += 1;
         let query_gen = tab.query_generation;
         let browser_id = tab.id;
-        // A fresh cancellation handle bounds this query to the configured
-        // timeout; the UI watchdog also uses `query_deadline` to show the hint.
-        let cancel = QueryCancel::with_timeout(query_timeout_secs);
-        tab.query_deadline = cancel.deadline();
+        // The handle only carries an explicit stop; nothing cancels this query on
+        // a timer. The check-in schedule drives the "keep waiting?" prompt.
+        let cancel = QueryCancel::new();
+        tab.query_checkin = Some(QueryCheckin::start(query_checkin_secs));
         tab.query_cancel = Some(cancel.clone());
         self.status = if let Some(v) = &search_value {
             format!("Querying… (search: {v})")
@@ -436,6 +437,49 @@ impl DicomBrowserApp {
                 result,
             });
         });
+    }
+
+    /// Stop the in-flight top-level query in `tab_idx` at the user's request.
+    ///
+    /// Signals the backend to unwind, frees the tab immediately and bumps the
+    /// generation so a result already in flight is discarded. Backends that
+    /// persist partial work (the filesystem scan commits in chunks) keep it, so
+    /// a re-query resumes rather than restarts.
+    pub(super) fn stop_patient_query(&mut self, tab_idx: usize) {
+        let tab = &mut self.browser_tabs[tab_idx];
+        if !tab.loading_patients {
+            return;
+        }
+        let elapsed_secs = tab
+            .query_checkin
+            .as_ref()
+            .map_or(0, QueryCheckin::elapsed_secs);
+        if let Some(cancel) = tab.query_cancel.take() {
+            cancel.cancel();
+        }
+        tab.loading_patients = false;
+        tab.patients_load_progress = None;
+        tab.query_checkin = None;
+        tab.query_generation += 1;
+        tab.browse_hint = BrowseHint::Stopped(elapsed_secs);
+        self.status = format!(
+            "Query stopped after {elapsed_secs}s — search for a specific patient name or ID"
+        );
+    }
+
+    /// Answer the check-in prompt in `tab_idx` with "keep waiting". The worker
+    /// was never interrupted, so this only reschedules the next check-in (or
+    /// disables it entirely when `ask_again` is false).
+    pub(super) fn keep_waiting_for_query(&mut self, tab_idx: usize, ask_again: bool) {
+        let Some(checkin) = self.browser_tabs[tab_idx].query_checkin.as_mut() else {
+            return;
+        };
+        if ask_again {
+            checkin.keep_waiting();
+        } else {
+            checkin.stop_asking();
+        }
+        self.status = format!("Still querying {}…", self.browser_tabs[tab_idx].label());
     }
 
     pub(super) fn try_progress_pending_navigation(&mut self, tab_idx: usize, ctx: &egui::Context) {
@@ -631,6 +675,7 @@ impl DicomBrowserApp {
             self.instance_tabs.push(ViewerTab {
                 origin_address: self.active_origin_address(),
                 label: modality.clone(),
+                detail: None,
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),

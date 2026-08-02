@@ -200,9 +200,11 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         plan: RtPlan,
     },
-    /// Parsed RT Plan for the standalone MLC viewer dialog (no tab needed).
-    RtPlanForMlcDialog {
-        plan: RtPlan,
+    /// Parsed RT Plan for the in-pane MLC Viewer tab. `None` when the plan could
+    /// not be fetched or parsed — the tab reports that rather than spinning.
+    RtPlanForMlcTab {
+        tab_idx: usize,
+        plan: Option<RtPlan>,
     },
     /// Parsed dose-reference overview ready for the in-pane DoseReference Viewer tab.
     DoseRefOverviewReady {
@@ -271,14 +273,17 @@ pub(super) enum TaskResult {
     /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
     /// Phase 2 (RT Dose) continues in the same background thread.
     RtBundlesPhase1 {
+        browser_id: u64,
         bundles: Vec<RtBundle>,
     },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
+        browser_id: u64,
         bundles: Vec<RtBundle>,
     },
     /// RT bundle query failed unrecoverably (e.g. all series queries failed).
     RtBundlesError {
+        browser_id: u64,
         message: String,
     },
     /// A ZIP file was successfully extracted to a temp directory; ready to open
@@ -294,8 +299,11 @@ pub(super) enum TaskResult {
     /// The delete set for a Delete / Delete-tree tab has been enumerated on a
     /// background thread and is ready to seed the confirmation tree.
     DeleteSetReady {
-        tab_idx: usize,
-        targets: Vec<DeleteTarget>,
+        /// Identifies the Delete tab to seed. Not a tab index: tabs may be
+        /// closed or reordered while the enumeration runs.
+        delete_id: u64,
+        /// The enumerated set, or the error to show in place of the tree.
+        result: Result<Vec<DeleteTarget>, String>,
     },
     /// A delete operation finished; the originating browser tab should be
     /// refreshed.
@@ -332,8 +340,9 @@ pub(super) enum BrowseHint {
     /// Connected without querying (per-connection "Query on Connect" is off);
     /// the archive responded to the availability probe.
     Available(String),
-    /// The last top-level query exceeded the configured "Query Time-Out".
-    TimedOut(u64),
+    /// The user stopped the last top-level query at a check-in, after the
+    /// carried number of seconds.
+    Stopped(u64),
 }
 
 #[derive(Clone)]
@@ -460,11 +469,21 @@ pub(super) enum TabContent {
         backend: std::sync::Arc<dyn crate::backend::delete::DeleteCapable>,
         /// Browser tab the delete originated from (refreshed on completion).
         browser_id: u64,
+        /// Identity of this tab for `TaskResult::DeleteSetReady`, which is
+        /// delivered after the tab strip may have changed.
+        delete_id: u64,
     },
     DoseReference {
         /// SOP Instance UID of the RT Plan – used for deduplication.
         sop_uid: String,
         viewer: Box<DoseRefViewer>,
+        loading: bool,
+    },
+    /// MLC leaf/aperture inspector for an RT Plan.
+    MlcLeaves {
+        /// SOP Instance UID of the RT Plan – used for deduplication.
+        sop_uid: String,
+        viewer: Box<crate::ui::mlc_view::MlcView>,
         loading: bool,
     },
     /// FHIR subscription notifications tree. Singleton — reads its data from the
@@ -485,6 +504,12 @@ pub(super) enum TabContent {
 pub(super) struct ViewerTab {
     /// Short display label shown on the tab strip.
     pub label: String,
+    /// First line of the tab's tooltip: whatever identifying information didn't
+    /// fit into `label` (dates, descriptions, …). `None` while the object is
+    /// still loading or when it carries nothing extra; the SOP Instance UID
+    /// follows on the next line either way. Filled in from
+    /// `crate::app::instance_title` once the object has been parsed.
+    pub detail: Option<String>,
     pub content: TabContent,
     /// Address of the archive this tab was opened against (the active browser
     /// tab's connection at open time). Used to record which backend a tab came

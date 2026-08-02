@@ -157,7 +157,7 @@ impl DicomBackend for FhirBackend {
 
         if query_terms.is_empty() {
             cancel.check()?;
-            let bundle = self.get_json_timed("ImagingStudy", &common_params, cancel.remaining())?;
+            let bundle = self.get_json("ImagingStudy", &common_params)?;
             process_bundle(
                 bundle,
                 &mut studies_collected,
@@ -170,7 +170,7 @@ impl DicomBackend for FhirBackend {
                 cancel.check()?;
                 let mut params = common_params.clone();
                 params.push((k, v));
-                let bundle = self.get_json_timed("ImagingStudy", &params, cancel.remaining())?;
+                let bundle = self.get_json("ImagingStudy", &params)?;
                 process_bundle(
                     bundle,
                     &mut studies_collected,
@@ -202,7 +202,7 @@ impl DicomBackend for FhirBackend {
                 } else {
                     self.endpoint(&reference)
                 };
-                match self.get_json_url_timed(&url, cancel.remaining()) {
+                match self.get_json_url(&url) {
                     Ok(patient) => {
                         let id = patient
                             .get("id")

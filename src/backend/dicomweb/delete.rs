@@ -21,7 +21,7 @@ use super::json::get_tag_str;
 use crate::backend::delete::{
     CoverLevel, DeleteCapable, DeleteReport, DeleteScope, DeleteTarget, RemovalMode,
 };
-use crate::backend::{BackendError, DicomBackend, Series, StudyQuery};
+use crate::backend::{BackendError, DicomBackend, Series};
 
 /// Server-side deletion of a large study can far exceed the client's default
 /// 30 s timeout.
@@ -135,26 +135,14 @@ impl DeleteCapable for DicomwebBackend {
 
     fn collect_scope(&self, scope: &DeleteScope) -> Result<Vec<DeleteTarget>, BackendError> {
         match scope {
-            DeleteScope::Patient(patient_id) => {
-                let query = StudyQuery {
-                    patient_id: Some(patient_id.clone()),
-                    ..Default::default()
-                };
-                let patients = self.query_studies(&query)?;
+            // Enumerated study by study from the UIDs the scope carries: no
+            // QIDO patient search is involved, so this cannot depend on how the
+            // server matches PatientID (see `DeleteScope::Patient`).
+            DeleteScope::Patient { study_uids, .. } => {
                 let mut out = Vec::new();
-                for p in patients
-                    .iter()
-                    .filter(|p| p.patient_id.trim() == patient_id.trim())
-                {
-                    for study in &p.studies {
-                        let header = StudyHeader {
-                            patient_id: p.patient_id.clone(),
-                            patient_name: p.patient_name.clone(),
-                            study_date: study.study_date.clone(),
-                            study_description: study.study_description.clone(),
-                        };
-                        out.extend(self.study_targets(&header, &study.study_instance_uid)?);
-                    }
+                for study_uid in study_uids {
+                    let header = self.study_header(study_uid);
+                    out.extend(self.study_targets(&header, study_uid)?);
                 }
                 Ok(out)
             }

@@ -17,7 +17,32 @@ pub enum Colormap {
     Jet,
     /// Green tint — default for dose wash in RT.
     Wash,
+    /// Perceptually uniform dark blue → green → yellow. Preferred wherever
+    /// gradients are being read by eye (fluence, modulation): unlike `Jet` it has
+    /// no false banding and stays monotone in lightness.
+    Viridis,
 }
+
+/// Viridis anchors at 16 evenly spaced stops, interpolated linearly. Accurate to
+/// about one 8-bit step, which is finer than the eye resolves in a colour ramp.
+const VIRIDIS: [[u8; 3]; 16] = [
+    [68, 1, 84],
+    [72, 26, 108],
+    [71, 47, 125],
+    [65, 68, 135],
+    [57, 86, 140],
+    [49, 104, 142],
+    [42, 120, 142],
+    [35, 136, 142],
+    [31, 152, 139],
+    [34, 168, 132],
+    [53, 183, 121],
+    [84, 197, 104],
+    [122, 209, 81],
+    [165, 219, 54],
+    [207, 226, 32],
+    [253, 231, 37],
+];
 
 impl Colormap {
     /// Map a normalised value in `[0, 1]` to an RGBA colour.
@@ -52,6 +77,17 @@ impl Colormap {
             Colormap::Wash => {
                 // Transparent green → opaque green
                 Color32::from_rgba_unmultiplied(0, (t * 200.0) as u8, 0, a)
+            }
+            Colormap::Viridis => {
+                let last = VIRIDIS.len() - 1;
+                let pos = t * last as f32;
+                let i = (pos.floor() as usize).min(last);
+                let j = (i + 1).min(last);
+                let f = pos - i as f32;
+                let lerp = |k: usize| {
+                    (VIRIDIS[i][k] as f32 + (VIRIDIS[j][k] as f32 - VIRIDIS[i][k] as f32) * f) as u8
+                };
+                Color32::from_rgba_unmultiplied(lerp(0), lerp(1), lerp(2), a)
             }
         }
     }

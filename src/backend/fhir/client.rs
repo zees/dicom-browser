@@ -37,21 +37,14 @@ impl FhirBackend {
 
     /// Issue a GET against the FHIR base URL with the supplied suffix and
     /// query params, returning the parsed JSON body.
+    ///
+    /// Each request is bounded by the HTTP client's own request timeout — not by
+    /// the UI's query check-in interval, which only governs when the user is
+    /// *asked* whether to keep waiting.
     pub(super) fn get_json(
         &self,
         suffix: &str,
         params: &[(String, String)],
-    ) -> Result<Value, BackendError> {
-        self.get_json_timed(suffix, params, None)
-    }
-
-    /// [`Self::get_json`] with an optional per-request timeout override (used to
-    /// bound the top-level query to the "Query Time-Out" deadline).
-    pub(super) fn get_json_timed(
-        &self,
-        suffix: &str,
-        params: &[(String, String)],
-        timeout: Option<Duration>,
     ) -> Result<Value, BackendError> {
         let url = self.endpoint(suffix);
         let mut request_url = reqwest::Url::parse(&url)
@@ -63,13 +56,10 @@ impl FhirBackend {
             }
         }
         debug!("FHIR GET {request_url}");
-        let mut request = self
+        let request = self
             .client
             .get(request_url.clone())
             .header("Accept", "application/fhir+json");
-        if let Some(t) = timeout {
-            request = request.timeout(t);
-        }
         let resp = request.send().map_err(|e| {
             error!("FHIR request failed for {request_url}: {e}");
             BackendError(format!(
@@ -95,23 +85,11 @@ impl FhirBackend {
 
     /// Issue a GET against an absolute URL, returning the parsed JSON body.
     pub(super) fn get_json_url(&self, url: &str) -> Result<Value, BackendError> {
-        self.get_json_url_timed(url, None)
-    }
-
-    /// [`Self::get_json_url`] with an optional per-request timeout override.
-    pub(super) fn get_json_url_timed(
-        &self,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<Value, BackendError> {
         debug!("FHIR GET {url}");
-        let mut request = self
+        let request = self
             .client
             .get(url)
             .header("Accept", "application/fhir+json");
-        if let Some(t) = timeout {
-            request = request.timeout(t);
-        }
         let resp = request.send().map_err(|e| {
             BackendError(format!(
                 "FHIR request failed for {url}: {e}{}",

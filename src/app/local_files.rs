@@ -6,6 +6,7 @@ use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::sr_viewer::SrViewer;
 
 use super::DicomBrowserApp;
+use super::instance_title::instance_title;
 use super::recent_items::RecentItemMetadata;
 use super::types::{DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab};
 
@@ -45,6 +46,9 @@ impl DicomBrowserApp {
             })
             .unwrap_or_default();
         let specialized_view = SpecializedViewAction::for_instance(&modality, &sop_class_uid);
+        // A file that wouldn't parse at all has no attributes to title the tab
+        // with; "FS" then marks it as a local-filesystem object.
+        let title = obj.as_ref().map(instance_title);
 
         if let Some(idx) = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid),
@@ -59,13 +63,14 @@ impl DicomBrowserApp {
             Some(o) => viewer.open_object(path.clone(), o),
             None => viewer.open_file(&path),
         }
+        let (label, detail) = match title {
+            Some(title) => (title.label, title.detail),
+            None => ("FS".to_owned(), None),
+        };
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
-            label: if modality.is_empty() {
-                "FS".to_owned()
-            } else {
-                modality.clone()
-            },
+            label,
+            detail,
             content: TabContent::Attribute {
                 sop_uid: sop_uid.clone(),
                 path: path.clone(),
@@ -110,10 +115,12 @@ impl DicomBrowserApp {
 
         let mut viewer = SrViewer::default();
         viewer.parse_object(&obj);
+        let title = instance_title(&obj);
 
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
-            label: "SR".to_owned(),
+            label: title.label,
+            detail: title.detail,
             content: TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
                 diff_source: DiffSource::Local {
@@ -131,6 +138,47 @@ impl DicomBrowserApp {
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
+    }
+
+    /// Open the MLC viewer for an RT Plan loaded from disk. Mirrors
+    /// [`Self::open_mlc_viewer`] but loads the plan directly by path instead of
+    /// re-fetching it through a backend (which a local file lacks).
+    pub(super) fn open_local_mlc_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        sop_uid: String,
+        path: std::path::PathBuf,
+    ) -> usize {
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return idx;
+        }
+
+        let tab_idx = self.instance_tabs.len();
+        self.instance_tabs.push(ViewerTab {
+            origin_address: self.active_origin_address(),
+            label: "MLC".to_owned(),
+            detail: None,
+            content: TabContent::MlcLeaves {
+                sop_uid,
+                viewer: Box::new(crate::ui::mlc_view::MlcView::default()),
+                loading: true,
+            },
+        });
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_idx, tx, ctx);
+        });
+
+        tab_idx
     }
 
     /// Open the DoseReference viewer for an RT Plan loaded from disk. Mirrors
@@ -155,6 +203,7 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             label: "Dose Ref".to_owned(),
+            detail: None,
             content: TabContent::DoseReference {
                 sop_uid,
                 viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),

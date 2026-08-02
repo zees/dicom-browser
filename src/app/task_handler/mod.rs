@@ -1,5 +1,5 @@
 use super::DicomBrowserApp;
-use super::types::{BrowseHint, TaskResult};
+use super::types::TaskResult;
 
 mod browser;
 mod misc;
@@ -21,39 +21,34 @@ impl DicomBrowserApp {
     /// reorder these calls, and do not move the drain/release/finalize split
     /// point without re-verifying this ordering still holds.
     pub(super) fn process_background_results(&mut self, ui: &mut egui::Ui) {
-        // ── Top-level query time-out watchdog ─────────────────────────────────
-        // Cancel top-level queries (in any browser tab) that have run past their
-        // deadline and show the "search for a specific patient" hint. The backend
-        // also self-aborts at roughly the same instant; bumping the generation
-        // discards its result.
+        // ── Top-level query check-in watchdog ─────────────────────────────────
+        // A long-running query is never cancelled here: once its check-in comes
+        // due the tab raises the "keep waiting?" prompt (rendered in
+        // `app_ui::browser_body`) while the worker keeps running untouched.
+        // Clearing `due` pauses the schedule so the prompt fires only once; the
+        // user's answer reschedules it or stops the query.
         let now = std::time::Instant::now();
         let mut any_loading = false;
-        let mut any_timed_out = false;
-        let query_timeout_secs = self.query_timeout_secs;
-        for tab in &mut self.browser_tabs {
+        let mut newly_prompting: Option<usize> = None;
+        for (i, tab) in self.browser_tabs.iter_mut().enumerate() {
             if tab.loading_patients
-                && let Some(deadline) = tab.query_deadline
-                && now >= deadline
+                && let Some(checkin) = tab.query_checkin.as_mut()
+                && checkin.due.is_some_and(|due| now >= due)
             {
-                if let Some(cancel) = tab.query_cancel.take() {
-                    cancel.cancel();
-                }
-                tab.loading_patients = false;
-                tab.patients_load_progress = None;
-                tab.query_deadline = None;
-                tab.query_generation += 1;
-                tab.browse_hint = BrowseHint::TimedOut(query_timeout_secs);
-                any_timed_out = true;
+                checkin.due = None;
+                checkin.prompting = true;
+                newly_prompting = Some(i);
             }
             any_loading |= tab.loading_patients;
         }
-        if any_timed_out {
+        if let Some(i) = newly_prompting {
             self.status = format!(
-                "Query timed out after {query_timeout_secs}s — search for a specific patient name or ID"
+                "{} is still querying — keep waiting or stop it in the browser panel",
+                self.browser_tabs[i].label()
             );
         }
         // While a query or availability probe is in flight, keep frames coming so
-        // the deadline is checked and results are drained even when the tree
+        // check-ins come due on time and results are drained even when the tree
         // spinner is not on screen (e.g. the browser panel is hidden).
         if any_loading {
             ui.ctx()
@@ -92,7 +87,9 @@ impl DicomBrowserApp {
                     processed,
                     total,
                     parsed,
-                } => self.on_patients_load_progress(browser_id, query_gen, processed, total, parsed),
+                } => {
+                    self.on_patients_load_progress(browser_id, query_gen, processed, total, parsed)
+                }
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,
@@ -125,9 +122,8 @@ impl DicomBrowserApp {
                     ri,
                     search_gen,
                     result,
-                } => self.on_instances_loaded(
-                    browser_id, query_gen, pi, si, ri, search_gen, result, ui,
-                ),
+                } => self
+                    .on_instances_loaded(browser_id, query_gen, pi, si, ri, search_gen, result, ui),
                 TaskResult::InstanceFileReady {
                     tab_idx,
                     series_desc,
@@ -217,7 +213,9 @@ impl DicomBrowserApp {
                 } => self.on_dose_selection_ready(tab_idx, overlay, decoded, shown_indices, label),
                 TaskResult::RtTabLabel { tab_idx, label } => self.on_rt_tab_label(tab_idx, label),
                 TaskResult::RtPlanReady { tab_idx, plan } => self.on_rt_plan_ready(tab_idx, plan),
-                TaskResult::RtPlanForMlcDialog { plan } => self.on_rt_plan_for_mlc_dialog(plan),
+                TaskResult::RtPlanForMlcTab { tab_idx, plan } => {
+                    self.on_rt_plan_for_mlc_tab(tab_idx, plan)
+                }
                 TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
                     self.on_dose_ref_overview_ready(tab_idx, overview)
                 }
@@ -275,16 +273,25 @@ impl DicomBrowserApp {
                     tab_idx,
                     result: boxed_result,
                 } => self.on_diff_viewer_ready(tab_idx, boxed_result),
-                TaskResult::RtBundlesPhase1 { bundles } => self.on_rt_bundles_phase1(bundles),
-                TaskResult::RtBundlesPhase2 { bundles } => self.on_rt_bundles_phase2(bundles),
-                TaskResult::RtBundlesError { message } => self.on_rt_bundles_error(message),
+                TaskResult::RtBundlesPhase1 {
+                    browser_id,
+                    bundles,
+                } => self.on_rt_bundles_phase1(browser_id, bundles),
+                TaskResult::RtBundlesPhase2 {
+                    browser_id,
+                    bundles,
+                } => self.on_rt_bundles_phase2(browser_id, bundles),
+                TaskResult::RtBundlesError {
+                    browser_id,
+                    message,
+                } => self.on_rt_bundles_error(browser_id, message),
                 TaskResult::ZipExtracted {
                     temp_guard,
                     zip_name,
                 } => self.on_zip_extracted(temp_guard, zip_name),
                 TaskResult::ZipExtractFailed { error } => self.on_zip_extract_failed(error),
-                TaskResult::DeleteSetReady { tab_idx, targets } => {
-                    self.on_delete_set_ready(tab_idx, targets)
+                TaskResult::DeleteSetReady { delete_id, result } => {
+                    self.on_delete_set_ready(delete_id, result)
                 }
                 TaskResult::DeleteDone {
                     browser_id,

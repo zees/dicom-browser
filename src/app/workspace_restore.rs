@@ -306,6 +306,7 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             label: label.to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: dedup_series_uid,
                 viewer: Box::new(viewer),
@@ -524,6 +525,7 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             label: label.to_owned(),
+            detail: None,
             content: TabContent::Mpr {
                 series_uid: series_uid.clone(),
                 viewer: Box::new(viewer),
@@ -605,6 +607,7 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             label: label.to_owned(),
+            detail: None,
             content,
         });
         self.active_tab = tab_idx;

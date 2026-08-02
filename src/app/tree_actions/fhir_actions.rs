@@ -80,6 +80,7 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             label: "FHIR".to_owned(),
+            detail: None,
             content: TabContent::FhirNotifications {
                 viewer: Box::new(
                     crate::ui::fhir_notifications_view::FhirNotificationsView::default(),
@@ -119,6 +120,7 @@ impl DicomBrowserApp {
             self.instance_tabs.push(ViewerTab {
                 origin_address: self.active_origin_address(),
                 label,
+                detail: None,
                 content: TabContent::FhirResource {
                     study_uid,
                     viewer: Box::new(viewer),
@@ -141,6 +143,7 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             label: "ImagingStudy".to_owned(),
+            detail: None,
             content: TabContent::FhirResource {
                 study_uid: study_uid.clone(),
                 viewer: Box::new(crate::ui::fhir_resource_view::FhirResourceView::default()),

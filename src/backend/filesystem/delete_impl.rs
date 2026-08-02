@@ -110,9 +110,12 @@ impl DeleteCapable for FilesystemBackend {
 
     fn collect_scope(&self, scope: &DeleteScope) -> Result<Vec<DeleteTarget>, BackendError> {
         // The local index is keyed by each level's own UID; parent UIDs in the
-        // scope are only needed by remote backends.
+        // scope are only needed by remote backends. The same goes for the
+        // patient's study UIDs: the index resolves a patient directly, so the
+        // scope covers every indexed study of that patient, not only those the
+        // current tree happens to show.
         let (column, value): (&str, &str) = match scope {
-            DeleteScope::Patient(id) => ("patient_id", id),
+            DeleteScope::Patient { patient_id, .. } => ("patient_id", patient_id),
             DeleteScope::Study { study_uid } => ("study_instance_uid", study_uid),
             DeleteScope::Series { series_uid, .. } => ("series_instance_uid", series_uid),
             DeleteScope::Instance { sop_uid, .. } => ("sop_instance_uid", sop_uid),

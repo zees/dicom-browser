@@ -9,6 +9,9 @@
 #[derive(Debug, Clone)]
 pub struct DoseReferenceOverview {
     pub plan_label: String,
+    /// RT Plan Date/Time (300A,0006 / 300A,0007), already formatted for display.
+    /// Empty when the plan carries neither.
+    pub plan_datetime: String,
     pub references: Vec<DoseReferenceEntry>,
 }
 

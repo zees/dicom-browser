@@ -3,8 +3,8 @@ use std::sync::Arc;
 use dicom_object::DefaultDicomObject;
 
 use crate::model::{
-    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RtBundle, RtBundlePhase,
-    RtPlan, Structure3D,
+    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RtBundle, RtBundlePhase, RtPlan,
+    Structure3D,
 };
 use crate::ui::diff_viewer::DicomDiffViewer;
 use crate::ui::mpr_viewer::BaseImageSet;
@@ -104,8 +104,19 @@ impl DicomBrowserApp {
         self.status = "RT plan ready".to_owned();
     }
 
-    pub(super) fn on_rt_plan_for_mlc_dialog(&mut self, plan: RtPlan) {
-        self.mlc_viewer_dialog = Some(crate::ui::mlc_view::MlcViewerDialog::new(plan));
+    pub(super) fn on_rt_plan_for_mlc_tab(&mut self, tab_idx: usize, plan: Option<RtPlan>) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::MlcLeaves {
+                viewer, loading, ..
+            } = &mut tab.content
+        {
+            if let Some(plan) = plan {
+                tab.label = plan.label.clone();
+                tab.detail = (!plan.datetime.is_empty()).then(|| plan.datetime.clone());
+                viewer.set_plan(plan);
+            }
+            *loading = false;
+        }
         self.status = "MLC viewer ready".to_owned();
     }
 
@@ -122,6 +133,8 @@ impl DicomBrowserApp {
             if !overview.plan_label.is_empty() {
                 tab.label = overview.plan_label.clone();
             }
+            tab.detail =
+                (!overview.plan_datetime.is_empty()).then(|| overview.plan_datetime.clone());
             viewer.overview = Some(overview);
             *loading = false;
         }
@@ -264,15 +277,21 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_phase1(&mut self, bundles: Vec<RtBundle>) {
-        if let Some(state) = self.rt_bundle_state.as_mut() {
+    pub(super) fn on_rt_bundles_phase1(&mut self, browser_id: u64, bundles: Vec<RtBundle>) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
             state.bundles = bundles;
             state.phase = RtBundlePhase::Phase2InProgress;
         }
     }
 
-    pub(super) fn on_rt_bundles_phase2(&mut self, bundles: Vec<RtBundle>) {
-        if let Some(state) = self.rt_bundle_state.as_mut() {
+    pub(super) fn on_rt_bundles_phase2(&mut self, browser_id: u64, bundles: Vec<RtBundle>) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
             let count = bundles.len();
             state.bundles = bundles;
             state.phase = RtBundlePhase::Complete;
@@ -280,8 +299,11 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_error(&mut self, message: String) {
-        if let Some(state) = self.rt_bundle_state.as_mut() {
+    pub(super) fn on_rt_bundles_error(&mut self, browser_id: u64, message: String) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
             state.phase = RtBundlePhase::Error(message.clone());
         }
         self.status = format!("RT data error: {message}");

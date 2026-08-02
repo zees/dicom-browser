@@ -78,14 +78,34 @@ impl DicomBrowserApp {
         self.status = format!("ZIP extraction failed: {error}");
     }
 
-    pub(super) fn on_delete_set_ready(&mut self, tab_idx: usize, targets: Vec<DeleteTarget>) {
-        let count = targets.len();
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
-            && let TabContent::Delete { viewer, .. } = &mut tab.content
-        {
-            viewer.set_targets(targets);
+    pub(super) fn on_delete_set_ready(
+        &mut self,
+        delete_id: u64,
+        result: Result<Vec<DeleteTarget>, String>,
+    ) {
+        self.status = match &result {
+            Ok(targets) if targets.is_empty() => {
+                "Delete: nothing found for this scope.".to_owned()
+            }
+            Ok(targets) => format!("Delete: {} instance(s) to review.", targets.len()),
+            Err(e) => format!("Delete: could not determine what to delete: {e}"),
+        };
+        // Addressed by id, not by index: the tab strip may have changed while
+        // the enumeration ran.
+        let viewer = self
+            .instance_tabs
+            .iter_mut()
+            .find_map(|tab| match &mut tab.content {
+                TabContent::Delete {
+                    viewer,
+                    delete_id: id,
+                    ..
+                } if *id == delete_id => Some(viewer),
+                _ => None,
+            });
+        if let Some(viewer) = viewer {
+            viewer.set_result(result);
         }
-        self.status = format!("Delete: {count} instance(s) to review.");
     }
 
     pub(super) fn on_delete_done(&mut self, browser_id: u64, deleted: usize, failed: usize) {

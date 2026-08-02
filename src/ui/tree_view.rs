@@ -126,6 +126,15 @@ pub enum TreeAction {
         ri: usize,
         ii: usize,
     },
+    /// User selected "View Dose" on an RTDOSE instance. Opens the dose grid as
+    /// the primary volume of a new MPR tab (no CT background — for that, open
+    /// the dose from its RT bundle).
+    ViewDose {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
     /// User selected "View MLC Leaves" on an RTPLAN instance.
     ViewMlcLeaves {
         pi: usize,
@@ -375,6 +384,613 @@ fn format_birth_date(raw: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Series "view" context-menu entries
+// ---------------------------------------------------------------------------
+
+/// The modality-appropriate "view" entries at the top of a series context menu.
+///
+/// What (if anything) a series can be viewed as comes from
+/// [`crate::backend::series_viewer`]; a series whose modality has no viewer
+/// (SR, PR, …) gets no entry at all rather than one that opens an empty tab.
+fn series_view_entries(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    series: &crate::backend::Series,
+) {
+    use crate::backend::SeriesViewer;
+
+    let Some(viewer) = crate::backend::series_viewer(&series.modality) else {
+        return;
+    };
+    match viewer {
+        // Whole-series viewers: the dispatcher routes ViewSeries by modality.
+        SeriesViewer::ImageStack | SeriesViewer::Segmentation => {
+            let label = if viewer == SeriesViewer::Segmentation {
+                "View Segmentation"
+            } else {
+                "View Series"
+            };
+            if ui.button(label).clicked() {
+                actions.push(TreeAction::ViewSeries(pi, si, ri));
+                ui.close();
+            }
+        }
+        SeriesViewer::StructureSet => {
+            series_instance_entry(ui, actions, series, "View RT Structure Set", |ii| {
+                TreeAction::ViewRtStructureSet(pi, si, ri, ii)
+            });
+        }
+        SeriesViewer::Dose => {
+            series_instance_entry(ui, actions, series, "View Dose", |ii| TreeAction::ViewDose {
+                pi,
+                si,
+                ri,
+                ii,
+            });
+        }
+        SeriesViewer::Registration => {
+            series_instance_entry(ui, actions, series, "View Registration", |ii| {
+                TreeAction::ViewRegistration(pi, si, ri, ii)
+            });
+        }
+        SeriesViewer::KeyObject => {
+            series_instance_entry(ui, actions, series, "View", |ii| {
+                TreeAction::ViewKeyObjectSelection { pi, si, ri, ii }
+            });
+        }
+        SeriesViewer::RtPlan => {
+            series_instance_entry(ui, actions, series, "View MLC Leaves", |ii| {
+                TreeAction::ViewMlcLeaves { pi, si, ri, ii }
+            });
+            series_instance_entry(ui, actions, series, "View Dose References", |ii| {
+                TreeAction::ViewDoseReferences { pi, si, ri, ii }
+            });
+        }
+    }
+}
+
+/// One series-level entry for a viewer that works on a *single* instance
+/// (RTSTRUCT, RTDOSE, REG, KO, RTPLAN). With exactly one instance it acts
+/// directly; with several it opens a submenu listing them. While the instances
+/// are not loaded yet there is nothing to address, so the entry is disabled and
+/// says what to do about it.
+fn series_instance_entry(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    series: &crate::backend::Series,
+    label: &str,
+    make_action: impl Fn(usize) -> TreeAction,
+) {
+    if series.load_state != LoadState::Loaded {
+        ui.add_enabled(false, egui::Button::new(label))
+            .on_disabled_hover_text("Expand the series to load its instances first.");
+        return;
+    }
+    match series.instances.len() {
+        0 => {}
+        1 => {
+            if ui.button(label).clicked() {
+                actions.push(make_action(0));
+                ui.close();
+            }
+        }
+        _ => {
+            ui.menu_button(label, |ui| {
+                for (ii, instance) in series.instances.iter().enumerate() {
+                    let uid = &instance.sop_instance_uid;
+                    let uid_tail = &uid[uid.len().saturating_sub(8)..];
+                    let entry = format!("#{} […{}]", instance.instance_number, uid_tail);
+                    if ui.button(entry).clicked() {
+                        actions.push(make_action(ii));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row "more actions" (⋮) affordance
+// ---------------------------------------------------------------------------
+
+/// Width of the ⋮ button trailing every tree row's label.
+const ROW_MENU_SIZE: f32 = 14.0;
+
+/// Allocate, hit-test and paint a row's ⋮ ("more actions") button.
+///
+/// The slot is allocated on *every* row unconditionally, so no row ever changes
+/// width and nothing reflows as the pointer moves; only the glyph is conditional.
+/// It appears when the row is hovered, is the current selection, or has its menu
+/// open — which means an invisible ⋮ can never sit under the pointer, since
+/// pointing at it necessarily hovers the row.
+///
+/// Takes the *label's* response so the button stays visible while the pointer
+/// travels from the label onto the button itself (hovering the button clears the
+/// label's `hovered()`, which alone would make the glyph flicker out).
+fn row_menu_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label_resp: &egui::Response,
+    selected: bool,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(ROW_MENU_SIZE), Sense::hover());
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    if selected || open || label_resp.hovered() || resp.hovered() {
+        let hot = resp.hovered() || open;
+        let color = if hot {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let hover_bg = resp
+            .hovered()
+            .then(|| ui.visuals().widgets.hovered.weak_bg_fill);
+        crate::ui::tab_strip::paint_kebab(ui, rect, color, hover_bg);
+    }
+    resp.on_hover_text("More actions (or right-click the row)")
+}
+
+/// Wire a tree row's two menu routes — right-click anywhere on the row label,
+/// and the row's ⋮ button — to one shared menu body, so the routes cannot drift.
+fn wire_row_menu(
+    label_resp: &egui::Response,
+    menu_resp: &egui::Response,
+    mut body: impl FnMut(&mut Ui),
+) {
+    label_resp.context_menu(&mut body);
+    egui::Popup::menu(menu_resp).show(&mut body);
+}
+
+// ---------------------------------------------------------------------------
+// Per-level menu bodies
+// ---------------------------------------------------------------------------
+//
+// Each level's menu lives in exactly one function, called from all three routes
+// that can raise it: the row's right-click menu, the row's ⋮ button, and the
+// menu bar's "Actions" entry (via `selection_menu`). Adding an entry in one
+// place therefore adds it everywhere; there is no copy to keep in sync.
+
+pub fn patient_menu(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    pi: usize,
+    has_fhir_backend: bool,
+    has_delete_backend: bool,
+) {
+    if ui.button("Search…").clicked() {
+        actions.push(TreeAction::OpenSearch {
+            pi,
+            si: None,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui.button("View RT Data").clicked() {
+        actions.push(TreeAction::ViewRtData { pi, si: None });
+        ui.close();
+    }
+    if has_fhir_backend && ui.button("Create Notification").clicked() {
+        actions.push(TreeAction::CreateNotification { pi, si: None });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Trans-Move…").clicked() {
+        actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: None,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui.button("Create Zip file…").clicked() {
+        actions.push(TreeAction::CreateZip {
+            pi,
+            si: None,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if has_delete_backend {
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            actions.push(TreeAction::DeleteScope {
+                pi,
+                si: None,
+                ri: None,
+                ii: None,
+            });
+            ui.close();
+        }
+    }
+}
+
+pub fn study_menu(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    pi: usize,
+    si: usize,
+    has_fhir_backend: bool,
+    has_delete_backend: bool,
+) {
+    if ui.button("Search…").clicked() {
+        actions.push(TreeAction::OpenSearch {
+            pi,
+            si: Some(si),
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui.button("View RT Data").clicked() {
+        actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
+        ui.close();
+    }
+    if has_fhir_backend {
+        if ui.button("View ImagingStudy").clicked() {
+            actions.push(TreeAction::ViewImagingStudy { pi, si });
+            ui.close();
+        }
+        if ui.button("Create Notification").clicked() {
+            actions.push(TreeAction::CreateNotification { pi, si: Some(si) });
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button("Trans-Move…").clicked() {
+        actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Create DicomLocator").clicked() {
+        actions.push(TreeAction::CreateDicomLocator {
+            pi,
+            si,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui.button("Extract Data…").clicked() {
+        actions.push(TreeAction::ExtractDataStudy { pi, si });
+        ui.close();
+    }
+    if ui.button("Create Zip file…").clicked() {
+        actions.push(TreeAction::CreateZip {
+            pi,
+            si: Some(si),
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if has_delete_backend {
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            actions.push(TreeAction::DeleteScope {
+                pi,
+                si: Some(si),
+                ri: None,
+                ii: None,
+            });
+            ui.close();
+        }
+    }
+}
+
+pub fn series_menu(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    series: &crate::backend::Series,
+    has_delete_backend: bool,
+) {
+    series_view_entries(ui, actions, pi, si, ri, series);
+    if ui.button("Search…").clicked() {
+        actions.push(TreeAction::OpenSearch {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Trans-Move…").clicked() {
+        actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Create DicomLocator").clicked() {
+        actions.push(TreeAction::CreateDicomLocator {
+            pi,
+            si,
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui.button("Extract Data…").clicked() {
+        actions.push(TreeAction::ExtractDataSeries { pi, si, ri });
+        ui.close();
+    }
+    if ui.button("Create Zip file…").clicked() {
+        actions.push(TreeAction::CreateZip {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    if has_delete_backend {
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            actions.push(TreeAction::DeleteScope {
+                pi,
+                si: Some(si),
+                ri: Some(ri),
+                ii: None,
+            });
+            ui.close();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn instance_menu(
+    ui: &mut Ui,
+    actions: &mut Vec<TreeAction>,
+    pi: usize,
+    si: usize,
+    ri: usize,
+    ii: usize,
+    instance: &crate::backend::Instance,
+    modality: &str,
+    open_attribute_files: &[(String, String)],
+    has_ref_backend: bool,
+    has_delete_backend: bool,
+) {
+    // "View Registration" only for Spatial Registration Storage.
+    if instance.sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.1" {
+        if ui.button("View Registration").clicked() {
+            actions.push(TreeAction::ViewRegistration(pi, si, ri, ii));
+            ui.close();
+        }
+        ui.separator();
+    }
+    if crate::backend::is_rtstruct(modality) {
+        if ui.button("View RT Structure Set").clicked() {
+            actions.push(TreeAction::ViewRtStructureSet(pi, si, ri, ii));
+            ui.close();
+        }
+        ui.separator();
+    }
+    if crate::backend::is_segmentation(modality) {
+        if ui.button("View Segmentation").clicked() {
+            actions.push(TreeAction::ViewSegmentation(pi, si, ri, ii));
+            ui.close();
+        }
+        ui.separator();
+    }
+    if crate::backend::is_rtplan(modality) {
+        if ui.button("View MLC Leaves").clicked() {
+            actions.push(TreeAction::ViewMlcLeaves { pi, si, ri, ii });
+            ui.close();
+        }
+        if ui.button("View Dose References").clicked() {
+            actions.push(TreeAction::ViewDoseReferences { pi, si, ri, ii });
+            ui.close();
+        }
+        ui.separator();
+    }
+    if crate::backend::is_rtdose(modality) {
+        if ui.button("View Dose").clicked() {
+            actions.push(TreeAction::ViewDose { pi, si, ri, ii });
+            ui.close();
+        }
+        ui.separator();
+    }
+    // "View" on a Key Object Selection: composite its referenced content into an
+    // MPR viewer tab.
+    if crate::backend::is_kos(modality) {
+        if ui.button("View").clicked() {
+            actions.push(TreeAction::ViewKeyObjectSelection { pi, si, ri, ii });
+            ui.close();
+        }
+        ui.separator();
+    }
+    // "View DICOM attributes" for SR instances so the raw attribute tree is
+    // still accessible.
+    if crate::backend::is_structured_report(modality) {
+        if ui.button("View DICOM attributes").clicked() {
+            actions.push(TreeAction::ViewInstanceAttributes(pi, si, ri, ii));
+            ui.close();
+        }
+        ui.separator();
+    }
+    if ui.button("Search…").clicked() {
+        actions.push(TreeAction::OpenSearch {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Trans-Move…").clicked() {
+        actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Set as Diff File A").clicked() {
+        actions.push(TreeAction::SelectDiffBase(pi, si, ri, ii));
+        ui.close();
+    }
+    if ui.button("Compare with Diff File A").clicked() {
+        actions.push(TreeAction::CompareWithDiffBase(pi, si, ri, ii));
+        ui.close();
+    }
+    if !open_attribute_files.is_empty() {
+        ui.separator();
+        ui.menu_button("Diff against open file", |ui| {
+            for (open_uid, open_label) in open_attribute_files {
+                if ui.button(open_label).clicked() {
+                    actions.push(TreeAction::CompareWithOpenFile(
+                        pi,
+                        si,
+                        ri,
+                        ii,
+                        open_uid.clone(),
+                    ));
+                    ui.close();
+                }
+            }
+        });
+    }
+    ui.separator();
+    if ui.button("Create DicomLocator").clicked() {
+        actions.push(TreeAction::CreateDicomLocator {
+            pi,
+            si,
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    if has_ref_backend && ui.button("Create FileLocator").clicked() {
+        actions.push(TreeAction::CreateFileLocator { pi, si, ri, ii });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Create Zip file…").clicked() {
+        actions.push(TreeAction::CreateZip {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    if has_delete_backend {
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            actions.push(TreeAction::DeleteScope {
+                pi,
+                si: Some(si),
+                ri: Some(ri),
+                ii: Some(ii),
+            });
+            ui.close();
+        }
+        // Delete tree needs the local reference index (filesystem only).
+        if has_ref_backend && ui.button("Delete tree").clicked() {
+            actions.push(TreeAction::DeleteTree { pi, si, ri, ii });
+            ui.close();
+        }
+    }
+}
+
+/// The menu for whatever the tree currently has selected — the menu bar's
+/// "Actions" entry, which is the same content the selected row's right-click
+/// menu and ⋮ button show.
+///
+/// A context menu should never be the *only* route to a command; this is the
+/// durable one. Returns `false` when the selection addresses nothing (stale or
+/// empty), in which case nothing was drawn and the caller should show the entry
+/// disabled.
+#[allow(clippy::too_many_arguments)]
+pub fn selection_menu(
+    ui: &mut Ui,
+    patients: &[Patient],
+    selection: &TreeSelection,
+    open_attribute_files: &[(String, String)],
+    has_ref_backend: bool,
+    has_delete_backend: bool,
+    has_fhir_backend: bool,
+    actions: &mut Vec<TreeAction>,
+) -> bool {
+    let Some(pi) = selection.patient_idx else {
+        return false;
+    };
+    let Some(patient) = patients.get(pi) else {
+        return false;
+    };
+    let Some(si) = selection.study_idx else {
+        patient_menu(ui, actions, pi, has_fhir_backend, has_delete_backend);
+        return true;
+    };
+    let Some(study) = patient.studies.get(si) else {
+        return false;
+    };
+    let Some(ri) = selection.series_idx else {
+        study_menu(ui, actions, pi, si, has_fhir_backend, has_delete_backend);
+        return true;
+    };
+    let Some(series) = study.series.get(ri) else {
+        return false;
+    };
+    let Some(ii) = selection.instance_idx else {
+        series_menu(ui, actions, pi, si, ri, series, has_delete_backend);
+        return true;
+    };
+    let Some(instance) = series.instances.get(ii) else {
+        return false;
+    };
+    instance_menu(
+        ui,
+        actions,
+        pi,
+        si,
+        ri,
+        ii,
+        instance,
+        &series.modality,
+        open_attribute_files,
+        has_ref_backend,
+        has_delete_backend,
+    );
+    true
+}
+
+/// A label for the current selection, used to title the "Actions" menu so it is
+/// obvious *what* the entries will act on.
+pub fn selection_scope_label(selection: &TreeSelection) -> &'static str {
+    match selection.level() {
+        SelectionLevel::None => "nothing selected",
+        SelectionLevel::Patient => "Patient",
+        SelectionLevel::Study => "Study",
+        SelectionLevel::Series => "Series",
+        SelectionLevel::Instance => "Instance",
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -470,55 +1086,9 @@ pub fn show_tree(
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
-                    resp.context_menu(|ui| {
-                        if ui.button("Search…").clicked() {
-                            actions.push(TreeAction::OpenSearch {
-                                pi,
-                                si: None,
-                                ri: None,
-                                ii: None,
-                            });
-                            ui.close();
-                        }
-                        if ui.button("View RT Data").clicked() {
-                            actions.push(TreeAction::ViewRtData { pi, si: None });
-                            ui.close();
-                        }
-                        if has_fhir_backend && ui.button("Create Notification").clicked() {
-                            actions.push(TreeAction::CreateNotification { pi, si: None });
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Trans-Move…").clicked() {
-                            actions.push(TreeAction::OpenTransMove {
-                                pi,
-                                si: None,
-                                ri: None,
-                                ii: None,
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Create Zip file…").clicked() {
-                            actions.push(TreeAction::CreateZip {
-                                pi,
-                                si: None,
-                                ri: None,
-                                ii: None,
-                            });
-                            ui.close();
-                        }
-                        if has_delete_backend {
-                            ui.separator();
-                            if ui.button("Delete").clicked() {
-                                actions.push(TreeAction::DeleteScope {
-                                    pi,
-                                    si: None,
-                                    ri: None,
-                                    ii: None,
-                                });
-                                ui.close();
-                            }
-                        }
+                    let menu_resp = row_menu_button(ui, ("pat_menu", pi), &resp, patient_selected);
+                    wire_row_menu(&resp, &menu_resp, |ui| {
+                        patient_menu(ui, &mut actions, pi, has_fhir_backend, has_delete_backend);
                     });
                 });
 
@@ -573,78 +1143,21 @@ pub fn show_tree(
                                     instance_idx: None,
                                 };
                             }
-                            resp.context_menu(|ui| {
-                                if ui.button("Search…").clicked() {
-                                    actions.push(TreeAction::OpenSearch {
-                                        pi,
-                                        si: Some(si),
-                                        ri: None,
-                                        ii: None,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("View RT Data").clicked() {
-                                    actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
-                                    ui.close();
-                                }
-                                if has_fhir_backend {
-                                    if ui.button("View ImagingStudy").clicked() {
-                                        actions.push(TreeAction::ViewImagingStudy { pi, si });
-                                        ui.close();
-                                    }
-                                    if ui.button("Create Notification").clicked() {
-                                        actions.push(TreeAction::CreateNotification {
-                                            pi,
-                                            si: Some(si),
-                                        });
-                                        ui.close();
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("Trans-Move…").clicked() {
-                                    actions.push(TreeAction::OpenTransMove {
-                                        pi,
-                                        si: Some(si),
-                                        ri: None,
-                                        ii: None,
-                                    });
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Create DicomLocator").clicked() {
-                                    actions.push(TreeAction::CreateDicomLocator {
-                                        pi,
-                                        si,
-                                        ri: None,
-                                        ii: None,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("Extract Data…").clicked() {
-                                    actions.push(TreeAction::ExtractDataStudy { pi, si });
-                                    ui.close();
-                                }
-                                if ui.button("Create Zip file…").clicked() {
-                                    actions.push(TreeAction::CreateZip {
-                                        pi,
-                                        si: Some(si),
-                                        ri: None,
-                                        ii: None,
-                                    });
-                                    ui.close();
-                                }
-                                if has_delete_backend {
-                                    ui.separator();
-                                    if ui.button("Delete").clicked() {
-                                        actions.push(TreeAction::DeleteScope {
-                                            pi,
-                                            si: Some(si),
-                                            ri: None,
-                                            ii: None,
-                                        });
-                                        ui.close();
-                                    }
-                                }
+                            let menu_resp = row_menu_button(
+                                ui,
+                                ("stu_menu", pi, si),
+                                &resp,
+                                study_selected,
+                            );
+                            wire_row_menu(&resp, &menu_resp, |ui| {
+                                study_menu(
+                                    ui,
+                                    &mut actions,
+                                    pi,
+                                    si,
+                                    has_fhir_backend,
+                                    has_delete_backend,
+                                );
                             });
 
                             let mut will_open = state.studies_open[pi][si];
@@ -772,69 +1285,22 @@ pub fn show_tree(
                                             instance_idx: None,
                                         };
                                     }
-                                    resp.context_menu(|ui| {
-                                        if ui.button("View Series").clicked() {
-                                            actions.push(TreeAction::ViewSeries(pi, si, ri));
-                                            ui.close();
-                                        }
-                                        if ui.button("Search…").clicked() {
-                                            actions.push(TreeAction::OpenSearch {
-                                                pi,
-                                                si: Some(si),
-                                                ri: Some(ri),
-                                                ii: None,
-                                            });
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Trans-Move…").clicked() {
-                                            actions.push(TreeAction::OpenTransMove {
-                                                pi,
-                                                si: Some(si),
-                                                ri: Some(ri),
-                                                ii: None,
-                                            });
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Create DicomLocator").clicked() {
-                                            actions.push(TreeAction::CreateDicomLocator {
-                                                pi,
-                                                si,
-                                                ri: Some(ri),
-                                                ii: None,
-                                            });
-                                            ui.close();
-                                        }
-                                        if ui.button("Extract Data…").clicked() {
-                                            actions.push(TreeAction::ExtractDataSeries {
-                                                pi,
-                                                si,
-                                                ri,
-                                            });
-                                            ui.close();
-                                        }
-                                        if ui.button("Create Zip file…").clicked() {
-                                            actions.push(TreeAction::CreateZip {
-                                                pi,
-                                                si: Some(si),
-                                                ri: Some(ri),
-                                                ii: None,
-                                            });
-                                            ui.close();
-                                        }
-                                        if has_delete_backend {
-                                            ui.separator();
-                                            if ui.button("Delete").clicked() {
-                                                actions.push(TreeAction::DeleteScope {
-                                                    pi,
-                                                    si: Some(si),
-                                                    ri: Some(ri),
-                                                    ii: None,
-                                                });
-                                                ui.close();
-                                            }
-                                        }
+                                    let menu_resp = row_menu_button(
+                                        ui,
+                                        ("ser_menu", pi, si, ri),
+                                        &resp,
+                                        ser_selected,
+                                    );
+                                    wire_row_menu(&resp, &menu_resp, |ui| {
+                                        series_menu(
+                                            ui,
+                                            &mut actions,
+                                            pi,
+                                            si,
+                                            ri,
+                                            series,
+                                            has_delete_backend,
+                                        );
                                     });
 
                                     let mut will_open = state.series_open[pi][si][ri];
@@ -912,7 +1378,7 @@ pub fn show_tree(
                                         && *state.refs_open.get(&key).unwrap_or(&false);
 
                                     ui.indent(format!("ser{pi}{si}{ri}inst{ii}"), |ui| {
-                                        let resp = ui
+                                        let (resp, menu_resp) = ui
                                             .horizontal(|ui| {
                                                 if has_ref_backend {
                                                     let arrow =
@@ -942,7 +1408,15 @@ pub fn show_tree(
                                                             .small(),
                                                     );
                                                 }
-                                                ui.selectable_label(inst_selected, &inst_label)
+                                                let resp = ui
+                                                    .selectable_label(inst_selected, &inst_label);
+                                                let menu_resp = row_menu_button(
+                                                    ui,
+                                                    ("inst_menu", pi, si, ri, ii),
+                                                    &resp,
+                                                    inst_selected,
+                                                );
+                                                (resp, menu_resp)
                                             })
                                             .inner;
                                         if inst_selected && state.scroll_to_selection != PendingScroll::None {
@@ -956,197 +1430,20 @@ pub fn show_tree(
                                             );
                                             open_selection_menu = false;
                                         }
-                                        resp.context_menu(|ui| {
-                                            // "View Registration" only for Spatial Registration Storage.
-                                            let sop_class = &instance.sop_class_uid;
-                                            if sop_class == "1.2.840.10008.5.1.4.1.1.66.1" {
-                                                if ui.button("View Registration").clicked() {
-                                                    actions.push(TreeAction::ViewRegistration(
-                                                        pi, si, ri, ii,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            if crate::backend::is_rtstruct(&series.modality) {
-                                                if ui.button("View RT Structure Set").clicked() {
-                                                    actions.push(TreeAction::ViewRtStructureSet(
-                                                        pi, si, ri, ii,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            if crate::backend::is_segmentation(&series.modality) {
-                                                if ui.button("View Segmentation").clicked() {
-                                                    actions.push(TreeAction::ViewSegmentation(
-                                                        pi, si, ri, ii,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            if crate::backend::is_rtplan(&series.modality) {
-                                                if ui.button("View MLC Leaves").clicked() {
-                                                    actions.push(TreeAction::ViewMlcLeaves {
-                                                        pi,
-                                                        si,
-                                                        ri,
-                                                        ii,
-                                                    });
-                                                    ui.close();
-                                                }
-                                                if ui.button("View Dose References").clicked() {
-                                                    actions.push(TreeAction::ViewDoseReferences {
-                                                        pi,
-                                                        si,
-                                                        ri,
-                                                        ii,
-                                                    });
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            // "View" on a Key Object Selection: composite its
-                                            // referenced content into an MPR viewer tab.
-                                            if crate::backend::is_kos(&series.modality) {
-                                                if ui.button("View").clicked() {
-                                                    actions.push(
-                                                        TreeAction::ViewKeyObjectSelection {
-                                                            pi,
-                                                            si,
-                                                            ri,
-                                                            ii,
-                                                        },
-                                                    );
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            // "View DICOM attributes" for SR instances so the raw
-                                            // attribute tree is still accessible.
-                                            if crate::backend::is_structured_report(
+                                        wire_row_menu(&resp, &menu_resp, |ui| {
+                                            instance_menu(
+                                                ui,
+                                                &mut actions,
+                                                pi,
+                                                si,
+                                                ri,
+                                                ii,
+                                                instance,
                                                 &series.modality,
-                                            ) {
-                                                if ui.button("View DICOM attributes").clicked() {
-                                                    actions.push(
-                                                        TreeAction::ViewInstanceAttributes(
-                                                            pi, si, ri, ii,
-                                                        ),
-                                                    );
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            if ui.button("Search…").clicked() {
-                                                actions.push(TreeAction::OpenSearch {
-                                                    pi,
-                                                    si: Some(si),
-                                                    ri: Some(ri),
-                                                    ii: Some(ii),
-                                                });
-                                                ui.close();
-                                            }
-                                            ui.separator();
-                                            if ui.button("Trans-Move…").clicked() {
-                                                actions.push(TreeAction::OpenTransMove {
-                                                    pi,
-                                                    si: Some(si),
-                                                    ri: Some(ri),
-                                                    ii: Some(ii),
-                                                });
-                                                ui.close();
-                                            }
-                                            ui.separator();
-                                            if ui.button("Set as Diff File A").clicked() {
-                                                actions.push(TreeAction::SelectDiffBase(
-                                                    pi, si, ri, ii,
-                                                ));
-                                                ui.close();
-                                            }
-                                            if ui.button("Compare with Diff File A").clicked() {
-                                                actions.push(TreeAction::CompareWithDiffBase(
-                                                    pi, si, ri, ii,
-                                                ));
-                                                ui.close();
-                                            }
-                                            if !open_attribute_files.is_empty() {
-                                                ui.separator();
-                                                ui.menu_button("Diff against open file", |ui| {
-                                                    for (open_uid, open_label) in
-                                                        open_attribute_files
-                                                    {
-                                                        if ui.button(open_label).clicked() {
-                                                            actions.push(
-                                                                TreeAction::CompareWithOpenFile(
-                                                                    pi,
-                                                                    si,
-                                                                    ri,
-                                                                    ii,
-                                                                    open_uid.clone(),
-                                                                ),
-                                                            );
-                                                            ui.close();
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                            ui.separator();
-                                            if ui.button("Create DicomLocator").clicked() {
-                                                actions.push(TreeAction::CreateDicomLocator {
-                                                    pi,
-                                                    si,
-                                                    ri: Some(ri),
-                                                    ii: Some(ii),
-                                                });
-                                                ui.close();
-                                            }
-                                            if has_ref_backend
-                                                && ui.button("Create FileLocator").clicked()
-                                            {
-                                                actions.push(TreeAction::CreateFileLocator {
-                                                    pi,
-                                                    si,
-                                                    ri,
-                                                    ii,
-                                                });
-                                                ui.close();
-                                            }
-                                            ui.separator();
-                                            if ui.button("Create Zip file…").clicked() {
-                                                actions.push(TreeAction::CreateZip {
-                                                    pi,
-                                                    si: Some(si),
-                                                    ri: Some(ri),
-                                                    ii: Some(ii),
-                                                });
-                                                ui.close();
-                                            }
-                                            if has_delete_backend {
-                                                ui.separator();
-                                                if ui.button("Delete").clicked() {
-                                                    actions.push(TreeAction::DeleteScope {
-                                                        pi,
-                                                        si: Some(si),
-                                                        ri: Some(ri),
-                                                        ii: Some(ii),
-                                                    });
-                                                    ui.close();
-                                                }
-                                                // Delete tree needs the local
-                                                // reference index (filesystem only).
-                                                if has_ref_backend
-                                                    && ui.button("Delete tree").clicked()
-                                                {
-                                                    actions.push(TreeAction::DeleteTree {
-                                                        pi,
-                                                        si,
-                                                        ri,
-                                                        ii,
-                                                    });
-                                                    ui.close();
-                                                }
-                                            }
+                                                open_attribute_files,
+                                                has_ref_backend,
+                                                has_delete_backend,
+                                            );
                                         });
                                         if resp.clicked() {
                                             *selection = TreeSelection {
