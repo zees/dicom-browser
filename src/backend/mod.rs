@@ -3,6 +3,7 @@ pub mod dicomweb;
 pub mod dimse;
 pub mod fhir;
 pub mod filesystem;
+pub mod recording_backend;
 pub mod references;
 pub mod send_rs;
 pub mod tls;

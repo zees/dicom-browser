@@ -1,6 +1,6 @@
 # Menus
 
-The menu bar appears at the very top of the main window and contains four menus: **File**, **View**, **Tools**, and **Help**.
+The menu bar appears at the very top of the main window and contains the menus **File**, **Workspaces**, **View**, **Actions**, **Tools**, **FHIR**, and **Help**.
 
 ---
 
@@ -13,6 +13,28 @@ The menu bar appears at the very top of the main window and contains four menus:
 | **Open Recent…** | Opens the Recent Items dialog listing previously opened local files. A filter field narrows the list. Click an entry to reopen it. |
 | **Settings…** | Opens the Settings dialog. Currently exposes the log level selector. Changes take effect on the next application launch. |
 | **Exit** | Closes the application. |
+
+---
+
+## Workspaces Menu
+
+A **workspace** is a saved session: which archives were connected, which Viewer tabs were open, and each viewer's settings. It comes in two forms — a *recipe*, which re-fetches its data from the original archives on load, and a *self-contained archive*, which carries the DICOM with it.
+
+| Item | Action |
+|---|---|
+| **Save Workspace…** | Prompts for a name and description, then writes a `.json` recipe into the workspaces folder. Small and fast, but it only loads while the archives it references are reachable. |
+| **Load Workspace…** | Opens a file picker accepting both `.json` and `.dwz`. Once the file is read you are asked whether to **Replace** the current session or **Merge** the workspace into it. |
+| **Recent Workspaces** | Submenu of the most recently saved or loaded workspaces; hovering an entry shows its full path. |
+| **Export Self-contained Workspace (.dwz)…** | Bundles the recipe together with every DICOM instance the session loaded into one `.dwz` archive. It re-opens with no archive connected at all. |
+
+To export a **single patient** instead of the whole session, right-click that patient's tab in the Viewer and choose *Export this Patient (.dwz)…* — see [Patient Tabs](main_window.md#patient-tabs).
+
+Notes on `.dwz` export:
+
+- **Nothing is de-identified.** The DICOM is copied verbatim and the recipe itself stores patient name, ID, birth date and sex, so the archive is fully identifiable.
+- What gets bundled is what the session actually *loaded* — referenced image series, SEG source images, KOS references and registration secondaries included. Studies you browsed and closed may be in a whole-session export too.
+- A patient-scoped export leaves out anything that belongs to no single patient (a diff across two patients, a tab whose object had not arrived yet). Those are listed in the export's completion window rather than silently dropped.
+- FHIR resource tabs cannot be rebuilt from DICOM files and are reported as skipped when a bundle is loaded.
 
 ---
 

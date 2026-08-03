@@ -176,9 +176,15 @@ impl DicomBrowserApp {
         };
         // Non-standard DICOMweb DELETE extension; servers without it answer 405,
         // which the delete tab surfaces as a failure.
-        let built = crate::backend::build_backend(resolved.connection);
+        //
+        // The backend is wrapped in a `RecordingBackend`: every instance any
+        // worker fetches through this tab is filed into `instance_record`, which
+        // is the file manifest a self-contained workspace export bundles. The
+        // record starts empty for this connection.
+        let built = crate::backend::recording_backend::build_recording_backend(resolved.connection);
         tab.reference_backend = built.reference;
         tab.delete_backend = built.delete;
+        tab.instance_record = built.record;
         tab.backend = Some(built.backend);
         if record_recent && let Some(store) = self.recent_items.as_mut() {
             let _ = match recent_kind {

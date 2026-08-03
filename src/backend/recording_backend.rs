@@ -1,0 +1,513 @@
+//! A [`DicomBackend`] decorator that records which SOP instances a session
+//! actually fetched.
+//!
+//! Viewer state alone is not a complete file manifest: `slice_sop_uids` lacks
+//! study/series/class, SEG and KOS tabs never record their source series, REG's
+//! secondary series and KOS alt-bases are dropped after loading. Re-deriving
+//! that per modality would duplicate every reference parser in the app.
+//!
+//! Instead, every browser tab's backend is wrapped in a [`RecordingBackend`] at
+//! connect time. It delegates every trait method verbatim and, on the four
+//! retrieval paths, files the instance into a shared [`InstanceRecord`]. What
+//! comes out is exactly what the session loaded — follow-up workers included —
+//! with no worker changes. `src/app/workspace_export.rs` turns that set into the
+//! `data/` half of a `.dwz` bundle.
+//!
+//! Each record also carries the instance's patient demographics, so a
+//! patient-scoped export can filter the set with the same `(id, name)` identity
+//! the Viewer's patient tabs group by.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use dicom_core::Tag;
+use dicom_object::DefaultDicomObject;
+
+use super::delete::DeleteCapable;
+use super::references::ReferenceQueryable;
+use super::{
+    BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, SendRsCapable,
+    Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
+};
+
+const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
+const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
+const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
+const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
+const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
+const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+
+/// Stop reading just past Patient Sex — enough for the whole patient identity,
+/// cheap enough to run on every instance retrieved as a bare file path.
+const PATIENT_STOP_TAG: Tag = Tag(0x0010, 0x0041);
+
+/// The four patient attributes that identify an instance's patient.
+///
+/// The single reader for these attributes: `app::types::PatientTag` is built
+/// from this, so an export's patient scope and the Viewer's patient tabs can
+/// never disagree about who an object belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatientAttrs {
+    pub id: String,
+    pub name: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
+}
+
+impl PatientAttrs {
+    /// Read the patient module off a parsed instance. Missing or unreadable
+    /// attributes degrade to empty strings.
+    pub fn from_object(obj: &DefaultDicomObject) -> Self {
+        Self {
+            id: prim_str(obj, TAG_PATIENT_ID),
+            name: prim_str(obj, TAG_PATIENT_NAME),
+            birth_date: prim_str(obj, TAG_PATIENT_BIRTH_DATE),
+            sex: prim_str(obj, TAG_PATIENT_SEX),
+        }
+    }
+
+    /// Grouping identity: PatientID + PatientName, both trimmed.
+    pub fn key(&self) -> (&str, &str) {
+        (self.id.trim(), self.name.trim())
+    }
+}
+
+/// One instance the session fetched, with everything needed to fetch it again.
+#[derive(Clone, Debug)]
+pub struct RecordedInstance {
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+    /// `None` when the patient could not be read (a path-only retrieval whose
+    /// header re-parse failed). Such an entry is kept by a whole-session export
+    /// and dropped by a patient-scoped one.
+    pub patient: Option<PatientAttrs>,
+}
+
+/// The shared, de-duplicated set of instances fetched through one backend.
+///
+/// Keyed by SOP Instance UID: the same instance fetched twice (once for the
+/// volume, once by a follow-up worker) is one bundle entry.
+#[derive(Default)]
+pub struct InstanceRecord {
+    entries: Mutex<BTreeMap<String, RecordedInstance>>,
+}
+
+impl InstanceRecord {
+    /// File one instance. A later record for the same SOP UID refines the
+    /// earlier one: non-empty fields win, so a path-only fetch that could not
+    /// read the patient is upgraded when the object is later parsed.
+    pub fn record(&self, entry: RecordedInstance) {
+        if entry.sop_uid.trim().is_empty() {
+            return;
+        }
+        let mut guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.get_mut(&entry.sop_uid) {
+            Some(existing) => {
+                if existing.study_uid.is_empty() {
+                    existing.study_uid = entry.study_uid;
+                }
+                if existing.series_uid.is_empty() {
+                    existing.series_uid = entry.series_uid;
+                }
+                if existing.sop_class_uid.is_empty() {
+                    existing.sop_class_uid = entry.sop_class_uid;
+                }
+                if existing.patient.is_none() {
+                    existing.patient = entry.patient;
+                }
+            }
+            None => {
+                guard.insert(entry.sop_uid.clone(), entry);
+            }
+        }
+    }
+
+    /// A copy of everything recorded so far, in SOP-UID order.
+    pub fn snapshot(&self) -> Vec<RecordedInstance> {
+        match self.entries.lock() {
+            Ok(g) => g.values().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+        }
+    }
+}
+
+/// Wraps a backend and records every instance retrieved through it.
+pub struct RecordingBackend {
+    inner: Arc<dyn DicomBackend>,
+    record: Arc<InstanceRecord>,
+}
+
+impl RecordingBackend {
+    pub fn new(inner: Arc<dyn DicomBackend>, record: Arc<InstanceRecord>) -> Self {
+        Self { inner, record }
+    }
+
+    /// Wrap `inner` unless it is already a recording backend, returning the
+    /// backend to install and the record set to read the manifest from.
+    pub fn wrap(inner: Arc<dyn DicomBackend>) -> (Arc<dyn DicomBackend>, Arc<InstanceRecord>) {
+        let record = Arc::new(InstanceRecord::default());
+        let wrapped = Arc::new(Self::new(inner, Arc::clone(&record))) as Arc<dyn DicomBackend>;
+        (wrapped, record)
+    }
+
+    /// Record an instance we hold the parsed object for: every field comes off
+    /// the object, with the call's UIDs as a fallback for a lenient parse.
+    fn record_object(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        sop_class_uid: &str,
+        obj: &DefaultDicomObject,
+    ) {
+        let from_obj = |tag, fallback: &str| {
+            let v = prim_str(obj, tag);
+            if v.is_empty() { fallback.to_owned() } else { v }
+        };
+        self.record.record(RecordedInstance {
+            study_uid: from_obj(TAG_STUDY_INSTANCE_UID, study_uid),
+            series_uid: from_obj(TAG_SERIES_INSTANCE_UID, series_uid),
+            sop_uid: from_obj(TAG_SOP_INSTANCE_UID, sop_uid),
+            sop_class_uid: from_obj(TAG_SOP_CLASS_UID, sop_class_uid),
+            patient: Some(PatientAttrs::from_object(obj)),
+        });
+    }
+
+    /// Record an instance we only hold a file path for. The file is local by
+    /// then (a real path for the filesystem backend, a temp file for the
+    /// others), so re-opening it header-only to read the patient is cheap; a
+    /// failure degrades to "unknown patient" rather than losing the entry.
+    fn record_path(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        sop_class_uid: &str,
+        path: &std::path::Path,
+    ) {
+        let patient = match crate::dicomhelper::open::open_lenient_until(path, PATIENT_STOP_TAG) {
+            Ok(obj) => Some(PatientAttrs::from_object(&obj)),
+            Err(e) => {
+                log::warn!(
+                    "[RECORD] patient unknown for {sop_uid} ({}): {e}",
+                    path.display()
+                );
+                None
+            }
+        };
+        self.record.record(RecordedInstance {
+            study_uid: study_uid.to_owned(),
+            series_uid: series_uid.to_owned(),
+            sop_uid: sop_uid.to_owned(),
+            sop_class_uid: sop_class_uid.to_owned(),
+            patient,
+        });
+    }
+}
+
+// Every method delegates; only the four retrieval paths also record. Keeping
+// the pass-throughs explicit (rather than relying on the trait defaults) means
+// a decorated backend behaves exactly like the one it wraps.
+impl DicomBackend for RecordingBackend {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn shutdown(&self) -> Result<(), BackendError> {
+        self.inner.shutdown()
+    }
+
+    fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+        self.inner.query_studies(query)
+    }
+
+    fn query_studies_with_progress(
+        &self,
+        query: &StudyQuery,
+        on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
+        self.inner.query_studies_with_progress(query, on_progress)
+    }
+
+    fn query_studies_cancellable(
+        &self,
+        query: &StudyQuery,
+        cancel: &QueryCancel,
+        on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<Patient>, BackendError> {
+        self.inner
+            .query_studies_cancellable(query, cancel, on_progress)
+    }
+
+    fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
+        self.inner.query_series(study_instance_uid)
+    }
+
+    fn query_series_stream(
+        &self,
+        study_instance_uid: &str,
+        on_series: &mut dyn FnMut(Series),
+    ) -> Result<(), BackendError> {
+        self.inner.query_series_stream(study_instance_uid, on_series)
+    }
+
+    fn query_instances(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        modality: &str,
+    ) -> Result<Vec<Instance>, BackendError> {
+        self.inner
+            .query_instances(study_instance_uid, series_instance_uid, modality)
+    }
+
+    fn get_instance(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<PathBuf, BackendError> {
+        let path = self.inner.get_instance(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        self.record_path(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+            &path,
+        );
+        Ok(path)
+    }
+
+    fn get_instance_object(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        let obj = self.inner.get_instance_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        self.record_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+            &obj,
+        );
+        Ok(obj)
+    }
+
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+        stop_tag: Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        let obj = self.inner.get_instance_object_until(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+            stop_tag,
+        )?;
+        // A bounded read may stop before the patient module is even reached, so
+        // the identifying UIDs are taken from the call, not the partial object.
+        self.record.record(RecordedInstance {
+            study_uid: study_instance_uid.to_owned(),
+            series_uid: series_instance_uid.to_owned(),
+            sop_uid: sop_instance_uid.to_owned(),
+            sop_class_uid: sop_class_uid.to_owned(),
+            patient: (stop_tag > TAG_PATIENT_SEX).then(|| PatientAttrs::from_object(&obj)),
+        });
+        Ok(obj)
+    }
+
+    fn get_series_objects(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        self.inner
+            .get_series_objects(study_instance_uid, series_instance_uid, &mut |obj| {
+                self.record_object(study_instance_uid, series_instance_uid, "", "", &obj);
+                on_instance(obj);
+            })
+    }
+
+    fn local_series_paths(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> Option<Vec<(String, PathBuf)>> {
+        self.inner
+            .local_series_paths(study_instance_uid, series_instance_uid)
+    }
+
+    fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
+        self.inner.store_instance(file_path)
+    }
+
+    fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
+        self.inner.store_instance_object(obj)
+    }
+
+    fn store_shard(
+        &self,
+        sop_class_uid: &str,
+        proposed_ts: &[String],
+        items: &mut dyn Iterator<Item = StoreItem>,
+        on_result: &mut dyn FnMut(StoreOutcome),
+    ) -> Result<(), StoreShardError> {
+        self.inner
+            .store_shard(sop_class_uid, proposed_ts, items, on_result)
+    }
+
+    fn store_parallelism(&self) -> usize {
+        self.inner.store_parallelism()
+    }
+
+    fn store_chunk_size(&self) -> usize {
+        self.inner.store_chunk_size()
+    }
+
+    fn as_send_rs_capable(&self) -> Option<&dyn SendRsCapable> {
+        self.inner.as_send_rs_capable()
+    }
+
+    fn as_cmove_push_capable(&self) -> Option<&dyn CMovePushCapable> {
+        self.inner.as_cmove_push_capable()
+    }
+
+    fn fhir_imaging_study(&self, study_instance_uid: &str) -> Option<serde_json::Value> {
+        self.inner.fhir_imaging_study(study_instance_uid)
+    }
+}
+
+/// Wrap a freshly built backend so its retrievals are recorded, keeping the
+/// reference/delete side-handles (which never fetch instances) undecorated.
+pub struct RecordedBackend {
+    pub backend: Arc<dyn DicomBackend>,
+    pub reference: Option<Arc<dyn ReferenceQueryable>>,
+    pub delete: Option<Arc<dyn DeleteCapable>>,
+    pub record: Arc<InstanceRecord>,
+}
+
+/// Build a connection's backend and wrap it in a [`RecordingBackend`].
+pub fn build_recording_backend(connection: crate::config::Connection) -> RecordedBackend {
+    let built = super::build_backend(connection);
+    let (backend, record) = RecordingBackend::wrap(built.backend);
+    RecordedBackend {
+        backend,
+        reference: built.reference,
+        delete: built.delete,
+        record,
+    }
+}
+
+fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(sop: &str, patient: Option<(&str, &str)>) -> RecordedInstance {
+        RecordedInstance {
+            study_uid: "1.2".to_owned(),
+            series_uid: "1.2.3".to_owned(),
+            sop_uid: sop.to_owned(),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_owned(),
+            patient: patient.map(|(id, name)| PatientAttrs {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The same instance fetched repeatedly is one bundle entry; unioning two
+    /// connections' sets keeps every distinct SOP UID.
+    #[test]
+    fn record_set_dedups_and_unions() {
+        let a = InstanceRecord::default();
+        a.record(entry("1.1", Some(("P1", "DOE^JANE"))));
+        a.record(entry("1.1", Some(("P1", "DOE^JANE"))));
+        a.record(entry("1.2", Some(("P1", "DOE^JANE"))));
+        let b = InstanceRecord::default();
+        b.record(entry("1.2", Some(("P1", "DOE^JANE"))));
+        b.record(entry("1.3", Some(("P2", "ROE^RICHARD"))));
+
+        assert_eq!(a.snapshot().len(), 2);
+
+        let mut union: Vec<RecordedInstance> = a.snapshot();
+        union.extend(b.snapshot());
+        union.sort_by(|l, r| l.sop_uid.cmp(&r.sop_uid));
+        union.dedup_by(|l, r| l.sop_uid == r.sop_uid);
+        let sops: Vec<&str> = union.iter().map(|e| e.sop_uid.as_str()).collect();
+        assert_eq!(sops, vec!["1.1", "1.2", "1.3"]);
+    }
+
+    /// A path-only fetch with an unreadable header is upgraded once the same
+    /// instance is parsed, rather than staying patient-less.
+    #[test]
+    fn later_record_fills_missing_patient() {
+        let rec = InstanceRecord::default();
+        rec.record(entry("1.1", None));
+        rec.record(entry("1.1", Some(("P1", "DOE^JANE"))));
+        let snap = rec.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].patient.as_ref().unwrap().key(), ("P1", "DOE^JANE"));
+    }
+
+    /// Patient-scoped export: filtering one connection's set by patient key
+    /// keeps only that patient's instances, and drops unknown-patient entries.
+    #[test]
+    fn patient_filter_keeps_one_patient() {
+        let rec = InstanceRecord::default();
+        rec.record(entry("1.1", Some(("P1", "DOE^JANE"))));
+        rec.record(entry("1.2", Some(("P2", "ROE^RICHARD"))));
+        rec.record(entry("1.3", Some((" P1 ", " DOE^JANE "))));
+        rec.record(entry("1.4", None));
+
+        let want = PatientAttrs {
+            id: "P1".to_owned(),
+            name: "DOE^JANE".to_owned(),
+            ..Default::default()
+        };
+        let kept: Vec<String> = rec
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.patient.as_ref().is_some_and(|p| p.key() == want.key()))
+            .map(|e| e.sop_uid)
+            .collect();
+        assert_eq!(kept, vec!["1.1".to_owned(), "1.3".to_owned()]);
+    }
+}

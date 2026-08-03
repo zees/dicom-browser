@@ -23,6 +23,9 @@ pub(in crate::app) enum PatientTabAction {
     Select(usize),
     /// Close every viewer tab of this group.
     CloseGroup(usize),
+    /// Export this patient's viewer tabs as a self-contained `.dwz` archive.
+    /// Never raised for the "Misc." group, which is not one patient.
+    ExportGroup(usize),
     /// Hide the whole Viewer area (the old "Viewer" title tab's ✕).
     HideViewer,
 }
@@ -247,10 +250,26 @@ fn draw_one_patient_tab(
     if body_resp.clicked() {
         actions.push(PatientTabAction::Select(i));
     }
+    let is_patient = group.tag.is_some();
     body_resp.context_menu(|ui| {
         if ui.button(close_tip).clicked() {
             actions.push(PatientTabAction::CloseGroup(i));
             ui.close();
+        }
+        // Only a real patient is an export scope; "Misc." spans patients.
+        if is_patient {
+            ui.separator();
+            if ui
+                .button("Export this Patient (.dwz)...")
+                .on_hover_text(
+                    "Bundle this patient's tabs with every DICOM file they need, so they \
+                     re-open without the original archives.",
+                )
+                .clicked()
+            {
+                actions.push(PatientTabAction::ExportGroup(i));
+                ui.close();
+            }
         }
     });
 

@@ -33,6 +33,7 @@ mod trans_move;
 mod trans_move_worker;
 mod tree_actions;
 mod types;
+mod workspace_export;
 mod workspace_ops;
 mod workspace_restore;
 mod zip_extract;
@@ -123,8 +124,18 @@ pub struct DicomBrowserApp {
     workspace_save_description: String,
     /// A loaded workspace (with its file path) awaiting the Replace-vs-Merge choice.
     workspace_load_pending: Option<(std::path::PathBuf, crate::workspace::Workspace)>,
-    /// Recent workspaces (File → Recent Workspaces); mirrors AppSettings.
+    /// Extraction of the `.dwz` staged in `workspace_load_pending`, held until
+    /// the user answers the Replace-vs-Merge prompt. `None` for a plain `.json`.
+    workspace_load_bundle: Option<std::sync::Arc<TempDirGuard>>,
+    /// A `.dwz` whose extracted archive is still being indexed; its viewer tabs
+    /// are re-opened once the scan reports back.
+    pending_bundle_restore: Option<workspace_restore::PendingBundleRestore>,
+    /// Recent workspaces (Workspaces → Recent Workspaces); mirrors AppSettings.
     recent_workspaces: Vec<crate::config::RecentWorkspace>,
+    /// Open Export-Workspace dialog, with the scope it was opened for.
+    workspace_export: Option<workspace_export::ExportDialog>,
+    /// Running `.dwz` export, driving the progress dialog.
+    workspace_export_progress: Option<workspace_export::ExportProgress>,
 
     // Settings dialog.
     settings_dialog: SettingsDialog,
@@ -292,7 +303,11 @@ impl DicomBrowserApp {
             workspace_save_name: String::new(),
             workspace_save_description: String::new(),
             workspace_load_pending: None,
+            workspace_load_bundle: None,
+            pending_bundle_restore: None,
             recent_workspaces: AppSettings::load_or_default().recent_workspaces,
+            workspace_export: None,
+            workspace_export_progress: None,
             settings_dialog: SettingsDialog::default(),
             trans_move_dialog: TransMoveDialog::default(),
             recent_items,
