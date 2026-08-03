@@ -136,6 +136,7 @@ Viewer tabs are grouped by patient: the strip above the viewer tabs has one tab 
 - The tab is labelled with the **patient name**; hovering it shows **ID**, **DOB** and **Sex**.
 - Selecting a patient tab shows that patient's viewer tabs and returns to the one you last had open there.
 - The ✕ on a patient tab closes **all** viewer tabs of that patient. *Close all other tabs* in a viewer tab's menu is likewise limited to the patient on screen.
+- Right-clicking a patient tab offers *Close all tabs of this patient* and *Export this Patient (.dwz)…*, which bundles that patient's tabs plus every DICOM file they need into a self-contained archive (see [Workspaces](menus.md#workspaces-menu)). Not offered on **Misc.**, which is not one patient.
 - **Misc.** is the trailing tab for everything that belongs to no single patient — most importantly a diff between instances of two *different* patients, plus the FHIR notifications view. An object opened before its patient is known (a deep link, a restored workspace) appears here and moves to its patient tab once it has loaded.
 - The ✕ at the right-hand end of the patient strip hides the whole Viewer panel (re-show it from **View → Viewer**). With nothing open at all, the strip is the plain **Viewer** title tab.
 - **Ctrl+Tab** / **Ctrl+Shift+Tab** cycle the viewer tabs of the patient on screen.

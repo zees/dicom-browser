@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::backend::delete::DeleteCapable;
+use crate::backend::recording_backend::InstanceRecord;
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
 use crate::backend::{DicomBackend, Patient, QueryCancel};
 use crate::config::Connection;
@@ -96,6 +97,11 @@ pub(super) struct BrowserTab {
     pub delete_backend: Option<Arc<dyn DeleteCapable>>,
     /// Holds the extracted temp dir alive while a zip-backed backend is active.
     pub backend_zip_guard: Option<Arc<TempDirGuard>>,
+    /// Every instance this tab's session fetched, filed by the
+    /// [`RecordingBackend`](crate::backend::recording_backend::RecordingBackend)
+    /// that wraps `backend`. This is the file manifest a self-contained
+    /// workspace export (`.dwz`) bundles; it is replaced on every connect.
+    pub instance_record: Arc<InstanceRecord>,
     /// Cached reference data keyed by SOP Instance UID. Only populated for
     /// filesystem backends.
     pub instance_refs: std::collections::HashMap<String, InstanceReferences>,
@@ -151,6 +157,7 @@ impl BrowserTab {
             reference_backend: None,
             delete_backend: None,
             backend_zip_guard: None,
+            instance_record: Arc::new(InstanceRecord::default()),
             instance_refs: std::collections::HashMap::new(),
             patients,
             tree_state,

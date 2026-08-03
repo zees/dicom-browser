@@ -10,9 +10,46 @@ use std::sync::Arc;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::workspace::{DiffRecipe, DiffSideRecipe, PatientRecipe, TabKind, TabRecipe, Workspace};
 
+
 use super::DicomBrowserApp;
-use super::types::{DiffSource, TabContent, ViewerTab};
-use super::workspace_restore::RestoreMode;
+use super::types::{DiffSource, TabContent, TabGroup, TaskResult, ViewerTab};
+use super::workspace_export::{BUNDLE_RECIPE, DWZ_EXT};
+use super::workspace_restore::{RestoreMode, RestoreSource};
+
+/// Whether a viewer tab falls inside an export scope. `None` is the whole
+/// session, which keeps everything; a patient scope keeps only that patient's
+/// tabs — a cross-patient diff (`Misc`) and a tab still `Unresolved` belong to
+/// no patient and drop out.
+fn in_scope(tab_group: &TabGroup, scope: Option<&TabGroup>) -> bool {
+    scope.is_none_or(|s| tab_group.same_tab(s))
+}
+
+/// Where the focused tab lands after filtering: its position among the kept
+/// source indices, or `None` when the focused tab was itself dropped.
+fn active_position(kept: &[usize], active: usize) -> Option<usize> {
+    kept.iter().position(|&i| i == active)
+}
+
+/// Whether a path names a self-contained workspace archive rather than a plain
+/// JSON recipe.
+pub(super) fn is_bundle_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(DWZ_EXT))
+}
+
+/// Extract a `.dwz` to a temp directory and parse the recipe it carries. The
+/// guard keeps the extraction alive; dropping it removes the directory.
+fn extract_workspace_bundle(
+    path: &Path,
+) -> Result<(Arc<super::TempDirGuard>, Box<Workspace>), String> {
+    let guard = crate::app::zip_extract::extract_zip_to_temp(path)?;
+    let recipe = guard.path.join(BUNDLE_RECIPE);
+    if !recipe.is_file() {
+        return Err(format!("{BUNDLE_RECIPE} is missing from the archive"));
+    }
+    let ws = crate::workspace::load_from_path(&recipe).map_err(|e| e.to_string())?;
+    Ok((Arc::new(guard), Box::new(ws)))
+}
 
 /// Prefixes stored in the MPR tab's `series_uid` dedup key to distinguish the
 /// specialized viewers (see `tree_actions/viewer_open.rs`).
@@ -25,6 +62,19 @@ impl DicomBrowserApp {
     /// Build a workspace snapshot with the given header. Captures every
     /// connected browser tab's connection and every reconstructable viewer tab.
     pub(super) fn gather_workspace(&self, name: String, description: Option<String>) -> Workspace {
+        self.gather_workspace_for(name, description, None)
+    }
+
+    /// [`gather_workspace`](Self::gather_workspace), optionally narrowed to one
+    /// patient tab: with `group` set, only viewer tabs filed under that patient
+    /// are captured and `active_tab` is re-mapped onto the kept subset. Used by
+    /// the per-patient `.dwz` export; the whole-session paths pass `None`.
+    pub(super) fn gather_workspace_for(
+        &self,
+        name: String,
+        description: Option<String>,
+        group: Option<&TabGroup>,
+    ) -> Workspace {
         let mut ws = Workspace::new_header(name, description);
 
         // Connections, in browser-tab order, de-duplicated by address.
@@ -36,17 +86,19 @@ impl DicomBrowserApp {
             }
         }
 
-        // Viewer tabs → recipes (unreconstructable / transient tabs are skipped).
-        let mut active_recipe_idx = None;
-        for (i, tab) in self.instance_tabs.iter().enumerate() {
-            if let Some(recipe) = self.tab_to_recipe(tab) {
-                if i == self.active_tab {
-                    active_recipe_idx = Some(ws.tabs.len());
-                }
-                ws.tabs.push(recipe);
-            }
-        }
-        ws.active_tab = active_recipe_idx;
+        // Viewer tabs → recipes (out-of-scope, unreconstructable and transient
+        // tabs are skipped), keeping each recipe's source index so the focused
+        // tab can be re-mapped onto what survived.
+        let kept: Vec<(usize, TabRecipe)> = self
+            .instance_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| in_scope(&tab.group, group))
+            .filter_map(|(i, tab)| Some((i, self.tab_to_recipe(tab)?)))
+            .collect();
+        let sources: Vec<usize> = kept.iter().map(|(i, _)| *i).collect();
+        ws.active_tab = active_position(&sources, self.active_tab);
+        ws.tabs = kept.into_iter().map(|(_, recipe)| recipe).collect();
         ws.show_browser = self.show_browser;
         ws.show_viewer = self.show_viewer;
         ws
@@ -85,11 +137,47 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Parse a workspace file and stage it for the Replace-vs-Merge prompt.
+    /// Stage a workspace file for the Replace-vs-Merge prompt. A `.dwz` is a
+    /// self-contained archive, so it is extracted on a background thread first
+    /// and staged when [`on_workspace_bundle_ready`](Self::on_workspace_bundle_ready)
+    /// gets the result; a `.json` recipe is parsed here and staged at once.
     pub(super) fn begin_load_workspace(&mut self, path: PathBuf) {
+        if is_bundle_path(&path) {
+            self.begin_load_workspace_bundle(path);
+            return;
+        }
         match crate::workspace::load_from_path(&path) {
-            Ok(ws) => self.workspace_load_pending = Some((path, ws)),
+            Ok(ws) => {
+                self.workspace_load_bundle = None;
+                self.workspace_load_pending = Some((path, ws));
+            }
             Err(e) => self.status = format!("Failed to load workspace: {e}"),
+        }
+    }
+
+    /// Extract a `.dwz` and read its recipe off a background thread — a bundle
+    /// holds the whole dataset, so neither belongs on the UI thread.
+    fn begin_load_workspace_bundle(&mut self, path: PathBuf) {
+        self.status = format!("Extracting {}…", path.display());
+        let tx = self.task_tx.clone();
+        std::thread::spawn(move || {
+            let result = extract_workspace_bundle(&path);
+            let _ = tx.send(TaskResult::WorkspaceBundleReady { path, result });
+        });
+    }
+
+    /// Stage an extracted `.dwz` for the Replace-vs-Merge prompt.
+    pub(super) fn on_workspace_bundle_ready(
+        &mut self,
+        path: PathBuf,
+        result: Result<(Arc<super::TempDirGuard>, Box<Workspace>), String>,
+    ) {
+        match result {
+            Ok((guard, ws)) => {
+                self.workspace_load_bundle = Some(guard);
+                self.workspace_load_pending = Some((path, *ws));
+            }
+            Err(e) => self.status = format!("Failed to load workspace bundle: {e}"),
         }
     }
 
@@ -98,9 +186,20 @@ impl DicomBrowserApp {
         let Some((path, ws)) = self.workspace_load_pending.take() else {
             return;
         };
+        let source = match self.workspace_load_bundle.take() {
+            Some(guard) => RestoreSource::Bundle(guard),
+            None => RestoreSource::Recipe,
+        };
         self.record_recent_workspace(&path, &ws);
-        let report = self.restore_workspace(ws, mode, ctx);
+        let report = self.restore_workspace(ws, mode, source, ctx);
         self.status = report.summary();
+    }
+
+    /// Discard a staged workspace (the user cancelled the prompt), dropping any
+    /// extraction with it.
+    pub(super) fn cancel_load_workspace(&mut self) {
+        self.workspace_load_pending = None;
+        self.workspace_load_bundle = None;
     }
 
     /// Persist a workspace to the front of the recent list (in AppSettings) and
@@ -348,5 +447,162 @@ fn remote_recipe(
             patient: None,
         }),
         DiffSource::Local { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::types::PatientTag;
+    use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
+
+    fn patient(id: &str, name: &str) -> TabGroup {
+        TabGroup::of(PatientTag {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            birth_date: String::new(),
+            sex: String::new(),
+        })
+    }
+
+    /// A patient-scoped export keeps only that patient's tabs — a cross-patient
+    /// diff and an unresolved tab are not "one patient" and drop out.
+    #[test]
+    fn patient_scope_keeps_only_that_patients_tabs() {
+        let p1 = patient("P1", "DOE^JANE");
+        let groups = [
+            patient("P1", "DOE^JANE"),
+            TabGroup::Misc,
+            patient("P2", "ROE^RICHARD"),
+            patient("P1", " DOE^JANE "),
+            TabGroup::Unresolved,
+        ];
+        let kept: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| in_scope(g, Some(&p1)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(kept, vec![0, 3]);
+
+        // No scope keeps everything.
+        assert!(groups.iter().all(|g| in_scope(g, None)));
+    }
+
+    /// The focused tab is re-mapped onto the filtered list, and reported as
+    /// absent when the scope dropped it.
+    #[test]
+    fn active_tab_is_remapped_onto_the_kept_subset() {
+        let kept = [0usize, 3, 4];
+        assert_eq!(active_position(&kept, 0), Some(0));
+        assert_eq!(active_position(&kept, 3), Some(1));
+        assert_eq!(active_position(&kept, 4), Some(2));
+        // Focused tab was filtered out, or there are no tabs at all.
+        assert_eq!(active_position(&kept, 2), None);
+        assert_eq!(active_position(&[], 0), None);
+    }
+
+    /// `.dwz` round-trip: write the archive layout the exporter produces, then
+    /// re-open it the way Load does and confirm the recipe parses and the
+    /// bundled instance is where the filesystem backend will index it.
+    #[test]
+    fn dwz_round_trips_recipe_and_bundled_instance() {
+        let dir = std::env::temp_dir().join(format!("dwz_rt_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Sources: one recipe + one stand-in instance.
+        let sop = "1.2.840.113619.2.55.3.1";
+        let mut ws = Workspace::new_header("Bundle".to_owned(), Some("desc".to_owned()));
+        ws.tabs.push(TabRecipe {
+            connection_address: "dimse://AET@host:104".to_owned(),
+            kind: TabKind::Series,
+            study_uid: Some("1.2".to_owned()),
+            series_uid: Some("1.2.3".to_owned()),
+            sop_uid: Some(sop.to_owned()),
+            sop_class_uid: Some("1.2.840.10008.5.1.4.1.1.2".to_owned()),
+            reg_sop_uid: None,
+            label: "CT".to_owned(),
+            mpr: None,
+            diff: None,
+            patient: Some(PatientRecipe {
+                id: "P1".to_owned(),
+                name: "DOE^JANE".to_owned(),
+                birth_date: "19850312".to_owned(),
+                sex: "F".to_owned(),
+            }),
+        });
+        let recipe_src = dir.join(BUNDLE_RECIPE);
+        crate::workspace::save_to_path(&ws, &recipe_src).unwrap();
+        let dicom_src = dir.join("instance.dcm");
+        std::fs::write(&dicom_src, b"DICM-stand-in").unwrap();
+
+        let dest = dir.join("bundle.dwz");
+        let (tx, rx) = std::sync::mpsc::channel::<ZipResult>();
+        run_zip(
+            vec![
+                ZipEntry {
+                    archive_path: BUNDLE_RECIPE.to_owned(),
+                    source: recipe_src,
+                },
+                ZipEntry {
+                    archive_path: format!("data/{sop}.dcm"),
+                    source: dicom_src,
+                },
+            ],
+            dest.clone(),
+            tx,
+            || {},
+        );
+        assert!(matches!(rx.iter().last(), Some(ZipResult::Done(_))));
+
+        // Load: extract and parse exactly as `begin_load_workspace` does.
+        let (guard, back) = extract_workspace_bundle(&dest).expect("extract bundle");
+        assert_eq!(back.name, "Bundle");
+        assert_eq!(back.tabs.len(), 1);
+        assert_eq!(back.tabs[0].sop_uid.as_deref(), Some(sop));
+        assert_eq!(back.tabs[0].patient.as_ref().unwrap().id, "P1");
+        // The instance lands under the extraction root, which is what the
+        // synthetic filesystem connection indexes and resolves by SOP UID.
+        assert!(guard.path.join("data").join(format!("{sop}.dcm")).is_file());
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.dwz` without its recipe is rejected with a clear message rather than
+    /// restoring an empty session.
+    #[test]
+    fn bundle_without_recipe_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("dwz_bad_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stray = dir.join("stray.dcm");
+        std::fs::write(&stray, b"x").unwrap();
+        let dest = dir.join("bundle.dwz");
+        let (tx, rx) = std::sync::mpsc::channel::<ZipResult>();
+        run_zip(
+            vec![ZipEntry {
+                archive_path: "data/1.2.dcm".to_owned(),
+                source: stray,
+            }],
+            dest.clone(),
+            tx,
+            || {},
+        );
+        let _ = rx.iter().last();
+
+        let err = match extract_workspace_bundle(&dest) {
+            Err(e) => e,
+            Ok(_) => panic!("a bundle without {BUNDLE_RECIPE} must not load"),
+        };
+        assert!(err.contains(BUNDLE_RECIPE), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_paths_are_detected_by_extension() {
+        assert!(is_bundle_path(Path::new("/tmp/a.dwz")));
+        assert!(is_bundle_path(Path::new("/tmp/a.DWZ")));
+        assert!(!is_bundle_path(Path::new("/tmp/a.json")));
+        assert!(!is_bundle_path(Path::new("/tmp/a")));
     }
 }

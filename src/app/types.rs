@@ -296,6 +296,19 @@ pub(super) enum TaskResult {
     ZipExtractFailed {
         error: String,
     },
+    /// A self-contained workspace archive (`.dwz`) was extracted and its recipe
+    /// parsed; ready for the Replace-vs-Merge prompt. The guard keeps the
+    /// extraction alive until the bundle's browser tab adopts it.
+    WorkspaceBundleReady {
+        path: std::path::PathBuf,
+        result: Result<
+            (
+                std::sync::Arc<crate::app::TempDirGuard>,
+                Box<crate::workspace::Workspace>,
+            ),
+            String,
+        >,
+    },
     /// The delete set for a Delete / Delete-tree tab has been enumerated on a
     /// background thread and is ready to seed the confirmation tree.
     DeleteSetReady {
@@ -542,15 +555,23 @@ impl PatientTag {
     /// Read the four demographic attributes off a parsed instance. Missing or
     /// unreadable attributes degrade to empty strings.
     pub fn from_object(obj: &DefaultDicomObject) -> Self {
+        Self::from_attrs(crate::backend::recording_backend::PatientAttrs::from_object(obj))
+    }
+
+    /// Adopt the attributes the recording backend filed for an instance, so an
+    /// export's patient scope and this tab grouping resolve the same identity.
+    pub fn from_attrs(a: crate::backend::recording_backend::PatientAttrs) -> Self {
         Self {
-            id: prim_str(obj, TAG_PATIENT_ID),
-            name: prim_str(obj, TAG_PATIENT_NAME),
-            birth_date: prim_str(obj, TAG_PATIENT_BIRTH_DATE),
-            sex: prim_str(obj, TAG_PATIENT_SEX),
+            id: a.id,
+            name: a.name,
+            birth_date: a.birth_date,
+            sex: a.sex,
         }
     }
 
-    /// Grouping identity: PatientID + PatientName, both trimmed.
+    /// Grouping identity: PatientID + PatientName, both trimmed. Must stay
+    /// identical to [`PatientAttrs::key`](crate::backend::recording_backend::PatientAttrs::key),
+    /// which a `.dwz` export filters its file manifest by.
     pub fn key(&self) -> (&str, &str) {
         (self.id.trim(), self.name.trim())
     }
@@ -597,20 +618,6 @@ impl TabGroup {
             _ => false,
         }
     }
-}
-
-const TAG_PATIENT_NAME: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0020);
-const TAG_PATIENT_BIRTH_DATE: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0030);
-const TAG_PATIENT_SEX: dicom_core::Tag = dicom_core::Tag(0x0010, 0x0040);
-
-fn prim_str(obj: &DefaultDicomObject, tag: dicom_core::Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 pub(super) struct ViewerTab {

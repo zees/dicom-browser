@@ -109,6 +109,11 @@ impl DicomBrowserApp {
                         .min(self.instance_tabs.len().saturating_sub(1));
                     self.last_active_in_group.remove(&group.key());
                 }
+                PatientTabAction::ExportGroup(g) => {
+                    if let Some(tag) = groups.get(g).and_then(|group| group.tag.clone()) {
+                        self.open_export_workspace_dialog(Some(tag));
+                    }
+                }
                 PatientTabAction::HideViewer => self.show_viewer = false,
             }
         }

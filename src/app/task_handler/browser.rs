@@ -105,6 +105,9 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].patients.len()
                 );
                 self.try_progress_pending_navigation(bi, ui.ctx());
+                // A `.dwz` restore waits here: its viewer tabs can only be
+                // opened once the extracted archive has been indexed.
+                self.try_finish_bundle_restore(browser_id, ui.ctx());
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -112,6 +115,9 @@ impl DicomBrowserApp {
                     self.status = format!("Error: {e}");
                 }
                 self.browser_tabs[bi].pending_navigation = None;
+                // A `.dwz` waiting on this scan will never get its index, so
+                // drop it rather than leaving the restore pending forever.
+                self.abandon_bundle_restore(browser_id, &msg);
             }
         }
     }

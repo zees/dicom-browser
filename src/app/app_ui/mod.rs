@@ -108,36 +108,6 @@ impl eframe::App for DicomBrowserApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Save Workspace...").clicked() {
-                            self.open_save_workspace_dialog();
-                            ui.close();
-                        }
-                        if ui.button("Load Workspace...").clicked() {
-                            let dir = crate::workspace::workspaces_dir();
-                            let _ = std::fs::create_dir_all(&dir);
-                            if let Some(path) = FileDialog::new()
-                                .add_filter("Workspace", &["json"])
-                                .set_directory(&dir)
-                                .pick_file()
-                            {
-                                self.begin_load_workspace(path);
-                            }
-                            ui.close();
-                        }
-                        ui.menu_button("Recent Workspaces", |ui| {
-                            if self.recent_workspaces.is_empty() {
-                                ui.add_enabled(false, egui::Button::new("(none)"));
-                            } else {
-                                let recents = self.recent_workspaces.clone();
-                                for rw in &recents {
-                                    if ui.button(&rw.name).on_hover_text(&rw.path).clicked() {
-                                        self.begin_load_workspace(rw.path.clone().into());
-                                        ui.close();
-                                    }
-                                }
-                            }
-                        });
-                        ui.separator();
                         if ui.button("Settings...").clicked() {
                             self.settings_dialog
                                 .open_with_settings(&AppSettings::load_or_default());
@@ -149,6 +119,7 @@ impl eframe::App for DicomBrowserApp {
                             ui.close();
                         }
                     });
+                    self.show_workspaces_menu(ui);
                     ui.menu_button("View", |ui| {
                         ui.checkbox(&mut self.show_browser, "Browser");
                         ui.checkbox(&mut self.show_structure_view, "Structure View");
