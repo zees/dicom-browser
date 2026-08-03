@@ -50,11 +50,13 @@ keystore dependency.
    `tls_client_key: Option<String>` (PEM private key; may be omitted when the key is
    in the cert file — combined PEM). `connections.toml` stores only paths, never key
    material, consistent with the `trusted_certs.pem` approach.
-2. **v1 formats: PEM with unencrypted key** (PKCS#8, PKCS#1/RSA, SEC1/EC — exactly
+2. **Formats: PEM with unencrypted key** (PKCS#8, PKCS#1/RSA, SEC1/EC — exactly
    what `rustls_pemfile::private_key` parses). Encrypted keys and PKCS#12 (`.pfx`,
    the form Windows admins usually hand out) are rejected with an error that names the
-   `openssl pkcs12 -in id.pfx -nodes -out id.pem` conversion. PKCS#12 support is a
-   listed follow-up, not v1.
+   `openssl pkcs12 -in id.pfx -nodes -out id.pem` conversion. **PKCS#12 import was
+   subsequently dropped, not deferred** — see [plan 24](plan-24-windows-cert-store.md):
+   Windows clients read their identity from the certificate store instead, and Linux
+   clients enrolled in the same PKI hold PEM already.
 3. **DIMSE only in v1.** The builder change makes DICOMweb/FHIR mTLS nearly free
    (reqwest consumes the same config), but UI + config wiring for those backends is a
    follow-up.
@@ -173,7 +175,11 @@ step 2 via `use_preconfigured_tls`, so no new TLS code is involved.
 - **Incoming C-MOVE store listener** ([cmove.rs](../backend/dimse/cmove.rs)) stays
   plain TCP. TLS there is a *server*-side feature (our own cert + optionally
   verifying the pushing SCP) — separate plan if ever needed.
-- Encrypted private keys, PKCS#12, OS keystores (CNG/keychain via `rustls-cng` etc.).
+- Encrypted private keys.
+- PKCS#12 import — **dropped**, see decision 2 above and
+  [plan 24](plan-24-windows-cert-store.md).
+- OS keystores — moved to [plan 24](plan-24-windows-cert-store.md) (Windows CNG).
+  macOS Keychain is not planned; macOS is not a target platform.
 - The cert-diagnostics probe (`fetch_server_certificate`) keeps `with_no_client_auth`
   — it only needs the server chain, which it collects before any post-handshake abort.
 
