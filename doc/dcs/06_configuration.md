@@ -54,6 +54,10 @@ DICOMWeb connections are stored as entries in the `connections` array in `connec
 | Base URL | `address` | string | — | Base URL of the DICOMWeb server (e.g. `https://pacs.example.org/wado`) |
 | Connection name | `name` | string | — | Optional human-readable label |
 | JWT token | `jwt_token` | string | — | Bearer token for `Authorization: Bearer` header |
+| Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
+| Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |
+
+The same two client-certificate keys are accepted for FHIR connections, and follow the same rules as for DIMSE (see 6.2): paths only, unencrypted PEM keys only. A client certificate is presented only when the server requests one, so configuring it is harmless against servers that do not.
 
 TLS configuration (certificate trust) is managed globally via the in-application certificate trust workflow, which stores trusted PEM certificates in `~/.config/dicom_browser/trusted_certs.pem`.
 

@@ -1,9 +1,19 @@
-# Plan 23 — Mutual TLS (client certificate) for the DIMSE backend
+# Plan 23 — Mutual TLS (client certificate) for DIMSE, DICOMweb and FHIR
 
-Status: **implemented** (✅, 2026-08-03; awaiting manual GUI verification). All
-sections done as written. One change beyond the plan: `EchoState::CertPrompt`
-now boxes its `Connection`, because the two new `DimseConfig` fields pushed the
-enum past clippy's `large_enum_variant` threshold.
+Status: **implemented** (✅, 2026-08-03; awaiting manual GUI verification).
+
+Two deviations from the plan as originally written:
+
+1. `EchoState::CertPrompt` now boxes its `Connection` — the two new
+   `DimseConfig` fields pushed the enum past clippy's `large_enum_variant`
+   threshold.
+2. **DICOMweb and FHIR were pulled in rather than deferred** (see §8 below).
+   The plan listed them as a follow-up on the theory that HTTPS mTLS was a
+   separate concern; it isn't. Client-certificate authentication is a TLS-layer
+   mechanism, identical whether the payload is HTTP or DIMSE PDUs, and an
+   HTTPS server can request a certificate exactly as an SCP can. Leaving the
+   HTTP backends unable to answer a `CertificateRequest` would have been an
+   arbitrary gap.
 
 ## Context — current state
 
@@ -125,6 +135,38 @@ keystore dependency.
 
 - Extend the connection-settings section of the user docs (TLS subsection): what the
   two fields are, accepted formats, the openssl one-liner for `.pfx` conversion.
+- The conformance statement stated outright that mTLS was unsupported, in three
+  places: [08_security.md](../../doc/dcs/08_security.md) §8.1, §8.4.2 *Client
+  certificates* and §8.6. All corrected.
+
+### 8. HTTP backends — DICOMweb and FHIR
+
+Same mechanism, one layer up: reqwest consumes the very `ClientConfig` built in
+step 2 via `use_preconfigured_tls`, so no new TLS code is involved.
+
+- `DicomWebConfig` and `FhirConfig` get the same two path fields, same serde
+  defaults.
+- New `HttpAuth` in [http.rs](../backend/dicomweb/http.rs) bundles the bearer
+  token with the certificate paths, replacing the bare `token: Option<&str>`
+  that was threaded through the FHIR subscription helpers, `MonitoredSub` and
+  `fhir_state`. They travel together — a server demanding one commonly demands
+  the other — and `build_http_client(timeout, &HttpAuth)` needs both.
+- `FhirBackend` stores the `HttpAuth` so the DICOMweb backend it spawns for an
+  endpoint discovered via `ImagingStudy.endpoint` inherits the credentials, as
+  it already did for the token alone.
+- **Redirect safeguard** (no DIMSE analogue): a reqwest `Client` presents its
+  certificate on every connection it opens, including redirect targets. A DIMSE
+  association only ever reaches the host you named. Clients carrying an identity
+  therefore get a custom `redirect::Policy` that stops at a cross-host redirect,
+  so neither the certificate nor the bearer token reaches a host the request did
+  not name. The decision is factored into `redirect_stays_on_host` because
+  reqwest's `Attempt` cannot be constructed outside its crate.
+- A client-certificate load failure is logged at `error!` and the request
+  proceeds without it — `build_http_client` returns a bare `Client`, and a
+  `Result` cascade across its twelve call sites is not worth it for a
+  misconfiguration the settings dialog already flags as you type.
+- The UI fields are unconditional for DICOMweb/FHIR (TLS comes from the URL
+  scheme) rather than gated behind a checkbox like DIMSE's.
 
 ## Out of scope (explicitly)
 
@@ -132,7 +174,6 @@ keystore dependency.
   plain TCP. TLS there is a *server*-side feature (our own cert + optionally
   verifying the pushing SCP) — separate plan if ever needed.
 - Encrypted private keys, PKCS#12, OS keystores (CNG/keychain via `rustls-cng` etc.).
-- DICOMweb/FHIR client certs (plumbing ready after step 2; config+UI follow-up).
 - The cert-diagnostics probe (`fetch_server_certificate`) keeps `with_no_client_auth`
   — it only needs the server chain, which it collects before any post-handshake abort.
 
@@ -148,6 +189,12 @@ keystore dependency.
   `storescp +tls key cert +cf ca --require-peer-cert` with an rcgen-generated CA +
   server + client identity written to a temp dir; assert success with identity
   configured and handshake failure without. `#[ignore = "requires dcmtk storescp on PATH"]`.
-- **Manual (user)**: connection settings round-trip (save, reopen, paths persist);
-  C-ECHO test button against an mTLS-requiring server; error hint text when the cert
-  field is left empty against that same server.
+- **Unit, HTTP side** (in `http.rs`): blank paths/tokens count as absent; an
+  unreadable certificate surfaces as `Some(Err(_))`; `HttpAuth::from(&config)`
+  carries both kinds of credential; and `redirect_stays_on_host` follows
+  same-host redirects (including a differing port or letter case) but refuses a
+  different host, a subdomain, and an empty history.
+- **Manual (user)**: connection settings round-trip (save, reopen, paths persist)
+  for all three connection kinds; C-ECHO test button against an mTLS-requiring
+  server; error hint text when the cert field is left empty against that same
+  server; Echo/Query Capabilities against an mTLS-requiring DICOMweb server.

@@ -164,12 +164,12 @@ impl DicomBrowserApp {
         self.show_viewer = true;
 
         let base = cfg.address.trim_end_matches('/').to_owned();
-        let token = cfg.jwt_token.clone();
+        let auth = crate::backend::dicomweb::http::HttpAuth::from(&cfg);
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let url = format!("{base}/ImagingStudy?identifier=urn:dicom:uid|{study_uid}");
-            let result = crate::backend::fhir::updates::get_fhir_json(&url, token.as_deref())
+            let result = crate::backend::fhir::updates::get_fhir_json(&url, &auth)
                 .and_then(|bundle| extract_imaging_study(&bundle, &study_uid));
             let _ = tx.send(TaskResult::FhirResourceReady { tab_idx, result });
             ctx.request_repaint();

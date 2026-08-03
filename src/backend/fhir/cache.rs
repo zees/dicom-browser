@@ -169,7 +169,9 @@ impl FhirBackend {
         let backend = Arc::new(DicomwebBackend::new(DicomWebConfig {
             name: None,
             address: url.clone(),
-            jwt_token: self.jwt_token.clone(),
+            jwt_token: self.auth.jwt_token.clone(),
+            tls_client_cert: self.auth.client_cert.clone(),
+            tls_client_key: self.auth.client_key.clone(),
             query_on_connect: true,
         }));
         cache.insert(url, Arc::clone(&backend));

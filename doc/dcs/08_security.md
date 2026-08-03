@@ -2,7 +2,7 @@
 
 ## 8.1 Introduction
 
-The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMWeb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). Mutual TLS (client certificate authentication) is supported for DIMSE connections; DICOMWeb connections do not present a client certificate.
+The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMWeb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). Mutual TLS (client certificate authentication) is supported per connection for DIMSE, DICOMWeb and FHIR.
 
 Optional JWT Bearer token authentication can be configured per-connection: for DIMSE via User Identity Negotiation (PS3.7 D.3.3.7), and for DICOMWeb via HTTP `Authorization: Bearer` headers.
 
@@ -82,7 +82,9 @@ The transient C-MOVE SCP does not examine User Identity sub-items in inbound A-A
 - HTTPS (TLS 1.2/1.3 via `rustls`) is supported for all DICOMWeb connections.
 - HTTP Bearer token authentication is supported per-connection. When `jwt_token` is configured, all DICOMWeb requests include an `Authorization: Bearer <token>` header.
 - Certificate trust for HTTPS uses the same combined OS + user-managed PEM bundle as DIMSE-TLS.
-- No client certificates (no mTLS) for DICOMWeb connections; mutual TLS is available for DIMSE connections only.
+- Client certificates (mutual TLS) are supported per connection for DICOMWeb and FHIR. When `tls_client_cert` is configured, the certificate is presented whenever the server sends a TLS CertificateRequest; it is never sent to a server that does not ask for one. The PEM format restrictions listed in 8.4.2 apply equally here.
+- A client configured with a certificate follows redirects only within the host of the request it came from. A cross-host redirect is not followed, so neither the client certificate nor the bearer token is presented to a host the original request did not name.
+- A FHIR connection's credentials — bearer token and client certificate — are reused for the DICOMWeb endpoint discovered through `ImagingStudy.endpoint`, and for FHIR subscription and webhook requests.
 - CORS headers are not required; the browser is a desktop application.
 
 ## 8.7 Other Security Features

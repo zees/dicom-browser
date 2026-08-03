@@ -22,7 +22,8 @@ use super::{
 };
 use crate::config::DicomWebConfig;
 use http::{
-    build_http_client, https_mismatch_hint, is_transient_request_error, reqwest_error_chain,
+    HttpAuth, build_http_client, https_mismatch_hint, is_transient_request_error,
+    reqwest_error_chain,
 };
 use json::{collect_attributes, extract_first_multipart_body, get_tag_str};
 use store_gate::StoreGate;
@@ -71,19 +72,20 @@ pub struct DicomwebBackend {
     client: Client,
     /// Retained so a STOW-RS retry can be issued on a freshly built client —
     /// see [`DicomwebBackend::stow_rs_bytes`].
-    jwt_token: Option<String>,
+    auth: HttpAuth,
     /// Keeps large uploads off the wire while anything else is on it.
     store_gate: StoreGate,
 }
 
 impl DicomwebBackend {
     pub fn new(config: DicomWebConfig) -> Self {
-        let client = build_http_client(Duration::from_secs(30), config.jwt_token.as_deref());
+        let auth = HttpAuth::from(&config);
+        let client = build_http_client(Duration::from_secs(30), &auth);
 
         Self {
             base_url: config.address.trim_end_matches('/').to_owned(),
             client,
-            jwt_token: config.jwt_token,
+            auth,
             store_gate: StoreGate::new(),
         }
     }
@@ -267,7 +269,7 @@ impl DicomwebBackend {
 /// Returns `Ok(description)` or `Err(message)`.
 pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
-    let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
+    let client = build_http_client(Duration::from_secs(10), &HttpAuth::from(config));
 
     // 1. Try OPTIONS on the base URL (DICOMweb capabilities probe).
     if let Ok(resp) = client
@@ -311,7 +313,7 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
 /// or not parseable — the `Allow` header alone is still returned.
 pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult, String> {
     let base = config.address.trim_end_matches('/');
-    let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
+    let client = build_http_client(Duration::from_secs(10), &HttpAuth::from(config));
     let resp = client
         .request(reqwest::Method::OPTIONS, base)
         .header("Accept", "application/dicom+json")
@@ -518,7 +520,7 @@ impl DicomBackend for DicomwebBackend {
                     let backend = DicomwebBackend {
                         base_url: (*base_url).clone(),
                         client,
-                        jwt_token: None,
+                        auth: HttpAuth::default(),
                         store_gate: StoreGate::new(),
                     };
                     backend
@@ -671,7 +673,7 @@ impl DicomwebBackend {
                     if timeouts >= MAX_TIMEOUT_ATTEMPTS {
                         break;
                     }
-                    fresh_client = Some(build_http_client(STOW_TIMEOUT, self.jwt_token.as_deref()));
+                    fresh_client = Some(build_http_client(STOW_TIMEOUT, &self.auth));
                 }
                 Err(StowError::Fatal(detail)) => {
                     error!("STOW-RS failed for {url}: {detail}");

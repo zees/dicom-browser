@@ -4,14 +4,12 @@ use log::debug;
 use serde_json::Value;
 
 use super::{PatientFetchState, SubscriptionInfo};
-use crate::backend::dicomweb::http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
+use crate::backend::dicomweb::http::{
+    HttpAuth, build_http_client, https_mismatch_hint, reqwest_error_chain,
+};
 
 /// Blocking GET of a Patient resource (or absolute reference URL).
-pub fn fetch_patient_blocking(
-    base: &str,
-    token: Option<&str>,
-    reference: &str,
-) -> PatientFetchState {
+pub fn fetch_patient_blocking(base: &str, auth: &HttpAuth, reference: &str) -> PatientFetchState {
     let url = if reference.starts_with("http://") || reference.starts_with("https://") {
         reference.to_owned()
     } else {
@@ -22,7 +20,7 @@ pub fn fetch_patient_blocking(
         )
     };
 
-    let client = build_http_client(Duration::from_secs(10), token);
+    let client = build_http_client(Duration::from_secs(10), auth);
     let resp = match client
         .get(&url)
         .header("Accept", "application/fhir+json")
@@ -51,7 +49,7 @@ pub fn fetch_patient_blocking(
 /// `Location` URL of the created resource on success, or an error message.
 pub fn create_subscription(
     base: &str,
-    token: Option<&str>,
+    auth: &HttpAuth,
     criteria: &str,
     webhook_url: &str,
 ) -> Result<String, String> {
@@ -68,7 +66,7 @@ pub fn create_subscription(
         }
     });
 
-    let client = build_http_client(Duration::from_secs(15), token);
+    let client = build_http_client(Duration::from_secs(15), auth);
     let post_url = format!("{base}/Subscription");
     match client
         .post(&post_url)
@@ -104,8 +102,8 @@ pub fn create_subscription(
 }
 
 /// DELETE a subscription resource by its full URL.
-pub fn delete_subscription(url: &str, token: Option<&str>) -> Result<(), String> {
-    let client = build_http_client(Duration::from_secs(10), token);
+pub fn delete_subscription(url: &str, auth: &HttpAuth) -> Result<(), String> {
+    let client = build_http_client(Duration::from_secs(10), auth);
     client
         .delete(url)
         .send()
@@ -117,8 +115,8 @@ pub fn delete_subscription(url: &str, token: Option<&str>) -> Result<(), String>
 /// resource, set its `status` back to `requested`, and PUT it. The server
 /// re-runs activation and resumes delivery. Best-effort — errors are returned
 /// for logging, not shown to the user.
-pub fn reactivate_subscription(url: &str, token: Option<&str>) -> Result<(), String> {
-    let mut body = get_fhir_json(url, token)?;
+pub fn reactivate_subscription(url: &str, auth: &HttpAuth) -> Result<(), String> {
+    let mut body = get_fhir_json(url, auth)?;
     match body.as_object_mut() {
         Some(obj) => {
             obj.insert("status".to_owned(), Value::String("requested".to_owned()));
@@ -126,7 +124,7 @@ pub fn reactivate_subscription(url: &str, token: Option<&str>) -> Result<(), Str
         None => return Err("subscription resource was not a JSON object".to_owned()),
     }
 
-    let client = build_http_client(Duration::from_secs(15), token);
+    let client = build_http_client(Duration::from_secs(15), auth);
     match client
         .put(url)
         .header("Content-Type", "application/fhir+json")
@@ -146,16 +144,13 @@ pub fn reactivate_subscription(url: &str, token: Option<&str>) -> Result<(), Str
 /// GET all `Subscription` resources from the server and summarize them for the
 /// management table. Returns every subscription the server exposes; the caller
 /// filters to "ours" via [`SubscriptionInfo::is_ours`] unless "Show all" is set.
-pub fn list_subscriptions(
-    base: &str,
-    token: Option<&str>,
-) -> Result<Vec<SubscriptionInfo>, String> {
+pub fn list_subscriptions(base: &str, auth: &HttpAuth) -> Result<Vec<SubscriptionInfo>, String> {
     let base = base.trim_end_matches('/');
     // Ask for a generous page; most servers cap this but it avoids paging for
     // the common case of a handful of subscriptions.
     let url = format!("{base}/Subscription?_count=200");
     debug!("FHIR GET {url}");
-    let bundle = get_fhir_json(&url, token)?;
+    let bundle = get_fhir_json(&url, auth)?;
     let entry_count = bundle
         .get("entry")
         .and_then(Value::as_array)
@@ -232,8 +227,8 @@ fn parse_subscription_bundle(bundle: &Value, base: &str) -> Vec<SubscriptionInfo
 
 /// GET a FHIR resource as JSON, returning a formatted error string on any
 /// transport/HTTP/parse failure. Used for status refresh and capability checks.
-pub fn get_fhir_json(url: &str, token: Option<&str>) -> Result<Value, String> {
-    let client = build_http_client(Duration::from_secs(10), token);
+pub fn get_fhir_json(url: &str, auth: &HttpAuth) -> Result<Value, String> {
+    let client = build_http_client(Duration::from_secs(10), auth);
     let resp = match client.get(url).send() {
         Ok(r) => r,
         Err(e) => {

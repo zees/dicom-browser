@@ -138,9 +138,9 @@ impl FhirNotificationsView {
                 .and_then(|v| v.get(idx))
                 .and_then(|e| e.patient_ref.clone());
             if let Some(reference) = patient_ref
-                && let Some((base, token)) = fhir.server_for_local_id(&lid)
+                && let Some((base, auth)) = fhir.server_for_local_id(&lid)
             {
-                fhir.ensure_patient(&base, token.as_deref(), &reference);
+                fhir.ensure_patient(&base, &auth, &reference);
             }
         }
 

@@ -112,6 +112,7 @@ struct EntryEditBuffer {
     // DIMSE - TLS
     use_tls: bool,
     tls_server_name: String,
+    // Mutual TLS — applies to DIMSE, DICOMweb and FHIR alike.
     tls_client_cert: String,
     tls_client_key: String,
     // DIMSE — expert
@@ -164,10 +165,14 @@ impl EntryEditBuffer {
         buf.query_on_connect = c.query_on_connect();
         if let Connection::DicomWeb(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
+            buf.tls_client_cert = d.tls_client_cert.clone().unwrap_or_default();
+            buf.tls_client_key = d.tls_client_key.clone().unwrap_or_default();
         }
         if let Connection::Fhir(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
             buf.webhook_callback_url = d.webhook_callback_url.clone().unwrap_or_default();
+            buf.tls_client_cert = d.tls_client_cert.clone().unwrap_or_default();
+            buf.tls_client_key = d.tls_client_key.clone().unwrap_or_default();
         }
         if let Connection::Dimse(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
@@ -213,12 +218,16 @@ impl EntryEditBuffer {
                 name,
                 address,
                 jwt_token,
+                tls_client_cert: self.client_cert(),
+                tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
                 name,
                 address,
                 jwt_token,
+                tls_client_cert: self.client_cert(),
+                tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
                 webhook_callback_url: {
                     let u = self.webhook_callback_url.trim().to_owned();
@@ -247,14 +256,8 @@ impl EntryEditBuffer {
                     let s = self.tls_server_name.trim().to_owned();
                     if s.is_empty() { None } else { Some(s) }
                 },
-                tls_client_cert: {
-                    let s = self.tls_client_cert.trim().to_owned();
-                    if s.is_empty() { None } else { Some(s) }
-                },
-                tls_client_key: {
-                    let s = self.tls_client_key.trim().to_owned();
-                    if s.is_empty() { None } else { Some(s) }
-                },
+                tls_client_cert: self.client_cert(),
+                tls_client_key: self.client_key(),
                 calling_ae_title: self.calling_ae_title.trim().to_owned(),
                 connection_timeout_secs: self.connection_timeout_secs.trim().parse().unwrap_or(10),
                 response_timeout_secs: self.response_timeout_secs.trim().parse().unwrap_or(0),
@@ -264,6 +267,16 @@ impl EntryEditBuffer {
                 cstore_chunk_size: self.cstore_chunk_size.trim().parse().unwrap_or(25),
             }),
         }
+    }
+
+    fn client_cert(&self) -> Option<String> {
+        let s = self.tls_client_cert.trim().to_owned();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    fn client_key(&self) -> Option<String> {
+        let s = self.tls_client_key.trim().to_owned();
+        if s.is_empty() { None } else { Some(s) }
     }
 
     fn aet_is_ret_format(&self) -> bool {
@@ -662,6 +675,17 @@ impl ConnectionSettingsDialog {
                         );
                         ui.end_row();
                     }
+
+                    // HTTP-based kinds negotiate TLS from the URL scheme, so the
+                    // client certificate is offered unconditionally — it is only
+                    // ever sent if an https:// server actually asks for one.
+                    // DIMSE puts these rows under its own "Use TLS" checkbox.
+                    if matches!(
+                        self.buffer.kind,
+                        ConnectionKind::DicomWeb | ConnectionKind::Fhir
+                    ) {
+                        self.show_client_cert_rows(ui);
+                    }
                 });
 
             if self.buffer.kind == ConnectionKind::Dimse {
@@ -849,6 +873,8 @@ impl ConnectionSettingsDialog {
                     let t = self.buffer.jwt_token.trim().to_owned();
                     if t.is_empty() { None } else { Some(t) }
                 },
+                tls_client_cert: self.buffer.client_cert(),
+                tls_client_key: self.buffer.client_key(),
                 query_on_connect: self.buffer.query_on_connect,
             };
             self.spawn_capabilities(i, cfg);
@@ -901,9 +927,9 @@ impl ConnectionSettingsDialog {
         changed
     }
 
-    /// Client-certificate (mutual TLS) rows of the DIMSE TLS section. Only the
-    /// paths are stored in `connections.toml`; the files are read when an
-    /// association is established.
+    /// Client-certificate (mutual TLS) rows, shared by DIMSE, DICOMweb and
+    /// FHIR. Only the paths are stored in `connections.toml`; the files are read
+    /// when a connection is opened.
     fn show_client_cert_rows(&mut self, ui: &mut Ui) {
         ui.label("Client certificate\n(optional):");
         ui.horizontal(|ui| {
@@ -913,10 +939,11 @@ impl ConnectionSettingsDialog {
                     .desired_width(190.0),
             )
             .on_hover_text(
-                "Certificate presented to servers that require mutual TLS. The private \
-                 key may be in this same file (combined PEM) or in a separate file. \
-                 Encrypted keys and .pfx/.p12 archives are not supported — convert them \
-                 with openssl first.",
+                "Certificate presented when the server asks for one (mutual TLS). It is \
+                 only ever sent if the server requests it, so configuring one is safe \
+                 for servers that do not. The private key may be in this same file \
+                 (combined PEM) or in a separate file. Encrypted keys and .pfx/.p12 \
+                 archives are not supported — convert them with openssl first.",
             );
             if ui.button("Browse…").clicked()
                 && let Some(path) = rfd::FileDialog::new()

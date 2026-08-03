@@ -26,6 +26,7 @@ use std::time::Duration;
 use log::{debug, error, info};
 use serde_json::Value;
 
+use crate::backend::dicomweb::http::HttpAuth;
 use crate::backend::fhir::updates::{
     PatientFetchState, SubscriptionInfo, UpdateEntry, create_subscription, delete_subscription,
     fetch_patient_blocking, get_fhir_json, list_subscriptions, reactivate_subscription,
@@ -40,12 +41,13 @@ struct WebhookServer {
 }
 
 /// One of *our* subscriptions, wherever it lives. Carries the server it's on
-/// (plus token) so it can be renewed and its patients fetched independently of
-/// the browsing backend. This is the cross-server notification inbox's model.
+/// (plus that server's credentials) so it can be renewed and its patients
+/// fetched independently of the browsing backend. This is the cross-server
+/// notification inbox's model.
 #[derive(Clone)]
 pub struct MonitoredSub {
     pub server_base: String,
-    pub token: Option<String>,
+    pub auth: HttpAuth,
     pub info: SubscriptionInfo,
 }
 
@@ -226,7 +228,7 @@ impl FhirState {
         thread::spawn(move || {
             for cfg in connections {
                 let base = cfg.address.trim_end_matches('/').to_owned();
-                let subs = discover_server(&base, cfg.jwt_token.as_deref(), &client_id, true);
+                let subs = discover_server(&base, &HttpAuth::from(&cfg), &client_id, true);
                 if !subs.is_empty() {
                     let _ = tx.send((base, subs));
                 }
@@ -329,7 +331,7 @@ impl FhirState {
         info!(
             "FHIR subscription create: POST {base}/Subscription criteria={criteria} endpoint={webhook_url}"
         );
-        match create_subscription(&base, cfg.jwt_token.as_deref(), criteria, &webhook_url) {
+        match create_subscription(&base, &HttpAuth::from(cfg), criteria, &webhook_url) {
             Ok(location) => {
                 self.status = format!("Subscribed ({criteria})");
                 info!("FHIR subscription created at {location}");
@@ -349,7 +351,7 @@ impl FhirState {
     pub fn refresh_list(&mut self, cfg: &FhirConfig) {
         let base = cfg.address.trim_end_matches('/').to_owned();
 
-        match list_subscriptions(&base, cfg.jwt_token.as_deref()) {
+        match list_subscriptions(&base, &HttpAuth::from(cfg)) {
             Ok(list) => {
                 let ours: Vec<MonitoredSub> = list
                     .iter()
@@ -357,7 +359,7 @@ impl FhirState {
                     .cloned()
                     .map(|info| MonitoredSub {
                         server_base: base.clone(),
-                        token: cfg.jwt_token.clone(),
+                        auth: HttpAuth::from(cfg),
                         info,
                     })
                     .collect();
@@ -394,7 +396,7 @@ impl FhirState {
 
     /// DELETE a subscription by URL, then refresh the list.
     pub fn delete(&mut self, cfg: &FhirConfig, url: &str) {
-        match delete_subscription(url, cfg.jwt_token.as_deref()) {
+        match delete_subscription(url, &HttpAuth::from(cfg)) {
             Ok(()) => {
                 info!("FHIR subscription cancelled: {url}");
                 self.status = "Subscription deleted.".to_owned();
@@ -410,7 +412,7 @@ impl FhirState {
     /// GET a single subscription and update its status/error in place. This is
     /// the "Check" diagnostic for one row.
     pub fn refresh_status(&mut self, cfg: &FhirConfig, url: &str) {
-        let body = match get_fhir_json(url, cfg.jwt_token.as_deref()) {
+        let body = match get_fhir_json(url, &HttpAuth::from(cfg)) {
             Ok(v) => v,
             Err(e) => {
                 self.status = format!("Status refresh failed: {e}");
@@ -456,7 +458,7 @@ impl FhirState {
     pub fn check_capability(&mut self, cfg: &FhirConfig) {
         let base = cfg.address.trim_end_matches('/');
         let url = format!("{base}/metadata");
-        let body = match get_fhir_json(&url, cfg.jwt_token.as_deref()) {
+        let body = match get_fhir_json(&url, &HttpAuth::from(cfg)) {
             Ok(v) => v,
             Err(e) => {
                 self.status = format!("Capability check failed: {e}");
@@ -510,7 +512,7 @@ impl FhirState {
 
     /// Spawn a one-shot Patient fetch for `reference` from `base` (the server of
     /// the subscription the notification came from), if not already cached.
-    pub fn ensure_patient(&mut self, base: &str, token: Option<&str>, reference: &str) {
+    pub fn ensure_patient(&mut self, base: &str, auth: &HttpAuth, reference: &str) {
         if base.is_empty() || self.patient_cache.contains_key(reference) {
             return;
         }
@@ -518,22 +520,22 @@ impl FhirState {
             .insert(reference.to_owned(), PatientFetchState::Loading);
 
         let base = base.to_owned();
-        let token = token.map(str::to_owned);
+        let auth = auth.clone();
         let tx = self.patient_tx.clone();
         let reference = reference.to_owned();
         thread::spawn(move || {
-            let result = fetch_patient_blocking(&base, token.as_deref(), &reference);
+            let result = fetch_patient_blocking(&base, &auth, &reference);
             let _ = tx.send((reference, result));
         });
     }
 
     /// The server base + token for the subscription with `local_id`, if we
     /// monitor it. Used to fetch a notification's patient from the right server.
-    pub fn server_for_local_id(&self, local_id: &str) -> Option<(String, Option<String>)> {
+    pub fn server_for_local_id(&self, local_id: &str) -> Option<(String, HttpAuth)> {
         self.monitored
             .iter()
             .find(|m| m.local_id().as_deref() == Some(local_id))
-            .map(|m| (m.server_base.clone(), m.token.clone()))
+            .map(|m| (m.server_base.clone(), m.auth.clone()))
     }
 }
 
@@ -558,11 +560,11 @@ fn notification_label(entry: &UpdateEntry) -> String {
 /// Returns empty if the server is unreachable or has none of ours.
 fn discover_server(
     base: &str,
-    token: Option<&str>,
+    auth: &HttpAuth,
     client_id: &str,
     reactivate: bool,
 ) -> Vec<MonitoredSub> {
-    let list = match list_subscriptions(base, token) {
+    let list = match list_subscriptions(base, auth) {
         Ok(l) => l,
         Err(e) => {
             debug!("FHIR discovery: skipping {base} ({e})");
@@ -572,7 +574,7 @@ fn discover_server(
     let mut out = Vec::new();
     for mut info in list.into_iter().filter(|s| s.is_ours(client_id)) {
         if reactivate && matches!(info.status.as_str(), "error" | "off") {
-            match reactivate_subscription(&info.url, token) {
+            match reactivate_subscription(&info.url, auth) {
                 Ok(()) => {
                     info!(
                         "FHIR: reactivated subscription {} (was {})",
@@ -585,7 +587,7 @@ fn discover_server(
         }
         out.push(MonitoredSub {
             server_base: base.to_owned(),
-            token: token.map(str::to_owned),
+            auth: auth.clone(),
             info,
         });
     }
