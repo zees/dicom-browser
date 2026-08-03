@@ -8,6 +8,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
+use super::identity::ClientIdentity;
 use super::store::{cert_fingerprint, load_pinned_fingerprints};
 
 /// Build a rustls ClientConfig whose server-cert verifier first checks
@@ -21,7 +22,10 @@ use super::store::{cert_fingerprint, load_pinned_fingerprints};
 /// alike, without depending on the OS trust store treating user-trusted
 /// non-CA certs as trust anchors (which rustls-platform-verifier on Windows
 /// does not).
-fn build_pinned_client_config() -> Result<ClientConfig, String> {
+///
+/// `identity` turns the connection into mutual TLS: rustls presents the
+/// certificate when the server sends a CertificateRequest.
+fn build_pinned_client_config(identity: Option<ClientIdentity>) -> Result<ClientConfig, String> {
     let provider = Arc::new(default_crypto_provider());
 
     // Inner verifier: system roots only. WebPkiServerVerifier is used as the
@@ -49,25 +53,41 @@ fn build_pinned_client_config() -> Result<ClientConfig, String> {
 
     let verifier = Arc::new(PinnedThenWebPkiVerifier { pinned, inner });
 
-    let config = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("rustls protocol versions: {e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+
+    let config = match identity {
+        Some(id) => {
+            debug!(
+                "[TLS] presenting client certificate ({} cert(s) in chain)",
+                id.cert_chain.len()
+            );
+            builder
+                .with_client_auth_cert(id.cert_chain, id.key)
+                .map_err(|e| format!("Use client certificate: {e}"))?
+        }
+        None => builder.with_no_client_auth(),
+    };
 
     Ok(config)
 }
 
 /// Owned `ClientConfig` variant for callers that need to consume the config
 /// (e.g. reqwest's `tls_backend_preconfigured`).
-pub fn build_rustls_client_config_owned() -> Result<ClientConfig, String> {
-    build_pinned_client_config()
+pub fn build_rustls_client_config_owned(
+    identity: Option<ClientIdentity>,
+) -> Result<ClientConfig, String> {
+    build_pinned_client_config(identity)
 }
 
 /// `Arc<ClientConfig>` variant used by DIMSE associations.
-pub fn build_rustls_client_config() -> Result<Arc<ClientConfig>, String> {
-    Ok(Arc::new(build_pinned_client_config()?))
+pub fn build_rustls_client_config(
+    identity: Option<ClientIdentity>,
+) -> Result<Arc<ClientConfig>, String> {
+    Ok(Arc::new(build_pinned_client_config(identity)?))
 }
 
 fn default_crypto_provider() -> CryptoProvider {

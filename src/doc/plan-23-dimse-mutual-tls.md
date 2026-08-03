@@ -1,5 +1,10 @@
 # Plan 23 — Mutual TLS (client certificate) for the DIMSE backend
 
+Status: **implemented** (✅, 2026-08-03; awaiting manual GUI verification). All
+sections done as written. One change beyond the plan: `EchoState::CertPrompt`
+now boxes its `Connection`, because the two new `DimseConfig` fields pushed the
+enum past clippy's `large_enum_variant` threshold.
+
 ## Context — current state
 
 Outgoing DIMSE-over-TLS works, but the client never presents an identity:

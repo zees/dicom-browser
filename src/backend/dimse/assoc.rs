@@ -180,7 +180,19 @@ pub(super) fn establish_dimse_assoc(
         debug!(
             "{operation}: establishing TLS association to {connect_address} (server_name={server_name})"
         );
-        let tls_config = tls::build_rustls_client_config().map_err(|e| {
+        // A bad certificate path or unparsable key will not fix itself on a
+        // retry, so identity failures are always permanent.
+        let identity = match dimse_client_identity(config) {
+            Ok(id) => id,
+            Err(e) => {
+                error!("{operation}: load client certificate failed: {e}");
+                return Err(permanent(BackendError(format!(
+                    "{operation}: client certificate: {e}"
+                ))));
+            }
+        };
+        let has_identity = identity.is_some();
+        let tls_config = tls::build_rustls_client_config(identity).map_err(|e| {
             error!("{operation}: build TLS config failed: {e}");
             permanent(BackendError(format!("{operation}: build TLS config: {e}")))
         })?;
@@ -189,12 +201,13 @@ pub(super) fn establish_dimse_assoc(
             .server_name(&server_name)
             .establish_with_tls(&connect_address)
             .map_err(|e| {
+                let hint = dimse_client_cert_hint(&e.to_string(), has_identity);
                 error!(
-                    "{operation}: TLS association to {connect_address} (server_name={server_name}) failed: {e}"
+                    "{operation}: TLS association to {connect_address} (server_name={server_name}) failed: {e}{hint}"
                 );
                 EstablishError {
                     class: classify_establish_error(&e),
-                    error: BackendError(format!("{operation} association failed: {e}")),
+                    error: BackendError(format!("{operation} association failed: {e}{hint}")),
                 }
             })?;
         debug!("{operation}: TLS association established to {connect_address}");
@@ -211,6 +224,40 @@ pub(super) fn establish_dimse_assoc(
         })?;
         debug!("{operation}: plain association established to {connect_address}");
         Ok(DimseClientAssociation::Plain(assoc))
+    }
+}
+
+/// Load the configured mutual-TLS client identity, if any. `Ok(None)` means no
+/// client certificate is configured — the server may still be happy with a
+/// server-authenticated-only handshake.
+fn dimse_client_identity(config: &DimseConfig) -> Result<Option<tls::ClientIdentity>, String> {
+    let Some(cert) = config
+        .tls_client_cert
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let key = config
+        .tls_client_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    tls::load_client_identity(cert, key).map(Some)
+}
+
+/// Returns a hint when a TLS handshake fails in a way that suggests a client
+/// certificate problem. The same alerts mean different things depending on
+/// whether we sent one: missing certificate, or one the server would not accept.
+pub(super) fn dimse_client_cert_hint(error: &str, has_identity: bool) -> &'static str {
+    if !tls::looks_like_client_cert_required(error) {
+        return "";
+    }
+    if has_identity {
+        " — the server rejected the client certificate (check that it is trusted by the server's CA and not expired)"
+    } else {
+        " — server may require a client certificate (mutual TLS); configure one in connection settings"
     }
 }
 
@@ -290,6 +337,56 @@ mod tests {
             ),
         };
         assert_eq!(classify_rejection(&rj), EstablishClass::Permanent);
+    }
+
+    #[test]
+    fn missing_client_cert_is_hinted_at() {
+        // rustls renders the peer's fatal alert like this; TLS 1.3 servers send
+        // CertificateRequired, TLS 1.2 servers HandshakeFailure.
+        for alert in [
+            "received fatal alert: CertificateRequired",
+            "received fatal alert: HandshakeFailure",
+            "received fatal alert: BadCertificate",
+        ] {
+            assert!(
+                dimse_client_cert_hint(alert, false).contains("may require a client certificate"),
+                "no hint for {alert}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_client_cert_changes_the_hint() {
+        let hint = dimse_client_cert_hint("received fatal alert: CertificateRequired", true);
+        assert!(hint.contains("rejected the client certificate"), "{hint}");
+    }
+
+    #[test]
+    fn unrelated_tls_errors_get_no_client_cert_hint() {
+        for error in [
+            "invalid peer certificate: UnknownIssuer",
+            "connection refused",
+        ] {
+            assert!(dimse_client_cert_hint(error, false).is_empty(), "{error}");
+            assert!(dimse_client_cert_hint(error, true).is_empty(), "{error}");
+        }
+    }
+
+    #[test]
+    fn client_identity_is_only_loaded_when_configured() {
+        let mut config = DimseConfig::new("AET@host:104");
+        assert!(dimse_client_identity(&config).expect("no cert").is_none());
+
+        // The UI writes an empty string rather than dropping the field.
+        config.tls_client_cert = Some("   ".to_owned());
+        assert!(
+            dimse_client_identity(&config)
+                .expect("blank cert")
+                .is_none()
+        );
+
+        config.tls_client_cert = Some("/nonexistent/client.pem".to_owned());
+        assert!(dimse_client_identity(&config).is_err());
     }
 
     #[test]

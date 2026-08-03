@@ -20,6 +20,23 @@ pub fn looks_like_certificate_error(message: &str) -> bool {
         || m.contains("cert")
 }
 
+/// True when a TLS failure looks like the peer demanding a client certificate.
+/// rustls surfaces the server's fatal alert as `AlertReceived(...)`: TLS 1.3
+/// servers send `certificate_required`, TLS 1.2 servers typically
+/// `handshake_failure` or `bad_certificate` once the empty Certificate message
+/// arrives.
+pub fn looks_like_client_cert_required(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("certificate required")
+        || m.contains("certificaterequired")
+        || m.contains("handshake failure")
+        || m.contains("handshakefailure")
+        || m.contains("bad certificate")
+        || m.contains("badcertificate")
+        || m.contains("access denied")
+        || m.contains("accessdenied")
+}
+
 pub fn looks_like_tls_handshake_error(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     m.contains("tls")

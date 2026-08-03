@@ -235,7 +235,9 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
 | **Retrieve method** | DIMSE | *C-GET (default)* or *C-MOVE*. C-MOVE reveals **Local Move AET** and an optional **Local Move port** for the local receiver. |
 | **Retrieve mode** | DIMSE | *Series C-GET (default)* or *Parallel instance C-GET* |
-| **DIMSE over TLS** | DIMSE | Enables TLS; reveals an optional **TLS server name** for certificate validation |
+| **DIMSE over TLS** | DIMSE | Enables TLS; reveals an optional **TLS server name** for certificate validation and the client-certificate fields below |
+| **Client certificate (optional)** | DIMSE | Path to a PEM certificate chain (leaf first) presented to servers that require mutual TLS, with a **Browse…** picker and **✖** to clear. The subject and expiry date of the selected certificate are shown beneath the field, or an error if it cannot be read. |
+| **Client key (optional)** | DIMSE | Path to the PEM private key. Leave empty when the key is in the certificate file (combined PEM). Encrypted keys and `.pfx`/`.p12` archives are not supported — convert them with `openssl` first. |
 | **Expert settings** | DIMSE | Collapsible: calling AE title, connect/response timeouts, max PDU length, transfer PDU length, max associations |
 
 **Per-connection actions:** **🔔 Echo** (test connectivity — C-ECHO for DIMSE, capability/metadata fetch for DICOMweb/FHIR, path check for filesystem; result shown as ✓ / ✗ / ⚠), **✏ Edit**, **🗑 Delete**.

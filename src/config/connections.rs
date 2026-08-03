@@ -179,6 +179,14 @@ pub struct DimseConfig {
     pub use_tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
+    /// Path to a PEM client certificate chain (leaf first) presented for
+    /// mutual TLS. Only the path is stored — never key material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<String>,
+    /// Path to the PEM private key for `tls_client_cert`. `None` means the key
+    /// is in the certificate file (combined PEM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<String>,
 
     // --- Behaviour ---
     /// Query the archive immediately after connecting. When `false`, connecting
@@ -238,6 +246,8 @@ impl Default for DimseConfig {
             jwt_token: None,
             use_tls: false,
             tls_server_name: None,
+            tls_client_cert: None,
+            tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
@@ -505,5 +515,30 @@ mod tests {
         let mut dimse = DimseConfig::new("A@h:1");
         dimse.use_tls = true;
         assert_eq!(Connection::Dimse(dimse).tls_enabled(), Some(true));
+    }
+
+    #[test]
+    fn client_cert_paths_round_trip() {
+        let mut dimse = DimseConfig::new("A@h:1");
+        dimse.use_tls = true;
+        dimse.tls_client_cert = Some("/etc/pki/client.pem".to_owned());
+        dimse.tls_client_key = Some("/etc/pki/client-key.pem".to_owned());
+
+        let text = toml::to_string_pretty(&dimse).unwrap();
+        let parsed: DimseConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, dimse);
+    }
+
+    #[test]
+    fn config_without_client_cert_keys_still_loads() {
+        // Files written before mutual TLS existed must keep working, and a
+        // connection with no client certificate must not write the keys.
+        let dimse = DimseConfig::new("A@h:1");
+        let text = toml::to_string_pretty(&dimse).unwrap();
+        assert!(!text.contains("tls_client_cert"), "{text}");
+
+        let parsed: DimseConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.tls_client_cert, None);
+        assert_eq!(parsed.tls_client_key, None);
     }
 }

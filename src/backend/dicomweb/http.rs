@@ -17,7 +17,7 @@ pub(crate) fn build_http_client(timeout: Duration, jwt_token: Option<&str>) -> C
     // Use a rustls ClientConfig that pins user-trusted certificates by
     // SHA-256 fingerprint and falls back to the system root store for
     // everything else. See `tls::build_rustls_client_config_owned`.
-    match tls::build_rustls_client_config_owned() {
+    match tls::build_rustls_client_config_owned(None) {
         Ok(tls_config) => {
             builder = builder.use_preconfigured_tls(tls_config);
         }

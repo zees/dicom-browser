@@ -18,7 +18,7 @@ enum EchoState {
     Ok(String),
     Err(String),
     CertPrompt {
-        connection: Connection,
+        connection: Box<Connection>,
         error: String,
         diagnostics: Box<crate::backend::tls::CertDiagnostics>,
     },
@@ -112,6 +112,8 @@ struct EntryEditBuffer {
     // DIMSE - TLS
     use_tls: bool,
     tls_server_name: String,
+    tls_client_cert: String,
+    tls_client_key: String,
     // DIMSE — expert
     calling_ae_title: String,
     connection_timeout_secs: String,
@@ -138,6 +140,8 @@ impl Default for EntryEditBuffer {
             move_port: String::new(),
             use_tls: defaults.use_tls,
             tls_server_name: defaults.tls_server_name.unwrap_or_default(),
+            tls_client_cert: defaults.tls_client_cert.unwrap_or_default(),
+            tls_client_key: defaults.tls_client_key.unwrap_or_default(),
             calling_ae_title: defaults.calling_ae_title,
             connection_timeout_secs: defaults.connection_timeout_secs.to_string(),
             response_timeout_secs: defaults.response_timeout_secs.to_string(),
@@ -173,6 +177,8 @@ impl EntryEditBuffer {
             buf.move_port = d.move_port.map(|p| p.to_string()).unwrap_or_default();
             buf.use_tls = d.use_tls;
             buf.tls_server_name = d.tls_server_name.clone().unwrap_or_default();
+            buf.tls_client_cert = d.tls_client_cert.clone().unwrap_or_default();
+            buf.tls_client_key = d.tls_client_key.clone().unwrap_or_default();
             buf.calling_ae_title = d.calling_ae_title.clone();
             buf.connection_timeout_secs = d.connection_timeout_secs.to_string();
             buf.response_timeout_secs = d.response_timeout_secs.to_string();
@@ -241,6 +247,14 @@ impl EntryEditBuffer {
                     let s = self.tls_server_name.trim().to_owned();
                     if s.is_empty() { None } else { Some(s) }
                 },
+                tls_client_cert: {
+                    let s = self.tls_client_cert.trim().to_owned();
+                    if s.is_empty() { None } else { Some(s) }
+                },
+                tls_client_key: {
+                    let s = self.tls_client_key.trim().to_owned();
+                    if s.is_empty() { None } else { Some(s) }
+                },
                 calling_ae_title: self.calling_ae_title.trim().to_owned(),
                 connection_timeout_secs: self.connection_timeout_secs.trim().parse().unwrap_or(10),
                 response_timeout_secs: self.response_timeout_secs.trim().parse().unwrap_or(0),
@@ -296,6 +310,10 @@ pub struct ConnectionSettingsDialog {
     echo_states: HashMap<usize, EchoState>,
     cert_prompt: Option<PendingCertDecision>,
     tls_message: Option<String>,
+    /// Leaf-certificate summary for the client-certificate path in the edit
+    /// buffer, keyed by that path. Immediate mode redraws every frame, so the
+    /// file must not be re-read each time.
+    client_cert_info: Option<(String, Result<crate::backend::tls::CertInfo, String>)>,
     echo_tx: mpsc::Sender<(usize, EchoState)>,
     echo_rx: mpsc::Receiver<(usize, EchoState)>,
     capabilities_states: HashMap<usize, CapabilitiesState>,
@@ -316,6 +334,7 @@ impl Default for ConnectionSettingsDialog {
             echo_states: HashMap::new(),
             cert_prompt: None,
             tls_message: None,
+            client_cert_info: None,
             echo_tx,
             echo_rx,
             capabilities_states: HashMap::new(),
@@ -344,7 +363,7 @@ impl ConnectionSettingsDialog {
                     self.echo_states.insert(idx, EchoState::Err(error.clone()));
                     self.cert_prompt = Some(PendingCertDecision {
                         idx,
-                        connection,
+                        connection: *connection,
                         error,
                         diagnostics: *diagnostics,
                     });
@@ -734,6 +753,8 @@ impl ConnectionSettingsDialog {
                                     .hint_text("Hostname for certificate validation"),
                             );
                             ui.end_row();
+
+                            self.show_client_cert_rows(ui);
                         }
                     });
 
@@ -880,6 +901,90 @@ impl ConnectionSettingsDialog {
         changed
     }
 
+    /// Client-certificate (mutual TLS) rows of the DIMSE TLS section. Only the
+    /// paths are stored in `connections.toml`; the files are read when an
+    /// association is established.
+    fn show_client_cert_rows(&mut self, ui: &mut Ui) {
+        ui.label("Client certificate\n(optional):");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.buffer.tls_client_cert)
+                    .hint_text("PEM chain, leaf first")
+                    .desired_width(190.0),
+            )
+            .on_hover_text(
+                "Certificate presented to servers that require mutual TLS. The private \
+                 key may be in this same file (combined PEM) or in a separate file. \
+                 Encrypted keys and .pfx/.p12 archives are not supported — convert them \
+                 with openssl first.",
+            );
+            if ui.button("Browse…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Certificates", &["pem", "crt", "cer"])
+                    .pick_file()
+            {
+                self.buffer.tls_client_cert = path.display().to_string();
+            }
+            if !self.buffer.tls_client_cert.trim().is_empty() && ui.button("✖").clicked() {
+                self.buffer.tls_client_cert.clear();
+                self.buffer.tls_client_key.clear();
+            }
+        });
+        ui.end_row();
+
+        if self.buffer.tls_client_cert.trim().is_empty() {
+            self.client_cert_info = None;
+            return;
+        }
+
+        ui.label("Client key\n(optional):");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.buffer.tls_client_key)
+                    .hint_text("Same file as certificate")
+                    .desired_width(190.0),
+            )
+            .on_hover_text("Leave empty when the private key is in the certificate file above.");
+            if ui.button("Browse…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Keys", &["pem", "key"])
+                    .pick_file()
+            {
+                self.buffer.tls_client_key = path.display().to_string();
+            }
+        });
+        ui.end_row();
+
+        let path = self.buffer.tls_client_cert.trim().to_owned();
+        if self.client_cert_info.as_ref().map(|(p, _)| p) != Some(&path) {
+            let info = crate::backend::tls::describe_client_identity(&path);
+            self.client_cert_info = Some((path, info));
+        }
+        if let Some((_, result)) = &self.client_cert_info {
+            ui.label("");
+            match result {
+                Ok(info) => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}\nexpires {}",
+                            info.subject, info.not_after
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+                Err(e) => {
+                    ui.label(
+                        egui::RichText::new(format!("⚠ {e}"))
+                            .color(egui::Color32::RED)
+                            .small(),
+                    );
+                }
+            }
+            ui.end_row();
+        }
+    }
+
     fn spawn_echo(&mut self, idx: usize, conn: Connection) {
         self.echo_states.insert(idx, EchoState::Running);
         let tx = self.echo_tx.clone();
@@ -892,7 +997,7 @@ impl ConnectionSettingsDialog {
                         crate::backend::tls::diagnose_connection_certificate(&conn, &msg)
                     {
                         EchoState::CertPrompt {
-                            connection: conn.clone(),
+                            connection: Box::new(conn.clone()),
                             error: msg,
                             diagnostics: Box::new(diagnostics),
                         }
