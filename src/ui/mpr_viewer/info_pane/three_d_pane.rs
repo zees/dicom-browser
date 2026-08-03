@@ -3,6 +3,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::super::MprViewer;
 use super::super::bev as bev_mod;
 use super::super::geometry::{add3, scale3};
+use super::super::orientation_figure::{self, ViewBasis};
 use super::super::three_d;
 use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
@@ -256,6 +257,17 @@ pub(super) fn render_three_d(
     // same colour and clipped just short of the labels.
     draw_three_d_orientation_labels(&painter, rect, viewer.three_d_state.target, camera_pos);
 
+    // ── Patient orientation figure ──────────────────────────────────────────
+    // Bottom-right corner, orbiting with the camera. The 3D scene is true
+    // patient LPS (plan-13), so no IOP is involved here.
+    if viewer.orientation_marker.shows_figure()
+        && rect.width() >= orientation_figure::MIN_VIEWPORT_SIDE
+        && rect.height() >= orientation_figure::MIN_VIEWPORT_SIDE
+    {
+        let basis = ViewBasis::for_camera(viewer.three_d_state.target, camera_pos);
+        orientation_figure::draw(&painter, orientation_figure::badge_rect(rect), &basis);
+    }
+
     // ── RT Plan beam geometry overlay ────────────────────────────────────────
     if (viewer.show_treatment_beams || viewer.show_setup_beams)
         && let Some(plan) = viewer.rt_plan.as_ref()
@@ -311,31 +323,10 @@ pub(in crate::ui::mpr_viewer) fn draw_three_d_orientation_labels(
     target: [f32; 3],
     camera_pos: [f32; 3],
 ) {
-    // Camera basis (right=s, up=u, forward=f) — matches `build_view_proj`'s
-    // RH look-at construction, with world-up locked to +Z (patient superior).
-    let f = {
-        let v = [
-            target[0] - camera_pos[0],
-            target[1] - camera_pos[1],
-            target[2] - camera_pos[2],
-        ];
-        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-        [v[0] / len, v[1] / len, v[2] / len]
-    };
-    let up_world = [0.0_f32, 0.0, 1.0];
-    let cross = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let normalize = |v: [f32; 3]| -> [f32; 3] {
-        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-        [v[0] / len, v[1] / len, v[2] / len]
-    };
-    let s = normalize(cross(f, up_world)); // screen-right axis (world LPS)
-    let u = cross(s, f); // screen-up axis (already unit)
+    // Camera basis (screen-right = s, screen-up = u) — the same
+    // `build_view_proj` RH look-at construction the orientation figure uses,
+    // so the letters and the figure can never disagree.
+    let ViewBasis { s, u } = ViewBasis::for_camera(target, camera_pos);
     let dot3_local = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
     // DICOM LPS: +X = patient Left, +Y = Posterior, +Z = Superior.

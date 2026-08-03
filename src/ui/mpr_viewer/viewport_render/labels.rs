@@ -1,6 +1,6 @@
 use egui::{Color32, Painter, Pos2, Rect, RichText, Stroke, Vec2};
 
-use super::super::geometry;
+use super::super::orientation_figure::ViewBasis;
 use super::super::types::{MaximizedQuadrant, Plane};
 
 // ---------------------------------------------------------------------------
@@ -32,25 +32,20 @@ fn anatomical_label_for_direction(dir: [f32; 3]) -> &'static str {
 /// Returns the anatomical labels for the four edges of an MPR viewport,
 /// derived from the patient orientation in the DICOM dataset (IOP). Order is
 /// `[top, bottom, left, right]`. Accounts for the v-flip applied to coronal
-/// and sagittal viewports so patient superior is always at screen-top.
-pub(super) fn orientation_labels_for_plane(plane: Plane, iop: [f32; 6]) -> [&'static str; 4] {
-    let col_dir = [iop[0], iop[1], iop[2]];
-    let row_dir = [iop[3], iop[4], iop[5]];
-    let slice_normal = geometry::cross3(col_dir, row_dir);
-
-    let (right_dir, down_dir) = match plane {
-        Plane::Axial => (col_dir, row_dir),
-        Plane::Coronal => (
-            col_dir,
-            [-slice_normal[0], -slice_normal[1], -slice_normal[2]],
-        ),
-        Plane::Sagittal => (
-            row_dir,
-            [-slice_normal[0], -slice_normal[1], -slice_normal[2]],
-        ),
-    };
+/// and sagittal viewports (folded into [`ViewBasis::for_plane`]).
+///
+/// The letters and the orientation figure read the *same* basis, so the two
+/// cannot drift apart — an orientation bug moves both together instead of
+/// letting one silently contradict the other.
+pub(in crate::ui::mpr_viewer) fn orientation_labels_for_plane(
+    plane: Plane,
+    iop: [f32; 6],
+) -> [&'static str; 4] {
+    let basis = ViewBasis::for_plane(plane, iop);
+    let up_dir = basis.u;
+    let right_dir = basis.s;
+    let down_dir = [-up_dir[0], -up_dir[1], -up_dir[2]];
     let left_dir = [-right_dir[0], -right_dir[1], -right_dir[2]];
-    let up_dir = [-down_dir[0], -down_dir[1], -down_dir[2]];
 
     [
         anatomical_label_for_direction(up_dir),

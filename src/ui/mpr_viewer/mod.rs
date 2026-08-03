@@ -2,13 +2,16 @@ use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions
 
 use std::sync::{Arc, mpsc};
 
-use crate::config::{ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
+use crate::config::{
+    ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
+};
 use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
 
 mod bev;
 mod dvh;
 mod geometry;
 mod info_pane;
+mod orientation_figure;
 mod slice_extraction;
 mod structure_cache;
 mod structure_masks;
@@ -255,6 +258,11 @@ pub struct MprViewer {
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
 
+    /// Whether the corner patient-orientation figure is drawn in the viewports
+    /// and the 3D pane. Controlled via File→Settings; the anatomical edge
+    /// letters are drawn regardless.
+    pub orientation_marker: OrientationMarker,
+
     /// How RT structure contours are drawn. Controlled via File→Settings.
     /// DVH always uses the smoothed mesh regardless of this setting.
     pub contour_display: ContourDisplay,
@@ -393,6 +401,7 @@ impl MprViewer {
             selected_base: 0,
             native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
+            orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default()
                 .show_contour_vertices,

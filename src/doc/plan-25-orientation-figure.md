@@ -1,6 +1,6 @@
 # Plan 25 — Patient orientation figure in the MPR viewports
 
-Status: **proposed** (2026-08-03). Feasibility assessed, not implemented.
+Status: **implemented** (2026-08-03; awaiting manual GUI verification).
 
 Visual proposals + a working prototype of the proposed renderer (the geometry and
 projection below, in JS on a canvas):
@@ -230,3 +230,49 @@ machine-independent). Manual GUI checklist, per `.claude/skills/verify`:
    the letters remain.
 6. Settings → *Letters only* → the badge disappears everywhere and the choice survives
    a restart.
+
+---
+
+## As built
+
+Implemented on the `fix-tls-client` branch. Deviations from the plan above, and why:
+
+- **The workspace persists the marker.** The plan said an app-wide preference needs
+  nothing in `WorkspaceState`, but `MprState` already carries exactly this family of
+  display toggles (`image_interpolation`, `contour_display`, `iso_smoothing`, …), so
+  `orientation_marker` joined them (`#[serde(default)]`; older workspaces load
+  unchanged and come back with the figure on). Leaving it out would have made it the
+  only display setting a saved workspace forgot.
+- **The fan apex is the mean of the hull vertices, not the bounding-box centre.** The
+  bbox centre of a convex polygon can fall *outside* it (a thin diagonal limb does
+  exactly that), which folds the triangle fan over itself. The vertex mean is always
+  interior.
+- **The landmark constants are the geometry.** `HAND_LEFT` / `HAND_RIGHT` / `NOSE_TIP`
+  build the tinted parts directly instead of being restated next to a mirrored copy, so
+  a test asserting on a landmark asserts on the pixels that get drawn. The superior /
+  inferior extremes are read back out of the built figure by the tests rather than
+  written down twice.
+- **The handedness test split in three.** One exact assertion that the *basis* maps the
+  LPS unit axes onto the edges carrying their letters; one that the figure's landmark
+  pairs are dominated by the anatomical axis they stand for; one that joins them with a
+  tolerance. The landmark pairs are anatomical points, not pure axes — the nose sits
+  slightly above the head centre and the soles slightly to one side of the crown — so
+  the out-of-plane case bounds the residual (< 0.3 × axis length) instead of asserting
+  zero. Coverage is HFS / FFS / HFP / FFP / left-lateral decubitus × 3 planes.
+- **The MLC pane got a badge too** (added on request, after the three planned
+  phases). Its basis is `ViewBasis::for_beam(right_beam, up_beam)` — the
+  *pre-collimation* beam-frame axes from `bev::compute_bev_projection`, which is what
+  the beam-plane anatomy behind it is sampled with, so the figure is in register with
+  that image and the collimator rotation applies to the aperture alone. Those axes are
+  built exactly like `for_camera`'s (forward = beam direction), so the viewer sits at
+  the source; a gantry-0 / couch-0 beam consequently reproduces the coronal viewport's
+  picture, which is what the new test pins. Note the beam frame assumes HFS
+  (`beam_direction`'s doc comment) — but since the figure and the anatomy share the
+  frame, the badge still describes what is on screen even where that assumption does
+  not hold.
+- **`structure_preview.rs` was left alone.** It shares
+  `draw_three_d_orientation_labels`, so it would have been a two-line addition, but it
+  is a small single-ROI popup and the plan scoped phase 2 to the 3D pane.
+- **Only the recommended style shipped.** The three alternatives (depth-shaded,
+  hidden-line, silhouette) exist in the proposal artifact, not in the binary — the
+  setting is `Figure` / `LettersOnly`, not a style picker.

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::super::MprViewer;
+use super::super::orientation_figure::{self, ViewBasis};
 use super::super::structure_cache;
 use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
@@ -249,6 +250,20 @@ pub(super) fn render_mlc_view(
         crate::ui::mlc_view::LeafStyle::Gradient,
         0.0, // outline_leaf_len: unused by the gradient style
     );
+
+    // ── Patient orientation figure (bottom-right) ────────────────────────────
+    // Uses the pre-collimation beam-frame axes — the same ones the beam-plane
+    // anatomy behind it is sampled with — so the mannequin shows the patient
+    // as the source sees them, in register with the image. The aperture is the
+    // only thing rotated by the collimator angle, and the figure is not part
+    // of it.
+    if viewer.orientation_marker.shows_figure()
+        && rect.width() >= orientation_figure::MIN_VIEWPORT_SIDE
+        && rect.height() >= orientation_figure::MIN_VIEWPORT_SIDE
+    {
+        let basis = ViewBasis::for_beam(right_beam, up_beam);
+        orientation_figure::draw(&painter, orientation_figure::badge_rect(rect), &basis);
+    }
 
     // ── Info overlay (top-left) ───────────────────────────────────────────────
     let mut overlay = format!(

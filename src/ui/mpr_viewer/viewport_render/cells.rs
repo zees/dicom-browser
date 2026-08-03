@@ -2,6 +2,7 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Te
 
 use super::super::MprViewer;
 use super::super::geometry;
+use super::super::orientation_figure::{self, ViewBasis};
 use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
 use super::super::structure_cache::{OverlayHover, draw_structure_overlays};
 use super::super::types::{
@@ -196,6 +197,31 @@ pub(super) fn draw_viewport_labels(
             orient_color,
         );
     }
+}
+
+/// Patient orientation figure — a small mannequin in the viewport's
+/// bottom-right corner, seen from the same direction the viewport looks from.
+///
+/// Drawn only when the IOP is known: without it the orientation is a guess,
+/// and a figure is read pre-attentively and trusted, so guessing would be
+/// worse than drawing nothing. Same reason the edge letters are conditional.
+pub(super) fn draw_orientation_figure(
+    painter: &egui::Painter,
+    rect: Rect,
+    viewer: &MprViewer,
+    plane: Plane,
+) {
+    if !viewer.orientation_marker.shows_figure() {
+        return;
+    }
+    let Some(iop) = viewer.iop() else { return };
+    if rect.width() < orientation_figure::MIN_VIEWPORT_SIDE
+        || rect.height() < orientation_figure::MIN_VIEWPORT_SIDE
+    {
+        return;
+    }
+    let basis = ViewBasis::for_plane(plane, iop);
+    orientation_figure::draw(painter, orientation_figure::badge_rect(rect), &basis);
 }
 
 /// Viewport border stroke.

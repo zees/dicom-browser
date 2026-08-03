@@ -8,7 +8,7 @@ use crate::model::frame_to_color_image;
 
 mod cells;
 mod input;
-mod labels;
+pub(in crate::ui::mpr_viewer) mod labels;
 
 // ---------------------------------------------------------------------------
 // Building-phase placeholder layout
@@ -243,6 +243,9 @@ pub(super) fn render_viewport_cells(
 
         // Viewport label + patient-orientation labels (R/L/A/P/S/I).
         cells::draw_viewport_labels(&painter, rect, LABELS[vp_idx], viewer.iop(), plane);
+
+        // Patient orientation figure (bottom-right corner badge).
+        cells::draw_orientation_figure(&painter, rect, viewer, plane);
 
         // Border.
         cells::draw_viewport_border(&painter, rect);
