@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::{
     CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
-    LogLevel, TabBarPosition,
+    LogLevel, OrientationMarker, TabBarPosition,
 };
 use super::settings_path;
 
@@ -16,6 +16,11 @@ pub struct AppSettings {
     pub log_level: LogLevel,
     #[serde(default)]
     pub image_interpolation: ImageInterpolation,
+    /// Whether the MPR viewports and the 3D pane draw the patient-orientation
+    /// figure alongside the anatomical edge letters. The letters are always
+    /// drawn; this only controls the mannequin badge.
+    #[serde(default)]
+    pub orientation_marker: OrientationMarker,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -199,6 +204,7 @@ impl Default for AppSettings {
         Self {
             log_level: LogLevel::default(),
             image_interpolation: ImageInterpolation::default(),
+            orientation_marker: OrientationMarker::default(),
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),

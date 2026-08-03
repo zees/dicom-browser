@@ -6,7 +6,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
     AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation,
-    IsoSurfaceSmoothing, LogLevel, TabBarPosition, TextColors, VrColorRule,
+    IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition, TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -88,6 +88,7 @@ pub struct SettingsDialog {
     active_tab: Tab,
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
+    orientation_marker: OrientationMarker,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -97,6 +98,7 @@ pub struct SettingsDialog {
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
+    orientation_marker_changed: bool,
     contour_display_changed: bool,
     show_contour_vertices_changed: bool,
     contour_capture_changed: bool,
@@ -135,6 +137,7 @@ impl Default for SettingsDialog {
             active_tab: Tab::General,
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
+            orientation_marker: OrientationMarker::default(),
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -144,6 +147,7 @@ impl Default for SettingsDialog {
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
+            orientation_marker_changed: false,
             contour_display_changed: false,
             show_contour_vertices_changed: false,
             contour_capture_changed: false,
@@ -170,6 +174,7 @@ impl SettingsDialog {
         self.tab_bar_position = s.tab_bar_position;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
+        self.orientation_marker = s.orientation_marker;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -188,6 +193,7 @@ impl SettingsDialog {
         self.dirty = false;
         self.log_level_changed = false;
         self.image_interpolation_changed = false;
+        self.orientation_marker_changed = false;
         self.contour_display_changed = false;
         self.show_contour_vertices_changed = false;
         self.contour_capture_changed = false;
@@ -447,7 +453,33 @@ impl SettingsDialog {
                     self.image_interpolation_changed = true;
                 }
                 ui.end_row();
+
+                ui.label("Orientation marker:");
+                let before = self.orientation_marker;
+                ComboBox::from_id_salt("orientation_marker_combo")
+                    .selected_text(self.orientation_marker.label())
+                    .show_ui(ui, |ui| {
+                        for v in [OrientationMarker::Figure, OrientationMarker::LettersOnly] {
+                            ui.selectable_value(&mut self.orientation_marker, v, v.label());
+                        }
+                    });
+                if self.orientation_marker != before {
+                    self.dirty = true;
+                    self.orientation_marker_changed = true;
+                }
+                ui.end_row();
             });
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "The orientation figure is a small patient mannequin in the corner of each MPR \
+                 viewport and the 3D pane, seen from the direction that view looks from. The \
+                 anatomical letters (R/L/A/P/S/I) are drawn either way.",
+            )
+            .small()
+            .weak(),
+        );
     }
 
     fn show_contour_tab(&mut self, ui: &mut egui::Ui) {
@@ -816,6 +848,14 @@ impl SettingsDialog {
 
     pub fn contour_capture_changed(&self) -> bool {
         self.contour_capture_changed
+    }
+
+    pub fn applied_orientation_marker(&self) -> OrientationMarker {
+        self.orientation_marker
+    }
+
+    pub fn orientation_marker_changed(&self) -> bool {
+        self.orientation_marker_changed
     }
 
     pub fn applied_iso_smoothing(&self) -> IsoSurfaceSmoothing {

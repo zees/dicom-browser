@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     Connection, ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
+    OrientationMarker,
 };
 
 /// Current on-disk workspace schema version. Bumped only on a breaking change;
@@ -225,6 +226,8 @@ pub struct MprState {
     // Display toggles (share the config enum types directly).
     #[serde(default)]
     pub image_interpolation: ImageInterpolation,
+    #[serde(default)]
+    pub orientation_marker: OrientationMarker,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     #[serde(default)]

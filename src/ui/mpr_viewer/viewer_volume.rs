@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::config::{ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing};
+use crate::config::{
+    ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
+};
 use crate::model::{Cursor3D, ImageVolume, RawFrame};
 
 use super::{BaseImageSet, MprViewer};
@@ -30,6 +32,12 @@ impl MprViewer {
     pub fn set_contour_capture(&mut self, mode: ContourCapture, custom_mm: f32) {
         self.contour_capture = mode;
         self.contour_capture_mm = custom_mm;
+    }
+
+    /// Show or hide the corner patient-orientation figure. Purely a paint-time
+    /// flag — nothing is cached, so the next frame reflects the change.
+    pub fn set_orientation_marker(&mut self, marker: OrientationMarker) {
+        self.orientation_marker = marker;
     }
 
     /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh

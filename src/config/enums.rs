@@ -79,6 +79,34 @@ impl ImageInterpolation {
     }
 }
 
+/// What the MPR viewports and the 3D pane draw to convey patient orientation.
+/// The anatomical edge letters (R/L/A/P/S/I) are always drawn; this only
+/// controls the mannequin badge that accompanies them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationMarker {
+    /// Letters plus a small patient figure in the corner of each view,
+    /// projected along that view's direction (default).
+    #[default]
+    Figure,
+    /// Letters only — the pre-figure behaviour.
+    LettersOnly,
+}
+
+impl OrientationMarker {
+    pub fn label(self) -> &'static str {
+        match self {
+            OrientationMarker::Figure => "Letters + patient figure",
+            OrientationMarker::LettersOnly => "Letters only",
+        }
+    }
+
+    /// Whether the corner mannequin is drawn.
+    pub fn shows_figure(self) -> bool {
+        matches!(self, OrientationMarker::Figure)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ContourDisplay {
     /// SDF + marching tetrahedra mesh; smooth iso-surface re-sliced in all

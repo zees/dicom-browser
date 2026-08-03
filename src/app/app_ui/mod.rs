@@ -192,6 +192,7 @@ impl eframe::App for DicomBrowserApp {
             let mut s = AppSettings::load_or_default();
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
+            s.orientation_marker = self.settings_dialog.applied_orientation_marker();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             (s.contour_capture, s.contour_capture_mm) =
@@ -229,6 +230,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Image interpolation set to {:?}", s.image_interpolation);
+            }
+            if self.settings_dialog.orientation_marker_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_orientation_marker(s.orientation_marker);
+                    }
+                }
+                log::info!("Orientation marker set to {:?}", s.orientation_marker);
             }
             if self.settings_dialog.contour_display_changed() {
                 for tab in &mut self.instance_tabs {
