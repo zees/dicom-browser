@@ -179,7 +179,8 @@ step 2 via `use_preconfigured_tls`, so no new TLS code is involved.
 - PKCS#12 import — **dropped**, see decision 2 above and
   [plan 24](plan-24-windows-cert-store.md).
 - OS keystores — moved to [plan 24](plan-24-windows-cert-store.md) (Windows CNG).
-  macOS Keychain is not planned; macOS is not a target platform.
+  macOS Keychain is not planned (not a target platform); its feasibility is assessed
+  in that plan's out-of-scope section.
 - The cert-diagnostics probe (`fetch_server_certificate`) keeps `with_no_client_auth`
   — it only needs the server chain, which it collects before any post-handshake abort.
 

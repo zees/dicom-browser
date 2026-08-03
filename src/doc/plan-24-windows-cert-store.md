@@ -180,7 +180,37 @@ Worth doing for the PEM path too, so it is carried here rather than split out.
 ## Out of scope
 
 - **PKCS#12 import** — dropped (see decision 2), not deferred.
-- **macOS Keychain** (`SecIdentity`) — macOS is not a target platform.
+- **macOS Keychain** — not a target platform, and not buildable or testable by the
+  current maintainer. Recorded here because it is *structurally feasible* and this
+  plan's design does not foreclose it:
+
+  - Same shape as Windows. A Keychain certificate-plus-key pair is a `SecIdentity`;
+    `SecKeyCreateSignature` signs without exposing key material, exactly as
+    `NCryptSignHash` does. The `security-framework` crate provides mature bindings and
+    is already an indirect dependency (`rustls-native-certs` uses it on macOS). It
+    would slot in as a third module behind the same
+    `ClientIdentity::Resolver` variant from §2 — no new abstraction.
+  - **The real gap:** no mature `rustls-cng` equivalent for the Security framework is
+    known to exist (verify before relying on this). Expect to hand-write the
+    `SigningKey`/`Signer` adapter over `SecKey`, mapping rustls `SignatureScheme` to
+    `SecKeyAlgorithm` (`ECDSA_NISTP256_SHA256` → `…ECDSASignatureMessageX962SHA256`,
+    `RSA_PSS_SHA256` → the PSS message variant, etc. — the `Message` variants hash for
+    you, which is what rustls wants). Bounded, roughly a couple hundred lines, but it
+    is the whole reason macOS costs more than Windows.
+  - **Picker:** `SFChooseIdentityPanel` exists but is Objective-C and AppKit-bound. The
+    in-app egui list noted under Risks is the better route here, not a fallback.
+  - **Keychain ACL prompts** are the macOS-specific trap: using a private key prompts
+    the user, and the "Always Allow" grant is bound to the application's code
+    signature, so an unsigned or changed binary re-prompts. This makes the
+    per-connection `ClientConfig` caching a *prerequisite*, not an optimization, and
+    argues for proper code signing (needed for notarization regardless).
+  - The rationale transfers: MDM (Jamf/Intune) with a SCEP profile deploys and
+    silently renews certificates into the Keychain, so the renewal-follows-
+    automatically argument that justifies this plan holds identically.
+
+  Not worth writing speculatively — this is code that fails in ways only a real
+  machine reveals (ACL behaviour, algorithm negotiation against live servers). It
+  wants a Mac in CI or a contributor who runs one.
 - **Smart cards / TPM keys with a PIN policy.** The same CNG path is expected to
   work, but this plan neither designs for nor tests it. If prompting turns out to be
   per-signature, the per-connection `ClientConfig` caching noted in plan 23 §4 becomes
