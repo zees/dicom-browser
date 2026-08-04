@@ -1,6 +1,10 @@
 #[derive(Debug, Clone)]
 pub struct RtPlan {
     pub label: String,
+    /// RT Plan Description (300A,0004). Empty when absent.
+    pub description: String,
+    /// What the plan says about the site it treats, if anything.
+    pub site: PlanSite,
     /// SOP Instance UID (0008,0018) of the plan object. Empty when the plan was
     /// parsed from an object that carries none.
     pub sop_instance_uid: String,
@@ -12,6 +16,47 @@ pub struct RtPlan {
     /// point (300A,0018) — plain points in patient space, shown in the MPR
     /// viewer next to the isocenters. Empty when the plan has none.
     pub dose_ref_points: Vec<RtDoseRefPoint>,
+}
+
+/// The site the plan states outright — all of it optional, and commonly absent.
+///
+/// Three tags say this, from three different eras of the standard, and a plan
+/// may carry any, all or none of them:
+///
+/// - **Treatment Site (3010,0077)**, current, but native to the
+///   second-generation RT objects (RT Physician Intent / RT Prescription);
+///   vendors do write it into classic RTPLAN objects.
+/// - **Treatment Site Code Sequence (3010,0078)**, the coded form.
+/// - **Treatment Sites (300A,000B)**, *retired*, but it was the RT General Plan
+///   module's own field for exactly this and older output still carries it.
+///
+/// Treatment Protocols (300A,0009) is folded into [`Self::text`]: it is not a
+/// site field, but a protocol name carries the site often enough to be worth
+/// the same look (`Prostate 60/20`).
+#[derive(Debug, Clone, Default)]
+pub struct PlanSite {
+    /// Free text, in whatever language and abbreviation the department uses.
+    pub text: Vec<String>,
+    /// Coded entries, in sequence order.
+    pub codes: Vec<PlanSiteCode>,
+}
+
+impl PlanSite {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.codes.is_empty()
+    }
+}
+
+/// One Treatment Site Code Sequence item.
+#[derive(Debug, Clone)]
+pub struct PlanSiteCode {
+    /// Coding Scheme Designator (0008,0102) — `SCT`, the retired `SRT`, …
+    pub scheme: String,
+    /// Code Value (0008,0100).
+    pub value: String,
+    /// Code Meaning (0008,0104). The human-readable term, and — being a
+    /// controlled vocabulary — the most reliable free text in the whole plan.
+    pub meaning: String,
 }
 
 /// A Dose Reference Sequence (300A,0010) item of structure type COORDINATES:

@@ -3,7 +3,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::super::MprViewer;
 use super::super::bev as bev_mod;
 use super::super::geometry::{add3, scale3};
-use super::super::orientation_figure::{self, ViewBasis};
+use super::super::orientation_figure::{self, FigureBody, ViewBasis};
 use super::super::three_d;
 use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
@@ -265,7 +265,12 @@ pub(super) fn render_three_d(
         && rect.height() >= orientation_figure::MIN_VIEWPORT_SIDE
     {
         let basis = ViewBasis::for_camera(viewer.three_d_state.target, camera_pos);
-        orientation_figure::draw(&painter, orientation_figure::badge_rect(rect), &basis);
+        orientation_figure::draw(
+            &painter,
+            orientation_figure::badge_rect(rect),
+            &basis,
+            FigureBody::for_patient(&viewer.patient),
+        );
     }
 
     // ── RT Plan beam geometry overlay ────────────────────────────────────────

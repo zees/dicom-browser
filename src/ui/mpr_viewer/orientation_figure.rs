@@ -16,13 +16,18 @@
 //! red). The tint is a second channel on top of position, never a replacement
 //! for it, and the tinted points are exactly the ones the handedness tests
 //! assert on.
+//!
+//! There are two bodies — see [`FigureBody`] — differing only in two domes on
+//! the chest. Everything the orientation cues rest on is shared between them.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, epaint::Vertex};
 
 use super::geometry::{cross3, dot3, normalize3};
-use super::types::Plane;
+use super::types::{PatientInfo, Plane};
 
 // ---------------------------------------------------------------------------
 // View basis
@@ -82,29 +87,26 @@ impl ViewBasis {
         Self { s, u: cross3(s, f) }
     }
 
-    /// Basis of a beam's-eye view, from the **pre-collimation** beam-frame axes
-    /// (`right_beam` / `up_beam` of `bev::BevProjection`).
+    /// Basis of a camera aimed along `dir` with an explicit world-up.
     ///
-    /// Those axes are built exactly the way [`Self::for_camera`] builds its
-    /// own, with the beam direction (source → isocenter) as forward, so the
-    /// figure ends up seen from the source looking along the beam — and, being
-    /// the same axes the beam-plane anatomy is sampled with, it describes the
-    /// image behind it whatever the beam frame's own assumptions are.
-    pub(super) fn for_beam(right: [f32; 3], up: [f32; 3]) -> Self {
-        Self {
-            s: normalize3(right),
-            u: normalize3(up),
-        }
+    /// The same construction as [`Self::for_camera`], but without its lock to
+    /// patient `+z`: a room camera (`linac_room`) looks nearly along the patient
+    /// axis, where that lock is degenerate, and its up vector is the *room*
+    /// vertical rather than patient-superior.
+    pub(super) fn for_fixed_view(dir: [f32; 3], up: [f32; 3]) -> Self {
+        let f = normalize3(dir);
+        let s = normalize3(cross3(f, up));
+        Self { s, u: cross3(s, f) }
     }
 
     /// Screen-space direction of a patient-space vector, in viewport pixels'
     /// sense (x right, y **down**).
-    fn screen_dir(&self, v: [f32; 3]) -> [f32; 2] {
+    pub(super) fn screen_dir(&self, v: [f32; 3]) -> [f32; 2] {
         [dot3(v, self.s), -dot3(v, self.u)]
     }
 
     /// Into-the-screen direction; larger `dot` = farther from the viewer.
-    fn forward(&self) -> [f32; 3] {
+    pub(super) fn forward(&self) -> [f32; 3] {
         cross3(self.u, self.s)
     }
 }
@@ -126,15 +128,42 @@ const HEAD_CENTER: [f32; 3] = [0.0, -0.005, 0.850];
 const HAND_LEFT: [f32; 3] = [0.306, -0.022, -0.030];
 const HAND_RIGHT: [f32; 3] = [-0.306, -0.022, -0.030];
 const HAND_HALF: [f32; 3] = [0.040, 0.050, 0.048];
+/// Breast domes, on the chest's anterior surface, for a female figure. The flat
+/// face sits just *inside* the torso so the dome can never float, and the tip
+/// clears the chest wall by 0.03 while staying behind the nose — proud enough
+/// to read as a silhouette, not so proud that it competes with the landmark
+/// that carries the A-P direction.
+const BREAST_CENTER: [f32; 3] = [0.085, -0.108, 0.470];
+const BREAST_RADII: [f32; 3] = [0.065, 0.040, 0.065];
+/// Top and bottom of the torso's cross-section stack (shoulders → hips).
+const TORSO_TOP_Z: f32 = 0.645;
+const TORSO_BOTTOM_Z: f32 = 0.020;
+
+// Superior–inferior landmarks, for callers that slide the figure against
+// something else — the linac room moves the couch so that one of these sits at
+// the isocenter. They live here, with the geometry they are read off, so a
+// reshaped mannequin takes them with it.
+
+/// Mid-skull.
+pub(super) const HEAD_LANDMARK_Z: f32 = HEAD_CENTER[2];
+/// Middle of the torso: lower thorax / upper abdomen.
+pub(super) const TORSO_LANDMARK_Z: f32 = 0.5 * (TORSO_TOP_Z + TORSO_BOTTOM_Z);
+/// The figure's own origin, level with the hips.
+pub(super) const PELVIS_LANDMARK_Z: f32 = 0.0;
 
 const BODY_COLOR: Color32 = Color32::from_rgb(226, 218, 200);
 const NOSE_COLOR: Color32 = Color32::from_rgb(96, 156, 255);
 const HAND_LEFT_COLOR: Color32 = Color32::from_rgb(72, 214, 126);
 const HAND_RIGHT_COLOR: Color32 = Color32::from_rgb(246, 96, 82);
 
-struct BodyPart {
-    pts: Vec<[f32; 3]>,
-    color: Color32,
+/// One convex part of a badge scene: a point cloud whose 2-D hull is filled.
+///
+/// `color`'s alpha survives shading, so a part can be translucent (the linac
+/// room's beam is) — every other part is opaque and the painter's-algorithm
+/// sort is what makes them read as solid.
+pub(super) struct BodyPart {
+    pub(super) pts: Vec<[f32; 3]>,
+    pub(super) color: Color32,
 }
 
 /// Axis-aligned box as its 8 corners.
@@ -182,21 +211,88 @@ fn ellipsoid(c: [f32; 3], r: [f32; 3]) -> Vec<[f32; 3]> {
     pts
 }
 
+/// Anterior half of an ellipsoid: a dome bulging toward the patient's front,
+/// with its flat face in the plane `y = c[1]`.
+fn dome_anterior(c: [f32; 3], r: [f32; 3]) -> Vec<[f32; 3]> {
+    ellipsoid(c, r)
+        .into_iter()
+        .filter(|p| p[1] <= c[1] + 1e-6)
+        .collect()
+}
+
 fn mirror_x(pts: &[[f32; 3]]) -> Vec<[f32; 3]> {
     pts.iter().map(|p| [-p[0], p[1], p[2]]).collect()
 }
 
-static FIGURE: LazyLock<Vec<BodyPart>> = LazyLock::new(build_figure);
+/// Which body the badge draws.
+///
+/// The figure is a schematic of the patient in the room, so it follows
+/// PatientSex (0010,0040) — and only that: nothing here infers anything from
+/// the image, and there are only two shapes to draw. `O`, an absent value and
+/// anything unrecognised get a **coin flip** rather than a fixed default, so
+/// the badge never quietly asserts a sex the data does not state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum FigureBody {
+    #[default]
+    Male,
+    Female,
+}
 
-fn build_figure() -> Vec<BodyPart> {
+/// Seeds the coin flip. Random per process — the point of the flip — but fixed
+/// *within* one, which is what stops the badge flickering: it is redrawn every
+/// frame, in three panes at once, and all of them must land on the same body
+/// for as long as the patient is on screen.
+static COIN: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+impl FigureBody {
+    /// The body to draw for a patient.
+    ///
+    /// `M` and `F` are taken at face value, case- and whitespace-insensitively,
+    /// because the tag is hand-written often enough. Everything else — `O`,
+    /// empty, junk — is decided by a coin flip keyed on the patient's identity,
+    /// so two patients who both fail to state a sex do not have to agree, and
+    /// one patient looks the same everywhere for the whole session.
+    pub(super) fn for_patient(patient: &PatientInfo) -> Self {
+        let sex = patient.sex.trim();
+        if sex.eq_ignore_ascii_case("F") {
+            return Self::Female;
+        }
+        if sex.eq_ignore_ascii_case("M") {
+            return Self::Male;
+        }
+        let mut hasher = COIN.build_hasher();
+        patient.id.hash(&mut hasher);
+        patient.name.hash(&mut hasher);
+        patient.birth_date.hash(&mut hasher);
+        if hasher.finish().is_multiple_of(2) {
+            Self::Male
+        } else {
+            Self::Female
+        }
+    }
+}
+
+static FIGURE_MALE: LazyLock<Vec<BodyPart>> = LazyLock::new(|| build_figure(FigureBody::Male));
+static FIGURE_FEMALE: LazyLock<Vec<BodyPart>> = LazyLock::new(|| build_figure(FigureBody::Female));
+
+/// The mannequin's parts, in normalized patient LPS — the linac room stands
+/// the same body on its couch.
+pub(super) fn figure_parts(body: FigureBody) -> &'static [BodyPart] {
+    match body {
+        FigureBody::Male => &FIGURE_MALE,
+        FigureBody::Female => &FIGURE_FEMALE,
+    }
+}
+
+fn build_figure(body: FigureBody) -> Vec<BodyPart> {
     // Torso: one convex hull through four cross-sections (shoulders, chest,
     // waist, hips).
     let mut torso = Vec::with_capacity(16);
     for (z, hx, hy) in [
-        (0.645, 0.215, 0.100),
+        (TORSO_TOP_Z, 0.215, 0.100),
         (0.450, 0.200, 0.118),
         (0.245, 0.150, 0.098),
-        (0.020, 0.172, 0.104),
+        (TORSO_BOTTOM_Z, 0.172, 0.104),
     ] {
         for sx in [-1.0f32, 1.0] {
             for sy in [-1.0f32, 1.0] {
@@ -244,6 +340,19 @@ fn build_figure() -> Vec<BodyPart> {
             color: BODY_COLOR,
         },
     ];
+    if body == FigureBody::Female {
+        // Two domes on the chest, in the body's own colour — so where they sink
+        // into the torso, whichever draws second repaints the same pixels and
+        // the overlap cannot show. Same argument as the linac room's gantry
+        // corner.
+        for side in [1.0, -1.0] {
+            let c = [side * BREAST_CENTER[0], BREAST_CENTER[1], BREAST_CENTER[2]];
+            parts.push(BodyPart {
+                pts: dome_anterior(c, BREAST_RADII),
+                color: BODY_COLOR,
+            });
+        }
+    }
     for (i, pts) in right_side.iter().enumerate() {
         // The hands are built from the landmark constants directly rather than
         // by mirroring, so the tinted parts *are* the points the handedness
@@ -314,9 +423,9 @@ struct ProjectedPart {
     color: Color32,
 }
 
-fn project(basis: &ViewBasis) -> Vec<ProjectedPart> {
+fn project(basis: &ViewBasis, parts: &[BodyPart]) -> Vec<ProjectedPart> {
     let f = basis.forward();
-    let mut parts: Vec<ProjectedPart> = FIGURE
+    let mut parts: Vec<ProjectedPart> = parts
         .iter()
         .map(|part| {
             let mut depth = 0.0;
@@ -361,49 +470,96 @@ pub(super) const MIN_VIEWPORT_SIDE: f32 = 160.0;
 /// viewport name is top-left, the maximize button top-right, and the four
 /// anatomical letters sit at the edge midpoints.
 pub(super) fn badge_rect(viewport: Rect) -> Rect {
+    badge_rect_sized(viewport, BADGE_SIZE)
+}
+
+/// [`badge_rect`] for a badge of a different side length — the linac room is
+/// drawn much larger than the mannequin.
+pub(super) fn badge_rect_sized(viewport: Rect, size: f32) -> Rect {
     Rect::from_min_size(
         Pos2::new(
-            viewport.max.x - BADGE_SIZE - BADGE_INSET,
-            viewport.max.y - BADGE_SIZE - BADGE_INSET,
+            viewport.max.x - size - BADGE_INSET,
+            viewport.max.y - size - BADGE_INSET,
         ),
-        egui::Vec2::splat(BADGE_SIZE),
+        egui::Vec2::splat(size),
     )
 }
 
-/// Scale a colour's RGB by `f`, keeping alpha opaque.
+/// Scale a colour's RGB by `f`, keeping its alpha.
+///
+/// [`Color32`] is premultiplied, so the components are scaled in place and
+/// capped at the alpha — that keeps a translucent part (the linac room's beam)
+/// a valid colour instead of re-multiplying it a second time.
 fn shade(c: Color32, f: f32) -> Color32 {
-    let m = |v: u8| (v as f32 * f).clamp(0.0, 255.0) as u8;
-    Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
+    let m = |v: u8| ((v as f32 * f).clamp(0.0, 255.0) as u8).min(c.a());
+    Color32::from_rgba_premultiplied(m(c.r()), m(c.g()), m(c.b()), c.a())
 }
 
-/// Draws the figure into `rect`, seen along `basis`.
+/// The badge's fitted projection: `screen = (ox, oy) + k · basis.screen_dir(p)`.
+///
+/// Returned by [`draw_parts`] so a caller can put screen-space marks — the
+/// linac room's isocenter cross — exactly on top of world points it drew.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BadgeFit {
+    k: f32,
+    ox: f32,
+    oy: f32,
+}
+
+impl BadgeFit {
+    pub(super) fn to_screen(self, basis: &ViewBasis, p: [f32; 3]) -> Pos2 {
+        let v = basis.screen_dir(p);
+        Pos2::new(self.ox + self.k * v[0], self.oy + self.k * v[1])
+    }
+}
+
+/// Draws the mannequin into `rect`, seen along `basis`.
 ///
 /// Painted only — no `allocate`, no `Sense` — so the badge can never take a
 /// click from windowing or a geometry tool.
-pub(super) fn draw(painter: &Painter, rect: Rect, basis: &ViewBasis) {
-    let parts = project(basis);
+pub(super) fn draw(painter: &Painter, rect: Rect, basis: &ViewBasis, body: FigureBody) {
+    draw_parts(painter, rect, basis, figure_parts(body), None);
+}
+
+/// The renderer behind [`draw`], for any set of convex parts.
+///
+/// `fit_pts`, when given, replaces the parts' own extent as what gets fitted
+/// into `rect`. A scene that moves — the linac room's gantry — needs a fixed
+/// reference extent, or every control point rescales the whole picture.
+pub(super) fn draw_parts(
+    painter: &Painter,
+    rect: Rect,
+    basis: &ViewBasis,
+    parts: &[BodyPart],
+    fit_pts: Option<&[[f32; 3]]>,
+) -> Option<BadgeFit> {
+    let parts = project(basis, parts);
     if parts.is_empty() {
-        return;
+        return None;
     }
 
-    // Fit the whole projected figure into the badge. Per-view fit, not a fixed
-    // world scale: an axial view foreshortens the figure to roughly a quarter
-    // of its coronal extent and a fixed scale would render it unreadably
-    // small. The badge is an orientation cue, never a measurement.
+    // Fit into the badge. Per-view fit, not a fixed world scale: an axial view
+    // foreshortens the figure to roughly a quarter of its coronal extent and a
+    // fixed scale would render it unreadably small. The badge is an
+    // orientation cue, never a measurement.
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in &parts {
-        for v in &p.hull {
-            x0 = x0.min(v[0]);
-            x1 = x1.max(v[0]);
-            y0 = y0.min(v[1]);
-            y1 = y1.max(v[1]);
-        }
+    let mut grow = |v: [f32; 2]| {
+        x0 = x0.min(v[0]);
+        x1 = x1.max(v[0]);
+        y0 = y0.min(v[1]);
+        y1 = y1.max(v[1]);
+    };
+    match fit_pts {
+        Some(pts) => pts.iter().for_each(|&p| grow(basis.screen_dir(p))),
+        None => parts
+            .iter()
+            .for_each(|p| p.hull.iter().for_each(|&v| grow(v))),
     }
     let pad = rect.width() * 0.07;
     let k = ((rect.width() - 2.0 * pad) / (x1 - x0).max(1e-6))
         .min((rect.height() - 2.0 * pad) / (y1 - y0).max(1e-6));
     if !k.is_finite() || k <= 0.0 {
-        return;
+        return None;
     }
     let ox = rect.center().x - k * (x0 + x1) * 0.5;
     let oy = rect.center().y - k * (y0 + y1) * 0.5;
@@ -466,14 +622,19 @@ pub(super) fn draw(painter: &Painter, rect: Rect, basis: &ViewBasis) {
         }
         painter.add(Shape::mesh(mesh));
 
-        let outline = Color32::from_rgba_unmultiplied(
-            part.color.r(),
-            part.color.g(),
-            part.color.b(),
-            ((0.55 - 0.25 * far) * 255.0) as u8,
+        // Premultiplied throughout: fading the outline scales the components
+        // and the alpha together.
+        let fade = 0.55 - 0.25 * far;
+        let dim = |v: u8| (v as f32 * fade) as u8;
+        let outline = Color32::from_rgba_premultiplied(
+            dim(part.color.r()),
+            dim(part.color.g()),
+            dim(part.color.b()),
+            dim(part.color.a()),
         );
         painter.add(Shape::closed_line(poly, Stroke::new(line_w, outline)));
     }
+    Some(BadgeFit { k, ox, oy })
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +670,7 @@ mod tests {
     /// extremes back out of the geometry (rather than restating them as
     /// constants) means these tests still hold if the mannequin is reshaped.
     fn extreme(axis: [f32; 3]) -> [f32; 3] {
-        FIGURE
+        FIGURE_MALE
             .iter()
             .flat_map(|part| part.pts.iter().copied())
             .max_by(|a, b| {
@@ -658,26 +819,183 @@ mod tests {
         }
     }
 
-    /// A gantry-0 / couch-0 beam travels anterior → posterior, so its
-    /// beam's-eye view must look like the coronal viewport: the patient faces
-    /// the source, patient-left on the right of the screen, superior up. These
-    /// are the axes `bev::beam_frame_axes` produces for `beam_direction(0, 0)`.
+    /// `for_fixed_view` is `for_camera` with the world-up spelled out: given the
+    /// same direction and patient `+z`, the two must agree exactly. The linac
+    /// room needs the explicit form because its camera looks nearly along `+z`,
+    /// where `for_camera`'s lock is degenerate.
     #[test]
-    fn beam_basis_for_an_ap_beam_matches_the_coronal_viewport() {
-        let basis = ViewBasis::for_beam([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-        let coronal = ViewBasis::for_plane(Plane::Coronal, HFS);
-        for i in 0..3 {
-            assert!((basis.s[i] - coronal.s[i]).abs() < 1e-5, "s[{i}]");
-            assert!((basis.u[i] - coronal.u[i]).abs() < 1e-5, "u[{i}]");
+    fn fixed_view_reproduces_the_camera_basis_for_z_up() {
+        for camera in [
+            [300.0, -300.0, 200.0],
+            [0.0, -500.0, 0.0],
+            [-120.0, 40.0, -90.0],
+        ] {
+            let target = [10.0, -5.0, 20.0];
+            let by_camera = ViewBasis::for_camera(target, camera);
+            let dir = [
+                target[0] - camera[0],
+                target[1] - camera[1],
+                target[2] - camera[2],
+            ];
+            let fixed = ViewBasis::for_fixed_view(dir, [0.0, 0.0, 1.0]);
+            for i in 0..3 {
+                assert!((fixed.s[i] - by_camera.s[i]).abs() < 1e-6, "s[{i}]");
+                assert!((fixed.u[i] - by_camera.u[i]).abs() < 1e-6, "u[{i}]");
+            }
         }
-        // Into the screen is the beam direction: the patient's front is nearest
-        // the source.
-        assert!(dot3(NOSE_TIP, basis.forward()) < dot3(HEAD_CENTER, basis.forward()));
     }
 
     #[test]
     fn the_hands_are_mirror_images() {
         assert_eq!(mirror_x(&[HAND_RIGHT])[0], HAND_LEFT);
+    }
+
+    // ── Female figure ───────────────────────────────────────────────────────
+
+    fn patient(id: &str, sex: &str) -> PatientInfo {
+        PatientInfo {
+            name: format!("Patient^{id}"),
+            id: id.to_owned(),
+            birth_date: "19700101".to_owned(),
+            sex: sex.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_stated_sex_picks_the_body() {
+        for sex in ["F", "f", " F "] {
+            assert_eq!(
+                FigureBody::for_patient(&patient("1", sex)),
+                FigureBody::Female,
+                "{sex:?}"
+            );
+        }
+        for sex in ["M", "m", " M "] {
+            assert_eq!(
+                FigureBody::for_patient(&patient("1", sex)),
+                FigureBody::Male,
+                "{sex:?}"
+            );
+        }
+    }
+
+    /// The anti-flicker property, and the reason the flip is keyed rather than
+    /// drawn fresh: the badge is repainted every frame in three panes at once,
+    /// and they must all land on the same body.
+    #[test]
+    fn an_unstated_sex_flips_a_coin_that_stays_flipped() {
+        for sex in ["O", "o", "", "   ", "?", "Female"] {
+            let p = patient("42", sex);
+            let first = FigureBody::for_patient(&p);
+            for _ in 0..100 {
+                assert_eq!(FigureBody::for_patient(&p), first, "{sex:?} changed");
+            }
+            // A patient is one patient however the record is spelled: the same
+            // identity always lands the same way.
+            assert_eq!(FigureBody::for_patient(&patient("42", sex)), first);
+        }
+    }
+
+    /// ... but it is a *coin*: across patients both bodies come up. With 200
+    /// distinct keys, all-heads has probability 2⁻¹⁹⁹.
+    #[test]
+    fn the_coin_is_not_a_constant() {
+        let bodies: Vec<FigureBody> = (0..200)
+            .map(|i| FigureBody::for_patient(&patient(&format!("p{i}"), "O")))
+            .collect();
+        assert!(bodies.contains(&FigureBody::Male));
+        assert!(bodies.contains(&FigureBody::Female));
+    }
+
+    /// The female figure is the male one plus exactly two parts, so nothing
+    /// about the shared body — and none of the handedness landmarks — can drift
+    /// between them.
+    #[test]
+    fn the_female_figure_adds_two_domes_to_the_same_body() {
+        let male = figure_parts(FigureBody::Male);
+        let female = figure_parts(FigureBody::Female);
+        assert_eq!(female.len(), male.len() + 2);
+
+        let (added, shared): (Vec<_>, Vec<_>) = female
+            .iter()
+            .partition(|p| !male.iter().any(|m| m.pts == p.pts));
+        assert_eq!(added.len(), 2);
+        assert_eq!(shared.len(), male.len());
+
+        for dome in &added {
+            // On the chest, and mirrored across the midline.
+            let cx = dome.pts.iter().map(|p| p[0]).sum::<f32>() / dome.pts.len() as f32;
+            assert!(cx.abs() > 0.04, "dome sits on the midline: {cx}");
+            // Mirrored to within float noise: the two domes are built from
+            // the same sample angles about opposite centres, not by mirroring
+            // one into the other, so the points differ in the last bits.
+            let mirrored = mirror_x(&dome.pts);
+            assert!(
+                added.iter().any(|o| mirrored.iter().all(|m| o
+                    .pts
+                    .iter()
+                    .any(|p| (0..3).all(|i| (p[i] - m[i]).abs() < 1e-5)))),
+                "the domes are not mirror images"
+            );
+            // A dome, not a sphere: flat at the back, bulging anterior (−y).
+            let back = dome.pts.iter().fold(f32::MIN, |a, p| a.max(p[1]));
+            let front = dome.pts.iter().fold(f32::MAX, |a, p| a.min(p[1]));
+            assert!((back - BREAST_CENTER[1]).abs() < 1e-6, "back is not flat");
+            assert!(front < back, "dome does not bulge anterior");
+        }
+    }
+
+    /// The chest is a silhouette cue, never a landmark, so it stays behind the
+    /// nose — which is what actually carries the A-P direction, and is drawn in
+    /// its own colour to say so. (The toes reach further forward than either;
+    /// they are not a cue anyone reads for anterior.)
+    #[test]
+    fn the_breasts_stay_behind_the_nose() {
+        let male_front = FIGURE_MALE
+            .iter()
+            .flat_map(|p| p.pts.iter())
+            .fold(f32::MAX, |a, p| a.min(p[1]));
+        let female_front = FIGURE_FEMALE
+            .iter()
+            .flat_map(|p| p.pts.iter())
+            .fold(f32::MAX, |a, p| a.min(p[1]));
+        assert_eq!(
+            female_front, male_front,
+            "the domes changed how far forward the figure reaches"
+        );
+        let dome_front = BREAST_CENTER[1] - BREAST_RADII[1];
+        assert!(
+            dome_front > NOSE_TIP[1],
+            "the chest reaches {dome_front}, in front of the nose at {}",
+            NOSE_TIP[1]
+        );
+        // ... and it does stand proud of the chest wall, or it would be
+        // invisible: the torso's anterior face at chest level is −0.118.
+        assert!(dome_front < -0.13, "the domes do not clear the chest wall");
+    }
+
+    /// Both bodies keep the plan-25 handedness: the domes are symmetric, so
+    /// they must not disturb what the tinted landmarks say.
+    #[test]
+    fn both_bodies_project_their_landmarks_the_same_way() {
+        for plane in ALL_PLANES {
+            let basis = ViewBasis::for_plane(plane, HFS);
+            for (letter, axis) in figure_axes() {
+                let d = basis.screen_dir(axis);
+                assert!(d[0].is_finite() && d[1].is_finite(), "{plane:?} {letter}");
+            }
+            // The female figure's extra parts are mirror-symmetric, so its
+            // silhouette is still asymmetric only where the body is.
+            let left = FIGURE_FEMALE
+                .iter()
+                .flat_map(|p| p.pts.iter())
+                .fold(f32::MIN, |a, p| a.max(p[0]));
+            let right = FIGURE_FEMALE
+                .iter()
+                .flat_map(|p| p.pts.iter())
+                .fold(f32::MAX, |a, p| a.min(p[0]));
+            assert!((left + right).abs() < 1e-3, "figure is off-centre");
+        }
     }
 
     #[test]
@@ -704,20 +1022,22 @@ mod tests {
     #[test]
     fn every_part_projects_to_a_fillable_hull() {
         for plane in ALL_PLANES {
-            let parts = project(&ViewBasis::for_plane(plane, HFS));
-            assert_eq!(parts.len(), FIGURE.len());
-            for p in &parts {
-                assert!(p.hull.len() >= 3, "{plane:?}: degenerate hull");
+            for body in [FigureBody::Male, FigureBody::Female] {
+                let parts = project(&ViewBasis::for_plane(plane, HFS), figure_parts(body));
+                assert_eq!(parts.len(), figure_parts(body).len());
+                for p in &parts {
+                    assert!(p.hull.len() >= 3, "{plane:?} {body:?}: degenerate hull");
+                }
             }
         }
     }
 
     #[test]
     fn parts_are_sorted_far_to_near() {
-        let parts = project(&ViewBasis::for_camera(
-            [0.0, 0.0, 0.0],
-            [300.0, -300.0, 200.0],
-        ));
+        let parts = project(
+            &ViewBasis::for_camera([0.0, 0.0, 0.0], [300.0, -300.0, 200.0]),
+            figure_parts(FigureBody::Male),
+        );
         for w in parts.windows(2) {
             assert!(w[0].depth >= w[1].depth);
         }
