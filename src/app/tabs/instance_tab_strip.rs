@@ -39,7 +39,14 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         inst: LoadedInstanceRef,
     },
-    ViewMlcLeaves(usize),
+    /// Open the MLC viewer for the RT Plan shown in the attribute tab
+    /// `tab_idx`. `beam_number` preselects a beam by Beam Number (300A,00C0)
+    /// when the request came from a double-clicked beam row; `None` (the tab
+    /// menu's "View MLC Leaves") leaves the viewer on its first beam.
+    ViewMlcLeaves {
+        tab_idx: usize,
+        beam_number: Option<i32>,
+    },
     ViewDoseReferences(usize),
     /// Apply a new RT Dose selection (indices into the viewer's
     /// `RtDoseSelection::available`) for the MPR tab at `tab_idx`.
@@ -507,7 +514,10 @@ fn tab_menu_body(
                     }
                     SpecializedViewAction::RtPlan => {
                         if ui.button("View MLC Leaves").clicked() {
-                            actions.push(TabAction::ViewMlcLeaves(i));
+                            actions.push(TabAction::ViewMlcLeaves {
+                                tab_idx: i,
+                                beam_number: None,
+                            });
                             ui.close();
                         }
                         if ui.button("View Dose References").clicked() {

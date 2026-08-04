@@ -17,7 +17,12 @@ pub(super) fn show_bev_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Plan").small().color(TEXT_SECONDARY));
-        ui.label(RichText::new(&rt_plan.label).small().color(TEXT_PRIMARY));
+        // Horizontal layouts default to `Extend`; a long plan label would widen
+        // the sidebar region and mis-size everything laid out below it.
+        ui.add(
+            egui::Label::new(RichText::new(&rt_plan.label).small().color(TEXT_PRIMARY)).truncate(),
+        )
+        .on_hover_text(&rt_plan.label);
     });
     ui.add_space(2.0);
 
@@ -48,9 +53,12 @@ pub(super) fn show_bev_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
         .get(selected)
         .map(|(_, l)| l.clone())
         .unwrap_or_default();
+    // Truncate: a long beam name would otherwise widen the box past the sidebar
+    // and inflate `available_width()` for the widgets below it.
     egui::ComboBox::from_id_salt("bev_beam_sel")
         .selected_text(sel_label)
         .width(ui.available_width())
+        .truncate()
         .show_ui(ui, |ui| {
             for (idx, label) in &beam_choices {
                 if ui
@@ -145,7 +153,10 @@ pub(super) fn render_bev_dummy(
         .min(beam.control_points.len().saturating_sub(1));
     let cp = beam.control_points[cp_index].clone();
 
-    let bev_side = ui.available_width().clamp(180.0, 420.0);
+    // Square, so it must fit the *shorter* pane axis: the 4th quadrant is wide
+    // and short, and sizing off the width alone ran the image off the bottom.
+    let avail = ui.available_size();
+    let bev_side = avail.x.min(avail.y).clamp(64.0, 420.0);
     viewer.ensure_bev_texture(ui.ctx(), bev_side.round() as usize);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(bev_side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);

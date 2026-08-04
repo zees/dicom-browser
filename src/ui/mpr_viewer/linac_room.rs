@@ -31,7 +31,7 @@
 
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
 
-use crate::model::RtPlanBeam;
+use crate::model::{RtPlan, RtPlanBeam};
 
 use super::bev;
 use super::body_region::BodyRegion;
@@ -486,6 +486,48 @@ fn fit_envelope(sad: f32) -> Vec<[f32; 3]> {
 /// Bottom-right badge box for the MLC pane.
 pub(super) fn badge_rect(pane: Rect) -> Rect {
     orientation_figure::badge_rect_sized(pane, BADGE_SIZE)
+}
+
+/// Badge for a plan shown without an image volume — the standalone MLC viewer,
+/// which has the plan and nothing else: no structures, no series description, no
+/// loaded patient beyond what the plan object itself states. Same room as the
+/// MPR MLC pane's, placed in the bottom-right corner of `pane`; the body region
+/// is guessed from the plan's own words alone, and the figure follows the plan's
+/// PatientSex.
+///
+/// Draws nothing when the pane is too small to carry the badge — the caller
+/// needs no size check of its own.
+pub(crate) fn draw_for_plan(
+    painter: &Painter,
+    pane: Rect,
+    plan: &RtPlan,
+    beam: &RtPlanBeam,
+    gantry_deg: f32,
+    table_deg: f32,
+) {
+    if pane.width() < MIN_PANE_SIDE || pane.height() < MIN_PANE_SIDE {
+        return;
+    }
+    let region = super::body_region::classify(&super::body_region::SiteEvidence::gather(
+        Some(plan),
+        &[],
+        None,
+    ));
+    let body = FigureBody::for_identity(
+        &plan.patient.sex,
+        &plan.patient.id,
+        &plan.patient.name,
+        &plan.patient.birth_date,
+    );
+    draw(
+        painter,
+        badge_rect(pane),
+        beam,
+        gantry_deg,
+        table_deg,
+        region,
+        body,
+    );
 }
 
 /// Draws the room into `rect` for one control point of `beam`.

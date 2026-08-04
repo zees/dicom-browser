@@ -25,17 +25,25 @@ pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     let mut open_idx: Option<usize> = None;
     for (i, (label, _modality, _study, _series, sop_uid, _cls)) in instances.iter().enumerate() {
         let tail = &sop_uid[sop_uid.len().saturating_sub(8)..];
+        // Right-to-left so the fixed-size trailing items (UID tail, View button)
+        // keep their room in the narrow sidebar and the variable-length label
+        // truncates into whatever is left instead of running past the pane edge.
         ui.horizontal(|ui| {
-            ui.label(RichText::new(label).small().color(TEXT_PRIMARY));
-            ui.label(
-                RichText::new(format!("…{tail}"))
-                    .small()
-                    .monospace()
-                    .color(TEXT_MUTED),
-            );
-            if ui.small_button("View").clicked() {
-                open_idx = Some(i);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("View").clicked() {
+                    open_idx = Some(i);
+                }
+                ui.label(
+                    RichText::new(format!("…{tail}"))
+                        .small()
+                        .monospace()
+                        .color(TEXT_MUTED),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(label).small().color(TEXT_PRIMARY)).truncate(),
+                )
+                .on_hover_text(label);
+            });
         });
     }
 
@@ -63,6 +71,18 @@ pub(super) fn format_dicom_time_hhmm(raw: &str) -> String {
     }
 }
 
+/// Value cell of the patient grid, with the full text on hover.
+///
+/// Truncates rather than extends: `egui::Grid` leaves the wrap mode at
+/// `Extend` unless a max column width is set, so a long series description or
+/// plan label does not merely spill past the sidebar — egui grows the region to
+/// include it, which inflates `Ui::available_width()` for *every* section below
+/// (Base Image, View Panes, …) and pushes those out of the pane as well.
+fn value_cell(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_PRIMARY)).truncate())
+        .on_hover_text(text);
+}
+
 pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
     let p = &viewer.patient;
@@ -85,16 +105,12 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
         .show(ui, |ui| {
             if !p.name.is_empty() {
                 ui.label(RichText::new("Name").color(dim).small());
-                ui.label(
-                    RichText::new(format_patient_name(&p.name))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
+                value_cell(ui, &format_patient_name(&p.name));
                 ui.end_row();
             }
             if !p.id.is_empty() {
                 ui.label(RichText::new("ID").color(dim).small());
-                ui.label(RichText::new(&p.id).small().color(TEXT_PRIMARY));
+                value_cell(ui, &p.id);
                 ui.end_row();
             }
             if !p.birth_date.is_empty() {
@@ -115,7 +131,7 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
             if let Some(info) = &viewer.rt_bundle_info {
                 if !info.label.is_empty() {
                     ui.label(RichText::new("Plan").color(dim).small());
-                    ui.label(RichText::new(&info.label).small().color(TEXT_PRIMARY));
+                    value_cell(ui, &info.label);
                     ui.end_row();
                 }
                 let date_str = format_dicom_date(&info.date);
@@ -133,7 +149,7 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 }
             } else if let Some(desc) = &viewer.series_description {
                 ui.label(RichText::new("Series").color(dim).small());
-                ui.label(RichText::new(desc).small().color(TEXT_PRIMARY));
+                value_cell(ui, desc);
                 ui.end_row();
                 let date_str = format_dicom_date(&viewer.series_date);
                 let time_str = format_dicom_time_hhmm(&viewer.series_time);
@@ -160,7 +176,10 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 } else {
                     TEXT_PRIMARY
                 };
-                let resp = ui.label(RichText::new(sel.shown_summary()).small().color(color));
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(sel.shown_summary()).small().color(color))
+                        .truncate(),
+                );
                 if n_shown > 1 {
                     resp.on_hover_text(sel.shown_labels().join("\n"));
                 }
@@ -202,44 +221,75 @@ pub(super) fn show_cursor_coordinates(
     let mut z_mm = lps[2];
 
     let step = dx.min(dy).min(dz).max(0.1);
+
+    let mut apply = |viewer: &mut MprViewer, x_mm: f32, y_mm: f32, z_mm: f32| {
+        if let Some((vx, vy, vz)) =
+            patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
+        {
+            viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
+            viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
+            viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
+            dirty.mark_all();
+        }
+    };
+
+    // Fitting three label+DragValue pairs on one line at the sidebar's minimum
+    // width (144 px of content) needs every lever, because a `DragValue` grows
+    // to fit its own text and ignores any width handed to it by `add_sized`:
+    //   - `interact_size.x` sets its *minimum* (40 px by default → 120 px for
+    //     three boxes alone). It also feeds `desired_width` of the click-to-edit
+    //     `TextEdit`, so it must stay comfortably positive — 24 px keeps the
+    //     edit box usable, and it still grows as you type.
+    //   - the small text style matches the X/Y/Z labels and buys ~23 px.
+    //   - one decimal is plenty for a crosshair readout, and is dropped
+    //     entirely once a coordinate needs four integer digits (long whole-body
+    //     scans), which is the only case that would otherwise still not fit.
+    // `horizontal_wrapped` stays as the backstop: if some font or DPI defeats
+    // the budget anyway, wrapping is far better than spilling out of the pane
+    // and inflating `available_width()` for every section below.
+    const XYZ_INTERACT_W: f32 = 24.0;
+    const XYZ_SPACING: f32 = 3.0;
+    let widest = x_mm.abs().max(y_mm.abs()).max(z_mm.abs());
+    let decimals = if widest >= 1000.0 { 0 } else { 1 };
+
     ui.scope(|ui| {
         ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-        ui.horizontal(|ui| {
+        ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+        ui.spacing_mut().interact_size.x = XYZ_INTERACT_W;
+        ui.spacing_mut().item_spacing.x = XYZ_SPACING;
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("X").color(TEXT_SECONDARY).small());
             if ui
-                .add(egui::DragValue::new(&mut x_mm).speed(step))
+                .add(
+                    egui::DragValue::new(&mut x_mm)
+                        .speed(step)
+                        .max_decimals(decimals),
+                )
                 .changed()
-                && let Some((vx, vy, vz)) =
-                    patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
             {
-                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                dirty.mark_all();
+                apply(viewer, x_mm, y_mm, z_mm);
             }
             ui.label(RichText::new("Y").color(TEXT_SECONDARY).small());
             if ui
-                .add(egui::DragValue::new(&mut y_mm).speed(step))
+                .add(
+                    egui::DragValue::new(&mut y_mm)
+                        .speed(step)
+                        .max_decimals(decimals),
+                )
                 .changed()
-                && let Some((vx, vy, vz)) =
-                    patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
             {
-                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                dirty.mark_all();
+                apply(viewer, x_mm, y_mm, z_mm);
             }
             ui.label(RichText::new("Z").color(TEXT_SECONDARY).small());
             if ui
-                .add(egui::DragValue::new(&mut z_mm).speed(step))
+                .add(
+                    egui::DragValue::new(&mut z_mm)
+                        .speed(step)
+                        .max_decimals(decimals),
+                )
                 .changed()
-                && let Some((vx, vy, vz)) =
-                    patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
             {
-                viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
-                viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
-                viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
-                dirty.mark_all();
+                apply(viewer, x_mm, y_mm, z_mm);
             }
         });
     });

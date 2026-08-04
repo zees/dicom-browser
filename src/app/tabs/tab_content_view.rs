@@ -19,7 +19,14 @@ pub(super) fn show_active_tab_content(
                 show_loading_spinner(ui, "Fetching instance...");
             }
             TabContent::Attribute { viewer, .. } => {
-                viewer.show_inline(ui);
+                // A double-clicked beam row in the RT Plan overview opens the
+                // MLC viewer, exactly as the tab menu's "View MLC Leaves" does.
+                if let Some(request) = viewer.show_inline(ui) {
+                    actions.push(TabAction::ViewMlcLeaves {
+                        tab_idx: active,
+                        beam_number: request.beam_number,
+                    });
+                }
             }
             TabContent::Mpr {
                 loading,

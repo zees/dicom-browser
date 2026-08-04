@@ -11,6 +11,7 @@ mod search;
 mod tree_view;
 
 use self::detail_dialog::AttributeDetailState;
+pub use self::rt_panel::OpenMlcViewer;
 use self::rt_panel::RtCache;
 
 #[derive(Default)]
@@ -93,7 +94,10 @@ impl AttributeEditorDialog {
         self.file.is_some() || self.view_tree.is_some()
     }
 
-    pub fn show_inline(&mut self, ui: &mut egui::Ui) {
+    /// Returns [`OpenMlcViewer`] when the user double-clicked a beam row of an
+    /// RT Plan's Beam Overview: the editor has no tabs of its own, so opening
+    /// the MLC viewer is the caller's job.
+    pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<OpenMlcViewer> {
         if let Some((msg, is_err)) = self.status_msg.clone() {
             let color = if is_err {
                 Color32::from_rgb(200, 60, 60)
@@ -121,7 +125,7 @@ impl AttributeEditorDialog {
                         .color(Color32::GRAY),
                 );
             });
-            return;
+            return None;
         }
 
         if let Some(c) = crate::ui::text_colors::resolved().attribute_default {
@@ -144,17 +148,19 @@ impl AttributeEditorDialog {
         }
 
         self.show_search_bar(ui);
+        let mut open_mlc = None;
         if self.has_rt_content() {
             egui::Panel::bottom("rt_summary_inline")
                 .resizable(true)
                 .min_size(80.0)
                 .default_size(220.0)
                 .show(ui, |ui| {
-                    self.show_rt_panel(ui);
+                    open_mlc = self.show_rt_panel(ui);
                 });
         }
         self.show_tree(ui, ui.available_height());
         self.show_detail_dialog(ui.ctx());
         self.show_roi_preview_dialog(ui.ctx());
+        open_mlc
     }
 }

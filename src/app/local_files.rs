@@ -164,6 +164,8 @@ impl DicomBrowserApp {
         path: std::path::PathBuf,
         // Patient of the plan tab this was opened from.
         group: TabGroup,
+        // Beam Number to open on, when the caller asked for a particular beam.
+        preselect_beam: Option<i32>,
     ) -> usize {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
@@ -171,9 +173,19 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
+            if let Some(number) = preselect_beam
+                && let Some(TabContent::MlcLeaves { viewer, .. }) =
+                    self.instance_tabs.get_mut(idx).map(|t| &mut t.content)
+            {
+                viewer.request_beam_number(number);
+            }
             return idx;
         }
 
+        let mut viewer = Box::new(crate::ui::mlc_view::MlcView::default());
+        if let Some(number) = preselect_beam {
+            viewer.request_beam_number(number);
+        }
         let tab_idx = self.instance_tabs.len();
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
@@ -182,7 +194,7 @@ impl DicomBrowserApp {
             detail: None,
             content: TabContent::MlcLeaves {
                 sop_uid,
-                viewer: Box::new(crate::ui::mlc_view::MlcView::default()),
+                viewer,
                 loading: true,
             },
         });
