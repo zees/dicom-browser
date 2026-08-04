@@ -45,6 +45,10 @@ pub struct MlcView {
     /// derived per frame: `segment_meterset` allocates, and it logs a warning for
     /// a plan without usable weights — once per frame would fill the log.
     meterset: Option<(usize, SegmentMeterset)>,
+    /// Beam Number asked for before the plan arrived (the plan is parsed on a
+    /// worker thread, so a caller that opens the viewer on a particular beam
+    /// always asks first). Resolved to an index and cleared by [`Self::set_plan`].
+    pending_beam_number: Option<i32>,
 }
 
 impl Default for MlcView {
@@ -60,6 +64,7 @@ impl Default for MlcView {
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             fluence_cache: None,
             meterset: None,
+            pending_beam_number: None,
         }
     }
 }
@@ -72,6 +77,37 @@ impl MlcView {
         self.selected_cp = 0;
         self.fluence_cache = None;
         self.meterset = None;
+        if let Some(number) = self.pending_beam_number.take() {
+            self.select_beam_number(number);
+        }
+    }
+
+    /// Open on the beam with Beam Number `number` (300A,00C0). Applied at once
+    /// when the plan is already loaded — re-focusing an MLC tab that is already
+    /// open — and otherwise remembered until [`Self::set_plan`] delivers it.
+    ///
+    /// Selection is by beam *number* rather than index because callers read the
+    /// number off the plan's attributes, in whatever order they list them, while
+    /// the viewer indexes the Beam Sequence.
+    pub fn request_beam_number(&mut self, number: i32) {
+        if self.plan.is_some() {
+            self.select_beam_number(number);
+        } else {
+            self.pending_beam_number = Some(number);
+        }
+    }
+
+    /// Move the selection to the beam with Beam Number `number`; a number no
+    /// beam carries leaves the selection alone.
+    fn select_beam_number(&mut self, number: i32) {
+        let Some(index) = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.beams.iter().position(|b| b.number == number))
+        else {
+            return;
+        };
+        self.select_beam(index);
     }
 
     /// Follow a live change of the orientation-marker setting, as the MPR
@@ -83,7 +119,7 @@ impl MlcView {
     /// Select the beam at `index` (out-of-range indices are ignored), as a click
     /// on its row in the beam table would. The fluence and meterset caches are
     /// keyed by beam index and refresh themselves, so only the selection moves.
-    pub fn select_beam(&mut self, index: usize) {
+    fn select_beam(&mut self, index: usize) {
         let beam_count = self.plan.as_ref().map_or(0, |p| p.beams.len());
         if index >= beam_count {
             return;

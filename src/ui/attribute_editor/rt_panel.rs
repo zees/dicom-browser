@@ -5,6 +5,16 @@ use crate::ui::mpr_viewer::structure_preview::StructurePreview;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
+/// A double-click on a row of the RT Plan Beam Overview: open the MLC viewer
+/// for the plan being shown, on this beam — the same viewer the tree's
+/// "View MLC Leaves" opens.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenMlcViewer {
+    /// Beam Number (300A,00C0) of the double-clicked row. `None` when the row
+    /// carries none that parses, in which case the viewer opens on its first beam.
+    pub beam_number: Option<i32>,
+}
+
 #[derive(Default)]
 pub(super) enum RtCache {
     #[default]
@@ -76,9 +86,11 @@ impl AttributeEditorDialog {
         }
     }
 
-    pub(super) fn show_rt_panel(&mut self, ui: &mut egui::Ui) {
+    /// Returns a request to open the MLC viewer when a beam row was
+    /// double-clicked; the caller owns the tab system that opens it.
+    pub(super) fn show_rt_panel(&mut self, ui: &mut egui::Ui) -> Option<OpenMlcViewer> {
         let mut double_clicked_roi: Option<String> = None;
-        let mut double_clicked_beam: Option<(String, String)> = None;
+        let mut double_clicked_beam: Option<String> = None;
         match &self.rt_cache {
             RtCache::NotRt | RtCache::NotComputed => {}
             RtCache::RtStruct(rows) => {
@@ -99,9 +111,11 @@ impl AttributeEditorDialog {
         if let Some(name) = double_clicked_roi {
             self.open_roi_preview(&name);
         }
-        if let Some((number, name)) = double_clicked_beam {
-            self.open_beam_mlc_preview(&number, &name);
-        }
+        // A row with an unparseable Beam Number still opens the viewer — it just
+        // cannot say which beam, and the viewer keeps its own first-beam default.
+        double_clicked_beam.map(|number| OpenMlcViewer {
+            beam_number: number.trim().parse::<i32>().ok(),
+        })
     }
 
     /// Renders the ROI Overview table. Returns the ROI **name** of a row that was
@@ -254,10 +268,10 @@ impl AttributeEditorDialog {
         double_clicked
     }
 
-    /// Renders the Beam Overview table. Returns the (beam number, beam name) of
-    /// a row that was double-clicked this frame, if any (used to open the MLC
-    /// viewer dialog on that beam).
-    fn show_rtplan_table(ui: &mut egui::Ui, beams: &[BeamRow]) -> Option<(String, String)> {
+    /// Renders the Beam Overview table. Returns the **beam number** of a row
+    /// that was double-clicked this frame, if any (used to open the MLC viewer
+    /// on that beam).
+    fn show_rtplan_table(ui: &mut egui::Ui, beams: &[BeamRow]) -> Option<String> {
         if beams.is_empty() {
             ui.label(
                 RichText::new("No beams found.")
@@ -266,7 +280,7 @@ impl AttributeEditorDialog {
             );
             return None;
         }
-        let mut double_clicked: Option<(String, String)> = None;
+        let mut double_clicked: Option<String> = None;
 
         egui::ScrollArea::both()
             .id_salt("rtplan_scroll")
@@ -347,8 +361,7 @@ impl AttributeEditorDialog {
                                     ui.label(RichText::new(&b.isocenter).small());
                                 });
                                 if r.response().double_clicked() {
-                                    double_clicked =
-                                        Some((b.beam_number.clone(), b.beam_name.clone()));
+                                    double_clicked = Some(b.beam_number.clone());
                                 }
                             });
                         }
@@ -399,74 +412,6 @@ impl AttributeEditorDialog {
             });
         if !open {
             self.roi_preview = None;
-        }
-    }
-
-    /// Open (or re-target) the MLC viewer dialog on the beam identified by
-    /// `number`/`name`. The plan is parsed from the loaded file on first use and
-    /// then kept in the viewer; a later double-click only moves the selection.
-    ///
-    /// The Beam Overview rows are sorted by beam number while the viewer indexes
-    /// the plan's Beam Sequence order, so the beam is looked up by its number
-    /// (falling back to its name for plans without a usable Beam Number).
-    fn open_beam_mlc_preview(&mut self, number: &str, name: &str) {
-        if self.mlc_preview.is_none() {
-            let Some(file) = &self.file else {
-                return;
-            };
-            let Some(plan) = crate::app::parse_rtplan(&file.obj) else {
-                return;
-            };
-            let mut view = Box::new(crate::ui::mlc_view::MlcView::default());
-            view.set_plan(plan);
-            self.mlc_preview = Some(view);
-        }
-
-        let Some(view) = self.mlc_preview.as_mut() else {
-            return;
-        };
-        let Some(plan) = view.plan.as_ref() else {
-            return;
-        };
-        let wanted_number = number.trim().parse::<i32>().ok();
-        let wanted_name = name.trim();
-        let idx = plan
-            .beams
-            .iter()
-            .position(|b| wanted_number.is_some_and(|n| b.number == n))
-            .or_else(|| {
-                plan.beams
-                    .iter()
-                    .position(|b| !wanted_name.is_empty() && b.name.trim() == wanted_name)
-            });
-        if let Some(idx) = idx {
-            view.select_beam(idx);
-        }
-    }
-
-    /// Render the MLC viewer dialog window, if one is open.
-    pub(super) fn show_mlc_preview_dialog(&mut self, ctx: &egui::Context) {
-        let Some(view) = &mut self.mlc_preview else {
-            return;
-        };
-        let mut open = true;
-        let title = match view.plan.as_ref() {
-            Some(plan) => format!("MLC — {}", plan.label),
-            None => "MLC".to_owned(),
-        };
-        egui::Window::new(title)
-            .id(egui::Id::new("mlc_viewer_dialog"))
-            .open(&mut open)
-            .resizable(true)
-            .default_width(900.0)
-            .default_height(600.0)
-            .min_width(400.0)
-            .min_height(300.0)
-            .show(ctx, |ui| {
-                view.show(ui);
-            });
-        if !open {
-            self.mlc_preview = None;
         }
     }
 }

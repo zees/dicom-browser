@@ -458,11 +458,7 @@ fn push_contribution(
     });
 }
 
-/// Parse an RT Plan object into the model the MLC Viewer renders. Returns
-/// `None` when the object carries no Beam Sequence. Also used directly (off the
-/// worker path) by the attribute editor's MLC preview dialog, where the plan
-/// file is already loaded.
-pub(crate) fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
+fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let plan_label = prim_str(obj, TAG_RT_PLAN_LABEL);
     let plan_name = prim_str(obj, TAG_RT_PLAN_NAME);
     let label = if !plan_label.is_empty() {

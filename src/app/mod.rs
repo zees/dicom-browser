@@ -38,7 +38,6 @@ mod workspace_ops;
 mod workspace_restore;
 mod zip_extract;
 
-pub(crate) use rtplan_worker::parse_rtplan;
 pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
 

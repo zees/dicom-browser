@@ -338,7 +338,10 @@ impl DicomBrowserApp {
                         ctx2.request_repaint();
                     });
                 }
-                TabAction::ViewMlcLeaves(tab_idx) => {
+                TabAction::ViewMlcLeaves {
+                    tab_idx,
+                    beam_number,
+                } => {
                     let Some(tab) = self.instance_tabs.get(tab_idx) else {
                         continue;
                     };
@@ -360,6 +363,7 @@ impl DicomBrowserApp {
                                 sel.sop_uid,
                                 sel.sop_class_uid,
                                 group,
+                                beam_number,
                             );
                         }
                         // Plans loaded from disk aren't in any backend — open the
@@ -370,7 +374,7 @@ impl DicomBrowserApp {
                             group,
                             ..
                         } => {
-                            self.open_local_mlc_viewer(ctx, sop_uid, path, group);
+                            self.open_local_mlc_viewer(ctx, sop_uid, path, group, beam_number);
                         }
                     }
                     self.status = "Loading MLC leaves…".to_owned();
