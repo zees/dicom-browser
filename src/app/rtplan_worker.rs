@@ -10,8 +10,8 @@ use log::debug;
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, RtControlPoint,
-    RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam,
+    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, PlanSite, PlanSiteCode,
+    RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam,
 };
 
 use super::types::TaskResult;
@@ -19,8 +19,17 @@ use super::types::TaskResult;
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
 const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
+const TAG_RT_PLAN_DESCRIPTION: Tag = Tag(0x300A, 0x0004);
 const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
 const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
+const TAG_TREATMENT_PROTOCOLS: Tag = Tag(0x300A, 0x0009);
+/// Retired, and still written by older planning systems.
+const TAG_TREATMENT_SITES: Tag = Tag(0x300A, 0x000B);
+const TAG_TREATMENT_SITE: Tag = Tag(0x3010, 0x0077);
+const TAG_TREATMENT_SITE_CODE_SEQ: Tag = Tag(0x3010, 0x0078);
+const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
+const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
+const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
 const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
 const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
@@ -466,6 +475,8 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
 
     Some(RtPlan {
         label,
+        description: prim_str(obj, TAG_RT_PLAN_DESCRIPTION),
+        site: parse_plan_site(obj),
         sop_instance_uid: prim_str(obj, TAG_SOP_INSTANCE_UID),
         datetime: format_dicom_datetime(
             &prim_str(obj, TAG_RT_PLAN_DATE),
@@ -474,6 +485,65 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
         beams,
         dose_ref_points: parse_dose_ref_points(obj),
     })
+}
+
+/// The plan's own statement of the site it treats, from whichever of the three
+/// tags the writer happened to use — see [`PlanSite`].
+///
+/// All of it is optional, all of it degrades to nothing, and what was found is
+/// logged: whether a given planning system writes any of this is a question
+/// best answered from a log line about a real plan.
+fn parse_plan_site(obj: &DefaultDicomObject) -> PlanSite {
+    // (300A,000B) is VM 1-n, and `to_str` joins multiple values with a
+    // backslash. Left as-is: every consumer tokenises, and a backslash is not
+    // part of a word.
+    let text: Vec<String> = [
+        TAG_TREATMENT_SITE,
+        TAG_TREATMENT_SITES,
+        TAG_TREATMENT_PROTOCOLS,
+    ]
+    .iter()
+    .map(|&tag| prim_str(obj, tag))
+    .filter(|s| !s.is_empty())
+    .collect();
+
+    let codes: Vec<PlanSiteCode> = obj
+        .element_opt(TAG_TREATMENT_SITE_CODE_SEQ)
+        .ok()
+        .flatten()
+        .and_then(|elem| match elem.value() {
+            DicomValue::Sequence(seq) => Some(seq.items()),
+            _ => None,
+        })
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| PlanSiteCode {
+                    scheme: item_str(item, TAG_CODING_SCHEME_DESIGNATOR),
+                    value: item_str(item, TAG_CODE_VALUE),
+                    meaning: item_str(item, TAG_CODE_MEANING),
+                })
+                .filter(|c| !c.value.is_empty() || !c.meaning.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let site = PlanSite { text, codes };
+    if site.is_empty() {
+        log::debug!(
+            "[rtplan] no treatment site: (3010,0077), (3010,0078) and (300A,000B) all absent or empty"
+        );
+    } else {
+        log::debug!(
+            "[rtplan] treatment site: text {:?}, codes {:?}",
+            site.text,
+            site.codes
+                .iter()
+                .map(|c| format!("{}:{} '{}'", c.scheme, c.value, c.meaning))
+                .collect::<Vec<_>>()
+        );
+    }
+    site
 }
 
 /// Dose references of structure type COORDINATES that carry Dose Reference Point

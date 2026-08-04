@@ -3,6 +3,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::super::MprViewer;
+use super::super::body_region;
 use super::super::linac_room;
 use super::super::structure_cache;
 use super::super::types::PaneDirtyFlags;
@@ -252,6 +253,9 @@ pub(super) fn render_mlc_view(
     );
 
     // ── Room's-eye linac model (bottom-right) ────────────────────────────────
+    // The region is a guess from the plan's own words — nothing in the plan
+    // relates the isocenter to a drawing of a body — and `None` means the words
+    // did not say, which draws the placement the room had before plan-27.
     // Not the mannequin the other panes get: this view is drawn *from the
     // source*, so the machine is precisely what a patient-frame badge cannot
     // show, and the figure reshapes on every control point in a way that reads
@@ -262,12 +266,18 @@ pub(super) fn render_mlc_view(
         && rect.width() >= linac_room::MIN_PANE_SIDE
         && rect.height() >= linac_room::MIN_PANE_SIDE
     {
+        let region = body_region::classify(&body_region::SiteEvidence::gather(
+            viewer.rt_plan.as_ref(),
+            &viewer.structures,
+            viewer.series_description.as_deref(),
+        ));
         linac_room::draw(
             &painter,
             linac_room::badge_rect(rect),
             &beam,
             gantry_deg,
             support_deg,
+            region,
         );
     }
 

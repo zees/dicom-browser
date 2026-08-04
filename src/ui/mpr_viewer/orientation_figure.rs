@@ -123,6 +123,21 @@ const HEAD_CENTER: [f32; 3] = [0.0, -0.005, 0.850];
 const HAND_LEFT: [f32; 3] = [0.306, -0.022, -0.030];
 const HAND_RIGHT: [f32; 3] = [-0.306, -0.022, -0.030];
 const HAND_HALF: [f32; 3] = [0.040, 0.050, 0.048];
+/// Top and bottom of the torso's cross-section stack (shoulders → hips).
+const TORSO_TOP_Z: f32 = 0.645;
+const TORSO_BOTTOM_Z: f32 = 0.020;
+
+// Superior–inferior landmarks, for callers that slide the figure against
+// something else — the linac room moves the couch so that one of these sits at
+// the isocenter. They live here, with the geometry they are read off, so a
+// reshaped mannequin takes them with it.
+
+/// Mid-skull.
+pub(super) const HEAD_LANDMARK_Z: f32 = HEAD_CENTER[2];
+/// Middle of the torso: lower thorax / upper abdomen.
+pub(super) const TORSO_LANDMARK_Z: f32 = 0.5 * (TORSO_TOP_Z + TORSO_BOTTOM_Z);
+/// The figure's own origin, level with the hips.
+pub(super) const PELVIS_LANDMARK_Z: f32 = 0.0;
 
 const BODY_COLOR: Color32 = Color32::from_rgb(226, 218, 200);
 const NOSE_COLOR: Color32 = Color32::from_rgb(96, 156, 255);
@@ -195,10 +210,10 @@ fn build_figure() -> Vec<BodyPart> {
     // waist, hips).
     let mut torso = Vec::with_capacity(16);
     for (z, hx, hy) in [
-        (0.645, 0.215, 0.100),
+        (TORSO_TOP_Z, 0.215, 0.100),
         (0.450, 0.200, 0.118),
         (0.245, 0.150, 0.098),
-        (0.020, 0.172, 0.104),
+        (TORSO_BOTTOM_Z, 0.172, 0.104),
     ] {
         for sx in [-1.0f32, 1.0] {
             for sy in [-1.0f32, 1.0] {

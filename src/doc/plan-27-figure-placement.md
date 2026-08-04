@@ -1,6 +1,6 @@
 # Plan 27 — Where on the patient the isocenter is
 
-Status: **proposed** (2026-08-04). Not implemented.
+Status: **implemented** (2026-08-04; awaiting manual GUI verification).
 
 Follow-on to [plan-26](plan-26-mlc-room-view.md), which put a schematic treatment room in
 the MLC pane. The room draws the machine from real numbers — gantry angle, table angle,
@@ -85,23 +85,29 @@ invariant — the table angle is applied exactly once, in `rot_vertical` about t
 — is untouched, and the frame-equivalence test keeps holding because both of its branches
 build from the same `patient_parts()`.
 
-## The framing problem, and the room window
+## The framing problem, and where the cut belongs
 
 Shifting the body by 0.85 units grows the cylinder it sweeps under a table kick from a
 radius of 1.06 to about 1.9. Feed that to `fit_envelope` and the machine shrinks to
 roughly 60 % — a head plan and a pelvis plan would draw the same linac at two different
 sizes, which is the failure plan-26 introduced the fixed envelope to avoid.
 
-The fix is to keep the envelope exactly as it is and **clip the body to it**: a fixed
-window along the couch axis, the couch's present extent, with everything beyond the foot
-edge clamped onto it. The couch and the patient's legs then run out of the picture, which
-is what a room photograph looks like anyway. Concretely, clamping every point's couch-axis
-coordinate to the window is exact for the couch slab (a box) and bulges an already
-schematic mannequin by at most a millimetre of badge at the cut.
+So the envelope stays exactly as it is — it never looked at the body, only at the volume
+the machine moves in — and what leaves it is **cut at the frame, not in the world**: the
+badge gets its own clip rect and the couch and legs simply run out of the picture, the way
+a photograph of a room does.
 
-Rejected alternatives: growing the envelope (machine size varies per plan — no); dropping
-whole parts outside the window (a foot vanishing while the shin stays reads as an
-amputation).
+> **The first implementation cut in world space instead** — clamping every point's
+> couch-axis coordinate into a window that ended at `COUCH_FOOT_Z`. That is exactly where
+> the pedestal stands, so a head plan drew a torso on a stub of table that stopped at its
+> own base. The lesson generalises: a cut that is meant to read as *"the frame ends here"*
+> has to happen at the frame. Cutting the model instead makes the model look broken.
+>
+> The couch top is therefore rigid: both ends move by the same shift, and a test asserts
+> it. Shortening the slab was half of what made the stub.
+
+Rejected alternative: growing the envelope so everything fits, which varies the machine's
+size per plan.
 
 ## Guessing the region
 
@@ -154,13 +160,27 @@ English, since the labels in this data are frequently German:
 the site; a word that is ambiguous should abstain, not vote. `CERVICAL SPINE` and
 `LUMBAR SPINE` as phrases can be added if the abstention proves too cautious in practice.
 
+### One thing the proposal missed: German compounds
+
+Whole-token matching finds `Prostata` and misses `Prostatakarzinom` — and German writes
+most of its site labels as one word, so the token rule alone would have left the German
+half of the vocabulary nearly inert. The implementation therefore adds a **stem** list
+matched *inside* a token: `PROSTAT`, `HIRN`, `SCHÄDEL`, `LEBER`, `LUNGE`, `MAMMA`,
+`BECKEN`, …
+
+That is exactly the substring matching the rest of the module forbids, so the list is
+short, deliberate, and each entry was checked against the compounds it could land inside.
+`BLASE` is *not* a stem, because it sits inside *Gallenblase*, which is on the other side
+of the diaphragm; bladder stays a whole-token match. `HIP` is not a stem either, or
+*Hippocampus* would be treated in the pelvis. Both collisions are pinned by tests.
+
 ## Changes
 
 | Piece | Where | LOC |
 |---|---|---|
 | Parse the treatment-site tags into a `PlanSite` on `RtPlan` | `rtplan_worker.rs`, `model/rt_plan.rs` | ~25 |
 | `BodyRegion`, tokeniser, keyword table, code table, `classify` | `body_region.rs` (new) | ~130 |
-| Landmark shift + room-window clamp; pedestal split out | `linac_room.rs` | ~30 |
+| Rigid landmark shift, badge clip rect, pedestal left behind | `linac_room.rs` | ~30 |
 | Gather the sources, pass the region to `draw` | `mlc_pane.rs` | ~15 |
 | Tests | `body_region.rs`, `linac_room.rs` | ~100 |
 
@@ -171,9 +191,11 @@ Tests: `HEART` does not score as `EAR`; a prostate plan whose structure set carr
 dozen abdominal OARs still classifies as Pelvis; a plan with nothing recognisable returns
 `None` and renders identically to today (a pin worth having — it is the "changed nothing
 for most plans" guarantee); the landmark for each region projects onto the isocenter
-cross; the fit envelope, and therefore the machine's size on screen, is identical for all
-three regions; plan-26's frame-equivalence and table-angle tests still pass with a shift
-applied.
+cross; the couch slides rigidly and the body keeps every part it had, both ends moving by
+the same shift; the machine stays inside the fit envelope at every gantry angle, so the
+frame never cuts *it*; the unshifted placement fits entirely inside the badge, so an
+unclassified plan is never clipped; plan-26's frame-equivalence and table-angle tests still
+pass, now run for every placement.
 
 ## Risks
 
@@ -192,10 +214,26 @@ applied.
 - **Three positions is a coarse quantisation.** Head-and-neck lands on Head, a lower-limb
   plan on nothing. Both are honest at this resolution; the alternative is a continuous
   placement, which needs a real superior-inferior coordinate the plan does not carry.
-- **The couch runs out of frame.** Intended, but it does mean the foot end of the table is
-  no longer a thing you can point at. Nothing in the widget ever depended on it.
+- **The couch runs out of frame.** Intended — it is what a room looks like — but it does
+  mean the foot end of the table is no longer a thing you can point at. Nothing in the
+  widget ever depended on it. The badge's clip rect is what keeps the overflow off the
+  aperture image it sits on; without it the couch would draw across the MLC view.
 
-## Open decision
+## Open decision — settled at implementation
 
-**Should an unclassified plan look like today's pelvis placement, or a neutral mid-torso
-one?** Recommended: today's, so the change is invisible for every plan it cannot classify.
+**An unclassified plan keeps the pelvis placement**, so the change is invisible for every
+plan the words cannot classify. `table_shift(None) == table_shift(Some(Pelvis)) == 0`, and
+a test asserts the two produce byte-identical geometry.
+
+## Not done, deliberately
+
+- **No table of SNOMED code values.** The coded path matches the code's `CodeMeaning`
+  instead, which is controlled vocabulary and tokenises well. A numeric table transcribed
+  from memory misclassifies silently when one digit is wrong; codes whose meaning does not
+  classify are logged at `debug!`, so the table can be added later from codes that were
+  actually seen in the wild.
+- **`BodyPartExamined (0018,0015)`** is still unparsed — the next source to add if the plan
+  text turns out to be thin.
+- **No caching.** Classification tokenises a few dozen short strings per frame with one
+  small allocation per token. If it ever shows up in a profile, memoise it next to
+  `bev_state.active_beam`.

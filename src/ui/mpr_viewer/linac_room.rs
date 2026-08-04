@@ -34,6 +34,7 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke};
 use crate::model::RtPlanBeam;
 
 use super::bev;
+use super::body_region::BodyRegion;
 use super::geometry::{add3, cross3, normalize3, scale3};
 use super::orientation_figure::{self, BodyPart, ViewBasis};
 
@@ -285,24 +286,53 @@ fn machine_parts(dir: [f32; 3], axis: [f32; 3], up: [f32; 3], sad: f32) -> Vec<B
 // The patient on the couch
 // ---------------------------------------------------------------------------
 
+/// How far the table top slides so that `region` sits at the isocenter.
+///
+/// Always ≤ 0, i.e. toward the patient's feet: the landmarks are all at or
+/// above the figure's origin, and bringing one down to the isocenter retracts
+/// the couch. That is also the real movement — a head treatment has the couch
+/// barely extended, a pelvis treatment pushed further in.
+fn table_shift(region: Option<BodyRegion>) -> f32 {
+    -match region {
+        Some(BodyRegion::Head) => orientation_figure::HEAD_LANDMARK_Z,
+        Some(BodyRegion::Torso) => orientation_figure::TORSO_LANDMARK_Z,
+        // No region guessed: the placement this widget had before plan-27.
+        Some(BodyRegion::Pelvis) | None => orientation_figure::PELVIS_LANDMARK_Z,
+    }
+}
+
 /// Mannequin, couch and pedestal at table 0 — the room frame and patient LPS
 /// coincide there, so the plan-25 figure is used exactly as it is defined.
 ///
-/// The isocenter is the figure's own origin. Where the beam really enters the
-/// body is the pane's numeric readout's business and the beam-plane image's;
-/// this widget is a picture of two angles and a distance.
-fn patient_parts() -> Vec<BodyPart> {
+/// The table top and the patient on it slide by [`table_shift`] so that the
+/// treated region is at the isocenter. **The pedestal does not move**: the base
+/// is bolted to the floor and the top slides over it, which is what a
+/// longitudinal couch position is — and it is also what stops the couch from
+/// appearing to drift away from what holds it up.
+///
+/// **The couch top and the body slide rigidly and are never shortened.** They
+/// simply leave the badge on the foot side, where the badge's own clip rect cuts
+/// them — the room continuing past the frame, as a photograph of one would.
+/// Cutting them in *world* space instead is what made a head plan look like a
+/// torso on a stub of table: the cut landed exactly on the pedestal, so the
+/// couch appeared to end at its own base.
+///
+/// The machine keeps its size across regions regardless, because
+/// [`fit_envelope`] never looked at the body's actual extent — only at a fixed
+/// envelope the machine lives in.
+fn patient_parts(region: Option<BodyRegion>) -> Vec<BodyPart> {
+    let shift = table_shift(region);
     let mut parts: Vec<BodyPart> = orientation_figure::figure_parts()
         .iter()
         .map(|p| BodyPart {
-            pts: p.pts.clone(),
+            pts: p.pts.iter().map(|&q| [q[0], q[1], q[2] + shift]).collect(),
             color: p.color,
         })
         .collect();
 
     let span = (COUCH_HEAD_Z - COUCH_FOOT_Z) / COUCH_SEGMENTS as f32;
     for i in 0..COUCH_SEGMENTS {
-        let z0 = COUCH_FOOT_Z + span * i as f32;
+        let z0 = COUCH_FOOT_Z + shift + span * i as f32;
         parts.push(BodyPart {
             pts: aabb(
                 [-HALF_W, COUCH_TOP_Y, z0],
@@ -387,9 +417,17 @@ fn arc_parts(dashes: &[(f32, f32)], sad: f32) -> Vec<BodyPart> {
 // ---------------------------------------------------------------------------
 
 /// The whole room at one control point.
-fn build_scene(gantry_deg: f32, table_deg: f32, sad: f32, arc: &[(f32, f32)]) -> Vec<BodyPart> {
-    // The table angle enters here and nowhere else.
-    let mut parts: Vec<BodyPart> = patient_parts()
+fn build_scene(
+    gantry_deg: f32,
+    table_deg: f32,
+    sad: f32,
+    arc: &[(f32, f32)],
+    region: Option<BodyRegion>,
+) -> Vec<BodyPart> {
+    // The table angle enters here and nowhere else. The longitudinal shift is
+    // already baked into `patient_parts`, in the patient's own frame, so it
+    // turns with the couch exactly as it should.
+    let mut parts: Vec<BodyPart> = patient_parts(region)
         .into_iter()
         .map(|p| BodyPart {
             pts: p.pts.iter().map(|&v| rot_vertical(v, -table_deg)).collect(),
@@ -459,6 +497,7 @@ pub(super) fn draw(
     beam: &RtPlanBeam,
     gantry_deg: f32,
     table_deg: f32,
+    region: Option<BodyRegion>,
 ) {
     // A missing or absurd SAD would otherwise put the head off the badge or
     // inside the patient; 1000 mm is the ordinary machine.
@@ -468,10 +507,19 @@ pub(super) fn draw(
         .unwrap_or(DEFAULT_SAD_MM);
     let sad = sad_mm * UNITS_PER_MM;
 
+    // The badge is a window on the room, and the couch is longer than the
+    // window: for a head plan it slides far enough that the patient's legs and
+    // the foot of the table belong outside. Clipping here, at the frame, is what
+    // lets them leave rather than be cut short in the world — and it is the only
+    // thing keeping them off the aperture image the badge sits on. The machine
+    // is inside the fit envelope at every angle, so it is never the thing the
+    // frame cuts.
+    let painter = painter.with_clip_rect(rect);
+
     let basis = ViewBasis::for_fixed_view(scale3(ROOM_EYE, -1.0), ROOM_UP);
-    let scene = build_scene(gantry_deg, table_deg, sad, &arc_dashes(beam));
+    let scene = build_scene(gantry_deg, table_deg, sad, &arc_dashes(beam), region);
     let Some(fit) =
-        orientation_figure::draw_parts(painter, rect, &basis, &scene, Some(&fit_envelope(sad)))
+        orientation_figure::draw_parts(&painter, rect, &basis, &scene, Some(&fit_envelope(sad)))
     else {
         return;
     };
@@ -503,6 +551,13 @@ mod tests {
 
     const SAD: f32 = 1000.0 * UNITS_PER_MM;
     const Z_AXIS: [f32; 3] = [0.0, 0.0, 1.0];
+    /// Every figure placement, including "the plan did not say".
+    const ALL_REGIONS: [Option<BodyRegion>; 4] = [
+        None,
+        Some(BodyRegion::Head),
+        Some(BodyRegion::Torso),
+        Some(BodyRegion::Pelvis),
+    ];
 
     fn room_basis() -> ViewBasis {
         ViewBasis::for_fixed_view(scale3(ROOM_EYE, -1.0), ROOM_UP)
@@ -643,8 +698,11 @@ mod tests {
     fn the_table_angle_leaves_the_machine_alone() {
         for t in [0.0, 15.0, 90.0, -30.0, 180.0] {
             for g in [0.0, 45.0, 200.0] {
-                let a = centroid(&build_scene(g, 0.0, SAD, &[])[patient_parts().len() + HEAD]);
-                let b = centroid(&build_scene(g, t, SAD, &[])[patient_parts().len() + HEAD]);
+                let a = centroid(
+                    &build_scene(g, 0.0, SAD, &[], None)[patient_parts(None).len() + HEAD],
+                );
+                let b =
+                    centroid(&build_scene(g, t, SAD, &[], None)[patient_parts(None).len() + HEAD]);
                 for i in 0..3 {
                     assert!((a[i] - b[i]).abs() < 1e-5, "g={g} t={t}: head moved");
                 }
@@ -658,27 +716,31 @@ mod tests {
     /// test that catches a table angle applied twice.
     #[test]
     fn the_room_frame_is_the_patient_frame_rotated() {
-        for t in [0.0, 15.0, 90.0, -30.0, 180.0] {
-            for g in [0.0, 45.0, 200.0, 359.0] {
-                let room = build_scene(g, t, SAD, &[]);
-                // Patient frame: the body is unmoved and the whole machine —
-                // orbit axis and room vertical included — is turned by t.
-                let mut patient = patient_parts();
-                patient.extend(machine_parts(
-                    bev::beam_direction(g, t),
-                    rot_vertical(Z_AXIS, t),
-                    rot_vertical(ROOM_UP, t),
-                    SAD,
-                ));
-                assert_eq!(room.len(), patient.len());
-                for (i, (r, p)) in room.iter().zip(patient.iter()).enumerate() {
-                    for (a, b) in r.pts.iter().zip(p.pts.iter()) {
-                        let a = rot_vertical(*a, t);
-                        for k in 0..3 {
-                            assert!(
-                                (a[k] - b[k]).abs() < 1e-4,
-                                "g={g} t={t} part {i}: {a:?} != {b:?}"
-                            );
+        // Run it for every figure placement too: the longitudinal shift must
+        // ride along inside the patient's frame and not leak into the machine.
+        for region in ALL_REGIONS {
+            for t in [0.0, 15.0, 90.0, -30.0, 180.0] {
+                for g in [0.0, 45.0, 200.0, 359.0] {
+                    let room = build_scene(g, t, SAD, &[], region);
+                    // Patient frame: the body is unmoved and the whole machine
+                    // — orbit axis and room vertical included — is turned by t.
+                    let mut patient = patient_parts(region);
+                    patient.extend(machine_parts(
+                        bev::beam_direction(g, t),
+                        rot_vertical(Z_AXIS, t),
+                        rot_vertical(ROOM_UP, t),
+                        SAD,
+                    ));
+                    assert_eq!(room.len(), patient.len());
+                    for (i, (r, p)) in room.iter().zip(patient.iter()).enumerate() {
+                        for (a, b) in r.pts.iter().zip(p.pts.iter()) {
+                            let a = rot_vertical(*a, t);
+                            for k in 0..3 {
+                                assert!(
+                                    (a[k] - b[k]).abs() < 1e-4,
+                                    "{region:?} g={g} t={t} part {i}: {a:?} != {b:?}"
+                                );
+                            }
                         }
                     }
                 }
@@ -760,7 +822,8 @@ mod tests {
                 (180.0, [0.0, 1.0]),
                 (270.0, [-1.0, 0.0]),
             ] {
-                let head = centroid(&build_scene(g, t, SAD, &[])[patient_parts().len() + HEAD]);
+                let head =
+                    centroid(&build_scene(g, t, SAD, &[], None)[patient_parts(None).len() + HEAD]);
                 let d = basis.screen_dir(head);
                 let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
                 assert!(
@@ -771,9 +834,10 @@ mod tests {
         }
     }
 
-    /// The fit envelope is what keeps the machine still between control points.
+    /// The fit envelope is what keeps the machine still between control points
+    /// — and, since plan-27, the same size in a head plan as in a pelvis one.
     #[test]
-    fn the_fit_envelope_contains_the_scene_at_every_angle() {
+    fn the_fit_envelope_contains_the_scene_at_every_angle_and_placement() {
         let basis = room_basis();
         let env = fit_envelope(SAD);
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -784,19 +848,39 @@ mod tests {
             y0 = y0.min(d[1]);
             y1 = y1.max(d[1]);
         }
+        // The machine — every part of it, at every angle — must stay inside,
+        // because the envelope is what the badge is fitted to and anything
+        // outside it is cut off by the frame. The *body* is allowed out: a
+        // head plan slides the couch far enough that the legs leave the badge
+        // on purpose.
         for g in [0.0, 60.0, 137.0, 180.0, 300.0] {
-            for t in [0.0, 45.0, 90.0, 270.0] {
-                for part in build_scene(g, t, SAD, &[]) {
-                    for p in &part.pts {
-                        let d = basis.screen_dir(*p);
-                        assert!(
-                            d[0] >= x0 - 1e-3
-                                && d[0] <= x1 + 1e-3
-                                && d[1] >= y0 - 1e-3
-                                && d[1] <= y1 + 1e-3,
-                            "g={g} t={t}: {d:?} outside [{x0}..{x1}] x [{y0}..{y1}]"
-                        );
-                    }
+            for part in machine_parts(bev::beam_direction(g, 0.0), Z_AXIS, ROOM_UP, SAD) {
+                for p in &part.pts {
+                    let d = basis.screen_dir(*p);
+                    assert!(
+                        d[0] >= x0 - 1e-3
+                            && d[0] <= x1 + 1e-3
+                            && d[1] >= y0 - 1e-3
+                            && d[1] <= y1 + 1e-3,
+                        "machine at g={g}: {d:?} outside [{x0}..{x1}] x [{y0}..{y1}]"
+                    );
+                }
+            }
+        }
+        // The placement the widget falls back to must also fit entirely: an
+        // unclassified plan is never clipped, so it looks exactly as it did
+        // before plan-27.
+        for t in [0.0, 45.0, 90.0, 270.0] {
+            for part in build_scene(0.0, t, SAD, &[], None) {
+                for p in &part.pts {
+                    let d = basis.screen_dir(*p);
+                    assert!(
+                        d[0] >= x0 - 1e-3
+                            && d[0] <= x1 + 1e-3
+                            && d[1] >= y0 - 1e-3
+                            && d[1] <= y1 + 1e-3,
+                        "unshifted body at t={t}: {d:?} outside [{x0}..{x1}] x [{y0}..{y1}]"
+                    );
                 }
             }
         }
@@ -805,7 +889,7 @@ mod tests {
     /// The patient still faces up off the couch, and the couch is under them.
     #[test]
     fn the_patient_lies_supine_on_the_couch_at_table_zero() {
-        let parts = patient_parts();
+        let parts = patient_parts(None);
         let figure = orientation_figure::figure_parts().len();
         let couch = &parts[figure];
         let (cy0, _) = extent(couch, [0.0, 1.0, 0.0]);
@@ -818,5 +902,105 @@ mod tests {
             cy0 >= back - 1e-3,
             "couch top {cy0} is inside the patient {back}"
         );
+    }
+
+    // ── Figure placement (plan-27) ──────────────────────────────────────────
+
+    /// The point of the whole exercise: the guessed region ends up *at* the
+    /// isocenter, which is the origin.
+    #[test]
+    fn the_landmark_lands_on_the_isocenter() {
+        for (region, landmark) in [
+            (BodyRegion::Head, orientation_figure::HEAD_LANDMARK_Z),
+            (BodyRegion::Torso, orientation_figure::TORSO_LANDMARK_Z),
+            (BodyRegion::Pelvis, orientation_figure::PELVIS_LANDMARK_Z),
+        ] {
+            let shifted = landmark + table_shift(Some(region));
+            assert!(shifted.abs() < 1e-6, "{region:?}: landmark at {shifted}");
+        }
+    }
+
+    /// No region guessed must be byte-for-byte the picture from before
+    /// plan-27 — the "changed nothing for plans it cannot classify" guarantee.
+    #[test]
+    fn an_unguessed_region_is_the_pelvis_placement() {
+        assert_eq!(table_shift(None), 0.0);
+        let unknown = patient_parts(None);
+        let pelvis = patient_parts(Some(BodyRegion::Pelvis));
+        assert_eq!(unknown.len(), pelvis.len());
+        for (a, b) in unknown.iter().zip(pelvis.iter()) {
+            assert_eq!(a.pts, b.pts);
+        }
+        assert_eq!(
+            unknown.len(),
+            orientation_figure::figure_parts().len() + COUCH_SEGMENTS + 1
+        );
+    }
+
+    /// The table top slides; the base stays bolted to the floor.
+    #[test]
+    fn the_pedestal_does_not_move_with_the_table_top() {
+        let pedestal = |region| {
+            let parts = patient_parts(region);
+            centroid(&parts[parts.len() - 1])
+        };
+        let fixed = pedestal(None);
+        for region in [BodyRegion::Head, BodyRegion::Torso] {
+            let moved = pedestal(Some(region));
+            for i in 0..3 {
+                assert!((fixed[i] - moved[i]).abs() < 1e-6, "{region:?}");
+            }
+        }
+        // The couch top, in contrast, retracts — rigidly. Shortening it is what
+        // made a head plan look like a torso on a stub of table, so both ends
+        // must move by the same amount.
+        for region in [BodyRegion::Head, BodyRegion::Torso] {
+            let parts = patient_parts(Some(region));
+            let slabs = &parts[parts.len() - COUCH_SEGMENTS - 1..parts.len() - 1];
+            let ends = |slabs: &[BodyPart]| {
+                slabs
+                    .iter()
+                    .flat_map(|p| p.pts.iter())
+                    .fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+                        (lo.min(p[2]), hi.max(p[2]))
+                    })
+            };
+            let (foot, head) = ends(slabs);
+            let shift = table_shift(Some(region));
+            assert!(head < COUCH_HEAD_Z, "{region:?}: couch did not retract");
+            assert!(
+                (head - (COUCH_HEAD_Z + shift)).abs() < 1e-5
+                    && (foot - (COUCH_FOOT_Z + shift)).abs() < 1e-5,
+                "{region:?}: couch slid by {:.3} at the head and {:.3} at the foot, \
+                 not rigidly by {shift:.3}",
+                head - COUCH_HEAD_Z,
+                foot - COUCH_FOOT_Z
+            );
+        }
+    }
+
+    /// The body keeps every part and every dimension it had — only its position
+    /// changes. Nothing is dropped and nothing is flattened onto a cut plane;
+    /// the badge's clip rect is what removes what leaves the frame.
+    #[test]
+    fn the_body_slides_whole() {
+        let base = patient_parts(None);
+        for region in ALL_REGIONS {
+            let parts = patient_parts(region);
+            assert_eq!(parts.len(), base.len(), "{region:?}: a part went missing");
+            let shift = table_shift(region);
+            for (moved, orig) in parts.iter().zip(base.iter()) {
+                for (m, o) in moved.pts.iter().zip(orig.pts.iter()) {
+                    // The pedestal is the one part that does not move; every
+                    // other point moves by exactly the shift.
+                    let dz = m[2] - o[2];
+                    assert!(
+                        (dz - shift).abs() < 1e-6 || dz == 0.0,
+                        "{region:?}: point moved by {dz}, not {shift}"
+                    );
+                    assert!((m[0] - o[0]).abs() < 1e-6 && (m[1] - o[1]).abs() < 1e-6);
+                }
+            }
+        }
     }
 }

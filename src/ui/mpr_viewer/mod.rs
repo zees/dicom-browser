@@ -8,6 +8,7 @@ use crate::config::{
 use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
 
 mod bev;
+mod body_region;
 mod dvh;
 mod geometry;
 mod info_pane;
