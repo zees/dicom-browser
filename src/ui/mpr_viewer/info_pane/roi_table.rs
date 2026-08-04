@@ -63,11 +63,14 @@ fn group_header_contents(
             vis_changes[i] = Some(v);
         }
     }
-    let resp = ui.label(
-        RichText::new(group_header_text(group))
-            .small()
-            .strong()
-            .color(TEXT_PRIMARY),
+    let resp = ui.add(
+        egui::Label::new(
+            RichText::new(group_header_text(group))
+                .small()
+                .strong()
+                .color(TEXT_PRIMARY),
+        )
+        .truncate(),
     );
     if !group.label.is_empty() {
         resp.on_hover_text(&group.label);
@@ -249,9 +252,13 @@ fn compact_roi_row(
             }
             let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
             ui.painter().rect_filled(rect, 2.0, snap.color);
+            // Truncate rather than extend: the compact row lives in the fixed-
+            // width sidebar, and a horizontal layout would otherwise push long
+            // ROI names past the pane edge, where they are clipped away.
             if ui
                 .add(
                     egui::Label::new(RichText::new(&snap.name).small().color(TEXT_PRIMARY))
+                        .truncate()
                         .sense(Sense::click()),
                 )
                 .on_hover_text("Double-click to center this ROI in the viewports")
@@ -260,10 +267,13 @@ fn compact_roi_row(
                 *jump = Some(i);
             }
             if !snap.interpreted_type.is_empty() {
-                ui.label(
-                    RichText::new(&snap.interpreted_type)
-                        .small()
-                        .color(TEXT_MUTED),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&snap.interpreted_type)
+                            .small()
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
                 );
             }
         })

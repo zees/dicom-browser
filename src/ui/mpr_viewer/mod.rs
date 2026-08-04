@@ -723,6 +723,10 @@ impl MprViewer {
 
             let mut child =
                 ui.new_child(egui::UiBuilder::new().max_rect(info_content_rect.shrink(8.0)));
+            // `max_rect` is only a layout hint: a child ui inherits the parent's
+            // clip rect, so any widget that asks for more room than the quadrant
+            // has is still painted (and hit-tested) outside it. Clip explicitly.
+            child.shrink_clip_rect(info_content_rect);
             show_info_content(self, &mut child, vol_dims, spacing, &mut dirty);
         }
 
@@ -739,6 +743,7 @@ impl MprViewer {
 
             let mut child =
                 ui.new_child(egui::UiBuilder::new().max_rect(info_side_rect.shrink(8.0)));
+            child.shrink_clip_rect(info_side_rect);
             show_info_sidebar(self, &mut child, vol_dims, spacing, &mut dirty);
         }
 
@@ -753,16 +758,13 @@ impl MprViewer {
             self.viewports[2].invalidate();
         }
 
-        // ── App-level fullscreen toggle (lower-right of the whole viewer) ─────
+        // ── App-level fullscreen toggle (upper-right of the whole viewer) ─────
         // Added last so it sits on top of everything else in the hit-test order.
         {
             const BTN_SIZE: f32 = 22.0;
             const BTN_PAD: f32 = 6.0;
             let btn_rect = egui::Rect::from_min_size(
-                egui::Pos2::new(
-                    avail.max.x - BTN_SIZE - BTN_PAD,
-                    avail.max.y - BTN_SIZE - BTN_PAD,
-                ),
+                egui::Pos2::new(avail.max.x - BTN_SIZE - BTN_PAD, avail.min.y + BTN_PAD),
                 egui::Vec2::splat(BTN_SIZE),
             );
             let (label, tooltip) = if self.app_fullscreen {

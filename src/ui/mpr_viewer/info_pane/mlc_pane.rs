@@ -38,9 +38,12 @@ pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
         .get(selected)
         .map(|(_, l)| l.clone())
         .unwrap_or_default();
+    // Truncate: a long beam name would otherwise widen the box past the sidebar
+    // and inflate `available_width()` for the widgets below it.
     egui::ComboBox::from_id_salt("mlc_beam_sel")
         .selected_text(sel_label)
         .width(ui.available_width())
+        .truncate()
         .show_ui(ui, |ui| {
             for (idx, label) in &beam_choices {
                 if ui
