@@ -423,6 +423,7 @@ impl DicomBrowserApp {
                         sop_uid,
                         sop_class_uid,
                         self.patient_group(pi),
+                        None,
                     );
                     self.status = "Loading MLC leaves…".to_owned();
                 }

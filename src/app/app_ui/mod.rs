@@ -233,8 +233,15 @@ impl eframe::App for DicomBrowserApp {
             }
             if self.settings_dialog.orientation_marker_changed() {
                 for tab in &mut self.instance_tabs {
-                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
-                        viewer.set_orientation_marker(s.orientation_marker);
+                    match &mut tab.content {
+                        crate::app::types::TabContent::Mpr { viewer, .. } => {
+                            viewer.set_orientation_marker(s.orientation_marker);
+                        }
+                        // The standalone MLC viewer draws the same room badge.
+                        crate::app::types::TabContent::MlcLeaves { viewer, .. } => {
+                            viewer.set_orientation_marker(s.orientation_marker);
+                        }
+                        _ => {}
                     }
                 }
                 log::info!("Orientation marker set to {:?}", s.orientation_marker);

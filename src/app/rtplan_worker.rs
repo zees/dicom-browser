@@ -10,13 +10,17 @@ use log::debug;
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, PlanSite, PlanSiteCode,
-    RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam,
+    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, PlanPatient, PlanSite,
+    PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam,
 };
 
 use super::types::TaskResult;
 
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
+const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
+const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
+const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
 const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
 const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
 const TAG_RT_PLAN_DESCRIPTION: Tag = Tag(0x300A, 0x0004);
@@ -483,6 +487,12 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
             &prim_str(obj, TAG_RT_PLAN_TIME),
         ),
         beams,
+        patient: PlanPatient {
+            name: prim_str(obj, TAG_PATIENT_NAME),
+            id: prim_str(obj, TAG_PATIENT_ID),
+            birth_date: prim_str(obj, TAG_PATIENT_BIRTH_DATE),
+            sex: prim_str(obj, TAG_PATIENT_SEX),
+        },
         dose_ref_points: parse_dose_ref_points(obj),
     })
 }

@@ -126,11 +126,19 @@ pub(super) fn render_geometry_compact(
             .show_header(ui, |ui| {
                 // Only the description here: plan-derived ones ("Dose ref 3:
                 // Metastases2") are long enough to push the button out of a
-                // narrow sidebar if the coordinates share the line.
-                ui.label(RichText::new(&snap.desc).small().color(TEXT_PRIMARY));
-                if ui.small_button("View").clicked() {
-                    to_jump = Some(i);
-                }
+                // narrow sidebar if the coordinates share the line. Lay the row
+                // out right-to-left and truncate so the button keeps its room
+                // and the description never widens the sidebar region.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("View").clicked() {
+                        to_jump = Some(i);
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(&snap.desc).small().color(TEXT_PRIMARY))
+                            .truncate(),
+                    )
+                    .on_hover_text(&snap.desc);
+                });
             })
             .body(|ui| {
                 ui.label(

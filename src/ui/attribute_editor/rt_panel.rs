@@ -5,6 +5,16 @@ use crate::ui::mpr_viewer::structure_preview::StructurePreview;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
+/// A double-click on a row of the RT Plan Beam Overview: open the MLC viewer
+/// for the plan being shown, on this beam — the same viewer the tree's
+/// "View MLC Leaves" opens.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenMlcViewer {
+    /// Beam Number (300A,00C0) of the double-clicked row. `None` when the row
+    /// carries none that parses, in which case the viewer opens on its first beam.
+    pub beam_number: Option<i32>,
+}
+
 #[derive(Default)]
 pub(super) enum RtCache {
     #[default]
@@ -76,8 +86,11 @@ impl AttributeEditorDialog {
         }
     }
 
-    pub(super) fn show_rt_panel(&mut self, ui: &mut egui::Ui) {
+    /// Returns a request to open the MLC viewer when a beam row was
+    /// double-clicked; the caller owns the tab system that opens it.
+    pub(super) fn show_rt_panel(&mut self, ui: &mut egui::Ui) -> Option<OpenMlcViewer> {
         let mut double_clicked_roi: Option<String> = None;
+        let mut double_clicked_beam: Option<String> = None;
         match &self.rt_cache {
             RtCache::NotRt | RtCache::NotComputed => {}
             RtCache::RtStruct(rows) => {
@@ -90,12 +103,19 @@ impl AttributeEditorDialog {
             RtCache::RtPlan(beams) => {
                 egui::CollapsingHeader::new("RT Plan — Beam Overview")
                     .default_open(true)
-                    .show(ui, |ui| self.show_rtplan_table(ui, beams));
+                    .show(ui, |ui| {
+                        double_clicked_beam = Self::show_rtplan_table(ui, beams);
+                    });
             }
         }
         if let Some(name) = double_clicked_roi {
             self.open_roi_preview(&name);
         }
+        // A row with an unparseable Beam Number still opens the viewer — it just
+        // cannot say which beam, and the viewer keeps its own first-beam default.
+        double_clicked_beam.map(|number| OpenMlcViewer {
+            beam_number: number.trim().parse::<i32>().ok(),
+        })
     }
 
     /// Renders the ROI Overview table. Returns the ROI **name** of a row that was
@@ -248,15 +268,19 @@ impl AttributeEditorDialog {
         double_clicked
     }
 
-    fn show_rtplan_table(&self, ui: &mut egui::Ui, beams: &[BeamRow]) {
+    /// Renders the Beam Overview table. Returns the **beam number** of a row
+    /// that was double-clicked this frame, if any (used to open the MLC viewer
+    /// on that beam).
+    fn show_rtplan_table(ui: &mut egui::Ui, beams: &[BeamRow]) -> Option<String> {
         if beams.is_empty() {
             ui.label(
                 RichText::new("No beams found.")
                     .color(Color32::GRAY)
                     .small(),
             );
-            return;
+            return None;
         }
+        let mut double_clicked: Option<String> = None;
 
         egui::ScrollArea::both()
             .id_salt("rtplan_scroll")
@@ -266,6 +290,7 @@ impl AttributeEditorDialog {
                     .striped(true)
                     .resizable(true)
                     .vscroll(false)
+                    .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(40.0).at_least(30.0))
                     .column(Column::initial(120.0).at_least(60.0))
@@ -335,10 +360,15 @@ impl AttributeEditorDialog {
                                 r.col(|ui| {
                                     ui.label(RichText::new(&b.isocenter).small());
                                 });
+                                if r.response().double_clicked() {
+                                    double_clicked = Some(b.beam_number.clone());
+                                }
                             });
                         }
                     });
             });
+
+        double_clicked
     }
 
     /// Open (or replace) the ROI 3D preview dialog for the ROI named `name`.

@@ -12,10 +12,26 @@ pub struct RtPlan {
     /// (`YYYY-MM-DD HH:MM:SS`). Empty when the plan carries neither.
     pub datetime: String,
     pub beams: Vec<RtPlanBeam>,
+    /// The plan object's own Patient module. Carried so a view with no loaded
+    /// image volume — the standalone MLC viewer — can still draw the room's
+    /// figure for the right body. All fields empty when the plan states none.
+    pub patient: PlanPatient,
     /// Dose references of structure type COORDINATES (300A,0014) that carry a
     /// point (300A,0018) — plain points in patient space, shown in the MPR
     /// viewer next to the isocenters. Empty when the plan has none.
     pub dose_ref_points: Vec<RtDoseRefPoint>,
+}
+
+/// Patient identity as written in the plan object (0010,xxxx). Display-free —
+/// it exists so a viewer that has nothing but the plan can still say who the
+/// plan is for.
+#[derive(Debug, Clone, Default)]
+pub struct PlanPatient {
+    pub name: String,
+    pub id: String,
+    /// Raw DICOM date string (YYYYMMDD).
+    pub birth_date: String,
+    pub sex: String,
 }
 
 /// The site the plan states outright — all of it optional, and commonly absent.

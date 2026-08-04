@@ -226,9 +226,13 @@ fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui) {
     };
 
     let mut new_sel: Option<usize> = None;
+    // `width()` is a *minimum*: without a truncating wrap mode a long label
+    // grows the box past the sidebar, and — because egui's region expands to
+    // include it — inflates `available_width()` for every widget placed below.
     egui::ComboBox::from_id_salt("mpr_base_image")
         .selected_text(selected_text)
         .width(ui.available_width())
+        .truncate()
         .show_ui(ui, |ui| {
             if ui
                 .selectable_label(viewer.selected_base == 0, &native_label)
@@ -374,7 +378,9 @@ fn show_meta_info_section(
     // sits underneath. `auto_shrink` is off on the x-axis so the content (and
     // the scrollbar) spans the full sidebar width instead of hugging the
     // widest row; it stays on for y so a short table doesn't claim the space.
-    let max_height = ui.available_height().max(120.0);
+    // Clamp to what is actually left — a fixed floor here pushed the scroll area
+    // past the bottom of the sidebar whenever the sections above filled it.
+    let max_height = ui.available_height().max(0.0);
     egui::ScrollArea::vertical()
         .id_salt(("meta_pane_content", meta_plugin.label))
         .auto_shrink([false, true])
