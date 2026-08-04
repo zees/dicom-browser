@@ -3,6 +3,7 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+use crate::config::OrientationMarker;
 use crate::model::{
     LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtMlcDefinition, RtPlan, RtPlanBeam,
     SegmentMeterset,
@@ -35,6 +36,11 @@ pub struct MlcView {
     /// Recomputed lazily by `mlc_fluence::ensure`; `None` until the fluence layer
     /// is switched on, or when the beam has no usable MLC.
     fluence_cache: Option<mlc_fluence::FluenceCache>,
+    /// Whether the room's-eye linac badge is drawn over the aperture — the same
+    /// setting that governs the MPR viewer's corner figures, taken from the
+    /// config at construction and updated live by
+    /// [`Self::set_orientation_marker`].
+    pub orientation_marker: OrientationMarker,
     /// Per-segment meterset of the beam it is tagged with. Cached rather than
     /// derived per frame: `segment_meterset` allocates, and it logs a warning for
     /// a plan without usable weights — once per frame would fill the log.
@@ -51,6 +57,7 @@ impl Default for MlcView {
             apply_collimator: true,
             fluence: mlc_fluence::FluenceSettings::default(),
             beam_split: 0.35,
+            orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             fluence_cache: None,
             meterset: None,
         }
@@ -65,6 +72,12 @@ impl MlcView {
         self.selected_cp = 0;
         self.fluence_cache = None;
         self.meterset = None;
+    }
+
+    /// Follow a live change of the orientation-marker setting, as the MPR
+    /// viewer's `set_orientation_marker` does.
+    pub fn set_orientation_marker(&mut self, marker: OrientationMarker) {
+        self.orientation_marker = marker;
     }
 
     /// Select the beam at `index` (out-of-range indices are ignored), as a click
@@ -774,10 +787,10 @@ fn leaf_value_cell(ui: &mut Ui, value: f32, changed: bool) {
 // ── MLC aperture canvas ──────────────────────────────────────────────────────
 
 fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
-    let Some(beam) = state
+    let Some((plan, beam)) = state
         .plan
         .as_ref()
-        .and_then(|p| p.beams.get(state.selected_beam))
+        .and_then(|p| p.beams.get(state.selected_beam).map(|b| (p, b)))
     else {
         ui.label(
             RichText::new("No beam selected.")
@@ -923,6 +936,23 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
 
     if let Some(cache) = fluence {
         mlc_fluence::paint_color_bar(&painter, rect, cache, cache.norm(&state.fluence));
+    }
+
+    // ── Room's-eye linac model (bottom-right) ────────────────────────────────
+    // The same badge the MPR viewer's MLC pane draws, and for the same reason:
+    // this view is drawn *from the source*, so where the machine and the patient
+    // actually are is exactly what it cannot show. The gantry and table angles of
+    // the selected control point are in the header above; the room shows them as
+    // a picture. It draws nothing when the canvas is too small to carry it.
+    if state.orientation_marker.shows_figure() {
+        crate::ui::mpr_viewer::linac_room::draw_for_plan(
+            &painter,
+            rect,
+            plan,
+            beam,
+            cp.gantry_angle_deg,
+            cp.patient_support_angle_deg,
+        );
     }
 
     // Beam / control-point details are shown above the canvas in this standalone

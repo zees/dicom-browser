@@ -253,7 +253,19 @@ impl FigureBody {
     /// so two patients who both fail to state a sex do not have to agree, and
     /// one patient looks the same everywhere for the whole session.
     pub(super) fn for_patient(patient: &PatientInfo) -> Self {
-        let sex = patient.sex.trim();
+        Self::for_identity(
+            &patient.sex,
+            &patient.id,
+            &patient.name,
+            &patient.birth_date,
+        )
+    }
+
+    /// As [`Self::for_patient`], from the raw Patient module values. Used where
+    /// the patient is known only from the object at hand (the standalone MLC
+    /// viewer, which has nothing but the plan) rather than from a loaded volume.
+    pub(super) fn for_identity(sex: &str, id: &str, name: &str, birth_date: &str) -> Self {
+        let sex = sex.trim();
         if sex.eq_ignore_ascii_case("F") {
             return Self::Female;
         }
@@ -261,9 +273,9 @@ impl FigureBody {
             return Self::Male;
         }
         let mut hasher = COIN.build_hasher();
-        patient.id.hash(&mut hasher);
-        patient.name.hash(&mut hasher);
-        patient.birth_date.hash(&mut hasher);
+        id.hash(&mut hasher);
+        name.hash(&mut hasher);
+        birth_date.hash(&mut hasher);
         if hasher.finish().is_multiple_of(2) {
             Self::Male
         } else {

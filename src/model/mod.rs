@@ -27,8 +27,9 @@ pub use rt_bundle::{
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{
-    BeamTrajectory, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, PlanSite, PlanSiteCode,
-    RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam, Run, SegmentMeterset,
+    BeamTrajectory, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, PlanPatient, PlanSite,
+    PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam, Run,
+    SegmentMeterset,
 };
 pub use structures::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource, SegMask,
