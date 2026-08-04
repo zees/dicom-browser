@@ -33,6 +33,9 @@ pub struct AttributeEditorDialog {
     roi_structures: Option<Vec<crate::model::Structure3D>>,
     /// Open ROI 3D preview dialog, if any.
     roi_preview: Option<crate::ui::mpr_viewer::structure_preview::StructurePreview>,
+    /// Open MLC viewer dialog for the loaded RT plan, if any. Holds the plan it
+    /// was parsed from, so re-opening it only moves the beam selection.
+    mlc_preview: Option<Box<crate::ui::mlc_view::MlcView>>,
     renderer_registry: RendererRegistry,
     sel_anchor: Option<(usize, usize)>,
     sel_cursor: Option<(usize, usize)>,
@@ -58,6 +61,7 @@ impl AttributeEditorDialog {
                 self.detail_dialog = None;
                 self.roi_structures = None;
                 self.roi_preview = None;
+                self.mlc_preview = None;
             }
             Err(e) => {
                 self.status_msg = Some((format!("Failed to open: {e}"), true));
@@ -82,6 +86,7 @@ impl AttributeEditorDialog {
         self.rt_cache = RtCache::default();
         self.roi_structures = None;
         self.roi_preview = None;
+        self.mlc_preview = None;
     }
 
     pub fn view_object(&mut self, obj: DefaultDicomObject) {
@@ -156,5 +161,6 @@ impl AttributeEditorDialog {
         self.show_tree(ui, ui.available_height());
         self.show_detail_dialog(ui.ctx());
         self.show_roi_preview_dialog(ui.ctx());
+        self.show_mlc_preview_dialog(ui.ctx());
     }
 }

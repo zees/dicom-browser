@@ -67,6 +67,18 @@ impl MlcView {
         self.meterset = None;
     }
 
+    /// Select the beam at `index` (out-of-range indices are ignored), as a click
+    /// on its row in the beam table would. The fluence and meterset caches are
+    /// keyed by beam index and refresh themselves, so only the selection moves.
+    pub fn select_beam(&mut self, index: usize) {
+        let beam_count = self.plan.as_ref().map_or(0, |p| p.beams.len());
+        if index >= beam_count {
+            return;
+        }
+        self.selected_beam = index;
+        self.selected_cp = 0;
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         draw_mlc_view(ui, self);
         // A sibling window rather than inline controls, so the viewer's centre
