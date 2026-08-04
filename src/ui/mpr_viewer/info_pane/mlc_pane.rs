@@ -3,7 +3,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::super::MprViewer;
-use super::super::orientation_figure::{self, ViewBasis};
+use super::super::linac_room;
 use super::super::structure_cache;
 use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
@@ -251,18 +251,24 @@ pub(super) fn render_mlc_view(
         0.0, // outline_leaf_len: unused by the gradient style
     );
 
-    // ── Patient orientation figure (bottom-right) ────────────────────────────
-    // Uses the pre-collimation beam-frame axes — the same ones the beam-plane
-    // anatomy behind it is sampled with — so the mannequin shows the patient
-    // as the source sees them, in register with the image. The aperture is the
-    // only thing rotated by the collimator angle, and the figure is not part
-    // of it.
+    // ── Room's-eye linac model (bottom-right) ────────────────────────────────
+    // Not the mannequin the other panes get: this view is drawn *from the
+    // source*, so the machine is precisely what a patient-frame badge cannot
+    // show, and the figure reshapes on every control point in a way that reads
+    // as the patient moving rather than the gantry. The room view shows the two
+    // angles in the overlay above — gantry and table — as a picture. It is
+    // larger than the mannequin badge and needs a correspondingly larger pane.
     if viewer.orientation_marker.shows_figure()
-        && rect.width() >= orientation_figure::MIN_VIEWPORT_SIDE
-        && rect.height() >= orientation_figure::MIN_VIEWPORT_SIDE
+        && rect.width() >= linac_room::MIN_PANE_SIDE
+        && rect.height() >= linac_room::MIN_PANE_SIDE
     {
-        let basis = ViewBasis::for_beam(right_beam, up_beam);
-        orientation_figure::draw(&painter, orientation_figure::badge_rect(rect), &basis);
+        linac_room::draw(
+            &painter,
+            linac_room::badge_rect(rect),
+            &beam,
+            gantry_deg,
+            support_deg,
+        );
     }
 
     // ── Info overlay (top-left) ───────────────────────────────────────────────

@@ -11,6 +11,7 @@ mod bev;
 mod dvh;
 mod geometry;
 mod info_pane;
+mod linac_room;
 mod orientation_figure;
 mod slice_extraction;
 mod structure_cache;

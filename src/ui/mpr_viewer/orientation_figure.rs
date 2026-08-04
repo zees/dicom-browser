@@ -82,29 +82,26 @@ impl ViewBasis {
         Self { s, u: cross3(s, f) }
     }
 
-    /// Basis of a beam's-eye view, from the **pre-collimation** beam-frame axes
-    /// (`right_beam` / `up_beam` of `bev::BevProjection`).
+    /// Basis of a camera aimed along `dir` with an explicit world-up.
     ///
-    /// Those axes are built exactly the way [`Self::for_camera`] builds its
-    /// own, with the beam direction (source → isocenter) as forward, so the
-    /// figure ends up seen from the source looking along the beam — and, being
-    /// the same axes the beam-plane anatomy is sampled with, it describes the
-    /// image behind it whatever the beam frame's own assumptions are.
-    pub(super) fn for_beam(right: [f32; 3], up: [f32; 3]) -> Self {
-        Self {
-            s: normalize3(right),
-            u: normalize3(up),
-        }
+    /// The same construction as [`Self::for_camera`], but without its lock to
+    /// patient `+z`: a room camera (`linac_room`) looks nearly along the patient
+    /// axis, where that lock is degenerate, and its up vector is the *room*
+    /// vertical rather than patient-superior.
+    pub(super) fn for_fixed_view(dir: [f32; 3], up: [f32; 3]) -> Self {
+        let f = normalize3(dir);
+        let s = normalize3(cross3(f, up));
+        Self { s, u: cross3(s, f) }
     }
 
     /// Screen-space direction of a patient-space vector, in viewport pixels'
     /// sense (x right, y **down**).
-    fn screen_dir(&self, v: [f32; 3]) -> [f32; 2] {
+    pub(super) fn screen_dir(&self, v: [f32; 3]) -> [f32; 2] {
         [dot3(v, self.s), -dot3(v, self.u)]
     }
 
     /// Into-the-screen direction; larger `dot` = farther from the viewer.
-    fn forward(&self) -> [f32; 3] {
+    pub(super) fn forward(&self) -> [f32; 3] {
         cross3(self.u, self.s)
     }
 }
@@ -132,9 +129,14 @@ const NOSE_COLOR: Color32 = Color32::from_rgb(96, 156, 255);
 const HAND_LEFT_COLOR: Color32 = Color32::from_rgb(72, 214, 126);
 const HAND_RIGHT_COLOR: Color32 = Color32::from_rgb(246, 96, 82);
 
-struct BodyPart {
-    pts: Vec<[f32; 3]>,
-    color: Color32,
+/// One convex part of a badge scene: a point cloud whose 2-D hull is filled.
+///
+/// `color`'s alpha survives shading, so a part can be translucent (the linac
+/// room's beam is) — every other part is opaque and the painter's-algorithm
+/// sort is what makes them read as solid.
+pub(super) struct BodyPart {
+    pub(super) pts: Vec<[f32; 3]>,
+    pub(super) color: Color32,
 }
 
 /// Axis-aligned box as its 8 corners.
@@ -314,9 +316,9 @@ struct ProjectedPart {
     color: Color32,
 }
 
-fn project(basis: &ViewBasis) -> Vec<ProjectedPart> {
+fn project(basis: &ViewBasis, parts: &[BodyPart]) -> Vec<ProjectedPart> {
     let f = basis.forward();
-    let mut parts: Vec<ProjectedPart> = FIGURE
+    let mut parts: Vec<ProjectedPart> = parts
         .iter()
         .map(|part| {
             let mut depth = 0.0;
@@ -361,49 +363,96 @@ pub(super) const MIN_VIEWPORT_SIDE: f32 = 160.0;
 /// viewport name is top-left, the maximize button top-right, and the four
 /// anatomical letters sit at the edge midpoints.
 pub(super) fn badge_rect(viewport: Rect) -> Rect {
+    badge_rect_sized(viewport, BADGE_SIZE)
+}
+
+/// [`badge_rect`] for a badge of a different side length — the linac room is
+/// drawn much larger than the mannequin.
+pub(super) fn badge_rect_sized(viewport: Rect, size: f32) -> Rect {
     Rect::from_min_size(
         Pos2::new(
-            viewport.max.x - BADGE_SIZE - BADGE_INSET,
-            viewport.max.y - BADGE_SIZE - BADGE_INSET,
+            viewport.max.x - size - BADGE_INSET,
+            viewport.max.y - size - BADGE_INSET,
         ),
-        egui::Vec2::splat(BADGE_SIZE),
+        egui::Vec2::splat(size),
     )
 }
 
-/// Scale a colour's RGB by `f`, keeping alpha opaque.
+/// Scale a colour's RGB by `f`, keeping its alpha.
+///
+/// [`Color32`] is premultiplied, so the components are scaled in place and
+/// capped at the alpha — that keeps a translucent part (the linac room's beam)
+/// a valid colour instead of re-multiplying it a second time.
 fn shade(c: Color32, f: f32) -> Color32 {
-    let m = |v: u8| (v as f32 * f).clamp(0.0, 255.0) as u8;
-    Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
+    let m = |v: u8| ((v as f32 * f).clamp(0.0, 255.0) as u8).min(c.a());
+    Color32::from_rgba_premultiplied(m(c.r()), m(c.g()), m(c.b()), c.a())
 }
 
-/// Draws the figure into `rect`, seen along `basis`.
+/// The badge's fitted projection: `screen = (ox, oy) + k · basis.screen_dir(p)`.
+///
+/// Returned by [`draw_parts`] so a caller can put screen-space marks — the
+/// linac room's isocenter cross — exactly on top of world points it drew.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BadgeFit {
+    k: f32,
+    ox: f32,
+    oy: f32,
+}
+
+impl BadgeFit {
+    pub(super) fn to_screen(self, basis: &ViewBasis, p: [f32; 3]) -> Pos2 {
+        let v = basis.screen_dir(p);
+        Pos2::new(self.ox + self.k * v[0], self.oy + self.k * v[1])
+    }
+}
+
+/// Draws the mannequin into `rect`, seen along `basis`.
 ///
 /// Painted only — no `allocate`, no `Sense` — so the badge can never take a
 /// click from windowing or a geometry tool.
 pub(super) fn draw(painter: &Painter, rect: Rect, basis: &ViewBasis) {
-    let parts = project(basis);
+    draw_parts(painter, rect, basis, &FIGURE, None);
+}
+
+/// The renderer behind [`draw`], for any set of convex parts.
+///
+/// `fit_pts`, when given, replaces the parts' own extent as what gets fitted
+/// into `rect`. A scene that moves — the linac room's gantry — needs a fixed
+/// reference extent, or every control point rescales the whole picture.
+pub(super) fn draw_parts(
+    painter: &Painter,
+    rect: Rect,
+    basis: &ViewBasis,
+    parts: &[BodyPart],
+    fit_pts: Option<&[[f32; 3]]>,
+) -> Option<BadgeFit> {
+    let parts = project(basis, parts);
     if parts.is_empty() {
-        return;
+        return None;
     }
 
-    // Fit the whole projected figure into the badge. Per-view fit, not a fixed
-    // world scale: an axial view foreshortens the figure to roughly a quarter
-    // of its coronal extent and a fixed scale would render it unreadably
-    // small. The badge is an orientation cue, never a measurement.
+    // Fit into the badge. Per-view fit, not a fixed world scale: an axial view
+    // foreshortens the figure to roughly a quarter of its coronal extent and a
+    // fixed scale would render it unreadably small. The badge is an
+    // orientation cue, never a measurement.
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in &parts {
-        for v in &p.hull {
-            x0 = x0.min(v[0]);
-            x1 = x1.max(v[0]);
-            y0 = y0.min(v[1]);
-            y1 = y1.max(v[1]);
-        }
+    let mut grow = |v: [f32; 2]| {
+        x0 = x0.min(v[0]);
+        x1 = x1.max(v[0]);
+        y0 = y0.min(v[1]);
+        y1 = y1.max(v[1]);
+    };
+    match fit_pts {
+        Some(pts) => pts.iter().for_each(|&p| grow(basis.screen_dir(p))),
+        None => parts
+            .iter()
+            .for_each(|p| p.hull.iter().for_each(|&v| grow(v))),
     }
     let pad = rect.width() * 0.07;
     let k = ((rect.width() - 2.0 * pad) / (x1 - x0).max(1e-6))
         .min((rect.height() - 2.0 * pad) / (y1 - y0).max(1e-6));
     if !k.is_finite() || k <= 0.0 {
-        return;
+        return None;
     }
     let ox = rect.center().x - k * (x0 + x1) * 0.5;
     let oy = rect.center().y - k * (y0 + y1) * 0.5;
@@ -466,14 +515,25 @@ pub(super) fn draw(painter: &Painter, rect: Rect, basis: &ViewBasis) {
         }
         painter.add(Shape::mesh(mesh));
 
-        let outline = Color32::from_rgba_unmultiplied(
-            part.color.r(),
-            part.color.g(),
-            part.color.b(),
-            ((0.55 - 0.25 * far) * 255.0) as u8,
+        // Premultiplied throughout: fading the outline scales the components
+        // and the alpha together.
+        let fade = 0.55 - 0.25 * far;
+        let dim = |v: u8| (v as f32 * fade) as u8;
+        let outline = Color32::from_rgba_premultiplied(
+            dim(part.color.r()),
+            dim(part.color.g()),
+            dim(part.color.b()),
+            dim(part.color.a()),
         );
         painter.add(Shape::closed_line(poly, Stroke::new(line_w, outline)));
     }
+    Some(BadgeFit { k, ox, oy })
+}
+
+/// The mannequin's parts, in normalized patient LPS — the linac room stands
+/// the same body on its couch.
+pub(super) fn figure_parts() -> &'static [BodyPart] {
+    &FIGURE
 }
 
 // ---------------------------------------------------------------------------
@@ -658,21 +718,30 @@ mod tests {
         }
     }
 
-    /// A gantry-0 / couch-0 beam travels anterior → posterior, so its
-    /// beam's-eye view must look like the coronal viewport: the patient faces
-    /// the source, patient-left on the right of the screen, superior up. These
-    /// are the axes `bev::beam_frame_axes` produces for `beam_direction(0, 0)`.
+    /// `for_fixed_view` is `for_camera` with the world-up spelled out: given the
+    /// same direction and patient `+z`, the two must agree exactly. The linac
+    /// room needs the explicit form because its camera looks nearly along `+z`,
+    /// where `for_camera`'s lock is degenerate.
     #[test]
-    fn beam_basis_for_an_ap_beam_matches_the_coronal_viewport() {
-        let basis = ViewBasis::for_beam([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-        let coronal = ViewBasis::for_plane(Plane::Coronal, HFS);
-        for i in 0..3 {
-            assert!((basis.s[i] - coronal.s[i]).abs() < 1e-5, "s[{i}]");
-            assert!((basis.u[i] - coronal.u[i]).abs() < 1e-5, "u[{i}]");
+    fn fixed_view_reproduces_the_camera_basis_for_z_up() {
+        for camera in [
+            [300.0, -300.0, 200.0],
+            [0.0, -500.0, 0.0],
+            [-120.0, 40.0, -90.0],
+        ] {
+            let target = [10.0, -5.0, 20.0];
+            let by_camera = ViewBasis::for_camera(target, camera);
+            let dir = [
+                target[0] - camera[0],
+                target[1] - camera[1],
+                target[2] - camera[2],
+            ];
+            let fixed = ViewBasis::for_fixed_view(dir, [0.0, 0.0, 1.0]);
+            for i in 0..3 {
+                assert!((fixed.s[i] - by_camera.s[i]).abs() < 1e-6, "s[{i}]");
+                assert!((fixed.u[i] - by_camera.u[i]).abs() < 1e-6, "u[{i}]");
+            }
         }
-        // Into the screen is the beam direction: the patient's front is nearest
-        // the source.
-        assert!(dot3(NOSE_TIP, basis.forward()) < dot3(HEAD_CENTER, basis.forward()));
     }
 
     #[test]
@@ -704,7 +773,7 @@ mod tests {
     #[test]
     fn every_part_projects_to_a_fillable_hull() {
         for plane in ALL_PLANES {
-            let parts = project(&ViewBasis::for_plane(plane, HFS));
+            let parts = project(&ViewBasis::for_plane(plane, HFS), &FIGURE);
             assert_eq!(parts.len(), FIGURE.len());
             for p in &parts {
                 assert!(p.hull.len() >= 3, "{plane:?}: degenerate hull");
@@ -714,10 +783,10 @@ mod tests {
 
     #[test]
     fn parts_are_sorted_far_to_near() {
-        let parts = project(&ViewBasis::for_camera(
-            [0.0, 0.0, 0.0],
-            [300.0, -300.0, 200.0],
-        ));
+        let parts = project(
+            &ViewBasis::for_camera([0.0, 0.0, 0.0], [300.0, -300.0, 200.0]),
+            &FIGURE,
+        );
         for w in parts.windows(2) {
             assert!(w[0].depth >= w[1].depth);
         }

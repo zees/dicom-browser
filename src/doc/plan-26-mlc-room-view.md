@@ -1,6 +1,6 @@
 # Plan 26 — Room's-eye linac model in the MLC pane
 
-Status: **proposed** (2026-08-03, revised). Not implemented.
+Status: **implemented** (2026-08-04; awaiting manual GUI verification).
 
 Follow-on to [plan-25](plan-25-orientation-figure.md), which put a patient-orientation
 mannequin in the MPR viewports, the 3D pane and the MLC pane. This replaces the MLC
@@ -84,6 +84,11 @@ recommended viewpoint:
 
 (screen y negative = up). At 0° the horizontal stroke is at the top with the vertical
 descending from its right end; at 180° the vertical rises instead.
+
+> The coordinates are the prototype's, which put the isocenter in the chest; the
+> implementation puts it at the figure's own origin, which shifts every machine part by a
+> constant. The *relations* are what hold and what the tests assert — the exact pairs
+> would only pin the prototype's isocenter placement.
 
 The head sits at a **true SAD** — 1.176 figure units for a 1000 mm machine against a
 1700 mm patient. The implementation should read `source_axis_distance_mm` off the beam
@@ -174,17 +179,28 @@ position is invariant under the table angle, and rotating the room-frame scene b
 reproduces the patient-frame one; the arc track ends on the beam's first and last control
 point; `for_fixed_view` reproduces `for_camera` given the same direction and `+z` up.
 
-## Open decisions
+## Open decisions — settled at implementation (2026-08-04)
 
-1. **Arc track** — the swept range as a dashed path at the head's radius. Both inputs
-   (first/last gantry angle, `gantry_rotation_direction`) are already parsed, but a dashed
-   circle risks reintroducing the ring by the back door. Ship it, or leave the path
-   implicit?
-2. **Setting** — simplest is none: when `OrientationMarker::Figure` is on, the MLC pane
-   draws the room instead of the mannequin.
-3. **The HFS assumption** — `beam_direction` is documented head-first supine. The room
-   view makes that visible for the first time: a prone patient is drawn face-down on the
-   couch only if the figure is placed from the IOP rather than assumed.
+1. **Arc track — shipped.** The swept range comes from `RtPlanBeam::gantry_trajectory`
+   rather than from re-reading `gantry_rotation_direction` here: that function already
+   unwraps the sweep and handles the plans that declare `NONE` on the first control point.
+   Dashes and gaps are equal, so the track cannot close into a ring, and it is suppressed
+   for a static beam and for a beam whose table angle moves (the non-coplanar risk below).
+2. **Setting — none, as proposed.** `OrientationMarker::Figure` draws the room in the MLC
+   pane and the mannequin everywhere else.
+3. **The HFS assumption stands.** The figure is placed head-first supine, not from the
+   IOP. Deriving the patient's pose belongs with `beam_direction` itself — it makes the
+   same assumption, and splitting it across two places would let the badge and the beam
+   plane disagree about which way the patient lies.
+
+Two things the implementation added that the plan did not call for:
+
+- **A fixed fit envelope.** The badge is fitted to the head's full orbit and the patient's
+  swept cylinder, not to the scene's own extent. Fitting per frame — what the mannequin
+  does, correctly, for a figure that never moves — would rescale the whole picture at
+  every control point, which is the same failure as a badge that scales with the pane.
+- **The head is a shade off the arm's colour.** At an oblique gantry angle it otherwise
+  merges into the leg it hangs on, and the head is the one part that has to be findable.
 
 ## Risks
 

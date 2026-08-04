@@ -148,6 +148,7 @@ A beam's-eye-view (BEV) at the beam isocenter plane:
 
 - An oblique CT slice through the beam plane as background, with visible ROI contours overlaid.
 - Jaw boundaries and MLC leaf positions drawn as an aperture, rotated by the collimator angle.
+- A schematic **treatment room** in the bottom-right corner: the gantry at the current angle, the couch at the current table angle, the beam from the source to the isocenter, and — for an arc — a dashed track of the swept range. The camera is fixed in the room, so gantry 0 is always straight up and gantry 90 always to the right. It is a picture of two angles and a distance; the angle read-out stays the authority. Hidden when the pane is under 320 px, and turned off with *Settings → Orientation marker → Letters only*.
 - Zoom and pan for close inspection; the pane fills the whole content area.
 
 **Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, plus a read-out of the current **CP** (control point), **Gantry**, **Collimator**, **Table** angles, and **Zoom**.
