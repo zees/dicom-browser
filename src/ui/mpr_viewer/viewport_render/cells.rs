@@ -2,7 +2,7 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Te
 
 use super::super::MprViewer;
 use super::super::geometry;
-use super::super::orientation_figure::{self, ViewBasis};
+use super::super::orientation_figure::{self, FigureBody, ViewBasis};
 use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
 use super::super::structure_cache::{OverlayHover, draw_structure_overlays};
 use super::super::types::{
@@ -221,7 +221,12 @@ pub(super) fn draw_orientation_figure(
         return;
     }
     let basis = ViewBasis::for_plane(plane, iop);
-    orientation_figure::draw(painter, orientation_figure::badge_rect(rect), &basis);
+    orientation_figure::draw(
+        painter,
+        orientation_figure::badge_rect(rect),
+        &basis,
+        FigureBody::for_patient(&viewer.patient),
+    );
 }
 
 /// Viewport border stroke.

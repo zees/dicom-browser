@@ -40,7 +40,7 @@ pub(super) fn compute_bev_projection(
         control_point.gantry_angle_deg,
         control_point.patient_support_angle_deg,
     );
-    let (right_beam, up_beam) = beam_frame_axes(beam_dir);
+    let (right_beam, up_beam) = beam_frame_axes(beam_dir, control_point.patient_support_angle_deg);
 
     let collimator_rad = control_point.collimator_angle_deg.to_radians();
     let right = rotate_about_axis(right_beam, beam_dir, collimator_rad);
@@ -257,16 +257,35 @@ pub(super) fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
     ])
 }
 
-fn beam_frame_axes(beam_dir: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let base_up = if beam_dir[2].abs() < 0.95 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
+/// Screen-right and screen-up of the beam's-eye view, in patient LPS, before
+/// the collimator angle is applied.
+///
+/// The reference up is the **machine's** longitudinal axis — patient-superior
+/// turned by the couch angle — which is the beam-limiting-device frame the
+/// leaves are drawn in. Two things follow, and both are the point:
+///
+/// - It is *exactly* perpendicular to `beam_direction(g, couch)` for every pair
+///   of angles, because the couch rotation turns the beam direction and this
+///   axis together. So the cross products never degenerate, and no fallback
+///   axis — no threshold — is needed anywhere.
+/// - The aperture is painted in screen space at the collimator angle, i.e. it
+///   assumes these axes *are* the BLD frame. For a couch-kicked beam they used
+///   not to be, which put the leaves at the wrong angle over the anatomy.
+///
+/// The earlier version locked the reference to patient-superior and swapped to
+/// patient-left once the beam came within 18° of the couch axis
+/// (`|beam_dir.z| ≥ 0.95`). That swap rotates the frame by a full 90° between
+/// one control point and the next: a non-coplanar arc — couch within 18° of
+/// ±90, gantry sweeping through 71.8°…108.2° — flipped its anatomy sideways
+/// mid-delivery while the aperture stayed put. Coplanar beams never reached the
+/// threshold, which is why it survived so long.
+fn beam_frame_axes(beam_dir: [f32; 3], couch_deg: f32) -> ([f32; 3], [f32; 3]) {
+    let (sin_couch, cos_couch) = couch_deg.to_radians().sin_cos();
+    let machine_up = [sin_couch, 0.0, cos_couch];
 
     // Treat the BEV as a camera looking from the source toward isocenter.
     // Using forward × up keeps the image handedness consistent with that view.
-    let right_beam = normalize3(cross3(beam_dir, base_up));
+    let right_beam = normalize3(cross3(beam_dir, machine_up));
     let up_beam = normalize3(cross3(right_beam, beam_dir));
     (right_beam, up_beam)
 }
@@ -398,10 +417,19 @@ mod tests {
         }
     }
 
+    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    /// Angle between two unit vectors, in degrees.
+    fn angle_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
+        dot(a, b).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+
     #[test]
     fn gantry_zero_uses_source_view_handedness() {
         let beam_dir = beam_direction(0.0, 0.0);
-        let (right, up) = beam_frame_axes(beam_dir);
+        let (right, up) = beam_frame_axes(beam_dir, 0.0);
 
         assert_vec3_close(beam_dir, [0.0, 1.0, 0.0]);
         assert_vec3_close(right, [1.0, 0.0, 0.0]);
@@ -433,27 +461,70 @@ mod tests {
         assert_vec3_close(beam_direction(90.0, 270.0), [0.0, 0.0, -1.0]);
     }
 
+    /// Orthonormal at *every* angle pair, not just the cardinal ones — the
+    /// cardinal set is exactly what let a frame that breaks in between through.
     #[test]
-    fn beam_frame_axes_stay_orthonormal_for_cardinal_angles() {
-        for (gantry_deg, couch_deg) in [
-            (0.0, 0.0),
-            (90.0, 0.0),
-            (180.0, 0.0),
-            (270.0, 0.0),
-            (0.0, 90.0),
-        ] {
-            let beam_dir = beam_direction(gantry_deg, couch_deg);
-            let (right, up) = beam_frame_axes(beam_dir);
+    fn beam_frame_axes_stay_orthonormal_everywhere() {
+        let norm = |v: [f32; 3]| dot(v, v).sqrt();
+        for couch_i in 0..72 {
+            for gantry_i in 0..72 {
+                let (gantry_deg, couch_deg) = (gantry_i as f32 * 5.0, couch_i as f32 * 5.0);
+                let beam_dir = beam_direction(gantry_deg, couch_deg);
+                let (right, up) = beam_frame_axes(beam_dir, couch_deg);
+                let ctx = format!("g={gantry_deg} t={couch_deg}");
 
-            let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-            let norm = |v: [f32; 3]| dot(v, v).sqrt();
+                assert!(dot(beam_dir, right).abs() <= 1e-4, "{ctx}");
+                assert!(dot(beam_dir, up).abs() <= 1e-4, "{ctx}");
+                assert!(dot(right, up).abs() <= 1e-4, "{ctx}");
+                assert!((norm(beam_dir) - 1.0).abs() <= 1e-4, "{ctx}");
+                assert!((norm(right) - 1.0).abs() <= 1e-4, "{ctx}");
+                assert!((norm(up) - 1.0).abs() <= 1e-4, "{ctx}");
+            }
+        }
+    }
 
-            assert!(dot(beam_dir, right).abs() <= 1e-4);
-            assert!(dot(beam_dir, up).abs() <= 1e-4);
-            assert!(dot(right, up).abs() <= 1e-4);
-            assert!((norm(beam_dir) - 1.0).abs() <= 1e-4);
-            assert!((norm(right) - 1.0).abs() <= 1e-4);
-            assert!((norm(up) - 1.0).abs() <= 1e-4);
+    /// The frame must turn *continuously* as a beam sweeps: a jump between two
+    /// control points shows up as the anatomy flipping sideways under an
+    /// aperture that stays put, which is what a non-coplanar arc used to do at
+    /// `|beam_dir.z| = 0.95`.
+    #[test]
+    fn the_beam_frame_never_jumps_as_the_gantry_sweeps() {
+        // Couch 90 is the case that broke; 71.8° and 108.2° are where the old
+        // threshold sat, and the sweep steps across both.
+        for couch_deg in [0.0, 45.0, 89.0, 90.0, 91.0, 270.0, 315.0] {
+            for step in 0..720 {
+                let (a, b) = (step as f32 * 0.5, step as f32 * 0.5 + 0.5);
+                let (right_a, up_a) = beam_frame_axes(beam_direction(a, couch_deg), couch_deg);
+                let (right_b, up_b) = beam_frame_axes(beam_direction(b, couch_deg), couch_deg);
+                // Half a degree of gantry may turn the frame by half a degree,
+                // never by more. The old code turned it by 90° here.
+                for (x, y, axis) in [(right_a, right_b, "right"), (up_a, up_b, "up")] {
+                    let turned = angle_deg(x, y);
+                    assert!(
+                        turned <= 0.75,
+                        "couch {couch_deg}: {axis} turned {turned:.1}° \
+                         between gantry {a} and {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Cranial stays up, whatever the gantry does — and for a kicked couch,
+    /// "cranial" is the couch's own long axis, because that is the axis the
+    /// leaves are mounted against.
+    #[test]
+    fn the_beam_frame_up_is_the_couch_axis() {
+        for gantry_deg in [0.0, 37.0, 90.0, 180.0, 271.0] {
+            // Coplanar: patient-superior, exactly as before this was fixed —
+            // no coplanar plan changes appearance.
+            let (_, up) = beam_frame_axes(beam_direction(gantry_deg, 0.0), 0.0);
+            assert_vec3_close(up, [0.0, 0.0, 1.0]);
+
+            // Couch 90: the patient's head now points along +X in the room, so
+            // that is what the beam's-eye view puts at the top.
+            let (_, up) = beam_frame_axes(beam_direction(gantry_deg, 90.0), 90.0);
+            assert_vec3_close(up, [1.0, 0.0, 0.0]);
         }
     }
 }
