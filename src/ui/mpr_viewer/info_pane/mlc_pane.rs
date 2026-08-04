@@ -5,6 +5,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::super::MprViewer;
 use super::super::body_region;
 use super::super::linac_room;
+use super::super::orientation_figure::FigureBody;
 use super::super::structure_cache;
 use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
@@ -278,6 +279,7 @@ pub(super) fn render_mlc_view(
             gantry_deg,
             support_deg,
             region,
+            FigureBody::for_patient(&viewer.patient),
         );
     }
 
