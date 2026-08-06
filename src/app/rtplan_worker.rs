@@ -10,8 +10,9 @@ use log::debug;
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, PlanPatient, PlanSite,
-    PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtPlan, RtPlanBeam,
+    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, MlcEncoding, PlanPatient,
+    PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtMlcLayer, RtPlan,
+    RtPlanBeam,
 };
 
 use super::types::TaskResult;
@@ -58,6 +59,29 @@ const TAG_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x0134);
 const TAG_FINAL_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x010E);
 const TAG_BEAM_METERSET: Tag = Tag(0x300A, 0x0086);
 
+// ── Enhanced RT Beam Limiting Device module (plan 28) ────────────────────────
+/// EnhancedRTBeamLimitingDeviceSequence — beam-level geometry.
+const TAG_ENHANCED_BLD_SEQ: Tag = Tag(0x3008, 0x00A1);
+/// EnhancedRTBeamLimitingOpeningSequence — per control point.
+const TAG_ENHANCED_BLD_OPENING_SEQ: Tag = Tag(0x3008, 0x00A2);
+/// EnhancedRTBeamLimitingDeviceDefinitionFlag — `YES` switches the route.
+const TAG_ENHANCED_BLD_FLAG: Tag = Tag(0x3008, 0x00A3);
+const TAG_DEVICE_INDEX: Tag = Tag(0x3010, 0x0039);
+const TAG_DEVICE_LABEL: Tag = Tag(0x3010, 0x002D);
+const TAG_DEVICE_TYPE_CODE_SEQ: Tag = Tag(0x3010, 0x002E);
+const TAG_BLD_PROXIMAL_DISTANCE: Tag = Tag(0x300A, 0x0642);
+const TAG_BEAM_MODIFIER_ORIENTATION_ANGLE: Tag = Tag(0x300A, 0x0645);
+const TAG_PARALLEL_DELIMITER_DEVICE_SEQ: Tag = Tag(0x300A, 0x0647);
+const TAG_PARALLEL_DELIMITER_BOUNDARIES: Tag = Tag(0x300A, 0x0649);
+const TAG_PARALLEL_DELIMITER_OPENING_MODE: Tag = Tag(0x300A, 0x064E);
+const TAG_REFERENCED_DEVICE_INDEX: Tag = Tag(0x300A, 0x0607);
+const TAG_PARALLEL_DELIMITER_POSITIONS: Tag = Tag(0x300A, 0x064A);
+
+/// DCM code value of *Leaf Pairs* in DeviceTypeCodeSequence.
+const CODE_LEAF_PAIRS: &str = "130331";
+/// DCM code value of *Jaw Pair* in DeviceTypeCodeSequence.
+const CODE_JAW_PAIR: &str = "130330";
+
 // ── Dose Reference / Fraction Scheme tags (DoseReference Viewer) ──────────────
 const TAG_DOSE_REFERENCE_SEQ: Tag = Tag(0x300A, 0x0010);
 const TAG_DOSE_REFERENCE_NUMBER: Tag = Tag(0x300A, 0x0012);
@@ -93,7 +117,9 @@ struct ControlPointState {
     isocenter_mm: Option<[f32; 3]>,
     jaws_x_mm: Option<[f32; 2]>,
     jaws_y_mm: Option<[f32; 2]>,
-    mlc_leaf_positions_mm: Option<Vec<f32>>,
+    /// One slot per MLC layer, carried forward between control points exactly
+    /// like the geometry above.
+    mlc_leaf_positions_mm: Vec<Option<Vec<f32>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,103 +615,81 @@ fn parse_dose_ref_points(obj: &DefaultDicomObject) -> Vec<RtDoseRefPoint> {
     points
 }
 
+/// What one entry of an enhanced device definition drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceRole {
+    /// An MLC layer, by its index into [`RtMlcDefinition::layers`].
+    Mlc(usize),
+    JawX,
+    JawY,
+}
+
+/// How a control point's leaf and jaw positions are addressed.
+enum MlcSource {
+    /// Classic BeamLimitingDevicePositionSequence, keyed by
+    /// RTBeamLimitingDeviceType. Empty for a beam with no MLC at all.
+    Classic { by_type: HashMap<String, usize> },
+    /// EnhancedRTBeamLimitingOpeningSequence, keyed by ReferencedDeviceIndex.
+    Enhanced { by_index: HashMap<i32, DeviceRole> },
+}
+
 fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
-    let mut mlc_definition: Option<RtMlcDefinition> = None;
-    if let Ok(elem) = obj.element(TAG_BEAM_LIMITING_DEVICE_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value()
-    {
-        for item in seq.items() {
-            let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
-            let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
-            let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
-            if device_type.starts_with("MLC")
-                && !boundaries.is_empty()
-                && boundaries.len() > pair_count as usize
-            {
-                mlc_definition = Some(RtMlcDefinition {
-                    device_type,
-                    leaf_boundaries_mm: boundaries,
-                });
-                break;
-            }
-        }
+    let beam_name = item_str(obj, TAG_BEAM_NAME);
+
+    // The flag is a claim; the data is the evidence. When it says YES but the
+    // enhanced sequence is absent or unusable we fall back to the classic route.
+    let claims_enhanced = item_str(obj, TAG_ENHANCED_BLD_FLAG).eq_ignore_ascii_case("YES");
+    let enhanced = claims_enhanced
+        .then(|| parse_enhanced_mlc(obj, &beam_name))
+        .flatten();
+    if claims_enhanced && enhanced.is_none() {
+        log::warn!(
+            "[rtplan] beam '{beam_name}': EnhancedRTBeamLimitingDeviceDefinitionFlag \
+             (3008,00A3) is YES but (3008,00A1) is absent or unusable; \
+             falling back to BeamLimitingDeviceSequence"
+        );
     }
+    let classic = parse_classic_mlc(obj, &beam_name);
 
-    let mut state = ControlPointState::default();
-    let mut control_points = Vec::new();
+    let (mlc_definition, source) = match enhanced {
+        Some((def, by_index)) => (Some(def), MlcSource::Enhanced { by_index }),
+        None => match classic.clone() {
+            Some((def, by_type)) => (Some(def), MlcSource::Classic { by_type }),
+            None => (
+                None,
+                MlcSource::Classic {
+                    by_type: HashMap::new(),
+                },
+            ),
+        },
+    };
 
-    if let Ok(elem) = obj.element(TAG_CONTROL_POINT_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value()
-    {
-        for item in seq.items() {
-            if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
-                state.gantry_angle_deg = value;
-            }
-            {
-                let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
-                if !dir.is_empty() {
-                    state.gantry_rotation_direction = dir;
-                }
-            }
-            if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
-                state.collimator_angle_deg = value;
-            }
-            if let Some(value) = item_f32(item, TAG_PATIENT_SUPPORT_ANGLE) {
-                state.patient_support_angle_deg = value;
-            }
-            if let Some(value) = item_vec3(item, TAG_ISOCENTER_POSITION) {
-                state.isocenter_mm = Some(value);
-            }
-
-            if let Ok(device_pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ)
-                && let DicomValue::Sequence(seq) = device_pos_elem.value()
-            {
-                for pos_item in seq.items() {
-                    let device_type = item_str(pos_item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
-                    let positions = item_float_values(pos_item, TAG_LEAF_JAW_POSITIONS);
-                    match device_type.as_str() {
-                        "X" | "ASYMX" if positions.len() >= 2 => {
-                            state.jaws_x_mm = Some(sorted_pair(positions[0], positions[1]));
-                        }
-                        "Y" | "ASYMY" if positions.len() >= 2 => {
-                            state.jaws_y_mm = Some(sorted_pair(positions[0], positions[1]));
-                        }
-                        _ if device_type.starts_with("MLC") && !positions.is_empty() => {
-                            state.mlc_leaf_positions_mm = Some(positions);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // Unlike the geometry above, the cumulative weights are not carried
-            // forward from the previous control point: they are required on every
-            // control point of a beam that has them, and inheriting a stale value
-            // would fabricate a zero-meterset segment.
-            control_points.push(RtControlPoint {
-                index: item_i32(item, TAG_CONTROL_POINT_INDEX)
-                    .unwrap_or(control_points.len() as i32) as usize,
-                cumulative_meterset_weight: item_f32(item, TAG_CUMULATIVE_METERSET_WEIGHT),
-                cumulative_dose_ref_coeff: max_dose_ref_coeff(item),
-                gantry_angle_deg: state.gantry_angle_deg,
-                gantry_rotation_direction: state.gantry_rotation_direction.clone(),
-                collimator_angle_deg: state.collimator_angle_deg,
-                patient_support_angle_deg: state.patient_support_angle_deg,
-                isocenter_mm: state.isocenter_mm,
-                jaws_x_mm: state.jaws_x_mm,
-                jaws_y_mm: state.jaws_y_mm,
-                mlc_leaf_positions_mm: state.mlc_leaf_positions_mm.clone(),
-            });
-        }
-    }
-
+    let n_layers = mlc_definition.as_ref().map_or(0, |m| m.layers.len());
+    let control_points = parse_control_points(obj, &source, n_layers, &beam_name);
     if control_points.is_empty() {
         return None;
     }
 
+    // A plan carrying both encodings is a QA finding either way: they must agree.
+    if let (MlcSource::Enhanced { .. }, Some((classic_def, by_type))) = (&source, classic) {
+        let other = parse_control_points(
+            obj,
+            &MlcSource::Classic { by_type },
+            classic_def.layers.len(),
+            &beam_name,
+        );
+        cross_check_encodings(
+            &beam_name,
+            mlc_definition.as_ref(),
+            &control_points,
+            &classic_def,
+            &other,
+        );
+    }
+
     Some(RtPlanBeam {
         number: item_i32(obj, TAG_BEAM_NUMBER).unwrap_or_default(),
-        name: item_str(obj, TAG_BEAM_NAME),
+        name: beam_name,
         description: item_str(obj, TAG_BEAM_DESCRIPTION),
         treatment_machine_name: item_str(obj, TAG_TREATMENT_MACHINE_NAME),
         source_axis_distance_mm: item_f32(obj, TAG_SOURCE_AXIS_DISTANCE),
@@ -699,6 +703,512 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
         beam_dose_gy: None,
         fractions: None,
     })
+}
+
+/// Walks ControlPointSequence, resolving the geometry that is carried forward
+/// from one control point to the next.
+///
+/// Split out from [`parse_beam`] so the same walk serves both encodings and can
+/// be run twice on a plan that carries both, for the cross-check.
+fn parse_control_points(
+    obj: &InMemDicomObject,
+    source: &MlcSource,
+    n_layers: usize,
+    beam_name: &str,
+) -> Vec<RtControlPoint> {
+    let mut state = ControlPointState {
+        mlc_leaf_positions_mm: vec![None; n_layers],
+        ..Default::default()
+    };
+    let mut control_points = Vec::new();
+    let mut dropped_devices = 0usize;
+
+    let Ok(elem) = obj.element(TAG_CONTROL_POINT_SEQ) else {
+        return control_points;
+    };
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return control_points;
+    };
+
+    for item in seq.items() {
+        if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
+            state.gantry_angle_deg = value;
+        }
+        {
+            let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
+            if !dir.is_empty() {
+                state.gantry_rotation_direction = dir;
+            }
+        }
+        if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
+            state.collimator_angle_deg = value;
+        }
+        if let Some(value) = item_f32(item, TAG_PATIENT_SUPPORT_ANGLE) {
+            state.patient_support_angle_deg = value;
+        }
+        if let Some(value) = item_vec3(item, TAG_ISOCENTER_POSITION) {
+            state.isocenter_mm = Some(value);
+        }
+
+        match source {
+            MlcSource::Classic { by_type } => {
+                if let Ok(pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ)
+                    && let DicomValue::Sequence(pos_seq) = pos_elem.value()
+                {
+                    for pos_item in pos_seq.items() {
+                        let device_type = item_str(pos_item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
+                        let positions = item_float_values(pos_item, TAG_LEAF_JAW_POSITIONS);
+                        match device_type.as_str() {
+                            "X" | "ASYMX" if positions.len() >= 2 => {
+                                state.jaws_x_mm = Some(sorted_pair(positions[0], positions[1]));
+                            }
+                            "Y" | "ASYMY" if positions.len() >= 2 => {
+                                state.jaws_y_mm = Some(sorted_pair(positions[0], positions[1]));
+                            }
+                            _ if device_type.starts_with("MLC") && !positions.is_empty() => {
+                                // An item whose type matches no declared layer is
+                                // dropped: before plan-28 it would overwrite a good
+                                // layer's positions, which is the bug this fixes.
+                                match by_type.get(&device_type) {
+                                    Some(&l) if l < n_layers => {
+                                        state.mlc_leaf_positions_mm[l] = Some(positions);
+                                    }
+                                    _ => dropped_devices += 1,
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            MlcSource::Enhanced { by_index } => {
+                if let Ok(open_elem) = item.element(TAG_ENHANCED_BLD_OPENING_SEQ)
+                    && let DicomValue::Sequence(open_seq) = open_elem.value()
+                {
+                    for open in open_seq.items() {
+                        let positions = item_float_values(open, TAG_PARALLEL_DELIMITER_POSITIONS);
+                        if positions.is_empty() {
+                            continue;
+                        }
+                        let role = item_i32(open, TAG_REFERENCED_DEVICE_INDEX)
+                            .and_then(|i| by_index.get(&i).copied());
+                        match role {
+                            Some(DeviceRole::Mlc(l)) if l < n_layers => {
+                                state.mlc_leaf_positions_mm[l] = Some(positions);
+                            }
+                            Some(DeviceRole::JawX) if positions.len() >= 2 => {
+                                state.jaws_x_mm = Some(sorted_pair(positions[0], positions[1]));
+                            }
+                            Some(DeviceRole::JawY) if positions.len() >= 2 => {
+                                state.jaws_y_mm = Some(sorted_pair(positions[0], positions[1]));
+                            }
+                            // A dangling ReferencedDeviceIndex must not displace a
+                            // good layer, so it is dropped rather than guessed at.
+                            _ => dropped_devices += 1,
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unlike the geometry above, the cumulative weights are not carried
+        // forward from the previous control point: they are required on every
+        // control point of a beam that has them, and inheriting a stale value
+        // would fabricate a zero-meterset segment.
+        control_points.push(RtControlPoint {
+            index: item_i32(item, TAG_CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32)
+                as usize,
+            cumulative_meterset_weight: item_f32(item, TAG_CUMULATIVE_METERSET_WEIGHT),
+            cumulative_dose_ref_coeff: max_dose_ref_coeff(item),
+            gantry_angle_deg: state.gantry_angle_deg,
+            gantry_rotation_direction: state.gantry_rotation_direction.clone(),
+            collimator_angle_deg: state.collimator_angle_deg,
+            patient_support_angle_deg: state.patient_support_angle_deg,
+            isocenter_mm: state.isocenter_mm,
+            jaws_x_mm: state.jaws_x_mm,
+            jaws_y_mm: state.jaws_y_mm,
+            mlc_leaf_positions_mm: state.mlc_leaf_positions_mm.clone(),
+        });
+    }
+
+    if dropped_devices > 0 {
+        debug!(
+            "[rtplan] beam '{beam_name}': dropped {dropped_devices} beam-limiting-device \
+             position item(s) that resolve to no declared device"
+        );
+    }
+    control_points
+}
+
+/// Splits an `MLC*` device type into its travel axis and its layer suffix:
+/// `MLCX` → `('X', None)`, `MLCX2` → `('X', Some(2))`.
+///
+/// A suffixed type is a vendor extension of an Enumerated Value — formally
+/// illegal, harmless in practice (a reader that does not know the value simply
+/// fails to match it) and widely deployed, so it must be read.
+fn split_mlc_type(device_type: &str) -> Option<(char, Option<u32>)> {
+    let t = device_type.trim().to_ascii_uppercase();
+    let rest = t.strip_prefix("MLC")?;
+    let mut chars = rest.chars();
+    let axis = chars.next()?;
+    if axis != 'X' && axis != 'Y' {
+        return None;
+    }
+    let suffix = chars.as_str();
+    if suffix.is_empty() {
+        return Some((axis, None));
+    }
+    suffix.parse::<u32>().ok().map(|n| (axis, Some(n)))
+}
+
+/// Every `MLC*` device in BeamLimitingDeviceSequence (300A,00B6), as an ordered
+/// layer list plus the device-type → layer index map the control points join on.
+///
+/// Unlike the pre-plan-28 reader this does not stop at the first MLC: a
+/// dual-layer machine writes two (`MLCX1` and `MLCX2`), and taking one device's
+/// boundaries with the other's positions silently misdraws the aperture.
+fn parse_classic_mlc(
+    obj: &InMemDicomObject,
+    beam_name: &str,
+) -> Option<(RtMlcDefinition, HashMap<String, usize>)> {
+    let elem = obj.element(TAG_BEAM_LIMITING_DEVICE_SEQ).ok()?;
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return None;
+    };
+
+    // (axis, suffix, device type, boundaries)
+    let mut found: Vec<(char, Option<u32>, String, Vec<f32>)> = Vec::new();
+    for item in seq.items() {
+        let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
+        let Some((axis, suffix)) = split_mlc_type(&device_type) else {
+            continue;
+        };
+        let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
+        let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
+        if boundaries.is_empty() || boundaries.len() <= pair_count as usize {
+            continue;
+        }
+        if found.iter().any(|f| f.2 == device_type) {
+            log::warn!(
+                "[rtplan] beam '{beam_name}': BeamLimitingDeviceSequence declares \
+                 '{device_type}' twice; keeping the first"
+            );
+            continue;
+        }
+        found.push((axis, suffix, device_type, boundaries));
+    }
+    if found.is_empty() {
+        return None;
+    }
+
+    // Ordered by the numeric suffix for a stable layer index. The suffix is an
+    // *index*, not a physical order: this encoding carries no device distances,
+    // so nothing here may be labelled proximal or distal.
+    found.sort_by_key(|f| f.1.unwrap_or(0));
+
+    let layered = found.len() > 1 || found[0].1.is_some();
+    if found.len() > 1 {
+        let mixed_axes = found.iter().any(|f| f.0 != found[0].0);
+        let stray = found.iter().any(|f| f.1.is_none());
+        if mixed_axes || stray {
+            log::warn!(
+                "[rtplan] beam '{beam_name}': inconsistent MLC device types {:?}; \
+                 keeping every layer in suffix order and guessing nothing further",
+                found.iter().map(|f| f.2.as_str()).collect::<Vec<_>>()
+            );
+        }
+    } else if found[0].1.is_some() {
+        log::warn!(
+            "[rtplan] beam '{beam_name}': '{}' carries a layer suffix but has no \
+             partner device; read as a single layer",
+            found[0].2
+        );
+    }
+
+    let encoding = if layered {
+        MlcEncoding::VendorLayered
+    } else {
+        MlcEncoding::Enumerated
+    };
+    if layered {
+        log::info!(
+            "[rtplan] beam '{beam_name}': non-standard RTBeamLimitingDeviceType \
+             value(s) {:?} accepted as a {}-layer MLC",
+            found.iter().map(|f| f.2.as_str()).collect::<Vec<_>>(),
+            found.len()
+        );
+    }
+    debug!(
+        "[rtplan] beam '{beam_name}': MLC layers {:?}",
+        found
+            .iter()
+            .map(|f| format!("{} ({} boundaries)", f.2, f.3.len()))
+            .collect::<Vec<_>>()
+    );
+
+    let mut by_type = HashMap::new();
+    let layers: Vec<RtMlcLayer> = found
+        .into_iter()
+        .enumerate()
+        .map(|(l, (axis, suffix, device_type, boundaries))| {
+            by_type.insert(device_type.clone(), l);
+            RtMlcLayer {
+                label: match suffix {
+                    Some(n) => format!("{axis}{n}"),
+                    None => axis.to_string(),
+                },
+                device_type,
+                leaf_boundaries_mm: boundaries,
+                travel_angle_deg: if axis == 'Y' { 90.0 } else { 0.0 },
+                // The vendor encoding carries no distances at all.
+                proximal_distance_mm: None,
+            }
+        })
+        .collect();
+
+    Some((RtMlcDefinition { layers, encoding }, by_type))
+}
+
+/// The Enhanced RT Beam Limiting Device module: the layer list plus the
+/// DeviceIndex → role map the per-control-point openings join on.
+///
+/// Values here need no conversion — the boundaries and positions are already
+/// isocentre-projected and bank-major, exactly as the classic encoding writes
+/// them, so they drop straight into the same representation.
+fn parse_enhanced_mlc(
+    obj: &InMemDicomObject,
+    beam_name: &str,
+) -> Option<(RtMlcDefinition, HashMap<i32, DeviceRole>)> {
+    let elem = obj.element(TAG_ENHANCED_BLD_SEQ).ok()?;
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return None;
+    };
+
+    let mut jaws: Vec<(i32, DeviceRole)> = Vec::new();
+    // (device index, layer) before ordering.
+    let mut mlc: Vec<(i32, RtMlcLayer)> = Vec::new();
+
+    for item in seq.items() {
+        let Some(device_index) = item_i32(item, TAG_DEVICE_INDEX) else {
+            debug!("[rtplan] beam '{beam_name}': enhanced device without (3010,0039); skipped");
+            continue;
+        };
+        let label = item_str(item, TAG_DEVICE_LABEL);
+        let code = device_type_code(item);
+        let angle = item_f32(item, TAG_BEAM_MODIFIER_ORIENTATION_ANGLE).unwrap_or(0.0);
+        let delimiter = first_sequence_item(item, TAG_PARALLEL_DELIMITER_DEVICE_SEQ);
+
+        let is_mlc = match code.as_deref() {
+            Some(CODE_LEAF_PAIRS) => true,
+            Some(CODE_JAW_PAIR) => false,
+            other => {
+                let guess = delimiter.is_some();
+                debug!(
+                    "[rtplan] beam '{beam_name}': device {device_index} has \
+                     DeviceTypeCodeSequence {other:?}; classified as {} from the \
+                     presence of (300A,0647)",
+                    if guess { "an MLC" } else { "a jaw" }
+                );
+                guess
+            }
+        };
+
+        if !is_mlc {
+            // A jaw we cannot place on an axis is dropped rather than guessed at.
+            match angle.rem_euclid(180.0) {
+                a if !(1.0..=179.0).contains(&a) => jaws.push((device_index, DeviceRole::JawX)),
+                a if (a - 90.0).abs() < 1.0 => jaws.push((device_index, DeviceRole::JawY)),
+                _ => log::warn!(
+                    "[rtplan] beam '{beam_name}': jaw device {device_index} \
+                     ('{label}') has BeamModifierOrientationAngle {angle}°, which \
+                     lies on neither axis; dropped"
+                ),
+            }
+            continue;
+        }
+
+        let Some(delimiter) = delimiter else {
+            log::warn!(
+                "[rtplan] beam '{beam_name}': MLC device {device_index} ('{label}') \
+                 carries no ParallelRTBeamDelimiterDeviceSequence (300A,0647); dropped"
+            );
+            continue;
+        };
+        let mode = item_str(&delimiter, TAG_PARALLEL_DELIMITER_OPENING_MODE);
+        if !mode.is_empty() && !mode.eq_ignore_ascii_case("VARIABLE") {
+            log::warn!(
+                "[rtplan] beam '{beam_name}': MLC device {device_index} ('{label}') \
+                 has ParallelRTBeamDelimiterOpeningMode '{mode}'; only VARIABLE is \
+                 read, so the layer is dropped rather than misread"
+            );
+            continue;
+        }
+        let boundaries = item_float_values(&delimiter, TAG_PARALLEL_DELIMITER_BOUNDARIES);
+        if boundaries.len() < 2 {
+            log::warn!(
+                "[rtplan] beam '{beam_name}': MLC device {device_index} ('{label}') \
+                 carries {} leaf boundaries; dropped",
+                boundaries.len()
+            );
+            continue;
+        }
+
+        let axis = if (angle.rem_euclid(180.0) - 90.0).abs() < 45.0 {
+            'Y'
+        } else {
+            'X'
+        };
+        mlc.push((
+            device_index,
+            RtMlcLayer {
+                device_type: if label.is_empty() {
+                    format!("MLC{axis}")
+                } else {
+                    label.clone()
+                },
+                label: if label.is_empty() {
+                    axis.to_string()
+                } else {
+                    label.trim_start_matches("MLC").to_owned()
+                },
+                leaf_boundaries_mm: boundaries,
+                travel_angle_deg: angle,
+                proximal_distance_mm: item_f32(item, TAG_BLD_PROXIMAL_DISTANCE),
+            },
+        ));
+    }
+
+    if mlc.is_empty() {
+        return None;
+    }
+
+    // Ordered proximal → distal where the distances say so, sequence order
+    // otherwise. `sort_by` is stable, so equal or absent distances keep it.
+    mlc.sort_by(
+        |a, b| match (a.1.proximal_distance_mm, b.1.proximal_distance_mm) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            _ => std::cmp::Ordering::Equal,
+        },
+    );
+
+    debug!(
+        "[rtplan] beam '{beam_name}': enhanced MLC layers {:?}",
+        mlc.iter()
+            .map(|(i, l)| format!(
+                "#{i} '{}' ({} boundaries, {}°, proximal {:?} mm)",
+                l.label,
+                l.leaf_boundaries_mm.len(),
+                l.travel_angle_deg,
+                l.proximal_distance_mm
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    let mut by_index: HashMap<i32, DeviceRole> = jaws.into_iter().collect();
+    let mut layers = Vec::with_capacity(mlc.len());
+    for (l, (device_index, layer)) in mlc.into_iter().enumerate() {
+        by_index.insert(device_index, DeviceRole::Mlc(l));
+        layers.push(layer);
+    }
+
+    Some((
+        RtMlcDefinition {
+            layers,
+            encoding: MlcEncoding::Enhanced,
+        },
+        by_index,
+    ))
+}
+
+/// Code Value (0008,0100) of the first DeviceTypeCodeSequence (3010,002E) item.
+fn device_type_code(item: &InMemDicomObject) -> Option<String> {
+    let code = first_sequence_item(item, TAG_DEVICE_TYPE_CODE_SEQ)?;
+    let v = item_str(&code, TAG_CODE_VALUE);
+    (!v.is_empty()).then_some(v)
+}
+
+fn first_sequence_item(obj: &InMemDicomObject, tag: Tag) -> Option<InMemDicomObject> {
+    let elem = obj.element_opt(tag).ok().flatten()?;
+    let DicomValue::Sequence(seq) = elem.value() else {
+        return None;
+    };
+    seq.items().first().cloned()
+}
+
+/// Compares the two encodings of the same beam when a plan carries both.
+///
+/// For a QA browser a mismatch is a finding, not noise — but it is only ever a
+/// warning: the authoritative (enhanced) reading is what gets displayed either
+/// way, so a disagreement can never change what is on screen.
+fn cross_check_encodings(
+    beam_name: &str,
+    enhanced_def: Option<&RtMlcDefinition>,
+    enhanced_cps: &[RtControlPoint],
+    classic_def: &RtMlcDefinition,
+    classic_cps: &[RtControlPoint],
+) {
+    let Some(enhanced_def) = enhanced_def else {
+        return;
+    };
+    if enhanced_def.layers.len() != classic_def.layers.len() {
+        log::warn!(
+            "[rtplan] beam '{beam_name}': the enhanced encoding declares {} MLC \
+             layer(s) and the classic one {}; showing the enhanced reading",
+            enhanced_def.layers.len(),
+            classic_def.layers.len()
+        );
+        return;
+    }
+
+    let mut worst = 0.0_f32;
+    let mut where_: Option<(usize, usize, usize)> = None;
+    let note = |v: f32, l: usize, cp: usize, i: usize, worst: &mut f32, w: &mut Option<_>| {
+        if v > *worst {
+            *worst = v;
+            *w = Some((l, cp, i));
+        }
+    };
+
+    for (l, (a, b)) in enhanced_def
+        .layers
+        .iter()
+        .zip(&classic_def.layers)
+        .enumerate()
+    {
+        for (i, (&x, &y)) in a
+            .leaf_boundaries_mm
+            .iter()
+            .zip(&b.leaf_boundaries_mm)
+            .enumerate()
+        {
+            note((x - y).abs(), l, usize::MAX, i, &mut worst, &mut where_);
+        }
+    }
+    for (cp, (a, b)) in enhanced_cps.iter().zip(classic_cps).enumerate() {
+        for l in 0..enhanced_def.layers.len() {
+            let (Some(x), Some(y)) = (a.mlc_positions(l), b.mlc_positions(l)) else {
+                continue;
+            };
+            for (i, (&p, &q)) in x.iter().zip(y).enumerate() {
+                note((p - q).abs(), l, cp, i, &mut worst, &mut where_);
+            }
+        }
+    }
+
+    if worst > crate::model::LEAF_MOVE_EPS_MM
+        && let Some((l, cp, i)) = where_
+    {
+        let at = if cp == usize::MAX {
+            format!("leaf boundary {i}")
+        } else {
+            format!("control point {cp}, leaf position {i}")
+        };
+        log::warn!(
+            "[rtplan] beam '{beam_name}': the enhanced and classic MLC encodings \
+             disagree by up to {worst:.2} mm (layer {l}, {at}); showing the \
+             enhanced reading"
+        );
+    }
 }
 
 /// The largest CumulativeDoseReferenceCoefficient (300A,010C) across a control
@@ -977,6 +1487,478 @@ mod tests {
         assert_eq!(points.len(), 1);
         let dose = points[0].calculated_dose_gy.expect("calculated dose");
         assert!((dose - 50.0).abs() < 1e-3, "expected 50 Gy, got {dose}");
+    }
+
+    // ── MLC parsing (plan 28) ────────────────────────────────────────────────
+
+    fn seq(tag: Tag, items: Vec<InMemDicomObject>) -> DataElement<InMemDicomObject> {
+        DataElement::new(
+            tag,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(items)),
+        )
+    }
+
+    /// A `BeamLimitingDeviceSequence` item declaring an MLC device.
+    fn bld_mlc(device_type: &str, boundaries: &[&str]) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_RT_BEAM_LIMITING_DEVICE_TYPE, VR::CS, device_type),
+            DataElement::new(
+                TAG_NUMBER_OF_LEAF_JAW_PAIRS,
+                VR::IS,
+                (boundaries.len() - 1).to_string(),
+            ),
+            ds(TAG_LEAF_POSITION_BOUNDARIES, boundaries),
+        ])
+    }
+
+    /// One `BeamLimitingDevicePositionSequence` item.
+    fn bld_pos(device_type: &str, positions: &[&str]) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_RT_BEAM_LIMITING_DEVICE_TYPE, VR::CS, device_type),
+            ds(TAG_LEAF_JAW_POSITIONS, positions),
+        ])
+    }
+
+    /// A control point carrying the given classic device-position items.
+    fn classic_cp(index: i32, weight: &str, items: Vec<InMemDicomObject>) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_CONTROL_POINT_INDEX, VR::IS, index.to_string()),
+            ds(TAG_CUMULATIVE_METERSET_WEIGHT, &[weight]),
+            seq(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ, items),
+        ])
+    }
+
+    /// What a two-pair bank writes: bank A then bank B, as DICOM lays it out.
+    const BANK1: [&str; 4] = ["-30", "-20", "30", "20"];
+    const BANK2: [&str; 4] = ["-35", "-25", "35", "25"];
+
+    /// A dual-layer beam in the vendor encoding: `MLCX1` (2 pairs of 10 mm,
+    /// −10…10) stacked with `MLCX2` (2 pairs of 10 mm, −5…15 — offset by half a
+    /// leaf, which is the whole point of the geometry).
+    fn vendor_dual_beam() -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_BEAM_NAME, VR::LO, "dual"),
+            seq(
+                TAG_BEAM_LIMITING_DEVICE_SEQ,
+                vec![
+                    bld_mlc("MLCX1", &["-10", "0", "10"]),
+                    bld_mlc("MLCX2", &["-5", "5", "15"]),
+                ],
+            ),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![
+                    classic_cp(
+                        0,
+                        "0",
+                        vec![
+                            bld_pos("ASYMX", &["-40", "40"]),
+                            bld_pos("ASYMY", &["-20", "20"]),
+                            bld_pos("MLCX1", &BANK1),
+                            bld_pos("MLCX2", &BANK2),
+                        ],
+                    ),
+                    classic_cp(
+                        1,
+                        "1",
+                        vec![bld_pos("MLCX1", &BANK1), bld_pos("MLCX2", &BANK2)],
+                    ),
+                ],
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_vendor_dual_layer_beam_reads_as_two_layers() {
+        let beam = parse_beam(&vendor_dual_beam()).expect("beam");
+        let mlc = beam.mlc.as_ref().expect("mlc");
+
+        assert_eq!(mlc.encoding, MlcEncoding::VendorLayered);
+        assert!(mlc.is_layered());
+        assert_eq!(
+            mlc.layers
+                .iter()
+                .map(|l| (l.device_type.as_str(), l.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("MLCX1", "X1"), ("MLCX2", "X2")]
+        );
+        // Each layer keeps its *own* boundaries: reading one layer's positions
+        // against the other's grid is exactly the bug this replaces.
+        assert_eq!(mlc.layers[0].leaf_boundaries_mm, vec![-10.0, 0.0, 10.0]);
+        assert_eq!(mlc.layers[1].leaf_boundaries_mm, vec![-5.0, 5.0, 15.0]);
+        // This encoding carries no distances, so nothing may claim an order.
+        assert!(mlc.layers.iter().all(|l| l.proximal_distance_mm.is_none()));
+        assert!(mlc.is_coaxial());
+
+        // …and its own positions, on every control point.
+        for cp in &beam.control_points {
+            assert_eq!(cp.mlc_positions(0), Some(&[-30.0, -20.0, 30.0, 20.0][..]));
+            assert_eq!(cp.mlc_positions(1), Some(&[-35.0, -25.0, 35.0, 25.0][..]));
+        }
+        // Jaws are still carried forward from the control point that stated them.
+        assert_eq!(beam.control_points[1].jaws_x_mm, Some([-40.0, 40.0]));
+        assert_eq!(beam.control_points[1].jaws_y_mm, Some([-20.0, 20.0]));
+    }
+
+    #[test]
+    fn a_two_layer_beam_is_not_readable_as_a_single_layer() {
+        // The regression this plan exists for: the definition loop used to stop
+        // at the first MLC device and the control-point loop to keep the last,
+        // so the two halves of the parse disagreed about which layer they had
+        // picked and the aperture came out silently wrong.
+        let beam = parse_beam(&vendor_dual_beam()).expect("beam");
+        let mlc = beam.mlc.as_ref().expect("mlc");
+        assert_eq!(mlc.layers.len(), 2);
+        assert_eq!(beam.control_points[0].mlc_leaf_positions_mm.len(), 2);
+        assert_ne!(
+            beam.control_points[0].mlc_positions(0),
+            beam.control_points[0].mlc_positions(1)
+        );
+    }
+
+    #[test]
+    fn a_conventional_beam_still_reads_as_one_enumerated_layer() {
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            seq(
+                TAG_BEAM_LIMITING_DEVICE_SEQ,
+                vec![
+                    bld_mlc("MLCY", &["-10", "0", "10"]),
+                    // A jaw device must not be mistaken for a leaf bank.
+                    InMemDicomObject::from_element_iter(vec![DataElement::new(
+                        TAG_RT_BEAM_LIMITING_DEVICE_TYPE,
+                        VR::CS,
+                        "ASYMX",
+                    )]),
+                ],
+            ),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![classic_cp(0, "0", vec![bld_pos("MLCY", &BANK1)])],
+            ),
+        ]);
+        let mlc = parse_beam(&beam).expect("beam").mlc.expect("mlc");
+        assert_eq!(mlc.encoding, MlcEncoding::Enumerated);
+        assert!(!mlc.is_layered());
+        assert_eq!(mlc.layer_summary(), "Y");
+        // The enumerated type is mapped onto the angle, not the other way round.
+        assert_eq!(mlc.layers[0].travel_angle_deg, 90.0);
+        assert!(mlc.layers[0].travel_is_y());
+    }
+
+    #[test]
+    fn a_position_item_matching_no_declared_layer_is_dropped() {
+        // A stray device used to overwrite the single position slot and silently
+        // displace a good layer.
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            seq(
+                TAG_BEAM_LIMITING_DEVICE_SEQ,
+                vec![bld_mlc("MLCX1", &["-10", "0", "10"])],
+            ),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![classic_cp(
+                    0,
+                    "0",
+                    vec![
+                        bld_pos("MLCX1", &BANK1),
+                        bld_pos("MLCX9", &["0", "0", "0", "0"]),
+                    ],
+                )],
+            ),
+        ]);
+        let beam = parse_beam(&beam).expect("beam");
+        assert_eq!(beam.mlc.as_ref().unwrap().layers.len(), 1);
+        assert_eq!(
+            beam.control_points[0].mlc_positions(0),
+            Some(&[-30.0, -20.0, 30.0, 20.0][..])
+        );
+    }
+
+    #[test]
+    fn a_beam_without_any_mlc_has_none() {
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![classic_cp(0, "0", vec![bld_pos("ASYMX", &["-40", "40"])])],
+            ),
+        ]);
+        let beam = parse_beam(&beam).expect("beam");
+        assert!(beam.mlc.is_none());
+        assert!(!beam.control_points[0].has_mlc_positions());
+        assert_eq!(beam.moving_leaves(), None);
+        assert!(beam.moving_leaves_per_layer().is_empty());
+    }
+
+    #[test]
+    fn split_mlc_type_reads_the_axis_and_the_suffix() {
+        assert_eq!(split_mlc_type("MLCX"), Some(('X', None)));
+        assert_eq!(split_mlc_type("MLCY"), Some(('Y', None)));
+        assert_eq!(split_mlc_type("MLCX1"), Some(('X', Some(1))));
+        assert_eq!(split_mlc_type(" mlcy2 "), Some(('Y', Some(2))));
+        // Not an MLC, or not one that can be placed on an axis.
+        assert_eq!(split_mlc_type("ASYMX"), None);
+        assert_eq!(split_mlc_type("MLCZ"), None);
+        assert_eq!(split_mlc_type("MLCX1A"), None);
+    }
+
+    // ── Enhanced RT Beam Limiting Device module ──────────────────────────────
+
+    fn code_seq(tag: Tag, value: &str, meaning: &str) -> DataElement<InMemDicomObject> {
+        seq(
+            tag,
+            vec![InMemDicomObject::from_element_iter(vec![
+                DataElement::new(TAG_CODE_VALUE, VR::SH, value),
+                DataElement::new(TAG_CODING_SCHEME_DESIGNATOR, VR::SH, "DCM"),
+                DataElement::new(TAG_CODE_MEANING, VR::LO, meaning),
+            ])],
+        )
+    }
+
+    /// One enhanced MLC device definition, with an explicit opening mode.
+    fn enh_mlc_mode(
+        index: i32,
+        label: &str,
+        boundaries: &[&str],
+        proximal: &str,
+        mode: &str,
+    ) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(
+                TAG_DEVICE_INDEX,
+                VR::US,
+                dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
+            ),
+            DataElement::new(TAG_DEVICE_LABEL, VR::LO, label),
+            code_seq(TAG_DEVICE_TYPE_CODE_SEQ, CODE_LEAF_PAIRS, "Leaf Pairs"),
+            ds(TAG_BLD_PROXIMAL_DISTANCE, &[proximal]),
+            ds(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &["0"]),
+            seq(
+                TAG_PARALLEL_DELIMITER_DEVICE_SEQ,
+                vec![InMemDicomObject::from_element_iter(vec![
+                    DataElement::new(TAG_PARALLEL_DELIMITER_OPENING_MODE, VR::CS, mode),
+                    ds(TAG_PARALLEL_DELIMITER_BOUNDARIES, boundaries),
+                ])],
+            ),
+        ])
+    }
+
+    fn enh_mlc(index: i32, label: &str, boundaries: &[&str], proximal: &str) -> InMemDicomObject {
+        enh_mlc_mode(index, label, boundaries, proximal, "VARIABLE")
+    }
+
+    /// One enhanced jaw device definition; the orientation angle places it on an
+    /// axis, replacing the MLCX/MLCY enumeration.
+    fn enh_jaw(index: i32, label: &str, angle: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(
+                TAG_DEVICE_INDEX,
+                VR::US,
+                dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
+            ),
+            DataElement::new(TAG_DEVICE_LABEL, VR::LO, label),
+            code_seq(TAG_DEVICE_TYPE_CODE_SEQ, CODE_JAW_PAIR, "Jaw Pair"),
+            ds(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &[angle]),
+        ])
+    }
+
+    /// One `EnhancedRTBeamLimitingOpeningSequence` item.
+    fn enh_open(index: i32, positions: &[&str]) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(
+                TAG_REFERENCED_DEVICE_INDEX,
+                VR::US,
+                dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
+            ),
+            ds(TAG_PARALLEL_DELIMITER_POSITIONS, positions),
+        ])
+    }
+
+    fn enhanced_cp(index: i32, weight: &str, items: Vec<InMemDicomObject>) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_CONTROL_POINT_INDEX, VR::IS, index.to_string()),
+            ds(TAG_CUMULATIVE_METERSET_WEIGHT, &[weight]),
+            seq(TAG_ENHANCED_BLD_OPENING_SEQ, items),
+        ])
+    }
+
+    /// The same machine as [`vendor_dual_beam`], written the standard way — and
+    /// with no classic BeamLimitingDeviceSequence at all, as the reference file
+    /// has it, so the parser must build the whole beam from the enhanced module.
+    fn enhanced_dual_beam() -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_BEAM_NAME, VR::LO, "dual"),
+            DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"),
+            seq(
+                TAG_ENHANCED_BLD_SEQ,
+                vec![
+                    enh_jaw(1, "X Jaws", "0"),
+                    enh_jaw(2, "Y Jaws", "90"),
+                    // MLCX1 is declared first, but MLCX2 is the *proximal*
+                    // device: the suffix runs opposite to the physical order on
+                    // the reference machine, so the distance has to win.
+                    enh_mlc(3, "MLCX1", &["-10", "0", "10"], "399"),
+                    enh_mlc(4, "MLCX2", &["-5", "5", "15"], "309"),
+                ],
+            ),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![
+                    enhanced_cp(
+                        0,
+                        "0",
+                        vec![
+                            enh_open(1, &["-40", "40"]),
+                            enh_open(2, &["-20", "20"]),
+                            enh_open(3, &BANK1),
+                            enh_open(4, &BANK2),
+                        ],
+                    ),
+                    // Only the moving devices are restated; the jaws carry forward.
+                    enhanced_cp(1, "1", vec![enh_open(3, &BANK1), enh_open(4, &BANK2)]),
+                ],
+            ),
+        ])
+    }
+
+    #[test]
+    fn the_enhanced_encoding_builds_a_beam_on_its_own() {
+        let beam = parse_beam(&enhanced_dual_beam()).expect("beam");
+        let mlc = beam.mlc.as_ref().expect("mlc");
+
+        assert_eq!(mlc.encoding, MlcEncoding::Enhanced);
+        // Ordered proximal → distal by the distance, which puts MLCX2 first —
+        // the reverse of both the declaration order and the suffix.
+        assert_eq!(
+            mlc.layers
+                .iter()
+                .map(|l| (l.label.as_str(), l.proximal_distance_mm))
+                .collect::<Vec<_>>(),
+            vec![("X2", Some(309.0)), ("X1", Some(399.0))]
+        );
+        assert_eq!(mlc.layers[0].leaf_boundaries_mm, vec![-5.0, 5.0, 15.0]);
+        assert_eq!(mlc.layers[1].leaf_boundaries_mm, vec![-10.0, 0.0, 10.0]);
+
+        // Positions are bank-major and already isocentre-projected, so they drop
+        // straight into the same representation — no reordering, no scaling.
+        for cp in &beam.control_points {
+            assert_eq!(cp.mlc_positions(0), Some(&[-35.0, -25.0, 35.0, 25.0][..]));
+            assert_eq!(cp.mlc_positions(1), Some(&[-30.0, -20.0, 30.0, 20.0][..]));
+        }
+        // Jaws travel the same path: placed on an axis by orientation angle,
+        // stated once and inherited by every later control point.
+        assert_eq!(beam.control_points[1].jaws_x_mm, Some([-40.0, 40.0]));
+        assert_eq!(beam.control_points[1].jaws_y_mm, Some([-20.0, 20.0]));
+    }
+
+    #[test]
+    fn the_two_encodings_describe_the_same_machine() {
+        // Both fixtures are one geometry written two ways, so — up to the order
+        // the enhanced encoding's distances impose — they must parse to the same
+        // layer count and the same boundaries.
+        let vendor = parse_beam(&vendor_dual_beam()).expect("beam");
+        let enhanced = parse_beam(&enhanced_dual_beam()).expect("beam");
+        let (a, b) = (vendor.mlc.unwrap(), enhanced.mlc.unwrap());
+
+        assert_eq!(a.layers.len(), b.layers.len());
+        let bounds = |d: &RtMlcDefinition| {
+            let mut v: Vec<Vec<f32>> = d
+                .layers
+                .iter()
+                .map(|l| l.leaf_boundaries_mm.clone())
+                .collect();
+            v.sort_by(|x, y| x[0].partial_cmp(&y[0]).unwrap());
+            v
+        };
+        assert_eq!(bounds(&a), bounds(&b));
+        assert!(a.is_coaxial() && b.is_coaxial());
+    }
+
+    #[test]
+    fn a_dangling_referenced_device_index_is_dropped() {
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"),
+            seq(
+                TAG_ENHANCED_BLD_SEQ,
+                vec![
+                    enh_mlc(3, "MLCX1", &["-10", "0", "10"], "399"),
+                    enh_mlc(4, "MLCX2", &["-5", "5", "15"], "309"),
+                ],
+            ),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![enhanced_cp(
+                    0,
+                    "0",
+                    vec![
+                        enh_open(3, &BANK1),
+                        enh_open(4, &BANK2),
+                        // A reference to a device the definition never declared.
+                        enh_open(99, &["0", "0", "0", "0"]),
+                    ],
+                )],
+            ),
+        ]);
+        let beam = parse_beam(&beam).expect("beam");
+        // Layer 0 is MLCX2 (proximal), layer 1 MLCX1 — and neither is displaced.
+        assert_eq!(
+            beam.control_points[0].mlc_positions(0),
+            Some(&[-35.0, -25.0, 35.0, 25.0][..])
+        );
+        assert_eq!(
+            beam.control_points[0].mlc_positions(1),
+            Some(&[-30.0, -20.0, 30.0, 20.0][..])
+        );
+    }
+
+    #[test]
+    fn the_flag_is_a_claim_and_the_data_is_the_evidence() {
+        // (3008,00A3) says YES but no enhanced sequence follows: fall back to
+        // the classic route rather than losing the beam's MLC altogether.
+        let mut elems: Vec<DataElement<InMemDicomObject>> =
+            vendor_dual_beam().into_iter().collect();
+        elems.push(DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"));
+        let mlc = parse_beam(&InMemDicomObject::from_element_iter(elems))
+            .expect("beam")
+            .mlc
+            .expect("mlc");
+        assert_eq!(mlc.encoding, MlcEncoding::VendorLayered);
+        assert_eq!(mlc.layers.len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_opening_mode_drops_only_that_layer() {
+        // Only VARIABLE is understood; another defined term may lay the
+        // positions out differently, so that layer is dropped rather than
+        // misread — and the layer beside it survives.
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"),
+            seq(
+                TAG_ENHANCED_BLD_SEQ,
+                vec![
+                    enh_mlc(3, "MLCX1", &["-10", "0", "10"], "399"),
+                    enh_mlc_mode(4, "MLCX2", &["-5", "5", "15"], "309", "FIXED"),
+                ],
+            ),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![enhanced_cp(
+                    0,
+                    "0",
+                    vec![enh_open(3, &BANK1), enh_open(4, &BANK2)],
+                )],
+            ),
+        ]);
+        let mlc = parse_beam(&beam).expect("beam").mlc.expect("mlc");
+        assert_eq!(mlc.layers.len(), 1);
+        assert_eq!(mlc.layers[0].label, "X1");
     }
 
     #[test]

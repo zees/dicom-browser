@@ -656,7 +656,7 @@ mod tests {
                     isocenter_mm: None,
                     jaws_x_mm: None,
                     jaws_y_mm: None,
-                    mlc_leaf_positions_mm: None,
+                    mlc_leaf_positions_mm: Vec::new(),
                     cumulative_meterset_weight: None,
                     cumulative_dose_ref_coeff: None,
                 })

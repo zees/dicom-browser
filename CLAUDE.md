@@ -37,6 +37,13 @@ the UI thread on network/disk.
   mask cache). Never reorder, renumber, or filter `structures` without updating every
   consumer; UI-level grouping/sorting must be display-only and keep addressing by the
   stored index.
+- **MLC layer index `l` is identity.** `beam.mlc.layers[l]` is keyed by position
+  to `cp.mlc_leaf_positions_mm[l]`, to `MlcStrip::pair[l]` and to every per-layer
+  side-array (visibility toggles, `moving_leaves_per_layer`, the fluence layout).
+  A conventional MLC has one layer; a stacked dual-layer one has two, and they
+  sit **in series along the beam**, so the delivered aperture is their
+  *intersection*, never their union or sum. Never reorder or filter `layers`
+  without updating every consumer; UI ordering must stay display-only.
 - **Two coordinate frames.** DICOM data is in patient mm; the MPR viewer works in
   MPR-local mm = patient mm − `origin_mm` (the volume origin). The `materialize_*`
   functions in the workers do the shift exactly once. Mixing frames or double-shifting

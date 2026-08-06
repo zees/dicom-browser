@@ -49,6 +49,19 @@ pub struct MlcView {
     /// worker thread, so a caller that opens the viewer on a particular beam
     /// always asks first). Resolved to an index and cleared by [`Self::set_plan`].
     pending_beam_number: Option<i32>,
+    /// Which MLC layers are drawn, by layer index — grown to the selected beam's
+    /// layer count and never reordered, since the layer index is identity. Three
+    /// independent toggles rather than a mode list, because comparing one layer
+    /// against the effective aperture is the common inspection and a mode list
+    /// makes that two clicks.
+    layer_shown: Vec<bool>,
+    /// Whether the effective (intersected) aperture outline is drawn. Only
+    /// meaningful for a layered beam.
+    show_effective: bool,
+    /// Which layer the leaf table lists. The layers are staggered and may differ
+    /// in pair count, so a side-by-side table would imply a row correspondence
+    /// that does not exist; a tab strip shows the offset directly instead.
+    leaf_table_layer: usize,
 }
 
 impl Default for MlcView {
@@ -65,6 +78,9 @@ impl Default for MlcView {
             fluence_cache: None,
             meterset: None,
             pending_beam_number: None,
+            layer_shown: Vec::new(),
+            show_effective: true,
+            leaf_table_layer: 0,
         }
     }
 }
@@ -126,6 +142,27 @@ impl MlcView {
         }
         self.selected_beam = index;
         self.selected_cp = 0;
+        self.leaf_table_layer = 0;
+    }
+
+    /// Grows [`Self::layer_shown`] to the selected beam's layer count and keeps
+    /// the leaf table's tab in range. Called once per frame before anything
+    /// reads either, so switching to a beam with more layers cannot leave the
+    /// vector short — the layer index is identity, so it is only ever extended,
+    /// never reordered.
+    fn sync_layers(&mut self) {
+        let n = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.beams.get(self.selected_beam))
+            .and_then(|b| b.mlc.as_ref())
+            .map_or(0, |m| m.layers.len());
+        if self.layer_shown.len() < n {
+            self.layer_shown.resize(n, true);
+        }
+        if self.leaf_table_layer >= n {
+            self.leaf_table_layer = 0;
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -133,7 +170,14 @@ impl MlcView {
         // A sibling window rather than inline controls, so the viewer's centre
         // pane cannot be widened by them. Only the active tab draws, so two open
         // MLC tabs never contend for it.
-        mlc_fluence::options_window(ui.ctx(), &mut self.fluence);
+        let layer_labels: Vec<String> = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.beams.get(self.selected_beam))
+            .and_then(|b| b.mlc.as_ref())
+            .map(|m| m.layers.iter().map(|l| l.label.clone()).collect())
+            .unwrap_or_default();
+        mlc_fluence::options_window(ui.ctx(), &mut self.fluence, &layer_labels);
     }
 }
 
@@ -236,17 +280,29 @@ fn beam_display_name(beam: &RtPlanBeam) -> String {
     }
 }
 
-/// The farthest any MLC leaf tip sits from the central axis, across every control
-/// point of the beam (BLD mm). Drives both the view framing and the drawn
-/// leaf-body length in the standalone viewer, so a leaf that has crossed past the
-/// midline still frames and renders as a full leaf. Independent of the jaws, so
-/// it works for partial-jaw plans (e.g. ASYMY with an X MLC).
+/// The farthest any MLC leaf tip of any layer sits from the central axis, across
+/// every control point of the beam (BLD mm). Drives both the view framing and
+/// the drawn leaf-body length in the standalone viewer, so a leaf that has
+/// crossed past the midline still frames and renders as a full leaf. Independent
+/// of the jaws, so it works for partial-jaw plans (e.g. ASYMY with an X MLC).
 fn max_leaf_travel(beam: &RtPlanBeam) -> f32 {
     beam.control_points
         .iter()
-        .filter_map(|cp| cp.mlc_leaf_positions_mm.as_deref())
+        .flat_map(|cp| cp.mlc_leaf_positions_mm.iter().flatten())
         .flatten()
         .fold(0.0_f32, |m, &v| m.max(v.abs()))
+}
+
+/// The farthest any layer's leaf boundary sits from the central axis (BLD mm) —
+/// the union of the layers' stacks, since they may differ in height.
+fn max_leaf_boundary(beam: &RtPlanBeam) -> Option<f32> {
+    let def = beam.mlc.as_ref()?;
+    def.layers
+        .iter()
+        .flat_map(|l| l.leaf_boundaries_mm.iter())
+        .fold(None, |m: Option<f32>, &b| {
+            Some(m.map_or(b.abs(), |x| x.max(b.abs())))
+        })
 }
 
 // ── Side column: plan summary, beam table, leaf table, jaws ──────────────────
@@ -431,6 +487,8 @@ fn meterset_readout(ms: Option<&SegmentMeterset>, cp_idx: usize) -> (String, Str
 fn draw_center(ui: &mut Ui, state: &mut MlcView) {
     let beam_idx = state.selected_beam;
     let cp_idx = state.selected_cp;
+    // Grow the per-layer toggles to this beam before anything reads them.
+    state.sync_layers();
 
     // `ensure` runs before the header so the fluence row shows this frame's
     // statistics rather than the previous frame's.
@@ -466,11 +524,14 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
         // plan is borrowed immutably for the rest of the header.
         let apply_coll = &mut state.apply_collimator;
         let fluence = &mut state.fluence;
+        let layer_shown = &mut state.layer_shown;
+        let show_effective = &mut state.show_effective;
         let fluence_cache = state.fluence_cache.as_ref();
         let meterset = state.meterset.as_ref().map(|(_, m)| m);
         let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
             return;
         };
+        let mlc_def = beam.mlc.as_ref();
         let cp_count = beam.control_points.len();
         let cp_idx = cp_idx.min(cp_count.saturating_sub(1));
         let cp = &beam.control_points[cp_idx];
@@ -531,6 +592,40 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
                     ui.label(RichText::new(coll_txt).small().color(TEXT_PRIMARY));
                     detail_sep(ui);
                     detail_pair(ui, "Table", &table_txt);
+                    // Which encoding the beam's MLC geometry was read from —
+                    // exactly the kind of thing this browser exists to show.
+                    if let Some(def) = mlc_def {
+                        detail_sep(ui);
+                        detail_pair(
+                            ui,
+                            "MLC",
+                            &format!("{} ({})", def.layer_summary(), def.encoding.label()),
+                        )
+                        .on_hover_text(def.encoding.describe());
+                        // Three independent toggles: comparing one layer against
+                        // the effective aperture is the common inspection.
+                        if def.is_layered() {
+                            detail_sep(ui);
+                            ui.label(RichText::new("Layers").small().color(TEXT_SECONDARY));
+                            for (l, lay) in def.layers.iter().enumerate() {
+                                if let Some(flag) = layer_shown.get_mut(l) {
+                                    ui.checkbox(
+                                        flag,
+                                        RichText::new(&lay.label).small().color(layer_color(l)),
+                                    );
+                                }
+                            }
+                            ui.checkbox(
+                                show_effective,
+                                RichText::new("Effective").small().color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text(
+                                "The intersection of the layers' openings — what the \
+                                 two banks jointly let through, which is what is \
+                                 actually irradiated.",
+                            );
+                        }
+                    }
                 });
                 // Row 2 — what it does.
                 ui.horizontal(|ui| {
@@ -633,7 +728,7 @@ fn draw_side_column(ui: &mut Ui, state: &mut MlcView) {
     ui.allocate_rect(rest, Sense::hover());
 }
 
-fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
+fn draw_leaf_table(ui: &mut Ui, state: &mut MlcView) {
     let Some(beam) = state
         .plan
         .as_ref()
@@ -641,26 +736,64 @@ fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
     else {
         return;
     };
+    let Some(def) = beam.mlc.as_ref() else {
+        ui.label(
+            RichText::new("Leaf positions (mm)")
+                .small()
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("This beam has no MLC.")
+                .small()
+                .italics()
+                .color(TEXT_SECONDARY),
+        );
+        return;
+    };
     let cp_count = beam.control_points.len();
     let cp_idx = state.selected_cp.min(cp_count.saturating_sub(1));
     let cp = &beam.control_points[cp_idx];
-    let positions = cp.mlc_leaf_positions_mm.as_deref();
+    let layer_idx = state
+        .leaf_table_layer
+        .min(def.layers.len().saturating_sub(1));
+    let layer = &def.layers[layer_idx];
+    let positions = cp.mlc_positions(layer_idx);
     // Leaf positions of the previous control point, used to highlight the leaves
     // that moved when stepping to the current one. `None` for the first CP.
     let prev_positions = cp_idx
         .checked_sub(1)
         .and_then(|i| beam.control_points.get(i))
-        .and_then(|c| c.mlc_leaf_positions_mm.as_deref());
+        .and_then(|c| c.mlc_positions(layer_idx));
 
     ui.label(
         RichText::new("Leaf positions (mm)")
             .small()
             .color(TEXT_SECONDARY),
     );
+
+    // Tab strip, only for a layered beam: the layers are staggered and may
+    // differ in pair count, so switching tabs is what makes the half-leaf offset
+    // visible in the boundary column. A single-layer plan draws none.
+    let mut pick_layer: Option<usize> = None;
+    if def.is_layered() {
+        ui.horizontal(|ui| {
+            for (l, lay) in def.layers.iter().enumerate() {
+                let text = RichText::new(&lay.label).small().color(if l == layer_idx {
+                    layer_color(l)
+                } else {
+                    TEXT_SECONDARY
+                });
+                if ui.selectable_label(l == layer_idx, text).clicked() {
+                    pick_layer = Some(l);
+                }
+            }
+        });
+    }
     ui.add_space(2.0);
 
     if let Some(p) = positions.filter(|p| p.len() >= 2) {
-        let pairs = p.len() / 2;
+        let pairs = (p.len() / 2).min(layer.leaf_boundaries_mm.len().saturating_sub(1));
         egui::ScrollArea::vertical()
             .id_salt("mlc_leaf_scroll")
             .auto_shrink([false, false])
@@ -670,9 +803,10 @@ fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
                     .striped(true)
                     .vscroll(false)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(40.0).at_least(30.0))
-                    .column(Column::remainder().at_least(45.0))
-                    .column(Column::remainder().at_least(45.0))
+                    .column(Column::initial(34.0).at_least(26.0))
+                    .column(Column::remainder().at_least(42.0))
+                    .column(Column::remainder().at_least(42.0))
+                    .column(Column::remainder().at_least(56.0))
                     .header(20.0, |mut h| {
                         h.col(|ui| {
                             ui.strong("Leaf");
@@ -683,13 +817,27 @@ fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
                         h.col(|ui| {
                             ui.strong("Bank B");
                         });
+                        h.col(|ui| {
+                            // The extent the leaf spans on the boundary axis —
+                            // what makes the stagger between two layers legible.
+                            ui.strong(if layer.travel_is_y() {
+                                "x span"
+                            } else {
+                                "y span"
+                            });
+                        });
                     })
                     .body(|mut body| {
+                        let half = p.len() / 2;
                         for i in 0..pairs {
                             let a = p[i];
-                            let b = p[i + pairs];
+                            let b = p[i + half];
                             let changed_a = leaf_changed(prev_positions, i, a);
-                            let changed_b = leaf_changed(prev_positions, i + pairs, b);
+                            let changed_b = leaf_changed(prev_positions, i + half, b);
+                            let (e0, e1) = (
+                                layer.leaf_boundaries_mm[i].min(layer.leaf_boundaries_mm[i + 1]),
+                                layer.leaf_boundaries_mm[i].max(layer.leaf_boundaries_mm[i + 1]),
+                            );
                             body.row(18.0, |mut row| {
                                 row.col(|ui| {
                                     ui.label(
@@ -702,6 +850,14 @@ fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
                                 row.col(|ui| {
                                     leaf_value_cell(ui, b, changed_b);
                                 });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{e0:.1} … {e1:.1}"))
+                                            .small()
+                                            .monospace()
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
                             });
                         }
                     });
@@ -713,6 +869,10 @@ fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
                 .italics()
                 .color(TEXT_SECONDARY),
         );
+    }
+
+    if let Some(l) = pick_layer {
+        state.leaf_table_layer = l;
     }
 }
 
@@ -849,17 +1009,10 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
         .jaws_y_mm
         .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_y_mm));
 
-    // View extent driven by MLC boundaries and jaws.
-    let mlc_max = beam
-        .mlc
-        .as_ref()
-        .map(|m| {
-            m.leaf_boundaries_mm
-                .iter()
-                .cloned()
-                .fold(0.0f32, |a, b| a.max(b.abs()))
-        })
-        .unwrap_or(100.0);
+    // View extent driven by MLC boundaries and jaws. The boundary span is the
+    // union over the layers, which may differ in height (±140 vs ±145 mm on the
+    // reference dual-layer machine).
+    let mlc_max = max_leaf_boundary(beam).unwrap_or(100.0);
     let jaw_max = [
         jaws_x.map(|j| j[0].abs().max(j[1].abs())),
         jaws_y.map(|j| j[0].abs().max(j[1].abs())),
@@ -891,8 +1044,40 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
     let cos_c = coll_rad.cos();
     let sin_c = coll_rad.sin();
 
-    let mlc_def = beam.mlc.as_ref();
-    let mlc_positions = cp.mlc_leaf_positions_mm.as_deref();
+    let mlc_draw = MlcDraw {
+        def: beam.mlc.as_ref(),
+        positions: &cp.mlc_leaf_positions_mm,
+        // The standalone viewer is the precision view: every leaf is drawn, even
+        // one parked for the whole beam, so it agrees with the leaf table beside it.
+        visible_leaves: &[],
+        layer_shown: &state.layer_shown,
+        show_effective: state.show_effective,
+    };
+    let legend: Vec<(Color32, String, bool)> = beam
+        .mlc
+        .as_ref()
+        .filter(|d| d.is_layered())
+        .map(|d| {
+            d.layers
+                .iter()
+                .enumerate()
+                .map(|(l, lay)| {
+                    // The distance is shown only where the encoding provides one;
+                    // without it "layer 1/2" would be an unexplained number, and
+                    // the suffix does not order the layers physically.
+                    let text = match lay.proximal_distance_mm {
+                        Some(mm) => format!("{}  ({mm:.0} mm)", lay.label),
+                        None => lay.label.clone(),
+                    };
+                    (
+                        layer_color(l),
+                        text,
+                        state.layer_shown.get(l) != Some(&false),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -942,17 +1127,16 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
         hover_pos,
         jaws_x,
         jaws_y,
-        mlc_def,
-        mlc_positions,
-        // The standalone viewer is the precision view: every leaf is drawn, even
-        // one parked for the whole beam, so it agrees with the leaf table beside it.
-        None,
+        &mlc_draw,
         cos_c,
         sin_c,
         scale,
         leaf_style,
         outline_leaf_len,
     );
+    if !legend.is_empty() {
+        paint_layer_legend(&painter, rect, &legend, state.show_effective);
+    }
 
     // The fluence value under the cursor is appended to the leaf tooltip rather
     // than competing with it — both are wanted at once when reading a map.
@@ -1052,6 +1236,86 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
 // Draws jaws, MLC leaves, and isocenter crosshair.
 // Returns a tooltip (screen position, text) when a leaf is hovered.
 
+/// The colours and stroke of one MLC layer.
+///
+/// Two hues at matched luminance, so neither layer reads as the more important
+/// one, plus a dashed outline on the second: that is what carries the
+/// distinction on the fluence background — where the `Wireframe` style removes
+/// the fill altogether — and for anyone who cannot separate the hues.
+struct LayerPalette {
+    stroke: Color32,
+    stroke_hovered: Color32,
+    outline_fill: Color32,
+    outline_fill_hovered: Color32,
+    gradient_fill: Color32,
+    gradient_fill_hovered: Color32,
+    dashed: bool,
+}
+
+/// Layer 0 keeps the green the viewer has always drawn; layer 1 gets teal.
+/// A third stacked layer is not a thing any machine ships, so beyond two the
+/// palette repeats — the dashed stroke still separates odd from even.
+const LAYER_PALETTES: [LayerPalette; 2] = [
+    LayerPalette {
+        stroke: Color32::from_rgb(60, 190, 60),
+        stroke_hovered: Color32::from_rgb(140, 240, 140),
+        outline_fill: Color32::from_rgba_premultiplied(20, 36, 20, 40),
+        outline_fill_hovered: Color32::from_rgba_premultiplied(41, 65, 41, 70),
+        gradient_fill: Color32::from_rgba_premultiplied(16, 71, 16, 200),
+        gradient_fill_hovered: Color32::from_rgba_premultiplied(31, 121, 31, 230),
+        dashed: false,
+    },
+    LayerPalette {
+        stroke: Color32::from_rgb(60, 190, 195),
+        stroke_hovered: Color32::from_rgb(140, 240, 245),
+        outline_fill: Color32::from_rgba_premultiplied(20, 36, 36, 40),
+        outline_fill_hovered: Color32::from_rgba_premultiplied(41, 65, 66, 70),
+        gradient_fill: Color32::from_rgba_premultiplied(16, 71, 73, 200),
+        gradient_fill_hovered: Color32::from_rgba_premultiplied(31, 121, 124, 230),
+        dashed: true,
+    },
+];
+
+/// Outline of the effective aperture — the intersection of the layers'
+/// openings, which is what is actually irradiated. Deliberately a bright neutral
+/// so it belongs to neither layer.
+const EFFECTIVE_COLOR: Color32 = Color32::from_rgb(245, 245, 240);
+
+/// Colour swatch of layer `l`, for the legend and the layer toggles.
+pub(super) fn layer_color(l: usize) -> Color32 {
+    LAYER_PALETTES[l % LAYER_PALETTES.len()].stroke
+}
+
+/// What [`paint_mlc_aperture`] draws of a beam's MLC at one control point.
+pub(crate) struct MlcDraw<'a> {
+    pub def: Option<&'a RtMlcDefinition>,
+    /// Leaf positions per layer, parallel to `def.layers`.
+    pub positions: &'a [Option<Vec<f32>>],
+    /// Per-layer visibility flags: one flag per entry of that layer's positions,
+    /// a `None` entry drawing every leaf of the layer. An empty slice draws them
+    /// all — see [`RtPlanBeam::moving_leaves_per_layer`], which is what callers
+    /// filter by.
+    pub visible_leaves: &'a [Option<Vec<bool>>],
+    /// Per-layer draw toggle. An empty slice shows every layer.
+    pub layer_shown: &'a [bool],
+    /// Draw the effective aperture — the intersection of the layers' openings.
+    pub show_effective: bool,
+}
+
+impl MlcDraw<'_> {
+    fn shows_layer(&self, l: usize) -> bool {
+        self.layer_shown.get(l).copied().unwrap_or(true)
+    }
+
+    /// True when the leaf at index `i` of layer `l` is to be drawn.
+    fn shows_leaf(&self, l: usize, i: usize) -> bool {
+        match self.visible_leaves.get(l) {
+            Some(Some(v)) => v.get(i).copied().unwrap_or(true),
+            _ => true,
+        }
+    }
+}
+
 /// How the MLC leaves are rendered.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LeafStyle {
@@ -1070,10 +1334,6 @@ pub(crate) enum LeafStyle {
 /// the `Outline` style (BLD mm); it is ignored by `Gradient`. Callers size it
 /// from the beam's leaf travel (see `max_leaf_travel`) so a leaf that has crossed
 /// the midline still spans the field.
-///
-/// `visible_leaves` holds one flag per entry of `mlc_positions`; a leaf whose
-/// flag is false is neither drawn nor hoverable. `None` draws them all — see
-/// [`RtPlanBeam::moving_leaves`], which is what callers filter by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mlc_aperture(
     painter: &egui::Painter,
@@ -1081,9 +1341,7 @@ pub(crate) fn paint_mlc_aperture(
     hover_pos: Option<egui::Pos2>,
     jaws_x: Option<[f32; 2]>,
     jaws_y: Option<[f32; 2]>,
-    mlc_def: Option<&RtMlcDefinition>,
-    mlc_positions: Option<&[f32]>,
-    visible_leaves: Option<&[bool]>,
+    mlc: &MlcDraw<'_>,
     cos_c: f32,
     sin_c: f32,
     scale: f32,
@@ -1127,238 +1385,181 @@ pub(crate) fn paint_mlc_aperture(
     }
 
     // ── MLC leaves ────────────────────────────────────────────────────────────
+    //
+    // One pass per layer, proximal first so the distal one lands on top. The
+    // layers are stacked in series along the beam, so what they jointly let
+    // through — the intersection drawn last — is the thing a physicist actually
+    // reads off the picture; the individual layers say which leaf did what.
     let mut hovered_tooltip: Option<(Pos2, String)> = None;
 
-    if let (Some(mlc), Some(positions)) = (mlc_def, mlc_positions) {
-        let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
-        let is_mlcy = mlc.device_type == "MLCY";
+    if let Some(def) = mlc.def {
+        let pairs_per_layer = def.pair_counts(mlc.positions);
+        let is_mlcy = def.primary().is_some_and(|l| l.travel_is_y());
+        let layered = def.is_layered();
+        // Half a stroke width in BLD mm: the distal layer's outline is inset by
+        // it so that coincident leaf edges stay two visible lines, not one.
+        let inset = if layered { 0.75 / scale.max(1e-6) } else { 0.0 };
 
-        let leaf_fill = Color32::from_rgba_unmultiplied(20, 90, 20, 200);
-        let leaf_fill_hovered = Color32::from_rgba_unmultiplied(35, 135, 35, 230);
-        let leaf_stroke_hovered = Stroke::new(1.5, Color32::from_rgb(120, 230, 120));
-        // Hard-outline colors for the precision view: a light green shade behind
-        // a brighter green border.
-        let outline_stroke = Stroke::new(1.0, Color32::from_rgb(60, 190, 60));
-        let outline_stroke_hovered = Stroke::new(1.75, Color32::from_rgb(140, 240, 140));
-        let outline_fill = Color32::from_rgba_unmultiplied(130, 230, 130, 40);
-        let outline_fill_hovered = Color32::from_rgba_unmultiplied(150, 240, 150, 70);
-        let max_opening = (0..pairs)
-            .filter(|&i| i + pairs < positions.len())
-            .map(|i| positions[i + pairs] - positions[i])
-            .fold(0.0_f32, f32::max)
-            .max(0.0);
-        let grad_len = (max_opening * 0.5).clamp(15.0, 80.0);
-
-        for leaf_idx in 0..pairs {
-            let bank_b_idx = leaf_idx + pairs;
-            if bank_b_idx >= positions.len() || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len() {
-                break;
+        for (l, layer) in def.layers.iter().enumerate() {
+            if !mlc.shows_layer(l) {
+                continue;
             }
+            let Some(positions) = mlc.positions.get(l).and_then(|p| p.as_deref()) else {
+                continue;
+            };
+            let pairs = pairs_per_layer[l];
+            if pairs == 0 {
+                continue;
+            }
+            let bank_b_off = positions.len() / 2;
+            let pal = &LAYER_PALETTES[l % LAYER_PALETTES.len()];
+            let li = if l == 0 { 0.0 } else { inset };
 
-            let b0 = mlc.leaf_boundaries_mm[leaf_idx];
-            let b1 = mlc.leaf_boundaries_mm[leaf_idx + 1];
-            let pos_a = positions[leaf_idx];
-            let pos_b = positions[bank_b_idx];
+            // Gradient leaf bodies are drawn only as far back as the widest
+            // opening, so they fade out instead of covering the anatomy.
+            let max_opening = (0..pairs)
+                .filter(|&i| i + bank_b_off < positions.len())
+                .map(|i| positions[i + bank_b_off] - positions[i])
+                .fold(0.0_f32, f32::max)
+                .max(0.0);
+            let grad_len = (max_opening * 0.5).clamp(15.0, 80.0);
 
-            // A leaf the caller filtered out is skipped whole — not drawn, and
-            // not hoverable either, so nothing invisible reports a position.
-            let show_a = visible_leaves.is_none_or(|v| *v.get(leaf_idx).unwrap_or(&true));
-            let show_b = visible_leaves.is_none_or(|v| *v.get(bank_b_idx).unwrap_or(&true));
+            for k in 0..pairs {
+                let b_idx = k + bank_b_off;
+                if b_idx >= positions.len() || k + 1 >= layer.leaf_boundaries_mm.len() {
+                    break;
+                }
+                let e0 = layer.leaf_boundaries_mm[k].min(layer.leaf_boundaries_mm[k + 1]);
+                let e1 = layer.leaf_boundaries_mm[k].max(layer.leaf_boundaries_mm[k + 1]);
+                // Capped at a fraction of the leaf, so a zoomed-far-out view
+                // cannot inset a leaf past its own width.
+                let li = li.min((e1 - e0) * 0.15);
+                let (b0, b1) = (e0 + li, e1 - li);
+                let pos_a = positions[k];
+                let pos_b = positions[b_idx];
 
-            let hovered_a = show_a
-                && hover_uv_bld
-                    .map(|(hu, hv)| {
-                        if is_mlcy {
-                            hu >= b0 && hu <= b1 && hv <= pos_a
-                        } else {
-                            hv >= b0 && hv <= b1 && hu <= pos_a
-                        }
-                    })
-                    .unwrap_or(false);
-            let hovered_b = show_b
-                && hover_uv_bld
-                    .map(|(hu, hv)| {
-                        if is_mlcy {
-                            hu >= b0 && hu <= b1 && hv >= pos_b
-                        } else {
-                            hv >= b0 && hv <= b1 && hu >= pos_b
-                        }
-                    })
-                    .unwrap_or(false);
+                // A leaf the caller filtered out is skipped whole — not drawn,
+                // and not hoverable either, so nothing invisible reports a
+                // position.
+                for (bank, tip, show) in [
+                    (Bank::A, pos_a, mlc.shows_leaf(l, k)),
+                    (Bank::B, pos_b, mlc.shows_leaf(l, b_idx)),
+                ] {
+                    if !show {
+                        continue;
+                    }
+                    let hovered = hover_uv_bld
+                        .map(|(hu, hv)| {
+                            let (across, along) = if is_mlcy { (hu, hv) } else { (hv, hu) };
+                            across >= b0
+                                && across <= b1
+                                && match bank {
+                                    Bank::A => along <= tip,
+                                    Bank::B => along >= tip,
+                                }
+                        })
+                        .unwrap_or(false);
 
-            // Bank A: leaf body runs from its far end up to the aperture tip.
-            if show_a {
-                match style {
-                    // Gradient mesh: transparent at far end, opaque at aperture tip.
-                    LeafStyle::Gradient => {
-                        let (ax0, ay0, ax1, ay1) = if is_mlcy {
-                            (b0, pos_a - grad_len, b1, pos_a)
-                        } else {
-                            (pos_a - grad_len, b0, pos_a, b1)
-                        };
-                        let fill = if hovered_a {
-                            leaf_fill_hovered
-                        } else {
-                            leaf_fill
-                        };
-                        let (c00, c10, c01, c11) = if is_mlcy {
-                            (Color32::TRANSPARENT, Color32::TRANSPARENT, fill, fill)
-                        } else {
-                            (Color32::TRANSPARENT, fill, Color32::TRANSPARENT, fill)
-                        };
-                        let mut m = egui::Mesh::default();
-                        m.colored_vertex(to_screen_bld(ax0, ay0), c00);
-                        m.colored_vertex(to_screen_bld(ax1, ay0), c10);
-                        m.colored_vertex(to_screen_bld(ax0, ay1), c01);
-                        m.colored_vertex(to_screen_bld(ax1, ay1), c11);
-                        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                        painter.add(egui::Shape::Mesh(Arc::new(m)));
-                        if hovered_a {
-                            let (e0, e1) = if is_mlcy {
-                                ((b0, pos_a), (b1, pos_a))
+                    let far = match style {
+                        LeafStyle::Gradient => bank.far(tip, grad_len),
+                        _ => bank.far(tip, outline_leaf_len),
+                    };
+                    let quad = leaf_quad(is_mlcy, b0, b1, tip, far);
+                    let pts: Vec<Pos2> = quad.iter().map(|&(u, v)| to_screen_bld(u, v)).collect();
+
+                    match style {
+                        // Transparent at the far end, opaque at the aperture tip,
+                        // so the leaves do not obscure the image behind them.
+                        LeafStyle::Gradient => {
+                            let fill = if hovered {
+                                pal.gradient_fill_hovered
                             } else {
-                                ((pos_a, b0), (pos_a, b1))
+                                pal.gradient_fill
                             };
-                            painter.line_segment(
-                                [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                                leaf_stroke_hovered,
+                            let mut m = egui::Mesh::default();
+                            for (i, &p) in pts.iter().enumerate() {
+                                // Vertices 0 and 3 sit at the far end.
+                                let c = if i == 0 || i == 3 {
+                                    Color32::TRANSPARENT
+                                } else {
+                                    fill
+                                };
+                                m.colored_vertex(p, c);
+                            }
+                            m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                            painter.add(egui::Shape::Mesh(Arc::new(m)));
+                            if hovered {
+                                painter.line_segment(
+                                    [pts[1], pts[2]],
+                                    Stroke::new(1.5, pal.stroke_hovered),
+                                );
+                            }
+                        }
+                        // Hard outline with a light shade behind it, open at the
+                        // far end, for the precision view.
+                        LeafStyle::Outline | LeafStyle::Wireframe => {
+                            let stroke = Stroke::new(
+                                if hovered { 1.75 } else { 1.0 },
+                                if hovered {
+                                    pal.stroke_hovered
+                                } else {
+                                    pal.stroke
+                                },
                             );
-                        }
-                    }
-                    // Light green shade with a border, open at the far end.
-                    LeafStyle::Outline | LeafStyle::Wireframe => {
-                        let stroke = if hovered_a {
-                            outline_stroke_hovered
-                        } else {
-                            outline_stroke
-                        };
-                        let fill = match (style, hovered_a) {
-                            (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
-                            (_, true) => outline_fill_hovered,
-                            _ => outline_fill,
-                        };
-                        let (tip, far) = (pos_a, pos_a - outline_leaf_len);
-                        let pts = if is_mlcy {
-                            vec![
-                                to_screen_bld(b0, far),
-                                to_screen_bld(b0, tip),
-                                to_screen_bld(b1, tip),
-                                to_screen_bld(b1, far),
-                            ]
-                        } else {
-                            vec![
-                                to_screen_bld(far, b0),
-                                to_screen_bld(tip, b0),
-                                to_screen_bld(tip, b1),
-                                to_screen_bld(far, b1),
-                            ]
-                        };
-                        if fill != Color32::TRANSPARENT {
-                            painter.add(egui::Shape::convex_polygon(
-                                pts.clone(),
-                                fill,
-                                Stroke::NONE,
-                            ));
-                        }
-                        painter.add(egui::epaint::PathShape::line(pts, stroke));
-                    }
-                }
-            }
-
-            // Bank B: leaf body runs from the aperture tip to its far end.
-            if show_b {
-                match style {
-                    // Gradient mesh: opaque at aperture tip, transparent at far end.
-                    LeafStyle::Gradient => {
-                        let (bx0, by0, bx1, by1) = if is_mlcy {
-                            (b0, pos_b, b1, pos_b + grad_len)
-                        } else {
-                            (pos_b, b0, pos_b + grad_len, b1)
-                        };
-                        let fill = if hovered_b {
-                            leaf_fill_hovered
-                        } else {
-                            leaf_fill
-                        };
-                        let (c00, c10, c01, c11) = if is_mlcy {
-                            (fill, fill, Color32::TRANSPARENT, Color32::TRANSPARENT)
-                        } else {
-                            (fill, Color32::TRANSPARENT, fill, Color32::TRANSPARENT)
-                        };
-                        let mut m = egui::Mesh::default();
-                        m.colored_vertex(to_screen_bld(bx0, by0), c00);
-                        m.colored_vertex(to_screen_bld(bx1, by0), c10);
-                        m.colored_vertex(to_screen_bld(bx0, by1), c01);
-                        m.colored_vertex(to_screen_bld(bx1, by1), c11);
-                        m.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-                        painter.add(egui::Shape::Mesh(Arc::new(m)));
-                        if hovered_b {
-                            let (e0, e1) = if is_mlcy {
-                                ((b0, pos_b), (b1, pos_b))
+                            let fill = match (style, hovered) {
+                                (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
+                                (_, true) => pal.outline_fill_hovered,
+                                _ => pal.outline_fill,
+                            };
+                            if fill != Color32::TRANSPARENT {
+                                painter.add(egui::Shape::convex_polygon(
+                                    pts.clone(),
+                                    fill,
+                                    Stroke::NONE,
+                                ));
+                            }
+                            if pal.dashed {
+                                painter.extend(egui::Shape::dashed_line(&pts, stroke, 5.0, 4.0));
                             } else {
-                                ((pos_b, b0), (pos_b, b1))
-                            };
-                            painter.line_segment(
-                                [to_screen_bld(e0.0, e0.1), to_screen_bld(e1.0, e1.1)],
-                                leaf_stroke_hovered,
-                            );
+                                painter.add(egui::epaint::PathShape::line(pts, stroke));
+                            }
                         }
                     }
-                    // Light green shade with a border, open at the far end.
-                    LeafStyle::Outline | LeafStyle::Wireframe => {
-                        let stroke = if hovered_b {
-                            outline_stroke_hovered
+
+                    if hovered
+                        && hovered_tooltip.is_none()
+                        && let Some(pos) = hover_pos
+                    {
+                        let axis = if is_mlcy { 'x' } else { 'y' };
+                        let prefix = if layered {
+                            format!("{} leaf", layer.label)
                         } else {
-                            outline_stroke
+                            "Leaf".to_owned()
                         };
-                        let fill = match (style, hovered_b) {
-                            (LeafStyle::Wireframe, false) => Color32::TRANSPARENT,
-                            (_, true) => outline_fill_hovered,
-                            _ => outline_fill,
-                        };
-                        let (tip, far) = (pos_b, pos_b + outline_leaf_len);
-                        let pts = if is_mlcy {
-                            vec![
-                                to_screen_bld(b0, far),
-                                to_screen_bld(b0, tip),
-                                to_screen_bld(b1, tip),
-                                to_screen_bld(b1, far),
-                            ]
-                        } else {
-                            vec![
-                                to_screen_bld(far, b0),
-                                to_screen_bld(tip, b0),
-                                to_screen_bld(tip, b1),
-                                to_screen_bld(far, b1),
-                            ]
-                        };
-                        if fill != Color32::TRANSPARENT {
-                            painter.add(egui::Shape::convex_polygon(
-                                pts.clone(),
-                                fill,
-                                Stroke::NONE,
-                            ));
-                        }
-                        painter.add(egui::epaint::PathShape::line(pts, stroke));
+                        hovered_tooltip = Some((
+                            pos,
+                            format!(
+                                "{prefix} {} bank {}: {tip:.1} mm  ({axis} {b0:.1} … {b1:.1})",
+                                k + 1,
+                                bank.name(),
+                            ),
+                        ));
                     }
                 }
             }
+        }
 
-            if hovered_a && hovered_tooltip.is_none() {
-                if let Some(pos) = hover_pos {
-                    hovered_tooltip = Some((
-                        pos,
-                        format!("Leaf {} Bank A: {:.1} mm", leaf_idx + 1, pos_a),
-                    ));
-                }
-            } else if hovered_b
-                && hovered_tooltip.is_none()
-                && let Some(pos) = hover_pos
-            {
-                hovered_tooltip = Some((
-                    pos,
-                    format!("Leaf {} Bank B: {:.1} mm", leaf_idx + 1, pos_b),
-                ));
+        // ── Effective aperture ───────────────────────────────────────────────
+        // The intersection of the layers' openings, per boundary strip — built
+        // from the very decomposition the fluence integration works in, so the
+        // drawing and the map agree by construction rather than by coincidence.
+        // Worth showing even when the layers themselves are hidden.
+        if mlc.show_effective && layered {
+            let stroke = Stroke::new(1.5, EFFECTIVE_COLOR);
+            for (b0, b1, lo, hi) in merged_openings(def, &pairs_per_layer, mlc.positions) {
+                let quad = leaf_quad(is_mlcy, b0, b1, hi, lo);
+                let pts: Vec<Pos2> = quad.iter().map(|&(u, v)| to_screen_bld(u, v)).collect();
+                painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
             }
         }
     }
@@ -1400,4 +1601,139 @@ pub(crate) fn paint_mlc_aperture(
     }
 
     hovered_tooltip
+}
+
+// ── Leaf geometry helpers ────────────────────────────────────────────────────
+
+/// Which bank of a leaf pair a body belongs to. Bank A closes from the negative
+/// side of the travel axis, bank B from the positive one, so the only thing that
+/// differs between them is which way the leaf body runs back from its tip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bank {
+    A,
+    B,
+}
+
+impl Bank {
+    fn name(self) -> char {
+        match self {
+            Bank::A => 'A',
+            Bank::B => 'B',
+        }
+    }
+
+    /// The far end of a leaf body whose tip is at `tip` and which is drawn `len`
+    /// mm long.
+    fn far(self, tip: f32, len: f32) -> f32 {
+        match self {
+            Bank::A => tip - len,
+            Bank::B => tip + len,
+        }
+    }
+}
+
+/// The four corners of a leaf body in BLD mm, as `(u, v)` pairs.
+///
+/// Vertices 0 and 3 sit at the far end and 1 and 2 at the tip, which is what
+/// lets the gradient style colour them without caring about bank or orientation.
+fn leaf_quad(is_mlcy: bool, b0: f32, b1: f32, tip: f32, far: f32) -> [(f32, f32); 4] {
+    if is_mlcy {
+        [(b0, far), (b0, tip), (b1, tip), (b1, far)]
+    } else {
+        [(far, b0), (tip, b0), (tip, b1), (far, b1)]
+    }
+}
+
+/// The effective aperture as `(b0, b1, lo, hi)` rectangles on the (boundary,
+/// travel) axes.
+///
+/// One entry per boundary strip whose layers jointly leave an opening, with
+/// consecutive strips of the same opening merged — otherwise the half-leaf
+/// stagger would draw a rung across the aperture wherever a boundary of either
+/// layer falls, and the outline would read as a ladder rather than a field.
+fn merged_openings(
+    def: &RtMlcDefinition,
+    pairs: &[usize],
+    positions: &[Option<Vec<f32>>],
+) -> Vec<(f32, f32, f32, f32)> {
+    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for strip in def.strips(pairs) {
+        let Some((lo, hi)) = def.opening(&strip, positions) else {
+            continue;
+        };
+        let (b0, b1) = (strip.b0.min(strip.b1), strip.b0.max(strip.b1));
+        match out.last_mut() {
+            Some(prev)
+                if (prev.1 - b0).abs() < 1e-3
+                    && (prev.2 - lo).abs() < LEAF_MOVE_EPS_MM
+                    && (prev.3 - hi).abs() < LEAF_MOVE_EPS_MM =>
+            {
+                prev.1 = b1;
+            }
+            _ => out.push((b0, b1, lo, hi)),
+        }
+    }
+    out
+}
+
+/// Layer legend in the canvas corner: a swatch, the layer's label, and the
+/// device's distance from the source where the encoding supplies one.
+///
+/// Only drawn for a layered beam — without it "layer 1 / layer 2" would be an
+/// unexplained pair of colours, and the vendor encoding gives no distance to
+/// disambiguate them with.
+fn paint_layer_legend(
+    painter: &egui::Painter,
+    rect: Rect,
+    entries: &[(Color32, String, bool)],
+    show_effective: bool,
+) {
+    let font = FontId::proportional(10.0);
+    let rows: Vec<(Color32, String, bool)> = entries
+        .iter()
+        .cloned()
+        .chain(show_effective.then(|| (EFFECTIVE_COLOR, "effective aperture".to_owned(), true)))
+        .collect();
+
+    let galleys: Vec<_> = rows
+        .iter()
+        .map(|(_, t, on)| {
+            let c = if *on {
+                TEXT_PRIMARY
+            } else {
+                Color32::from_gray(110)
+            };
+            painter.layout_no_wrap(t.clone(), font.clone(), c)
+        })
+        .collect();
+    let w = galleys.iter().fold(0.0_f32, |m, g| m.max(g.size().x)) + 30.0;
+    let h = galleys.iter().map(|g| g.size().y + 3.0).sum::<f32>() + 6.0;
+    if rect.width() < w + 20.0 || rect.height() < h + 20.0 {
+        return;
+    }
+
+    let bg = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(w, h));
+    painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(16, 16, 16, 190));
+    let mut y = bg.min.y + 3.0;
+    for ((color, _, on), galley) in rows.iter().zip(galleys) {
+        let hy = y + galley.size().y * 0.5;
+        let swatch = Stroke::new(
+            2.0,
+            if *on {
+                *color
+            } else {
+                color.gamma_multiply(0.4)
+            },
+        );
+        painter.line_segment(
+            [
+                Pos2::new(bg.min.x + 6.0, hy),
+                Pos2::new(bg.min.x + 22.0, hy),
+            ],
+            swatch,
+        );
+        let size = galley.size();
+        painter.galley(Pos2::new(bg.min.x + 27.0, y), galley, Color32::WHITE);
+        y += size.y + 3.0;
+    }
 }

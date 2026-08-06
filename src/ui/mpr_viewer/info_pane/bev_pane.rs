@@ -267,55 +267,44 @@ pub(super) fn draw_bev_overlay(
     let Some(mlc) = &beam.mlc else {
         return;
     };
-    let Some(positions) = &cp.mlc_leaf_positions_mm else {
-        return;
-    };
 
-    let pairs = (positions.len() / 2).min(mlc.leaf_boundaries_mm.len().saturating_sub(1));
-    if pairs == 0 {
-        return;
-    }
-
+    // This pane draws nothing but the opening, so for a stacked MLC it must draw
+    // the *intersection* of the layers — the two banks sit in series along the
+    // beam, and either one alone overstates what gets through. The boundary axis
+    // is cut by the union of the layers' boundaries, which is what `strips` does;
+    // for a single-layer beam a strip is simply a leaf row.
+    let pairs = mlc.pair_counts(&cp.mlc_leaf_positions_mm);
     let jaw_x = cp.jaws_x_mm.unwrap_or([-extent_mm, extent_mm]);
     let jaw_y = cp.jaws_y_mm.unwrap_or([-extent_mm, extent_mm]);
     let fill = Color32::from_rgba_unmultiplied(180, 140, 0, 32);
     let stroke = Stroke::new(1.0, Color32::from_rgb(180, 140, 0));
+    let travel_is_y = mlc.primary().is_some_and(|l| l.travel_is_y());
 
-    for leaf_idx in 0..pairs {
-        let bank_b = leaf_idx + pairs;
-        if bank_b >= positions.len() || leaf_idx + 1 >= mlc.leaf_boundaries_mm.len() {
-            break;
-        }
-
-        let boundary0 = mlc.leaf_boundaries_mm[leaf_idx];
-        let boundary1 = mlc.leaf_boundaries_mm[leaf_idx + 1];
-        let pos0 = positions[leaf_idx];
-        let pos1 = positions[bank_b];
-        let low = pos0.min(pos1);
-        let high = pos0.max(pos1);
-
-        if mlc.device_type == "MLCY" {
-            let x0 = boundary0.max(jaw_x[0]);
-            let x1 = boundary1.min(jaw_x[1]);
-            let y0 = low.max(jaw_y[0]);
-            let y1 = high.min(jaw_y[1]);
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            let open_rect = Rect::from_min_max(to_screen(x0, y1), to_screen(x1, y0));
-            painter.rect_filled(open_rect, 0.0, fill);
-            painter.rect_stroke(open_rect, 0.0, stroke, egui::StrokeKind::Outside);
+    for strip in mlc.strips(&pairs) {
+        let Some((low, high)) = mlc.opening(&strip, &cp.mlc_leaf_positions_mm) else {
+            continue;
+        };
+        let (bl, bh) = (strip.b0.min(strip.b1), strip.b0.max(strip.b1));
+        let (x0, x1, y0, y1) = if travel_is_y {
+            (
+                bl.max(jaw_x[0]),
+                bh.min(jaw_x[1]),
+                low.max(jaw_y[0]),
+                high.min(jaw_y[1]),
+            )
         } else {
-            let x0 = low.max(jaw_x[0]);
-            let x1 = high.min(jaw_x[1]);
-            let y0 = boundary0.max(jaw_y[0]);
-            let y1 = boundary1.min(jaw_y[1]);
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            let open_rect = Rect::from_min_max(to_screen(x0, y1), to_screen(x1, y0));
-            painter.rect_filled(open_rect, 0.0, fill);
-            painter.rect_stroke(open_rect, 0.0, stroke, egui::StrokeKind::Outside);
+            (
+                low.max(jaw_x[0]),
+                high.min(jaw_x[1]),
+                bl.max(jaw_y[0]),
+                bh.min(jaw_y[1]),
+            )
+        };
+        if x0 >= x1 || y0 >= y1 {
+            continue;
         }
+        let open_rect = Rect::from_min_max(to_screen(x0, y1), to_screen(x1, y0));
+        painter.rect_filled(open_rect, 0.0, fill);
+        painter.rect_stroke(open_rect, 0.0, stroke, egui::StrokeKind::Outside);
     }
 }

@@ -52,6 +52,10 @@ pub struct FluenceSettings {
     pub auto_scale: bool,
     pub transmission: bool,
     pub spacing_mm: f32,
+    /// Integrate a single MLC layer instead of the stack. `None` — the default —
+    /// gives the combined map, i.e. the intersection of the layers, which is what
+    /// the machine actually delivers; a single layer is a diagnostic view.
+    pub only_layer: Option<usize>,
     /// Whether the options window is up. Lives here so the viewer only has to
     /// carry one settings struct.
     pub options_open: bool,
@@ -66,6 +70,7 @@ impl Default for FluenceSettings {
             auto_scale: false,
             transmission: false,
             spacing_mm: 1.0,
+            only_layer: None,
             options_open: false,
         }
     }
@@ -79,6 +84,7 @@ impl FluenceSettings {
             leaf_tip_offset_mm: 0.0,
             apply_jaws: true,
             grid: None,
+            only_layer: self.only_layer,
         }
     }
 }
@@ -170,6 +176,7 @@ pub fn ensure(
                 || c.opts.leaf_transmission != wanted_opts.leaf_transmission
                 || c.opts.leaf_tip_offset_mm != wanted_opts.leaf_tip_offset_mm
                 || c.opts.apply_jaws != wanted_opts.apply_jaws
+                || c.opts.only_layer != wanted_opts.only_layer
         }
     };
 
@@ -493,6 +500,23 @@ pub fn notes(ui: &mut Ui, s: &FluenceSettings, cache: Option<&FluenceCache>) {
                     .to_owned(),
             );
         }
+        // Anything that makes the number narrower than "the meterset this beam
+        // put through its aperture" is called out rather than left to be
+        // inferred from a value that looks plausible.
+        if m.non_coaxial_layers {
+            warnings.push(
+                "the MLC layers travel along different axes, which this integration \
+                 cannot combine; only the first layer is applied"
+                    .to_owned(),
+            );
+        }
+        if s.only_layer.is_some() {
+            warnings.push(
+                "a single MLC layer is integrated: this is not the delivered \
+                 aperture, which is the intersection of the layers"
+                    .to_owned(),
+            );
+        }
         for n in warnings {
             ui.label(
                 RichText::new(format!("⚠ {n}"))
@@ -506,7 +530,7 @@ pub fn notes(ui: &mut Ui, s: &FluenceSettings, cache: Option<&FluenceCache>) {
 
 /// The fluence options, in their own window so the viewer's centre pane keeps its
 /// width. Call once per frame at context level, alongside the viewer window.
-pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
+pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings, layers: &[String]) {
     if !s.options_open {
         return;
     }
@@ -543,6 +567,31 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings) {
                              the beam."
                         }
                     });
+            }
+
+            // Only offered for a stacked MLC. The combined map is the default
+            // and the honest one: the layers sit in series along the beam, so
+            // what is delivered is their intersection. A single layer says what
+            // that layer contributes, which is a diagnostic, not a field.
+            if layers.len() > 1 {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(2.0);
+                ui.label(RichText::new("MLC layers").small().color(TEXT_SECONDARY));
+                ui.radio_value(&mut s.only_layer, None, "Combined (as delivered)")
+                    .on_hover_text(
+                        "The intersection of the layers' openings — a point is \
+                         irradiated only while open in both.",
+                    );
+                for (l, label) in layers.iter().enumerate() {
+                    ui.radio_value(&mut s.only_layer, Some(l), format!("{label} only"))
+                        .on_hover_text(
+                            "This layer alone. Not what the machine delivers — the \
+                             other layer's leaves also block part of this opening.",
+                        );
+                }
+            } else {
+                s.only_layer = None;
             }
 
             ui.add_space(6.0);

@@ -32,15 +32,31 @@
 //! Note that averaging the two endpoint apertures (the trapezoidal rule) is
 //! *not* equivalent: it is correct for step-and-shoot but badly wrong for
 //! sliding-window, where it turns a broad uniform fluence into two thin bands.
+//!
+//! # Stacked layers
+//!
+//! A dual-layer MLC mounts two leaf banks *in series along the beam*, staggered
+//! by half a leaf width. A point is irradiated only while it is open in every
+//! layer at once, so the aperture is the **intersection** of the layers'
+//! openings — never their union and never their sum. Everything below follows:
+//! [`open_fraction_n`] intersects across layers, the transmission of a partly
+//! blocked point is the *product* of the layers it is blocked by, and the
+//! boundary axis is cut by the union of the layers' leaf boundaries (see
+//! [`MlcStrip`]) so a pixel straddling boundaries of both layers is split.
 
 use std::ops::RangeInclusive;
 
 use rayon::prelude::*;
 
-use super::rt_plan::{MetersetSource, MetersetUnit, RtPlanBeam};
+use super::rt_plan::{MetersetSource, MetersetUnit, MlcStrip, RtPlanBeam};
 
 /// Below this a leaf counts as stationary across a segment.
 const MOVE_EPS: f32 = 1e-4;
+
+/// Hard ceiling on integrated MLC layers. Two is the only stacked geometry any
+/// machine ships; the cap keeps the per-strip tip arrays and the subset sum in
+/// [`open_excess`] on the stack.
+const MAX_LAYERS: usize = 4;
 
 /// Hard ceiling on a grid axis, so a plan with absurd leaf positions cannot ask
 /// for an unbounded allocation.
@@ -145,6 +161,11 @@ pub struct FluenceOptions {
     pub apply_jaws: bool,
     /// `None` derives the lattice from the beam; `Some` forces one.
     pub grid: Option<FluenceGrid>,
+    /// Integrate one MLC layer alone rather than the stack. `None` — the
+    /// default — gives the delivered aperture, which is the *intersection* of
+    /// the layers; a single layer is a diagnostic view of what that layer
+    /// contributes, and is not what the machine delivers.
+    pub only_layer: Option<usize>,
 }
 
 impl Default for FluenceOptions {
@@ -155,6 +176,7 @@ impl Default for FluenceOptions {
             leaf_tip_offset_mm: 0.0,
             apply_jaws: true,
             grid: None,
+            only_layer: None,
         }
     }
 }
@@ -174,6 +196,11 @@ pub struct FluenceMap {
     /// True when the collimator angle varies across the integrated range, so the
     /// map is expressed in the first control point's frame and is approximate.
     pub collimator_varies: bool,
+    /// True when the beam's MLC layers do not all travel along the same axis, so
+    /// only the primary one could be integrated. The integrator separates into a
+    /// travel and a boundary axis, which two layers at different angles do not
+    /// share; the map is then not the delivered aperture and must say so.
+    pub non_coaxial_layers: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,14 +282,27 @@ impl FluenceMap {
 
 // ── Public entry points ──────────────────────────────────────────────────────
 
-/// Which MLC axis is which, for one beam.
+/// One integrated MLC layer.
+struct LayerLayout {
+    /// Index into [`super::rt_plan::RtControlPoint::mlc_leaf_positions_mm`] and
+    /// into [`MlcStrip::pair`] — the layer index, which is identity. The pair
+    /// count it was built with is already baked into the strips.
+    index: usize,
+}
+
+/// Which MLC axis is which, and how the boundary axis is cut, for one beam.
 struct MlcLayout {
-    /// Leaf boundaries along the boundary axis, ascending.
-    boundaries: Vec<f32>,
-    /// Leaf pairs actually addressable (bounded by both positions and boundaries).
-    pairs: usize,
+    /// The layers being integrated, in layer order. One entry for a conventional
+    /// MLC; one entry even for a stacked MLC whose layers are not co-axial.
+    layers: Vec<LayerLayout>,
     /// True when leaves travel along BLD *y* (`MLCY`).
     travel_is_y: bool,
+    /// Boundary-axis strips: the union of the integrated layers' leaf
+    /// boundaries, cut so that within a strip the addressed leaf pair of every
+    /// layer is constant. For a single-layer beam this is just its leaf rows.
+    strips: Vec<MlcStrip>,
+    /// See [`FluenceMap::non_coaxial_layers`].
+    non_coaxial: bool,
 }
 
 /// Builds an all-zero map on the lattice the beam implies, ready for
@@ -276,7 +316,7 @@ pub fn empty_map(
     range: RangeInclusive<usize>,
     opts: &FluenceOptions,
 ) -> Option<FluenceMap> {
-    let layout = layout(beam)?;
+    let layout = layout(beam, opts)?;
     let (first, last) = clamp_range(beam, &range)?;
     let grid = match opts.grid {
         Some(g) => g,
@@ -298,6 +338,13 @@ pub fn empty_map(
             beam.name
         );
     }
+    if layout.non_coaxial {
+        log::warn!(
+            "[fluence] beam '{}': the MLC layers travel along different axes; \
+             only the primary layer is integrated",
+            beam.name
+        );
+    }
     let ms = beam.segment_meterset();
 
     Some(FluenceMap {
@@ -307,6 +354,7 @@ pub fn empty_map(
         unit: ms.unit,
         source: ms.source,
         collimator_varies,
+        non_coaxial_layers: layout.non_coaxial,
     })
 }
 
@@ -334,7 +382,7 @@ impl FluenceMap {
         range: RangeInclusive<usize>,
         opts: &FluenceOptions,
     ) {
-        let Some(layout) = layout(beam) else {
+        let Some(layout) = layout(beam, opts) else {
             return;
         };
         let Some((first, last)) = clamp_range(beam, &range) else {
@@ -373,28 +421,37 @@ impl FluenceMap {
             .map(|i| travel_origin + i as f32 * g.spacing_mm)
             .collect();
 
-        // How much of each boundary-axis pixel each leaf pair covers. Leaf
+        // How much of each boundary-axis pixel each strip covers. Leaf
         // boundaries are fixed for the beam, so this is computed once — and it is
         // fractional rather than a centre test because leaf widths (2.5/5/10 mm)
         // do not divide the grid pitch, and centre-testing bands the result.
-        let mut leaf_rows: Vec<Vec<(usize, f32)>> = Vec::with_capacity(layout.pairs);
+        //
+        // Strips rather than leaf rows because with two staggered layers a single
+        // pixel can straddle a boundary of one layer *and* a boundary of the
+        // other; the layers multiply, so an additive per-layer accumulation over
+        // leaf rows would be wrong. Boundary rows are the axis the accumulation
+        // parallelises over, so the map is stored per row.
+        let mut strips_by_row: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_bound];
         let mut covered = vec![0.0_f32; n_bound];
-        for k in 0..layout.pairs {
-            let (b0, b1) = (layout.boundaries[k], layout.boundaries[k + 1]);
-            let mut rows = Vec::new();
+        for (si, strip) in layout.strips.iter().enumerate() {
+            if strip.is_uncovered() {
+                // No layer reaches this strip: it falls to the jaw-only remainder
+                // below, exactly like a row outside the leaf stack.
+                continue;
+            }
+            let (lo, hi) = (strip.b0.min(strip.b1), strip.b0.max(strip.b1));
             for (bi, cov) in covered.iter_mut().enumerate() {
                 let c = pixel_overlap(
                     bound_origin + bi as f32 * g.spacing_mm,
                     g.spacing_mm,
-                    b0,
-                    b1,
+                    lo,
+                    hi,
                 );
                 if c > 1e-4 {
-                    rows.push((bi, c));
+                    strips_by_row[bi].push((si, c));
                     *cov += c;
                 }
             }
-            leaf_rows.push(rows);
         }
         // Boundary rows the MLC does not fully span: there the jaws alone define
         // the field, so the uncovered remainder is open. Empty on the usual plan,
@@ -403,26 +460,10 @@ impl FluenceMap {
         // This is only meaningful where a jaw actually bounds the strip. Without
         // jaws on both axes its extent is undefined, and assuming "open" would
         // flood the whole margin of the grid with the full meterset.
-        let jaw_only_rows: Vec<(usize, f32)> = covered
+        let jaw_only: Vec<f32> = covered
             .iter()
-            .enumerate()
-            .filter(|&(_, &c)| c < 1.0 - 1e-3)
-            .map(|(bi, &c)| (bi, 1.0 - c))
+            .map(|&c| if c < 1.0 - 1e-3 { 1.0 - c } else { 0.0 })
             .collect();
-
-        // Inverted view of `leaf_rows`: which leaf pairs touch a given boundary
-        // row. Boundary rows are the axis the accumulation parallelises over, so
-        // each worker needs its own contributors rather than a global pair loop.
-        let mut pairs_by_row: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_bound];
-        for (k, rows) in leaf_rows.iter().enumerate() {
-            for &(bi, cov) in rows {
-                pairs_by_row[bi].push((k, cov));
-            }
-        }
-        let mut jaw_only = vec![0.0_f32; n_bound];
-        for &(bi, open) in &jaw_only_rows {
-            jaw_only[bi] = open;
-        }
 
         let tau = opts.leaf_transmission.clamp(0.0, 1.0);
         let tip = opts.leaf_tip_offset_mm;
@@ -434,8 +475,11 @@ impl FluenceMap {
         // arrays are shared instead of recomputed.
         struct Seg<'a> {
             dm: f32,
-            p0: &'a [f32],
-            p1: &'a [f32],
+            /// One entry per integrated layer, in `layout.layers` order:
+            /// positions at both ends of the segment plus the bank-B offset
+            /// (bank A then bank B, as DICOM writes them). `None` where a layer
+            /// carries no positions at one of the two ends.
+            layers: Vec<SegLayer<'a>>,
             cov: usize,
         }
         let mut cov_sets: Vec<(Vec<f32>, Vec<f32>, bool)> = Vec::new();
@@ -449,12 +493,22 @@ impl FluenceMap {
                 continue;
             }
             let (cp0, cp1) = (&cps[seg], &cps[seg + 1]);
-            let (Some(p0), Some(p1)) = (
-                cp0.mlc_leaf_positions_mm.as_deref(),
-                cp1.mlc_leaf_positions_mm.as_deref(),
-            ) else {
+            let layers: Vec<SegLayer<'_>> = layout
+                .layers
+                .iter()
+                .map(|ll| {
+                    let p0 = cp0.mlc_positions(ll.index)?;
+                    let p1 = cp1.mlc_positions(ll.index)?;
+                    // The bank-B offset is half the position vector, not the
+                    // addressable pair count: a plan may carry more positions
+                    // than its boundary list can index.
+                    let half = (p0.len() / 2).min(p1.len() / 2);
+                    (half > 0).then_some((p0, p1, half))
+                })
+                .collect();
+            if layers.iter().all(|l| l.is_none()) {
                 continue;
-            };
+            }
             let key = self.jaw_key(beam, cp0, cp1, &layout, opts);
             let cov = match cov_keys.iter().position(|k| *k == key) {
                 Some(i) => i,
@@ -464,7 +518,7 @@ impl FluenceMap {
                     cov_sets.len() - 1
                 }
             };
-            segs.push(Seg { dm, p0, p1, cov });
+            segs.push(Seg { dm, layers, cov });
         }
         if segs.is_empty() {
             return;
@@ -478,51 +532,82 @@ impl FluenceMap {
         buf.par_chunks_mut(n_travel)
             .enumerate()
             .for_each(|(bi, row)| {
-                let contributors = &pairs_by_row[bi];
+                let contributors = &strips_by_row[bi];
                 let jaw_open = jaw_only[bi];
                 if contributors.is_empty() && jaw_open <= 1e-3 {
                     return;
                 }
+                let mut tips = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); MAX_LAYERS];
                 for s in &segs {
                     let (cov_travel, cov_bound, jaw_bounded) = &cov_sets[s.cov];
                     let cb = cov_bound[bi];
                     if cb <= 1e-5 {
                         continue;
                     }
-                    for &(k, leaf_cov) in contributors {
-                        let row_w = leaf_cov * cb;
+                    for &(si, strip_cov) in contributors {
+                        let row_w = strip_cov * cb;
                         if row_w <= 1e-5 {
                             continue;
                         }
-                        let (a0, a1) = (s.p0[k] - tip, s.p1[k] - tip);
-                        let (b0, b1) = (s.p0[k + layout.pairs] + tip, s.p1[k + layout.pairs] + tip);
 
-                        // Split `f + τ(1−f)` into a flat τ floor plus (1−τ)·f. The
-                        // floor is the only reason a closed pixel matters, so with
-                        // transmission off — the default — everything outside the
-                        // span the leaves sweep can be skipped entirely.
+                        // The leaf pair each layer addresses over this strip. A
+                        // layer that does not reach it is left out rather than
+                        // treated as blocked: a row outside layer 2's stack is
+                        // still bounded by layer 1 and the jaws.
+                        let pair = &layout.strips[si].pair;
+                        let mut n = 0;
+                        let (mut u_lo, mut u_hi) = (f32::MAX, f32::MIN);
+                        for (li, ll) in layout.layers.iter().enumerate() {
+                            let (Some(k), Some((p0, p1, hb))) = (pair[ll.index], s.layers[li])
+                            else {
+                                continue;
+                            };
+                            if k + hb >= p0.len() || k + hb >= p1.len() {
+                                continue;
+                            }
+                            let t = (p0[k] - tip, p1[k] - tip, p0[k + hb] + tip, p1[k + hb] + tip);
+                            u_lo = u_lo.min(t.0.min(t.1));
+                            u_hi = u_hi.max(t.2.max(t.3));
+                            tips[n] = t;
+                            n += 1;
+                        }
+                        if n == 0 {
+                            continue;
+                        }
+                        let tips = &tips[..n];
+
+                        // Split the transmission into a flat τⁿ floor — a point
+                        // blocked by every layer sees each of them — plus the
+                        // subset sum of `open_excess`. The floor is the only
+                        // reason a closed pixel matters, so with transmission off
+                        // (the default) everything outside the span the leaves
+                        // sweep can be skipped entirely.
                         if tau > 0.0 {
-                            let flat = s.dm * tau * row_w;
+                            let flat = s.dm * tau.powi(n as i32) * row_w;
                             for (ti, cell) in row.iter_mut().enumerate() {
                                 *cell += flat * cov_travel[ti];
                             }
                         }
 
+                        // The *union* of the layers' tip spans: outside it every
+                        // layer blocks, so only the flat floor applies — but a
+                        // point inside one layer's span and outside the other's
+                        // still carries that layer's single-blocked term.
                         let (t0, t1) = span_indices(
-                            a0.min(a1) - half,
-                            b0.max(b1) + half,
+                            u_lo - half,
+                            u_hi + half,
                             travel_origin,
                             g.spacing_mm,
                             n_travel,
                         );
-                        let w = s.dm * (1.0 - tau) * row_w;
+                        let w = s.dm * row_w;
                         for ti in t0..t1 {
                             let ct = cov_travel[ti];
                             if ct <= 1e-5 {
                                 continue;
                             }
                             let u = travel_mm[ti];
-                            let f = open_average(a0, a1, b0, b1, u - half, u + half);
+                            let f = open_average(tips, tau, u - half, u + half);
                             if f > 1e-6 {
                                 row[ti] += w * f * ct;
                             }
@@ -620,6 +705,14 @@ impl FluenceMap {
 
 // ── Geometry helpers ─────────────────────────────────────────────────────────
 
+/// The tip trajectory of one leaf pair across a segment: bank A start/end, then
+/// bank B start/end, on the travel axis in BLD mm.
+type Tips = (f32, f32, f32, f32);
+
+/// One layer's leaf positions across a segment: the vectors at both ends plus
+/// the bank-B offset (bank A then bank B, as DICOM writes them).
+type SegLayer<'a> = Option<(&'a [f32], &'a [f32], usize)>;
+
 /// Fraction of the meterset of a segment during which the point `u` on the
 /// travel axis lies between the two leaf tips.
 ///
@@ -628,41 +721,102 @@ impl FluenceMap {
 /// answer is the length of what survives both cuts — exact, and covering
 /// step-and-shoot (stationary tips) and dynamic delivery in one expression.
 pub fn open_fraction(a0: f32, a1: f32, b0: f32, b1: f32, u: f32) -> f32 {
+    open_fraction_n(&[(a0, a1, b0, b1)], u)
+}
+
+/// Fraction of a segment's meterset during which `u` is open in *every* layer at
+/// once — one [`Tips`] entry per layer.
+///
+/// The layers sit in series along the beam, so the open set is the intersection
+/// of theirs. Each layer contributes two more linear inequalities, and an
+/// intersection of intervals is still an interval: the closed form of
+/// [`open_fraction`] generalises with no sub-stepping, and the body below is
+/// literally its loop over one entry.
+pub fn open_fraction_n(tips: &[Tips], u: f32) -> f32 {
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
 
-    let da = a1 - a0;
-    if da.abs() < MOVE_EPS {
-        if a0 >= u {
-            return 0.0;
-        }
-    } else {
-        let t = (u - a0) / da;
-        // Dividing by a negative flips the inequality, hence the branch.
-        if da > 0.0 {
-            hi = hi.min(t)
+    for &(a0, a1, b0, b1) in tips {
+        let da = a1 - a0;
+        if da.abs() < MOVE_EPS {
+            if a0 >= u {
+                return 0.0;
+            }
         } else {
-            lo = lo.max(t)
+            let t = (u - a0) / da;
+            // Dividing by a negative flips the inequality, hence the branch.
+            if da > 0.0 {
+                hi = hi.min(t)
+            } else {
+                lo = lo.max(t)
+            }
         }
-    }
 
-    let db = b1 - b0;
-    if db.abs() < MOVE_EPS {
-        if b0 <= u {
-            return 0.0;
-        }
-    } else {
-        let t = (u - b0) / db;
-        if db > 0.0 {
-            lo = lo.max(t)
+        let db = b1 - b0;
+        if db.abs() < MOVE_EPS {
+            if b0 <= u {
+                return 0.0;
+            }
         } else {
-            hi = hi.min(t)
+            let t = (u - b0) / db;
+            if db > 0.0 {
+                lo = lo.max(t)
+            } else {
+                hi = hi.min(t)
+            }
+        }
+
+        if hi <= lo {
+            return 0.0;
         }
     }
 
     (hi - lo).max(0.0)
 }
 
-/// Mean of [`open_fraction`] over the travel extent of one pixel — the pixel's
+/// Meterset-weighted transmission at `u`, *excluding* the flat `τⁿ` floor.
+///
+/// A point is attenuated by each layer that blocks it, so the transmission at
+/// meterset parameter `t` is `Π_l (τ + (1−τ)·[u open in layer l])`. Expanding
+/// that product and integrating over `t` gives a sum over subsets `S` of the
+/// layers,
+///
+/// ```text
+/// Σ_S  τ^(n−|S|) · (1−τ)^|S| · |∩_{l ∈ S} I_l|
+/// ```
+///
+/// and each intersection measure is exactly [`open_fraction_n`] over the layers
+/// of `S`. The `S = ∅` term is the constant `τⁿ`; the caller hoists it out and
+/// applies it flat across the row, which is what makes the common `τ = 0` case
+/// cost nothing extra — there only the all-layers term survives.
+///
+/// For one layer this collapses to `(1−τ)·f`, i.e. today's `f + τ(1−f)` once the
+/// floor is added back.
+fn open_excess(tips: &[Tips], tau: f32, u: f32) -> f32 {
+    let n = tips.len();
+    if tau <= 0.0 || n == 0 {
+        // Every subset but the full one carries a factor of τ.
+        return open_fraction_n(tips, u);
+    }
+
+    let mut acc = 0.0_f32;
+    let mut sub = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); MAX_LAYERS];
+    for mask in 1_u32..(1 << n) {
+        let mut m = 0;
+        for (l, t) in tips.iter().enumerate() {
+            if mask & (1 << l) != 0 {
+                sub[m] = *t;
+                m += 1;
+            }
+        }
+        let f = open_fraction_n(&sub[..m], u);
+        if f > 0.0 {
+            acc += tau.powi((n - m) as i32) * (1.0 - tau).powi(m as i32) * f;
+        }
+    }
+    acc
+}
+
+/// Mean of [`open_excess`] over the travel extent of one pixel — the pixel's
 /// true share of the segment, rather than the value at its centre.
 ///
 /// Sampling the centre only would cost half a pixel at every aperture edge,
@@ -670,40 +824,42 @@ pub fn open_fraction(a0: f32, a1: f32, b0: f32, b1: f32, u: f32) -> f32 {
 /// edge pixel. That is about 1 % on a wide field but 20 % on a 5 mm gap, which is
 /// precisely where the small-aperture behaviour of a plan is being judged.
 ///
-/// `f` is piecewise linear in `u`, and its breakpoints are exactly the four leaf
-/// tip positions: each is where one tip's trajectory endpoint passes `u`. So
-/// splitting the pixel at whichever of them falls inside and applying the
-/// midpoint rule to each piece is exact — midpoints rather than endpoints so that
-/// a step landing on a split point is not straddled.
-fn open_average(a0: f32, a1: f32, b0: f32, b1: f32, u_lo: f32, u_hi: f32) -> f32 {
+/// The integrand is piecewise linear in `u`, and its breakpoints are exactly the
+/// leaf tip positions — four per layer, each being where one tip's trajectory
+/// endpoint passes `u`. So splitting the pixel at whichever of them falls inside
+/// and applying the midpoint rule to each piece is exact — midpoints rather than
+/// endpoints so that a step landing on a split point is not straddled.
+fn open_average(tips: &[Tips], tau: f32, u_lo: f32, u_hi: f32) -> f32 {
     let width = u_hi - u_lo;
     if width <= 0.0 {
-        return open_fraction(a0, a1, b0, b1, u_lo);
+        return open_excess(tips, tau, u_lo);
     }
 
     // Breakpoints strictly inside the pixel, insertion-sorted in place.
-    let mut cuts = [0.0_f32; 4];
+    let mut cuts = [0.0_f32; 4 * MAX_LAYERS];
     let mut n = 0;
-    for c in [a0, a1, b0, b1] {
-        if c <= u_lo || c >= u_hi {
-            continue;
+    for &(a0, a1, b0, b1) in tips {
+        for c in [a0, a1, b0, b1] {
+            if c <= u_lo || c >= u_hi {
+                continue;
+            }
+            let mut i = n;
+            while i > 0 && cuts[i - 1] > c {
+                cuts[i] = cuts[i - 1];
+                i -= 1;
+            }
+            cuts[i] = c;
+            n += 1;
         }
-        let mut i = n;
-        while i > 0 && cuts[i - 1] > c {
-            cuts[i] = cuts[i - 1];
-            i -= 1;
-        }
-        cuts[i] = c;
-        n += 1;
     }
 
     let mut acc = 0.0;
     let mut prev = u_lo;
     for &c in &cuts[..n] {
-        acc += open_fraction(a0, a1, b0, b1, (prev + c) * 0.5) * (c - prev);
+        acc += open_excess(tips, tau, (prev + c) * 0.5) * (c - prev);
         prev = c;
     }
-    acc += open_fraction(a0, a1, b0, b1, (prev + u_hi) * 0.5) * (u_hi - prev);
+    acc += open_excess(tips, tau, (prev + u_hi) * 0.5) * (u_hi - prev);
     acc / width
 }
 
@@ -733,30 +889,62 @@ fn pixel_overlap(center: f32, width: f32, lo: f32, hi: f32) -> f32 {
 }
 
 /// Resolves the MLC device geometry, or `None` when the beam has no usable MLC.
-fn layout(beam: &RtPlanBeam) -> Option<MlcLayout> {
+///
+/// Layers whose leaves do not travel along the axis of the primary one are left
+/// out: the integration separates into a travel and a boundary axis, which such
+/// a layer does not share. That is flagged rather than quietly approximated —
+/// see [`FluenceMap::non_coaxial_layers`].
+fn layout(beam: &RtPlanBeam, opts: &FluenceOptions) -> Option<MlcLayout> {
     let mlc = beam.mlc.as_ref()?;
-    if mlc.leaf_boundaries_mm.len() < 2 {
+    if mlc.layers.is_empty() {
         return None;
     }
-    let max_pairs = beam
-        .control_points
+    let coaxial = mlc.is_coaxial();
+    let mut n = if coaxial { mlc.layers.len() } else { 1 };
+    if n > MAX_LAYERS {
+        log::warn!(
+            "[fluence] beam '{}': {n} stacked MLC layers; integrating the first {MAX_LAYERS}",
+            beam.name
+        );
+        n = MAX_LAYERS;
+    }
+
+    // Zero pairs for a layer left out, so `strips` neither cuts on its
+    // boundaries nor addresses it.
+    let mut pairs = vec![0_usize; mlc.layers.len()];
+    for (l, slot) in pairs.iter_mut().enumerate().take(n) {
+        if opts.only_layer.is_some_and(|k| k != l) {
+            continue;
+        }
+        let max_pairs = beam
+            .control_points
+            .iter()
+            .filter_map(|cp| cp.mlc_positions(l))
+            .map(|p| p.len() / 2)
+            .max()
+            .unwrap_or(0);
+        *slot = max_pairs.min(mlc.layers[l].leaf_boundaries_mm.len().saturating_sub(1));
+    }
+
+    let strips = mlc.strips(&pairs);
+    if strips.is_empty() {
+        return None;
+    }
+    let layers: Vec<LayerLayout> = pairs
         .iter()
-        .filter_map(|cp| cp.mlc_leaf_positions_mm.as_ref())
-        .map(|p| p.len() / 2)
-        .max()?;
-    let pairs = max_pairs.min(mlc.leaf_boundaries_mm.len() - 1);
-    if pairs == 0 {
+        .enumerate()
+        .filter(|&(_, &p)| p > 0)
+        .map(|(index, _)| LayerLayout { index })
+        .collect();
+    if layers.is_empty() {
         return None;
     }
-    let mut boundaries = mlc.leaf_boundaries_mm.clone();
-    // A descending boundary list would invert every leaf's extent.
-    if boundaries.first() > boundaries.last() {
-        boundaries.reverse();
-    }
+
     Some(MlcLayout {
-        boundaries,
-        pairs,
-        travel_is_y: mlc.device_type.trim().eq_ignore_ascii_case("MLCY"),
+        travel_is_y: mlc.layers[layers[0].index].travel_is_y(),
+        layers,
+        strips,
+        non_coaxial: !coaxial,
     })
 }
 
@@ -792,7 +980,10 @@ fn derive_grid(
     let mut t_lo = f32::MAX;
     let mut t_hi = f32::MIN;
     for cp in cps {
-        if let Some(p) = cp.mlc_leaf_positions_mm.as_deref() {
+        for ll in &layout.layers {
+            let Some(p) = cp.mlc_positions(ll.index) else {
+                continue;
+            };
             for &v in p {
                 if v.is_finite() {
                     t_lo = t_lo.min(v);
@@ -801,8 +992,12 @@ fn derive_grid(
             }
         }
     }
-    let mut b_lo = layout.boundaries[0];
-    let mut b_hi = layout.boundaries[layout.pairs];
+    // The boundary extent is the union of the layers' boundary spans, which the
+    // strips already carry: strip 0 starts at the lowest boundary of any layer
+    // and the last one ends at the highest.
+    let (first_strip, last_strip) = (layout.strips.first()?, layout.strips.last()?);
+    let mut b_lo = first_strip.b0.min(first_strip.b1);
+    let mut b_hi = last_strip.b0.max(last_strip.b1);
 
     for cp in cps {
         let (jt, jb) = if layout.travel_is_y {
@@ -855,7 +1050,7 @@ fn derive_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::rt_plan::{RtControlPoint, RtMlcDefinition};
+    use crate::model::rt_plan::{MlcEncoding, RtControlPoint, RtMlcDefinition, RtMlcLayer};
 
     /// Leaf boundaries for `pairs` leaves of `width` mm, centred on zero.
     fn boundaries(pairs: usize, width: f32) -> Vec<f32> {
@@ -863,7 +1058,13 @@ mod tests {
         (0..=pairs).map(|i| -half + i as f32 * width).collect()
     }
 
+    /// A control point with one layer's leaf positions.
     fn cp(positions: Vec<f32>, weight: f32) -> RtControlPoint {
+        cp_layers(vec![Some(positions)], weight)
+    }
+
+    /// A control point with one position vector per MLC layer.
+    fn cp_layers(positions: Vec<Option<Vec<f32>>>, weight: f32) -> RtControlPoint {
         RtControlPoint {
             index: 0,
             gantry_angle_deg: 0.0,
@@ -873,14 +1074,44 @@ mod tests {
             isocenter_mm: Some([0.0; 3]),
             jaws_x_mm: None,
             jaws_y_mm: None,
-            mlc_leaf_positions_mm: Some(positions),
+            mlc_leaf_positions_mm: positions,
             cumulative_meterset_weight: Some(weight),
             cumulative_dose_ref_coeff: None,
         }
     }
 
+    /// One leaf bank of `pairs` leaves `width` mm wide, its stack shifted by
+    /// `offset` mm along the boundary axis — the half-leaf stagger of a stacked
+    /// MLC is `width / 2`.
+    fn layer(device: &str, pairs: usize, width: f32, offset: f32) -> RtMlcLayer {
+        RtMlcLayer {
+            label: device.trim_start_matches("MLC").to_owned(),
+            device_type: device.to_owned(),
+            leaf_boundaries_mm: boundaries(pairs, width)
+                .into_iter()
+                .map(|b| b + offset)
+                .collect(),
+            travel_angle_deg: if device.to_ascii_uppercase().starts_with("MLCY") {
+                90.0
+            } else {
+                0.0
+            },
+            proximal_distance_mm: None,
+        }
+    }
+
     /// A beam with `pairs` leaves of `width` mm and the given control points.
     fn beam(device: &str, pairs: usize, width: f32, cps: Vec<RtControlPoint>) -> RtPlanBeam {
+        beam_with(
+            RtMlcDefinition {
+                layers: vec![layer(device, pairs, width, 0.0)],
+                encoding: MlcEncoding::Enumerated,
+            },
+            cps,
+        )
+    }
+
+    fn beam_with(mlc: RtMlcDefinition, cps: Vec<RtControlPoint>) -> RtPlanBeam {
         let final_w = cps.last().and_then(|c| c.cumulative_meterset_weight);
         RtPlanBeam {
             number: 1,
@@ -889,15 +1120,24 @@ mod tests {
             treatment_machine_name: String::new(),
             source_axis_distance_mm: Some(1000.0),
             treatment_delivery_type: "TREATMENT".to_owned(),
-            mlc: Some(RtMlcDefinition {
-                device_type: device.to_owned(),
-                leaf_boundaries_mm: boundaries(pairs, width),
-            }),
+            mlc: Some(mlc),
             control_points: cps,
             final_cumulative_meterset_weight: final_w,
             beam_meterset: Some(100.0),
             beam_dose_gy: Some(2.0),
             fractions: Some(25),
+        }
+    }
+
+    /// A stacked dual-layer MLC: two banks of `pairs` leaves `width` mm wide,
+    /// the second offset by `stagger` mm along the boundary axis.
+    fn dual(pairs: usize, width: f32, stagger: f32) -> RtMlcDefinition {
+        RtMlcDefinition {
+            layers: vec![
+                layer("MLCX1", pairs, width, 0.0),
+                layer("MLCX2", pairs, width, stagger),
+            ],
+            encoding: MlcEncoding::VendorLayered,
         }
     }
 
@@ -1342,6 +1582,353 @@ mod tests {
         assert!(!full(&b, &FluenceOptions::default()).collimator_varies);
     }
 
+    // ── Stacked dual-layer MLC ───────────────────────────────────────────────
+
+    /// The two layers of a stacked MLC sit in series along the beam, so a point
+    /// is irradiated only while open in both. Every test below is a consequence
+    /// of that one sentence.
+
+    #[test]
+    fn two_identical_layers_are_one_layer() {
+        // Stacking a layer on an exact copy of itself must change nothing: the
+        // intersection of a set with itself is the set.
+        let pairs = 10;
+        let single = beam(
+            "MLCX",
+            pairs,
+            10.0,
+            vec![
+                cp(aperture(pairs, -40.0, 20.0), 0.0),
+                cp(aperture(pairs, -20.0, 40.0), 1.0),
+            ],
+        );
+        let dual_beam = beam_with(
+            dual(pairs, 10.0, 0.0),
+            vec![
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -40.0, 20.0)),
+                        Some(aperture(pairs, -40.0, 20.0)),
+                    ],
+                    0.0,
+                ),
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -20.0, 40.0)),
+                        Some(aperture(pairs, -20.0, 40.0)),
+                    ],
+                    1.0,
+                ),
+            ],
+        );
+
+        let a = full(&single, &FluenceOptions::default());
+        let b = full(&dual_beam, &FluenceOptions::default());
+        assert_eq!(a.grid, b.grid);
+        let peak = a.max().max(1e-6);
+        for (x, y) in a.data.iter().zip(&b.data) {
+            assert!((x - y).abs() / peak < 1e-4, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn a_second_layer_parked_wide_open_is_a_no_op() {
+        let pairs = 10;
+        let single = beam(
+            "MLCX",
+            pairs,
+            10.0,
+            vec![
+                cp(aperture(pairs, -30.0, 10.0), 0.0),
+                cp(aperture(pairs, -10.0, 30.0), 1.0),
+            ],
+        );
+        let a = full(&single, &FluenceOptions::default());
+
+        let dual_beam = beam_with(
+            dual(pairs, 10.0, 0.0),
+            vec![
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -30.0, 10.0)),
+                        Some(aperture(pairs, -60.0, 60.0)),
+                    ],
+                    0.0,
+                ),
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -10.0, 30.0)),
+                        Some(aperture(pairs, -60.0, 60.0)),
+                    ],
+                    1.0,
+                ),
+            ],
+        );
+        // The open layer widens the derived travel extent, so force the single
+        // layer's lattice to compare pixel for pixel.
+        let b = compute_fluence(
+            &dual_beam,
+            0..=1,
+            &FluenceOptions {
+                grid: Some(a.grid),
+                ..Default::default()
+            },
+        )
+        .expect("map");
+
+        let peak = a.max().max(1e-6);
+        for (x, y) in a.data.iter().zip(&b.data) {
+            assert!((x - y).abs() / peak < 1e-4, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn the_stacked_map_never_exceeds_either_layer_alone() {
+        // The aperture is an intersection, so it can only ever be smaller than
+        // each layer's own. Checked over pseudo-random apertures rather than one
+        // hand-picked case, since the property must hold for all of them.
+        let pairs = 8;
+        let mut seed = 0x1234_5678_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+
+        for _ in 0..8 {
+            let mut p1 = Vec::new();
+            let mut p2 = Vec::new();
+            for _ in 0..pairs {
+                p1.push(-40.0 + next() * 30.0);
+                p2.push(-40.0 + next() * 30.0);
+            }
+            for _ in 0..pairs {
+                p1.push(10.0 + next() * 30.0);
+                p2.push(10.0 + next() * 30.0);
+            }
+
+            let one = beam(
+                "MLCX",
+                pairs,
+                10.0,
+                vec![cp(p1.clone(), 0.0), cp(p1.clone(), 1.0)],
+            );
+            let map1 = full(&one, &FluenceOptions::default());
+            let forced = FluenceOptions {
+                grid: Some(map1.grid),
+                ..Default::default()
+            };
+            let two = beam_with(
+                dual(pairs, 10.0, 0.0),
+                vec![
+                    cp_layers(vec![Some(p2.clone()), Some(p2.clone())], 0.0),
+                    cp_layers(vec![Some(p2.clone()), Some(p2.clone())], 1.0),
+                ],
+            );
+            let map2 = compute_fluence(&two, 0..=1, &forced).expect("map");
+            let both = beam_with(
+                dual(pairs, 10.0, 0.0),
+                vec![
+                    cp_layers(vec![Some(p1.clone()), Some(p2.clone())], 0.0),
+                    cp_layers(vec![Some(p1.clone()), Some(p2.clone())], 1.0),
+                ],
+            );
+            let map_dual = compute_fluence(&both, 0..=1, &forced).expect("map");
+
+            for ((d, a), b) in map_dual.data.iter().zip(&map1.data).zip(&map2.data) {
+                assert!(*d <= a.min(*b) + 0.05, "dual {d} exceeds min({a}, {b})");
+            }
+        }
+    }
+
+    #[test]
+    fn the_half_leaf_stagger_addresses_the_offset_grid() {
+        // 10 mm leaves, layer 2 offset by half a leaf: closing one leaf of layer
+        // 2 must block *its* 10 mm band, not the band of the layer-1 leaf that
+        // overlaps it. Reading the second layer against the first one's
+        // boundaries — the pre-plan-28 bug — shifts the closed band by 5 mm.
+        let pairs = 10;
+        // Layer 1 rows are [-50,-40) … [40,50); layer 2's are shifted by +5.
+        let mut layer2 = aperture(pairs, -40.0, 40.0);
+        // Layer 2 leaf 6 spans y ∈ [5, 15]; park it closed.
+        layer2[5] = 0.0;
+        layer2[5 + pairs] = 0.0;
+
+        let b = beam_with(
+            dual(pairs, 10.0, 5.0),
+            vec![
+                cp_layers(
+                    vec![Some(aperture(pairs, -40.0, 40.0)), Some(layer2.clone())],
+                    0.0,
+                ),
+                cp_layers(vec![Some(aperture(pairs, -40.0, 40.0)), Some(layer2)], 1.0),
+            ],
+        );
+        let m = full(&b, &FluenceOptions::default());
+
+        for y in [6.0_f32, 10.0, 14.0] {
+            let v = m.sample_mm(0.0, y).unwrap();
+            assert!(
+                v < 0.5,
+                "y={y} is inside layer 2's closed leaf but reads {v}"
+            );
+        }
+        for y in [2.0_f32, 18.0] {
+            let v = m.sample_mm(0.0, y).unwrap();
+            assert!(
+                (v - 100.0).abs() < 0.5,
+                "y={y} is outside layer 2's closed leaf but reads {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn transmission_composes_across_layers() {
+        // Open in both → 1, blocked by exactly one → τ, blocked by both → τ².
+        let pairs = 10;
+        let tau = 0.1;
+        let cps = || {
+            vec![
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -40.0, 0.0)),
+                        Some(aperture(pairs, -40.0, 40.0)),
+                    ],
+                    0.0,
+                ),
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -40.0, 0.0)),
+                        Some(aperture(pairs, -40.0, 40.0)),
+                    ],
+                    1.0,
+                ),
+            ]
+        };
+        let b = beam_with(dual(pairs, 10.0, 0.0), cps());
+        let m = full(
+            &b,
+            &FluenceOptions {
+                leaf_transmission: tau,
+                ..Default::default()
+            },
+        );
+
+        let open = m.sample_mm(-20.0, 0.0).unwrap();
+        let one = m.sample_mm(20.0, 0.0).unwrap();
+        let both = m.sample_mm(45.0, 0.0).unwrap();
+        assert!((open - 100.0).abs() < 0.1, "open: {open}");
+        assert!((one - 100.0 * tau).abs() < 0.1, "one layer: {one}");
+        assert!(
+            (both - 100.0 * tau * tau).abs() < 0.1,
+            "both layers: {both}"
+        );
+    }
+
+    #[test]
+    fn dual_layer_dynamic_delivery_is_still_analytic() {
+        // Both layers sliding, independently, with every leaf moving
+        // differently: the closed form must match brute-force sub-stepping of
+        // the same motion.
+        let pairs = 6;
+        let (mut p0, mut p1, mut q0, mut q1) = (vec![], vec![], vec![], vec![]);
+        for k in 0..pairs {
+            p0.push(-40.0 + k as f32 * 3.0);
+            p1.push(-10.0 + k as f32 * 1.5);
+            q0.push(-35.0 + k as f32 * 2.0);
+            q1.push(-15.0 + k as f32 * 1.0);
+        }
+        for k in 0..pairs {
+            p0.push(-20.0 + k as f32 * 2.0);
+            p1.push(35.0 - k as f32 * 2.5);
+            q0.push(-15.0 + k as f32 * 1.5);
+            q1.push(30.0 - k as f32 * 2.0);
+        }
+
+        let b = beam_with(
+            dual(pairs, 10.0, 5.0),
+            vec![
+                cp_layers(vec![Some(p0.clone()), Some(q0.clone())], 0.0),
+                cp_layers(vec![Some(p1.clone()), Some(q1.clone())], 1.0),
+            ],
+        );
+        let opts = FluenceOptions::default();
+        let m = full(&b, &opts);
+
+        const N: usize = 400;
+        let lerp = |a: &[f32], c: &[f32], t: f32| -> Vec<f32> {
+            a.iter().zip(c).map(|(&x, &y)| x + (y - x) * t).collect()
+        };
+        let sub: Vec<RtControlPoint> = (0..=N)
+            .map(|i| {
+                let t = i as f32 / N as f32;
+                cp_layers(vec![Some(lerp(&p0, &p1, t)), Some(lerp(&q0, &q1, t))], t)
+            })
+            .collect();
+        let bf = beam_with(dual(pairs, 10.0, 5.0), sub);
+        let forced = FluenceOptions {
+            grid: Some(m.grid),
+            ..opts
+        };
+        let bf_map = compute_fluence(&bf, 0..=N, &forced).expect("map");
+
+        let peak = m.max().max(bf_map.max());
+        let worst = m
+            .data
+            .iter()
+            .zip(&bf_map.data)
+            .fold(0.0_f32, |w, (a, c)| w.max((a - c).abs()));
+        assert!(
+            worst / peak < 0.01,
+            "worst deviation {worst} of peak {peak}"
+        );
+    }
+
+    #[test]
+    fn non_coaxial_layers_degrade_to_the_primary_one() {
+        // An X layer stacked with a Y one: the integration separates into a
+        // travel and a boundary axis, which the two do not share. Rather than
+        // computing a number that is quietly wrong, only the primary layer is
+        // integrated and the map says so.
+        let pairs = 10;
+        let mut def = dual(pairs, 10.0, 0.0);
+        def.layers[1] = layer("MLCY2", pairs, 10.0, 0.0);
+        let b = beam_with(
+            def,
+            vec![
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -40.0, 40.0)),
+                        Some(aperture(pairs, -5.0, 5.0)),
+                    ],
+                    0.0,
+                ),
+                cp_layers(
+                    vec![
+                        Some(aperture(pairs, -40.0, 40.0)),
+                        Some(aperture(pairs, -5.0, 5.0)),
+                    ],
+                    1.0,
+                ),
+            ],
+        );
+        let m = full(&b, &FluenceOptions::default());
+        assert!(m.non_coaxial_layers);
+        // The Y layer's narrow slit is *not* applied — only layer 1's aperture.
+        assert!((m.sample_mm(30.0, 0.0).unwrap() - 100.0).abs() < 0.5);
+
+        // A conventional beam, and a co-axial stack, both stay unflagged.
+        let single = beam(
+            "MLCX",
+            pairs,
+            10.0,
+            vec![
+                cp(aperture(pairs, -40.0, 40.0), 0.0),
+                cp(aperture(pairs, -40.0, 40.0), 1.0),
+            ],
+        );
+        assert!(!full(&single, &FluenceOptions::default()).non_coaxial_layers);
+    }
+
     // ── open_fraction directly ───────────────────────────────────────────────
 
     #[test]
@@ -1364,6 +1951,64 @@ mod tests {
     }
 
     #[test]
+    fn open_fraction_over_layers_is_an_intersection() {
+        // Two sliding windows a third of the meterset apart: each is open at u
+        // for 10 % of the segment, and they overlap for 5 %.
+        let a = (-50.0, 50.0, -40.0, 60.0);
+        let b = (-55.0, 45.0, -45.0, 55.0);
+        for u in [-20.0_f32, 0.0, 20.0] {
+            assert!((open_fraction_n(&[a], u) - 0.1).abs() < 1e-5);
+            assert!((open_fraction_n(&[b], u) - 0.1).abs() < 1e-5);
+            let both = open_fraction_n(&[a, b], u);
+            assert!((both - 0.05).abs() < 1e-5, "at {u}: {both}");
+            // The intersection can never exceed either layer.
+            assert!(both <= open_fraction_n(&[a], u) + 1e-6);
+        }
+        // Disjoint open intervals leave nothing.
+        assert!(
+            open_fraction_n(&[(-10.0, -10.0, 10.0, 10.0), (20.0, 20.0, 40.0, 40.0)], 0.0) < 1e-6
+        );
+        // No layers at all is "unbounded", which is what a strip outside every
+        // leaf stack means before the jaws are applied.
+        assert!((open_fraction_n(&[], 0.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_transmission_expansion_collapses_correctly() {
+        // One layer: the classic `f + τ(1−f)`, once the τⁿ floor is added back.
+        let a = (-10.0, -10.0, 10.0, 10.0);
+        for (u, f) in [(0.0_f32, 1.0_f32), (20.0, 0.0)] {
+            let tau = 0.017;
+            let got = open_excess(&[a], tau, u) + tau;
+            assert!((got - (f + tau * (1.0 - f))).abs() < 1e-6, "at {u}: {got}");
+        }
+        // Two layers, τ = 0: only the all-layers term survives, so the answer is
+        // the plain intersection — the default path costs nothing extra.
+        let b = (0.0, 0.0, 30.0, 30.0);
+        assert!((open_excess(&[a, b], 0.0, 5.0) - 1.0).abs() < 1e-6);
+        assert!(open_excess(&[a, b], 0.0, -5.0) < 1e-6);
+        // Two layers, τ > 0: blocked by exactly one reads τ, by both reads τ².
+        let tau = 0.1;
+        let n2 = tau * tau;
+        assert!((open_excess(&[a, b], tau, 5.0) + n2 - 1.0).abs() < 1e-5);
+        assert!((open_excess(&[a, b], tau, -5.0) + n2 - tau).abs() < 1e-5);
+        assert!((open_excess(&[a, b], tau, 50.0) + n2 - n2).abs() < 1e-5);
+    }
+
+    /// A modulated leaf trajectory, phase-shifted by `phase` so the two layers
+    /// of the dual-layer probe move independently.
+    fn vmat_positions(pairs: usize, t: f32, phase: f32) -> Vec<f32> {
+        let mut pos = Vec::with_capacity(pairs * 2);
+        for k in 0..pairs {
+            pos.push(-60.0 + 40.0 * (t * 6.0 + k as f32 * 0.3 + phase).sin());
+        }
+        for k in 0..pairs {
+            pos.push(20.0 + 40.0 * (t * 5.0 + k as f32 * 0.25 + phase).cos());
+        }
+        pos
+    }
+
+    #[test]
     #[ignore = "timing probe, run with --ignored --release"]
     fn timing_probe_realistic_vmat() {
         // 60 leaf pairs of 5 mm, 178 control points, ~400 mm travel: a typical
@@ -1373,14 +2018,7 @@ mod tests {
         let cps: Vec<RtControlPoint> = (0..n_cp)
             .map(|i| {
                 let t = i as f32 / (n_cp - 1) as f32;
-                let mut pos = Vec::with_capacity(pairs * 2);
-                for k in 0..pairs {
-                    pos.push(-60.0 + 40.0 * (t * 6.0 + k as f32 * 0.3).sin());
-                }
-                for k in 0..pairs {
-                    pos.push(20.0 + 40.0 * (t * 5.0 + k as f32 * 0.25).cos());
-                }
-                cp(pos, t)
+                cp(vmat_positions(pairs, t, 0.0), t)
             })
             .collect();
         let b = beam("MLCX", pairs, 5.0, cps);
@@ -1395,6 +2033,44 @@ mod tests {
             let dt = t0.elapsed();
             println!(
                 "spacing {spacing} mm: grid {}x{}, whole beam in {:?}",
+                m.grid.nx, m.grid.ny, dt
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing probe, run with --ignored --release"]
+    fn timing_probe_realistic_dual_layer_vmat() {
+        // The same beam on a stacked MLC: the inner loop gains one interval clip
+        // per extra layer and the strip list roughly doubles, so this must land
+        // within a small factor of the single-layer probe — measured, not
+        // asserted, which is why the two print side by side.
+        let pairs = 60;
+        let n_cp = 178;
+        let cps: Vec<RtControlPoint> = (0..n_cp)
+            .map(|i| {
+                let t = i as f32 / (n_cp - 1) as f32;
+                cp_layers(
+                    vec![
+                        Some(vmat_positions(pairs, t, 0.0)),
+                        Some(vmat_positions(pairs, t, 0.7)),
+                    ],
+                    t,
+                )
+            })
+            .collect();
+        let b = beam_with(dual(pairs, 5.0, 2.5), cps);
+
+        for spacing in [1.0_f32, 0.5] {
+            let opts = FluenceOptions {
+                spacing_mm: spacing,
+                ..Default::default()
+            };
+            let t0 = std::time::Instant::now();
+            let m = compute_fluence(&b, 0..=n_cp - 1, &opts).unwrap();
+            let dt = t0.elapsed();
+            println!(
+                "dual layer, spacing {spacing} mm: grid {}x{}, whole beam in {:?}",
                 m.grid.nx, m.grid.ny, dt
             );
         }

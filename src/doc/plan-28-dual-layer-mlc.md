@@ -1,7 +1,33 @@
 # Plan 28 — Dual-layer MLC
 
-Status: **proposal** (2026-08-06). Not started. Encoding details verified against
-real files — see §0.
+Status: **implemented** (2026-08-06), all four phases. Encoding details verified
+against real files — see §0. Unit tests cover parsing (both encodings) and the
+fluence properties of §9; the GUI checklist in §10 is still to be walked by the
+user.
+
+Deviations from the plan as written, all deliberate:
+
+- **§4 helpers.** `moving_leaves_per_layer` returns `Vec<Option<Vec<bool>>>` as
+  specified; `RtControlPoint` gained `mlc_positions(l)` /
+  `primary_mlc_positions()` / `has_mlc_positions()` so call sites read a layer
+  without indexing the vector by hand. `RtMlcDefinition` gained `strips`,
+  `opening`, `pair_counts` and `layer_summary` — the strip decomposition of §6.3
+  lives on the model rather than in `fluence.rs`, so the fluence integration, the
+  effective-aperture outline and the BEV pane all share one implementation.
+- **§6.2 transmission.** Implemented as the general subset expansion
+  `Σ_S τ^(n−|S|)(1−τ)^|S|·|∩_{l∈S} I_l|` (`open_excess`) rather than the
+  hand-written two-layer table. It collapses to the table for n = 2 and to
+  `f + τ(1−f)` for n = 1, both asserted in tests, and needs no special case when
+  a strip is reached by only one layer.
+- **§6.3 `Strip`.** No `SmallVec` dependency: `MlcStrip::pair` is a `Vec` built
+  once per beam, and the per-strip tip array in the inner loop is a fixed
+  `[Tips; MAX_LAYERS]` on the stack.
+- **§7.2 draw order.** Layers are drawn in layer order, which *is* proximal →
+  distal for the enhanced encoding and arbitrary-but-stable for the vendor one —
+  the only order that encoding gives us.
+- **Q5 settled** the way the plan leaned: layers are always named by device type
+  (`X1` / `X2`), never "proximal" / "distal". The distance appears in the legend
+  and only when the encoding supplies one.
 
 Model, draw and integrate a **stacked dual-layer MLC** — two leaf banks mounted in
 series along the beam axis, staggered by half a leaf width — in both MLC views and
@@ -446,9 +472,21 @@ bit-comparable with today's — which is the migration test.
 ### 6.5 Cost
 
 The inner loop gains one interval clip per extra layer and the strip list roughly
-doubles. Order-of-magnitude the same; `timing_probe_realistic_vmat`
-([fluence.rs:1367](../model/fluence.rs#L1367)) gets a dual-layer twin so the claim
-is measured, not asserted.
+doubles. Order-of-magnitude the same; `timing_probe_realistic_vmat` gets a
+dual-layer twin (`timing_probe_realistic_dual_layer_vmat`) so the claim is
+measured, not asserted.
+
+Measured (release, 60 pairs, 178 control points, full arc):
+
+```text
+                  1.0 mm grid   0.5 mm grid
+ single layer        108 ms        328 ms
+ dual layer          104 ms        333 ms
+```
+
+Indistinguishable, not merely the same order: the extra strips are each narrower,
+and the intersection is empty over more of the travel span, so the `f > 1e-6`
+test skips work that the single-layer pass does.
 
 ## 7. Rendering
 
@@ -565,18 +603,53 @@ Beyond the parsing fixtures, in `fluence.rs`'s existing style:
    that wants the real objects is opt-in behind an env var
    (`MLC_DUAL_TEST_FILE`), no-op when unset, per the repo rule.
 
-## 10. Manual GUI checklist (drafted with phase 2)
+## 10. Manual GUI checklist
 
-Per the repo protocol, GUI changes are verified by the user. The checklist will
-cover, on a real dual-layer plan and on a single-layer plan:
+Per the repo protocol, GUI changes are verified by the user.
 
-- both layers visible and distinguishable at a glance, at default zoom;
-- the half-leaf stagger visible without hovering;
-- effective aperture outline agrees with the fluence layer's open region;
-- layer toggles and the leaf-table tabs;
-- encoding indicator and its tooltip;
-- single-layer plans look exactly as they do today — no legend, no tab strip, no
-  extra colour.
+**On a dual-layer plan** (`Halcyon, Schulung` for the vendor encoding, or
+`HalcyonConverted.dcm` opened directly for the enhanced one) — MLC Viewer:
+
+1. Header row 1 reads `MLC  X1+X2 (vendor)` or `… (enhanced)`; hovering it names
+   the attributes the geometry came from, and for the vendor form says that
+   `MLCX1`/`MLCX2` extend an Enumerated Value.
+2. Both layers are distinguishable at a glance at default zoom: layer 1 green
+   and solid, layer 2 teal and dashed.
+3. The half-leaf stagger is visible without hovering — the two layers' leaf
+   edges interleave at 5 mm rather than lining up.
+4. A bright near-white outline marks the effective aperture, and it is never
+   wider than either layer's own opening.
+5. `Layers: [x] X1 [x] X2 [x] Effective` toggles each independently; unchecking
+   both layers leaves the effective outline alone on screen, and the legend in
+   the canvas corner dims the hidden entries.
+6. The legend shows a distance next to each layer for the **enhanced** plan
+   (309 / 399 mm) and no distance for the **vendor** one.
+7. Hovering a leaf names its layer, bank and boundary extent, e.g.
+   `X2 leaf 14 bank B: 23.4 mm  (y −5.0 … 5.0)`.
+8. The leaf table shows an `X1` / `X2` tab strip; switching tabs changes the
+   `y span` column by half a leaf, and the pair counts may differ.
+9. Fluence on: the effective outline hugs the map's open region. Fluence
+   Options… gains an *MLC layers* group — `Combined (as delivered)` by default,
+   and picking `X1 only` puts a ⚠ note under the header saying the map is not
+   the delivered aperture.
+10. Stepping control points with the scroll wheel keeps both layers, the
+    outline, and the leaf table in step.
+
+**MPR viewer**, MLC pane, same plan:
+
+11. The pane draws only the effective aperture by default, and the overlay line
+    reads `… | X1+X2 · effective aperture`.
+12. `Show both MLC layers` in the pane controls adds the per-layer leaves and
+    flips the overlay to `both layers + effective`.
+13. The BEV pane's open rectangles are the intersection — narrower than either
+    layer alone wherever the two disagree.
+
+**On any single-layer plan** (regression):
+
+14. The viewer looks exactly as it did before: no legend, no tab strip, no
+    second colour, no layer toggles — only the new `MLC  X (enumerated)`
+    indicator and the leaf table's extra span column.
+15. The fluence map, its peak and its equivalent area are unchanged.
 
 ## 11. Decisions and remaining questions
 
@@ -594,16 +667,12 @@ Settled 2026-08-06:
 - **Q4 — MPR pane default.** Effective aperture only, per §7.4, with the
   per-layer overlay on demand.
 
-Still open:
-
-- **Q5 — layer labelling.** With the vendor encoding there is no distance, so the
-  layers can only be named `X1` / `X2`. With the enhanced encoding we know one is
-  proximal — and the reference file shows the suffix order is the reverse of the
-  physical order. Do we surface "proximal"/"distal" when known (accurate, but the
-  two encodings of the same machine would then label the layers differently), or
-  always name them by device type and put the distance in the tooltip only?
-  Leaning toward the latter for consistency.
-- **Q6 — `ParallelRTBeamDelimiterOpeningMode`.** The reference file says
-  `VARIABLE`. Other defined terms exist and may constrain how positions are read.
-  Not a blocker: parse `VARIABLE`, and `warn!` and degrade on anything else
-  rather than misreading it.
+- **Q5 — layer labelling.** Settled the way this section leaned: layers are
+  always named by device type (`X1` / `X2`), never "proximal" / "distal", so the
+  two encodings of the same machine label them alike. The distance is shown in
+  the canvas legend and only where the encoding supplies one — with the vendor
+  encoding the legend is bare labels, which is the honest reading, since the
+  suffix says nothing about the physical order.
+- **Q6 — `ParallelRTBeamDelimiterOpeningMode`.** Implemented as planned: absent
+  or `VARIABLE` is read; any other value drops *that layer* with a `warn!`,
+  leaving the rest of the beam intact rather than misreading its positions.
