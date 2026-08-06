@@ -37,6 +37,14 @@ pub struct DicomWebConfig {
     /// JWT token sent as `Authorization: Bearer <token>` on every HTTP request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_token: Option<String>,
+    /// Path to a PEM client certificate chain (leaf first) presented when the
+    /// server requests one (mutual TLS). Only the path is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<String>,
+    /// Path to the PEM private key for `tls_client_cert`. `None` means the key
+    /// is in the certificate file (combined PEM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<String>,
     /// Query the archive immediately after connecting. When `false`, connecting
     /// only checks availability and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
@@ -49,6 +57,8 @@ impl DicomWebConfig {
             name: None,
             address: address.into(),
             jwt_token: None,
+            tls_client_cert: None,
+            tls_client_key: None,
             query_on_connect: default_query_on_connect(),
         }
     }
@@ -70,9 +80,10 @@ impl DicomConnection for DicomWebConfig {
 /// FHIR R4/R5 backend pointed at a FHIR base URL.
 ///
 /// Queries use Patient and ImagingStudy resources; retrieval is delegated to a
-/// DICOMweb endpoint discovered through `ImagingStudy.endpoint`. The JWT token
-/// (if any) is sent as `Authorization: Bearer ...` to both the FHIR endpoint
-/// and the discovered DICOMweb endpoint.
+/// DICOMweb endpoint discovered through `ImagingStudy.endpoint`. The credentials
+/// — the JWT token sent as `Authorization: Bearer ...` and the mutual-TLS client
+/// certificate — are used for both the FHIR endpoint and the discovered DICOMweb
+/// endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FhirConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +91,14 @@ pub struct FhirConfig {
     pub address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_token: Option<String>,
+    /// Path to a PEM client certificate chain (leaf first) presented when the
+    /// server requests one (mutual TLS). Only the path is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<String>,
+    /// Path to the PEM private key for `tls_client_cert`. `None` means the key
+    /// is in the certificate file (combined PEM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<String>,
     /// Query the archive immediately after connecting. When `false`, connecting
     /// only checks availability and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
@@ -100,6 +119,8 @@ impl FhirConfig {
             name: None,
             address: address.into(),
             jwt_token: None,
+            tls_client_cert: None,
+            tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             webhook_callback_url: None,
         }
@@ -179,6 +200,14 @@ pub struct DimseConfig {
     pub use_tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
+    /// Path to a PEM client certificate chain (leaf first) presented for
+    /// mutual TLS. Only the path is stored — never key material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<String>,
+    /// Path to the PEM private key for `tls_client_cert`. `None` means the key
+    /// is in the certificate file (combined PEM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<String>,
 
     // --- Behaviour ---
     /// Query the archive immediately after connecting. When `false`, connecting
@@ -238,6 +267,8 @@ impl Default for DimseConfig {
             jwt_token: None,
             use_tls: false,
             tls_server_name: None,
+            tls_client_cert: None,
+            tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
@@ -505,5 +536,46 @@ mod tests {
         let mut dimse = DimseConfig::new("A@h:1");
         dimse.use_tls = true;
         assert_eq!(Connection::Dimse(dimse).tls_enabled(), Some(true));
+    }
+
+    #[test]
+    fn client_cert_paths_round_trip() {
+        let mut dimse = DimseConfig::new("A@h:1");
+        dimse.use_tls = true;
+        dimse.tls_client_cert = Some("/etc/pki/client.pem".to_owned());
+        dimse.tls_client_key = Some("/etc/pki/client-key.pem".to_owned());
+
+        let text = toml::to_string_pretty(&dimse).unwrap();
+        let parsed: DimseConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, dimse);
+    }
+
+    #[test]
+    fn http_client_cert_paths_round_trip() {
+        let mut web = DicomWebConfig::new("https://x/dicom-web");
+        web.tls_client_cert = Some("/pki/client.pem".to_owned());
+        web.tls_client_key = Some("/pki/client-key.pem".to_owned());
+        let parsed: DicomWebConfig =
+            toml::from_str(&toml::to_string_pretty(&web).unwrap()).unwrap();
+        assert_eq!(parsed, web);
+
+        let mut fhir = FhirConfig::new("https://x/fhir");
+        fhir.tls_client_cert = Some("/pki/client.pem".to_owned());
+        let parsed: FhirConfig = toml::from_str(&toml::to_string_pretty(&fhir).unwrap()).unwrap();
+        assert_eq!(parsed, fhir);
+        assert_eq!(parsed.tls_client_key, None);
+    }
+
+    #[test]
+    fn config_without_client_cert_keys_still_loads() {
+        // Files written before mutual TLS existed must keep working, and a
+        // connection with no client certificate must not write the keys.
+        let dimse = DimseConfig::new("A@h:1");
+        let text = toml::to_string_pretty(&dimse).unwrap();
+        assert!(!text.contains("tls_client_cert"), "{text}");
+
+        let parsed: DimseConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.tls_client_cert, None);
+        assert_eq!(parsed.tls_client_key, None);
     }
 }

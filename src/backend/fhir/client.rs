@@ -10,15 +10,18 @@ use serde_json::Value;
 
 use super::FhirBackend;
 use crate::backend::BackendError;
-use crate::backend::dicomweb::http::{build_http_client, https_mismatch_hint, reqwest_error_chain};
+use crate::backend::dicomweb::http::{
+    HttpAuth, build_http_client, https_mismatch_hint, reqwest_error_chain,
+};
 use crate::config::FhirConfig;
 
 impl FhirBackend {
     pub fn new(config: FhirConfig) -> Self {
-        let client = build_http_client(Duration::from_secs(30), config.jwt_token.as_deref());
+        let auth = HttpAuth::from(&config);
+        let client = build_http_client(Duration::from_secs(30), &auth);
         Self {
             base_url: config.address.trim_end_matches('/').to_owned(),
-            jwt_token: config.jwt_token,
+            auth,
             client,
             studies_cache: Mutex::new(HashMap::new()),
             endpoint_cache: Mutex::new(HashMap::new()),
@@ -176,7 +179,7 @@ impl FhirBackend {
 /// Test reachability of a FHIR endpoint by fetching its CapabilityStatement.
 pub fn echo(config: &FhirConfig) -> Result<String, String> {
     let base = config.address.trim_end_matches('/');
-    let client = build_http_client(Duration::from_secs(10), config.jwt_token.as_deref());
+    let client = build_http_client(Duration::from_secs(10), &HttpAuth::from(config));
     let url = format!("{base}/metadata");
     match client
         .get(&url)

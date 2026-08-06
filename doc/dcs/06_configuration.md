@@ -40,6 +40,10 @@ Uses the same association parameters as all DIMSE services (see 6.2.7). No separ
 | JWT token | `jwt_token` | string | — | Bearer token for User Identity Negotiation |
 | Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations |
 | TLS server name | `tls_server_name` | string | — | SNI hostname for DICOM-TLS (derived from address host when absent) |
+| Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
+| Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |
+
+Client certificates are stored as file paths; no key material is written to `connections.toml`. Only unencrypted PKCS#8, PKCS#1 and SEC1 keys are accepted. Convert a PKCS#12 archive with `openssl pkcs12 -in id.pfx -nodes -out id.pem` and an encrypted key with `openssl pkcs8 -topk8 -nocrypt -in key.pem -out key-nocrypt.pem`.
 
 ## 6.3 Configuration of DICOM Web Services
 
@@ -50,6 +54,10 @@ DICOMWeb connections are stored as entries in the `connections` array in `connec
 | Base URL | `address` | string | — | Base URL of the DICOMWeb server (e.g. `https://pacs.example.org/wado`) |
 | Connection name | `name` | string | — | Optional human-readable label |
 | JWT token | `jwt_token` | string | — | Bearer token for `Authorization: Bearer` header |
+| Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
+| Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |
+
+The same two client-certificate keys are accepted for FHIR connections, and follow the same rules as for DIMSE (see 6.2): paths only, unencrypted PEM keys only. A client certificate is presented only when the server requests one, so configuring it is harmless against servers that do not.
 
 TLS configuration (certificate trust) is managed globally via the in-application certificate trust workflow, which stores trusted PEM certificates in `~/.config/dicom_browser/trusted_certs.pem`.
 

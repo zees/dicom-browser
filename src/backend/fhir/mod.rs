@@ -39,7 +39,9 @@ use super::{
 
 pub struct FhirBackend {
     base_url: String,
-    jwt_token: Option<String>,
+    /// Credentials for this connection, reused when spawning the DICOMweb
+    /// backend for an endpoint discovered through `ImagingStudy.endpoint`.
+    auth: crate::backend::dicomweb::http::HttpAuth,
     client: Client,
     /// Cached ImagingStudy resources keyed by StudyInstanceUID. Populated by
     /// `query_studies` and re-used by `query_series` / `query_instances`.

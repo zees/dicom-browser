@@ -2,7 +2,7 @@
 
 ## 8.1 Introduction
 
-The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMWeb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). No client certificate (mTLS) is supported.
+The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMWeb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). Mutual TLS (client certificate authentication) is supported per connection for DIMSE, DICOMWeb and FHIR.
 
 Optional JWT Bearer token authentication can be configured per-connection: for DIMSE via User Identity Negotiation (PS3.7 D.3.3.7), and for DICOMWeb via HTTP `Authorization: Bearer` headers.
 
@@ -10,6 +10,7 @@ Optional JWT Bearer token authentication can be configured per-connection: for D
 
 - The browser and its peers must be reachable over TCP/IP.
 - For DICOM-TLS: the server's certificate must be trusted by the browser's certificate store (OS trust store plus the user-managed `trusted_certs.pem` bundle).
+- For DICOM-TLS with mutual authentication: the client certificate and its private key must be available to the browser as PEM files, and the issuing CA must be trusted by the peer.
 - For HTTPS: standard PKI trust chains apply; custom CA certificates can be added via the in-application trust workflow.
 - No time synchronization (NTP) requirement is enforced by the browser.
 
@@ -48,7 +49,7 @@ The browser supports the following PS3.15 Annex B profiles for DIMSE connections
 
 **Certificate verification:** Server certificates are verified against the OS native trust store combined with the user-managed PEM bundle (`~/.config/dicom_browser/trusted_certs.pem`). Certificates can be imported via the in-application trust workflow, which fetches the server's certificate chain, shows the leaf certificate's details, and adds it to the PEM bundle on user confirmation.
 
-**Client certificates:** Not supported (no mTLS from the browser).
+**Client certificates:** Supported per connection (mutual TLS). When `tls_client_cert` is configured, the browser presents that certificate chain whenever the peer sends a TLS CertificateRequest. The certificate chain is read from a PEM file (leaf first); the private key is read from `tls_client_key`, or from the certificate file itself when that setting is absent. Only unencrypted PKCS#8, PKCS#1 and SEC1 keys are accepted — encrypted keys and PKCS#12 (`.pfx`/`.p12`) archives must be converted to PEM first. The configuration stores file paths only; no key material is written to `connections.toml`.
 
 ### 8.4.3 Media Storage Security Profiles
 
@@ -81,7 +82,9 @@ The transient C-MOVE SCP does not examine User Identity sub-items in inbound A-A
 - HTTPS (TLS 1.2/1.3 via `rustls`) is supported for all DICOMWeb connections.
 - HTTP Bearer token authentication is supported per-connection. When `jwt_token` is configured, all DICOMWeb requests include an `Authorization: Bearer <token>` header.
 - Certificate trust for HTTPS uses the same combined OS + user-managed PEM bundle as DIMSE-TLS.
-- No client certificates (no mTLS) for DICOMWeb connections.
+- Client certificates (mutual TLS) are supported per connection for DICOMWeb and FHIR. When `tls_client_cert` is configured, the certificate is presented whenever the server sends a TLS CertificateRequest; it is never sent to a server that does not ask for one. The PEM format restrictions listed in 8.4.2 apply equally here.
+- A client configured with a certificate follows redirects only within the host of the request it came from. A cross-host redirect is not followed, so neither the client certificate nor the bearer token is presented to a host the original request did not name.
+- A FHIR connection's credentials — bearer token and client certificate — are reused for the DICOMWeb endpoint discovered through `ImagingStudy.endpoint`, and for FHIR subscription and webhook requests.
 - CORS headers are not required; the browser is a desktop application.
 
 ## 8.7 Other Security Features
