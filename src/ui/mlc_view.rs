@@ -50,14 +50,16 @@ pub struct MlcView {
     /// always asks first). Resolved to an index and cleared by [`Self::set_plan`].
     pending_beam_number: Option<i32>,
     /// Which MLC layers are drawn, by layer index — grown to the selected beam's
-    /// layer count and never reordered, since the layer index is identity. Three
-    /// independent toggles rather than a mode list, because comparing one layer
-    /// against the effective aperture is the common inspection and a mode list
+    /// layer count and never reordered, since the layer index is identity. One
+    /// independent toggle per layer rather than a mode list, because comparing
+    /// one layer against the other is the common inspection and a mode list
     /// makes that two clicks.
+    ///
+    /// This view deliberately does *not* draw the effective aperture outline
+    /// [`MlcDraw::show_effective`] offers: over the hard leaf outlines of the
+    /// precision view it read as a second set of boxes rather than as the
+    /// aperture. The intersection is still what the fluence layer shows.
     layer_shown: Vec<bool>,
-    /// Whether the effective (intersected) aperture outline is drawn. Only
-    /// meaningful for a layered beam.
-    show_effective: bool,
     /// Which layer the leaf table lists. The layers are staggered and may differ
     /// in pair count, so a side-by-side table would imply a row correspondence
     /// that does not exist; a tab strip shows the offset directly instead.
@@ -79,7 +81,6 @@ impl Default for MlcView {
             meterset: None,
             pending_beam_number: None,
             layer_shown: Vec::new(),
-            show_effective: true,
             leaf_table_layer: 0,
         }
     }
@@ -525,7 +526,6 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
         let apply_coll = &mut state.apply_collimator;
         let fluence = &mut state.fluence;
         let layer_shown = &mut state.layer_shown;
-        let show_effective = &mut state.show_effective;
         let fluence_cache = state.fluence_cache.as_ref();
         let meterset = state.meterset.as_ref().map(|(_, m)| m);
         let Some(beam) = state.plan.as_ref().and_then(|p| p.beams.get(beam_idx)) else {
@@ -602,8 +602,9 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
                             &format!("{} ({})", def.layer_summary(), def.encoding.label()),
                         )
                         .on_hover_text(def.encoding.describe());
-                        // Three independent toggles: comparing one layer against
-                        // the effective aperture is the common inspection.
+                        // One toggle per layer: seeing one layer on its own,
+                        // against the other or against the fluence map, is the
+                        // inspection this view exists for.
                         if def.is_layered() {
                             detail_sep(ui);
                             ui.label(RichText::new("Layers").small().color(TEXT_SECONDARY));
@@ -612,18 +613,15 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
                                     ui.checkbox(
                                         flag,
                                         RichText::new(&lay.label).small().color(layer_color(l)),
+                                    )
+                                    .on_hover_text(
+                                        "The layers sit in series along the beam, so \
+                                         what is actually irradiated is where both are \
+                                         open at once. Switch the fluence layer on to \
+                                         see that intersection.",
                                     );
                                 }
                             }
-                            ui.checkbox(
-                                show_effective,
-                                RichText::new("Effective").small().color(TEXT_PRIMARY),
-                            )
-                            .on_hover_text(
-                                "The intersection of the layers' openings — what the \
-                                 two banks jointly let through, which is what is \
-                                 actually irradiated.",
-                            );
                         }
                     }
                 });
@@ -1051,7 +1049,9 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
         // one parked for the whole beam, so it agrees with the leaf table beside it.
         visible_leaves: &[],
         layer_shown: &state.layer_shown,
-        show_effective: state.show_effective,
+        // See `MlcView::layer_shown`: the precision view leaves the effective
+        // aperture to the fluence layer.
+        show_effective: false,
     };
     let legend: Vec<(Color32, String, bool)> = beam
         .mlc
@@ -1135,7 +1135,7 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
         outline_leaf_len,
     );
     if !legend.is_empty() {
-        paint_layer_legend(&painter, rect, &legend, state.show_effective);
+        paint_layer_legend(&painter, rect, &legend);
     }
 
     // The fluence value under the cursor is appended to the leaf tooltip rather
@@ -1682,19 +1682,8 @@ fn merged_openings(
 /// Only drawn for a layered beam — without it "layer 1 / layer 2" would be an
 /// unexplained pair of colours, and the vendor encoding gives no distance to
 /// disambiguate them with.
-fn paint_layer_legend(
-    painter: &egui::Painter,
-    rect: Rect,
-    entries: &[(Color32, String, bool)],
-    show_effective: bool,
-) {
+fn paint_layer_legend(painter: &egui::Painter, rect: Rect, rows: &[(Color32, String, bool)]) {
     let font = FontId::proportional(10.0);
-    let rows: Vec<(Color32, String, bool)> = entries
-        .iter()
-        .cloned()
-        .chain(show_effective.then(|| (EFFECTIVE_COLOR, "effective aperture".to_owned(), true)))
-        .collect();
-
     let galleys: Vec<_> = rows
         .iter()
         .map(|(_, t, on)| {

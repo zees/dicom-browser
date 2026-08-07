@@ -2,8 +2,26 @@
 
 Status: **implemented** (2026-08-06), all four phases. Encoding details verified
 against real files — see §0. Unit tests cover parsing (both encodings) and the
-fluence properties of §9; the GUI checklist in §10 is still to be walked by the
-user.
+fluence properties of §9; the GUI checklist in §10 has been walked once, and the
+effective-aperture drawing of §7.2 did not survive it — see below.
+
+**Open, after the first GUI pass (2026-08-07).** §7.1's third requirement — show
+the effective aperture, not just the two layers — is *not* met in either MLC view
+right now:
+
+- **Standalone viewer.** The near-white intersection outline was drawn and then
+  removed: over the hard leaf outlines of the precision view it read as a second
+  set of boxes rather than as an aperture. The layers and the fluence layer stay;
+  the intersection is legible from the fluence map, which is the drawing that was
+  already meant to carry it. `MlcDraw::show_effective` and `merged_openings` are
+  kept — the MPR pane still uses them and re-enabling here is one line.
+- **MPR MLC pane.** Currently defaults to the intersection alone (§7.4), which
+  changes that pane's look substantially versus a single-layer beam. Not yet
+  judged good; the presentation is still to be decided.
+
+So §7.2's "effective aperture" bullet and §7.4 are the parts of this plan still
+in flux. The physics underneath them is not: the aperture *is* the intersection,
+the fluence map computes it that way, and the BEV pane draws it that way.
 
 Deviations from the plan as written, all deliberate:
 
@@ -617,10 +635,9 @@ Per the repo protocol, GUI changes are verified by the user.
    and solid, layer 2 teal and dashed.
 3. The half-leaf stagger is visible without hovering — the two layers' leaf
    edges interleave at 5 mm rather than lining up.
-4. A bright near-white outline marks the effective aperture, and it is never
-   wider than either layer's own opening.
-5. `Layers: [x] X1 [x] X2 [x] Effective` toggles each independently; unchecking
-   both layers leaves the effective outline alone on screen, and the legend in
+4. *(withdrawn — the effective-aperture outline is not drawn in this view, see
+   the note at the top.)*
+5. `Layers: [x] X1 [x] X2` toggles each layer independently, and the legend in
    the canvas corner dims the hidden entries.
 6. The legend shows a distance next to each layer for the **enhanced** plan
    (309 / 399 mm) and no distance for the **vendor** one.
@@ -628,14 +645,16 @@ Per the repo protocol, GUI changes are verified by the user.
    `X2 leaf 14 bank B: 23.4 mm  (y −5.0 … 5.0)`.
 8. The leaf table shows an `X1` / `X2` tab strip; switching tabs changes the
    `y span` column by half a leaf, and the pair counts may differ.
-9. Fluence on: the effective outline hugs the map's open region. Fluence
-   Options… gains an *MLC layers* group — `Combined (as delivered)` by default,
+9. Fluence on: the map's open region is the intersection — narrower than either
+   layer's own opening wherever the two disagree. Fluence Options… gains an
+   *MLC layers* group — `Combined (as delivered)` by default,
    and picking `X1 only` puts a ⚠ note under the header saying the map is not
    the delivered aperture.
-10. Stepping control points with the scroll wheel keeps both layers, the
-    outline, and the leaf table in step.
+10. Stepping control points with the scroll wheel keeps both layers and the leaf
+    table in step.
 
-**MPR viewer**, MLC pane, same plan:
+**MPR viewer**, MLC pane, same plan — presentation still under discussion, so
+these are observations rather than pass/fail:
 
 11. The pane draws only the effective aperture by default, and the overlay line
     reads `… | X1+X2 · effective aperture`.
