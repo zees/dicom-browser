@@ -1306,18 +1306,24 @@ fn item_f32(obj: &InMemDicomObject, tag: Tag) -> Option<f32> {
     obj.element_opt(tag).ok().flatten()?.to_float32().ok()
 }
 
+/// A multi-valued numeric attribute, whatever VR carries it.
+///
+/// The classic RT attributes are string-valued — `LeafPositionBoundaries` and
+/// `LeafJawPositions` are both DS — but the second-generation ones are binary:
+/// `ParallelRTBeamDelimiterBoundaries` and `ParallelRTBeamDelimiterPositions`
+/// are **FD**. Reading only the string form silently yields an empty vector for
+/// the enhanced encoding, which reads downstream as "this device has no leaves".
 fn item_float_values(obj: &InMemDicomObject, tag: Tag) -> Vec<f32> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.strings().ok())
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|s| s.trim().parse::<f32>().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(elem) = obj.element_opt(tag).ok().flatten() else {
+        return Vec::new();
+    };
+    if let Ok(values) = elem.strings() {
+        return values
+            .iter()
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+    }
+    elem.to_multi_float32().unwrap_or_default()
 }
 
 fn item_vec3(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 3]> {
@@ -1348,6 +1354,18 @@ mod tests {
             tag,
             VR::DS,
             dicom_core::PrimitiveValue::Strs(dicom_core::value::C::from_vec(strs)),
+        )
+    }
+
+    /// A multi-valued FD element — binary doubles, which is what the
+    /// second-generation RT attributes actually carry. Encoding the enhanced
+    /// fixtures as DS instead is what let a reader that only handled string VRs
+    /// pass its tests and then find no MLC at all in a real file.
+    fn fd(tag: Tag, values: &[f64]) -> DataElement<InMemDicomObject> {
+        DataElement::new(
+            tag,
+            VR::FD,
+            dicom_core::PrimitiveValue::F64(dicom_core::value::C::from_slice(values)),
         )
     }
 
@@ -1532,6 +1550,9 @@ mod tests {
     /// What a two-pair bank writes: bank A then bank B, as DICOM lays it out.
     const BANK1: [&str; 4] = ["-30", "-20", "30", "20"];
     const BANK2: [&str; 4] = ["-35", "-25", "35", "25"];
+    /// The same two banks as FD, for the enhanced fixtures.
+    const BANK1_FD: [f64; 4] = [-30.0, -20.0, 30.0, 20.0];
+    const BANK2_FD: [f64; 4] = [-35.0, -25.0, 35.0, 25.0];
 
     /// A dual-layer beam in the vendor encoding: `MLCX1` (2 pairs of 10 mm,
     /// −10…10) stacked with `MLCX2` (2 pairs of 10 mm, −5…15 — offset by half a
@@ -1695,6 +1716,99 @@ mod tests {
     }
 
     #[test]
+    fn multi_valued_numbers_are_read_from_string_and_binary_vrs_alike() {
+        // The classic RT attributes are DS; the second-generation ones are FD.
+        // Reading only the string form left every enhanced device with no
+        // boundaries and no positions, which the rest of the parser could only
+        // read as "this beam has no MLC".
+        let obj = InMemDicomObject::from_element_iter(vec![
+            ds(TAG_LEAF_POSITION_BOUNDARIES, &["-10", "0", "10"]),
+            fd(TAG_PARALLEL_DELIMITER_BOUNDARIES, &[-10.0, 0.0, 10.0]),
+            fd(TAG_PARALLEL_DELIMITER_POSITIONS, &[-30.5, 30.5]),
+        ]);
+        assert_eq!(
+            item_float_values(&obj, TAG_LEAF_POSITION_BOUNDARIES),
+            vec![-10.0, 0.0, 10.0]
+        );
+        assert_eq!(
+            item_float_values(&obj, TAG_PARALLEL_DELIMITER_BOUNDARIES),
+            vec![-10.0, 0.0, 10.0]
+        );
+        assert_eq!(
+            item_float_values(&obj, TAG_PARALLEL_DELIMITER_POSITIONS),
+            vec![-30.5, 30.5]
+        );
+        // An absent attribute is empty, not an error.
+        assert!(item_float_values(&obj, TAG_LEAF_JAW_POSITIONS).is_empty());
+    }
+
+    /// Parses a real dual-layer plan, in either encoding.
+    ///
+    /// Opt-in and machine-independent per the repo rule: point
+    /// `MLC_DUAL_TEST_FILE` at an RT Plan file and this checks that at least one
+    /// beam reads as layered with usable positions on every layer. No-ops when
+    /// the variable is unset, so the suite stays portable. Synthetic fixtures
+    /// cover the encodings themselves — this is the one that would have caught
+    /// a fixture written in the wrong VR.
+    #[test]
+    fn a_real_dual_layer_plan_reads_as_layered() {
+        let Ok(path) = std::env::var("MLC_DUAL_TEST_FILE") else {
+            return;
+        };
+        let obj = open_file(&path).unwrap_or_else(|e| panic!("opening {path}: {e}"));
+        let plan =
+            parse_rtplan(&obj).unwrap_or_else(|| panic!("{path} did not parse as an RT Plan"));
+
+        let mut layered = 0;
+        for beam in &plan.beams {
+            let Some(mlc) = beam.mlc.as_ref() else {
+                println!("beam '{}': no MLC", beam.name);
+                continue;
+            };
+            println!(
+                "beam '{}': {:?} {} — {} control points",
+                beam.name,
+                mlc.encoding,
+                mlc.layer_summary(),
+                beam.control_points.len()
+            );
+            for (l, layer) in mlc.layers.iter().enumerate() {
+                let with_positions = beam
+                    .control_points
+                    .iter()
+                    .filter(|cp| cp.mlc_positions(l).is_some())
+                    .count();
+                println!(
+                    "  layer {l} '{}' ({}): {} boundaries, proximal {:?} mm, \
+                     positions on {with_positions}/{} control points",
+                    layer.label,
+                    layer.device_type,
+                    layer.leaf_boundaries_mm.len(),
+                    layer.proximal_distance_mm,
+                    beam.control_points.len(),
+                );
+                assert!(
+                    layer.leaf_boundaries_mm.len() >= 2,
+                    "layer {l} of beam '{}' has no usable leaf boundaries",
+                    beam.name
+                );
+                assert!(
+                    with_positions > 0,
+                    "layer {l} of beam '{}' has no leaf positions on any control point",
+                    beam.name
+                );
+            }
+            if mlc.is_layered() {
+                layered += 1;
+            }
+        }
+        assert!(
+            layered > 0,
+            "{path} has no beam with more than one MLC layer"
+        );
+    }
+
+    #[test]
     fn split_mlc_type_reads_the_axis_and_the_suffix() {
         assert_eq!(split_mlc_type("MLCX"), Some(('X', None)));
         assert_eq!(split_mlc_type("MLCY"), Some(('Y', None)));
@@ -1723,8 +1837,8 @@ mod tests {
     fn enh_mlc_mode(
         index: i32,
         label: &str,
-        boundaries: &[&str],
-        proximal: &str,
+        boundaries: &[f64],
+        proximal: f64,
         mode: &str,
     ) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
@@ -1735,25 +1849,25 @@ mod tests {
             ),
             DataElement::new(TAG_DEVICE_LABEL, VR::LO, label),
             code_seq(TAG_DEVICE_TYPE_CODE_SEQ, CODE_LEAF_PAIRS, "Leaf Pairs"),
-            ds(TAG_BLD_PROXIMAL_DISTANCE, &[proximal]),
-            ds(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &["0"]),
+            fd(TAG_BLD_PROXIMAL_DISTANCE, &[proximal]),
+            fd(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &[0.0]),
             seq(
                 TAG_PARALLEL_DELIMITER_DEVICE_SEQ,
                 vec![InMemDicomObject::from_element_iter(vec![
                     DataElement::new(TAG_PARALLEL_DELIMITER_OPENING_MODE, VR::CS, mode),
-                    ds(TAG_PARALLEL_DELIMITER_BOUNDARIES, boundaries),
+                    fd(TAG_PARALLEL_DELIMITER_BOUNDARIES, boundaries),
                 ])],
             ),
         ])
     }
 
-    fn enh_mlc(index: i32, label: &str, boundaries: &[&str], proximal: &str) -> InMemDicomObject {
+    fn enh_mlc(index: i32, label: &str, boundaries: &[f64], proximal: f64) -> InMemDicomObject {
         enh_mlc_mode(index, label, boundaries, proximal, "VARIABLE")
     }
 
     /// One enhanced jaw device definition; the orientation angle places it on an
     /// axis, replacing the MLCX/MLCY enumeration.
-    fn enh_jaw(index: i32, label: &str, angle: &str) -> InMemDicomObject {
+    fn enh_jaw(index: i32, label: &str, angle: f64) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
             DataElement::new(
                 TAG_DEVICE_INDEX,
@@ -1762,19 +1876,19 @@ mod tests {
             ),
             DataElement::new(TAG_DEVICE_LABEL, VR::LO, label),
             code_seq(TAG_DEVICE_TYPE_CODE_SEQ, CODE_JAW_PAIR, "Jaw Pair"),
-            ds(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &[angle]),
+            fd(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &[angle]),
         ])
     }
 
     /// One `EnhancedRTBeamLimitingOpeningSequence` item.
-    fn enh_open(index: i32, positions: &[&str]) -> InMemDicomObject {
+    fn enh_open(index: i32, positions: &[f64]) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
             DataElement::new(
                 TAG_REFERENCED_DEVICE_INDEX,
                 VR::US,
                 dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
             ),
-            ds(TAG_PARALLEL_DELIMITER_POSITIONS, positions),
+            fd(TAG_PARALLEL_DELIMITER_POSITIONS, positions),
         ])
     }
 
@@ -1797,13 +1911,13 @@ mod tests {
             seq(
                 TAG_ENHANCED_BLD_SEQ,
                 vec![
-                    enh_jaw(1, "X Jaws", "0"),
-                    enh_jaw(2, "Y Jaws", "90"),
+                    enh_jaw(1, "X Jaws", 0.0),
+                    enh_jaw(2, "Y Jaws", 90.0),
                     // MLCX1 is declared first, but MLCX2 is the *proximal*
                     // device: the suffix runs opposite to the physical order on
                     // the reference machine, so the distance has to win.
-                    enh_mlc(3, "MLCX1", &["-10", "0", "10"], "399"),
-                    enh_mlc(4, "MLCX2", &["-5", "5", "15"], "309"),
+                    enh_mlc(3, "MLCX1", &[-10.0, 0.0, 10.0], 399.0),
+                    enh_mlc(4, "MLCX2", &[-5.0, 5.0, 15.0], 309.0),
                 ],
             ),
             seq(
@@ -1813,14 +1927,14 @@ mod tests {
                         0,
                         "0",
                         vec![
-                            enh_open(1, &["-40", "40"]),
-                            enh_open(2, &["-20", "20"]),
-                            enh_open(3, &BANK1),
-                            enh_open(4, &BANK2),
+                            enh_open(1, &[-40.0, 40.0]),
+                            enh_open(2, &[-20.0, 20.0]),
+                            enh_open(3, &BANK1_FD),
+                            enh_open(4, &BANK2_FD),
                         ],
                     ),
                     // Only the moving devices are restated; the jaws carry forward.
-                    enhanced_cp(1, "1", vec![enh_open(3, &BANK1), enh_open(4, &BANK2)]),
+                    enhanced_cp(1, "1", vec![enh_open(3, &BANK1_FD), enh_open(4, &BANK2_FD)]),
                 ],
             ),
         ])
@@ -1887,8 +2001,8 @@ mod tests {
             seq(
                 TAG_ENHANCED_BLD_SEQ,
                 vec![
-                    enh_mlc(3, "MLCX1", &["-10", "0", "10"], "399"),
-                    enh_mlc(4, "MLCX2", &["-5", "5", "15"], "309"),
+                    enh_mlc(3, "MLCX1", &[-10.0, 0.0, 10.0], 399.0),
+                    enh_mlc(4, "MLCX2", &[-5.0, 5.0, 15.0], 309.0),
                 ],
             ),
             seq(
@@ -1897,10 +2011,10 @@ mod tests {
                     0,
                     "0",
                     vec![
-                        enh_open(3, &BANK1),
-                        enh_open(4, &BANK2),
+                        enh_open(3, &BANK1_FD),
+                        enh_open(4, &BANK2_FD),
                         // A reference to a device the definition never declared.
-                        enh_open(99, &["0", "0", "0", "0"]),
+                        enh_open(99, &[0.0, 0.0, 0.0, 0.0]),
                     ],
                 )],
             ),
@@ -1943,8 +2057,8 @@ mod tests {
             seq(
                 TAG_ENHANCED_BLD_SEQ,
                 vec![
-                    enh_mlc(3, "MLCX1", &["-10", "0", "10"], "399"),
-                    enh_mlc_mode(4, "MLCX2", &["-5", "5", "15"], "309", "FIXED"),
+                    enh_mlc(3, "MLCX1", &[-10.0, 0.0, 10.0], 399.0),
+                    enh_mlc_mode(4, "MLCX2", &[-5.0, 5.0, 15.0], 309.0, "FIXED"),
                 ],
             ),
             seq(
@@ -1952,7 +2066,7 @@ mod tests {
                 vec![enhanced_cp(
                     0,
                     "0",
-                    vec![enh_open(3, &BANK1), enh_open(4, &BANK2)],
+                    vec![enh_open(3, &BANK1_FD), enh_open(4, &BANK2_FD)],
                 )],
             ),
         ]);

@@ -52,6 +52,22 @@ Deviations from the plan as written, all deliberate:
   hand-written two-layer table. It collapses to the table for n = 2 and to
   `f + τ(1−f)` for n = 1, both asserted in tests, and needs no special case when
   a strip is reached by only one layer.
+- **§3 VRs.** The second-generation RT attributes are **binary**, not strings:
+  `ParallelRTBeamDelimiterBoundaries (300A,0649)` and
+  `ParallelRTBeamDelimiterPositions (300A,064A)` are `FD`, where the classic
+  `LeafPositionBoundaries` / `LeafJawPositions` are `DS`. The shared
+  `item_float_values` helper read string VRs only, so every enhanced device came
+  back with no boundaries and no positions, the layer list came out empty, and
+  the beam fell through to the classic route — which the reference file has no
+  `BeamLimitingDeviceSequence` for. The result was "This beam has no MLC" on a
+  file that plainly has one. Fixed 2026-08-07; the helper now falls back to
+  `to_multi_float32` for binary VRs.
+
+  The unit tests did not catch it because the fixtures encoded the enhanced
+  attributes as `DS`, so they exercised a path the real file never takes. They
+  now build them as `FD`, and all four enhanced tests fail without the fix.
+  §9's opt-in `MLC_DUAL_TEST_FILE` test — which would have caught it from the
+  start — is implemented as `a_real_dual_layer_plan_reads_as_layered`.
 - **§6.3 `Strip`.** No `SmallVec` dependency: `MlcStrip::pair` is a `Vec` built
   once per beam, and the per-strip tip array in the inner loop is a fixed
   `[Tips; MAX_LAYERS]` on the stack.
@@ -659,6 +675,11 @@ Beyond the parsing fixtures, in `fluence.rs`'s existing style:
    from the files themselves — the suite stays machine-independent, and any test
    that wants the real objects is opt-in behind an env var
    (`MLC_DUAL_TEST_FILE`), no-op when unset, per the repo rule.
+
+   **Build the fixtures in the VRs the standard assigns**, not whichever is
+   convenient: writing the enhanced attributes as `DS` when they are `FD` made
+   every enhanced test green against a reader that could not open the real file
+   at all. A synthetic fixture only tests what it faithfully imitates.
 
 ## 10. Manual GUI checklist
 
