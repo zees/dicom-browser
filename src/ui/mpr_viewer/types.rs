@@ -87,10 +87,6 @@ pub(super) struct BevState {
     pub(super) dirty: bool,
     pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
     pub(super) mlc_view_zoom: f32,
-    /// Whether the MLC pane draws each layer of a stacked MLC, on top of the
-    /// effective aperture it always draws. Off by default: clutter is the
-    /// constraint in this pane, whose job is the aperture against the anatomy.
-    pub(super) mlc_show_layers: bool,
     /// Oblique CT slice at the beam isocenter plane (background for MLC view).
     pub(super) beam_plane_tex: Option<TextureHandle>,
     pub(super) beam_plane_pending: Option<mpsc::Receiver<BevRenderMsg>>,
@@ -118,7 +114,6 @@ impl BevState {
             dirty: true,
             pending: None,
             mlc_view_zoom: 1.0,
-            mlc_show_layers: false,
             beam_plane_tex: None,
             beam_plane_pending: None,
             beam_plane_dirty: true,
@@ -146,7 +141,6 @@ impl BevState {
         self.dirty = true;
         self.pending = None;
         self.mlc_view_zoom = 1.0;
-        self.mlc_show_layers = false;
         self.beam_plane_tex = None;
         self.beam_plane_pending = None;
         self.beam_plane_dirty = true;

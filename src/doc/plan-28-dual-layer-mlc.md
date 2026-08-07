@@ -13,15 +13,30 @@ right now:
   removed: over the hard leaf outlines of the precision view it read as a second
   set of boxes rather than as an aperture. The layers and the fluence layer stay;
   the intersection is legible from the fluence map, which is the drawing that was
-  already meant to carry it. `MlcDraw::show_effective` and `merged_openings` are
-  kept — the MPR pane still uses them and re-enabling here is one line.
-- **MPR MLC pane.** Currently defaults to the intersection alone (§7.4), which
-  changes that pane's look substantially versus a single-layer beam. Not yet
-  judged good; the presentation is still to be decided.
+  already meant to carry it.
+- **MPR MLC pane.** First tried as §7.4 specified — intersection alone by
+  default, per-layer leaves on a toggle — and it changed that pane's look far too
+  much versus a single-layer beam. Replaced (2026-08-07) by the opposite
+  approach: **both layers, one colour, drawn straight on top of each other**, so
+  a stacked MLC reads as a conventional one whose leaves happen to overlap. No
+  second hue, no dashed stroke, no inset, no outline, and no toggle. This is
+  `MlcDraw::uniform_layer_color`.
 
-So §7.2's "effective aperture" bullet and §7.4 are the parts of this plan still
-in flux. The physics underneath them is not: the aperture *is* the intersection,
-the fluence map computes it that way, and the BEV pane draws it that way.
+  What it gives up is telling the layers apart at a glance; the hover tooltip
+  still names the layer of any leaf asked about, and the overlay line carries
+  `X1+X2 · 2 stacked MLC layers` so the drawing is never read as a single-layer
+  beam. Where the two layers' tips differ the overlap steps visibly, which is the
+  aperture edge that matters.
+
+`merged_openings` — the merged intersection rectangles both views used to draw —
+is gone with them. The decomposition it was built from is not: `strips` and
+`opening` on `RtMlcDefinition` are what the fluence integration and the BEV pane
+use, so redrawing an outline in either MLC view is a small function away.
+
+So §7.2's "effective aperture" bullet is the one part of this plan deliberately
+not implemented. The physics underneath it is untouched: the aperture *is* the
+intersection, the fluence map computes it that way, and the BEV pane draws it
+that way.
 
 Deviations from the plan as written, all deliberate:
 
@@ -541,6 +556,14 @@ It grows a layer loop and a per-layer style:
   `"X2 leaf 14 bank B: 23.4 mm  (y −5.0 … 5.0)"`. The extent is what makes the
   stagger legible on hover.
 
+  **One line per hovered layer** (fixed 2026-08-07). The layers overlap: a point
+  behind layer 1's bank A is usually behind layer 2's as well, and *both* leaves
+  light up. Reporting only the first match meant the tooltip kept naming layer 1
+  while a layer 2 leaf sat highlighted beside it. Within a layer the old
+  precedence stands (first leaf found, bank A before bank B); across layers every
+  highlighted leaf now reports, which also puts the two banks' positions at one
+  point side by side — the comparison of §1's worked example.
+
 `visible_leaves` becomes per-layer, matching `moving_leaves_per_layer`.
 
 ### 7.3 Standalone viewer (`src/ui/mlc_view.rs`)
@@ -554,16 +577,32 @@ It grows a layer loop and a per-layer style:
   attributes it was read from, and — for the vendor form — that `MLCX1`/`MLCX2`
   extend an Enumerated Value. This is the kind of thing the app's users open the
   app for.
-- **Leaf table.** The layers are staggered and may differ in pair count, so a
-  side-by-side five-column table would imply a row correspondence that does not
-  exist. Instead: a two-tab strip (`X1` / `X2`) above the existing three-column
-  table, plus a fourth column giving each leaf's boundary extent, so switching
-  tabs shows the half-leaf offset directly. Single-layer plans draw no tab strip.
+- **Leaf table.** *(Revised 2026-08-07 — the tab strip and the boundary-extent
+  column were built, then replaced.)* What a physicist reads this table for is
+  the leaf positions themselves, of both layers, at once: a tab strip hid half
+  of them behind a click, and a boundary-extent column answered a question
+  nobody was asking.
+
+  The objection the tab strip existed to avoid is real, though — leaf *n* of one
+  layer is not leaf *n* of the other, and the pair counts differ (28 against 29).
+  So: **one column pair per layer, with the rows ordered by where each leaf
+  actually sits on the boundary axis** rather than by leaf number. The two
+  layers then interleave, each advancing every second row, and only its own
+  layer's cells are filled on any row. That is two tables sharing one axis, half
+  a row apart — which is precisely the half-leaf stagger, made visible by the
+  layout instead of asserted by a column of numbers. Leaf numbers stay per
+  layer, coloured to match the column headers. Single-layer plans are unchanged:
+  nothing to interleave, so the plain three-column table remains.
 - **Legend** in the canvas corner: colour swatch, label, and distal distance when
   known — otherwise "layer 1/2" is an unexplained number.
 - `max_leaf_travel` and the view framing take the max over all layers.
 
 ### 7.4 MPR MLC pane (`info_pane/mlc_pane.rs`)
+
+> **Superseded 2026-08-07** — see the note at the top of this plan. What follows
+> was the proposal; it was built, looked wrong, and was replaced by drawing both
+> layers in one colour on top of each other with no toggle. The last paragraph's
+> reasoning survives: the overlay line does gain a sibling naming the layers.
 
 Clutter is the constraint here — the pane's job is the aperture against the
 anatomy, and it already hides static leaves for that reason. Default to
@@ -641,10 +680,14 @@ Per the repo protocol, GUI changes are verified by the user.
    the canvas corner dims the hidden entries.
 6. The legend shows a distance next to each layer for the **enhanced** plan
    (309 / 399 mm) and no distance for the **vendor** one.
-7. Hovering a leaf names its layer, bank and boundary extent, e.g.
-   `X2 leaf 14 bank B: 23.4 mm  (y −5.0 … 5.0)`.
-8. The leaf table shows an `X1` / `X2` tab strip; switching tabs changes the
-   `y span` column by half a leaf, and the pair counts may differ.
+7. Hovering where both layers cover the point gives **two** tooltip lines, one
+   per layer, each naming the layer that owns the highlighted leaf:
+   `X1 leaf 13 bank B: 33.0 mm  (y −10.0 … 0.0)` above
+   `X2 leaf 14 bank B: 3.8 mm  (y −15.0 … −5.0)`. Hovering where only one layer
+   reaches gives one line, and it is that layer's.
+8. The leaf table shows a column pair per layer (`X1 A / X1 B / X2 A / X2 B`),
+   with the two pairs filling alternate rows — half a row apart, which is the
+   half-leaf stagger. Leaf numbers restart per layer and are coloured to match.
 9. Fluence on: the map's open region is the intersection — narrower than either
    layer's own opening wherever the two disagree. Fluence Options… gains an
    *MLC layers* group — `Combined (as delivered)` by default,
@@ -653,21 +696,21 @@ Per the repo protocol, GUI changes are verified by the user.
 10. Stepping control points with the scroll wheel keeps both layers and the leaf
     table in step.
 
-**MPR viewer**, MLC pane, same plan — presentation still under discussion, so
-these are observations rather than pass/fail:
+**MPR viewer**, MLC pane, same plan:
 
-11. The pane draws only the effective aperture by default, and the overlay line
-    reads `… | X1+X2 · effective aperture`.
-12. `Show both MLC layers` in the pane controls adds the per-layer leaves and
-    flips the overlay to `both layers + effective`.
+11. The pane looks like the single-layer pane it always was: one green, gradient
+    leaf bodies, no second hue and no outline. The two layers' leaves sit on top
+    of each other, stepping where their tips differ.
+12. The overlay line reads `… | X1+X2 · 2 stacked MLC layers`, and hovering a
+    leaf names which layer it belongs to.
 13. The BEV pane's open rectangles are the intersection — narrower than either
     layer alone wherever the two disagree.
 
 **On any single-layer plan** (regression):
 
-14. The viewer looks exactly as it did before: no legend, no tab strip, no
-    second colour, no layer toggles — only the new `MLC  X (enumerated)`
-    indicator and the leaf table's extra span column.
+14. The viewer looks exactly as it did before: no legend, no second colour, no
+    layer toggles, and the leaf table is the same three columns — only the new
+    `MLC  X (enumerated)` indicator is added.
 15. The fluence map, its peak and its equivalent area are unchanged.
 
 ## 11. Decisions and remaining questions

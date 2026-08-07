@@ -60,10 +60,6 @@ pub struct MlcView {
     /// precision view it read as a second set of boxes rather than as the
     /// aperture. The intersection is still what the fluence layer shows.
     layer_shown: Vec<bool>,
-    /// Which layer the leaf table lists. The layers are staggered and may differ
-    /// in pair count, so a side-by-side table would imply a row correspondence
-    /// that does not exist; a tab strip shows the offset directly instead.
-    leaf_table_layer: usize,
 }
 
 impl Default for MlcView {
@@ -81,7 +77,6 @@ impl Default for MlcView {
             meterset: None,
             pending_beam_number: None,
             layer_shown: Vec::new(),
-            leaf_table_layer: 0,
         }
     }
 }
@@ -143,14 +138,12 @@ impl MlcView {
         }
         self.selected_beam = index;
         self.selected_cp = 0;
-        self.leaf_table_layer = 0;
     }
 
-    /// Grows [`Self::layer_shown`] to the selected beam's layer count and keeps
-    /// the leaf table's tab in range. Called once per frame before anything
-    /// reads either, so switching to a beam with more layers cannot leave the
-    /// vector short — the layer index is identity, so it is only ever extended,
-    /// never reordered.
+    /// Grows [`Self::layer_shown`] to the selected beam's layer count. Called
+    /// once per frame before anything reads it, so switching to a beam with more
+    /// layers cannot leave the vector short — the layer index is identity, so it
+    /// is only ever extended, never reordered.
     fn sync_layers(&mut self) {
         let n = self
             .plan
@@ -160,9 +153,6 @@ impl MlcView {
             .map_or(0, |m| m.layers.len());
         if self.layer_shown.len() < n {
             self.layer_shown.resize(n, true);
-        }
-        if self.leaf_table_layer >= n {
-            self.leaf_table_layer = 0;
         }
     }
 
@@ -726,7 +716,35 @@ fn draw_side_column(ui: &mut Ui, state: &mut MlcView) {
     ui.allocate_rect(rest, Sense::hover());
 }
 
-fn draw_leaf_table(ui: &mut Ui, state: &mut MlcView) {
+/// One row of the leaf table: one real leaf pair of one layer, at its own place
+/// on the boundary axis.
+struct LeafRow {
+    layer: usize,
+    /// 1-based leaf number *within its layer*, as the plan numbers it.
+    number: usize,
+    bank_a: f32,
+    bank_b: f32,
+    changed_a: bool,
+    changed_b: bool,
+    /// Centre of the leaf on the boundary axis, in BLD mm — what the rows are
+    /// ordered by, so the two layers interleave the way they physically do.
+    center_mm: f32,
+}
+
+/// Leaf positions of the selected control point.
+///
+/// For a stacked MLC the layers get a column pair each, and the rows are ordered
+/// by where each leaf actually sits on the boundary axis rather than by leaf
+/// number. Leaf *n* of one layer is not leaf *n* of the other — the stacks are
+/// staggered by half a leaf and may differ in pair count (28 against 29 on the
+/// reference machine) — so numbering them side by side on one row would assert a
+/// correspondence that does not exist.
+///
+/// Ordering by position instead makes the two column pairs alternate, each layer
+/// advancing every second row: two tables sharing one axis, half a row apart,
+/// which is exactly the offset the geometry has. A single-layer beam has nothing
+/// to interleave and renders as the plain three-column table it always was.
+fn draw_leaf_table(ui: &mut Ui, state: &MlcView) {
     let Some(beam) = state
         .plan
         .as_ref()
@@ -734,13 +752,15 @@ fn draw_leaf_table(ui: &mut Ui, state: &mut MlcView) {
     else {
         return;
     };
+
+    ui.label(
+        RichText::new("Leaf positions (mm)")
+            .small()
+            .color(TEXT_SECONDARY),
+    );
+    ui.add_space(2.0);
+
     let Some(def) = beam.mlc.as_ref() else {
-        ui.label(
-            RichText::new("Leaf positions (mm)")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(2.0);
         ui.label(
             RichText::new("This beam has no MLC.")
                 .small()
@@ -749,129 +769,135 @@ fn draw_leaf_table(ui: &mut Ui, state: &mut MlcView) {
         );
         return;
     };
-    let cp_count = beam.control_points.len();
-    let cp_idx = state.selected_cp.min(cp_count.saturating_sub(1));
+    let cp_idx = state
+        .selected_cp
+        .min(beam.control_points.len().saturating_sub(1));
     let cp = &beam.control_points[cp_idx];
-    let layer_idx = state
-        .leaf_table_layer
-        .min(def.layers.len().saturating_sub(1));
-    let layer = &def.layers[layer_idx];
-    let positions = cp.mlc_positions(layer_idx);
-    // Leaf positions of the previous control point, used to highlight the leaves
-    // that moved when stepping to the current one. `None` for the first CP.
-    let prev_positions = cp_idx
+    // The previous control point, so leaves that moved on the way to this one
+    // can be highlighted. `None` for the first control point.
+    let prev = cp_idx
         .checked_sub(1)
-        .and_then(|i| beam.control_points.get(i))
-        .and_then(|c| c.mlc_positions(layer_idx));
+        .and_then(|i| beam.control_points.get(i));
 
-    ui.label(
-        RichText::new("Leaf positions (mm)")
-            .small()
-            .color(TEXT_SECONDARY),
-    );
-
-    // Tab strip, only for a layered beam: the layers are staggered and may
-    // differ in pair count, so switching tabs is what makes the half-leaf offset
-    // visible in the boundary column. A single-layer plan draws none.
-    let mut pick_layer: Option<usize> = None;
-    if def.is_layered() {
-        ui.horizontal(|ui| {
-            for (l, lay) in def.layers.iter().enumerate() {
-                let text = RichText::new(&lay.label).small().color(if l == layer_idx {
-                    layer_color(l)
-                } else {
-                    TEXT_SECONDARY
-                });
-                if ui.selectable_label(l == layer_idx, text).clicked() {
-                    pick_layer = Some(l);
-                }
-            }
-        });
-    }
-    ui.add_space(2.0);
-
-    if let Some(p) = positions.filter(|p| p.len() >= 2) {
-        let pairs = (p.len() / 2).min(layer.leaf_boundaries_mm.len().saturating_sub(1));
-        egui::ScrollArea::vertical()
-            .id_salt("mlc_leaf_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                TableBuilder::new(ui)
-                    .id_salt("mlc_leaf_table")
-                    .striped(true)
-                    .vscroll(false)
-                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(34.0).at_least(26.0))
-                    .column(Column::remainder().at_least(42.0))
-                    .column(Column::remainder().at_least(42.0))
-                    .column(Column::remainder().at_least(56.0))
-                    .header(20.0, |mut h| {
-                        h.col(|ui| {
-                            ui.strong("Leaf");
-                        });
-                        h.col(|ui| {
-                            ui.strong("Bank A");
-                        });
-                        h.col(|ui| {
-                            ui.strong("Bank B");
-                        });
-                        h.col(|ui| {
-                            // The extent the leaf spans on the boundary axis —
-                            // what makes the stagger between two layers legible.
-                            ui.strong(if layer.travel_is_y() {
-                                "x span"
-                            } else {
-                                "y span"
-                            });
-                        });
-                    })
-                    .body(|mut body| {
-                        let half = p.len() / 2;
-                        for i in 0..pairs {
-                            let a = p[i];
-                            let b = p[i + half];
-                            let changed_a = leaf_changed(prev_positions, i, a);
-                            let changed_b = leaf_changed(prev_positions, i + half, b);
-                            let (e0, e1) = (
-                                layer.leaf_boundaries_mm[i].min(layer.leaf_boundaries_mm[i + 1]),
-                                layer.leaf_boundaries_mm[i].max(layer.leaf_boundaries_mm[i + 1]),
-                            );
-                            body.row(18.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new((i + 1).to_string()).small().monospace(),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    leaf_value_cell(ui, a, changed_a);
-                                });
-                                row.col(|ui| {
-                                    leaf_value_cell(ui, b, changed_b);
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{e0:.1} … {e1:.1}"))
-                                            .small()
-                                            .monospace()
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                });
-                            });
-                        }
-                    });
+    let mut rows: Vec<LeafRow> = Vec::new();
+    for (l, layer) in def.layers.iter().enumerate() {
+        let Some(p) = cp.mlc_positions(l).filter(|p| p.len() >= 2) else {
+            continue;
+        };
+        let prev_p = prev.and_then(|c| c.mlc_positions(l));
+        // Bank B starts at half the vector, which is not the addressable pair
+        // count when the boundary list is shorter than the positions.
+        let half = p.len() / 2;
+        let pairs = half.min(layer.leaf_boundaries_mm.len().saturating_sub(1));
+        for k in 0..pairs {
+            let (e0, e1) = (layer.leaf_boundaries_mm[k], layer.leaf_boundaries_mm[k + 1]);
+            rows.push(LeafRow {
+                layer: l,
+                number: k + 1,
+                bank_a: p[k],
+                bank_b: p[k + half],
+                changed_a: leaf_changed(prev_p, k, p[k]),
+                changed_b: leaf_changed(prev_p, k + half, p[k + half]),
+                center_mm: (e0 + e1) * 0.5,
             });
-    } else {
+        }
+    }
+
+    if rows.is_empty() {
         ui.label(
             RichText::new("No MLC leaf data for this control point.")
                 .small()
                 .italics()
                 .color(TEXT_SECONDARY),
         );
+        return;
     }
+    // A stable sort keeps the declared layer order wherever two leaves share a
+    // centre — a stack that happens not to be staggered then reads as pairs of
+    // adjacent rows rather than shuffling between control points.
+    rows.sort_by(|a, b| {
+        a.center_mm
+            .partial_cmp(&b.center_mm)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
-    if let Some(l) = pick_layer {
-        state.leaf_table_layer = l;
-    }
+    let layered = def.is_layered();
+    egui::ScrollArea::vertical()
+        .id_salt("mlc_leaf_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut table = TableBuilder::new(ui)
+                .id_salt("mlc_leaf_table")
+                .striped(true)
+                .vscroll(false)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(if layered { 30.0 } else { 40.0 }).at_least(24.0));
+            for _ in 0..def.layers.len() {
+                let w = if layered { 38.0 } else { 45.0 };
+                table = table
+                    .column(Column::remainder().at_least(w))
+                    .column(Column::remainder().at_least(w));
+            }
+
+            table
+                .header(20.0, |mut h| {
+                    h.col(|ui| {
+                        ui.strong("Leaf");
+                    });
+                    for (l, layer) in def.layers.iter().enumerate() {
+                        // Headed by layer so the column pairs are attributable
+                        // without counting across, and coloured to match the leaf
+                        // number, since a row only ever fills one pair. A
+                        // single-layer beam keeps the plain header it always had.
+                        let head = |ui: &mut Ui, text: String| {
+                            let mut t = RichText::new(text).strong();
+                            if layered {
+                                t = t.color(layer_color(l));
+                            }
+                            ui.label(t);
+                        };
+                        let (a, b) = if layered {
+                            (format!("{} A", layer.label), format!("{} B", layer.label))
+                        } else {
+                            ("Bank A".to_owned(), "Bank B".to_owned())
+                        };
+                        h.col(|ui| head(ui, a));
+                        h.col(|ui| head(ui, b));
+                    }
+                })
+                .body(|mut body| {
+                    for row_data in &rows {
+                        body.row(18.0, |mut row| {
+                            row.col(|ui| {
+                                let mut t = RichText::new(row_data.number.to_string())
+                                    .small()
+                                    .monospace();
+                                if layered {
+                                    t = t.color(layer_color(row_data.layer));
+                                }
+                                ui.label(t);
+                            });
+                            for l in 0..def.layers.len() {
+                                // Every other cell pair is blank: the other
+                                // layer has no leaf at this position, and
+                                // filling it with its nearest one is the false
+                                // correspondence this layout exists to avoid.
+                                if l != row_data.layer {
+                                    row.col(|_| {});
+                                    row.col(|_| {});
+                                    continue;
+                                }
+                                row.col(|ui| {
+                                    leaf_value_cell(ui, row_data.bank_a, row_data.changed_a);
+                                });
+                                row.col(|ui| {
+                                    leaf_value_cell(ui, row_data.bank_b, row_data.changed_b);
+                                });
+                            }
+                        });
+                    }
+                });
+        });
 }
 
 /// Jaw positions (X / Y) of the selected control point.
@@ -1049,9 +1075,9 @@ fn draw_mlc_canvas(ui: &mut Ui, state: &mut MlcView) {
         // one parked for the whole beam, so it agrees with the leaf table beside it.
         visible_leaves: &[],
         layer_shown: &state.layer_shown,
-        // See `MlcView::layer_shown`: the precision view leaves the effective
-        // aperture to the fluence layer.
-        show_effective: false,
+        // Each layer in its own colour: this is the view that has to say which
+        // bank did what, and it has no anatomy behind it to keep clear.
+        uniform_layer_color: false,
     };
     let legend: Vec<(Color32, String, bool)> = beam
         .mlc
@@ -1276,11 +1302,6 @@ const LAYER_PALETTES: [LayerPalette; 2] = [
     },
 ];
 
-/// Outline of the effective aperture — the intersection of the layers'
-/// openings, which is what is actually irradiated. Deliberately a bright neutral
-/// so it belongs to neither layer.
-const EFFECTIVE_COLOR: Color32 = Color32::from_rgb(245, 245, 240);
-
 /// Colour swatch of layer `l`, for the legend and the layer toggles.
 pub(super) fn layer_color(l: usize) -> Color32 {
     LAYER_PALETTES[l % LAYER_PALETTES.len()].stroke
@@ -1298,13 +1319,25 @@ pub(crate) struct MlcDraw<'a> {
     pub visible_leaves: &'a [Option<Vec<bool>>],
     /// Per-layer draw toggle. An empty slice shows every layer.
     pub layer_shown: &'a [bool],
-    /// Draw the effective aperture — the intersection of the layers' openings.
-    pub show_effective: bool,
+    /// Draw every layer in the first one's colour, with no per-layer stroke and
+    /// no inset — a stacked MLC then looks like a conventional one whose leaves
+    /// happen to overlap, rather than like two machines.
+    ///
+    /// What it costs: the layers are no longer told apart at a glance, so the
+    /// hover tooltip (which always names the layer) becomes the only way to say
+    /// which bank a leaf belongs to. Wanted where the drawing sits over anatomy
+    /// and clutter is the constraint; not wanted in the precision view.
+    pub uniform_layer_color: bool,
 }
 
 impl MlcDraw<'_> {
     fn shows_layer(&self, l: usize) -> bool {
         self.layer_shown.get(l).copied().unwrap_or(true)
+    }
+
+    fn palette(&self, l: usize) -> &'static LayerPalette {
+        let i = if self.uniform_layer_color { 0 } else { l };
+        &LAYER_PALETTES[i % LAYER_PALETTES.len()]
     }
 
     /// True when the leaf at index `i` of layer `l` is to be drawn.
@@ -1390,15 +1423,27 @@ pub(crate) fn paint_mlc_aperture(
     // layers are stacked in series along the beam, so what they jointly let
     // through — the intersection drawn last — is the thing a physicist actually
     // reads off the picture; the individual layers say which leaf did what.
-    let mut hovered_tooltip: Option<(Pos2, String)> = None;
+    // One tooltip line per layer that has a leaf under the cursor. The layers
+    // overlap — a point behind layer 1's bank A is usually behind layer 2's as
+    // well, and both light up — so reporting only the first would keep naming
+    // layer 1 while a layer 2 leaf sat highlighted next to it. Every highlighted
+    // leaf reports, and reading both banks at one point against each other is
+    // the comparison a stacked MLC is inspected with anyway.
+    let mut hover_lines: Vec<String> = Vec::new();
 
     if let Some(def) = mlc.def {
         let pairs_per_layer = def.pair_counts(mlc.positions);
         let is_mlcy = def.primary().is_some_and(|l| l.travel_is_y());
         let layered = def.is_layered();
         // Half a stroke width in BLD mm: the distal layer's outline is inset by
-        // it so that coincident leaf edges stay two visible lines, not one.
-        let inset = if layered { 0.75 / scale.max(1e-6) } else { 0.0 };
+        // it so that coincident leaf edges stay two visible lines, not one. Not
+        // wanted when the layers are drawn as one — there the two leaf bodies
+        // are meant to coincide exactly.
+        let inset = if layered && !mlc.uniform_layer_color {
+            0.75 / scale.max(1e-6)
+        } else {
+            0.0
+        };
 
         for (l, layer) in def.layers.iter().enumerate() {
             if !mlc.shows_layer(l) {
@@ -1412,7 +1457,7 @@ pub(crate) fn paint_mlc_aperture(
                 continue;
             }
             let bank_b_off = positions.len() / 2;
-            let pal = &LAYER_PALETTES[l % LAYER_PALETTES.len()];
+            let pal = mlc.palette(l);
             let li = if l == 0 { 0.0 } else { inset };
 
             // Gradient leaf bodies are drawn only as far back as the widest
@@ -1423,6 +1468,10 @@ pub(crate) fn paint_mlc_aperture(
                 .fold(0.0_f32, f32::max)
                 .max(0.0);
             let grad_len = (max_opening * 0.5).clamp(15.0, 80.0);
+            // At most one line per layer: within a layer, the first leaf found
+            // under the cursor wins, bank A before bank B — the precedence this
+            // view has always used, now applied per layer instead of once.
+            let mut layer_line: Option<String> = None;
 
             for k in 0..pairs {
                 let b_idx = k + bank_b_off;
@@ -1526,42 +1575,29 @@ pub(crate) fn paint_mlc_aperture(
                         }
                     }
 
-                    if hovered
-                        && hovered_tooltip.is_none()
-                        && let Some(pos) = hover_pos
-                    {
+                    if hovered && layer_line.is_none() {
                         let axis = if is_mlcy { 'x' } else { 'y' };
                         let prefix = if layered {
                             format!("{} leaf", layer.label)
                         } else {
                             "Leaf".to_owned()
                         };
-                        hovered_tooltip = Some((
-                            pos,
-                            format!(
-                                "{prefix} {} bank {}: {tip:.1} mm  ({axis} {b0:.1} … {b1:.1})",
-                                k + 1,
-                                bank.name(),
-                            ),
+                        layer_line = Some(format!(
+                            "{prefix} {} bank {}: {tip:.1} mm  ({axis} {e0:.1} … {e1:.1})",
+                            k + 1,
+                            bank.name(),
                         ));
                     }
                 }
             }
+
+            hover_lines.extend(layer_line);
         }
 
-        // ── Effective aperture ───────────────────────────────────────────────
-        // The intersection of the layers' openings, per boundary strip — built
-        // from the very decomposition the fluence integration works in, so the
-        // drawing and the map agree by construction rather than by coincidence.
-        // Worth showing even when the layers themselves are hidden.
-        if mlc.show_effective && layered {
-            let stroke = Stroke::new(1.5, EFFECTIVE_COLOR);
-            for (b0, b1, lo, hi) in merged_openings(def, &pairs_per_layer, mlc.positions) {
-                let quad = leaf_quad(is_mlcy, b0, b1, hi, lo);
-                let pts: Vec<Pos2> = quad.iter().map(|&(u, v)| to_screen_bld(u, v)).collect();
-                painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
-            }
-        }
+        // No effective-aperture outline is drawn here. It was tried and read as
+        // a second set of boxes over the leaves rather than as an aperture; the
+        // intersection is `RtMlcDefinition::opening` on the model, which the
+        // fluence layer and the BEV pane both draw from.
     }
 
     // ── Isocenter crosshair ───────────────────────────────────────────────────
@@ -1600,7 +1636,8 @@ pub(crate) fn paint_mlc_aperture(
         );
     }
 
-    hovered_tooltip
+    let pos = hover_pos?;
+    (!hover_lines.is_empty()).then(|| (pos, hover_lines.join("\n")))
 }
 
 // ── Leaf geometry helpers ────────────────────────────────────────────────────
@@ -1642,38 +1679,6 @@ fn leaf_quad(is_mlcy: bool, b0: f32, b1: f32, tip: f32, far: f32) -> [(f32, f32)
     } else {
         [(far, b0), (tip, b0), (tip, b1), (far, b1)]
     }
-}
-
-/// The effective aperture as `(b0, b1, lo, hi)` rectangles on the (boundary,
-/// travel) axes.
-///
-/// One entry per boundary strip whose layers jointly leave an opening, with
-/// consecutive strips of the same opening merged — otherwise the half-leaf
-/// stagger would draw a rung across the aperture wherever a boundary of either
-/// layer falls, and the outline would read as a ladder rather than a field.
-fn merged_openings(
-    def: &RtMlcDefinition,
-    pairs: &[usize],
-    positions: &[Option<Vec<f32>>],
-) -> Vec<(f32, f32, f32, f32)> {
-    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
-    for strip in def.strips(pairs) {
-        let Some((lo, hi)) = def.opening(&strip, positions) else {
-            continue;
-        };
-        let (b0, b1) = (strip.b0.min(strip.b1), strip.b0.max(strip.b1));
-        match out.last_mut() {
-            Some(prev)
-                if (prev.1 - b0).abs() < 1e-3
-                    && (prev.2 - lo).abs() < LEAF_MOVE_EPS_MM
-                    && (prev.3 - hi).abs() < LEAF_MOVE_EPS_MM =>
-            {
-                prev.1 = b1;
-            }
-            _ => out.push((b0, b1, lo, hi)),
-        }
-    }
-    out
 }
 
 /// Layer legend in the canvas corner: a swatch, the layer's label, and the

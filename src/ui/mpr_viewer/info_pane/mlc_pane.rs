@@ -54,24 +54,6 @@ pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
                 }
             }
         });
-
-    // Only offered for a stacked MLC: on a conventional one there is a single
-    // layer and the toggle would say nothing.
-    if viewer
-        .active_beam()
-        .and_then(|b| b.mlc.as_ref())
-        .is_some_and(|d| d.is_layered())
-    {
-        ui.checkbox(
-            &mut viewer.bev_state.mlc_show_layers,
-            RichText::new("Show both MLC layers").small(),
-        )
-        .on_hover_text(
-            "Off, this pane draws only the effective aperture — the intersection \
-             of the two layers, which is what is actually irradiated. On, each \
-             layer's leaves are drawn as well, at the cost of hiding more anatomy.",
-        );
-    }
 }
 
 pub(super) fn render_mlc_view(
@@ -197,15 +179,13 @@ pub(super) fn render_mlc_view(
                 .unwrap_or(0)
         })
         .sum();
-    // Clutter is the constraint here — this pane's job is the aperture against
-    // the anatomy — so a layered beam defaults to the effective aperture alone,
-    // with the per-layer leaves available from the pane's controls.
-    let layered = mlc_def.as_ref().is_some_and(|d| d.is_layered());
-    let show_layers = !layered || viewer.bev_state.mlc_show_layers;
-    let layer_shown: Vec<bool> = mlc_def
-        .as_ref()
-        .map(|d| vec![show_layers; d.layers.len()])
-        .unwrap_or_default();
+    // Every layer, all in one colour, drawn straight on top of each other — a
+    // stacked MLC then reads as a conventional one whose leaves happen to
+    // overlap, which is what this pane wants: its job is the aperture against
+    // the anatomy, and a second hue plus a dashed outline turned that into a
+    // drawing of the collimator instead. The hover tooltip still names the layer
+    // when a leaf is asked about, and the overlay says how many layers there
+    // are, so a stacked drawing is never read as a single-layer beam.
 
     // Allocate the full available content rect.
     let rect = ui.available_rect_before_wrap();
@@ -284,8 +264,8 @@ pub(super) fn render_mlc_view(
             def: mlc_def.as_ref(),
             positions: &mlc_positions,
             visible_leaves: &moving_leaves,
-            layer_shown: &layer_shown,
-            show_effective: true,
+            layer_shown: &[],
+            uniform_layer_color: true,
         },
         cos_c,
         sin_c,
@@ -335,21 +315,17 @@ pub(super) fn render_mlc_view(
     );
     // The view is deliberately incomplete when leaves are dropped; say so, so a
     // missing leaf is never read as missing plan data.
-    if hidden_leaves > 0 && show_layers {
+    if hidden_leaves > 0 {
         let word = if hidden_leaves == 1 { "leaf" } else { "leaves" };
         overlay.push_str(&format!(" | {hidden_leaves} static {word} hidden"));
     }
-    // Same reason: a stacked MLC drawn as one outline must never be read as a
-    // single-layer beam.
+    // Same reason: the layers are drawn as one, so the picture alone does not
+    // say there are two of them.
     if let Some(def) = mlc_def.as_ref().filter(|d| d.is_layered()) {
         overlay.push_str(&format!(
-            " | {} · {}",
+            " | {} · {} stacked MLC layers",
             def.layer_summary(),
-            if show_layers {
-                "both layers + effective"
-            } else {
-                "effective aperture"
-            }
+            def.layers.len()
         ));
     }
     painter.text(
