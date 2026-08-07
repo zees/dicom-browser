@@ -2,7 +2,7 @@
 
 use super::BackendError;
 use super::DimseBackend;
-use super::assoc::{EstablishClass, base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::assoc::{EstablishClass, base_assoc_opts, establish_dimse_assoc_for, with_read_timeout};
 use super::attr::get_u16;
 use super::pdu::{build_cstore_rq, decode_implicit_le, split_command_data};
 use crate::backend::{StoreItem, StoreOutcome, StoreShardError};
@@ -13,6 +13,17 @@ use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info, warn};
 use std::time::Duration;
+
+/// Everything a shard's C-STOREs need from the accepted presentation context.
+struct NegotiatedPc {
+    id: u8,
+    /// The abstract syntax we proposed and the peer accepted; every instance's
+    /// Affected SOP Class UID must equal it.
+    abstract_syntax: String,
+    transfer_syntax: String,
+    /// Max PDV payload per P-DATA, derived from the acceptor's max PDU length.
+    chunk_size: usize,
+}
 
 impl DimseBackend {
     #[allow(dead_code)]
@@ -33,7 +44,7 @@ impl DimseBackend {
             self.config.address
         );
 
-        let mut assoc = establish_dimse_assoc(
+        let mut assoc = establish_dimse_assoc_for(
             with_read_timeout(
                 base_assoc_opts(&self.config)
                     .max_pdu_length(self.config.max_pdu_length)
@@ -43,6 +54,7 @@ impl DimseBackend {
             ),
             &self.config,
             "C-STORE",
+            Some(sop_class_uid.as_str()),
         )?;
 
         let pc = assoc
@@ -127,7 +139,7 @@ impl DimseBackend {
             self.config.address
         );
 
-        let mut assoc = establish_dimse_assoc(
+        let mut assoc = establish_dimse_assoc_for(
             with_read_timeout(
                 base_assoc_opts(&self.config)
                     .max_pdu_length(self.config.max_pdu_length)
@@ -137,6 +149,7 @@ impl DimseBackend {
             ),
             &self.config,
             "C-STORE",
+            Some(sop_class_uid.as_str()),
         )?;
 
         let pc = assoc
@@ -246,39 +259,61 @@ impl DimseBackend {
             return Ok(());
         };
 
-        // Propose the caller's transfer syntax (known up front for local
-        // files) or fall back to the first object's on-the-wire syntax
-        // (just-in-time backend retrieval).
-        let fallback_ts;
-        let ts_proposal: Vec<&str> = if proposed_ts.is_empty() {
-            fallback_ts = first
+        let (first_meta_sop_class, first_meta_ts) = {
+            let meta = first
                 .object
                 .as_ref()
                 .expect("first item holds an object")
-                .meta()
-                .transfer_syntax()
-                .trim()
-                .to_owned();
-            vec![fallback_ts.as_str()]
+                .meta();
+            (
+                meta.media_storage_sop_class_uid().trim().to_owned(),
+                meta.transfer_syntax().trim().to_owned(),
+            )
+        };
+
+        // The caller's SOP class comes from an index query for remote sources,
+        // which can disagree with the objects themselves (or be missing). The
+        // retrieved object's meta header is authoritative: it is what the
+        // C-STORE-RQ carries as Affected SOP Class UID, and proposing anything
+        // else is both non-conformant and a good way to have the whole
+        // association rejected.
+        let abstract_syntax = if first_meta_sop_class.is_empty() {
+            sop_class_uid
+        } else {
+            first_meta_sop_class.as_str()
+        };
+        if abstract_syntax != sop_class_uid {
+            warn!(
+                "C-STORE shard: proposing SOP class {abstract_syntax} from the object's meta \
+                 header instead of the queried {sop_class_uid}"
+            );
+        }
+
+        // Propose the caller's transfer syntax (known up front for local
+        // files) or fall back to the first object's on-the-wire syntax
+        // (just-in-time backend retrieval).
+        let ts_proposal: Vec<&str> = if proposed_ts.is_empty() {
+            vec![first_meta_ts.as_str()]
         } else {
             proposed_ts.iter().map(String::as_str).collect()
         };
 
         info!(
-            "C-STORE shard start: sop_class={sop_class_uid} proposed_ts={ts_proposal:?} addr={}",
+            "C-STORE shard start: sop_class={abstract_syntax} proposed_ts={ts_proposal:?} addr={}",
             self.config.address
         );
 
-        let mut assoc = establish_dimse_assoc(
+        let mut assoc = establish_dimse_assoc_for(
             with_read_timeout(
                 base_assoc_opts(&self.config)
                     .max_pdu_length(self.config.max_pdu_length)
                     .write_timeout(Duration::from_secs(self.config.connection_timeout_secs))
-                    .with_presentation_context(sop_class_uid, ts_proposal),
+                    .with_presentation_context(abstract_syntax, ts_proposal),
                 self.config.response_timeout_secs,
             ),
             &self.config,
             "C-STORE",
+            Some(abstract_syntax),
         )
         .map_err(|e| match e.class {
             EstablishClass::Transient => StoreShardError::Retryable(e.error.0),
@@ -294,22 +329,26 @@ impl DimseBackend {
                     "C-STORE: no accepted presentation context".to_owned(),
                 ))
             })?;
-        let accepted_ts_uid = pc.transfer_syntax.trim().to_owned();
+        let negotiated = NegotiatedPc {
+            id: pc.id,
+            abstract_syntax: abstract_syntax.to_owned(),
+            transfer_syntax: pc.transfer_syntax.trim().to_owned(),
+            // Chunk by the peer's negotiated max PDU length (minus PDV
+            // overhead), not our own config value — the two sides need not
+            // match.
+            chunk_size: (assoc.acceptor_max_pdu_length() as usize)
+                .saturating_sub(6)
+                .max(512),
+        };
         debug!(
-            "C-STORE shard association established: accepted_ts={accepted_ts_uid} pc_id={}",
-            pc.id
+            "C-STORE shard association established: accepted_ts={} pc_id={}",
+            negotiated.transfer_syntax, negotiated.id
         );
 
         // Association is up — report the retrieval failures gathered above.
         for o in prefetch_failures {
             on_result(o);
         }
-
-        // Chunk by the peer's negotiated max PDU length (minus PDV overhead),
-        // not our own config value — the two sides need not match.
-        let chunk_size = (assoc.acceptor_max_pdu_length() as usize)
-            .saturating_sub(6)
-            .max(512);
 
         let mut msg_id: u16 = 1;
         let mut pending = Some(first);
@@ -334,9 +373,7 @@ impl DimseBackend {
             };
             match send_cstore_on_assoc(
                 &mut assoc,
-                pc.id,
-                &accepted_ts_uid,
-                chunk_size,
+                &negotiated,
                 &obj,
                 msg_id,
                 &self.config.address,
@@ -366,7 +403,7 @@ impl DimseBackend {
         match fatal {
             None => {
                 info!(
-                    "C-STORE shard complete: sop_class={sop_class_uid} stored={stored} addr={}",
+                    "C-STORE shard complete: sop_class={abstract_syntax} stored={stored} addr={}",
                     self.config.address
                 );
                 // Graceful teardown, as in the single-object path.
@@ -390,9 +427,7 @@ impl DimseBackend {
 /// `Err` = transport-level failure, the association is unusable.
 fn send_cstore_on_assoc(
     assoc: &mut super::assoc::DimseClientAssociation,
-    pc_id: u8,
-    accepted_ts_uid: &str,
-    chunk_size: usize,
+    pc: &NegotiatedPc,
     obj: &DefaultDicomObject,
     msg_id: u16,
     addr: &str,
@@ -401,11 +436,25 @@ fn send_cstore_on_assoc(
     let sop_class_uid = meta.media_storage_sop_class_uid().trim().to_owned();
     let sop_instance_uid = meta.media_storage_sop_instance_uid().trim().to_owned();
 
+    // The Affected SOP Class UID must match the presentation context's abstract
+    // syntax. A shard whose objects disagree with the SOP class it was grouped
+    // by would otherwise send a non-conformant C-STORE-RQ, which some SCPs
+    // answer by aborting — taking the rest of the shard down with it. Skipping
+    // just the odd instance keeps the association usable.
+    if sop_class_uid != pc.abstract_syntax {
+        return Ok(Some(format!(
+            "C-STORE: SOP class {sop_class_uid} does not match the negotiated \
+             presentation context {}",
+            pc.abstract_syntax
+        )));
+    }
+
     // Re-encode the dataset in the negotiated transfer syntax (a no-op when it
     // matches the stored one). A failure here only skips this instance.
-    let Some(ts) = TransferSyntaxRegistry.get(accepted_ts_uid) else {
+    let Some(ts) = TransferSyntaxRegistry.get(&pc.transfer_syntax) else {
         return Ok(Some(format!(
-            "C-STORE: unknown transfer syntax {accepted_ts_uid}"
+            "C-STORE: unknown transfer syntax {}",
+            pc.transfer_syntax
         )));
     };
     let mut dataset_buf: Vec<u8> = Vec::new();
@@ -414,15 +463,16 @@ fn send_cstore_on_assoc(
     }
     debug!(
         "C-STORE shard instance: sop_instance={sop_instance_uid} msg_id={msg_id} \
-         {} bytes, chunk_size={chunk_size}",
-        dataset_buf.len()
+         {} bytes, chunk_size={}",
+        dataset_buf.len(),
+        pc.chunk_size
     );
 
     let cmd = build_cstore_rq(&sop_class_uid, &sop_instance_uid, msg_id);
     assoc
         .send(&Pdu::PData {
             data: vec![PDataValue {
-                presentation_context_id: pc_id,
+                presentation_context_id: pc.id,
                 value_type: PDataValueType::Command,
                 is_last: true,
                 data: cmd,
@@ -432,9 +482,9 @@ fn send_cstore_on_assoc(
 
     send_dataset_chunks(
         assoc,
-        pc_id,
+        pc.id,
         &dataset_buf,
-        chunk_size,
+        pc.chunk_size,
         &sop_instance_uid,
         addr,
     )?;
