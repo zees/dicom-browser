@@ -3,6 +3,7 @@ pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
 pub mod overlay;
+pub mod patient_position;
 pub mod raw_frame;
 pub mod rt_bundle;
 pub mod rt_dose_ref;
@@ -20,6 +21,7 @@ pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,
 };
+pub use patient_position::PatientPosition;
 pub use raw_frame::RawFrame;
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo,

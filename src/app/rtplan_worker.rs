@@ -10,9 +10,9 @@ use log::debug;
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, MlcEncoding, PlanPatient,
-    PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtMlcLayer, RtPlan,
-    RtPlanBeam,
+    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, MlcEncoding, PatientPosition,
+    PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,
+    RtMlcLayer, RtPlan, RtPlanBeam,
 };
 
 use super::types::TaskResult;
@@ -97,6 +97,10 @@ const TAG_TARGET_MAXIMUM_DOSE: Tag = Tag(0x300A, 0x0027);
 const TAG_DOSE_VALUE_PURPOSE: Tag = Tag(0x300A, 0x061D);
 const TAG_DOSE_VALUE_INTERPRETATION: Tag = Tag(0x300A, 0x068B);
 const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
+const TAG_PATIENT_SETUP_SEQ: Tag = Tag(0x300A, 0x0180);
+const TAG_PATIENT_SETUP_NUMBER: Tag = Tag(0x300A, 0x0182);
+const TAG_PATIENT_POSITION: Tag = Tag(0x0018, 0x5100);
+const TAG_REFERENCED_PATIENT_SETUP_NUMBER: Tag = Tag(0x300C, 0x006A);
 const TAG_FRACTION_GROUP_SEQ: Tag = Tag(0x300A, 0x0070);
 const TAG_FRACTION_GROUP_NUMBER: Tag = Tag(0x300A, 0x0071);
 const TAG_NUMBER_OF_FRACTIONS_PLANNED: Tag = Tag(0x300A, 0x0078);
@@ -502,6 +506,7 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
 
     let mut beams: Vec<RtPlanBeam> = beam_seq.items().iter().filter_map(parse_beam).collect();
     attach_fraction_group_data(obj, &mut beams);
+    attach_patient_positions(obj, &mut beams);
 
     Some(RtPlan {
         label,
@@ -702,6 +707,9 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
         beam_meterset: None,
         beam_dose_gy: None,
         fractions: None,
+        // Filled in by `attach_patient_positions`, from the patient setup this
+        // beam references.
+        patient_position: None,
     })
 }
 
@@ -1276,6 +1284,86 @@ fn attach_fraction_group_data(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]
             beam.beam_meterset = use_.meterset;
             beam.beam_dose_gy = use_.dose_gy;
             beam.fractions = use_.fractions;
+        }
+    }
+}
+
+/// Attach each beam's PatientPosition, in two hops: the beam references a
+/// patient setup (300C,006A), and the setup states the position (0018,5100).
+///
+/// Everything about it degrades. A plan carrying **exactly one** setup hands it
+/// to every beam whether or not the reference is present or resolves — a single
+/// setup cannot mean anything else, and a dangling reference is common enough
+/// that refusing it would leave FFS plans reading as HFS, which is the very bug
+/// this exists to stop. A plan with several setups and no usable reference
+/// leaves the beam at `None` and says so, because guessing between two
+/// positions is a coin toss on the patient's left and right.
+fn attach_patient_positions(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) {
+    let mut by_setup: HashMap<i32, PatientPosition> = HashMap::new();
+    if let Ok(elem) = obj.element(TAG_PATIENT_SETUP_SEQ)
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        for item in seq.items() {
+            let Some(number) = item_i32(item, TAG_PATIENT_SETUP_NUMBER) else {
+                continue;
+            };
+            let raw = item_str(item, TAG_PATIENT_POSITION);
+            match PatientPosition::parse(&raw) {
+                Some(position) => {
+                    by_setup.insert(number, position);
+                }
+                None => log::warn!(
+                    "[rtplan] patient setup {number}: PatientPosition (0018,5100) is '{raw}', \
+                     not one of the eight defined values; beam geometry falls back to the \
+                     image series"
+                ),
+            }
+        }
+    }
+    if by_setup.is_empty() {
+        debug!(
+            "[rtplan] no usable PatientSetupSequence (300A,0180); beam geometry falls back to \
+             the image series' PatientPosition"
+        );
+        return;
+    }
+
+    // The sole setup, when there is only one — the fallback for beams whose
+    // reference is missing or dangling.
+    let sole = (by_setup.len() == 1).then(|| *by_setup.values().next().expect("len == 1"));
+
+    // Beam number → referenced setup number. Read from the sequence rather than
+    // carried on `RtPlanBeam`, which has no business holding a parse-time
+    // cross-reference. Paired by BeamNumber, not by position: `parse_beam`
+    // drops beams with no control points, so the indices do not line up.
+    let mut referenced: HashMap<i32, i32> = HashMap::new();
+    if let Ok(elem) = obj.element(TAG_BEAM_SEQ)
+        && let DicomValue::Sequence(seq) = elem.value()
+    {
+        for item in seq.items() {
+            if let (Some(beam_number), Some(setup_number)) = (
+                item_i32(item, TAG_BEAM_NUMBER),
+                item_i32(item, TAG_REFERENCED_PATIENT_SETUP_NUMBER),
+            ) {
+                referenced.insert(beam_number, setup_number);
+            }
+        }
+    }
+
+    for beam in beams {
+        let position = referenced
+            .get(&beam.number)
+            .and_then(|setup| by_setup.get(setup).copied())
+            .or(sole);
+        match position {
+            Some(position) => beam.patient_position = Some(position),
+            None => log::warn!(
+                "[rtplan] beam '{}' references patient setup {:?}, which the plan's \
+                 {} setups do not define; beam geometry falls back to the image series",
+                beam.name,
+                referenced.get(&beam.number),
+                by_setup.len()
+            ),
         }
     }
 }

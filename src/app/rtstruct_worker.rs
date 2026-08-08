@@ -359,6 +359,7 @@ pub(super) fn decode_reference_images(
     let mut wl_sent = false;
     let mut spacing_sent = false;
     let mut iop_sent = false;
+    let mut patient_position_sent = false;
     let mut modality_sent = false;
     let mut native_ref_sent = false;
     let mut iop_for_origin: Option<[f32; 6]> = None;
@@ -460,6 +461,13 @@ pub(super) fn decode_reference_images(
             let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
             iop_for_origin = Some(iop);
             iop_sent = true;
+        }
+        if !patient_position_sent && let Some(p) = decoded.patient_position {
+            let _ = tx.send(TaskResult::SeriesViewerPatientPosition {
+                tab_idx,
+                patient_position: p,
+            });
+            patient_position_sent = true;
         }
         if !modality_sent && let Some(m) = decoded.modality.clone() {
             let _ = tx.send(TaskResult::SeriesViewerModality {

@@ -1126,6 +1126,7 @@ mod tests {
             beam_meterset: Some(100.0),
             beam_dose_gy: Some(2.0),
             fractions: Some(25),
+            patient_position: None,
         }
     }
 

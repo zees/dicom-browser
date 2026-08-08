@@ -105,6 +105,18 @@ impl DicomBrowserApp {
         }
     }
 
+    pub(super) fn on_series_viewer_patient_position(
+        &mut self,
+        tab_idx: usize,
+        patient_position: crate::model::PatientPosition,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.image_patient_position = Some(patient_position);
+        }
+    }
+
     pub(super) fn on_series_viewer_modality(&mut self, tab_idx: usize, modality: String) {
         // Stage the modality so the streaming-build thread can
         // attach it to the finished ImageVolume. The viewer reads

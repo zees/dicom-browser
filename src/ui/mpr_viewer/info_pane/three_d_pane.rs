@@ -288,6 +288,7 @@ pub(super) fn render_three_d(
             hover_pos,
             viewer.show_treatment_beams,
             viewer.show_setup_beams,
+            viewer.patient_position(None),
         ) {
             let galley =
                 painter.layout_no_wrap(tooltip_text, FontId::proportional(11.0), Color32::WHITE);
@@ -499,8 +500,24 @@ pub(super) fn line_rect_exit(inside: Pos2, outside: Pos2, rect: Rect) -> Pos2 {
 
 /// X-ray source position for a gantry/couch angle pair: `sad` mm from the
 /// isocenter, opposite the beam direction.
-fn source_at(iso: [f32; 3], gantry: f32, couch: f32, sad: f32) -> [f32; 3] {
-    add3(iso, scale3(bev_mod::beam_direction(gantry, couch), -sad))
+///
+/// `position` is what turns the machine angles into patient coordinates — this
+/// overlay is drawn in the patient's frame, so without it a feet-first plan
+/// puts every lateral beam on the wrong side of the body.
+fn source_at(
+    iso: [f32; 3],
+    gantry: f32,
+    couch: f32,
+    sad: f32,
+    position: crate::model::PatientPosition,
+) -> [f32; 3] {
+    add3(
+        iso,
+        scale3(
+            position.to_patient(bev_mod::beam_direction(gantry, couch)),
+            -sad,
+        ),
+    )
 }
 
 pub(super) fn draw_dashed_line(
@@ -550,6 +567,7 @@ pub(super) fn point_seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 ///
 /// Returns `(hover_pos, tooltip_text)` when the pointer is within 8 px of
 /// any beam line so the caller can display a styled tooltip.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_beam_overlays_3d(
     painter: &egui::Painter,
     rect: Rect,
@@ -558,6 +576,7 @@ pub(super) fn draw_beam_overlays_3d(
     hover_pos: Option<Pos2>,
     show_treatment: bool,
     show_setup: bool,
+    fallback_position: crate::model::PatientPosition,
 ) -> Option<(Pos2, String)> {
     let hover_color = Color32::WHITE;
     const HOVER_DIST: f32 = 8.0;
@@ -587,6 +606,9 @@ pub(super) fn draw_beam_overlays_3d(
         }
 
         let sad = beam.source_axis_distance_mm.unwrap_or(1000.0);
+        // The beam's own patient setup, or the image series' position when the
+        // plan states none.
+        let position = beam.patient_position.unwrap_or(fallback_position);
 
         let Some(iso) = beam.control_points.iter().find_map(|cp| cp.isocenter_mm) else {
             continue;
@@ -611,7 +633,7 @@ pub(super) fn draw_beam_overlays_3d(
                 let r = arc_radius * (1.0 - RUN_RADIUS_STEP * k.min(MAX_RUN_INSET) as f32);
                 traj.sample_range(run.start, run.end, step_deg)
                     .into_iter()
-                    .map(|(g, c)| source_at(iso, g, c, r))
+                    .map(|(g, c)| source_at(iso, g, c, r, position))
                     .collect()
             })
             .collect();
@@ -627,7 +649,7 @@ pub(super) fn draw_beam_overlays_3d(
         }
         let spokes: Vec<[f32; 3]> = spoke_cps
             .iter()
-            .map(|&i| source_at(iso, traj.deg[i], traj.couch_deg[i], sad))
+            .map(|&i| source_at(iso, traj.deg[i], traj.couch_deg[i], sad, position))
             .collect();
 
         let beam_color = if is_treatment {

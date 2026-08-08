@@ -101,7 +101,13 @@ pub(super) fn render_mlc_view(
         .min(beam.control_points.len().saturating_sub(1));
     let cp = beam.control_points[cp_idx].clone();
     let iso_center = bev::beam_reference_isocenter(&beam, &vol, iop);
-    let projection = bev::compute_bev_projection(&vol, iop, &cp, Some(iso_center), None);
+    let patient_position = viewer.patient_position(Some(&beam));
+    // Whether that came from the data or is the HFS assumption — the overlay
+    // names the position either way, and must not pass the assumption off as a
+    // statement.
+    let patient_position_stated = viewer.stated_patient_position(Some(&beam)).is_some();
+    let projection =
+        bev::compute_bev_projection(&vol, iop, &cp, patient_position, Some(iso_center), None);
 
     // Jaws: use current CP, fall back to first CP that has the data.
     let jaws_x = cp
@@ -171,14 +177,6 @@ pub(super) fn render_mlc_view(
     // the delivery — so only the moving ones are drawn. `None` (a static field,
     // or leaf data that cannot be compared) draws them all.
     let moving_leaves = beam.moving_leaves_per_layer();
-    let hidden_leaves: usize = moving_leaves
-        .iter()
-        .map(|m| {
-            m.as_ref()
-                .map(|v| v.iter().filter(|moved| !**moved).count())
-                .unwrap_or(0)
-        })
-        .sum();
     // Every layer, all in one colour, drawn straight on top of each other — a
     // stacked MLC then reads as a conventional one whose leaves happen to
     // overlap, which is what this pane wants: its job is the aperture against
@@ -301,6 +299,7 @@ pub(super) fn render_mlc_view(
             support_deg,
             region,
             FigureBody::for_patient(&viewer.patient),
+            patient_position,
         );
     }
 
@@ -313,14 +312,20 @@ pub(super) fn render_mlc_view(
         coll_deg,
         support_deg
     );
-    // The view is deliberately incomplete when leaves are dropped; say so, so a
-    // missing leaf is never read as missing plan data.
-    if hidden_leaves > 0 {
-        let word = if hidden_leaves == 1 { "leaf" } else { "leaves" };
-        overlay.push_str(&format!(" | {hidden_leaves} static {word} hidden"));
-    }
-    // Same reason: the layers are drawn as one, so the picture alone does not
-    // say there are two of them.
+    // Which way the patient lies decides where the anatomy lands under the
+    // aperture, and it is the one input to this picture that is not otherwise
+    // written on it — so it is always named, never only when it is surprising.
+    overlay.push_str(&format!(
+        " | {}{}",
+        patient_position.as_str(),
+        if patient_position_stated {
+            ""
+        } else {
+            " (assumed)"
+        }
+    ));
+    // The layers are drawn as one, so the picture alone does not say there are
+    // two of them.
     if let Some(def) = mlc_def.as_ref().filter(|d| d.is_layered()) {
         overlay.push_str(&format!(
             " | {} · {} stacked MLC layers",

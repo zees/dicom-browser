@@ -168,6 +168,10 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerIop { tab_idx, iop } => {
                     self.on_series_viewer_iop(tab_idx, iop)
                 }
+                TaskResult::SeriesViewerPatientPosition {
+                    tab_idx,
+                    patient_position,
+                } => self.on_series_viewer_patient_position(tab_idx, patient_position),
                 TaskResult::SeriesViewerModality { tab_idx, modality } => {
                     self.on_series_viewer_modality(tab_idx, modality)
                 }

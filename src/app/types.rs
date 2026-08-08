@@ -132,6 +132,13 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         iop:     [f32; 6],
     },
+    /// PatientPosition (0018,5100) of the series — how the patient lay in the
+    /// scanner. The RT beam frame needs it to turn machine angles into patient
+    /// coordinates; the plan's own patient setup wins where it has one.
+    SeriesViewerPatientPosition {
+        tab_idx:          usize,
+        patient_position: crate::model::PatientPosition,
+    },
     /// DICOM Modality (0008,0060) for the series viewer. Used to pick
     /// modality-specific iso-surface thresholds for the 3D pane (CT uses
     /// Hounsfield-Unit thresholds; non-CT data uses an Otsu-derived envelope).

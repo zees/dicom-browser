@@ -14,6 +14,34 @@ impl MprViewer {
             .and_then(|beam| beam.control_points.get(self.bev_state.active_control_point))
     }
 
+    /// How the patient lies on the couch, for turning a beam's machine angles
+    /// into patient coordinates.
+    ///
+    /// The plan's own patient setup wins: it is the statement the beam angles
+    /// were authored against, and a plan may be viewed on an image series that
+    /// was acquired in a different position. The series' (0018,5100) is the
+    /// fallback, and HFS the last resort — which is what every beam frame in
+    /// this viewer silently assumed before this existed, so a dataset that
+    /// states nothing looks exactly as it did.
+    pub(super) fn patient_position(
+        &self,
+        beam: Option<&crate::model::RtPlanBeam>,
+    ) -> crate::model::PatientPosition {
+        self.stated_patient_position(beam).unwrap_or_default()
+    }
+
+    /// The same, but `None` when neither the plan nor the image series states a
+    /// position — the case [`patient_position`](Self::patient_position) resolves
+    /// to HFS by assumption. Views that name the position they drew in use this
+    /// to say which of the two it was.
+    pub(super) fn stated_patient_position(
+        &self,
+        beam: Option<&crate::model::RtPlanBeam>,
+    ) -> Option<crate::model::PatientPosition> {
+        beam.and_then(|b| b.patient_position)
+            .or(self.image_patient_position)
+    }
+
     pub(super) fn set_active_beam(&mut self, beam_index: usize) {
         let Some(plan) = self.rt_plan.as_ref() else {
             return;
@@ -91,7 +119,8 @@ impl MprViewer {
         }
 
         let iop = self.iop_or_identity();
-        let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop);
+        let patient_position = self.patient_position(Some(&beam));
+        let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop, patient_position);
         self.bev_state.base_extent_mm = base_extent_mm;
         let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(1.0);
         let wc = self.bev_state.window_center;
@@ -106,6 +135,7 @@ impl MprViewer {
                 iop,
                 &beam,
                 &control_point,
+                patient_position,
                 wc,
                 ww,
                 size_px,
@@ -189,6 +219,7 @@ impl MprViewer {
         }
 
         let iop = self.iop_or_identity();
+        let patient_position = self.patient_position(Some(&beam));
         let wc = self.bev_state.window_center;
         let ww = self.bev_state.window_width;
         let (tx, rx) = mpsc::channel::<BevRenderMsg>();
@@ -201,6 +232,7 @@ impl MprViewer {
                 iop,
                 &beam,
                 &cp,
+                patient_position,
                 wc,
                 ww,
                 size_px,

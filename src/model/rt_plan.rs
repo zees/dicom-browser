@@ -112,6 +112,15 @@ pub struct RtPlanBeam {
     /// NumberOfFractionsPlanned (300A,0078) of the fraction group this beam is
     /// referenced from.
     pub fractions: Option<i32>,
+    /// PatientPosition (0018,5100) of the Patient Setup this beam references
+    /// (300C,006A → 300A,0180). **Every beam frame depends on this**: the
+    /// gantry/collimator/table angles are machine angles, and only the patient
+    /// position says how they land in the patient. `None` when the plan carries
+    /// no patient setup, in which case the viewer falls back to the image
+    /// series' own (0018,5100) — see [`PatientPosition`].
+    ///
+    /// [`PatientPosition`]: crate::model::PatientPosition
+    pub patient_position: Option<crate::model::PatientPosition>,
 }
 
 #[derive(Debug, Clone)]
@@ -887,6 +896,7 @@ mod tests {
             beam_meterset: None,
             beam_dose_gy: None,
             fractions: None,
+            patient_position: None,
         }
     }
 

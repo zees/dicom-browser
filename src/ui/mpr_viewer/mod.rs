@@ -129,6 +129,14 @@ pub struct MprViewer {
     /// section is collapsed. Only one meta pane can be open at a time.
     active_meta_pane: Option<InfoPaneKind>,
     rt_plan: Option<RtPlan>,
+    /// PatientPosition (0018,5100) of the loaded image series. The *fallback*
+    /// source for the RT beam frame: a plan states its own patient setup, and
+    /// that wins where it exists — see [`MprViewer::patient_position`].
+    ///
+    /// Deliberately not stored in `pending`, which `prepare_for_build` drains
+    /// into the finished `ImageVolume`; this outlives the build without being
+    /// threaded through it.
+    pub image_patient_position: Option<crate::model::PatientPosition>,
     bev_state: BevState,
     three_d_state: three_d::ThreeDState,
 
@@ -392,6 +400,7 @@ impl MprViewer {
             active_info_pane: InfoPaneKind::Bev,
             active_meta_pane: None,
             rt_plan: None,
+            image_patient_position: None,
             bev_state: BevState::new(),
             three_d_state: three_d::ThreeDState::new(),
             reg_secondary: None,
