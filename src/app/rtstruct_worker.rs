@@ -1,4 +1,4 @@
-use log::warn;
+use log::{error, warn};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -6,7 +6,7 @@ use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, modality_from_sop_class_uid};
 use crate::model::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource,
     Structure3D, StructureGeometry, StructureSource,
@@ -47,6 +47,171 @@ pub(super) struct ReferencedImage {
     pub(super) sop_class_uid: String,
     pub(super) study_instance_uid: String,
     pub(super) series_instance_uid: String,
+}
+
+/// The object whose reference sequence listed a set of images (the RTSTRUCT, the
+/// KOS, …). Carried into retrieval/decoding failures so the message names *where*
+/// the unreadable reference lives, not only the image that could not be read.
+#[derive(Clone)]
+pub(super) struct ReferenceOrigin {
+    /// Modality of the referencing object ("RTSTRUCT", "KO", …).
+    modality: String,
+    /// Human-readable label (StructureSetLabel, document title, …); may be empty.
+    label: String,
+    /// SOP Instance UID of the referencing object; may be empty.
+    sop_uid: String,
+}
+
+impl ReferenceOrigin {
+    pub(super) fn new(modality: &str, label: &str, sop_uid: &str) -> Self {
+        Self {
+            modality: modality.trim().to_owned(),
+            label: label.trim().to_owned(),
+            sop_uid: sop_uid.trim().to_owned(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut s = if self.modality.is_empty() {
+            "referencing object".to_owned()
+        } else {
+            self.modality.clone()
+        };
+        if !self.label.is_empty() {
+            s.push_str(&format!(" \"{}\"", self.label));
+        }
+        if !self.sop_uid.is_empty() {
+            s.push_str(&format!(" [{}]", self.sop_uid));
+        }
+        s
+    }
+}
+
+/// Format a per-image retrieval/decoding failure with the full reference context:
+/// the referenced SOP Class (with its implied modality when we recognize it), the
+/// study/series the reference points into, and the object that carries it.
+///
+/// `action` is the failed verb ("retrieve" / "decode"). The underlying error goes
+/// last so the most specific cause is the final line.
+fn reference_failure_message(
+    action: &str,
+    img_ref: &ReferencedImage,
+    study_uid: &str,
+    origin: &ReferenceOrigin,
+    err: &str,
+) -> String {
+    let sop_class = if img_ref.sop_class_uid.is_empty() {
+        "(not stated in the reference)".to_owned()
+    } else {
+        match modality_from_sop_class_uid(&img_ref.sop_class_uid) {
+            "" => img_ref.sop_class_uid.clone(),
+            modality => format!("{} ({modality})", img_ref.sop_class_uid),
+        }
+    };
+    fn uid_or_dash(uid: &str) -> &str {
+        if uid.is_empty() { "(unknown)" } else { uid }
+    }
+
+    format!(
+        "Could not {action} referenced image {sop}\n\
+         SOP Class: {sop_class}\n\
+         Referenced from: {origin}\n\
+         Study: {study}\n\
+         Series: {series}\n\
+         {err}",
+        sop = img_ref.sop_instance_uid,
+        origin = origin.describe(),
+        study = uid_or_dash(study_uid),
+        series = uid_or_dash(&img_ref.series_instance_uid),
+    )
+}
+
+/// How many skipped-image details to put in the UI notice; the rest only go to
+/// the log, which already has every one of them.
+const MAX_SHOWN_FAILURES: usize = 3;
+
+/// Summarize the images skipped during a reference load: how many, why (the
+/// first few in full), and whether the surviving slices still form a gap-free
+/// stack.
+fn skipped_images_warning(
+    failures: &[String],
+    total_instances: usize,
+    loaded_positions: &HashMap<String, [f32; 3]>,
+    iop: Option<[f32; 6]>,
+) -> String {
+    let mut msg = format!(
+        "{} of {total_instances} referenced images could not be loaded and were skipped.",
+        failures.len()
+    );
+    if let Some(gaps) = describe_slice_gaps(loaded_positions, iop) {
+        msg.push_str("\n\n");
+        msg.push_str(&gaps);
+    }
+    for failure in failures.iter().take(MAX_SHOWN_FAILURES) {
+        msg.push_str("\n\n");
+        msg.push_str(failure);
+    }
+    if failures.len() > MAX_SHOWN_FAILURES {
+        msg.push_str(&format!(
+            "\n\n… and {} more, see the log.",
+            failures.len() - MAX_SHOWN_FAILURES
+        ));
+    }
+    msg
+}
+
+/// Detect holes in the stack of slices that *did* load, by projecting their
+/// ImagePositionPatient onto the slice normal and comparing consecutive steps
+/// against the median step.
+///
+/// This matters because the volume is stacked at a single uniform slice spacing:
+/// a missing image at the end of the stack costs nothing, but a missing one in
+/// the middle pulls everything beyond it one slice closer, so the image data —
+/// not the contours, which keep their own patient coordinates — ends up shifted
+/// against the structures. Returns `None` when the stack is uniform or too short
+/// to judge.
+fn describe_slice_gaps(
+    loaded_positions: &HashMap<String, [f32; 3]>,
+    iop: Option<[f32; 6]>,
+) -> Option<String> {
+    if loaded_positions.len() < 3 {
+        return None;
+    }
+    let normal = iop.map_or([0.0, 0.0, 1.0], slice_normal_from_iop);
+    let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if len <= f32::EPSILON {
+        return None;
+    }
+
+    let mut offsets: Vec<f32> = loaded_positions
+        .values()
+        .map(|p| (p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2]) / len)
+        .collect();
+    offsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut steps: Vec<f32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+    let mut sorted_steps = steps.clone();
+    sorted_steps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // Lower median: with an even number of steps the *smaller* middle value is
+    // the one that represents the intended spacing — the larger one may itself
+    // be a gap.
+    let median = sorted_steps[(sorted_steps.len() - 1) / 2];
+    if median <= f32::EPSILON {
+        return None;
+    }
+
+    steps.retain(|s| *s > median * 1.5);
+    if steps.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The remaining slices leave {} gap(s) in the stack (largest {:.1} mm at a {:.1} mm slice \
+         spacing). The volume is stacked at uniform spacing, so image data beyond a gap is \
+         displayed shifted against the contours — the contours themselves stay correct.",
+        steps.len(),
+        steps.iter().copied().fold(0.0f32, f32::max),
+        median
+    ))
 }
 
 struct ParsedContour {
@@ -110,10 +275,12 @@ pub(super) fn load_rtstruct_into_mpr(
         return;
     }
 
+    let origin = ReferenceOrigin::new("RTSTRUCT", &parsed.ss_label, &rtstruct_sop_uid);
     let Some(decoded) = decode_reference_images(
         &backend,
         &parsed.referenced_images,
         &rtstruct_study_uid,
+        &origin,
         tab_idx,
         &tx,
         &ctx,
@@ -162,13 +329,26 @@ pub(super) struct DecodedRefImages {
 /// WL / spacing / IOP / modality / native-ref / progress messages) and
 /// collecting the per-SOP [`SamplingGeometry`] and the volume origin.
 ///
-/// Shared by the RTSTRUCT viewer and the KOS composite viewer. Sends a
-/// `SeriesViewerError` and returns `None` on a fatal error (a missing referenced
-/// series UID, a retrieval/decoding failure, or no decodable frames at all).
+/// Shared by the RTSTRUCT viewer and the KOS composite viewer.
+///
+/// Individual images that cannot be resolved, retrieved or decoded are **logged
+/// and skipped**, not fatal: an RTSTRUCT is still fully reconstructable from its
+/// contours, which carry their own patient-mm coordinates, and the remaining
+/// slices still provide the sampling geometry. The load only fails (a
+/// `SeriesViewerError`, returning `None`) when *no* frame could be decoded at
+/// all. Skipped images are summarized in a `SeriesViewerWarning`, including a
+/// check for a resulting gap in the slice stack (see
+/// [`describe_slice_gaps`] — the volume is stacked at uniform spacing, so a
+/// missing interior slice offsets everything beyond it).
+///
+/// `origin` describes the object that carries these references and shows up in
+/// those messages.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_reference_images(
     backend: &Arc<dyn DicomBackend>,
     referenced_images: &[ReferencedImage],
     fallback_study_uid: &str,
+    origin: &ReferenceOrigin,
     tab_idx: usize,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
@@ -185,6 +365,9 @@ pub(super) fn decode_reference_images(
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
     let mut ref_image_geometry: HashMap<String, SamplingGeometry> = HashMap::new();
     let mut frame_of_reference_uid: Option<String> = None;
+    // Details of every image we had to skip; the first few are shown to the user,
+    // all of them go to the log.
+    let mut failures: Vec<String> = Vec::new();
 
     #[allow(clippy::explicit_counter_loop)]
     for (fallback_order, img_ref) in referenced_images.iter().enumerate() {
@@ -194,16 +377,28 @@ pub(super) fn decode_reference_images(
             img_ref.study_instance_uid.as_str()
         };
 
-        if img_ref.series_instance_uid.is_empty() {
-            let _ = tx.send(TaskResult::SeriesViewerError {
+        // Every failure below skips this one image and continues with the rest —
+        // see the doc comment. `progress` keeps the retrieve counter monotonic so
+        // the progress readout still reaches its total.
+        let mut progress = |tx: &mpsc::Sender<TaskResult>| {
+            retrieved += 1;
+            let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                 tab_idx,
-                error: format!(
-                    "Missing referenced SeriesInstanceUID for SOP {}",
-                    img_ref.sop_instance_uid
-                ),
+                retrieved,
+                total: total_instances,
             });
-            ctx.request_repaint();
-            return None;
+        };
+
+        if img_ref.series_instance_uid.is_empty() {
+            failures.push(reference_failure_message(
+                "resolve",
+                img_ref,
+                study_uid,
+                origin,
+                "Missing referenced SeriesInstanceUID",
+            ));
+            progress(tx);
+            continue;
         }
 
         let img_obj = match backend.get_instance_object(
@@ -214,15 +409,15 @@ pub(super) fn decode_reference_images(
         ) {
             Ok(o) => o,
             Err(e) => {
-                let _ = tx.send(TaskResult::SeriesViewerError {
-                    tab_idx,
-                    error: format!(
-                        "Could not retrieve referenced image {}: {e}",
-                        img_ref.sop_instance_uid
-                    ),
-                });
-                ctx.request_repaint();
-                return None;
+                failures.push(reference_failure_message(
+                    "retrieve",
+                    img_ref,
+                    study_uid,
+                    origin,
+                    &e.to_string(),
+                ));
+                progress(tx);
+                continue;
             }
         };
 
@@ -238,15 +433,15 @@ pub(super) fn decode_reference_images(
         let decoded = match decode_instance(img_obj) {
             Ok(d) => d,
             Err(e) => {
-                let _ = tx.send(TaskResult::SeriesViewerError {
-                    tab_idx,
-                    error: format!(
-                        "Could not decode referenced image {}: {e}",
-                        img_ref.sop_instance_uid
-                    ),
-                });
-                ctx.request_repaint();
-                return None;
+                failures.push(reference_failure_message(
+                    "decode",
+                    img_ref,
+                    study_uid,
+                    origin,
+                    &e.to_string(),
+                ));
+                progress(tx);
+                continue;
             }
         };
 
@@ -319,22 +514,39 @@ pub(super) fn decode_reference_images(
             });
         }
 
-        retrieved += 1;
-        let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
-            tab_idx,
-            retrieved,
-            total: total_instances,
-        });
+        progress(tx);
         ctx.request_repaint();
     }
 
+    for failure in &failures {
+        error!("[decode_reference_images] {}", failure.replace('\n', " | "));
+    }
+
     if total_frames == 0 {
-        let _ = tx.send(TaskResult::SeriesViewerError {
-            tab_idx,
-            error: "Referenced image set contains no decodable frames.".to_owned(),
-        });
+        let mut error = format!(
+            "None of the {total_instances} referenced images could be loaded — \
+             the referenced image set contains no decodable frames."
+        );
+        if let Some(first) = failures.first() {
+            error.push_str("\n\n");
+            error.push_str(first);
+        }
+        let _ = tx.send(TaskResult::SeriesViewerError { tab_idx, error });
         ctx.request_repaint();
         return None;
+    }
+
+    if !failures.is_empty() {
+        let _ = tx.send(TaskResult::SeriesViewerWarning {
+            tab_idx,
+            message: skipped_images_warning(
+                &failures,
+                total_instances,
+                &ref_image_positions,
+                iop_for_origin,
+            ),
+        });
+        ctx.request_repaint();
     }
 
     let origin_mm = choose_origin_mm(referenced_images, &ref_image_positions, iop_for_origin)
@@ -1013,4 +1225,94 @@ fn compute_plane_offset_mm(points: &[[f32; 3]], geometry: &SamplingGeometry) -> 
             + (point[2] - ipp[2]) * unit_normal[2])
     });
     Some(sum / points.len() as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img_ref(sop_class_uid: &str, series: &str) -> ReferencedImage {
+        ReferencedImage {
+            sop_instance_uid: "1.2.3.image".to_owned(),
+            sop_class_uid: sop_class_uid.to_owned(),
+            study_instance_uid: String::new(),
+            series_instance_uid: series.to_owned(),
+        }
+    }
+
+    #[test]
+    fn failure_message_names_sop_class_and_referencing_object() {
+        let msg = reference_failure_message(
+            "retrieve",
+            &img_ref("1.2.840.10008.5.1.4.1.1.2", "1.2.3.series"),
+            "1.2.3.study",
+            &ReferenceOrigin::new("RTSTRUCT", "Plan A", "1.2.3.ss"),
+            "Could not read preamble bytes",
+        );
+
+        assert!(msg.contains("Could not retrieve referenced image 1.2.3.image"));
+        assert!(msg.contains("SOP Class: 1.2.840.10008.5.1.4.1.1.2 (CT)"));
+        assert!(msg.contains("Referenced from: RTSTRUCT \"Plan A\" [1.2.3.ss]"));
+        assert!(msg.contains("Study: 1.2.3.study"));
+        assert!(msg.contains("Series: 1.2.3.series"));
+        assert!(msg.ends_with("Could not read preamble bytes"));
+    }
+
+    #[test]
+    fn failure_message_degrades_on_missing_context() {
+        let msg = reference_failure_message(
+            "resolve",
+            &img_ref("", ""),
+            "",
+            &ReferenceOrigin::new("KO", "", ""),
+            "Missing referenced SeriesInstanceUID",
+        );
+
+        assert!(msg.contains("SOP Class: (not stated in the reference)"));
+        assert!(msg.contains("Referenced from: KO\n"));
+        assert!(msg.contains("Study: (unknown)"));
+        assert!(msg.contains("Series: (unknown)"));
+    }
+
+    /// Axial slice positions at `zs`, keyed by a synthetic SOP UID.
+    fn positions(zs: &[f32]) -> HashMap<String, [f32; 3]> {
+        zs.iter()
+            .enumerate()
+            .map(|(i, z)| (format!("1.2.3.{i}"), [0.0, 0.0, *z]))
+            .collect()
+    }
+
+    #[test]
+    fn uniform_stack_reports_no_gap() {
+        let axial = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert!(describe_slice_gaps(&positions(&[0.0, 3.0, 6.0, 9.0]), axial).is_none());
+        // A slice missing at the *end* of the stack is still uniform.
+        assert!(describe_slice_gaps(&positions(&[0.0, 3.0, 6.0]), axial).is_none());
+        // Too short to judge.
+        assert!(describe_slice_gaps(&positions(&[0.0, 9.0]), axial).is_none());
+    }
+
+    #[test]
+    fn missing_interior_slice_is_reported_as_a_gap() {
+        let gaps = describe_slice_gaps(
+            &positions(&[0.0, 3.0, 9.0, 12.0, 15.0]),
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        )
+        .expect("gap detected");
+        assert!(gaps.contains("1 gap(s)"), "{gaps}");
+        assert!(gaps.contains("6.0 mm"), "{gaps}");
+        assert!(gaps.contains("3.0 mm slice spacing"), "{gaps}");
+    }
+
+    #[test]
+    fn warning_lists_first_failures_and_counts_the_rest() {
+        let failures: Vec<String> = (0..5).map(|i| format!("failure {i}")).collect();
+        let msg = skipped_images_warning(&failures, 120, &positions(&[0.0, 3.0, 6.0]), None);
+
+        assert!(msg.starts_with("5 of 120 referenced images could not be loaded"));
+        assert!(msg.contains("failure 0"));
+        assert!(msg.contains("failure 2"));
+        assert!(!msg.contains("failure 3"));
+        assert!(msg.contains("… and 2 more, see the log."));
+    }
 }

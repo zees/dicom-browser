@@ -157,6 +157,9 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     self.on_series_viewer_error(tab_idx, error)
                 }
+                TaskResult::SeriesViewerWarning { tab_idx, message } => {
+                    self.on_series_viewer_warning(tab_idx, message)
+                }
                 TaskResult::SeriesViewerDone { tab_idx } => self.on_series_viewer_done(tab_idx),
                 TaskResult::SeriesViewerSpacing {
                     tab_idx,

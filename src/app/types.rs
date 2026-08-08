@@ -98,6 +98,13 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         error: String,
     },
+    /// A non-fatal problem during the load (referenced images that could not be
+    /// read and were skipped, …). The viewer shows it as a dismissible banner
+    /// and stays usable; first line is the summary, the rest are details.
+    SeriesViewerWarning {
+        tab_idx: usize,
+        message: String,
+    },
     /// Total number of frames expected for a series viewer tab.
     SeriesViewerTotal {
         tab_idx: usize,

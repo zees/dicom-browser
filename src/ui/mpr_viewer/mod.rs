@@ -106,6 +106,9 @@ pub struct MprViewer {
     pub window_center: f64,
     pub window_width: f64,
     pub error: Option<String>,
+    /// Non-fatal load notices (referenced images that were skipped, …). Shown as
+    /// a dismissible banner above the viewports; the viewer stays fully usable.
+    pub warnings: Vec<String>,
 
     // ── Per-viewport state: [0]=Axial, [1]=Coronal, [2]=Sagittal ────────────
     viewports: [ViewportState; 3],
@@ -343,6 +346,7 @@ impl MprViewer {
             window_center: 0.0,
             window_width: 1.0,
             error: None,
+            warnings: Vec::new(),
             viewports: [
                 ViewportState::new(Plane::Axial),
                 ViewportState::new(Plane::Coronal),
@@ -428,6 +432,47 @@ impl MprViewer {
         }
     }
 
+    /// Banner for non-fatal load notices: one collapsed line per warning (its
+    /// first line), expandable to the full detail, and a ✕ that clears them all.
+    /// Drawn before the viewport layout so it shrinks the grid instead of
+    /// overlapping it.
+    fn show_warning_banner(&mut self, ui: &mut egui::Ui) {
+        if self.warnings.is_empty() {
+            return;
+        }
+        let mut dismissed = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.colored_label(Color32::from_rgb(255, 190, 60), "⚠");
+                ui.vertical(|ui| {
+                    for (i, warning) in self.warnings.iter().enumerate() {
+                        let mut lines = warning.lines();
+                        let head = lines.next().unwrap_or_default();
+                        egui::CollapsingHeader::new(
+                            RichText::new(head).color(Color32::from_rgb(255, 190, 60)),
+                        )
+                        .id_salt(("mpr_warning", i))
+                        .show(ui, |ui| {
+                            for line in lines {
+                                ui.label(line);
+                            }
+                        });
+                    }
+                });
+                if ui
+                    .button("✕")
+                    .on_hover_text("Dismiss these notices")
+                    .clicked()
+                {
+                    dismissed = true;
+                }
+            });
+        });
+        if dismissed {
+            self.warnings.clear();
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Main show method
     // -----------------------------------------------------------------------
@@ -466,6 +511,7 @@ impl MprViewer {
         }
 
         self.poll_structure_cache_build(ui.ctx());
+        self.show_warning_banner(ui);
 
         // ── Layout ────────────────────────────────────────────────────────────
         //
