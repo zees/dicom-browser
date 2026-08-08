@@ -158,7 +158,7 @@ pub(super) fn show_info_sidebar(
     ui.vertical(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
 
-        ui.label(RichText::new("Patient").strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new("Plan").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
         show_patient_summary(viewer, ui);
 

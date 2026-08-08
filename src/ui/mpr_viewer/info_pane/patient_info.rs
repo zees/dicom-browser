@@ -165,7 +165,7 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
 
             if let Some(info) = &viewer.rt_bundle_info {
                 if !info.label.is_empty() {
-                    ui.label(RichText::new("Plan").color(dim).small());
+                    ui.label(RichText::new("Label").color(dim).small());
                     value_cell(ui, &info.label);
                     ui.end_row();
                 }
