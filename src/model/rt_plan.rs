@@ -63,6 +63,30 @@ impl PlanSite {
     }
 }
 
+impl RtPlan {
+    /// The distinct patient positions the plan's beams reference, in the order
+    /// the beams first mention them.
+    ///
+    /// **A plan does not have *a* patient position.** Patient Position lives on
+    /// the patient setup, and every beam references a setup of its own
+    /// (300C,006A) — some treatment machines write one setup per beam, so a plan
+    /// may in principle state several different positions. In practice every
+    /// beam of a plan shares one, and a plan that does not is an oddity worth
+    /// showing as one instead of collapsing to whatever the first beam said.
+    ///
+    /// Beams that state nothing contribute nothing; an empty result means the
+    /// plan is silent on the question, which is not the same as HFS.
+    pub fn patient_positions(&self) -> Vec<crate::model::PatientPosition> {
+        let mut distinct: Vec<crate::model::PatientPosition> = Vec::new();
+        for position in self.beams.iter().filter_map(|b| b.patient_position) {
+            if !distinct.contains(&position) {
+                distinct.push(position);
+            }
+        }
+        distinct
+    }
+}
+
 /// One Treatment Site Code Sequence item.
 #[derive(Debug, Clone)]
 pub struct PlanSiteCode {
@@ -953,6 +977,51 @@ mod tests {
         let last = cps.len() - 1;
         cps[last].1 = "NONE";
         beam("arc", &cps)
+    }
+
+    fn plan_with(positions: &[Option<crate::model::PatientPosition>]) -> RtPlan {
+        RtPlan {
+            label: "p".to_owned(),
+            description: String::new(),
+            site: PlanSite::default(),
+            sop_instance_uid: String::new(),
+            datetime: String::new(),
+            beams: positions
+                .iter()
+                .map(|&p| {
+                    let mut b = beam("b", &[(0.0, "NONE")]);
+                    b.patient_position = p;
+                    b
+                })
+                .collect(),
+            patient: PlanPatient::default(),
+            dose_ref_points: Vec::new(),
+        }
+    }
+
+    /// A plan does not have *a* patient position — each beam references its own
+    /// patient setup. The usual case is one shared position; the summary must
+    /// keep the unusual one visible rather than reporting the first beam's.
+    #[test]
+    fn a_plan_reports_every_patient_position_its_beams_reference() {
+        use crate::model::PatientPosition as P;
+
+        assert!(plan_with(&[None, None]).patient_positions().is_empty());
+        assert_eq!(
+            plan_with(&[Some(P::Ffs), Some(P::Ffs), Some(P::Ffs)]).patient_positions(),
+            vec![P::Ffs]
+        );
+        // A beam that states nothing does not add one, and does not hide the
+        // beams that do.
+        assert_eq!(
+            plan_with(&[None, Some(P::Ffs)]).patient_positions(),
+            vec![P::Ffs]
+        );
+        // Disagreement is reported in the order the beams raise it.
+        assert_eq!(
+            plan_with(&[Some(P::Ffs), Some(P::Hfs), Some(P::Ffs)]).patient_positions(),
+            vec![P::Ffs, P::Hfs]
+        );
     }
 
     #[test]

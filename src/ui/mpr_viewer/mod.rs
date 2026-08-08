@@ -843,13 +843,6 @@ impl MprViewer {
 
 // ---------------------------------------------------------------------------
 
-/// Format a DICOM DS patient name (e.g. `"SMITH^JOHN^A"`) for display.
-/// Replaces `^` separators with spaces and trims trailing whitespace.
-pub(super) fn format_patient_name(raw: &str) -> String {
-    let formatted = raw.replace('^', " ");
-    formatted.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Format a raw DICOM date string `YYYYMMDD` as `DD.MM.YYYY`.
 /// Returns the original string unchanged if it doesn't match the expected length.
 pub(crate) fn format_dicom_date(raw: &str) -> String {
