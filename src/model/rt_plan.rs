@@ -63,6 +63,30 @@ impl PlanSite {
     }
 }
 
+impl RtPlan {
+    /// The distinct patient positions the plan's beams reference, in the order
+    /// the beams first mention them.
+    ///
+    /// **A plan does not have *a* patient position.** Patient Position lives on
+    /// the patient setup, and every beam references a setup of its own
+    /// (300C,006A) — some treatment machines write one setup per beam, so a plan
+    /// may in principle state several different positions. In practice every
+    /// beam of a plan shares one, and a plan that does not is an oddity worth
+    /// showing as one instead of collapsing to whatever the first beam said.
+    ///
+    /// Beams that state nothing contribute nothing; an empty result means the
+    /// plan is silent on the question, which is not the same as HFS.
+    pub fn patient_positions(&self) -> Vec<crate::model::PatientPosition> {
+        let mut distinct: Vec<crate::model::PatientPosition> = Vec::new();
+        for position in self.beams.iter().filter_map(|b| b.patient_position) {
+            if !distinct.contains(&position) {
+                distinct.push(position);
+            }
+        }
+        distinct
+    }
+}
+
 /// One Treatment Site Code Sequence item.
 #[derive(Debug, Clone)]
 pub struct PlanSiteCode {
@@ -112,6 +136,15 @@ pub struct RtPlanBeam {
     /// NumberOfFractionsPlanned (300A,0078) of the fraction group this beam is
     /// referenced from.
     pub fractions: Option<i32>,
+    /// PatientPosition (0018,5100) of the Patient Setup this beam references
+    /// (300C,006A → 300A,0180). **Every beam frame depends on this**: the
+    /// gantry/collimator/table angles are machine angles, and only the patient
+    /// position says how they land in the patient. `None` when the plan carries
+    /// no patient setup, in which case the viewer falls back to the image
+    /// series' own (0018,5100) — see [`PatientPosition`].
+    ///
+    /// [`PatientPosition`]: crate::model::PatientPosition
+    pub patient_position: Option<crate::model::PatientPosition>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +157,11 @@ pub struct RtControlPoint {
     pub isocenter_mm: Option<[f32; 3]>,
     pub jaws_x_mm: Option<[f32; 2]>,
     pub jaws_y_mm: Option<[f32; 2]>,
-    pub mlc_leaf_positions_mm: Option<Vec<f32>>,
+    /// Leaf positions per layer, **parallel to [`RtMlcDefinition::layers`]** —
+    /// entry `l` belongs to layer `l`, and a layer this control point carries no
+    /// positions for is `None`. Bank A then bank B within each entry, as DICOM
+    /// writes them. Empty on a beam without an MLC.
+    pub mlc_leaf_positions_mm: Vec<Option<Vec<f32>>>,
     /// CumulativeMetersetWeight (300A,0134), as written — normalise by the beam's
     /// `final_cumulative_meterset_weight`, not by assuming it runs 0..1.
     pub cumulative_meterset_weight: Option<f32>,
@@ -134,10 +171,272 @@ pub struct RtControlPoint {
     pub cumulative_dose_ref_coeff: Option<f32>,
 }
 
+// ── MLC definition ───────────────────────────────────────────────────────────
+
+/// Where a beam's MLC geometry was read from — surfaced in the UI, because which
+/// encoding a vendor writes is exactly the kind of thing this browser exists to
+/// show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlcEncoding {
+    /// One `MLCX` / `MLCY` device in BeamLimitingDeviceSequence. The classic case.
+    Enumerated,
+    /// `MLCX1` / `MLCX2` (or `MLCY1` / `MLCY2`): a vendor extension of an
+    /// Enumerated Value, read but flagged.
+    VendorLayered,
+    /// EnhancedRTBeamLimitingDeviceSequence, per (3008,00A3) = `YES`.
+    Enhanced,
+}
+
+impl MlcEncoding {
+    /// Short parenthetical for the viewer's encoding indicator.
+    pub fn label(self) -> &'static str {
+        match self {
+            MlcEncoding::Enumerated => "enumerated",
+            MlcEncoding::VendorLayered => "vendor",
+            MlcEncoding::Enhanced => "enhanced",
+        }
+    }
+
+    /// What the indicator's tooltip says: which attributes the geometry was read
+    /// from, and — for the vendor form — that it is not standard.
+    pub fn describe(self) -> &'static str {
+        match self {
+            MlcEncoding::Enumerated => {
+                "Read from BeamLimitingDeviceSequence (300A,00B6) with \
+                 RTBeamLimitingDeviceType (300A,00B8) MLCX or MLCY, and \
+                 LeafJawPositions (300A,011C) per control point."
+            }
+            MlcEncoding::VendorLayered => {
+                "Read from BeamLimitingDeviceSequence (300A,00B6) with \
+                 RTBeamLimitingDeviceType (300A,00B8) values MLCX1/MLCX2 (or \
+                 MLCY1/MLCY2).\n\
+                 These extend an Enumerated Value, which formally only the \
+                 standard may do — a vendor extension, widely deployed and read \
+                 here.\n\
+                 The encoding carries no device distances, so the suffix orders \
+                 the layers for indexing only and says nothing about which is \
+                 nearer the source."
+            }
+            MlcEncoding::Enhanced => {
+                "Read from the Enhanced RT Beam Limiting Device module: \
+                 EnhancedRTBeamLimitingDeviceDefinitionFlag (3008,00A3) = YES, \
+                 geometry from EnhancedRTBeamLimitingDeviceSequence (3008,00A1) \
+                 and positions from EnhancedRTBeamLimitingOpeningSequence \
+                 (3008,00A2), joined on DeviceIndex (3010,0039)."
+            }
+        }
+    }
+}
+
+/// One leaf bank of a beam's MLC. A conventional MLC has exactly one; a stacked
+/// dual-layer MLC has two, mounted in series along the beam axis.
+#[derive(Debug, Clone)]
+pub struct RtMlcLayer {
+    /// RTBeamLimitingDeviceType as written, or a synthesised name for an
+    /// enhanced device that carries only a code.
+    pub device_type: String,
+    /// Short display label: `X1`, `X2`, `X` — DeviceLabel (3010,002D) when the
+    /// enhanced encoding supplies one. Drawn in the legend and the tooltip, so
+    /// it must stay short.
+    pub label: String,
+    pub leaf_boundaries_mm: Vec<f32>,
+    /// Leaf travel direction in the BLD plane, degrees from BLD +x. `MLCX*`
+    /// gives 0, `MLCY*` gives 90, the enhanced model gives
+    /// BeamModifierOrientationAngle (300A,0645).
+    pub travel_angle_deg: f32,
+    /// RTBeamLimitingDeviceProximalDistance (300A,0642), mm from the source.
+    ///
+    /// The *only* thing that says which layer is nearer the source — the device
+    /// type suffix does not, and on the reference machine runs opposite to it
+    /// (MLCX2 at 309 mm is proximal to MLCX1 at 399 mm). `None` for the vendor
+    /// encoding, which carries no distances; the UI must then not claim an order.
+    pub proximal_distance_mm: Option<f32>,
+}
+
+impl RtMlcLayer {
+    /// True when this layer's leaves travel along BLD *y* (the `MLCY` case).
+    pub fn travel_is_y(&self) -> bool {
+        // 90 ± 45 counts as y; anything else is treated as an x-travelling bank,
+        // which is what every real device writes.
+        let a = self.travel_angle_deg.rem_euclid(180.0);
+        (a - 90.0).abs() < 45.0
+    }
+}
+
+/// One interval of the boundary axis over which the addressed leaf pair of every
+/// layer is constant — the union of the layers' leaf boundaries, cut into strips.
+///
+/// This is the decomposition both the fluence integration and the effective
+/// aperture drawing work in, so the two agree by construction: with a half-leaf
+/// stagger a single strip is bounded by a boundary of one layer on one side and
+/// of the other layer on the other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MlcStrip {
+    pub b0: f32,
+    pub b1: f32,
+    /// Leaf pair index per layer, parallel to [`RtMlcDefinition::layers`]; `None`
+    /// where that layer's leaf stack does not reach this strip.
+    pub pair: Vec<Option<usize>>,
+}
+
+impl MlcStrip {
+    /// True when no layer covers this strip — the jaws alone bound it.
+    pub fn is_uncovered(&self) -> bool {
+        self.pair.iter().all(|p| p.is_none())
+    }
+}
+
+/// A beam's multi-leaf collimator: one layer for a conventional MLC, two for a
+/// stacked dual-layer one.
 #[derive(Debug, Clone)]
 pub struct RtMlcDefinition {
-    pub device_type: String,
-    pub leaf_boundaries_mm: Vec<f32>,
+    /// Indexed by position, and that index is identity: `layers[l]` is keyed to
+    /// `RtControlPoint::mlc_leaf_positions_mm[l]` and to every per-layer
+    /// side-array. Never reorder or filter it.
+    pub layers: Vec<RtMlcLayer>,
+    pub encoding: MlcEncoding,
+}
+
+impl RtMlcDefinition {
+    /// The layer every single-layer call site means. `None` only for a
+    /// definition with no layers at all, which the parser does not build.
+    pub fn primary(&self) -> Option<&RtMlcLayer> {
+        self.layers.first()
+    }
+
+    pub fn is_layered(&self) -> bool {
+        self.layers.len() > 1
+    }
+
+    /// True when every layer travels along the same axis — the case the fluence
+    /// integrator supports, since it separates into a travel and a boundary axis.
+    pub fn is_coaxial(&self) -> bool {
+        let mut it = self.layers.iter().map(|l| l.travel_is_y());
+        let Some(first) = it.next() else {
+            return true;
+        };
+        it.all(|t| t == first)
+    }
+
+    /// `X1+X2`, `X`, … — the layer labels joined, for the encoding indicator.
+    pub fn layer_summary(&self) -> String {
+        self.layers
+            .iter()
+            .map(|l| l.label.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    /// How many leaf pairs of each layer the given control-point positions
+    /// actually address — bounded by both the position count and the boundary
+    /// list, so a malformed pair never indexes past either.
+    pub fn pair_counts(&self, positions: &[Option<Vec<f32>>]) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(l, layer)| {
+                let from_pos = positions
+                    .get(l)
+                    .and_then(|p| p.as_ref())
+                    .map_or(0, |p| p.len() / 2);
+                from_pos.min(layer.leaf_boundaries_mm.len().saturating_sub(1))
+            })
+            .collect()
+    }
+
+    /// Boundary-axis decomposition into [`MlcStrip`]s, given how many leaf pairs
+    /// of each layer are addressable (see [`Self::pair_counts`]).
+    ///
+    /// A layer whose leaves travel along a different axis from the primary one
+    /// is left out entirely: there is then no shared boundary axis to cut, so
+    /// including it would intersect two openings that are not comparable. That
+    /// case is flagged where it matters — see `FluenceMap::non_coaxial_layers`.
+    ///
+    /// Returns an empty list when no layer contributes a single pair.
+    pub fn strips(&self, pairs: &[usize]) -> Vec<MlcStrip> {
+        let primary_is_y = self.primary().is_some_and(|l| l.travel_is_y());
+        let addressable = |l: usize| -> usize {
+            match self.layers.get(l) {
+                Some(layer) if layer.travel_is_y() == primary_is_y => {
+                    pairs.get(l).copied().unwrap_or(0)
+                }
+                _ => 0,
+            }
+        };
+
+        // Every boundary of every layer is a cut; a strip between two adjacent
+        // cuts sees one constant leaf pair per layer, or none.
+        let mut cuts: Vec<f32> = Vec::new();
+        for (l, layer) in self.layers.iter().enumerate() {
+            let n = addressable(l);
+            if n == 0 {
+                continue;
+            }
+            cuts.extend(layer.leaf_boundaries_mm[..=n].iter().copied());
+        }
+        cuts.retain(|v| v.is_finite());
+        cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        if cuts.len() < 2 {
+            return Vec::new();
+        }
+
+        cuts.windows(2)
+            .map(|w| {
+                let mid = (w[0] + w[1]) * 0.5;
+                MlcStrip {
+                    b0: w[0],
+                    b1: w[1],
+                    pair: self
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .map(|(l, layer)| layer.pair_at(mid, addressable(l)))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// The effective opening of `strip` for one control point: the
+    /// **intersection** of the openings of every layer that reaches it.
+    ///
+    /// The layers sit in series along the beam, so a point is irradiated only
+    /// when it is open in all of them — never their union and never their sum.
+    /// `None` when no layer reaches the strip, or when the intersection is empty
+    /// (the strip is closed).
+    pub fn opening(&self, strip: &MlcStrip, positions: &[Option<Vec<f32>>]) -> Option<(f32, f32)> {
+        let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+        let mut any = false;
+        for (l, pair) in strip.pair.iter().enumerate() {
+            let Some(k) = *pair else { continue };
+            let p = positions.get(l)?.as_ref()?;
+            let n = p.len() / 2;
+            if k + n >= p.len() {
+                continue;
+            }
+            any = true;
+            lo = lo.max(p[k]);
+            hi = hi.min(p[k + n]);
+        }
+        (any && hi > lo).then_some((lo, hi))
+    }
+}
+
+/// Below this two leaf positions count as the same (mm) — the precision leaf
+/// positions are read and displayed at.
+pub const LEAF_MOVE_EPS_MM: f32 = 0.05;
+
+impl RtMlcLayer {
+    /// Index of the leaf pair whose boundary interval contains `v`, out of the
+    /// first `pairs` pairs. `None` outside the stack.
+    fn pair_at(&self, v: f32, pairs: usize) -> Option<usize> {
+        let b = &self.leaf_boundaries_mm;
+        (0..pairs.min(b.len().saturating_sub(1))).find(|&k| {
+            let (lo, hi) = (b[k].min(b[k + 1]), b[k].max(b[k + 1]));
+            v >= lo && v <= hi
+        })
+    }
 }
 
 // ── Per-segment meterset ─────────────────────────────────────────────────────
@@ -274,22 +573,36 @@ impl RtPlanBeam {
         self.control_points.iter().map(get).collect()
     }
 
-    /// Which MLC leaves move somewhere in this beam.
+    /// Which MLC leaves of the primary layer move somewhere in this beam.
     ///
-    /// One flag per entry of [`RtControlPoint::mlc_leaf_positions_mm`] (bank A
-    /// then bank B), true when the leaf's position differs from its position at
-    /// the first control point in at least one later one. Leaves that stay
-    /// parked for the whole beam carry no information, so a view may hide them.
-    ///
-    /// `None` means *show everything*, because no leaf can be called static:
-    /// fewer than two control points carry leaf positions, their lengths
-    /// disagree, or the MLC never moves at all (a static field, where hiding
-    /// the static leaves would empty the view).
+    /// See [`Self::moving_leaves_per_layer`]; this is its first entry, kept for
+    /// the single-layer call sites.
     pub fn moving_leaves(&self) -> Option<Vec<bool>> {
+        self.moving_leaves_of_layer(0)
+    }
+
+    /// Which MLC leaves move somewhere in this beam, one flag vector per layer.
+    ///
+    /// The outer vector is parallel to `mlc.layers`; each inner vector carries
+    /// one flag per entry of that layer's leaf positions (bank A then bank B),
+    /// true when the leaf's position differs from its position at the first
+    /// control point in at least one later one. Leaves that stay parked for the
+    /// whole beam carry no information, so a view may hide them.
+    ///
+    /// A `None` entry means *show every leaf of that layer*, because none of
+    /// them can be called static: fewer than two control points carry positions
+    /// for it, their lengths disagree, or the layer never moves at all (a static
+    /// field, where hiding the static leaves would empty the view).
+    pub fn moving_leaves_per_layer(&self) -> Vec<Option<Vec<bool>>> {
+        let n = self.mlc.as_ref().map_or(0, |m| m.layers.len());
+        (0..n).map(|l| self.moving_leaves_of_layer(l)).collect()
+    }
+
+    fn moving_leaves_of_layer(&self, layer: usize) -> Option<Vec<bool>> {
         let mut per_cp = self
             .control_points
             .iter()
-            .filter_map(|cp| cp.mlc_leaf_positions_mm.as_deref());
+            .filter_map(|cp| cp.mlc_positions(layer));
         let first = per_cp.next()?;
         let mut moving = vec![false; first.len()];
         let mut any = false;
@@ -308,9 +621,23 @@ impl RtPlanBeam {
     }
 }
 
-/// Below this two leaf positions count as the same (mm) — the precision leaf
-/// positions are read and displayed at.
-pub const LEAF_MOVE_EPS_MM: f32 = 0.05;
+impl RtControlPoint {
+    /// Leaf positions of layer `l`, or `None` when this control point carries
+    /// none for it.
+    pub fn mlc_positions(&self, l: usize) -> Option<&[f32]> {
+        self.mlc_leaf_positions_mm.get(l)?.as_deref()
+    }
+
+    /// Leaf positions of the primary layer — what a single-layer view draws.
+    pub fn primary_mlc_positions(&self) -> Option<&[f32]> {
+        self.mlc_positions(0)
+    }
+
+    /// True when this control point carries positions for at least one layer.
+    pub fn has_mlc_positions(&self) -> bool {
+        self.mlc_leaf_positions_mm.iter().any(|p| p.is_some())
+    }
+}
 
 // ── Gantry trajectory ────────────────────────────────────────────────────────
 
@@ -584,7 +911,7 @@ mod tests {
                     isocenter_mm: Some([0.0, 0.0, 0.0]),
                     jaws_x_mm: None,
                     jaws_y_mm: None,
-                    mlc_leaf_positions_mm: None,
+                    mlc_leaf_positions_mm: Vec::new(),
                     cumulative_meterset_weight: None,
                     cumulative_dose_ref_coeff: None,
                 })
@@ -593,6 +920,7 @@ mod tests {
             beam_meterset: None,
             beam_dose_gy: None,
             fractions: None,
+            patient_position: None,
         }
     }
 
@@ -607,11 +935,32 @@ mod tests {
         b
     }
 
+    /// A single-layer MLC of `pairs` leaves `width` mm wide, centred on zero.
+    fn one_layer(device: &str, pairs: usize, width: f32) -> RtMlcDefinition {
+        let half = pairs as f32 * width * 0.5;
+        RtMlcDefinition {
+            layers: vec![RtMlcLayer {
+                device_type: device.to_owned(),
+                label: device.trim_start_matches("MLC").to_owned(),
+                leaf_boundaries_mm: (0..=pairs).map(|i| -half + i as f32 * width).collect(),
+                travel_angle_deg: if device.starts_with("MLCY") {
+                    90.0
+                } else {
+                    0.0
+                },
+                proximal_distance_mm: None,
+            }],
+            encoding: MlcEncoding::Enumerated,
+        }
+    }
+
     /// Attaches one leaf-position vector per control point (bank A then bank B,
-    /// as DICOM writes them).
+    /// as DICOM writes them) on a single-layer MLC.
     fn with_leaves(mut b: RtPlanBeam, per_cp: &[&[f32]]) -> RtPlanBeam {
+        let pairs = per_cp.first().map_or(0, |p| p.len() / 2);
+        b.mlc = Some(one_layer("MLCX", pairs.max(1), 5.0));
         for (cp, p) in b.control_points.iter_mut().zip(per_cp) {
-            cp.mlc_leaf_positions_mm = Some(p.to_vec());
+            cp.mlc_leaf_positions_mm = vec![Some(p.to_vec())];
         }
         b
     }
@@ -628,6 +977,51 @@ mod tests {
         let last = cps.len() - 1;
         cps[last].1 = "NONE";
         beam("arc", &cps)
+    }
+
+    fn plan_with(positions: &[Option<crate::model::PatientPosition>]) -> RtPlan {
+        RtPlan {
+            label: "p".to_owned(),
+            description: String::new(),
+            site: PlanSite::default(),
+            sop_instance_uid: String::new(),
+            datetime: String::new(),
+            beams: positions
+                .iter()
+                .map(|&p| {
+                    let mut b = beam("b", &[(0.0, "NONE")]);
+                    b.patient_position = p;
+                    b
+                })
+                .collect(),
+            patient: PlanPatient::default(),
+            dose_ref_points: Vec::new(),
+        }
+    }
+
+    /// A plan does not have *a* patient position — each beam references its own
+    /// patient setup. The usual case is one shared position; the summary must
+    /// keep the unusual one visible rather than reporting the first beam's.
+    #[test]
+    fn a_plan_reports_every_patient_position_its_beams_reference() {
+        use crate::model::PatientPosition as P;
+
+        assert!(plan_with(&[None, None]).patient_positions().is_empty());
+        assert_eq!(
+            plan_with(&[Some(P::Ffs), Some(P::Ffs), Some(P::Ffs)]).patient_positions(),
+            vec![P::Ffs]
+        );
+        // A beam that states nothing does not add one, and does not hide the
+        // beams that do.
+        assert_eq!(
+            plan_with(&[None, Some(P::Ffs)]).patient_positions(),
+            vec![P::Ffs]
+        );
+        // Disagreement is reported in the order the beams raise it.
+        assert_eq!(
+            plan_with(&[Some(P::Ffs), Some(P::Hfs), Some(P::Ffs)]).patient_positions(),
+            vec![P::Ffs, P::Hfs]
+        );
     }
 
     #[test]
@@ -861,6 +1255,133 @@ mod tests {
             beam("nomlc", &[(0.0, "NONE"), (0.0, "NONE")]).moving_leaves(),
             None
         );
+    }
+
+    // ── Stacked MLC geometry ─────────────────────────────────────────────────
+
+    /// Two banks of `pairs` leaves `width` mm wide, the second offset along the
+    /// boundary axis by `stagger` — the half-leaf offset of a stacked MLC.
+    fn stacked(pairs: usize, width: f32, stagger: f32) -> RtMlcDefinition {
+        let mut def = one_layer("MLCX1", pairs, width);
+        let mut second = one_layer("MLCX2", pairs, width);
+        for b in &mut second.layers[0].leaf_boundaries_mm {
+            *b += stagger;
+        }
+        def.layers.push(second.layers.remove(0));
+        def.encoding = MlcEncoding::VendorLayered;
+        def
+    }
+
+    #[test]
+    fn a_single_layer_strip_list_is_just_its_leaf_rows() {
+        let def = one_layer("MLCX", 3, 10.0);
+        let strips = def.strips(&[3]);
+        assert_eq!(strips.len(), 3);
+        assert_eq!(
+            strips.iter().map(|s| (s.b0, s.b1)).collect::<Vec<_>>(),
+            vec![(-15.0, -5.0), (-5.0, 5.0), (5.0, 15.0)]
+        );
+        assert_eq!(
+            strips.iter().map(|s| s.pair.clone()).collect::<Vec<_>>(),
+            vec![vec![Some(0)], vec![Some(1)], vec![Some(2)]]
+        );
+    }
+
+    #[test]
+    fn the_half_leaf_stagger_doubles_the_strips() {
+        // Layer 1 rows are [-10,0) and [0,10); layer 2's are shifted by +5. The
+        // union of the boundaries is what gives the pair its 5 mm effective
+        // resolution, and it is what the strip decomposition has to reproduce.
+        let def = stacked(2, 10.0, 5.0);
+        let strips = def.strips(&[2, 2]);
+        assert_eq!(
+            strips
+                .iter()
+                .map(|s| (s.b0, s.b1, s.pair.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                // Below layer 2's stack: layer 1 alone.
+                (-10.0, -5.0, vec![Some(0), None]),
+                (-5.0, 0.0, vec![Some(0), Some(0)]),
+                (0.0, 5.0, vec![Some(1), Some(0)]),
+                (5.0, 10.0, vec![Some(1), Some(1)]),
+                // Above layer 1's stack: layer 2 alone.
+                (10.0, 15.0, vec![None, Some(1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_opening_is_the_intersection_of_the_layers() {
+        let def = stacked(2, 10.0, 5.0);
+        let strips = def.strips(&[2, 2]);
+        // Layer 1: both pairs open −30…30. Layer 2: pair 0 open −10…40, pair 1
+        // closed at 0.
+        let positions = vec![
+            Some(vec![-30.0, -30.0, 30.0, 30.0]),
+            Some(vec![-10.0, 0.0, 40.0, 0.0]),
+        ];
+
+        let openings: Vec<Option<(f32, f32)>> =
+            strips.iter().map(|s| def.opening(s, &positions)).collect();
+        assert_eq!(
+            openings,
+            vec![
+                // Layer 1 alone, so its own opening.
+                Some((-30.0, 30.0)),
+                // Both: the narrower bank A of layer 2 wins on the left, the
+                // narrower bank B of layer 1 on the right.
+                Some((-10.0, 30.0)),
+                Some((-10.0, 30.0)),
+                // Layer 2's pair 1 is closed, so the strip is closed however
+                // wide layer 1 stands.
+                None,
+                // Layer 2 alone, and it is closed there too.
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_layer_a_control_point_carries_no_positions_for_is_skipped() {
+        let def = stacked(2, 10.0, 5.0);
+        let positions = vec![Some(vec![-30.0, -30.0, 30.0, 30.0]), None];
+        // Only layer 1 is addressable, so only its boundaries cut the axis.
+        let pairs = def.pair_counts(&positions);
+        assert_eq!(pairs, vec![2, 0]);
+        let strips = def.strips(&pairs);
+        assert_eq!(strips.len(), 2);
+        assert_eq!(def.opening(&strips[0], &positions), Some((-30.0, 30.0)));
+    }
+
+    #[test]
+    fn a_definition_knows_whether_its_layers_share_an_axis() {
+        assert!(one_layer("MLCX", 2, 10.0).is_coaxial());
+        assert!(stacked(2, 10.0, 5.0).is_coaxial());
+        let mut mixed = stacked(2, 10.0, 5.0);
+        mixed.layers[1].travel_angle_deg = 90.0;
+        assert!(!mixed.is_coaxial());
+        assert!(mixed.layers[1].travel_is_y());
+        assert!(!mixed.layers[0].travel_is_y());
+    }
+
+    #[test]
+    fn moving_leaves_are_reported_per_layer() {
+        let mut b = beam("dual", &[(0.0, "NONE"), (0.0, "NONE")]);
+        b.mlc = Some(stacked(1, 10.0, 5.0));
+        // Layer 1 sweeps; layer 2 stays parked.
+        b.control_points[0].mlc_leaf_positions_mm =
+            vec![Some(vec![-10.0, 10.0]), Some(vec![-5.0, 5.0])];
+        b.control_points[1].mlc_leaf_positions_mm =
+            vec![Some(vec![-20.0, 10.0]), Some(vec![-5.0, 5.0])];
+
+        let per_layer = b.moving_leaves_per_layer();
+        assert_eq!(per_layer.len(), 2);
+        assert_eq!(per_layer[0], Some(vec![true, false]));
+        // A layer that never moves hides nothing, so it reports `None`.
+        assert_eq!(per_layer[1], None);
+        // The single-layer helper still speaks for the primary layer.
+        assert_eq!(b.moving_leaves(), per_layer[0]);
     }
 
     #[test]

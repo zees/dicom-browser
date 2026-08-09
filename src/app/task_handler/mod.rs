@@ -157,6 +157,9 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerError { tab_idx, error } => {
                     self.on_series_viewer_error(tab_idx, error)
                 }
+                TaskResult::SeriesViewerWarning { tab_idx, message } => {
+                    self.on_series_viewer_warning(tab_idx, message)
+                }
                 TaskResult::SeriesViewerDone { tab_idx } => self.on_series_viewer_done(tab_idx),
                 TaskResult::SeriesViewerSpacing {
                     tab_idx,
@@ -165,6 +168,10 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerIop { tab_idx, iop } => {
                     self.on_series_viewer_iop(tab_idx, iop)
                 }
+                TaskResult::SeriesViewerPatientPosition {
+                    tab_idx,
+                    patient_position,
+                } => self.on_series_viewer_patient_position(tab_idx, patient_position),
                 TaskResult::SeriesViewerModality { tab_idx, modality } => {
                     self.on_series_viewer_modality(tab_idx, modality)
                 }

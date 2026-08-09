@@ -103,6 +103,15 @@ impl AttributeEditorDialog {
                     ui.add_enabled_ui(has_adapted, |ui| {
                         ui.selectable_value(&mut state.view_mode, ViewMode::Adapted, "Adapted");
                     });
+                    ui.separator();
+                    let can_copy = !state.raw_value.is_empty();
+                    if ui
+                        .add_enabled(can_copy, egui::Button::new("📋 Copy value"))
+                        .on_hover_text("Copy the full raw value to the clipboard")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(state.raw_value.clone());
+                    }
                 });
 
                 ui.separator();
@@ -118,9 +127,13 @@ impl AttributeEditorDialog {
                                         .color(Color32::GRAY),
                                 );
                             } else {
-                                let mut v = state.raw_value.clone();
+                                // `&str` is an immutable `TextBuffer`: still selectable
+                                // and copyable, but Cut/typing cannot pretend to edit a
+                                // value that is never written back.
+                                let mut v: &str = state.raw_value.as_str();
                                 ui.add(
                                     egui::TextEdit::multiline(&mut v)
+                                        .id(egui::Id::new("attr_detail_value"))
                                         .desired_width(f32::INFINITY)
                                         .font(egui::TextStyle::Monospace),
                                 );

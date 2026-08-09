@@ -20,6 +20,10 @@ pub(super) struct InstanceResult {
     pub spacing_mm: Option<(f32, f32, f32)>,
     /// ImageOrientationPatient (0020,0037): six direction cosines.
     pub iop: Option<[f32; 6]>,
+    /// PatientPosition (0018,5100) — how the patient lay in the scanner. The
+    /// fallback source for the RT beam frame when the plan carries no patient
+    /// setup; `None` when the instance states none or states nonsense.
+    pub patient_position: Option<crate::model::PatientPosition>,
     /// DICOM Modality (0008,0060), uppercased — `"CT"`, `"MR"`, `"PT"`, etc.
     pub modality: Option<String>,
     /// SOPInstanceUID (0008,0018).
@@ -174,6 +178,14 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
             ])
         });
 
+    // PatientPosition (0018,5100): HFS, FFS, HFP, …
+    let patient_position = obj
+        .element_opt(Tag(0x0018, 0x5100))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok())
+        .and_then(|s| crate::model::PatientPosition::parse(&s));
+
     // PixelSpacing (0028,0030): [row_spacing_mm, col_spacing_mm]
     let pixel_spacing = obj
         .element_opt(Tag(0x0028, 0x0030))
@@ -231,6 +243,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         window,
         spacing_mm: Some((dz, row_spacing, col_spacing)),
         iop,
+        patient_position,
         modality,
         sop_uid,
         sop_class_uid,
@@ -301,6 +314,7 @@ pub(super) fn decode_series_frames(
     let mut wl_sent = false;
     let mut spacing_sent = false;
     let mut iop_sent = false;
+    let mut patient_position_sent = false;
     let mut modality_sent = false;
     let mut native_ref_sent = false;
     let mut retrieved = 0usize;
@@ -313,6 +327,7 @@ pub(super) fn decode_series_frames(
                 window,
                 spacing_mm,
                 iop,
+                patient_position,
                 modality,
                 sop_uid,
                 sop_class_uid,
@@ -362,6 +377,15 @@ pub(super) fn decode_series_frames(
                             let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop: o });
                         }
                         iop_sent = true;
+                    }
+                    if !patient_position_sent {
+                        if let Some(p) = patient_position {
+                            let _ = tx.send(TaskResult::SeriesViewerPatientPosition {
+                                tab_idx,
+                                patient_position: p,
+                            });
+                        }
+                        patient_position_sent = true;
                     }
                     if !modality_sent {
                         if let Some(m) = modality.clone() {

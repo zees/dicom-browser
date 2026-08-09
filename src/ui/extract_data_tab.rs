@@ -316,14 +316,16 @@ impl ExtractDataTab {
             new_drag_active = false;
         }
 
-        // Ctrl+C / Event::Copy — dual-path for Linux and Windows
-        let should_copy = ctx.input_mut(|i| {
-            let via_event = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            if via_event {
-                i.events.retain(|e| !matches!(e, egui::Event::Copy));
-            }
-            via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
-        });
+        // Ctrl+C / Event::Copy — dual-path for Linux and Windows. Skipped while a
+        // text field (search box, preset name) has focus so it keeps its own copy.
+        let should_copy = !ctx.text_edit_focused()
+            && ctx.input_mut(|i| {
+                let via_event = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+                if via_event {
+                    i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                }
+                via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+            });
 
         // We need rows in scope to pass to copy_selection; borrow Done arm.
         let rows = match &self.result_state {

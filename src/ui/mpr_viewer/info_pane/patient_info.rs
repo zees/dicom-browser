@@ -2,7 +2,7 @@ use egui::{Color32, RichText, Ui};
 
 use super::super::geometry::{patient_to_voxel_unclamped, voxel_to_patient};
 use super::super::types::PaneDirtyFlags;
-use super::super::{MprViewer, format_dicom_date, format_patient_name};
+use super::super::{MprViewer, format_dicom_date};
 use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
@@ -83,13 +83,61 @@ fn value_cell(ui: &mut Ui, text: &str) {
         .on_hover_text(text);
 }
 
+/// The `image / plan` patient-position line, plus the hover text that spells
+/// out where each half came from.
+///
+/// Two sources, shown side by side rather than merged, because they are two
+/// different statements and the geometry only uses one of them: the plan's
+/// patient setup is what the beam angles were authored against, and the image
+/// series' (0018,5100) is the fallback the viewer resolves to when the plan is
+/// silent. Seeing them disagree is the point — that is a plan being viewed on a
+/// series it was not planned on.
+fn patient_position_row(viewer: &MprViewer) -> Option<(String, bool, String)> {
+    let image = viewer.image_patient_position;
+    let plan_positions = viewer
+        .rt_plan
+        .as_ref()
+        .map(|plan| plan.patient_positions())
+        .unwrap_or_default();
+    if image.is_none() && plan_positions.is_empty() {
+        return None;
+    }
+
+    let image_txt = image.map_or("—".to_owned(), |p| p.as_str().to_owned());
+    // A plan may name more than one — Patient Position sits on the patient
+    // setup and each beam references its own, so a machine that writes one
+    // setup per beam can disagree with itself. Rare, but real, and silently
+    // showing the first would be a lie about the rest.
+    let plan_txt = match plan_positions.as_slice() {
+        [] => "—".to_owned(),
+        [single] => single.as_str().to_owned(),
+        many => many
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let mixed = plan_positions.len() > 1;
+
+    let mut hover = String::from("Patient Position (0018,5100)\n");
+    hover.push_str(&format!("Image series: {image_txt}\n"));
+    hover.push_str(&format!("RT Plan: {plan_txt}"));
+    if mixed {
+        hover.push_str(
+            "\n\nThe plan's beams reference patient setups that disagree. \
+             Each beam is drawn in its own.",
+        );
+    } else if plan_positions.is_empty() {
+        hover.push_str("\n\nThe plan states no patient setup; beam geometry uses the image's.");
+    }
+    Some((format!("{image_txt} / {plan_txt}"), mixed, hover))
+}
+
 pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
-    let p = &viewer.patient;
-    let has_patient_info =
-        !p.name.is_empty() || !p.id.is_empty() || !p.birth_date.is_empty() || !p.sex.is_empty();
+    let position_row = patient_position_row(viewer);
 
-    if !has_patient_info && viewer.rt_bundle_info.is_none() {
+    if position_row.is_none() && viewer.rt_bundle_info.is_none() {
         ui.label(
             RichText::new("No patient metadata loaded.")
                 .small()
@@ -103,34 +151,21 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
         .num_columns(2)
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
-            if !p.name.is_empty() {
-                ui.label(RichText::new("Name").color(dim).small());
-                value_cell(ui, &format_patient_name(&p.name));
-                ui.end_row();
-            }
-            if !p.id.is_empty() {
-                ui.label(RichText::new("ID").color(dim).small());
-                value_cell(ui, &p.id);
-                ui.end_row();
-            }
-            if !p.birth_date.is_empty() {
-                ui.label(RichText::new("DOB").color(dim).small());
-                ui.label(
-                    RichText::new(format_dicom_date(&p.birth_date))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.end_row();
-            }
-            if !p.sex.is_empty() {
-                ui.label(RichText::new("Sex").color(dim).small());
-                ui.label(RichText::new(&p.sex).small().color(TEXT_PRIMARY));
+            if let Some((text, mixed, hover)) = &position_row {
+                ui.label(RichText::new("Orientation").color(dim).small());
+                let color = if *mixed {
+                    egui::Color32::from_rgb(230, 160, 30)
+                } else {
+                    TEXT_PRIMARY
+                };
+                ui.add(egui::Label::new(RichText::new(text).small().color(color)).truncate())
+                    .on_hover_text(hover);
                 ui.end_row();
             }
 
             if let Some(info) = &viewer.rt_bundle_info {
                 if !info.label.is_empty() {
-                    ui.label(RichText::new("Plan").color(dim).small());
+                    ui.label(RichText::new("Label").color(dim).small());
                     value_cell(ui, &info.label);
                     ui.end_row();
                 }

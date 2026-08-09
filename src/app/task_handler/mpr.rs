@@ -68,6 +68,20 @@ impl DicomBrowserApp {
         self.status = format!("Series viewer error: {error}");
     }
 
+    /// A non-fatal load problem: keep the tab loading/usable, just record the
+    /// notice for the viewer's banner and the status line.
+    pub(super) fn on_series_viewer_warning(&mut self, tab_idx: usize, message: String) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.warnings.push(message.clone());
+        }
+        self.status = format!(
+            "Series viewer warning: {}",
+            message.lines().next().unwrap_or(&message)
+        );
+    }
+
     pub(super) fn on_series_viewer_done(&mut self, tab_idx: usize) {
         // Mark as done; finalized in `finalize_completed_mpr_builds` once
         // `frame_inbox` is empty for this tab so we don't clear loading
@@ -88,6 +102,18 @@ impl DicomBrowserApp {
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.pending.iop = Some(iop);
+        }
+    }
+
+    pub(super) fn on_series_viewer_patient_position(
+        &mut self,
+        tab_idx: usize,
+        patient_position: crate::model::PatientPosition,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.image_patient_position = Some(patient_position);
         }
     }
 

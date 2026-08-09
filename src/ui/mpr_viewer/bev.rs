@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use crate::model::{ImageVolume, RtControlPoint, RtPlanBeam};
+use crate::model::{ImageVolume, PatientPosition, RtControlPoint, RtPlanBeam};
 
 use super::geometry::{add3, cross3, dot3, normalize3, scale3};
 
@@ -29,6 +29,7 @@ pub(super) fn compute_bev_projection(
     vol: &ImageVolume,
     primary_iop: [f32; 6],
     control_point: &RtControlPoint,
+    patient_position: PatientPosition,
     iso_center_override: Option<[f32; 3]>,
     extent_override: Option<f32>,
 ) -> BevProjection {
@@ -36,11 +37,18 @@ pub(super) fn compute_bev_projection(
         .or(control_point.isocenter_mm)
         .unwrap_or_else(|| volume_center_patient_mm(vol, primary_iop));
 
-    let beam_dir = beam_direction(
+    // The whole frame is built in the room and rotated into the patient once,
+    // by the patient position. Rotating it as a unit is what keeps it a frame:
+    // the rotation is proper, so the axes stay orthonormal and right-handed and
+    // the collimator rotation below is unaffected by which position it is.
+    let beam_room = beam_direction(
         control_point.gantry_angle_deg,
         control_point.patient_support_angle_deg,
     );
-    let (right_beam, up_beam) = beam_frame_axes(beam_dir, control_point.patient_support_angle_deg);
+    let (right_room, up_room) = beam_frame_axes(beam_room, control_point.patient_support_angle_deg);
+    let beam_dir = patient_position.to_patient(beam_room);
+    let right_beam = patient_position.to_patient(right_room);
+    let up_beam = patient_position.to_patient(up_room);
 
     let collimator_rad = control_point.collimator_angle_deg.to_radians();
     let right = rotate_about_axis(right_beam, beam_dir, collimator_rad);
@@ -85,11 +93,26 @@ pub(super) fn beam_reference_isocenter(
         .unwrap_or_else(|| volume_center_patient_mm(vol, primary_iop))
 }
 
-pub(super) fn beam_extent_mm(beam: &RtPlanBeam, vol: &ImageVolume, primary_iop: [f32; 6]) -> f32 {
+pub(super) fn beam_extent_mm(
+    beam: &RtPlanBeam,
+    vol: &ImageVolume,
+    primary_iop: [f32; 6],
+    patient_position: PatientPosition,
+) -> f32 {
     let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
     beam.control_points
         .iter()
-        .map(|cp| compute_bev_projection(vol, primary_iop, cp, Some(iso_center_mm), None).extent_mm)
+        .map(|cp| {
+            compute_bev_projection(
+                vol,
+                primary_iop,
+                cp,
+                patient_position,
+                Some(iso_center_mm),
+                None,
+            )
+            .extent_mm
+        })
         .fold(50.0_f32, f32::max)
 }
 
@@ -99,6 +122,7 @@ pub(super) fn render_bev_image(
     primary_iop: [f32; 6],
     beam: &RtPlanBeam,
     control_point: &RtControlPoint,
+    patient_position: PatientPosition,
     wc: f64,
     ww: f64,
     size_px: usize,
@@ -109,6 +133,7 @@ pub(super) fn render_bev_image(
         vol,
         primary_iop,
         control_point,
+        patient_position,
         Some(iso_center_mm),
         Some(extent_mm),
     );
@@ -179,6 +204,7 @@ pub(super) fn render_beam_plane_slice(
     primary_iop: [f32; 6],
     beam: &RtPlanBeam,
     control_point: &RtControlPoint,
+    patient_position: PatientPosition,
     wc: f64,
     ww: f64,
     size_px: usize,
@@ -192,6 +218,7 @@ pub(super) fn render_beam_plane_slice(
         vol,
         primary_iop,
         control_point,
+        patient_position,
         Some(iso_center_mm),
         Some(extent_mm),
     );
@@ -238,9 +265,15 @@ pub(super) fn render_beam_plane_slice(
     }
 }
 
-/// Unit vector the beam travels along (source → isocenter) in patient LPS for a
-/// head-first supine patient, from the IEC 61217 gantry and patient-support
-/// angles.
+/// Unit vector the beam travels along (source → isocenter) in the **room**
+/// frame, from the IEC 61217 gantry and patient-support angles.
+///
+/// The room frame is written in patient-LPS components, which makes it
+/// identical to patient LPS for a head-first supine patient and *only* for one:
+/// [`PatientPosition::to_patient`] turns it into the real patient's frame, and
+/// [`compute_bev_projection`] applies that to the whole beam frame at once.
+/// Callers that genuinely want the room — the room's-eye linac badge, whose
+/// scene is built there — use this directly.
 ///
 /// The couch turns the patient about the room-vertical axis, which for HFS is
 /// the patient's A-P axis (+Y): the beam direction is the couch-0 direction
@@ -257,12 +290,15 @@ pub(super) fn beam_direction(gantry_deg: f32, couch_deg: f32) -> [f32; 3] {
     ])
 }
 
-/// Screen-right and screen-up of the beam's-eye view, in patient LPS, before
-/// the collimator angle is applied.
+/// Screen-right and screen-up of the beam's-eye view, in the room frame (see
+/// [`beam_direction`]), before the collimator angle is applied.
 ///
-/// The reference up is the **machine's** longitudinal axis — patient-superior
-/// turned by the couch angle — which is the beam-limiting-device frame the
-/// leaves are drawn in. Two things follow, and both are the point:
+/// The reference up is the **machine's** longitudinal axis — the couch's own
+/// axis, turned by the couch angle — which is the beam-limiting-device frame
+/// the leaves are drawn in. Which anatomy that puts at the top of the image is
+/// the patient position's business, not this function's: head-first sends the
+/// crown up, feet-first sends the feet up, and both are correct pictures of the
+/// same machine. Two things follow, and both are the point:
 ///
 /// - It is *exactly* perpendicular to `beam_direction(g, couch)` for every pair
 ///   of angles, because the couch rotation turns the beam direction and this
@@ -406,7 +442,24 @@ fn sample_trilinear(vol: &ImageVolume, zf: f32, yf: f32, xf: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{beam_direction, beam_frame_axes};
+    use super::{PatientPosition, beam_direction, beam_frame_axes};
+
+    /// The full beam frame in patient LPS, the way `compute_bev_projection`
+    /// builds it: room frame first, then one rotation by the patient position.
+    /// Returns `(beam_dir, right, up)`.
+    fn patient_frame(
+        gantry_deg: f32,
+        couch_deg: f32,
+        position: PatientPosition,
+    ) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let beam_room = beam_direction(gantry_deg, couch_deg);
+        let (right_room, up_room) = beam_frame_axes(beam_room, couch_deg);
+        (
+            position.to_patient(beam_room),
+            position.to_patient(right_room),
+            position.to_patient(up_room),
+        )
+    }
 
     fn assert_vec3_close(actual: [f32; 3], expected: [f32; 3]) {
         for (actual_component, expected_component) in actual.into_iter().zip(expected) {
@@ -505,6 +558,93 @@ mod tests {
                         "couch {couch_deg}: {axis} turned {turned:.1}° \
                          between gantry {a} and {b}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A head-first supine plan must look *exactly* as it did before the
+    /// patient position entered the beam frame — the room frame and patient LPS
+    /// are the same thing there, and every existing test above pins the room.
+    #[test]
+    fn head_first_supine_leaves_the_beam_frame_alone() {
+        for couch_deg in [0.0, 45.0, 90.0, 270.0] {
+            for gantry_deg in [0.0, 37.0, 90.0, 180.0, 271.0] {
+                let beam_room = beam_direction(gantry_deg, couch_deg);
+                let (right_room, up_room) = beam_frame_axes(beam_room, couch_deg);
+                let (beam, right, up) = patient_frame(gantry_deg, couch_deg, PatientPosition::Hfs);
+                assert_vec3_close(beam, beam_room);
+                assert_vec3_close(right, right_room);
+                assert_vec3_close(up, up_room);
+            }
+        }
+    }
+
+    /// The reported bug. A feet-first supine patient is turned 180° about the
+    /// room vertical, so the same machine angles land on the other side of the
+    /// body and the beam's-eye view puts the feet at the top — the aperture is
+    /// drawn in the machine's frame and does not move, so getting this wrong
+    /// shows up as anatomy rotated 180° under the leaves.
+    #[test]
+    fn feet_first_supine_turns_the_beam_frame_by_180_degrees() {
+        // Gantry 0 is an AP beam either way: it travels along the couch's
+        // rotation axis, which no patient position touches.
+        let (beam, right, up) = patient_frame(0.0, 0.0, PatientPosition::Ffs);
+        assert_vec3_close(beam, [0.0, 1.0, 0.0]);
+        // …but the image is mirrored: screen-right is the patient's right and
+        // screen-up is inferior, both the opposite of the HFS picture.
+        assert_vec3_close(right, [-1.0, 0.0, 0.0]);
+        assert_vec3_close(up, [0.0, 0.0, -1.0]);
+
+        // Gantry 90: the source stands on the patient's right, so the beam
+        // travels toward their left (+x), where HFS has it travelling to −x.
+        let (beam, _, up) = patient_frame(90.0, 0.0, PatientPosition::Ffs);
+        assert_vec3_close(beam, [1.0, 0.0, 0.0]);
+        assert_vec3_close(up, [0.0, 0.0, -1.0]);
+    }
+
+    /// Prone flips the *other* pair: the patient's left–right and the beam's
+    /// entry side both reverse, while the head stays at the top of the view.
+    #[test]
+    fn prone_flips_left_right_and_entry_side_but_not_the_head() {
+        let (beam, right, up) = patient_frame(0.0, 0.0, PatientPosition::Hfp);
+        // Gantry 0 is still straight down onto the couch — which is now the
+        // patient's back, so the beam runs posterior → anterior.
+        assert_vec3_close(beam, [0.0, -1.0, 0.0]);
+        assert_vec3_close(right, [-1.0, 0.0, 0.0]);
+        assert_vec3_close(up, [0.0, 0.0, 1.0]);
+    }
+
+    /// Whatever the position, the frame stays an orthonormal right-handed
+    /// camera: `right = beam × up`. A left-handed frame would mirror the BEV,
+    /// which is the same clinical error as putting the beam on the wrong side.
+    #[test]
+    fn every_position_keeps_an_orthonormal_right_handed_frame() {
+        use PatientPosition as P;
+        for position in [
+            P::Hfs,
+            P::Ffs,
+            P::Hfp,
+            P::Ffp,
+            P::Hfdr,
+            P::Hfdl,
+            P::Ffdr,
+            P::Ffdl,
+        ] {
+            for couch_i in 0..12 {
+                for gantry_i in 0..12 {
+                    let (g, t) = (gantry_i as f32 * 30.0, couch_i as f32 * 30.0);
+                    let (beam, right, up) = patient_frame(g, t, position);
+                    let ctx = format!("{} g={g} t={t}", position.as_str());
+                    assert!(dot(beam, right).abs() <= 1e-4, "{ctx}");
+                    assert!(dot(beam, up).abs() <= 1e-4, "{ctx}");
+                    assert!(dot(right, up).abs() <= 1e-4, "{ctx}");
+                    let cross = [
+                        beam[1] * up[2] - beam[2] * up[1],
+                        beam[2] * up[0] - beam[0] * up[2],
+                        beam[0] * up[1] - beam[1] * up[0],
+                    ];
+                    assert!(dot(cross, right) > 0.999, "{ctx}: frame is left-handed");
                 }
             }
         }

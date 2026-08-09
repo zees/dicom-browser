@@ -36,7 +36,8 @@ use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::for_graph::{ForGraph, RegItem, identity4, parse_registration_items};
 use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{
-    ReferencedImage, decode_reference_images, materialize_structures, parse_rtstruct,
+    ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
+    parse_rtstruct,
 };
 use super::seg_worker::{
     is_image_sop_class, load_source_volume, materialize_segments, parse_seg_instance,
@@ -212,6 +213,7 @@ pub(super) fn load_kos_into_mpr(
     let background = build_background(
         &backend,
         &study_uid,
+        &ReferenceOrigin::new("KO", "", &sop_uid),
         &reference_images,
         &struct_parsed,
         &seg_parsed,
@@ -346,6 +348,7 @@ struct Background {
 fn build_background(
     backend: &Arc<dyn DicomBackend>,
     kos_study_uid: &str,
+    kos_origin: &ReferenceOrigin,
     images: &[ReferencedImage],
     struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
     seg_parsed: &[super::seg_worker::ParsedSegInstance],
@@ -358,7 +361,8 @@ fn build_background(
 
     // (a) KOS references images directly — the common case.
     if !images.is_empty() {
-        let decoded = decode_reference_images(backend, images, kos_study_uid, tab_idx, tx, ctx)?;
+        let decoded =
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_idx, tx, ctx)?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,
@@ -370,12 +374,22 @@ fn build_background(
     }
 
     // (b) No images, but an RTSTRUCT references its own image set.
-    if let Some(refs) = struct_parsed
+    if let Some(parsed) = struct_parsed
         .iter()
-        .map(|p| &p.referenced_images)
-        .find(|r| !r.is_empty())
+        .find(|p| !p.referenced_images.is_empty())
     {
-        let decoded = decode_reference_images(backend, refs, kos_study_uid, tab_idx, tx, ctx)?;
+        // The references now come from the RTSTRUCT, not the KOS — report failures
+        // against the object that actually carries them.
+        let origin = ReferenceOrigin::new("RTSTRUCT", &parsed.ss_label, &parsed.sop_uid);
+        let decoded = decode_reference_images(
+            backend,
+            &parsed.referenced_images,
+            kos_study_uid,
+            &origin,
+            tab_idx,
+            tx,
+            ctx,
+        )?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,

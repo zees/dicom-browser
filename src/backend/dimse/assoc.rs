@@ -1,10 +1,14 @@
 use super::BackendError;
 use crate::backend::tls;
-use crate::config::DimseConfig;
+use crate::config::{DimseConfig, resolve_uid_manufacturer};
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions, TlsStream};
 use dicom_ul::pdu::{Pdu, PresentationContextNegotiated};
 use log::{debug, error};
 use std::time::Duration;
+
+/// UID root of every SOP class defined by the DICOM Standard; anything else is
+/// vendor-private and may well be unknown to a peer.
+const DICOM_STANDARD_UID_ROOT: &str = "1.2.840.10008";
 
 pub(super) enum DimseClientAssociation {
     Plain(ClientAssociation<std::net::TcpStream>),
@@ -165,6 +169,19 @@ pub(super) fn establish_dimse_assoc(
     config: &DimseConfig,
     operation: &str,
 ) -> Result<DimseClientAssociation, EstablishError> {
+    establish_dimse_assoc_for(opts, config, operation, None)
+}
+
+/// Like [`establish_dimse_assoc`], but told the sole abstract syntax the caller
+/// proposed, so a rejection can be explained (see [`dimse_abstract_syntax_hint`]).
+pub(super) fn establish_dimse_assoc_for(
+    opts: ClientAssociationOptions,
+    config: &DimseConfig,
+    operation: &str,
+    abstract_syntax: Option<&str>,
+) -> Result<DimseClientAssociation, EstablishError> {
+    let syntax_hint =
+        |error: &str| abstract_syntax.map_or_else(String::new, |a| dimse_abstract_syntax_hint(error, a));
     let permanent = |error: BackendError| EstablishError {
         class: EstablishClass::Permanent,
         error,
@@ -201,7 +218,12 @@ pub(super) fn establish_dimse_assoc(
             .server_name(&server_name)
             .establish_with_tls(&connect_address)
             .map_err(|e| {
-                let hint = dimse_client_cert_hint(&e.to_string(), has_identity);
+                let text = e.to_string();
+                let hint = format!(
+                    "{}{}",
+                    dimse_client_cert_hint(&text, has_identity),
+                    syntax_hint(&text)
+                );
                 error!(
                     "{operation}: TLS association to {connect_address} (server_name={server_name}) failed: {e}{hint}"
                 );
@@ -215,7 +237,8 @@ pub(super) fn establish_dimse_assoc(
     } else {
         debug!("{operation}: establishing plain DIMSE association to {connect_address}");
         let assoc = opts.establish_with(&connect_address).map_err(|e| {
-            let hint = dimse_tls_mismatch_hint(&e.to_string());
+            let text = e.to_string();
+            let hint = format!("{}{}", dimse_tls_mismatch_hint(&text), syntax_hint(&text));
             error!("{operation}: plain association to {connect_address} failed: {e}{hint}");
             EstablishError {
                 class: classify_establish_error(&e),
@@ -259,6 +282,39 @@ pub(super) fn dimse_client_cert_hint(error: &str, has_identity: bool) -> &'stati
     } else {
         " — server may require a client certificate (mutual TLS); configure one in connection settings"
     }
+}
+
+/// Returns a hint when an association was *rejected* and the only abstract
+/// syntax we proposed is one the peer plausibly does not know: a vendor-private
+/// SOP class (any UID outside the DICOM Standard's `1.2.840.10008` root), or an
+/// empty one because the source index never recorded a SOP Class UID.
+///
+/// PS3.8 §7.1.1.13 lets an SCP that finds no acceptable presentation context
+/// reject the whole association instead of rejecting just the context, and the
+/// A-ASSOCIATE-RJ reason is typically the useless "no reason given" — leaving
+/// an error that looks like a connectivity or credentials problem when it is
+/// really an unsupported SOP class.
+pub(super) fn dimse_abstract_syntax_hint(error: &str, abstract_syntax: &str) -> String {
+    if !error.to_ascii_lowercase().contains("rejected") {
+        return String::new();
+    }
+    let abstract_syntax = abstract_syntax.trim();
+    if abstract_syntax.is_empty() {
+        return " — no SOP Class UID is recorded for these instances, so no usable presentation \
+                context could be proposed"
+            .to_owned();
+    }
+    if abstract_syntax.starts_with(DICOM_STANDARD_UID_ROOT) {
+        return String::new();
+    }
+    let vendor = match resolve_uid_manufacturer(abstract_syntax) {
+        Some(name) => format!("{name}-private"),
+        None => "private".to_owned(),
+    };
+    format!(
+        " — the target may not accept SOP class {abstract_syntax} ({vendor}); add it to the \
+         archive's supported storage SOP classes"
+    )
 }
 
 /// Returns a hint when a plain DIMSE connection receives what looks like TLS bytes.
@@ -387,6 +443,48 @@ mod tests {
 
         config.tls_client_cert = Some("/nonexistent/client.pem".to_owned());
         assert!(dimse_client_identity(&config).is_err());
+    }
+
+    #[test]
+    fn private_sop_class_explains_a_rejection() {
+        // A Varian-private storage SOP class: the SCP has no matching abstract
+        // syntax and rejects the whole association with the least informative
+        // reason code there is.
+        let hint = dimse_abstract_syntax_hint(
+            "association rejected no reason given",
+            "1.2.246.352.70.1.70",
+        );
+        assert!(hint.contains("1.2.246.352.70.1.70"), "{hint}");
+        assert!(hint.contains("Varian-private"), "{hint}");
+    }
+
+    #[test]
+    fn unknown_root_is_still_flagged_as_private() {
+        let hint =
+            dimse_abstract_syntax_hint("association rejected no reason given", "1.3.9.9.9.1.2.3");
+        assert!(hint.contains("(private)"), "{hint}");
+    }
+
+    #[test]
+    fn missing_sop_class_is_named_as_the_cause() {
+        let hint = dimse_abstract_syntax_hint("association rejected no reason given", "  ");
+        assert!(hint.contains("No SOP Class UID is recorded") || hint.contains("no SOP Class UID"));
+    }
+
+    #[test]
+    fn standard_sop_classes_and_non_rejections_get_no_hint() {
+        // RT Plan Storage — a rejection here means something else entirely.
+        assert!(
+            dimse_abstract_syntax_hint(
+                "association rejected no reason given",
+                "1.2.840.10008.5.1.4.1.1.481.5"
+            )
+            .is_empty()
+        );
+        // Not a rejection: the SOP class is irrelevant to a connect failure.
+        assert!(
+            dimse_abstract_syntax_hint("connection refused", "1.2.246.352.70.1.70").is_empty()
+        );
     }
 
     #[test]

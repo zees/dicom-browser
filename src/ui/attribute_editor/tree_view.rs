@@ -49,13 +49,20 @@ impl AttributeEditorDialog {
                 new_drag_active = false;
             }
 
-            let should_copy = ui.ctx().input_mut(|i| {
-                let via_event = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-                if via_event {
-                    i.events.retain(|e| !matches!(e, egui::Event::Copy));
-                }
-                via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
-            });
+            // Ctrl+C copies the cell selection — but never when a text field owns
+            // the keyboard. The search bar and the detail dialog are drawn after the
+            // tree, so swallowing `Event::Copy` here would leave their own selection
+            // uncopyable and silently put the table selection on the clipboard
+            // instead. Short-circuit: when a text edit has focus we must not even
+            // look at the events, or we'd strip the event out from under it.
+            let should_copy = !ui.ctx().text_edit_focused()
+                && ui.ctx().input_mut(|i| {
+                    let via_event = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+                    if via_event {
+                        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                    }
+                    via_event || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+                });
             if should_copy && let (Some(a), Some(c)) = (prev_anchor, prev_cursor) {
                 ui.ctx().copy_text(copy_attr_selection(&rows, a, c));
             }

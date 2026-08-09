@@ -101,7 +101,13 @@ pub(super) fn render_mlc_view(
         .min(beam.control_points.len().saturating_sub(1));
     let cp = beam.control_points[cp_idx].clone();
     let iso_center = bev::beam_reference_isocenter(&beam, &vol, iop);
-    let projection = bev::compute_bev_projection(&vol, iop, &cp, Some(iso_center), None);
+    let patient_position = viewer.patient_position(Some(&beam));
+    // Whether that came from the data or is the HFS assumption — the overlay
+    // names the position either way, and must not pass the assumption off as a
+    // statement.
+    let patient_position_stated = viewer.stated_patient_position(Some(&beam)).is_some();
+    let projection =
+        bev::compute_bev_projection(&vol, iop, &cp, patient_position, Some(iso_center), None);
 
     // Jaws: use current CP, fall back to first CP that has the data.
     let jaws_x = cp
@@ -111,15 +117,18 @@ pub(super) fn render_mlc_view(
         .jaws_y_mm
         .or_else(|| beam.control_points.iter().find_map(|c| c.jaws_y_mm));
 
-    // View extent driven by MLC boundaries and jaws.
+    // View extent driven by MLC boundaries and jaws — the union over the layers,
+    // which may differ in height on a stacked MLC.
     let mlc_max = beam
         .mlc
         .as_ref()
-        .map(|m| {
-            m.leaf_boundaries_mm
+        .and_then(|m| {
+            m.layers
                 .iter()
-                .cloned()
-                .fold(0.0f32, |a, b| a.max(b.abs()))
+                .flat_map(|l| l.leaf_boundaries_mm.iter())
+                .fold(None, |a: Option<f32>, &b| {
+                    Some(a.map_or(b.abs(), |x| x.max(b.abs())))
+                })
         })
         .unwrap_or(100.0);
     let jaw_max = [
@@ -167,11 +176,14 @@ pub(super) fn render_mlc_view(
     // overlay — they hide the anatomy behind them without saying anything about
     // the delivery — so only the moving ones are drawn. `None` (a static field,
     // or leaf data that cannot be compared) draws them all.
-    let moving_leaves = beam.moving_leaves();
-    let hidden_leaves = moving_leaves
-        .as_ref()
-        .map(|m| m.iter().filter(|moved| !**moved).count())
-        .unwrap_or(0);
+    let moving_leaves = beam.moving_leaves_per_layer();
+    // Every layer, all in one colour, drawn straight on top of each other — a
+    // stacked MLC then reads as a conventional one whose leaves happen to
+    // overlap, which is what this pane wants: its job is the aperture against
+    // the anatomy, and a second hue plus a dashed outline turned that into a
+    // drawing of the collimator instead. The hover tooltip still names the layer
+    // when a leaf is asked about, and the overlay says how many layers there
+    // are, so a stacked drawing is never read as a single-layer beam.
 
     // Allocate the full available content rect.
     let rect = ui.available_rect_before_wrap();
@@ -246,9 +258,13 @@ pub(super) fn render_mlc_view(
         hover_pos,
         jaws_x,
         jaws_y,
-        mlc_def.as_ref(),
-        mlc_positions.as_deref(),
-        moving_leaves.as_deref(),
+        &crate::ui::mlc_view::MlcDraw {
+            def: mlc_def.as_ref(),
+            positions: &mlc_positions,
+            visible_leaves: &moving_leaves,
+            layer_shown: &[],
+            uniform_layer_color: true,
+        },
         cos_c,
         sin_c,
         scale,
@@ -283,6 +299,7 @@ pub(super) fn render_mlc_view(
             support_deg,
             region,
             FigureBody::for_patient(&viewer.patient),
+            patient_position,
         );
     }
 
@@ -295,11 +312,26 @@ pub(super) fn render_mlc_view(
         coll_deg,
         support_deg
     );
-    // The view is deliberately incomplete when leaves are dropped; say so, so a
-    // missing leaf is never read as missing plan data.
-    if hidden_leaves > 0 {
-        let word = if hidden_leaves == 1 { "leaf" } else { "leaves" };
-        overlay.push_str(&format!(" | {hidden_leaves} static {word} hidden"));
+    // Which way the patient lies decides where the anatomy lands under the
+    // aperture, and it is the one input to this picture that is not otherwise
+    // written on it — so it is always named, never only when it is surprising.
+    overlay.push_str(&format!(
+        " | {}{}",
+        patient_position.as_str(),
+        if patient_position_stated {
+            ""
+        } else {
+            " (assumed)"
+        }
+    ));
+    // The layers are drawn as one, so the picture alone does not say there are
+    // two of them.
+    if let Some(def) = mlc_def.as_ref().filter(|d| d.is_layered()) {
+        overlay.push_str(&format!(
+            " | {} · {} stacked MLC layers",
+            def.layer_summary(),
+            def.layers.len()
+        ));
     }
     painter.text(
         rect.min + Vec2::new(6.0, 4.0),

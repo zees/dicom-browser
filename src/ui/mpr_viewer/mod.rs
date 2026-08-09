@@ -106,6 +106,9 @@ pub struct MprViewer {
     pub window_center: f64,
     pub window_width: f64,
     pub error: Option<String>,
+    /// Non-fatal load notices (referenced images that were skipped, …). Shown as
+    /// a dismissible banner above the viewports; the viewer stays fully usable.
+    pub warnings: Vec<String>,
 
     // ── Per-viewport state: [0]=Axial, [1]=Coronal, [2]=Sagittal ────────────
     viewports: [ViewportState; 3],
@@ -126,6 +129,14 @@ pub struct MprViewer {
     /// section is collapsed. Only one meta pane can be open at a time.
     active_meta_pane: Option<InfoPaneKind>,
     rt_plan: Option<RtPlan>,
+    /// PatientPosition (0018,5100) of the loaded image series. The *fallback*
+    /// source for the RT beam frame: a plan states its own patient setup, and
+    /// that wins where it exists — see [`MprViewer::patient_position`].
+    ///
+    /// Deliberately not stored in `pending`, which `prepare_for_build` drains
+    /// into the finished `ImageVolume`; this outlives the build without being
+    /// threaded through it.
+    pub image_patient_position: Option<crate::model::PatientPosition>,
     bev_state: BevState,
     three_d_state: three_d::ThreeDState,
 
@@ -343,6 +354,7 @@ impl MprViewer {
             window_center: 0.0,
             window_width: 1.0,
             error: None,
+            warnings: Vec::new(),
             viewports: [
                 ViewportState::new(Plane::Axial),
                 ViewportState::new(Plane::Coronal),
@@ -388,6 +400,7 @@ impl MprViewer {
             active_info_pane: InfoPaneKind::Bev,
             active_meta_pane: None,
             rt_plan: None,
+            image_patient_position: None,
             bev_state: BevState::new(),
             three_d_state: three_d::ThreeDState::new(),
             reg_secondary: None,
@@ -425,6 +438,47 @@ impl MprViewer {
         match self.image_interpolation {
             ImageInterpolation::Linear => TextureOptions::LINEAR,
             ImageInterpolation::Nearest => TextureOptions::NEAREST,
+        }
+    }
+
+    /// Banner for non-fatal load notices: one collapsed line per warning (its
+    /// first line), expandable to the full detail, and a ✕ that clears them all.
+    /// Drawn before the viewport layout so it shrinks the grid instead of
+    /// overlapping it.
+    fn show_warning_banner(&mut self, ui: &mut egui::Ui) {
+        if self.warnings.is_empty() {
+            return;
+        }
+        let mut dismissed = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.colored_label(Color32::from_rgb(255, 190, 60), "⚠");
+                ui.vertical(|ui| {
+                    for (i, warning) in self.warnings.iter().enumerate() {
+                        let mut lines = warning.lines();
+                        let head = lines.next().unwrap_or_default();
+                        egui::CollapsingHeader::new(
+                            RichText::new(head).color(Color32::from_rgb(255, 190, 60)),
+                        )
+                        .id_salt(("mpr_warning", i))
+                        .show(ui, |ui| {
+                            for line in lines {
+                                ui.label(line);
+                            }
+                        });
+                    }
+                });
+                if ui
+                    .button("✕")
+                    .on_hover_text("Dismiss these notices")
+                    .clicked()
+                {
+                    dismissed = true;
+                }
+            });
+        });
+        if dismissed {
+            self.warnings.clear();
         }
     }
 
@@ -466,6 +520,7 @@ impl MprViewer {
         }
 
         self.poll_structure_cache_build(ui.ctx());
+        self.show_warning_banner(ui);
 
         // ── Layout ────────────────────────────────────────────────────────────
         //
@@ -787,13 +842,6 @@ impl MprViewer {
 }
 
 // ---------------------------------------------------------------------------
-
-/// Format a DICOM DS patient name (e.g. `"SMITH^JOHN^A"`) for display.
-/// Replaces `^` separators with spaces and trims trailing whitespace.
-pub(super) fn format_patient_name(raw: &str) -> String {
-    let formatted = raw.replace('^', " ");
-    formatted.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 /// Format a raw DICOM date string `YYYYMMDD` as `DD.MM.YYYY`.
 /// Returns the original string unchanged if it doesn't match the expected length.
