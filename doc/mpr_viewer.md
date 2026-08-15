@@ -9,7 +9,7 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 ```
 ┌──────────────────────────┬────────────────┐
 │                          │                │
-│       Axial (XY)         │  Coronal (XZ)  │
+│    Transversal (XY)      │  Coronal (XZ)  │
 │       top-left           │  top-right     │
 │                          │                │
 ├──────────────────────────┼────────────────┤
@@ -20,6 +20,8 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 └──────────────────────────┴────────────────┘
 ```
 
+The names above are the ones a head-first-supine transversal scan produces. Each viewport is in fact labelled from the **patient orientation of the data** — see [Plane labels](#plane-labels).
+
 Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, Overlay, or BEV). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
 
 The three viewports share a common 3-D cursor. Moving the cursor in any viewport instantly updates the slice position shown in the other two.
@@ -28,17 +30,26 @@ The three viewports share a common 3-D cursor. Moving the cursor in any viewport
 
 ## Viewports
 
-### Axial — top-left
+### Top-left — the acquisition plane
 
-Displays slices along the XY plane (looking down the Z / superior–inferior axis). Scrolling advances or retreats through slices in the Z direction.
+Displays the slices as they were acquired (the XY plane of the volume; for an ordinary CT, transversal). Scrolling advances or retreats through the stack.
 
-### Coronal — top-right
+### Top-right — reformat along the image rows
 
-Displays slices along the XZ plane (looking along the Y / anterior–posterior axis). Scrolling advances or retreats through slices in the Y direction.
+Displays the XZ plane of the volume (for an ordinary CT, coronal).
 
-### Sagittal — bottom-left
+### Bottom-left — reformat along the image columns
 
-Displays slices along the YZ plane (looking along the X / left–right axis). Scrolling advances or retreats through slices in the X direction.
+Displays the YZ plane of the volume (for an ordinary CT, sagittal).
+
+### Plane labels
+
+The name in each viewport's top-left corner is derived from the DICOM Image Orientation (Patient) of the series — the same source as the R/L/A/P/S/I edge letters and the patient figure in the bottom-right corner, so the three can never contradict each other.
+
+- A **sagittally acquired** series is therefore labelled *Sagittal* in the top-left viewport, with the other two reading *Transversal* and *Coronal*. The viewports keep their positions; only the names follow the data.
+- A plane that does not lie in a cardinal patient plane — a **tilted gantry**, for instance — is labelled with the nearest plane and the tilt, e.g. `Transversal (20° oblique)`, shortened to `Tra 20°` in a narrow viewport. Beyond 30° both contributing planes are named: `Oblique (Coronal/Sagittal, 45°)`. A gantry tilt typically tips two of the three views and leaves the third exact.
+- **Hover the label** for the full detail: the tilt to one decimal, which volume axis the viewport reformats along, and the slice normal in patient (LPS) coordinates.
+- If the series carries no orientation, the label falls back to the volume's own axis name and the edge letters and patient figure are not drawn at all.
 
 ---
 
@@ -72,7 +83,7 @@ Window/level is adjusted interactively by right-button drag in any viewport (hor
 
 When a series is first opened, frames are decoded and assembled into a 3-D volume in a background thread. During this process:
 
-- A placeholder image (a single raw axial frame) is displayed in each viewport so the data is immediately visible.
+- A placeholder image (a single raw frame in the acquisition plane) is displayed in each viewport so the data is immediately visible.
 - A progress indicator `(slices_done / total_slices)` appears on the viewer.
 - The full MPR becomes available incrementally as slices are decoded.
 

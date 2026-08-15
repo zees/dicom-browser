@@ -560,7 +560,7 @@ impl SettingsDialog {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Capture range controls which recorded contour planes appear on an axial slice \
+                "Capture range controls which recorded contour planes appear on a transversal slice \
                  in raw mode. \"Auto\" adapts to the contour spacing, so dense (HDSS) stacks show \
                  only the nearest plane instead of piling several onto one image slice.",
             )

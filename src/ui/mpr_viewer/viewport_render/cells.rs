@@ -11,7 +11,7 @@ use super::super::types::{
 };
 use super::ViewportTransform;
 use super::labels::{
-    draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button,
+    PlaneTitle, draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button,
 };
 
 // ---------------------------------------------------------------------------
@@ -145,21 +145,28 @@ pub(super) fn draw_crosshair(painter: &egui::Painter, rect: Rect) {
 
 /// Viewport label (top-left) plus the patient-orientation labels (R/L/A/P/S/I)
 /// on each edge, when the IOP is known.
+///
+/// Returns the screen rect of the corner label so the caller can hang the
+/// hover detail on it.
 pub(super) fn draw_viewport_labels(
     painter: &egui::Painter,
     rect: Rect,
-    label: &str,
+    title: &PlaneTitle,
     iop: Option<[f32; 6]>,
     plane: Plane,
-) {
-    // Viewport label.
-    painter.text(
-        rect.min + Vec2::new(5.0, 3.0),
-        Align2::LEFT_TOP,
-        label,
-        FontId::proportional(11.0),
-        Color32::from_rgb(255, 220, 0),
-    );
+) -> Rect {
+    // Viewport label. The long spelling names the tilt outright; a narrow
+    // viewport gets the compact one rather than a name running under the
+    // maximize button.
+    let font = FontId::proportional(11.0);
+    let color = Color32::from_rgb(255, 220, 0);
+    let pos = rect.min + Vec2::new(5.0, 3.0);
+    let mut galley = painter.layout_no_wrap(title.full.clone(), font.clone(), color);
+    if galley.rect.width() > rect.width() * 0.45 {
+        galley = painter.layout_no_wrap(title.short.clone(), font, color);
+    }
+    let label_rect = Rect::from_min_size(pos, galley.rect.size());
+    painter.galley(pos, galley, color);
 
     // Patient-orientation labels (R/L/A/P/S/I) on each edge.
     if let Some(iop) = iop {
@@ -197,6 +204,8 @@ pub(super) fn draw_viewport_labels(
             orient_color,
         );
     }
+
+    label_rect
 }
 
 /// Patient orientation figure — a small mannequin in the viewport's
