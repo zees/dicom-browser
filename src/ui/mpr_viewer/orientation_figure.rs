@@ -485,6 +485,104 @@ pub(super) fn badge_rect(viewport: Rect) -> Rect {
     badge_rect_sized(viewport, BADGE_SIZE)
 }
 
+// ---------------------------------------------------------------------------
+// Hover magnification
+// ---------------------------------------------------------------------------
+//
+// At 56 pt the figure reads as an orientation cue but not always as a shape —
+// an axial view foreshortens it to a blob, and a tinted hand is a couple of
+// pixels wide. Resting the pointer on it enlarges it for a few seconds so it
+// can actually be inspected, then it returns to its unobtrusive size.
+
+/// How long the pointer must rest on the badge before it grows.
+const MAGNIFY_DELAY: f64 = 2.0;
+/// How long it stays grown, once it has.
+const MAGNIFY_HOLD: f64 = 5.0;
+/// Grown side length, as a multiple of [`BADGE_SIZE`].
+const MAGNIFY_FACTOR: f32 = 2.0;
+/// Grow / shrink tween, in seconds. Short enough not to eat into the hold,
+/// long enough that the badge is seen to grow rather than to jump.
+const MAGNIFY_TWEEN: f32 = 0.25;
+
+/// Per-badge magnification state, kept in egui temp memory.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct MagnifyState {
+    /// When the pointer entered the badge; `None` while it is elsewhere.
+    entered: Option<f64>,
+    /// When the current enlargement ends; `None` while at rest.
+    grown_until: Option<f64>,
+    /// This visit has already had its enlargement. Keeps a pointer parked on
+    /// the badge from making it pulse every seven seconds — growing again
+    /// takes leaving and coming back.
+    spent: bool,
+}
+
+/// One frame of the magnification state machine. Pure, so the timing is
+/// testable without an egui context.
+fn magnify_step(mut st: MagnifyState, over: bool, now: f64) -> MagnifyState {
+    if over {
+        let entered = *st.entered.get_or_insert(now);
+        if !st.spent && now - entered >= MAGNIFY_DELAY {
+            st.grown_until = Some(now + MAGNIFY_HOLD);
+            st.spent = true;
+        }
+    } else {
+        // Leaving does not cut the enlargement short — the hold runs out on
+        // its own — but it does re-arm the badge for the next visit.
+        st.entered = None;
+        st.spent = false;
+    }
+    if st.grown_until.is_some_and(|t| now >= t) {
+        st.grown_until = None;
+    }
+    st
+}
+
+/// The badge box to draw into, grown while the pointer rests on it.
+///
+/// Painting only, like the badge itself: the rect is read from the pointer
+/// position rather than from an `interact`, so a magnified badge still cannot
+/// take a click from windowing or a geometry tool.
+pub(super) fn hover_badge_rect(painter: &Painter, viewport: Rect) -> Rect {
+    let ctx = painter.ctx();
+    let base = badge_rect(viewport);
+    // The badge's own corner is its identity: one badge per viewport, and two
+    // viewports never share a corner.
+    let id = egui::Id::new((
+        "orientation_badge_magnify",
+        base.max.x.to_bits(),
+        base.max.y.to_bits(),
+    ));
+    let now = ctx.input(|i| i.time);
+    let before: MagnifyState = ctx.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+
+    // Hit-test the *drawn* box, not the resting one: once grown, the pointer
+    // often sits in the part that only exists while it is grown, and that has
+    // to keep counting as hovering it.
+    let hit = if before.grown_until.is_some() {
+        badge_rect_sized(viewport, BADGE_SIZE * MAGNIFY_FACTOR)
+    } else {
+        base
+    };
+    let over = ctx.pointer_hover_pos().is_some_and(|p| hit.contains(p));
+    let st = magnify_step(before, over, now);
+    ctx.data_mut(|d| d.insert_temp(id, st));
+
+    // A pointer that rests without moving generates no events, so nothing
+    // would repaint at the moment the delay or the hold runs out.
+    let wake =
+        |secs: f64| ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs.max(0.0)));
+    if let Some(t) = st.entered.filter(|_| !st.spent) {
+        wake(MAGNIFY_DELAY - (now - t));
+    }
+    if let Some(t) = st.grown_until {
+        wake(t - now);
+    }
+
+    let f = ctx.animate_bool_with_time(id, st.grown_until.is_some(), MAGNIFY_TWEEN);
+    badge_rect_sized(viewport, BADGE_SIZE * (1.0 + f * (MAGNIFY_FACTOR - 1.0)))
+}
+
 /// Draw the patient badge for a single image shown in its *own* acquisition
 /// plane, in the standard bottom-right corner of `viewport`.
 ///
@@ -507,7 +605,7 @@ pub fn draw_patient_badge(
 ) {
     let basis = ViewBasis::for_plane(Plane::Axial, iop);
     let body = FigureBody::for_patient(patient);
-    let rect = badge_rect(viewport);
+    let rect = hover_badge_rect(painter, viewport);
     match stable_about {
         Some(axis) => {
             let parts = figure_parts(body);
@@ -1225,5 +1323,69 @@ mod tests {
         for w in parts.windows(2) {
             assert!(w[0].depth >= w[1].depth);
         }
+    }
+
+    /// Runs the magnification state machine over a hover pattern sampled every
+    /// 0.25 s and returns whether the badge is grown at each sample.
+    fn magnify_trace(hover: &[bool]) -> Vec<bool> {
+        let mut st = MagnifyState::default();
+        hover
+            .iter()
+            .enumerate()
+            .map(|(i, &over)| {
+                st = magnify_step(st, over, i as f64 * 0.25);
+                st.grown_until.is_some()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn magnify_needs_a_sustained_hover() {
+        // Two seconds of hovering, then it grows; a brush past does nothing.
+        let trace = magnify_trace(&[true; 12]);
+        assert!(!trace[7], "grown before the 2 s delay (t = 1.75 s)");
+        assert!(trace[8], "not grown at the 2 s delay");
+        assert!(
+            magnify_trace(&[true, true, true, false, false])
+                .iter()
+                .all(|&g| !g)
+        );
+    }
+
+    #[test]
+    fn magnify_holds_five_seconds_then_shrinks() {
+        // Grows at t = 2 s, so the hold runs to t = 7 s.
+        let trace = magnify_trace(&[true; 32]);
+        assert!(trace[27], "shrank before the 5 s hold was up (t = 6.75 s)");
+        assert!(!trace[28], "still grown after the 5 s hold (t = 7 s)");
+    }
+
+    #[test]
+    fn magnify_does_not_pulse_while_parked() {
+        // A pointer left on the badge for half a minute grows it exactly once.
+        let trace = magnify_trace(&[true; 120]);
+        let starts = trace.windows(2).filter(|w| !w[0] && w[1]).count();
+        assert_eq!(starts + usize::from(trace[0]), 1, "badge pulsed");
+    }
+
+    #[test]
+    fn magnify_re_arms_after_leaving() {
+        // Grow, let the hold expire, leave, come back: it grows a second time.
+        let mut hover = vec![true; 32];
+        hover.extend([false; 4]);
+        hover.extend([true; 12]);
+        let trace = magnify_trace(&hover);
+        assert!(!trace[35], "grown while the pointer was away");
+        assert!(trace[44], "did not grow again after re-entering");
+    }
+
+    #[test]
+    fn magnify_hold_survives_the_pointer_leaving() {
+        // Leaving mid-hold does not cut the enlargement short.
+        let mut hover = vec![true; 10];
+        hover.extend([false; 8]);
+        let trace = magnify_trace(&hover);
+        assert!(trace[8], "not grown at the 2 s delay");
+        assert!(trace[17], "shrank the moment the pointer left");
     }
 }

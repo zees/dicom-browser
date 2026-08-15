@@ -232,7 +232,7 @@ pub(super) fn draw_orientation_figure(
     let basis = ViewBasis::for_plane(plane, iop);
     orientation_figure::draw(
         painter,
-        orientation_figure::badge_rect(rect),
+        orientation_figure::hover_badge_rect(painter, rect),
         &basis,
         FigureBody::for_patient(&viewer.patient),
     );
