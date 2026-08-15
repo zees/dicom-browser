@@ -485,6 +485,98 @@ pub(super) fn badge_rect(viewport: Rect) -> Rect {
     badge_rect_sized(viewport, BADGE_SIZE)
 }
 
+/// Draw the patient badge for a single image shown in its *own* acquisition
+/// plane, in the standard bottom-right corner of `viewport`.
+///
+/// The facade the radial viewer reads. Same projection the MPR viewports use,
+/// so a spoke and a slice of the same patient are drawn by identical code —
+/// exactly the reason the mannequin and the edge letters share one basis.
+/// `stable_about` names a rotation axis in patient LPS when the caller sweeps
+/// the view around it. The badge is then fitted to a cylinder about that axis
+/// rather than to the current silhouette. Without it, [`draw_parts`]'s per-view
+/// fit recomputes both scale and centre from the projected outline — stable for
+/// a fixed MPR viewport, but not for a rotating one: a body is far wider
+/// face-on than edge-on, so the figure swells, shrinks and slides through the
+/// sweep and reads as tumbling. See the note on [`draw_parts`].
+pub fn draw_patient_badge(
+    painter: &Painter,
+    viewport: Rect,
+    iop: [f32; 6],
+    patient: &PatientInfo,
+    stable_about: Option<[f32; 3]>,
+) {
+    let basis = ViewBasis::for_plane(Plane::Axial, iop);
+    let body = FigureBody::for_patient(patient);
+    let rect = badge_rect(viewport);
+    match stable_about {
+        Some(axis) => {
+            let parts = figure_parts(body);
+            let fit = cylinder_fit_points(parts, &basis, axis);
+            draw_parts(painter, rect, &basis, parts, Some(&fit));
+        }
+        None => draw(painter, rect, &basis, body),
+    }
+}
+
+/// Four world points whose projection is the *same box* at every rotation about
+/// `axis` — the bounding cylinder of `parts` around it, expressed along the two
+/// screen directions of `basis`.
+///
+/// Exact rather than approximate: in a view that rotates about `axis`, one of
+/// the two screen axes is `±axis` and the other stays perpendicular to it, so
+/// the two perpendicular points always land on the projected extremes and the
+/// two axial points always span the full length.
+fn cylinder_fit_points(parts: &[BodyPart], basis: &ViewBasis, axis: [f32; 3]) -> Vec<[f32; 3]> {
+    let axis = normalize3(axis);
+    let (mut t_min, mut t_max) = (f32::MAX, f32::MIN);
+    let mut radius: f32 = 0.0;
+    for part in parts {
+        for &p in &part.pts {
+            let t = dot3(p, axis);
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+            let perp = [p[0] - t * axis[0], p[1] - t * axis[1], p[2] - t * axis[2]];
+            radius = radius.max(dot3(perp, perp).sqrt());
+        }
+    }
+    if !t_min.is_finite() || !t_max.is_finite() {
+        return Vec::new();
+    }
+
+    // The screen direction perpendicular to the axis. Whichever screen axis is
+    // not the axis itself qualifies; taking the perpendicular component and
+    // falling back covers both mountings — the axis running down the image, or
+    // across it.
+    let perp_component = |v: [f32; 3]| {
+        let d = dot3(v, axis);
+        normalize3([v[0] - d * axis[0], v[1] - d * axis[1], v[2] - d * axis[2]])
+    };
+    let mut w = perp_component(basis.s);
+    if dot3(w, w) < 0.5 {
+        w = perp_component(basis.u);
+    }
+    if dot3(w, w) < 0.5 {
+        return Vec::new();
+    }
+
+    let mid = 0.5 * (t_min + t_max);
+    let c = [axis[0] * mid, axis[1] * mid, axis[2] * mid];
+    vec![
+        [axis[0] * t_min, axis[1] * t_min, axis[2] * t_min],
+        [axis[0] * t_max, axis[1] * t_max, axis[2] * t_max],
+        [
+            c[0] + radius * w[0],
+            c[1] + radius * w[1],
+            c[2] + radius * w[2],
+        ],
+        [
+            c[0] - radius * w[0],
+            c[1] - radius * w[1],
+            c[2] - radius * w[2],
+        ],
+    ]
+}
+
 /// [`badge_rect`] for a badge of a different side length — the linac room is
 /// drawn much larger than the mannequin.
 pub(super) fn badge_rect_sized(viewport: Rect, size: f32) -> Rect {
@@ -664,6 +756,86 @@ mod tests {
     const FFP: [f32; 6] = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
     /// Left-lateral decubitus: columns run anterior, rows run left.
     const DECUB: [f32; 6] = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0];
+
+    /// The rotation axis of a real radial series, and the row cosine of its
+    /// first spoke. See `model::radial_series`.
+    const RADIAL_AXIS: [f32; 3] = [0.0353062, 0.462368, -0.885985];
+    const RADIAL_SPOKE_0: [f32; 3] = [0.999207, 0.0, 0.039818];
+
+    /// Projected bounding box of `pts` under `basis`, as `(x0, y0, x1, y1)` —
+    /// exactly what `draw_parts` fits into the badge.
+    fn fit_box(basis: &ViewBasis, pts: &[[f32; 3]]) -> (f32, f32, f32, f32) {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &p in pts {
+            let v = basis.screen_dir(p);
+            x0 = x0.min(v[0]);
+            x1 = x1.max(v[0]);
+            y0 = y0.min(v[1]);
+            y1 = y1.max(v[1]);
+        }
+        (x0, y0, x1, y1)
+    }
+
+    /// The badge of a rotating view must keep one scale and one centre. The
+    /// silhouette's own extent does not — a body is much wider face-on than
+    /// edge-on — so a sweep fitted to it makes the mannequin swell, shrink and
+    /// slide, which is seen as tumbling.
+    #[test]
+    fn the_cylinder_fit_is_the_same_box_at_every_sweep_angle() {
+        let parts = figure_parts(FigureBody::Male);
+        let mut reference: Option<(f32, f32, f32, f32)> = None;
+        let mut silhouette_widths: Vec<f32> = Vec::new();
+
+        for k in 0..19 {
+            // Spoke k: the row cosine rotated about the axis, column cosine fixed.
+            let deg = -(k as f32) * 10.0;
+            let (s, c) = deg.to_radians().sin_cos();
+            let w = cross3(RADIAL_AXIS, RADIAL_SPOKE_0);
+            let r = [
+                RADIAL_SPOKE_0[0] * c + w[0] * s,
+                RADIAL_SPOKE_0[1] * c + w[1] * s,
+                RADIAL_SPOKE_0[2] * c + w[2] * s,
+            ];
+            let iop = [
+                r[0],
+                r[1],
+                r[2],
+                RADIAL_AXIS[0],
+                RADIAL_AXIS[1],
+                RADIAL_AXIS[2],
+            ];
+            let basis = ViewBasis::for_plane(Plane::Axial, iop);
+
+            let fit = cylinder_fit_points(parts, &basis, RADIAL_AXIS);
+            let got = fit_box(&basis, &fit);
+            match reference {
+                None => reference = Some(got),
+                Some(want) => {
+                    for (a, b) in [
+                        (got.0, want.0),
+                        (got.1, want.1),
+                        (got.2, want.2),
+                        (got.3, want.3),
+                    ] {
+                        assert!((a - b).abs() < 1e-4, "spoke {k}: {got:?} vs {want:?}");
+                    }
+                }
+            }
+
+            // The silhouette this replaces really does change, so the test is
+            // guarding a live problem rather than restating a tautology.
+            let all: Vec<[f32; 3]> = parts.iter().flat_map(|p| p.pts.iter().copied()).collect();
+            let b = fit_box(&basis, &all);
+            silhouette_widths.push(b.2 - b.0);
+        }
+
+        let w_min = silhouette_widths.iter().cloned().fold(f32::MAX, f32::min);
+        let w_max = silhouette_widths.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(
+            w_max > w_min * 1.5,
+            "silhouette width barely varies ({w_min}..{w_max}) — the fit test proves nothing"
+        );
+    }
 
     const ALL_PLANES: [Plane; 3] = [Plane::Axial, Plane::Coronal, Plane::Sagittal];
     const ALL_IOPS: [(&str, [f32; 6]); 5] = [

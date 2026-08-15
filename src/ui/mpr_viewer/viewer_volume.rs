@@ -96,6 +96,20 @@ impl MprViewer {
         self.frame_sop_uids.push(sop_uid);
     }
 
+    /// The frames accumulated so far, for inspection before the build starts.
+    ///
+    /// Read by the radial check in `finalize_completed_mpr_builds`, which has to
+    /// look at the per-frame orientations *without* consuming them — an
+    /// ordinary series still needs them for the volume build.
+    pub fn frames(&self) -> &[RawFrame] {
+        &self.frames
+    }
+
+    /// InstanceNumber per accumulated frame, parallel to [`Self::frames`].
+    pub fn frame_instance_numbers(&self) -> Vec<usize> {
+        self.frame_order.iter().map(|(n, _)| *n).collect()
+    }
+
     /// Drain the accumulated frames and order for off-thread volume construction.
     ///
     /// Returns `(frames, order_keys, spacing_mm, iop)`. The caller is responsible for

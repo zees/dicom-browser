@@ -133,7 +133,10 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
                 rescale_slope: slope,
                 rescale_intercept: intercept,
                 invert,
-                image_position: None, // filled in below after the loop
+                // Geometry is filled in below, once the tags are parsed.
+                image_position: None,
+                image_orientation: None,
+                pixel_spacing_mm: None,
             }
         };
         frames.push(frame);
@@ -151,15 +154,6 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
             let z = v.get(2)?.trim().parse::<f32>().ok()?;
             Some([x, y, z])
         });
-
-    // Stamp every Gray frame with the IPP of this instance.
-    if let Some(pos) = ipp {
-        for frame in &mut frames {
-            if let RawFrame::Gray { image_position, .. } = frame {
-                *image_position = Some(pos);
-            }
-        }
-    }
 
     // ImageOrientationPatient (0020,0037): row + column direction cosines.
     let iop: Option<[f32; 6]> = obj
@@ -192,13 +186,29 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok());
-    let (row_spacing, col_spacing) = pixel_spacing
-        .and_then(|v| {
-            let r = v.first()?.trim().parse::<f32>().ok()?;
-            let c = v.get(1)?.trim().parse::<f32>().ok()?;
-            Some((r, c))
-        })
-        .unwrap_or((1.0, 1.0));
+    let pixel_spacing_mm: Option<(f32, f32)> = pixel_spacing.and_then(|v| {
+        let r = v.first()?.trim().parse::<f32>().ok()?;
+        let c = v.get(1)?.trim().parse::<f32>().ok()?;
+        Some((r, c))
+    });
+    let (row_spacing, col_spacing) = pixel_spacing_mm.unwrap_or((1.0, 1.0));
+
+    // Stamp every Gray frame with this instance's patient-space geometry. A
+    // series is not guaranteed to be geometrically homogeneous (see the doc on
+    // `RawFrame::Gray::image_orientation`), so each frame has to carry its own.
+    for frame in &mut frames {
+        if let RawFrame::Gray {
+            image_position,
+            image_orientation,
+            pixel_spacing_mm: frame_spacing,
+            ..
+        } = frame
+        {
+            *image_position = ipp;
+            *image_orientation = iop;
+            *frame_spacing = pixel_spacing_mm;
+        }
+    }
 
     // Prefer SpacingBetweenSlices (0018,0088) over SliceThickness (0018,0050).
     let slice_thickness = obj

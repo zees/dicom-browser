@@ -44,6 +44,14 @@ the UI thread on network/disk.
   sit **in series along the beam**, so the delivered aperture is their
   *intersection*, never their union or sum. Never reorder or filter `layers`
   without updating every consumer; UI ordering must stay display-only.
+- **Not every series is a stack.** A *radial* series has no slice axis: its images are
+  planes rotated about a shared axis (one IOP cosine identical on every instance, the
+  other sweeping evenly). `SliceLocation` and `IPP · normal` are non-monotonic there,
+  so stacking it produces garbage and no volume exists. `model::detect_radial` catches
+  it in `finalize_completed_mpr_builds` — the first point where every instance's IOP is
+  known, since the archive index has no IOP — and swaps the tab to
+  `TabContent::Radial` / `ui::radial_viewer`. Keep detection strict: a false positive
+  routes an ordinary series away from MPR, which is far worse than a missed radial set.
 - **Two coordinate frames.** DICOM data is in patient mm; the MPR viewer works in
   MPR-local mm = patient mm − `origin_mm` (the volume origin). The `materialize_*`
   functions in the workers do the shift exactly once. Mixing frames or double-shifting

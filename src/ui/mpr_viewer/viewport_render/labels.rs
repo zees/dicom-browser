@@ -55,6 +55,16 @@ pub(in crate::ui::mpr_viewer) fn orientation_labels_for_plane(
     ]
 }
 
+/// The four edge letters of an image shown in its *own* acquisition plane,
+/// `[top, bottom, left, right]`.
+///
+/// The facade the radial viewer reads: it shows one acquired image at a time,
+/// each with its own orientation, so it needs exactly this and none of the
+/// grid-axis machinery around it.
+pub fn anatomical_edge_labels(iop: [f32; 6]) -> [&'static str; 4] {
+    orientation_labels_for_plane(Plane::Axial, iop)
+}
+
 // ---------------------------------------------------------------------------
 // Plane naming
 // ---------------------------------------------------------------------------

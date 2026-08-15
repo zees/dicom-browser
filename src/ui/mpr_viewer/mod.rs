@@ -47,10 +47,12 @@ use types::{
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
+pub use orientation_figure::draw_patient_badge;
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,
 };
+pub use viewport_render::labels::anatomical_edge_labels;
 
 // ---------------------------------------------------------------------------
 // MprViewer

@@ -579,6 +579,8 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
     match &tab.content {
         TabContent::Attribute { loading, .. } => *loading,
         TabContent::Mpr { loading, .. } => *loading,
+        // Radial tabs are only created once every frame is decoded.
+        TabContent::Radial { .. } => false,
         TabContent::Diff { loading, .. } => *loading,
         TabContent::StructuredReport { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
@@ -616,6 +618,11 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| sop_uid.clone()),
         TabContent::Mpr { series_uid, .. } => series_uid.clone(),
+        TabContent::Radial {
+            series_uid, viewer, ..
+        } => {
+            format!("{}\n{}", viewer.summary(), series_uid)
+        }
         TabContent::Diff {
             left_sop_uid,
             right_sop_uid,

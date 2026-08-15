@@ -8,9 +8,15 @@ use crate::model::{
     Structure3D,
 };
 use crate::ui::{
-    attribute_editor::AttributeEditorDialog, create_zip_tab::CreateZipTab, delete_tab::DeleteTab,
-    diff_viewer::DicomDiffViewer, dose_ref_viewer::DoseRefViewer, extract_data_tab::ExtractDataTab,
-    mpr_viewer::MprViewer, sr_viewer::SrViewer,
+    attribute_editor::AttributeEditorDialog,
+    create_zip_tab::CreateZipTab,
+    delete_tab::DeleteTab,
+    diff_viewer::DicomDiffViewer,
+    dose_ref_viewer::DoseRefViewer,
+    extract_data_tab::ExtractDataTab,
+    mpr_viewer::{LoadedInstanceRef, MprViewer},
+    radial_viewer::RadialViewer,
+    sr_viewer::SrViewer,
 };
 
 // Fields are hand-aligned into columns for readability; keep rustfmt off this
@@ -474,6 +480,24 @@ pub(super) enum TabContent {
         total_instances: usize,
         /// When this tab was opened from a REG instance, the REG SOP UID (for dedup).
         reg_sop_uid: Option<String>,
+    },
+    /// A radial (spoke) series — images rotated about a shared axis rather than
+    /// stacked along a normal, so there is no volume and no MPR.
+    ///
+    /// A series tab always *opens* as [`TabContent::Mpr`]: whether the data is
+    /// radial can only be told from the per-instance orientations, which are
+    /// not in the archive index. `finalize_completed_mpr_builds` swaps the tab
+    /// over once the frames are all in and `detect_radial` fires.
+    Radial {
+        /// Series Instance UID — used for deduplication, same key as `Mpr` so a
+        /// series cannot be opened twice under two variants.
+        series_uid: String,
+        /// Archive identity of the series, carried over from the MPR tab this
+        /// was converted from. A workspace saves a radial tab as an ordinary
+        /// series recipe: replaying it re-runs detection, which lands back
+        /// here.
+        provenance: Option<LoadedInstanceRef>,
+        viewer: Box<RadialViewer>,
     },
     Diff {
         left_sop_uid: String,

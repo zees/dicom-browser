@@ -347,7 +347,11 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
                 rescale_slope: slope,
                 rescale_intercept: intercept,
                 invert,
+                // The REG path keeps geometry at instance level
+                // (`RegInstanceResult`), so the frames carry none of their own.
                 image_position: None,
+                image_orientation: None,
+                pixel_spacing_mm: None,
             }
         };
         frames.push(frame);

@@ -14,6 +14,7 @@ pub mod fhir_subscriptions_dialog;
 pub mod mlc_fluence;
 pub mod mlc_view;
 pub mod mpr_viewer;
+pub mod radial_viewer;
 pub mod recent_dialog;
 pub mod rt_bundle_viewer;
 pub mod settings_dialog;
