@@ -193,6 +193,7 @@ impl eframe::App for DicomBrowserApp {
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.orientation_marker = self.settings_dialog.applied_orientation_marker();
+            s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             (s.contour_capture, s.contour_capture_mm) =
@@ -210,6 +211,9 @@ impl eframe::App for DicomBrowserApp {
             // Apply the new webhook port live; it rebinds on the next create/refresh.
             self.fhir_state.bind_port = s.webhook_bind_port;
             crate::ui::text_colors::set(&s.text_colors);
+            // Process-global, so every open badge picks it up on the next
+            // frame — no per-viewer plumbing to keep in step.
+            crate::ui::mpr_viewer::set_figure_hand_colors(s.figure_hand_colors);
             if s.disable_splash {
                 self.splash_start = None;
             }

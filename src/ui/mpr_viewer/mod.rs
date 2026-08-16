@@ -47,7 +47,7 @@ use types::{
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
-pub use orientation_figure::draw_patient_badge;
+pub use orientation_figure::{draw_patient_badge, set_hand_colors as set_figure_hand_colors};
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,

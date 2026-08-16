@@ -217,7 +217,9 @@ impl DicomBrowserApp {
 
         let cfg = Config::load_or_default();
         let send_destinations = cfg.send_destinations.clone();
-        crate::ui::text_colors::set(&AppSettings::load_or_default().text_colors);
+        let app_settings = AppSettings::load_or_default();
+        crate::ui::text_colors::set(&app_settings.text_colors);
+        crate::ui::mpr_viewer::set_figure_hand_colors(app_settings.figure_hand_colors);
 
         // Restore the browser tabs open when the app last exited (legacy
         // configs are migrated to a single tab in Config::load_or_default).

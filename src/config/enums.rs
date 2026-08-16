@@ -107,6 +107,33 @@ impl OrientationMarker {
     }
 }
 
+/// Which of the mannequin's hands carries the red tint.
+///
+/// The figure marks the patient's two hands with a fixed colour so the badge
+/// reads as left/right at a glance, but which colour means which side is a
+/// convention, not a standard: the medical reading puts red on the patient's
+/// right, the nautical one (port = red, starboard = green) puts it on the
+/// left. Only the two tints swap — the geometry, and therefore what the badge
+/// actually says about the patient's orientation, is identical either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FigureHandColors {
+    /// Red on the patient's right hand, green on the left (default).
+    #[default]
+    RedRight,
+    /// Red on the patient's left hand, green on the right — port/starboard.
+    RedLeft,
+}
+
+impl FigureHandColors {
+    pub fn label(self) -> &'static str {
+        match self {
+            FigureHandColors::RedRight => "Red = patient's right hand",
+            FigureHandColors::RedLeft => "Red = patient's left hand (nautical)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ContourDisplay {
     /// SDF + marching tetrahedra mesh; smooth iso-surface re-sliced in all

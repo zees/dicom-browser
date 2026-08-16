@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
-    LogLevel, OrientationMarker, TabBarPosition,
+    CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors, ImageInterpolation,
+    IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition,
 };
 use super::settings_path;
 
@@ -21,6 +21,12 @@ pub struct AppSettings {
     /// drawn; this only controls the mannequin badge.
     #[serde(default)]
     pub orientation_marker: OrientationMarker,
+    /// Which hand of the orientation figure is tinted red — the medical
+    /// convention (red on the patient's right, default) or the nautical one
+    /// (red on the left). Purely a colour swap; the figure's geometry, and so
+    /// what it says about the patient's orientation, does not change.
+    #[serde(default)]
+    pub figure_hand_colors: FigureHandColors,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -205,6 +211,7 @@ impl Default for AppSettings {
             log_level: LogLevel::default(),
             image_interpolation: ImageInterpolation::default(),
             orientation_marker: OrientationMarker::default(),
+            figure_hand_colors: FigureHandColors::default(),
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),

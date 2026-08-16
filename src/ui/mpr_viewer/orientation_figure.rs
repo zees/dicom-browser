@@ -12,10 +12,12 @@
 //! orbiting letters in the 3D pane, so the figure and the letters cannot
 //! disagree — there is one derivation, not two.
 //!
-//! Three landmarks carry a fixed tint (nose blue, left hand green, right hand
-//! red). The tint is a second channel on top of position, never a replacement
+//! Three landmarks carry a fixed tint (nose blue, and one red and one green
+//! hand). The tint is a second channel on top of position, never a replacement
 //! for it, and the tinted points are exactly the ones the handedness tests
-//! assert on.
+//! assert on. Which hand is red is a convention rather than a standard, so it
+//! is a setting — see [`FigureHandColors`] and [`set_hand_colors`]; it swaps
+//! two colours and nothing else.
 //!
 //! There are two bodies — see [`FigureBody`] — differing only in two domes on
 //! the chest. Everything the orientation cues rest on is shared between them.
@@ -23,11 +25,13 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, epaint::Vertex};
 
 use super::geometry::{cross3, dot3, normalize3};
 use super::types::{PatientInfo, Plane};
+use crate::config::FigureHandColors;
 
 // ---------------------------------------------------------------------------
 // View basis
@@ -153,8 +157,42 @@ pub(super) const PELVIS_LANDMARK_Z: f32 = 0.0;
 
 const BODY_COLOR: Color32 = Color32::from_rgb(226, 218, 200);
 const NOSE_COLOR: Color32 = Color32::from_rgb(96, 156, 255);
-const HAND_LEFT_COLOR: Color32 = Color32::from_rgb(72, 214, 126);
-const HAND_RIGHT_COLOR: Color32 = Color32::from_rgb(246, 96, 82);
+const HAND_GREEN: Color32 = Color32::from_rgb(72, 214, 126);
+const HAND_RED: Color32 = Color32::from_rgb(246, 96, 82);
+
+// ---------------------------------------------------------------------------
+// Hand-tint convention
+// ---------------------------------------------------------------------------
+//
+// Process-global, like `ui::text_colors`: which hand is red is one preference
+// for the whole application, not a property of a view, and every badge on
+// screen must agree. [`set_hand_colors`] is called at startup and again
+// whenever the settings dialog applies, so the change is live on the next
+// frame.
+
+static RED_ON_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Set the hand-tint convention every figure is drawn with.
+pub fn set_hand_colors(c: FigureHandColors) {
+    RED_ON_LEFT.store(c == FigureHandColors::RedLeft, Ordering::Relaxed);
+}
+
+/// The convention currently in force.
+pub(super) fn hand_colors() -> FigureHandColors {
+    if RED_ON_LEFT.load(Ordering::Relaxed) {
+        FigureHandColors::RedLeft
+    } else {
+        FigureHandColors::RedRight
+    }
+}
+
+/// The two hand tints as `(left, right)`.
+fn hand_tints(c: FigureHandColors) -> (Color32, Color32) {
+    match c {
+        FigureHandColors::RedRight => (HAND_GREEN, HAND_RED),
+        FigureHandColors::RedLeft => (HAND_RED, HAND_GREEN),
+    }
+}
 
 /// One convex part of a badge scene: a point cloud whose 2-D hull is filled.
 ///
@@ -284,19 +322,37 @@ impl FigureBody {
     }
 }
 
-static FIGURE_MALE: LazyLock<Vec<BodyPart>> = LazyLock::new(|| build_figure(FigureBody::Male));
-static FIGURE_FEMALE: LazyLock<Vec<BodyPart>> = LazyLock::new(|| build_figure(FigureBody::Female));
+/// One built figure per (body, hand-tint convention). Four small point clouds,
+/// each built once — cheaper and simpler than recolouring parts per frame, and
+/// it keeps [`BodyPart`] a plain "points plus colour" for the linac room.
+static FIGURES: LazyLock<[Vec<BodyPart>; 4]> = LazyLock::new(|| {
+    [
+        build_figure(FigureBody::Male, FigureHandColors::RedRight),
+        build_figure(FigureBody::Male, FigureHandColors::RedLeft),
+        build_figure(FigureBody::Female, FigureHandColors::RedRight),
+        build_figure(FigureBody::Female, FigureHandColors::RedLeft),
+    ]
+});
 
-/// The mannequin's parts, in normalized patient LPS — the linac room stands
-/// the same body on its couch.
+/// The mannequin's parts, in normalized patient LPS, tinted per the convention
+/// currently in force — the linac room stands the same body on its couch.
 pub(super) fn figure_parts(body: FigureBody) -> &'static [BodyPart] {
-    match body {
-        FigureBody::Male => &FIGURE_MALE,
-        FigureBody::Female => &FIGURE_FEMALE,
-    }
+    figure_parts_with(body, hand_colors())
 }
 
-fn build_figure(body: FigureBody) -> Vec<BodyPart> {
+/// [`figure_parts`] with the convention named explicitly.
+pub(super) fn figure_parts_with(body: FigureBody, hands: FigureHandColors) -> &'static [BodyPart] {
+    let i = match body {
+        FigureBody::Male => 0,
+        FigureBody::Female => 2,
+    } + match hands {
+        FigureHandColors::RedRight => 0,
+        FigureHandColors::RedLeft => 1,
+    };
+    &FIGURES[i]
+}
+
+fn build_figure(body: FigureBody, hands: FigureHandColors) -> Vec<BodyPart> {
     // Torso: one convex hull through four cross-sections (shoulders, chest,
     // waist, hips).
     let mut torso = Vec::with_capacity(16);
@@ -370,11 +426,8 @@ fn build_figure(body: FigureBody) -> Vec<BodyPart> {
         // by mirroring, so the tinted parts *are* the points the handedness
         // tests assert on.
         let (left_pts, left_color, right_color) = if i == HAND {
-            (
-                cuboid(HAND_LEFT, HAND_HALF),
-                HAND_LEFT_COLOR,
-                HAND_RIGHT_COLOR,
-            )
+            let (left, right) = hand_tints(hands);
+            (cuboid(HAND_LEFT, HAND_HALF), left, right)
         } else {
             (mirror_x(pts), BODY_COLOR, BODY_COLOR)
         };
@@ -948,11 +1001,22 @@ mod tests {
         [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
+    /// The built figures, in the default hand-tint convention. The tests below
+    /// are about geometry, which no convention changes, so they all read the
+    /// same two bodies.
+    fn male() -> &'static [BodyPart] {
+        figure_parts_with(FigureBody::Male, FigureHandColors::RedRight)
+    }
+
+    fn female() -> &'static [BodyPart] {
+        figure_parts_with(FigureBody::Female, FigureHandColors::RedRight)
+    }
+
     /// The point of the *built* figure farthest along `axis`. Reading the
     /// extremes back out of the geometry (rather than restating them as
     /// constants) means these tests still hold if the mannequin is reshaped.
     fn extreme(axis: [f32; 3]) -> [f32; 3] {
-        FIGURE_MALE
+        male()
             .iter()
             .flat_map(|part| part.pts.iter().copied())
             .max_by(|a, b| {
@@ -1132,6 +1196,54 @@ mod tests {
         assert_eq!(mirror_x(&[HAND_RIGHT])[0], HAND_LEFT);
     }
 
+    // ── Hand-tint convention ────────────────────────────────────────────────
+
+    /// Mean x (patient-left positive) of the part painted `tint`.
+    fn tinted_side(parts: &'static [BodyPart], tint: Color32) -> f32 {
+        let part = parts
+            .iter()
+            .find(|p| p.color == tint)
+            .expect("a hand carries this tint");
+        part.pts.iter().map(|p| p[0]).sum::<f32>() / part.pts.len() as f32
+    }
+
+    /// The setting is a colour swap and nothing else: same parts, same points,
+    /// every other colour untouched. If it ever moved geometry it would change
+    /// what the badge *says*, which is the one thing it must not do.
+    #[test]
+    fn the_hand_convention_swaps_only_the_two_hand_tints() {
+        for body in [FigureBody::Male, FigureBody::Female] {
+            let red_right = figure_parts_with(body, FigureHandColors::RedRight);
+            let red_left = figure_parts_with(body, FigureHandColors::RedLeft);
+            assert_eq!(red_right.len(), red_left.len(), "{body:?}");
+            for (a, b) in red_right.iter().zip(red_left) {
+                assert_eq!(a.pts, b.pts, "{body:?}: geometry moved");
+                let want = match a.color {
+                    HAND_RED => HAND_GREEN,
+                    HAND_GREEN => HAND_RED,
+                    other => other,
+                };
+                assert_eq!(b.color, want, "{body:?}: unexpected recolour");
+            }
+
+            // ... and the swap is the one the names promise: red sits on the
+            // patient's right (−x) by default, on the left (+x) nautically.
+            assert!(tinted_side(red_right, HAND_RED) < 0.0, "{body:?}");
+            assert!(tinted_side(red_right, HAND_GREEN) > 0.0, "{body:?}");
+            assert!(tinted_side(red_left, HAND_RED) > 0.0, "{body:?}");
+            assert!(tinted_side(red_left, HAND_GREEN) < 0.0, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_hand_convention_defaults_to_red_right_and_follows_the_setting() {
+        assert_eq!(hand_colors(), FigureHandColors::RedRight);
+        set_hand_colors(FigureHandColors::RedLeft);
+        assert_eq!(hand_colors(), FigureHandColors::RedLeft);
+        // Leave the process as the rest of the suite found it.
+        set_hand_colors(FigureHandColors::RedRight);
+    }
+
     // ── Female figure ───────────────────────────────────────────────────────
 
     fn patient(id: &str, sex: &str) -> PatientInfo {
@@ -1233,11 +1345,11 @@ mod tests {
     /// they are not a cue anyone reads for anterior.)
     #[test]
     fn the_breasts_stay_behind_the_nose() {
-        let male_front = FIGURE_MALE
+        let male_front = male()
             .iter()
             .flat_map(|p| p.pts.iter())
             .fold(f32::MAX, |a, p| a.min(p[1]));
-        let female_front = FIGURE_FEMALE
+        let female_front = female()
             .iter()
             .flat_map(|p| p.pts.iter())
             .fold(f32::MAX, |a, p| a.min(p[1]));
@@ -1268,11 +1380,11 @@ mod tests {
             }
             // The female figure's extra parts are mirror-symmetric, so its
             // silhouette is still asymmetric only where the body is.
-            let left = FIGURE_FEMALE
+            let left = female()
                 .iter()
                 .flat_map(|p| p.pts.iter())
                 .fold(f32::MIN, |a, p| a.max(p[0]));
-            let right = FIGURE_FEMALE
+            let right = female()
                 .iter()
                 .flat_map(|p| p.pts.iter())
                 .fold(f32::MAX, |a, p| a.min(p[0]));

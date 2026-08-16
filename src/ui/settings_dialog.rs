@@ -5,8 +5,9 @@ use egui::{Color32, ComboBox, Grid, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
-    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation,
-    IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition, TextColors, VrColorRule,
+    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors,
+    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition,
+    TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -89,6 +90,7 @@ pub struct SettingsDialog {
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
     orientation_marker: OrientationMarker,
+    figure_hand_colors: FigureHandColors,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -138,6 +140,7 @@ impl Default for SettingsDialog {
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
             orientation_marker: OrientationMarker::default(),
+            figure_hand_colors: FigureHandColors::default(),
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -175,6 +178,7 @@ impl SettingsDialog {
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.orientation_marker = s.orientation_marker;
+        self.figure_hand_colors = s.figure_hand_colors;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -468,6 +472,23 @@ impl SettingsDialog {
                     self.orientation_marker_changed = true;
                 }
                 ui.end_row();
+
+                ui.label("Figure hand colours:");
+                let before = self.figure_hand_colors;
+                let figure_shown = self.orientation_marker.shows_figure();
+                ui.add_enabled_ui(figure_shown, |ui| {
+                    ComboBox::from_id_salt("figure_hand_colors_combo")
+                        .selected_text(self.figure_hand_colors.label())
+                        .show_ui(ui, |ui| {
+                            for v in [FigureHandColors::RedRight, FigureHandColors::RedLeft] {
+                                ui.selectable_value(&mut self.figure_hand_colors, v, v.label());
+                            }
+                        });
+                });
+                if self.figure_hand_colors != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
             });
 
         ui.add_space(6.0);
@@ -476,6 +497,17 @@ impl SettingsDialog {
                 "The orientation figure is a small patient mannequin in the corner of each MPR \
                  viewport and the 3D pane, seen from the direction that view looks from. The \
                  anatomical letters (R/L/A/P/S/I) are drawn either way.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "The figure's hands are tinted so left and right read at a glance. Which colour \
+                 means which side is a convention: red on the patient's right, or the nautical \
+                 port/starboard reading with red on the left. Only the two colours swap — the \
+                 figure itself is unchanged.",
             )
             .small()
             .weak(),
@@ -852,6 +884,10 @@ impl SettingsDialog {
 
     pub fn applied_orientation_marker(&self) -> OrientationMarker {
         self.orientation_marker
+    }
+
+    pub fn applied_figure_hand_colors(&self) -> FigureHandColors {
+        self.figure_hand_colors
     }
 
     pub fn orientation_marker_changed(&self) -> bool {
