@@ -194,6 +194,7 @@ impl eframe::App for DicomBrowserApp {
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.orientation_marker = self.settings_dialog.applied_orientation_marker();
             s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
+            s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             (s.contour_capture, s.contour_capture_mm) =
@@ -249,6 +250,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Orientation marker set to {:?}", s.orientation_marker);
+            }
+            if self.settings_dialog.show_value_tooltip_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_show_value_tooltip(s.show_value_tooltip);
+                    }
+                }
+                log::info!("MPR value tooltip set to {}", s.show_value_tooltip);
             }
             if self.settings_dialog.contour_display_changed() {
                 for tab in &mut self.instance_tabs {

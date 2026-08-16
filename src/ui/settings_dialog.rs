@@ -91,6 +91,7 @@ pub struct SettingsDialog {
     image_interpolation: ImageInterpolation,
     orientation_marker: OrientationMarker,
     figure_hand_colors: FigureHandColors,
+    show_value_tooltip: bool,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -101,6 +102,7 @@ pub struct SettingsDialog {
     dirty: bool,
     image_interpolation_changed: bool,
     orientation_marker_changed: bool,
+    show_value_tooltip_changed: bool,
     contour_display_changed: bool,
     show_contour_vertices_changed: bool,
     contour_capture_changed: bool,
@@ -141,6 +143,7 @@ impl Default for SettingsDialog {
             image_interpolation: ImageInterpolation::Linear,
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
+            show_value_tooltip: false,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -151,6 +154,7 @@ impl Default for SettingsDialog {
             dirty: false,
             image_interpolation_changed: false,
             orientation_marker_changed: false,
+            show_value_tooltip_changed: false,
             contour_display_changed: false,
             show_contour_vertices_changed: false,
             contour_capture_changed: false,
@@ -179,6 +183,7 @@ impl SettingsDialog {
         self.image_interpolation = s.image_interpolation;
         self.orientation_marker = s.orientation_marker;
         self.figure_hand_colors = s.figure_hand_colors;
+        self.show_value_tooltip = s.show_value_tooltip;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -198,6 +203,7 @@ impl SettingsDialog {
         self.log_level_changed = false;
         self.image_interpolation_changed = false;
         self.orientation_marker_changed = false;
+        self.show_value_tooltip_changed = false;
         self.contour_display_changed = false;
         self.show_contour_vertices_changed = false;
         self.contour_capture_changed = false;
@@ -489,29 +495,25 @@ impl SettingsDialog {
                     self.dirty = true;
                 }
                 ui.end_row();
-            });
 
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(
-                "The orientation figure is a small patient mannequin in the corner of each MPR \
-                 viewport and the 3D pane, seen from the direction that view looks from. The \
-                 anatomical letters (R/L/A/P/S/I) are drawn either way.",
-            )
-            .small()
-            .weak(),
-        );
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(
-                "The figure's hands are tinted so left and right read at a glance. Which colour \
-                 means which side is a convention: red on the patient's right, or the nautical \
-                 port/starboard reading with red on the left. Only the two colours swap — the \
-                 figure itself is unchanged.",
-            )
-            .small()
-            .weak(),
-        );
+                ui.label("Value tooltip:");
+                let before = self.show_value_tooltip;
+                ui.checkbox(
+                    &mut self.show_value_tooltip,
+                    "Show coordinate / value / dose under the cursor",
+                )
+                .on_hover_text(
+                    "Follows the cursor in the MPR viewports with the patient (LPS) coordinate, \
+                     the image value at that voxel, and the dose there when a dose overlay is \
+                     shown. A right-button double-click inside a viewport turns it on or off for \
+                     that viewer without changing this default.",
+                );
+                if self.show_value_tooltip != before {
+                    self.dirty = true;
+                    self.show_value_tooltip_changed = true;
+                }
+                ui.end_row();
+            });
     }
 
     fn show_contour_tab(&mut self, ui: &mut egui::Ui) {
@@ -892,6 +894,17 @@ impl SettingsDialog {
 
     pub fn orientation_marker_changed(&self) -> bool {
         self.orientation_marker_changed
+    }
+
+    pub fn applied_show_value_tooltip(&self) -> bool {
+        self.show_value_tooltip
+    }
+
+    /// `true` if the value-tooltip default changed since the dialog was opened —
+    /// only then is it pushed into already-open viewers, so a viewer whose
+    /// tooltip was toggled by right double-click keeps its own state.
+    pub fn show_value_tooltip_changed(&self) -> bool {
+        self.show_value_tooltip_changed
     }
 
     pub fn applied_iso_smoothing(&self) -> IsoSurfaceSmoothing {

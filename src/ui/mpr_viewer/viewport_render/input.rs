@@ -186,6 +186,128 @@ pub(super) fn handle_right_drag(
     }
 }
 
+/// What the volume holds under one screen position in a viewport.
+///
+/// The voxel is the one the position falls in, clamped to the volume bounds —
+/// `inside` says whether the position was within them to begin with, so a
+/// caller that must not read off the edge of the image (the cursor readout) can
+/// reject it while one that has always accepted the clamp (marker placement)
+/// keeps its behaviour.
+pub(super) struct VoxelProbe {
+    /// Voxel centre in DICOM patient LPS millimetres.
+    pub(super) patient_mm: [f32; 3],
+    /// Volume sample at that voxel (Hounsfield units for CT).
+    pub(super) value: f32,
+    /// Dose sampled from the first visible dose overlay, if one covers the point.
+    pub(super) dose_gy: Option<f32>,
+    /// `false` when the position lies outside the slice and the voxel was clamped.
+    pub(super) inside: bool,
+}
+
+/// Sample the volume (and any visible dose overlay) at a screen position inside
+/// a viewport. Returns `None` when there is no volume, no image transform, or
+/// degenerate spacing.
+pub(super) fn probe_at_screen_pos(
+    viewer: &MprViewer,
+    plane: Plane,
+    pos: egui::Pos2,
+    vol_dims: Option<(usize, usize, usize)>,
+    spacing: (f32, f32, f32),
+    transform: Option<ViewportTransform>,
+) -> Option<VoxelProbe> {
+    let (nz, ny, nx) = vol_dims?;
+    let t = transform?;
+    let (dz, dy, dx) = spacing;
+    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return None;
+    }
+    let volume = viewer.volume.as_ref()?;
+
+    let u_mm = (pos.x - t.origin.x) / t.scale;
+    let v_mm_raw = (pos.y - t.origin.y) / t.scale;
+    let v_mm = if t.v_flip {
+        t.phys_h - v_mm_raw
+    } else {
+        v_mm_raw
+    };
+
+    // `inside` tracks the unclamped index, so a position off the slice is
+    // reported as such instead of silently snapping to the border voxel.
+    let mut inside = true;
+    let mut idx = |mm: f32, d: f32, n: usize| -> usize {
+        let raw = (mm / d).round();
+        if raw < 0.0 || raw > (n - 1) as f32 {
+            inside = false;
+        }
+        raw.clamp(0.0, (n - 1) as f32) as usize
+    };
+    let (xi, yi, zi) = match plane {
+        Plane::Axial => (
+            idx(u_mm, dx, nx),
+            idx(v_mm, dy, ny),
+            viewer.cursor.axial_index(),
+        ),
+        Plane::Coronal => (
+            idx(u_mm, dx, nx),
+            viewer.cursor.coronal_index(),
+            idx(v_mm, dz, nz),
+        ),
+        Plane::Sagittal => (
+            viewer.cursor.sagittal_index(),
+            idx(u_mm, dy, ny),
+            idx(v_mm, dz, nz),
+        ),
+    };
+    let value = volume.data[[zi, yi, xi]];
+
+    // Patient LPS position of that voxel.
+    let p_iop = viewer.iop_or_identity();
+    let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
+    let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
+    let normal = geometry::cross3(col_dir, row_dir);
+    let orig = volume.origin;
+    let (pdz, pdy, pdx) = spacing;
+    let px = orig[0]
+        + xi as f32 * pdx * col_dir[0]
+        + yi as f32 * pdy * row_dir[0]
+        + zi as f32 * pdz * normal[0];
+    let py = orig[1]
+        + xi as f32 * pdx * col_dir[1]
+        + yi as f32 * pdy * row_dir[1]
+        + zi as f32 * pdz * normal[1];
+    let pz = orig[2]
+        + xi as f32 * pdx * col_dir[2]
+        + yi as f32 * pdy * row_dir[2]
+        + zi as f32 * pdz * normal[2];
+
+    let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
+        let d_iop = ov.iop;
+        let d_col = [d_iop[0], d_iop[1], d_iop[2]];
+        let d_row = [d_iop[3], d_iop[4], d_iop[5]];
+        let d_nrm = geometry::cross3(d_col, d_row);
+        let (d_dz, d_dy, d_dx) = ov.volume.spacing;
+        let d_orig = ov.volume.origin;
+        let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
+        let dc = geometry::dot3(off, d_col) / d_dx;
+        let dr = geometry::dot3(off, d_row) / d_dy;
+        let dz_f = geometry::dot3(off, d_nrm) / d_dz;
+        let nz = ov.volume.n_slices() as f32;
+        let nr = ov.volume.rows() as f32;
+        let nc = ov.volume.cols() as f32;
+        if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
+            return None;
+        }
+        Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+    });
+
+    Some(VoxelProbe {
+        patient_mm: [px, py, pz],
+        value,
+        dose_gy,
+        inside,
+    })
+}
+
 /// Double-click: places a point marker at the clicked voxel (only when no
 /// geometry tool is active — double-click during a geometry tool is a no-op
 /// here, single-click drives tool placement instead).
@@ -199,89 +321,26 @@ pub(super) fn handle_double_click_marker(
 ) {
     if response.double_clicked()
         && matches!(viewer.active_geometry_tool, GeometryTool::None)
-        && let (Some(pos), Some((nz, ny, nx))) = (response.interact_pointer_pos(), vol_dims)
+        && let Some(pos) = response.interact_pointer_pos()
+        && let Some(probe) = probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, transform)
     {
-        let (dz, dy, dx) = spacing;
-        if dx > 0.0
-            && dy > 0.0
-            && dz > 0.0
-            && let Some(t) = transform
-        {
-            let u_mm = (pos.x - t.origin.x) / t.scale;
-            let v_mm_raw = (pos.y - t.origin.y) / t.scale;
-            let v_mm = if t.v_flip {
-                t.phys_h - v_mm_raw
-            } else {
-                v_mm_raw
-            };
-            let (xi, yi, zi) = match plane {
-                Plane::Axial => (
-                    (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
-                    (v_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
-                    viewer.cursor.axial_index(),
-                ),
-                Plane::Coronal => (
-                    (u_mm / dx).round().clamp(0.0, (nx - 1) as f32) as usize,
-                    viewer.cursor.coronal_index(),
-                    (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
-                ),
-                Plane::Sagittal => (
-                    viewer.cursor.sagittal_index(),
-                    (u_mm / dy).round().clamp(0.0, (ny - 1) as f32) as usize,
-                    (v_mm / dz).round().clamp(0.0, (nz - 1) as f32) as usize,
-                ),
-            };
-            let hu = viewer.volume.as_ref().map(|v| v.data[[zi, yi, xi]]);
-            if let Some(hu) = hu {
-                // Compute patient LPS position for this voxel.
-                let p_iop = viewer.iop_or_identity();
-                let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
-                let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
-                let normal = geometry::cross3(col_dir, row_dir);
-                let orig = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-                let (pdz, pdy, pdx) = spacing;
-                let px = orig[0]
-                    + xi as f32 * pdx * col_dir[0]
-                    + yi as f32 * pdy * row_dir[0]
-                    + zi as f32 * pdz * normal[0];
-                let py = orig[1]
-                    + xi as f32 * pdx * col_dir[1]
-                    + yi as f32 * pdy * row_dir[1]
-                    + zi as f32 * pdz * normal[1];
-                let pz = orig[2]
-                    + xi as f32 * pdx * col_dir[2]
-                    + yi as f32 * pdy * row_dir[2]
-                    + zi as f32 * pdz * normal[2];
+        viewer.markers.push(PointMarker {
+            x_mm: probe.patient_mm[0],
+            y_mm: probe.patient_mm[1],
+            z_mm: probe.patient_mm[2],
+            hu: probe.value,
+            dose_gy: probe.dose_gy,
+            kind: MarkerKind::UserDefined,
+        });
+    }
+}
 
-                let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
-                    let d_iop = ov.iop;
-                    let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-                    let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-                    let d_nrm = geometry::cross3(d_col, d_row);
-                    let (d_dz, d_dy, d_dx) = ov.volume.spacing;
-                    let d_orig = ov.volume.origin;
-                    let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
-                    let dc = geometry::dot3(off, d_col) / d_dx;
-                    let dr = geometry::dot3(off, d_row) / d_dy;
-                    let dz_f = geometry::dot3(off, d_nrm) / d_dz;
-                    let nz = ov.volume.n_slices() as f32;
-                    let nr = ov.volume.rows() as f32;
-                    let nc = ov.volume.cols() as f32;
-                    if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
-                        return None;
-                    }
-                    Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
-                });
-                viewer.markers.push(PointMarker {
-                    x_mm: px,
-                    y_mm: py,
-                    z_mm: pz,
-                    hu,
-                    dose_gy,
-                    kind: MarkerKind::UserDefined,
-                });
-            }
-        }
+/// Right-button double-click: toggles the cursor value readout for this viewer.
+/// The persisted default in File→Settings is untouched — this is a per-viewer
+/// override, the same gesture in reverse turns it back off.
+pub(super) fn handle_value_tooltip_toggle(response: &egui::Response, viewer: &mut MprViewer) {
+    if response.double_clicked_by(egui::PointerButton::Secondary) {
+        viewer.show_value_tooltip = !viewer.show_value_tooltip;
     }
 }
 

@@ -64,6 +64,26 @@ All interactions are performed while the mouse cursor hovers over the viewport y
 | **Ctrl + scroll wheel** | Zoom in or out. The zoom multiplier ranges from 0.1× to 20× and is applied uniformly to all three viewports. |
 | **Right-button drag** | Adjust window/level: horizontal movement changes the **Window Width** (contrast); vertical movement changes the **Window Center** (brightness). |
 | **Click / double-click** | Place or build a measurement, depending on the active tool in the **Geometry** pane (Point / Distance / Angle — see below). With the default **Point** tool, double-click places a point marker. |
+| **Right-button double-click** | Turn the **value tooltip** on or off for this viewer (see below). |
+
+---
+
+## Value Tooltip
+
+A small readout that follows the mouse cursor inside the MPR viewports and reports what the data holds at the voxel under it:
+
+| Line | Content |
+|---|---|
+| Coordinate | The voxel centre in patient (LPS) millimetres, as `(x, y, z) mm` |
+| Value | `HU: …` for a CT volume, `Value: …` for any other modality — other modalities store raw values, not Hounsfield units |
+| Dose | `Dose: … Gy`, sampled (tri-linearly) from the visible dose overlay — omitted when no dose is shown, or when the point lies outside the dose grid |
+
+It appears only in the viewport holding the cursor and only while the cursor is over the image itself; off the slice there is nothing to report. It is drawn above-left of the cursor, while the ROI hover tooltip sits below-right, so hovering a structure shows both without either covering the other.
+
+Two ways to switch it on:
+
+- **File → Settings → Image → Value tooltip** sets the default for viewers opened afterwards, and is applied to already-open MPR viewers when you press **Apply**.
+- A **right-button double-click** inside any viewport toggles it for that viewer only, and does not change the saved default. (A right-button *drag* still adjusts window/level — the toggle needs a double-click without movement.)
 
 ---
 
@@ -312,6 +332,7 @@ When a Spatial Registration instance is loaded via **View Registration**:
 | Ctrl + scroll wheel | Hover any viewport | Zoom all viewports in / out |
 | Left drag | Hover any viewport | Pan image, update cursor |
 | Right drag | Hover any viewport | Adjust WC (vertical) and WW (horizontal) |
+| Right double-click | Hover any viewport | Toggle the value tooltip (coordinate / HU / dose) for this viewer |
 | Click / double-click | Hover any viewport | Place a marker or build a distance/angle measurement (per active Geometry tool) |
 | Left drag | 3D pane | Orbit the camera |
 | Ctrl + scroll wheel | 3D pane | Zoom the 3D camera |

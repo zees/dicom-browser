@@ -260,6 +260,21 @@ pub(super) fn render_viewport_cells(
         // Border.
         cells::draw_viewport_border(&painter, rect);
 
+        // ── Cursor value readout ──────────────────────────────────────────────
+        // Drawn last so it sits above the slice, the contours and the markers.
+        // Only in the viewport holding the pointer, and only where the pointer
+        // is actually over the image — off the slice there is nothing to report.
+        if viewer.show_value_tooltip
+            && let Some(pos) = ui.ctx().pointer_hover_pos()
+            && rect.contains(pos)
+            && let Some(probe) =
+                input::probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, plane_transform)
+            && probe.inside
+        {
+            let modality = viewer.volume.as_ref().and_then(|v| v.modality.as_deref());
+            cells::draw_value_tooltip(&painter, pos, modality, &probe);
+        }
+
         // ── Input: scroll (slice navigation — skip when Ctrl is held) ─────────
         input::handle_slice_scroll(ui, viewer, rect, plane, vol_dims, &mut dirty);
 
@@ -310,6 +325,9 @@ pub(super) fn render_viewport_cells(
 
         // ── Right-drag: windowing ──────────────────────────────────────────────
         input::handle_right_drag(&response, viewer, &mut dirty);
+
+        // ── Right double-click: toggle the cursor value readout ────────────────
+        input::handle_value_tooltip_toggle(&response, viewer);
 
         // ── Double-click: place point marker (only when no geometry tool active) ─
         input::handle_double_click_marker(

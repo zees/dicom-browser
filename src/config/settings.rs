@@ -27,6 +27,12 @@ pub struct AppSettings {
     /// what it says about the patient's orientation, does not change.
     #[serde(default)]
     pub figure_hand_colors: FigureHandColors,
+    /// Whether the MPR viewports show a small readout box following the cursor
+    /// with the patient coordinate, the image value, and — when a dose overlay
+    /// is loaded — the dose at that point. A right-button double-click inside a
+    /// viewport toggles it for that viewer without touching this default.
+    #[serde(default)]
+    pub show_value_tooltip: bool,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -212,6 +218,7 @@ impl Default for AppSettings {
             image_interpolation: ImageInterpolation::default(),
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
+            show_value_tooltip: false,
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -294,6 +301,21 @@ mod tests {
         assert_eq!(s.text_colors.tree_default, None);
         assert!(!s.text_colors.colorize_values);
         assert_eq!(s.text_colors.vr_rules.len(), 6);
+    }
+
+    #[test]
+    fn show_value_tooltip_round_trips_and_defaults_off() {
+        let s = AppSettings {
+            show_value_tooltip: true,
+            ..AppSettings::default()
+        };
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+        assert!(back.show_value_tooltip);
+
+        // A settings file predating the key leaves the readout off.
+        let old: AppSettings = toml::from_str("log_level = \"info\"\n").expect("deserialize");
+        assert!(!old.show_value_tooltip);
     }
 
     #[test]

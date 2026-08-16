@@ -28,6 +28,12 @@ impl MprViewer {
         self.show_contour_vertices = on;
     }
 
+    /// Show or hide the cursor value readout. Paint-time only — nothing is
+    /// cached, so the next frame reflects the change.
+    pub fn set_show_value_tooltip(&mut self, on: bool) {
+        self.show_value_tooltip = on;
+    }
+
     /// Set the raw-mode axial capture range. Display-only, no rebuild needed.
     pub fn set_contour_capture(&mut self, mode: ContourCapture, custom_mm: f32) {
         self.contour_capture = mode;
