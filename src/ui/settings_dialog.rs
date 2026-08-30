@@ -15,6 +15,7 @@ enum Tab {
     General,
     Query,
     Image,
+    Preview,
     Contour,
     ThreeD,
     TextColors,
@@ -128,6 +129,13 @@ pub struct SettingsDialog {
     vr_row_texts: Vec<String>,
     /// `true` while the "Restore defaults" confirmation is showing.
     text_colors_restore_confirm: bool,
+    // ── Series Overview thumbnails ──────────────────────────────────────────
+    series_preview_thumb_px: u32,
+    series_preview_parallel: usize,
+    series_preview_cache_mb: u64,
+    /// Cache size as of the last time the Preview tab measured it; `None`
+    /// until measured. Refreshed on opening the tab and after clearing.
+    preview_cache_stats: Option<crate::preview_cache::CacheStats>,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -171,6 +179,10 @@ impl Default for SettingsDialog {
             vr_row_texts: vr_row_texts_from(&TextColors::default().vr_rules),
             text_colors: TextColors::default(),
             text_colors_restore_confirm: false,
+            series_preview_thumb_px: 128,
+            series_preview_parallel: 4,
+            series_preview_cache_mb: 512,
+            preview_cache_stats: None,
         }
     }
 }
@@ -198,6 +210,10 @@ impl SettingsDialog {
         self.text_colors = s.text_colors.clone();
         self.vr_row_texts = vr_row_texts_from(&self.text_colors.vr_rules);
         self.text_colors_restore_confirm = false;
+        self.series_preview_thumb_px = s.series_preview_thumb_px;
+        self.series_preview_parallel = s.series_preview_parallel;
+        self.series_preview_cache_mb = s.series_preview_cache_mb;
+        self.preview_cache_stats = None;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
@@ -232,6 +248,7 @@ impl SettingsDialog {
                     ui.selectable_value(&mut self.active_tab, Tab::General, "General");
                     ui.selectable_value(&mut self.active_tab, Tab::Query, "Query");
                     ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
+                    ui.selectable_value(&mut self.active_tab, Tab::Preview, "Preview");
                     ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
                     ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
                     ui.selectable_value(&mut self.active_tab, Tab::TextColors, "Text Colors");
@@ -241,6 +258,7 @@ impl SettingsDialog {
 
                 match self.active_tab {
                     Tab::General => self.show_general_tab(ui),
+                    Tab::Preview => self.show_preview_tab(ui),
                     Tab::Query => self.show_query_tab(ui),
                     Tab::Image => self.show_image_tab(ui),
                     Tab::Contour => self.show_contour_tab(ui),
@@ -442,6 +460,89 @@ impl SettingsDialog {
             .small()
             .weak(),
         );
+    }
+
+    /// Series Overview thumbnail settings, plus the on-disk cache they fill.
+    ///
+    /// Changing the size or parallelism affects the *next* overview opened;
+    /// thumbnails already cached at another size stay valid and are not
+    /// re-rendered, which is why there is no "takes effect" warning here.
+    fn show_preview_tab(&mut self, ui: &mut egui::Ui) {
+        let cache = crate::preview_cache::PreviewCache::open_default();
+        if self.preview_cache_stats.is_none() {
+            self.preview_cache_stats = Some(cache.stats());
+        }
+
+        Grid::new("settings_preview_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Thumbnail size:");
+                let before = self.series_preview_thumb_px;
+                ComboBox::from_id_salt("series_preview_thumb_px_combo")
+                    .selected_text(format!("{} px", self.series_preview_thumb_px))
+                    .show_ui(ui, |ui| {
+                        for v in [64u32, 96, 128, 192, 256] {
+                            ui.selectable_value(
+                                &mut self.series_preview_thumb_px,
+                                v,
+                                format!("{v} px"),
+                            );
+                        }
+                    });
+                if self.series_preview_thumb_px != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Parallel fetches:");
+                let before = self.series_preview_parallel;
+                ui.add(egui::Slider::new(&mut self.series_preview_parallel, 1..=16));
+                if self.series_preview_parallel != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Cache limit:");
+                let before = self.series_preview_cache_mb;
+                ui.add(
+                    egui::Slider::new(&mut self.series_preview_cache_mb, 32..=4096).suffix(" MB"),
+                );
+                if self.series_preview_cache_mb != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "DIMSE connections also limit themselves to the connection's maximum \
+                 associations, so parallel fetches is an upper bound.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let stats = self.preview_cache_stats.unwrap_or_default();
+            ui.label(format!(
+                "Cache: {} thumbnail(s), {:.1} MB",
+                stats.rows,
+                stats.bytes as f64 / (1024.0 * 1024.0)
+            ));
+            if ui
+                .button("Clear preview cache")
+                .on_hover_text(format!("{}", cache.path().display()))
+                .clicked()
+            {
+                cache.clear();
+                self.preview_cache_stats = Some(cache.stats());
+            }
+        });
     }
 
     fn show_image_tab(&mut self, ui: &mut egui::Ui) {
@@ -842,6 +943,18 @@ impl SettingsDialog {
 
     /// Text colours applied on Apply. Caller assigns to `AppSettings::text_colors`
     /// and calls `crate::ui::text_colors::set` to make it live immediately.
+    pub fn applied_series_preview_thumb_px(&self) -> u32 {
+        self.series_preview_thumb_px
+    }
+
+    pub fn applied_series_preview_parallel(&self) -> usize {
+        self.series_preview_parallel
+    }
+
+    pub fn applied_series_preview_cache_mb(&self) -> u64 {
+        self.series_preview_cache_mb
+    }
+
     pub fn applied_text_colors(&self) -> TextColors {
         self.text_colors.clone()
     }

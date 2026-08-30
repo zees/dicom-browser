@@ -50,96 +50,21 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .and_then(|e| e.to_int::<i32>().ok())
         .unwrap_or(0);
 
-    let window_center = obj
-        .element_opt(Tag(0x0028, 0x1050))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok());
-    let window_width = obj
-        .element_opt(Tag(0x0028, 0x1051))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok());
-    let window = match (window_center, window_width) {
-        (Some(c), Some(w)) if w > 0.0 => Some((c, w)),
-        _ => None,
-    };
-
-    let slope = obj
-        .element_opt(Tag(0x0028, 0x1053))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .unwrap_or(1.0);
-    let intercept = obj
-        .element_opt(Tag(0x0028, 0x1052))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .unwrap_or(0.0);
+    let window = super::frame_decode::window_from_header(&obj);
+    let (slope, intercept) = super::frame_decode::rescale_from_header(&obj);
 
     let decoded = obj
         .decode_pixel_data()
         .map_err(|e| format!("Could not decode pixel data: {e}"))?;
 
     let nframes = decoded.number_of_frames();
-    let rows = decoded.rows();
-    let cols = decoded.columns();
-    let bits = decoded.bits_allocated();
-    let repr = decoded.pixel_representation() as u16;
-    let photometric = decoded.photometric_interpretation().to_string();
-    let invert = photometric.contains("MONOCHROME1");
 
+    // Geometry is stamped onto the frames below, once the tags are parsed.
     let mut frames = Vec::with_capacity(nframes as usize);
     for frame_idx in 0..nframes {
-        let raw = decoded
-            .frame_data(frame_idx)
-            .map_err(|e| format!("Frame {frame_idx} decode error: {e}"))?
-            .to_vec();
-
-        let frame = if photometric.contains("RGB") || photometric.contains("YBR") {
-            let rgba: Vec<u8> = if bits == 8 {
-                raw.chunks(3)
-                    .flat_map(|px| {
-                        let (r, g, b) = if px.len() >= 3 {
-                            (px[0], px[1], px[2])
-                        } else {
-                            (0, 0, 0)
-                        };
-                        if photometric.contains("YBR") {
-                            let y = px[0] as f32;
-                            let cb = px[1] as f32 - 128.0;
-                            let cr = px[2] as f32 - 128.0;
-                            let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
-                            let g = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
-                            let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
-                            [r, g, b, 255u8]
-                        } else {
-                            [r, g, b, 255u8]
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![128u8; (rows * cols * 4) as usize]
-            };
-            RawFrame::Rgb { rgba, rows, cols }
-        } else {
-            RawFrame::Gray {
-                bytes: raw,
-                rows,
-                cols,
-                bits_allocated: bits,
-                pixel_repr: repr,
-                rescale_slope: slope,
-                rescale_intercept: intercept,
-                invert,
-                // Geometry is filled in below, once the tags are parsed.
-                image_position: None,
-                image_orientation: None,
-                pixel_spacing_mm: None,
-            }
-        };
-        frames.push(frame);
+        frames.push(super::frame_decode::raw_frame_from_decoded(
+            &decoded, frame_idx, slope, intercept,
+        )?);
     }
 
     // ImagePositionPatient (0020,0032): position of the first voxel in mm.

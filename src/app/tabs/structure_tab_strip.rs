@@ -22,6 +22,9 @@ pub(in crate::app) enum StructureTabAction {
     /// Close the RT Bundles tab: drops the bundle state and falls back to the
     /// Query Attributes tab.
     CloseRtBundles,
+    /// Close the Series tab: drops the overview state, stops any thumbnail
+    /// fetching and frees its textures.
+    CloseSeriesOverview,
     /// Hide the whole Structure View panel (the old title tab's ✕).
     HidePanel,
 }
@@ -29,11 +32,13 @@ pub(in crate::app) enum StructureTabAction {
 /// Draw the strip and return the user's actions for the caller to apply once
 /// the strip is done (deferred-mutation convention).
 ///
-/// `has_rt_bundles` decides whether the RT Bundles tab exists at all.
+/// `has_rt_bundles` and `has_series_overview` decide whether those tabs exist
+/// at all — each is present exactly while its state is.
 pub(in crate::app) fn show_structure_tab_strip(
     ui: &mut egui::Ui,
     active: &StructureViewContent,
     has_rt_bundles: bool,
+    has_series_overview: bool,
 ) -> Vec<StructureTabAction> {
     let mut actions = Vec::new();
     let pal = tab_palette(ui);
@@ -83,6 +88,22 @@ pub(in crate::app) fn show_structure_tab_strip(
                             StructureViewContent::RtBundles,
                         );
                         if *active == StructureViewContent::RtBundles {
+                            active_rect = Some(rect);
+                        }
+                    }
+                    if has_series_overview {
+                        let rect = draw_one_tab(
+                            ui,
+                            "Series",
+                            "Every series of this patient as a thumbnail, newest first",
+                            *active == StructureViewContent::SeriesOverview,
+                            true,
+                            &pal,
+                            &font,
+                            &mut actions,
+                            StructureViewContent::SeriesOverview,
+                        );
+                        if *active == StructureViewContent::SeriesOverview {
                             active_rect = Some(rect);
                         }
                     }
@@ -209,11 +230,18 @@ fn draw_one_tab(
             FontId::proportional(11.0),
             close_col,
         );
-        if close_resp
-            .on_hover_text("Close and discard the RT bundles")
-            .clicked()
-        {
-            actions.push(StructureTabAction::CloseRtBundles);
+        let (hover, action) = match content {
+            StructureViewContent::SeriesOverview => (
+                "Close and discard the series overview",
+                StructureTabAction::CloseSeriesOverview,
+            ),
+            _ => (
+                "Close and discard the RT bundles",
+                StructureTabAction::CloseRtBundles,
+            ),
+        };
+        if close_resp.on_hover_text(hover).clicked() {
+            actions.push(action);
         }
     }
 

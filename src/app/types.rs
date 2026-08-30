@@ -5,7 +5,7 @@ use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
     DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan,
-    Structure3D,
+    SeriesPreviewRow, Structure3D, ThumbState,
 };
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
@@ -305,6 +305,48 @@ pub(super) enum TaskResult {
     RtBundlesError {
         browser_id: u64,
         message: String,
+    },
+    /// Series Overview rows. `replace` marks the one-shot batch rebuilt from
+    /// the preview cache (painted before any query returns); later batches are
+    /// one study's live series list and are merged in by series UID.
+    SeriesOverviewRows {
+        browser_id: u64,
+        generation: u64,
+        replace: bool,
+        rows: Vec<SeriesPreviewRow>,
+        /// Study these rows came from; empty for the cached batch, which spans
+        /// every study in scope.
+        study_uid: String,
+        /// The same series as `rows`, in the browser tree's own type, so a
+        /// study the user never expanded can be filled in from this query
+        /// rather than queried a second time when they act on a card. Empty
+        /// for the cached batch.
+        tree_series: Vec<Series>,
+    },
+    /// Every study in scope has been queried. `live_uids` is the authoritative
+    /// series list: cached rows the archive no longer reports are dropped.
+    SeriesOverviewQueryDone {
+        browser_id: u64,
+        generation: u64,
+        live_uids: Vec<String>,
+        /// Set only when every study query failed.
+        error: Option<String>,
+    },
+    /// One series' thumbnail changed state.
+    SeriesOverviewThumb {
+        browser_id: u64,
+        generation: u64,
+        series_uid: String,
+        thumb: ThumbState,
+        /// Instance the thumbnail came from, once known.
+        sop_uid: Option<String>,
+    },
+    /// The thumbnail pool drained (or was stopped). `pool_id` distinguishes a
+    /// stopped pool finishing from the one a Resume started after it.
+    SeriesOverviewThumbsDone {
+        browser_id: u64,
+        generation: u64,
+        pool_id: u64,
     },
     /// A ZIP file was successfully extracted to a temp directory; ready to open
     /// as a filesystem backend.

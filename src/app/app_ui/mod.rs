@@ -207,6 +207,11 @@ impl eframe::App for DicomBrowserApp {
             s.query_checkin_secs = self.settings_dialog.applied_query_checkin_secs();
             s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
             s.text_colors = self.settings_dialog.applied_text_colors();
+            s.series_preview_thumb_px = self.settings_dialog.applied_series_preview_thumb_px();
+            s.series_preview_parallel = self.settings_dialog.applied_series_preview_parallel();
+            s.series_preview_cache_mb = self.settings_dialog.applied_series_preview_cache_mb();
+            self.series_preview_thumb_px = s.series_preview_thumb_px;
+            self.series_preview_parallel = s.series_preview_parallel;
             self.tab_bar_position = s.tab_bar_position;
             self.query_checkin_secs = s.query_checkin_secs;
             // Apply the new webhook port live; it rebinds on the next create/refresh.

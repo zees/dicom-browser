@@ -95,6 +95,20 @@ pub struct AppSettings {
     /// File → Recent Workspaces menu.
     #[serde(default)]
     pub recent_workspaces: Vec<RecentWorkspace>,
+    /// Longest edge of a Series Overview thumbnail, in pixels. Larger looks
+    /// better and costs cache space; changing it does not invalidate
+    /// thumbnails already stored at another size.
+    #[serde(default = "default_series_preview_thumb_px")]
+    pub series_preview_thumb_px: u32,
+    /// How many series are fetched at once for the Series Overview. DIMSE
+    /// connections additionally self-limit to their `max_associations`, so
+    /// this is an upper bound rather than a guarantee.
+    #[serde(default = "default_series_preview_parallel")]
+    pub series_preview_parallel: usize,
+    /// Cap on the preview thumbnail cache, in megabytes. Enforced by evicting
+    /// least-recently-used rows at startup.
+    #[serde(default = "default_series_preview_cache_mb")]
+    pub series_preview_cache_mb: u64,
 }
 
 /// One entry in the File → Recent Workspaces list.
@@ -211,6 +225,18 @@ fn default_query_checkin_secs() -> u64 {
     10
 }
 
+fn default_series_preview_thumb_px() -> u32 {
+    128
+}
+
+fn default_series_preview_parallel() -> usize {
+    4
+}
+
+fn default_series_preview_cache_mb() -> u64 {
+    512
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -233,6 +259,9 @@ impl Default for AppSettings {
             webhook_bind_port: default_webhook_bind_port(),
             text_colors: TextColors::default(),
             recent_workspaces: Vec::new(),
+            series_preview_thumb_px: default_series_preview_thumb_px(),
+            series_preview_parallel: default_series_preview_parallel(),
+            series_preview_cache_mb: default_series_preview_cache_mb(),
         }
     }
 }

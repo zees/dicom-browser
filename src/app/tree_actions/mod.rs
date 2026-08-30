@@ -2,6 +2,7 @@ mod delete_actions;
 mod fhir_actions;
 mod locator_actions;
 mod remote_open;
+mod series_overview;
 mod viewer_open;
 
 pub(in crate::app) use viewer_open::patient_info_from_tag;
@@ -1007,6 +1008,9 @@ impl DicomBrowserApp {
                         });
                         ctx.request_repaint();
                     });
+                }
+                TreeAction::ViewSeriesOverview { pi, si } => {
+                    self.start_series_overview(pi, si, ui.ctx());
                 }
                 TreeAction::ViewRtData { pi, si } => {
                     let Some(backend) = self.browser_tabs[self.active_browser]

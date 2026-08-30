@@ -101,8 +101,9 @@ The centre panel displays structured information about the currently selected no
 
 - **Attributes** — always present; shows the DICOM attributes of the selected tree node.
 - **RT Bundles** — appears once **View RT Data** has been run in this browser tab. Its ✕ closes the tab and discards the loaded bundles.
+- **Series** — appears once **Series Overview** has been run in this browser tab. Its ✕ closes the tab, stops any thumbnail fetching and discards the overview.
 
-Each browser tab has its own Structure View tabs, so RT bundles loaded from one archive stay with that archive's tab.
+Each browser tab has its own Structure View tabs, so RT bundles and series overviews loaded from one archive stay with that archive's tab.
 
 ### Attributes Tab (default)
 
@@ -122,6 +123,21 @@ Opened by **View RT Data** from a patient or study context menu. Groups RT objec
 - Each bundle shows whether a Plan, Structure Set, and Dose instance were found (✓ / missing).
 - Each component has a **View** button to open it in the appropriate viewer.
 - Switch to the **Attributes** tab to read attributes without losing the bundles; close the tab with ✕ to discard them.
+
+### Series Tab
+
+Opened by **Series Overview** from a patient or study context menu. Shows every series in that scope as a card — thumbnail, modality and series number, description, date and time, and instance count — sorted **newest first**.
+
+- The thumbnail comes from the **middle instance** of the series (and the middle frame of a multi-frame instance), so it shows representative anatomy rather than the first slice.
+- Series that carry no pixel data — RTSTRUCT, RTPLAN, RTDOSE, SR, KOS, REG, SEG, presentation states — are hidden by the **Images only** default. With it switched off they are listed with their **modality as a glyph** instead of an image, and are never retrieved.
+- **Double-click a card** to open the series. An image stack opens in the **MPR viewer**; every other modality is routed to its own viewer by the same dispatcher the tree uses. A single click selects the series in the browser tree.
+- **⋮ in the card's lower-right corner** (or right-click the card) opens the same menu as right-clicking the series in the tree — View, Search, Trans-Move, Create DicomLocator, Extract Data, Create Zip file, Delete.
+- Opening the overview loads each study's series into the browser tree as it queries them, so these actions work on studies you never expanded.
+- The header shows progress (`42 / 310 thumbnails`) while thumbnails are being built, with a **Stop** button; **Resume** picks up where it left off. Stopping only halts thumbnail fetching — the series list keeps loading.
+- **Images only** is on by default, so the overview shows imaging; switch it off to list RT objects and documents alongside. **Filter** narrows by modality or description; **Group by study** adds a heading per study — its description and date — instead of one flat list.
+- Hovering a card shows the full description, the instance the preview came from, and the Series Instance UID.
+
+Thumbnails are cached on disk and shared by every connection to the same archive, so opening the same patient again is immediate. The cache is refreshed automatically: the series list is re-queried every time the overview is opened, new series appear with fresh thumbnails, and a series that has grown since its thumbnail was made is rebuilt. Cache size and thumbnail size are configurable under **Settings → Preview**, which also has a **Clear preview cache** button.
 
 ---
 

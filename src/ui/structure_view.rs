@@ -3,6 +3,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::backend::{DicomAttribute, Patient};
 use crate::model::RtBundleState;
+use crate::ui::series_overview::SeriesOverviewPanel;
 use crate::ui::tree_view::{SelectionLevel, TreeAction, TreeSelection};
 
 const TAG_MAX_CHARS: usize = 28;
@@ -23,6 +24,8 @@ pub enum StructureViewContent {
     QueryAttributes,
     /// RT treatment bundle overview (RT Plan + RT Struct + RT Dose groupings).
     RtBundles,
+    /// Thumbnail overview of every series of a patient, newest first.
+    SeriesOverview,
 }
 
 /// Context passed from the app for the Query Attributes content type.
@@ -51,6 +54,11 @@ pub struct QueryAttributesSearch<'a> {
 ///
 /// Returns `true` when the `QueryAttributes` tab's Search or Clear was pressed;
 /// always `false` for tabs that have no such control.
+///
+/// The argument list is long because it is a dispatcher: each tab's context is
+/// independent, and bundling them into one struct would only move the same
+/// fields to the call site.
+#[allow(clippy::too_many_arguments)]
 pub fn show_structure_view(
     ui: &mut Ui,
     content: &StructureViewContent,
@@ -59,6 +67,7 @@ pub fn show_structure_view(
     search: &mut QueryAttributesSearch,
     rt_bundle_state: Option<&RtBundleState>,
     rt_bundle_actions: &mut Vec<TreeAction>,
+    series_overview: &mut SeriesOverviewPanel<'_>,
 ) -> bool {
     match content {
         StructureViewContent::QueryAttributes => {
@@ -66,6 +75,10 @@ pub fn show_structure_view(
         }
         StructureViewContent::RtBundles => {
             crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions);
+            false
+        }
+        StructureViewContent::SeriesOverview => {
+            crate::ui::series_overview::show_series_overview(ui, series_overview);
             false
         }
     }
