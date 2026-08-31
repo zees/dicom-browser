@@ -27,8 +27,8 @@ use dicom_object::DefaultDicomObject;
 use super::delete::DeleteCapable;
 use super::references::ReferenceQueryable;
 use super::{
-    BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, SendRsCapable,
-    Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
+    BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, RetrieveOutcome,
+    RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
 };
 
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
@@ -343,17 +343,51 @@ impl DicomBackend for RecordingBackend {
         Ok(obj)
     }
 
-    fn get_series_objects(
+    fn get_series_objects_with_total(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
-        self.inner
-            .get_series_objects(study_instance_uid, series_instance_uid, &mut |obj| {
+        self.inner.get_series_objects_with_total(
+            study_instance_uid,
+            series_instance_uid,
+            on_total,
+            &mut |obj| {
                 self.record_object(study_instance_uid, series_instance_uid, "", "", &obj);
                 on_instance(obj);
-            })
+            },
+        )
+    }
+
+    // Both of the following MUST forward. The trait defaults are serial and
+    // would silently strip the wrapped backend's parallelism — and this wrapper
+    // sits in front of every browser tab's backend, so falling through to them
+    // would make `retrieve_mode` ineffective for exactly the paths plan-32 set
+    // out to fix.
+    fn get_instance_objects(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<Tag>,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.inner.get_instance_objects(items, stop_tag, &mut |out| {
+            if let Ok(obj) = &out.object {
+                self.record_object(
+                    &out.item.study_uid,
+                    &out.item.series_uid,
+                    &out.item.sop_uid,
+                    &out.item.sop_class_uid,
+                    obj,
+                );
+            }
+            on_instance(out);
+        })
+    }
+
+    fn retrieve_parallelism(&self) -> usize {
+        self.inner.retrieve_parallelism()
     }
 
     fn local_series_paths(

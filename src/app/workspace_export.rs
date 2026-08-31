@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::backend::recording_backend::RecordedInstance;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::workspace::{DiffSideRecipe, Workspace};
@@ -362,34 +362,80 @@ fn run_export(
 ) {
     let total = manifest.len();
     let mut failed = 0usize;
+    let mut done = 0usize;
     let mut scratch: Vec<PathBuf> = Vec::new();
-    for (done, (backend, inst)) in manifest.into_iter().enumerate() {
-        match backend.get_instance(
-            &inst.study_uid,
-            &inst.series_uid,
-            &inst.sop_uid,
-            &inst.sop_class_uid,
-        ) {
-            Ok(path) => {
-                if is_scratch_retrieval(&path) {
-                    scratch.push(path.clone());
-                }
-                entries.push(ZipEntry {
-                    archive_path: format!("{BUNDLE_DATA_DIR}/{}.dcm", safe_name(&inst.sop_uid)),
-                    source: path,
-                });
-            }
-            Err(e) => {
-                failed += 1;
-                log::warn!("[EXPORT] retrieve {}: {e}", inst.sop_uid);
-            }
+
+    // A manifest can span several source connections, so batch per backend
+    // (plan-32 §4): each batch then runs at that backend's own parallelism
+    // instead of one instance at a time across the whole export.
+    //
+    // `get_instance` — not `get_instance_object` — because the filesystem
+    // backend overrides it to return the real file path; going through objects
+    // would copy every local instance to a temp file first.
+    let mut by_backend: Vec<(Arc<dyn DicomBackend>, Vec<RecordedInstance>)> = Vec::new();
+    for (backend, inst) in manifest {
+        match by_backend
+            .iter_mut()
+            .find(|(b, _)| Arc::ptr_eq(b, &backend))
+        {
+            Some((_, group)) => group.push(inst),
+            None => by_backend.push((backend, vec![inst])),
         }
-        let _ = tx.send(ExportMsg::Progress {
-            label: "Retrieving instances…",
-            done: done + 1,
-            total,
-        });
-        ctx.request_repaint();
+    }
+
+    for (backend, group) in by_backend {
+        let items: Vec<RetrieveRef> = group
+            .iter()
+            .map(|inst| {
+                RetrieveRef::new(
+                    &inst.study_uid,
+                    &inst.series_uid,
+                    &inst.sop_uid,
+                    &inst.sop_class_uid,
+                )
+            })
+            .collect();
+        crate::backend::run_batch_with(
+            &items,
+            backend.retrieve_parallelism(),
+            |item| {
+                backend.get_instance(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                )
+            },
+            // Annotated: `is_scratch_retrieval(&path)` would otherwise pin the
+            // batch's item type to the unsized `Path` rather than `PathBuf`.
+            &mut |_, item, result: Result<PathBuf, _>| {
+                match result {
+                    Ok(path) => {
+                        if is_scratch_retrieval(&path) {
+                            scratch.push(path.clone());
+                        }
+                        entries.push(ZipEntry {
+                            archive_path: format!(
+                                "{BUNDLE_DATA_DIR}/{}.dcm",
+                                safe_name(&item.sop_uid)
+                            ),
+                            source: path,
+                        });
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        log::warn!("[EXPORT] retrieve {}: {e}", item.sop_uid);
+                    }
+                }
+                done += 1;
+                let _ = tx.send(ExportMsg::Progress {
+                    label: "Retrieving instances…",
+                    done,
+                    total,
+                });
+                ctx.request_repaint();
+            },
+        );
     }
 
     // `run_zip` reports on its own channel; forward it as export progress so the

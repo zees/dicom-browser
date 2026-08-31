@@ -6,7 +6,6 @@ mod json;
 mod store_gate;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
@@ -17,8 +16,8 @@ use serde_json::Value;
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
-    SendRsCapable, SendRsResult, SendRsScope, Series, Study, StudyQuery, is_image_modality,
-    is_rtdose, is_rtplan, is_rtstruct, parse_send_result,
+    RetrieveOutcome, RetrieveRef, SendRsCapable, SendRsResult, SendRsScope, Series, Study,
+    StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct, parse_send_result,
 };
 use crate::config::DicomWebConfig;
 use http::{
@@ -491,67 +490,60 @@ impl DicomBackend for DicomwebBackend {
             .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
     }
 
-    fn get_series_objects(
+    /// Bounded HTTP fan-out. This used to spawn one thread per instance with no
+    /// ceiling at all — a 500-slice series meant 500 live threads and 500
+    /// simultaneous requests at the server. The shared batch engine caps it
+    /// (plan-32 §3.3).
+    fn retrieve_parallelism(&self) -> usize {
+        WADO_RETRIEVE_PARALLELISM
+    }
+
+    fn get_instance_objects(
         &self,
-        study_instance_uid: &str,
-        series_instance_uid: &str,
-        on_instance: &mut dyn FnMut(DefaultDicomObject),
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        debug!("WADO-RS get_series_objects: series={series_instance_uid}");
-        let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
+        let t_total = std::time::Instant::now();
+        let workers = self.retrieve_parallelism();
+        debug!(
+            "WADO-RS batch: {} instance(s), {workers} parallel request(s)",
+            items.len()
+        );
 
-        // Fetch all instances in parallel, one thread per instance.
-        let base_url = Arc::new(self.base_url.clone());
-        let study_uid = Arc::new(study_instance_uid.to_owned());
-        let series_uid = Arc::new(series_instance_uid.to_owned());
-
-        let handles: Vec<_> = instances
-            .into_iter()
-            .map(|inst| {
-                let base_url = Arc::clone(&base_url);
-                let study_uid = Arc::clone(&study_uid);
-                let series_uid = Arc::clone(&series_uid);
-                let sop_uid = inst.sop_instance_uid.clone();
-                let client = self.client.clone();
-                std::thread::spawn(move || -> Result<DefaultDicomObject, BackendError> {
-                    // Ephemeral backend used only to reach `fetch_instance_bytes`.
-                    // The token already rides on `client`'s default headers, and
-                    // this instance never stores, so it needs no retry client.
-                    let backend = DicomwebBackend {
-                        base_url: (*base_url).clone(),
-                        client,
-                        auth: HttpAuth::default(),
-                        store_gate: StoreGate::new(),
-                    };
-                    backend
-                        .fetch_instance_bytes(&study_uid, &series_uid, &sop_uid)
-                        .and_then(|bytes| {
-                            OpenFileOptions::new()
-                                .read_preamble(ReadPreamble::Auto)
-                                .from_reader(std::io::Cursor::new(bytes))
-                                .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
-                        })
-                })
-            })
-            .collect();
-
-        let total = handles.len();
         let mut received = 0usize;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(obj)) => {
-                    received += 1;
-                    on_instance(obj);
+        let mut failed = 0usize;
+        crate::backend::run_batch(
+            items,
+            workers,
+            |item| {
+                let bytes =
+                    self.fetch_instance_bytes(&item.study_uid, &item.series_uid, &item.sop_uid)?;
+                let mut opts = OpenFileOptions::new().read_preamble(ReadPreamble::Auto);
+                // The bytes are already in hand, so bounding the *parse* is
+                // free here even though bounding the transfer is not.
+                if let Some(tag) = stop_tag {
+                    opts = opts.read_until(tag);
                 }
-                Ok(Err(e)) => {
-                    error!("WADO-RS instance fetch failed for series={series_instance_uid}: {e}");
-                    return Err(e);
+                opts.from_reader(std::io::Cursor::new(bytes))
+                    .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+            },
+            &mut |out| {
+                match &out.object {
+                    Ok(_) => received += 1,
+                    Err(e) => {
+                        failed += 1;
+                        error!("WADO-RS instance {} fetch failed: {e}", out.item.sop_uid);
+                    }
                 }
-                Err(_) => return Err(BackendError("WADO-RS fetch thread panicked".to_owned())),
-            }
-        }
+                on_instance(out);
+            },
+        );
+
         info!(
-            "WADO-RS get_series_objects: {received}/{total} instances fetched for series={series_instance_uid}"
+            "WADO-RS batch DONE: {received}/{} instances ({failed} failed), {workers} parallel, total={:.0}ms",
+            items.len(),
+            t_total.elapsed().as_secs_f64() * 1000.0,
         );
         Ok(())
     }
@@ -584,6 +576,11 @@ impl DicomBackend for DicomwebBackend {
 /// Backoff before re-POSTing a STOW-RS request that failed at the transport
 /// level. Deliberately short: the usual cause is a receiver that stalled under
 /// the parallel store load and recovers within a second or two.
+/// Concurrent WADO-RS instance requests per batch. Bounded so a large series
+/// neither oversubscribes the machine with threads nor buries the server under
+/// one request per slice; the previous code had no ceiling at all.
+pub(crate) const WADO_RETRIEVE_PARALLELISM: usize = 8;
+
 const STOW_RETRY_DELAYS_MS: &[u64] = &[500, 2_000];
 
 /// Outcome of one STOW-RS POST attempt.

@@ -1,8 +1,38 @@
 # Plan 32 — Harmonized instance retrieval (make `retrieve_mode` effective everywhere)
 
-Status: **proposed**. Backend + app-worker change. No public trait break; adds
-`get_instance_objects` / `retrieve_parallelism` to `DicomBackend` (both with
-defaults) and migrates every serial retrieval loop in `app/` onto it.
+Status: **implemented** (✅, 2026-08-31). Backend + app-worker change. No public
+trait break; adds `get_instance_objects` / `retrieve_parallelism` /
+`get_series_objects_with_total` to `DicomBackend` (all with defaults) and
+migrates every serial retrieval loop in `app/` onto them.
+
+Deviations from the plan as written:
+
+1. The batch type is named **`RetrieveRef`**, not `InstanceRef` — `backend::trans_move`
+   already has an unrelated `InstanceRef` (plan-10's `Path`/`Remote` enum), and two
+   types of that name inside `backend/` read as one concept.
+2. The pool is **one shared engine**, `retrieve::run_batch` / `run_batch_with`, rather
+   than a per-backend implementation. All three backends call it, so §2's "one
+   concurrency policy" is enforced structurally instead of by convention.
+   `run_batch_with` is generic over what a retrieval yields so `workspace_export` can
+   batch `get_instance` (paths) without losing the filesystem backend's
+   no-temp-copy override.
+3. `parallelism == 1` short-circuits the threading entirely and keeps **submission
+   order**, so a `SeriesGet`-configured connection sees no behavioural change at all.
+4. **`create_zip_worker` uses a worker pool, not a batch call** (§4 said batch): its
+   items are streamed in by the query running concurrently, so there is no complete
+   list to hand to `get_instance_objects`. The pool is sized by `retrieve_parallelism()`,
+   giving the same result.
+5. **RTDOSE is retrieved in a batch but processed in the original order** — the bundle
+   assembly appends doses to bundles, so completion order must not leak into the
+   result. Same for `extract_data_worker` (user-visible row order) and `kos_worker`
+   (reference order).
+6. `get_series_objects` now **tolerates partial failure**: previously the first bad
+   instance aborted the whole series with `Err`. It now logs each failure and returns
+   `Err` only when *nothing* arrived, so a volume missing one slice still opens while
+   a genuinely broken series still reports an error.
+7. The nested-KOS traversal (`resolve_kos_refs`) stays serial: each fetched KOS can
+   push new references, so it is a graph walk with no set known up front.
+8. #11 (series_overview) was deferred as proposed in §7.4.
 
 Today the `retrieve_mode` setting (`series_get` / `parallel_instance_get`) reaches
 **exactly one** of the twelve retrieval call sites in the app. Everything else —
