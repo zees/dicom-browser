@@ -10,8 +10,9 @@ use super::super::types::{
     MaximizedQuadrant, Plane,
 };
 use super::ViewportTransform;
+use super::input;
 use super::labels::{
-    draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button,
+    PlaneTitle, draw_dashed_line, orientation_labels_for_plane, render_viewport_maximize_button,
 };
 
 // ---------------------------------------------------------------------------
@@ -145,21 +146,28 @@ pub(super) fn draw_crosshair(painter: &egui::Painter, rect: Rect) {
 
 /// Viewport label (top-left) plus the patient-orientation labels (R/L/A/P/S/I)
 /// on each edge, when the IOP is known.
+///
+/// Returns the screen rect of the corner label so the caller can hang the
+/// hover detail on it.
 pub(super) fn draw_viewport_labels(
     painter: &egui::Painter,
     rect: Rect,
-    label: &str,
+    title: &PlaneTitle,
     iop: Option<[f32; 6]>,
     plane: Plane,
-) {
-    // Viewport label.
-    painter.text(
-        rect.min + Vec2::new(5.0, 3.0),
-        Align2::LEFT_TOP,
-        label,
-        FontId::proportional(11.0),
-        Color32::from_rgb(255, 220, 0),
-    );
+) -> Rect {
+    // Viewport label. The long spelling names the tilt outright; a narrow
+    // viewport gets the compact one rather than a name running under the
+    // maximize button.
+    let font = FontId::proportional(11.0);
+    let color = Color32::from_rgb(255, 220, 0);
+    let pos = rect.min + Vec2::new(5.0, 3.0);
+    let mut galley = painter.layout_no_wrap(title.full.clone(), font.clone(), color);
+    if galley.rect.width() > rect.width() * 0.45 {
+        galley = painter.layout_no_wrap(title.short.clone(), font, color);
+    }
+    let label_rect = Rect::from_min_size(pos, galley.rect.size());
+    painter.galley(pos, galley, color);
 
     // Patient-orientation labels (R/L/A/P/S/I) on each edge.
     if let Some(iop) = iop {
@@ -197,6 +205,8 @@ pub(super) fn draw_viewport_labels(
             orient_color,
         );
     }
+
+    label_rect
 }
 
 /// Patient orientation figure — a small mannequin in the viewport's
@@ -223,10 +233,83 @@ pub(super) fn draw_orientation_figure(
     let basis = ViewBasis::for_plane(plane, iop);
     orientation_figure::draw(
         painter,
-        orientation_figure::badge_rect(rect),
+        orientation_figure::hover_badge_rect(painter, rect),
         &basis,
         FigureBody::for_patient(&viewer.patient),
     );
+}
+
+/// Cursor value readout: patient (LPS) coordinate, image value, and — when a
+/// dose overlay is shown and covers the point — the dose there.
+///
+/// Anchored *above-left* of the cursor, while the ROI hover tooltip sits
+/// below-right of it, so both can be up at once without covering each other.
+pub(super) fn draw_value_tooltip(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    modality: Option<&str>,
+    probe: &input::VoxelProbe,
+) {
+    const PAD: f32 = 6.0;
+    const LINE_GAP: f32 = 2.0;
+    const BG: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 230);
+    const FG: Color32 = Color32::from_rgb(240, 240, 240);
+    const STROKE_COL: Color32 = Color32::from_gray(90);
+
+    let font = FontId::monospace(10.0);
+    // Only CT samples are Hounsfield units; anything else is a raw stored value
+    // and saying "HU" there would be a claim the data does not support.
+    let value_label = if modality.is_some_and(|m| m.eq_ignore_ascii_case("CT")) {
+        "HU"
+    } else {
+        "Value"
+    };
+    let mut lines = vec![
+        format!(
+            "{:.1}/{:.1}/{:.1}",
+            probe.patient_mm[0], probe.patient_mm[1], probe.patient_mm[2]
+        ),
+        format!("{value_label}: {:.0}", probe.value),
+    ];
+    if let Some(dose) = probe.dose_gy {
+        lines.push(format!("Dose: {dose:.3} Gy"));
+    }
+
+    let galleys: Vec<_> = lines
+        .into_iter()
+        .map(|l| painter.layout_no_wrap(l, font.clone(), FG))
+        .collect();
+    let content_w = galleys.iter().fold(0.0_f32, |w, g| w.max(g.size().x));
+    let content_h =
+        galleys.iter().map(|g| g.size().y).sum::<f32>() + LINE_GAP * (galleys.len() - 1) as f32;
+    let size = Vec2::new(content_w + PAD * 2.0, content_h + PAD * 2.0);
+
+    let clip = painter.clip_rect();
+    let mut tl = Pos2::new(anchor.x - 14.0 - size.x, anchor.y - 14.0 - size.y);
+    if tl.x < clip.min.x {
+        tl.x = anchor.x + 14.0;
+    }
+    if tl.y < clip.min.y {
+        tl.y = anchor.y + 14.0;
+    }
+    tl.x = tl.x.min(clip.max.x - size.x - 2.0).max(clip.min.x + 2.0);
+    tl.y = tl.y.min(clip.max.y - size.y - 2.0).max(clip.min.y + 2.0);
+
+    let bg = Rect::from_min_size(tl, size);
+    painter.rect_filled(bg, 3.0, BG);
+    painter.rect_stroke(
+        bg,
+        3.0,
+        Stroke::new(0.5, STROKE_COL),
+        egui::StrokeKind::Outside,
+    );
+
+    let mut y = tl.y + PAD;
+    for g in galleys {
+        let h = g.size().y;
+        painter.galley(Pos2::new(tl.x + PAD, y), g, FG);
+        y += h + LINE_GAP;
+    }
 }
 
 /// Viewport border stroke.

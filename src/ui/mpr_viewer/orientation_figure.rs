@@ -12,10 +12,12 @@
 //! orbiting letters in the 3D pane, so the figure and the letters cannot
 //! disagree — there is one derivation, not two.
 //!
-//! Three landmarks carry a fixed tint (nose blue, left hand green, right hand
-//! red). The tint is a second channel on top of position, never a replacement
+//! Three landmarks carry a fixed tint (nose blue, and one red and one green
+//! hand). The tint is a second channel on top of position, never a replacement
 //! for it, and the tinted points are exactly the ones the handedness tests
-//! assert on.
+//! assert on. Which hand is red is a convention rather than a standard, so it
+//! is a setting — see [`FigureHandColors`] and [`set_hand_colors`]; it swaps
+//! two colours and nothing else.
 //!
 //! There are two bodies — see [`FigureBody`] — differing only in two domes on
 //! the chest. Everything the orientation cues rest on is shared between them.
@@ -23,11 +25,13 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, epaint::Vertex};
 
 use super::geometry::{cross3, dot3, normalize3};
 use super::types::{PatientInfo, Plane};
+use crate::config::FigureHandColors;
 
 // ---------------------------------------------------------------------------
 // View basis
@@ -153,8 +157,42 @@ pub(super) const PELVIS_LANDMARK_Z: f32 = 0.0;
 
 const BODY_COLOR: Color32 = Color32::from_rgb(226, 218, 200);
 const NOSE_COLOR: Color32 = Color32::from_rgb(96, 156, 255);
-const HAND_LEFT_COLOR: Color32 = Color32::from_rgb(72, 214, 126);
-const HAND_RIGHT_COLOR: Color32 = Color32::from_rgb(246, 96, 82);
+const HAND_GREEN: Color32 = Color32::from_rgb(72, 214, 126);
+const HAND_RED: Color32 = Color32::from_rgb(246, 96, 82);
+
+// ---------------------------------------------------------------------------
+// Hand-tint convention
+// ---------------------------------------------------------------------------
+//
+// Process-global, like `ui::text_colors`: which hand is red is one preference
+// for the whole application, not a property of a view, and every badge on
+// screen must agree. [`set_hand_colors`] is called at startup and again
+// whenever the settings dialog applies, so the change is live on the next
+// frame.
+
+static RED_ON_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Set the hand-tint convention every figure is drawn with.
+pub fn set_hand_colors(c: FigureHandColors) {
+    RED_ON_LEFT.store(c == FigureHandColors::RedLeft, Ordering::Relaxed);
+}
+
+/// The convention currently in force.
+pub(super) fn hand_colors() -> FigureHandColors {
+    if RED_ON_LEFT.load(Ordering::Relaxed) {
+        FigureHandColors::RedLeft
+    } else {
+        FigureHandColors::RedRight
+    }
+}
+
+/// The two hand tints as `(left, right)`.
+fn hand_tints(c: FigureHandColors) -> (Color32, Color32) {
+    match c {
+        FigureHandColors::RedRight => (HAND_GREEN, HAND_RED),
+        FigureHandColors::RedLeft => (HAND_RED, HAND_GREEN),
+    }
+}
 
 /// One convex part of a badge scene: a point cloud whose 2-D hull is filled.
 ///
@@ -284,19 +322,37 @@ impl FigureBody {
     }
 }
 
-static FIGURE_MALE: LazyLock<Vec<BodyPart>> = LazyLock::new(|| build_figure(FigureBody::Male));
-static FIGURE_FEMALE: LazyLock<Vec<BodyPart>> = LazyLock::new(|| build_figure(FigureBody::Female));
+/// One built figure per (body, hand-tint convention). Four small point clouds,
+/// each built once — cheaper and simpler than recolouring parts per frame, and
+/// it keeps [`BodyPart`] a plain "points plus colour" for the linac room.
+static FIGURES: LazyLock<[Vec<BodyPart>; 4]> = LazyLock::new(|| {
+    [
+        build_figure(FigureBody::Male, FigureHandColors::RedRight),
+        build_figure(FigureBody::Male, FigureHandColors::RedLeft),
+        build_figure(FigureBody::Female, FigureHandColors::RedRight),
+        build_figure(FigureBody::Female, FigureHandColors::RedLeft),
+    ]
+});
 
-/// The mannequin's parts, in normalized patient LPS — the linac room stands
-/// the same body on its couch.
+/// The mannequin's parts, in normalized patient LPS, tinted per the convention
+/// currently in force — the linac room stands the same body on its couch.
 pub(super) fn figure_parts(body: FigureBody) -> &'static [BodyPart] {
-    match body {
-        FigureBody::Male => &FIGURE_MALE,
-        FigureBody::Female => &FIGURE_FEMALE,
-    }
+    figure_parts_with(body, hand_colors())
 }
 
-fn build_figure(body: FigureBody) -> Vec<BodyPart> {
+/// [`figure_parts`] with the convention named explicitly.
+pub(super) fn figure_parts_with(body: FigureBody, hands: FigureHandColors) -> &'static [BodyPart] {
+    let i = match body {
+        FigureBody::Male => 0,
+        FigureBody::Female => 2,
+    } + match hands {
+        FigureHandColors::RedRight => 0,
+        FigureHandColors::RedLeft => 1,
+    };
+    &FIGURES[i]
+}
+
+fn build_figure(body: FigureBody, hands: FigureHandColors) -> Vec<BodyPart> {
     // Torso: one convex hull through four cross-sections (shoulders, chest,
     // waist, hips).
     let mut torso = Vec::with_capacity(16);
@@ -370,11 +426,8 @@ fn build_figure(body: FigureBody) -> Vec<BodyPart> {
         // by mirroring, so the tinted parts *are* the points the handedness
         // tests assert on.
         let (left_pts, left_color, right_color) = if i == HAND {
-            (
-                cuboid(HAND_LEFT, HAND_HALF),
-                HAND_LEFT_COLOR,
-                HAND_RIGHT_COLOR,
-            )
+            let (left, right) = hand_tints(hands);
+            (cuboid(HAND_LEFT, HAND_HALF), left, right)
         } else {
             (mirror_x(pts), BODY_COLOR, BODY_COLOR)
         };
@@ -483,6 +536,196 @@ pub(super) const MIN_VIEWPORT_SIDE: f32 = 160.0;
 /// anatomical letters sit at the edge midpoints.
 pub(super) fn badge_rect(viewport: Rect) -> Rect {
     badge_rect_sized(viewport, BADGE_SIZE)
+}
+
+// ---------------------------------------------------------------------------
+// Hover magnification
+// ---------------------------------------------------------------------------
+//
+// At 56 pt the figure reads as an orientation cue but not always as a shape —
+// an axial view foreshortens it to a blob, and a tinted hand is a couple of
+// pixels wide. Resting the pointer on it enlarges it for a few seconds so it
+// can actually be inspected, then it returns to its unobtrusive size.
+
+/// How long the pointer must rest on the badge before it grows.
+const MAGNIFY_DELAY: f64 = 2.0;
+/// How long it stays grown, once it has.
+const MAGNIFY_HOLD: f64 = 5.0;
+/// Grown side length, as a multiple of [`BADGE_SIZE`].
+const MAGNIFY_FACTOR: f32 = 2.0;
+/// Grow / shrink tween, in seconds. Short enough not to eat into the hold,
+/// long enough that the badge is seen to grow rather than to jump.
+const MAGNIFY_TWEEN: f32 = 0.25;
+
+/// Per-badge magnification state, kept in egui temp memory.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct MagnifyState {
+    /// When the pointer entered the badge; `None` while it is elsewhere.
+    entered: Option<f64>,
+    /// When the current enlargement ends; `None` while at rest.
+    grown_until: Option<f64>,
+    /// This visit has already had its enlargement. Keeps a pointer parked on
+    /// the badge from making it pulse every seven seconds — growing again
+    /// takes leaving and coming back.
+    spent: bool,
+}
+
+/// One frame of the magnification state machine. Pure, so the timing is
+/// testable without an egui context.
+fn magnify_step(mut st: MagnifyState, over: bool, now: f64) -> MagnifyState {
+    if over {
+        let entered = *st.entered.get_or_insert(now);
+        if !st.spent && now - entered >= MAGNIFY_DELAY {
+            st.grown_until = Some(now + MAGNIFY_HOLD);
+            st.spent = true;
+        }
+    } else {
+        // Leaving does not cut the enlargement short — the hold runs out on
+        // its own — but it does re-arm the badge for the next visit.
+        st.entered = None;
+        st.spent = false;
+    }
+    if st.grown_until.is_some_and(|t| now >= t) {
+        st.grown_until = None;
+    }
+    st
+}
+
+/// The badge box to draw into, grown while the pointer rests on it.
+///
+/// Painting only, like the badge itself: the rect is read from the pointer
+/// position rather than from an `interact`, so a magnified badge still cannot
+/// take a click from windowing or a geometry tool.
+pub(super) fn hover_badge_rect(painter: &Painter, viewport: Rect) -> Rect {
+    let ctx = painter.ctx();
+    let base = badge_rect(viewport);
+    // The badge's own corner is its identity: one badge per viewport, and two
+    // viewports never share a corner.
+    let id = egui::Id::new((
+        "orientation_badge_magnify",
+        base.max.x.to_bits(),
+        base.max.y.to_bits(),
+    ));
+    let now = ctx.input(|i| i.time);
+    let before: MagnifyState = ctx.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+
+    // Hit-test the *drawn* box, not the resting one: once grown, the pointer
+    // often sits in the part that only exists while it is grown, and that has
+    // to keep counting as hovering it.
+    let hit = if before.grown_until.is_some() {
+        badge_rect_sized(viewport, BADGE_SIZE * MAGNIFY_FACTOR)
+    } else {
+        base
+    };
+    let over = ctx.pointer_hover_pos().is_some_and(|p| hit.contains(p));
+    let st = magnify_step(before, over, now);
+    ctx.data_mut(|d| d.insert_temp(id, st));
+
+    // A pointer that rests without moving generates no events, so nothing
+    // would repaint at the moment the delay or the hold runs out.
+    let wake =
+        |secs: f64| ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs.max(0.0)));
+    if let Some(t) = st.entered.filter(|_| !st.spent) {
+        wake(MAGNIFY_DELAY - (now - t));
+    }
+    if let Some(t) = st.grown_until {
+        wake(t - now);
+    }
+
+    let f = ctx.animate_bool_with_time(id, st.grown_until.is_some(), MAGNIFY_TWEEN);
+    badge_rect_sized(viewport, BADGE_SIZE * (1.0 + f * (MAGNIFY_FACTOR - 1.0)))
+}
+
+/// Draw the patient badge for a single image shown in its *own* acquisition
+/// plane, in the standard bottom-right corner of `viewport`.
+///
+/// The facade the radial viewer reads. Same projection the MPR viewports use,
+/// so a spoke and a slice of the same patient are drawn by identical code —
+/// exactly the reason the mannequin and the edge letters share one basis.
+/// `stable_about` names a rotation axis in patient LPS when the caller sweeps
+/// the view around it. The badge is then fitted to a cylinder about that axis
+/// rather than to the current silhouette. Without it, [`draw_parts`]'s per-view
+/// fit recomputes both scale and centre from the projected outline — stable for
+/// a fixed MPR viewport, but not for a rotating one: a body is far wider
+/// face-on than edge-on, so the figure swells, shrinks and slides through the
+/// sweep and reads as tumbling. See the note on [`draw_parts`].
+pub fn draw_patient_badge(
+    painter: &Painter,
+    viewport: Rect,
+    iop: [f32; 6],
+    patient: &PatientInfo,
+    stable_about: Option<[f32; 3]>,
+) {
+    let basis = ViewBasis::for_plane(Plane::Axial, iop);
+    let body = FigureBody::for_patient(patient);
+    let rect = hover_badge_rect(painter, viewport);
+    match stable_about {
+        Some(axis) => {
+            let parts = figure_parts(body);
+            let fit = cylinder_fit_points(parts, &basis, axis);
+            draw_parts(painter, rect, &basis, parts, Some(&fit));
+        }
+        None => draw(painter, rect, &basis, body),
+    }
+}
+
+/// Four world points whose projection is the *same box* at every rotation about
+/// `axis` — the bounding cylinder of `parts` around it, expressed along the two
+/// screen directions of `basis`.
+///
+/// Exact rather than approximate: in a view that rotates about `axis`, one of
+/// the two screen axes is `±axis` and the other stays perpendicular to it, so
+/// the two perpendicular points always land on the projected extremes and the
+/// two axial points always span the full length.
+fn cylinder_fit_points(parts: &[BodyPart], basis: &ViewBasis, axis: [f32; 3]) -> Vec<[f32; 3]> {
+    let axis = normalize3(axis);
+    let (mut t_min, mut t_max) = (f32::MAX, f32::MIN);
+    let mut radius: f32 = 0.0;
+    for part in parts {
+        for &p in &part.pts {
+            let t = dot3(p, axis);
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+            let perp = [p[0] - t * axis[0], p[1] - t * axis[1], p[2] - t * axis[2]];
+            radius = radius.max(dot3(perp, perp).sqrt());
+        }
+    }
+    if !t_min.is_finite() || !t_max.is_finite() {
+        return Vec::new();
+    }
+
+    // The screen direction perpendicular to the axis. Whichever screen axis is
+    // not the axis itself qualifies; taking the perpendicular component and
+    // falling back covers both mountings — the axis running down the image, or
+    // across it.
+    let perp_component = |v: [f32; 3]| {
+        let d = dot3(v, axis);
+        normalize3([v[0] - d * axis[0], v[1] - d * axis[1], v[2] - d * axis[2]])
+    };
+    let mut w = perp_component(basis.s);
+    if dot3(w, w) < 0.5 {
+        w = perp_component(basis.u);
+    }
+    if dot3(w, w) < 0.5 {
+        return Vec::new();
+    }
+
+    let mid = 0.5 * (t_min + t_max);
+    let c = [axis[0] * mid, axis[1] * mid, axis[2] * mid];
+    vec![
+        [axis[0] * t_min, axis[1] * t_min, axis[2] * t_min],
+        [axis[0] * t_max, axis[1] * t_max, axis[2] * t_max],
+        [
+            c[0] + radius * w[0],
+            c[1] + radius * w[1],
+            c[2] + radius * w[2],
+        ],
+        [
+            c[0] - radius * w[0],
+            c[1] - radius * w[1],
+            c[2] - radius * w[2],
+        ],
+    ]
 }
 
 /// [`badge_rect`] for a badge of a different side length — the linac room is
@@ -665,6 +908,86 @@ mod tests {
     /// Left-lateral decubitus: columns run anterior, rows run left.
     const DECUB: [f32; 6] = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0];
 
+    /// The rotation axis of a real radial series, and the row cosine of its
+    /// first spoke. See `model::radial_series`.
+    const RADIAL_AXIS: [f32; 3] = [0.0353062, 0.462368, -0.885985];
+    const RADIAL_SPOKE_0: [f32; 3] = [0.999207, 0.0, 0.039818];
+
+    /// Projected bounding box of `pts` under `basis`, as `(x0, y0, x1, y1)` —
+    /// exactly what `draw_parts` fits into the badge.
+    fn fit_box(basis: &ViewBasis, pts: &[[f32; 3]]) -> (f32, f32, f32, f32) {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &p in pts {
+            let v = basis.screen_dir(p);
+            x0 = x0.min(v[0]);
+            x1 = x1.max(v[0]);
+            y0 = y0.min(v[1]);
+            y1 = y1.max(v[1]);
+        }
+        (x0, y0, x1, y1)
+    }
+
+    /// The badge of a rotating view must keep one scale and one centre. The
+    /// silhouette's own extent does not — a body is much wider face-on than
+    /// edge-on — so a sweep fitted to it makes the mannequin swell, shrink and
+    /// slide, which is seen as tumbling.
+    #[test]
+    fn the_cylinder_fit_is_the_same_box_at_every_sweep_angle() {
+        let parts = figure_parts(FigureBody::Male);
+        let mut reference: Option<(f32, f32, f32, f32)> = None;
+        let mut silhouette_widths: Vec<f32> = Vec::new();
+
+        for k in 0..19 {
+            // Spoke k: the row cosine rotated about the axis, column cosine fixed.
+            let deg = -(k as f32) * 10.0;
+            let (s, c) = deg.to_radians().sin_cos();
+            let w = cross3(RADIAL_AXIS, RADIAL_SPOKE_0);
+            let r = [
+                RADIAL_SPOKE_0[0] * c + w[0] * s,
+                RADIAL_SPOKE_0[1] * c + w[1] * s,
+                RADIAL_SPOKE_0[2] * c + w[2] * s,
+            ];
+            let iop = [
+                r[0],
+                r[1],
+                r[2],
+                RADIAL_AXIS[0],
+                RADIAL_AXIS[1],
+                RADIAL_AXIS[2],
+            ];
+            let basis = ViewBasis::for_plane(Plane::Axial, iop);
+
+            let fit = cylinder_fit_points(parts, &basis, RADIAL_AXIS);
+            let got = fit_box(&basis, &fit);
+            match reference {
+                None => reference = Some(got),
+                Some(want) => {
+                    for (a, b) in [
+                        (got.0, want.0),
+                        (got.1, want.1),
+                        (got.2, want.2),
+                        (got.3, want.3),
+                    ] {
+                        assert!((a - b).abs() < 1e-4, "spoke {k}: {got:?} vs {want:?}");
+                    }
+                }
+            }
+
+            // The silhouette this replaces really does change, so the test is
+            // guarding a live problem rather than restating a tautology.
+            let all: Vec<[f32; 3]> = parts.iter().flat_map(|p| p.pts.iter().copied()).collect();
+            let b = fit_box(&basis, &all);
+            silhouette_widths.push(b.2 - b.0);
+        }
+
+        let w_min = silhouette_widths.iter().cloned().fold(f32::MAX, f32::min);
+        let w_max = silhouette_widths.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(
+            w_max > w_min * 1.5,
+            "silhouette width barely varies ({w_min}..{w_max}) — the fit test proves nothing"
+        );
+    }
+
     const ALL_PLANES: [Plane; 3] = [Plane::Axial, Plane::Coronal, Plane::Sagittal];
     const ALL_IOPS: [(&str, [f32; 6]); 5] = [
         ("HFS", HFS),
@@ -678,11 +1001,22 @@ mod tests {
         [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
+    /// The built figures, in the default hand-tint convention. The tests below
+    /// are about geometry, which no convention changes, so they all read the
+    /// same two bodies.
+    fn male() -> &'static [BodyPart] {
+        figure_parts_with(FigureBody::Male, FigureHandColors::RedRight)
+    }
+
+    fn female() -> &'static [BodyPart] {
+        figure_parts_with(FigureBody::Female, FigureHandColors::RedRight)
+    }
+
     /// The point of the *built* figure farthest along `axis`. Reading the
     /// extremes back out of the geometry (rather than restating them as
     /// constants) means these tests still hold if the mannequin is reshaped.
     fn extreme(axis: [f32; 3]) -> [f32; 3] {
-        FIGURE_MALE
+        male()
             .iter()
             .flat_map(|part| part.pts.iter().copied())
             .max_by(|a, b| {
@@ -862,6 +1196,54 @@ mod tests {
         assert_eq!(mirror_x(&[HAND_RIGHT])[0], HAND_LEFT);
     }
 
+    // ── Hand-tint convention ────────────────────────────────────────────────
+
+    /// Mean x (patient-left positive) of the part painted `tint`.
+    fn tinted_side(parts: &'static [BodyPart], tint: Color32) -> f32 {
+        let part = parts
+            .iter()
+            .find(|p| p.color == tint)
+            .expect("a hand carries this tint");
+        part.pts.iter().map(|p| p[0]).sum::<f32>() / part.pts.len() as f32
+    }
+
+    /// The setting is a colour swap and nothing else: same parts, same points,
+    /// every other colour untouched. If it ever moved geometry it would change
+    /// what the badge *says*, which is the one thing it must not do.
+    #[test]
+    fn the_hand_convention_swaps_only_the_two_hand_tints() {
+        for body in [FigureBody::Male, FigureBody::Female] {
+            let red_right = figure_parts_with(body, FigureHandColors::RedRight);
+            let red_left = figure_parts_with(body, FigureHandColors::RedLeft);
+            assert_eq!(red_right.len(), red_left.len(), "{body:?}");
+            for (a, b) in red_right.iter().zip(red_left) {
+                assert_eq!(a.pts, b.pts, "{body:?}: geometry moved");
+                let want = match a.color {
+                    HAND_RED => HAND_GREEN,
+                    HAND_GREEN => HAND_RED,
+                    other => other,
+                };
+                assert_eq!(b.color, want, "{body:?}: unexpected recolour");
+            }
+
+            // ... and the swap is the one the names promise: red sits on the
+            // patient's right (−x) by default, on the left (+x) nautically.
+            assert!(tinted_side(red_right, HAND_RED) < 0.0, "{body:?}");
+            assert!(tinted_side(red_right, HAND_GREEN) > 0.0, "{body:?}");
+            assert!(tinted_side(red_left, HAND_RED) > 0.0, "{body:?}");
+            assert!(tinted_side(red_left, HAND_GREEN) < 0.0, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_hand_convention_defaults_to_red_right_and_follows_the_setting() {
+        assert_eq!(hand_colors(), FigureHandColors::RedRight);
+        set_hand_colors(FigureHandColors::RedLeft);
+        assert_eq!(hand_colors(), FigureHandColors::RedLeft);
+        // Leave the process as the rest of the suite found it.
+        set_hand_colors(FigureHandColors::RedRight);
+    }
+
     // ── Female figure ───────────────────────────────────────────────────────
 
     fn patient(id: &str, sex: &str) -> PatientInfo {
@@ -963,11 +1345,11 @@ mod tests {
     /// they are not a cue anyone reads for anterior.)
     #[test]
     fn the_breasts_stay_behind_the_nose() {
-        let male_front = FIGURE_MALE
+        let male_front = male()
             .iter()
             .flat_map(|p| p.pts.iter())
             .fold(f32::MAX, |a, p| a.min(p[1]));
-        let female_front = FIGURE_FEMALE
+        let female_front = female()
             .iter()
             .flat_map(|p| p.pts.iter())
             .fold(f32::MAX, |a, p| a.min(p[1]));
@@ -998,11 +1380,11 @@ mod tests {
             }
             // The female figure's extra parts are mirror-symmetric, so its
             // silhouette is still asymmetric only where the body is.
-            let left = FIGURE_FEMALE
+            let left = female()
                 .iter()
                 .flat_map(|p| p.pts.iter())
                 .fold(f32::MIN, |a, p| a.max(p[0]));
-            let right = FIGURE_FEMALE
+            let right = female()
                 .iter()
                 .flat_map(|p| p.pts.iter())
                 .fold(f32::MAX, |a, p| a.min(p[0]));
@@ -1053,5 +1435,69 @@ mod tests {
         for w in parts.windows(2) {
             assert!(w[0].depth >= w[1].depth);
         }
+    }
+
+    /// Runs the magnification state machine over a hover pattern sampled every
+    /// 0.25 s and returns whether the badge is grown at each sample.
+    fn magnify_trace(hover: &[bool]) -> Vec<bool> {
+        let mut st = MagnifyState::default();
+        hover
+            .iter()
+            .enumerate()
+            .map(|(i, &over)| {
+                st = magnify_step(st, over, i as f64 * 0.25);
+                st.grown_until.is_some()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn magnify_needs_a_sustained_hover() {
+        // Two seconds of hovering, then it grows; a brush past does nothing.
+        let trace = magnify_trace(&[true; 12]);
+        assert!(!trace[7], "grown before the 2 s delay (t = 1.75 s)");
+        assert!(trace[8], "not grown at the 2 s delay");
+        assert!(
+            magnify_trace(&[true, true, true, false, false])
+                .iter()
+                .all(|&g| !g)
+        );
+    }
+
+    #[test]
+    fn magnify_holds_five_seconds_then_shrinks() {
+        // Grows at t = 2 s, so the hold runs to t = 7 s.
+        let trace = magnify_trace(&[true; 32]);
+        assert!(trace[27], "shrank before the 5 s hold was up (t = 6.75 s)");
+        assert!(!trace[28], "still grown after the 5 s hold (t = 7 s)");
+    }
+
+    #[test]
+    fn magnify_does_not_pulse_while_parked() {
+        // A pointer left on the badge for half a minute grows it exactly once.
+        let trace = magnify_trace(&[true; 120]);
+        let starts = trace.windows(2).filter(|w| !w[0] && w[1]).count();
+        assert_eq!(starts + usize::from(trace[0]), 1, "badge pulsed");
+    }
+
+    #[test]
+    fn magnify_re_arms_after_leaving() {
+        // Grow, let the hold expire, leave, come back: it grows a second time.
+        let mut hover = vec![true; 32];
+        hover.extend([false; 4]);
+        hover.extend([true; 12]);
+        let trace = magnify_trace(&hover);
+        assert!(!trace[35], "grown while the pointer was away");
+        assert!(trace[44], "did not grow again after re-entering");
+    }
+
+    #[test]
+    fn magnify_hold_survives_the_pointer_leaving() {
+        // Leaving mid-hold does not cut the enlargement short.
+        let mut hover = vec![true; 10];
+        hover.extend([false; 8]);
+        let trace = magnify_trace(&hover);
+        assert!(trace[8], "not grown at the 2 s delay");
+        assert!(trace[17], "shrank the moment the pointer left");
     }
 }

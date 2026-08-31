@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
-    LogLevel, OrientationMarker, TabBarPosition,
+    CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors, ImageInterpolation,
+    IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition,
 };
 use super::settings_path;
 
@@ -21,6 +21,18 @@ pub struct AppSettings {
     /// drawn; this only controls the mannequin badge.
     #[serde(default)]
     pub orientation_marker: OrientationMarker,
+    /// Which hand of the orientation figure is tinted red — the medical
+    /// convention (red on the patient's right, default) or the nautical one
+    /// (red on the left). Purely a colour swap; the figure's geometry, and so
+    /// what it says about the patient's orientation, does not change.
+    #[serde(default)]
+    pub figure_hand_colors: FigureHandColors,
+    /// Whether the MPR viewports show a small readout box following the cursor
+    /// with the patient coordinate, the image value, and — when a dose overlay
+    /// is loaded — the dose at that point. A right-button double-click inside a
+    /// viewport toggles it for that viewer without touching this default.
+    #[serde(default)]
+    pub show_value_tooltip: bool,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -83,6 +95,20 @@ pub struct AppSettings {
     /// File → Recent Workspaces menu.
     #[serde(default)]
     pub recent_workspaces: Vec<RecentWorkspace>,
+    /// Longest edge of a Series Overview thumbnail, in pixels. Larger looks
+    /// better and costs cache space; changing it does not invalidate
+    /// thumbnails already stored at another size.
+    #[serde(default = "default_series_preview_thumb_px")]
+    pub series_preview_thumb_px: u32,
+    /// How many series are fetched at once for the Series Overview. DIMSE
+    /// connections additionally self-limit to their `max_associations`, so
+    /// this is an upper bound rather than a guarantee.
+    #[serde(default = "default_series_preview_parallel")]
+    pub series_preview_parallel: usize,
+    /// Cap on the preview thumbnail cache, in megabytes. Enforced by evicting
+    /// least-recently-used rows at startup.
+    #[serde(default = "default_series_preview_cache_mb")]
+    pub series_preview_cache_mb: u64,
 }
 
 /// One entry in the File → Recent Workspaces list.
@@ -199,12 +225,26 @@ fn default_query_checkin_secs() -> u64 {
     10
 }
 
+fn default_series_preview_thumb_px() -> u32 {
+    128
+}
+
+fn default_series_preview_parallel() -> usize {
+    4
+}
+
+fn default_series_preview_cache_mb() -> u64 {
+    512
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             log_level: LogLevel::default(),
             image_interpolation: ImageInterpolation::default(),
             orientation_marker: OrientationMarker::default(),
+            figure_hand_colors: FigureHandColors::default(),
+            show_value_tooltip: false,
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -219,6 +259,9 @@ impl Default for AppSettings {
             webhook_bind_port: default_webhook_bind_port(),
             text_colors: TextColors::default(),
             recent_workspaces: Vec::new(),
+            series_preview_thumb_px: default_series_preview_thumb_px(),
+            series_preview_parallel: default_series_preview_parallel(),
+            series_preview_cache_mb: default_series_preview_cache_mb(),
         }
     }
 }
@@ -287,6 +330,21 @@ mod tests {
         assert_eq!(s.text_colors.tree_default, None);
         assert!(!s.text_colors.colorize_values);
         assert_eq!(s.text_colors.vr_rules.len(), 6);
+    }
+
+    #[test]
+    fn show_value_tooltip_round_trips_and_defaults_off() {
+        let s = AppSettings {
+            show_value_tooltip: true,
+            ..AppSettings::default()
+        };
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+        assert!(back.show_value_tooltip);
+
+        // A settings file predating the key leaves the readout off.
+        let old: AppSettings = toml::from_str("log_level = \"info\"\n").expect("deserialize");
+        assert!(!old.show_value_tooltip);
     }
 
     #[test]

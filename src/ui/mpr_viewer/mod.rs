@@ -47,10 +47,12 @@ use types::{
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
+pub use orientation_figure::{draw_patient_badge, set_hand_colors as set_figure_hand_colors};
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,
 };
+pub use viewport_render::labels::anatomical_edge_labels;
 
 // ---------------------------------------------------------------------------
 // MprViewer
@@ -276,6 +278,12 @@ pub struct MprViewer {
     /// letters are drawn regardless.
     pub orientation_marker: OrientationMarker,
 
+    /// Whether a small readout box follows the cursor in the MPR viewports,
+    /// showing the patient (LPS) coordinate, the image value, and the dose
+    /// there when a dose overlay is shown. Seeded from File→Settings and
+    /// toggled per viewer by a right-button double-click inside a viewport.
+    pub show_value_tooltip: bool,
+
     /// How RT structure contours are drawn. Controlled via File→Settings.
     /// DVH always uses the smoothed mesh regardless of this setting.
     pub contour_display: ContourDisplay,
@@ -417,6 +425,7 @@ impl MprViewer {
             native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
+            show_value_tooltip: crate::config::AppSettings::load_or_default().show_value_tooltip,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default()
                 .show_contour_vertices,

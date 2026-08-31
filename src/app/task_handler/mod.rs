@@ -5,6 +5,7 @@ mod browser;
 mod misc;
 mod mpr;
 mod rt;
+mod series_overview;
 
 impl DicomBrowserApp {
     /// Drain the background task channel, release buffered frames, and finalize
@@ -292,6 +293,40 @@ impl DicomBrowserApp {
                     browser_id,
                     message,
                 } => self.on_rt_bundles_error(browser_id, message),
+                TaskResult::SeriesOverviewRows {
+                    browser_id,
+                    generation,
+                    replace,
+                    rows,
+                    study_uid,
+                    tree_series,
+                } => self.on_series_overview_rows(
+                    browser_id,
+                    generation,
+                    replace,
+                    rows,
+                    study_uid,
+                    tree_series,
+                ),
+                TaskResult::SeriesOverviewQueryDone {
+                    browser_id,
+                    generation,
+                    live_uids,
+                    error,
+                } => self.on_series_overview_query_done(browser_id, generation, live_uids, error),
+                TaskResult::SeriesOverviewThumb {
+                    browser_id,
+                    generation,
+                    series_uid,
+                    thumb,
+                    sop_uid,
+                } => self
+                    .on_series_overview_thumb(browser_id, generation, series_uid, thumb, sop_uid),
+                TaskResult::SeriesOverviewThumbsDone {
+                    browser_id,
+                    generation,
+                    pool_id,
+                } => self.on_series_overview_thumbs_done(browser_id, generation, pool_id),
                 TaskResult::ZipExtracted {
                     temp_guard,
                     zip_name,

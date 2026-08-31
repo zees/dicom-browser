@@ -10,13 +10,15 @@ use crate::backend::recording_backend::InstanceRecord;
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
 use crate::backend::{DicomBackend, Patient, QueryCancel};
 use crate::config::Connection;
-use crate::model::RtBundleState;
+use crate::model::{RtBundleState, SeriesOverviewState};
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{SearchMarks, TreeSelection, TreeViewState};
 
 use super::TempDirGuard;
 use super::search::SearchUiState;
+use super::series_overview::ThumbQueue;
 use super::types::{BrowseHint, PendingNavigation};
+use crate::ui::series_overview::ThumbTextureCache;
 
 /// Check-in schedule for an in-flight top-level query.
 ///
@@ -141,6 +143,27 @@ pub(super) struct BrowserTab {
     /// RT bundles queried for a scope in this tab; `None` until "View RT Data"
     /// runs. Its presence is what puts the RT Bundles tab in the strip.
     pub rt_bundle_state: Option<RtBundleState>,
+    /// Series Overview for a scope in this tab; `None` until "Series Overview"
+    /// runs. Its presence is what puts the Series tab in the strip.
+    pub series_overview_state: Option<SeriesOverviewState>,
+    /// Shared thumbnail work queue for the in-flight overview run. The panel
+    /// pushes the series it is showing into it each frame so visible cards are
+    /// fetched first; `None` once the pool has drained or been stopped.
+    pub series_overview_queue: Option<Arc<ThumbQueue>>,
+    /// Cancellation handle for the in-flight overview run.
+    pub series_overview_cancel: Option<QueryCancel>,
+    /// Bumped on each overview open; a result whose generation no longer
+    /// matches is discarded, so a slow thumbnail from the previous patient
+    /// cannot land in the current one.
+    pub series_overview_generation: u64,
+    /// Id of the thumbnail pool currently believed to be running. Stop/Resume
+    /// can leave an old pool draining while a new one runs on the same
+    /// generation, so completion is matched on this rather than on generation
+    /// alone — otherwise the old pool's "done" would clear the new one's queue.
+    pub series_overview_pool_id: u64,
+    /// GPU textures for the thumbnails on screen, bounded and keyed by series
+    /// UID. Lives on the tab because the overview does.
+    pub series_overview_textures: ThumbTextureCache,
     /// Which Structure View tab this browser tab shows.
     pub structure_view_content: StructureViewContent,
 }
@@ -172,6 +195,12 @@ impl BrowserTab {
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
             rt_bundle_state: None,
+            series_overview_state: None,
+            series_overview_queue: None,
+            series_overview_cancel: None,
+            series_overview_generation: 0,
+            series_overview_pool_id: 0,
+            series_overview_textures: ThumbTextureCache::default(),
             structure_view_content: StructureViewContent::default(),
         }
     }
@@ -183,6 +212,7 @@ impl BrowserTab {
         if let Some(cancel) = self.query_cancel.take() {
             cancel.cancel();
         }
+        self.stop_series_overview();
         self.query_checkin = None;
         if let Some(backend) = self.backend.take()
             && let Err(e) = backend.shutdown()
@@ -190,6 +220,29 @@ impl BrowserTab {
             error!("[APP] backend shutdown failed: {e}");
         }
         self.backend_zip_guard = None;
+    }
+
+    /// Tear the whole overview run down — used when re-scoping or closing.
+    /// Cancels the metadata sweep as well as the thumbnail pool.
+    pub fn stop_series_overview(&mut self) {
+        if let Some(cancel) = self.series_overview_cancel.take() {
+            cancel.cancel();
+        }
+        self.pause_series_overview_thumbs();
+    }
+
+    /// The user's "Stop": close the queue so no *further* thumbnails are handed
+    /// out, but leave the run's cancellation flag alone.
+    ///
+    /// Deliberately not a cancel. The metadata sweep may still be running — the
+    /// Stop button appears as soon as the first rows arrive — and killing it
+    /// would cost the user the series list they came for. A worker already
+    /// inside a retrieval finishes it, which is a few hundred milliseconds of
+    /// work that would otherwise be thrown away.
+    pub fn pause_series_overview_thumbs(&mut self) {
+        if let Some(queue) = self.series_overview_queue.take() {
+            queue.close();
+        }
     }
 
     /// Tab label: the connection name (mandatory since browser tabs exist).

@@ -7,6 +7,7 @@ pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
 mod logging;
 pub mod model;
+mod preview_cache;
 mod single_instance;
 mod ui;
 mod workspace;

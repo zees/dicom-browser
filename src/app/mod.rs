@@ -12,6 +12,7 @@ mod dose_worker;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
 mod for_graph;
+mod frame_decode;
 mod instance_title;
 mod kos_worker;
 mod local_files;
@@ -24,6 +25,7 @@ mod rtplan_worker;
 mod rtstruct_worker;
 mod search;
 mod seg_worker;
+mod series_overview;
 mod series_worker;
 mod tabs;
 mod task_handler;
@@ -105,6 +107,11 @@ pub struct DicomBrowserApp {
     // Seconds a top-level query may run before the tab asks the user whether to
     // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
     query_checkin_secs: u64,
+
+    // Series Overview thumbnail settings. Mirror AppSettings; read when a run
+    // starts, so changing them in Settings affects the next overview opened.
+    series_preview_thumb_px: u32,
+    series_preview_parallel: usize,
 
     // Status bar message
     status: String,
@@ -217,7 +224,21 @@ impl DicomBrowserApp {
 
         let cfg = Config::load_or_default();
         let send_destinations = cfg.send_destinations.clone();
-        crate::ui::text_colors::set(&AppSettings::load_or_default().text_colors);
+        let app_settings = AppSettings::load_or_default();
+        crate::ui::text_colors::set(&app_settings.text_colors);
+
+        // Sweep the thumbnail cache down to its size limit, off the UI thread:
+        // it walks the whole table and may VACUUM, neither of which belongs in
+        // startup's critical path.
+        {
+            let cap = app_settings
+                .series_preview_cache_mb
+                .saturating_mul(1024 * 1024);
+            std::thread::spawn(move || {
+                crate::preview_cache::PreviewCache::open_default().prune(cap);
+            });
+        }
+        crate::ui::mpr_viewer::set_figure_hand_colors(app_settings.figure_hand_colors);
 
         // Restore the browser tabs open when the app last exited (legacy
         // configs are migrated to a single tab in Config::load_or_default).
@@ -290,7 +311,9 @@ impl DicomBrowserApp {
             frame_inbox: std::collections::VecDeque::new(),
             pending_done: std::collections::HashSet::new(),
             pending_workspace_mpr: std::collections::HashMap::new(),
-            query_checkin_secs: AppSettings::load_or_default().query_checkin_secs,
+            query_checkin_secs: app_settings.query_checkin_secs,
+            series_preview_thumb_px: app_settings.series_preview_thumb_px,
+            series_preview_parallel: app_settings.series_preview_parallel,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {

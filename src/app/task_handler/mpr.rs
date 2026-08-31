@@ -1,5 +1,6 @@
 use crate::model::{ImageVolume, RawFrame};
 use crate::ui::mpr_viewer::LoadedInstanceRef;
+use crate::ui::radial_viewer::RadialViewer;
 
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, TaskResult};
@@ -222,6 +223,58 @@ impl DicomBrowserApp {
     /// `SeriesViewerDone`/`frame_inbox` at all (see CLAUDE.md's worker-completion
     /// contract — those paths must NOT also send `SeriesViewerDone`). Don't
     /// "simplify" this by assuming this thread is the only sender.
+    /// Swap a finished series tab over to the radial viewer if its geometry
+    /// turns out to be a spoke sweep rather than a slice stack. Returns whether
+    /// it did.
+    ///
+    /// The check has to live here rather than at tab-open time: it needs every
+    /// instance's `ImageOrientationPatient`, and the archive index does not
+    /// carry those — only the decoded frames do. The tab has shown nothing but
+    /// a progress spinner until now, so the swap is invisible.
+    fn try_convert_to_radial(&mut self, tab_idx: usize) -> bool {
+        let replacement = {
+            let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+                return false;
+            };
+            let TabContent::Mpr {
+                viewer, series_uid, ..
+            } = &mut tab.content
+            else {
+                return false;
+            };
+            let Some(radial) = crate::model::detect_radial(viewer.frames()) else {
+                return false;
+            };
+            log::info!(
+                "Radial series detected: {} spokes, {:.1}° step, {:.1}° sweep, axis {:?}",
+                radial.spokes.len(),
+                radial.step_deg,
+                radial.span_deg,
+                radial.axis
+            );
+
+            let series_uid = series_uid.clone();
+            let provenance = viewer
+                .native_instance_ref
+                .clone()
+                .or_else(|| viewer.loaded_instances.first().cloned());
+            let patient = viewer.patient.clone();
+            let description = viewer.series_description.clone();
+            let instance_numbers = viewer.frame_instance_numbers();
+            let (frames, ..) = viewer.prepare_for_build();
+
+            let mut radial_viewer = RadialViewer::new(&radial, &frames, &instance_numbers, patient);
+            radial_viewer.series_description = description;
+            TabContent::Radial {
+                series_uid,
+                provenance,
+                viewer: Box::new(radial_viewer),
+            }
+        };
+        self.instance_tabs[tab_idx].content = replacement;
+        true
+    }
+
     pub(super) fn finalize_completed_mpr_builds(&mut self, ui: &mut egui::Ui) {
         let finalized: Vec<usize> = self
             .pending_done
@@ -231,6 +284,14 @@ impl DicomBrowserApp {
             .collect();
         for tab_idx in finalized {
             self.pending_done.remove(&tab_idx);
+            // A radial series has no slice axis and no volume, so it must not
+            // reach the volume builder at all — see `model::radial_series`.
+            // This is the first point where the per-instance orientations are
+            // all in hand, so it is where the tab changes viewer.
+            if self.try_convert_to_radial(tab_idx) {
+                self.status = "Radial series — opened in the spoke viewer".to_owned();
+                continue;
+            }
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
                 && let TabContent::Mpr {
                     loading, viewer, ..

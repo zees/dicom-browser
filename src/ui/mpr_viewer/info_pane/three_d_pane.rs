@@ -267,7 +267,7 @@ pub(super) fn render_three_d(
         let basis = ViewBasis::for_camera(viewer.three_d_state.target, camera_pos);
         orientation_figure::draw(
             &painter,
-            orientation_figure::badge_rect(rect),
+            orientation_figure::hover_badge_rect(&painter, rect),
             &basis,
             FigureBody::for_patient(&viewer.patient),
         );

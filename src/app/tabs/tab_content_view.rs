@@ -18,6 +18,7 @@ pub(super) fn show_active_tab_content(
             TabContent::Attribute { loading: true, .. } => {
                 show_loading_spinner(ui, "Fetching instance...");
             }
+            TabContent::Radial { viewer, .. } => viewer.show(ui),
             TabContent::Attribute { viewer, .. } => {
                 // A double-clicked beam row in the RT Plan overview opens the
                 // MLC viewer, exactly as the tab menu's "View MLC Leaves" does.

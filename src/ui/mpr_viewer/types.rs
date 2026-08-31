@@ -29,7 +29,18 @@ pub(super) type HoveredVertex = (usize, [f32; 3]);
 
 // ── Plane ────────────────────────────────────────────────────────────────────
 
-/// Which anatomical plane a viewport renders.
+/// Which **voxel-grid** axis a viewport slices along.
+///
+/// The names are historical and describe a head-first-supine transversal
+/// acquisition only: `Axial` is the acquisition plane (fixed axis = slice
+/// normal), `Coronal` and `Sagittal` are the reformats along `row_dir` and
+/// `col_dir`. On a sagittal scan or under gantry tilt they are *not* the
+/// anatomical planes they name — see `viewport_render::labels::plane_title`,
+/// which is what the UI displays (and which says "Transversal", not "Axial").
+///
+/// The variant is an identity: viewport index, dirty flags, maximized quadrant,
+/// the persisted workspace keys and the mask/DVH caches all key off it. Renaming
+/// or reordering means updating every one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Plane {
     /// XY plane — scroll changes Z.  Drag changes X + Y.

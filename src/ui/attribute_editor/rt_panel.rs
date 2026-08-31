@@ -31,7 +31,7 @@ pub(super) struct RoiRow {
     pub(super) volume: String,
     pub(super) gen_algo: String,
     pub(super) color: String,
-    /// "Axial"/"Tilted"/"None" from the ROI's SourcePixelPlanesCharacteristicsSequence.
+    /// "Transversal"/"Tilted"/"None" from the ROI's SourcePixelPlanesCharacteristicsSequence.
     pub(super) pixel_planes: String,
     pub(super) num_contours: usize,
     pub(super) geom_types: String,
@@ -430,14 +430,14 @@ fn code_meaning_or_value(children: &[AttrNode]) -> Option<String> {
     prim_val(children, 0x0008, 0x0104).or_else(|| prim_val(children, 0x0008, 0x0100))
 }
 
-/// Image Orientation (Patient) of a pure axial plane: row (1,0,0), column (0,1,0).
+/// Image Orientation (Patient) of a pure transversal plane: row (1,0,0), column (0,1,0).
 const AXIAL_IOP: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 /// Classify the "Pixel Planes" column from an ROI Contour Sequence item's
 /// SourcePixelPlanesCharacteristicsSequence (3006,004A):
-/// - sequence absent           → "None"
-/// - present, pure-axial IOP   → "Axial"  (Image Orientation (Patient) == 1\0\0\0\1\0)
-/// - present, any other IOP    → "Tilted" (including a missing/unparseable orientation)
+/// - sequence absent              → "None"
+/// - present, pure-transversal IOP → "Transversal" (Image Orientation (Patient) == 1\0\0\0\1\0)
+/// - present, any other IOP       → "Tilted" (including a missing/unparseable orientation)
 fn classify_pixel_planes(roi_contour_attrs: &[AttrNode]) -> String {
     let Some(sppc_item) = seq_item_refs(roi_contour_attrs, 0x3006, 0x004a).first() else {
         return "None".to_owned();
@@ -449,7 +449,7 @@ fn classify_pixel_planes(roi_contour_attrs: &[AttrNode]) -> String {
                 .zip(AXIAL_IOP.iter())
                 .all(|(a, b)| (a - b).abs() <= 1e-4)
         });
-    if is_axial { "Axial" } else { "Tilted" }.to_owned()
+    if is_axial { "Transversal" } else { "Tilted" }.to_owned()
 }
 
 /// Parse a backslash-separated DICOM DS multi-value into exactly 6 floats.

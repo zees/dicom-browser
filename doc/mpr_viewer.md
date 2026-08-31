@@ -9,7 +9,7 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 ```
 ┌──────────────────────────┬────────────────┐
 │                          │                │
-│       Axial (XY)         │  Coronal (XZ)  │
+│    Transversal (XY)      │  Coronal (XZ)  │
 │       top-left           │  top-right     │
 │                          │                │
 ├──────────────────────────┼────────────────┤
@@ -20,6 +20,8 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 └──────────────────────────┴────────────────┘
 ```
 
+The names above are the ones a head-first-supine transversal scan produces. Each viewport is in fact labelled from the **patient orientation of the data** — see [Plane labels](#plane-labels).
+
 Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, Overlay, or BEV). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
 
 The three viewports share a common 3-D cursor. Moving the cursor in any viewport instantly updates the slice position shown in the other two.
@@ -28,17 +30,26 @@ The three viewports share a common 3-D cursor. Moving the cursor in any viewport
 
 ## Viewports
 
-### Axial — top-left
+### Top-left — the acquisition plane
 
-Displays slices along the XY plane (looking down the Z / superior–inferior axis). Scrolling advances or retreats through slices in the Z direction.
+Displays the slices as they were acquired (the XY plane of the volume; for an ordinary CT, transversal). Scrolling advances or retreats through the stack.
 
-### Coronal — top-right
+### Top-right — reformat along the image rows
 
-Displays slices along the XZ plane (looking along the Y / anterior–posterior axis). Scrolling advances or retreats through slices in the Y direction.
+Displays the XZ plane of the volume (for an ordinary CT, coronal).
 
-### Sagittal — bottom-left
+### Bottom-left — reformat along the image columns
 
-Displays slices along the YZ plane (looking along the X / left–right axis). Scrolling advances or retreats through slices in the X direction.
+Displays the YZ plane of the volume (for an ordinary CT, sagittal).
+
+### Plane labels
+
+The name in each viewport's top-left corner is derived from the DICOM Image Orientation (Patient) of the series — the same source as the R/L/A/P/S/I edge letters and the patient figure in the bottom-right corner, so the three can never contradict each other.
+
+- A **sagittally acquired** series is therefore labelled *Sagittal* in the top-left viewport, with the other two reading *Transversal* and *Coronal*. The viewports keep their positions; only the names follow the data.
+- A plane that does not lie in a cardinal patient plane — a **tilted gantry**, for instance — is labelled with the nearest plane and the tilt, e.g. `Transversal (20° oblique)`, shortened to `Tra 20°` in a narrow viewport. Beyond 30° both contributing planes are named: `Oblique (Coronal/Sagittal, 45°)`. A gantry tilt typically tips two of the three views and leaves the third exact.
+- **Hover the label** for the full detail: the tilt to one decimal, which volume axis the viewport reformats along, and the slice normal in patient (LPS) coordinates.
+- If the series carries no orientation, the label falls back to the volume's own axis name and the edge letters and patient figure are not drawn at all.
 
 ---
 
@@ -53,6 +64,26 @@ All interactions are performed while the mouse cursor hovers over the viewport y
 | **Ctrl + scroll wheel** | Zoom in or out. The zoom multiplier ranges from 0.1× to 20× and is applied uniformly to all three viewports. |
 | **Right-button drag** | Adjust window/level: horizontal movement changes the **Window Width** (contrast); vertical movement changes the **Window Center** (brightness). |
 | **Click / double-click** | Place or build a measurement, depending on the active tool in the **Geometry** pane (Point / Distance / Angle — see below). With the default **Point** tool, double-click places a point marker. |
+| **Right-button double-click** | Turn the **value tooltip** on or off for this viewer (see below). |
+
+---
+
+## Value Tooltip
+
+A small readout that follows the mouse cursor inside the MPR viewports and reports what the data holds at the voxel under it:
+
+| Line | Content |
+|---|---|
+| Coordinate | The voxel centre in patient (LPS) millimetres, as `(x, y, z) mm` |
+| Value | `HU: …` for a CT volume, `Value: …` for any other modality — other modalities store raw values, not Hounsfield units |
+| Dose | `Dose: … Gy`, sampled (tri-linearly) from the visible dose overlay — omitted when no dose is shown, or when the point lies outside the dose grid |
+
+It appears only in the viewport holding the cursor and only while the cursor is over the image itself; off the slice there is nothing to report. It is drawn above-left of the cursor, while the ROI hover tooltip sits below-right, so hovering a structure shows both without either covering the other.
+
+Two ways to switch it on:
+
+- **File → Settings → Image → Value tooltip** sets the default for viewers opened afterwards, and is applied to already-open MPR viewers when you press **Apply**.
+- A **right-button double-click** inside any viewport toggles it for that viewer only, and does not change the saved default. (A right-button *drag* still adjusts window/level — the toggle needs a double-click without movement.)
 
 ---
 
@@ -72,7 +103,7 @@ Window/level is adjusted interactively by right-button drag in any viewport (hor
 
 When a series is first opened, frames are decoded and assembled into a 3-D volume in a background thread. During this process:
 
-- A placeholder image (a single raw axial frame) is displayed in each viewport so the data is immediately visible.
+- A placeholder image (a single raw frame in the acquisition plane) is displayed in each viewport so the data is immediately visible.
 - A progress indicator `(slices_done / total_slices)` appears on the viewer.
 - The full MPR becomes available incrementally as slices are decoded.
 
@@ -151,6 +182,7 @@ A beam's-eye-view (BEV) at the beam isocenter plane:
 - A schematic **treatment room** in the bottom-right corner: the gantry at the current angle, the couch at the current table angle, the beam from the source to the isocenter, and — for an arc — a dashed track of the swept range. The camera is fixed in the room, so gantry 0 is always straight up and gantry 90 always to the right. It is a picture of two angles and a distance; the angle read-out stays the authority. Hidden when the pane is under 320 px, and turned off with *Settings → Orientation marker → Letters only*.
 - The couch is positioned so that the **treated region** — head, torso or pelvis — lies at the isocenter; the table top slides while its base stays put, and for a head plan the foot of the table and the patient's legs run out of the frame. That region is *guessed* from the words the plan carries: its Treatment Site, plan label and description, beam names, dose reference descriptions, target ROI names and the series description, in English or German. When nothing recognisable is found the figure is drawn in the neutral pelvis position. The guess only moves a drawing; it changes no number anywhere.
 - The figure — here and in the corner badge of the MPR viewports and the 3D pane — follows **PatientSex** (0010,0040): `M` and `F` draw a male or female figure. When the tag says `O` or nothing at all, one of the two is picked at random rather than assumed; the choice stays fixed for that patient for the rest of the session, so the badge does not change under you, and may come out differently the next time the application starts.
+- The figure's hands are tinted so its left and right read at a glance, and the nose is blue so its front does. Which hand is red is a convention, not a standard, so it is a setting: *Settings → Image → Figure hand colours* offers red on the patient's **right** (default) or the nautical port/starboard reading, red on the patient's **left**. Only the two colours swap; the figure's shape and everything it says about the patient's orientation stay the same.
 - Zoom and pan for close inspection; the pane fills the whole content area.
 
 **Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, plus a read-out of the current **CP** (control point), **Gantry**, **Collimator**, **Table** angles, and **Zoom**.
@@ -300,6 +332,7 @@ When a Spatial Registration instance is loaded via **View Registration**:
 | Ctrl + scroll wheel | Hover any viewport | Zoom all viewports in / out |
 | Left drag | Hover any viewport | Pan image, update cursor |
 | Right drag | Hover any viewport | Adjust WC (vertical) and WW (horizontal) |
+| Right double-click | Hover any viewport | Toggle the value tooltip (coordinate / HU / dose) for this viewer |
 | Click / double-click | Hover any viewport | Place a marker or build a distance/angle measurement (per active Geometry tool) |
 | Left drag | 3D pane | Orbit the camera |
 | Ctrl + scroll wheel | 3D pane | Zoom the 3D camera |

@@ -2,7 +2,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::{
     MprViewer,
-    types::{GeometryTool, HoveredVertex, PaneDirtyFlags},
+    types::{GeometryTool, HoveredVertex, PaneDirtyFlags, Plane},
 };
 use crate::model::frame_to_color_image;
 
@@ -37,6 +37,11 @@ impl MprViewer {
 
         ui.allocate_rect(avail, Sense::hover());
 
+        // Named from the staged IOP, which `iop()` already falls back to before
+        // the volume exists — so the placeholder carries the same names the
+        // finished viewports will.
+        let iop = self.iop();
+
         // ── Axial: show the middle raw frame ──────────────────────────────────
         {
             let painter = ui.painter().with_clip_rect(axial_rect);
@@ -69,7 +74,7 @@ impl MprViewer {
             painter.text(
                 axial_rect.min + Vec2::new(5.0, 3.0),
                 Align2::LEFT_TOP,
-                "Axial",
+                labels::plane_title(Plane::Axial, iop).full,
                 FontId::proportional(11.0),
                 Color32::from_rgb(255, 220, 0),
             );
@@ -82,13 +87,16 @@ impl MprViewer {
         }
 
         // ── Coronal + Sagittal: progress while building ───────────────────────
-        for (rect, label) in [(coronal_rect, "Coronal"), (sagittal_rect, "Sagittal")] {
+        for (rect, plane) in [
+            (coronal_rect, Plane::Coronal),
+            (sagittal_rect, Plane::Sagittal),
+        ] {
             let painter = ui.painter().with_clip_rect(rect);
             painter.rect_filled(rect, 0.0, Color32::BLACK);
             painter.text(
                 rect.min + Vec2::new(5.0, 3.0),
                 Align2::LEFT_TOP,
-                label,
+                labels::plane_title(plane, iop).full,
                 FontId::proportional(11.0),
                 Color32::from_rgb(255, 220, 0),
             );
@@ -204,8 +212,6 @@ pub(super) fn render_viewport_cells(
         viewer.active_geometry_tool = GeometryTool::None;
     }
 
-    const LABELS: [&str; 3] = ["Axial", "Coronal", "Sagittal"];
-
     for vp_idx in 0..3usize {
         if !vp_visible[vp_idx] {
             continue;
@@ -241,14 +247,33 @@ pub(super) fn render_viewport_cells(
         // to leave room for the anatomical-orientation labels.
         cells::draw_crosshair(&painter, rect);
 
-        // Viewport label + patient-orientation labels (R/L/A/P/S/I).
-        cells::draw_viewport_labels(&painter, rect, LABELS[vp_idx], viewer.iop(), plane);
+        // Viewport label + patient-orientation labels (R/L/A/P/S/I). The name
+        // is read off the same basis as the letters and the mannequin, so a
+        // sagittal acquisition or a tilted gantry cannot make the three
+        // disagree.
+        let title = labels::plane_title(plane, viewer.iop());
+        let label_rect = cells::draw_viewport_labels(&painter, rect, &title, viewer.iop(), plane);
 
         // Patient orientation figure (bottom-right corner badge).
         cells::draw_orientation_figure(&painter, rect, viewer, plane);
 
         // Border.
         cells::draw_viewport_border(&painter, rect);
+
+        // ── Cursor value readout ──────────────────────────────────────────────
+        // Drawn last so it sits above the slice, the contours and the markers.
+        // Only in the viewport holding the pointer, and only where the pointer
+        // is actually over the image — off the slice there is nothing to report.
+        if viewer.show_value_tooltip
+            && let Some(pos) = ui.ctx().pointer_hover_pos()
+            && rect.contains(pos)
+            && let Some(probe) =
+                input::probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, plane_transform)
+            && probe.inside
+        {
+            let modality = viewer.volume.as_ref().and_then(|v| v.modality.as_deref());
+            cells::draw_value_tooltip(&painter, pos, modality, &probe);
+        }
 
         // ── Input: scroll (slice navigation — skip when Ctrl is held) ─────────
         input::handle_slice_scroll(ui, viewer, rect, plane, vol_dims, &mut dirty);
@@ -275,6 +300,16 @@ pub(super) fn render_viewport_cells(
         // Eye button — only on the Axial (native-plane) viewport.
         cells::draw_eye_button(ui, rect, vp_idx, viewer);
 
+        // Hover detail for the corner label. Interacted after the viewport's
+        // own click_and_drag response so it layers above without claiming the
+        // drag — same ordering as the maximize button.
+        ui.interact(
+            label_rect,
+            ui.id().with(("plane_label", vp_idx)),
+            Sense::hover(),
+        )
+        .on_hover_text(&title.detail);
+
         // ── Left-drag: endpoint move OR pan ───────────────────────────────────
         input::handle_left_drag(
             ui,
@@ -290,6 +325,9 @@ pub(super) fn render_viewport_cells(
 
         // ── Right-drag: windowing ──────────────────────────────────────────────
         input::handle_right_drag(&response, viewer, &mut dirty);
+
+        // ── Right double-click: toggle the cursor value readout ────────────────
+        input::handle_value_tooltip_toggle(&response, viewer);
 
         // ── Double-click: place point marker (only when no geometry tool active) ─
         input::handle_double_click_marker(

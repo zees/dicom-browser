@@ -213,6 +213,9 @@ pub enum TreeAction {
     /// User selected "View RT Data" on a Patient or Study node.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
     ViewRtData { pi: usize, si: Option<usize> },
+    /// User selected "Series Overview" on a Patient or Study node.
+    /// `si` is `None` for patient scope, `Some(si)` for a single study.
+    ViewSeriesOverview { pi: usize, si: Option<usize> },
     /// User chose "Create DicomLocator" – generate a shareable UID-based URI for this scope.
     CreateDicomLocator {
         pi: usize,
@@ -532,9 +535,12 @@ fn row_menu_button(
     resp.on_hover_text("More actions (or right-click the row)")
 }
 
-/// Wire a tree row's two menu routes — right-click anywhere on the row label,
-/// and the row's ⋮ button — to one shared menu body, so the routes cannot drift.
-fn wire_row_menu(
+/// Wire a row's two menu routes — right-click anywhere on the row label, and
+/// the row's ⋮ button — to one shared menu body, so the routes cannot drift.
+///
+/// Also used by the Series Overview cards, which offer the same two routes onto
+/// the same `series_menu` body.
+pub(crate) fn wire_row_menu(
     label_resp: &egui::Response,
     menu_resp: &egui::Response,
     mut body: impl FnMut(&mut Ui),
@@ -570,6 +576,10 @@ pub fn patient_menu(
     }
     if ui.button("View RT Data").clicked() {
         actions.push(TreeAction::ViewRtData { pi, si: None });
+        ui.close();
+    }
+    if ui.button("Series Overview").clicked() {
+        actions.push(TreeAction::ViewSeriesOverview { pi, si: None });
         ui.close();
     }
     if has_fhir_backend && ui.button("Create Notification").clicked() {
@@ -628,6 +638,10 @@ pub fn study_menu(
     }
     if ui.button("View RT Data").clicked() {
         actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
+        ui.close();
+    }
+    if ui.button("Series Overview").clicked() {
+        actions.push(TreeAction::ViewSeriesOverview { pi, si: Some(si) });
         ui.close();
     }
     if has_fhir_backend {

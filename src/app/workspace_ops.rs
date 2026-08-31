@@ -10,7 +10,6 @@ use std::sync::Arc;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::workspace::{DiffRecipe, DiffSideRecipe, PatientRecipe, TabKind, TabRecipe, Workspace};
 
-
 use super::DicomBrowserApp;
 use super::types::{DiffSource, TabContent, TabGroup, TaskResult, ViewerTab};
 use super::workspace_export::{BUNDLE_RECIPE, DWZ_EXT};
@@ -249,6 +248,40 @@ impl DicomBrowserApp {
                 viewer,
                 &tab.label,
             ),
+
+            // Saved as a plain series: re-opening replays the same worker, and
+            // detection converts the tab to radial again. There is no captured
+            // MprState because a radial tab has no MPR settings.
+            TabContent::Radial {
+                series_uid,
+                provenance,
+                ..
+            } => {
+                let inst = provenance.as_ref();
+                if origin.is_empty() && inst.is_none() {
+                    log::debug!(
+                        "[WORKSPACE] skipping unrestorable radial tab '{}'",
+                        tab.label
+                    );
+                    return None;
+                }
+                Some(TabRecipe {
+                    connection_address: origin,
+                    kind: TabKind::Series,
+                    study_uid: inst.map(|i| i.study_uid.clone()),
+                    series_uid: Some(
+                        inst.map(|i| i.series_uid.clone())
+                            .unwrap_or_else(|| series_uid.clone()),
+                    ),
+                    sop_uid: inst.map(|i| i.sop_uid.clone()),
+                    sop_class_uid: inst.map(|i| i.sop_class_uid.clone()),
+                    reg_sop_uid: None,
+                    label: tab.label.clone(),
+                    mpr: None,
+                    diff: None,
+                    patient: None,
+                })
+            }
 
             TabContent::Attribute { diff_source, .. } => {
                 remote_recipe(origin, TabKind::Attribute, diff_source, &tab.label)

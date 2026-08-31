@@ -48,18 +48,28 @@ Content variants:
 - **`RtBundles`** — Groups RT Dose, RT Plan, RT Structure Set, and image series that
   belong to a single clinical treatment plan. The individual instances are secondary;
   the bundle as a whole is the clinical object of interest.
+- **`SeriesOverview`** — One thumbnail card per series of a patient (or study),
+  newest first. Answers "what imaging does this patient have?" where `RtBundles`
+  answers "what treatment objects exist and how do they belong together?".
 
 Unlike the Browser and Viewer strips, the tab set is not a `Vec` the user grows:
 a tab exists when its state exists. `QueryAttributes` always applies to the tree
 selection, so it is always present and non-closable; `RtBundles` appears once
-`BrowserTab::rt_bundle_state` is populated, and its ✕ drops that state.
+`BrowserTab::rt_bundle_state` is populated and `SeriesOverview` once
+`BrowserTab::series_overview_state` is, and each ✕ drops its own state.
 
-Both `structure_view_content` (the active tab) and `rt_bundle_state` live on
-`BrowserTab`, not on `DicomBrowserApp`: `RtBundleState::pi` indexes *that tab's*
-`patients` and its rows resolve against that tab's backend, so the state is only
-meaningful relative to one connection. `run_rt_bundle_worker` carries the
-originating `browser_id` and every `RtBundles*` `TaskResult` returns it, so a
-late result lands on the tab that asked rather than the active one.
+`structure_view_content` (the active tab), `rt_bundle_state` and
+`series_overview_state` all live on `BrowserTab`, not on `DicomBrowserApp`: both
+states index *that tab's* `patients` by `pi` and resolve against that tab's
+backend, so they are only meaningful relative to one connection. Their workers
+carry the originating `browser_id` and every result returns it, so a late result
+lands on the tab that asked rather than the active one.
+
+`SeriesOverview` adds a second discriminator, `generation`, bumped on every open:
+re-scoping the overview to another patient must not let a slow thumbnail from the
+previous scope land in the new one. Its thumbnail pool carries a third,
+`pool_id`, because Stop and Resume can leave an old pool draining while a new one
+runs on the same generation.
 
 The View menu shows/hides the whole panel (`show_structure_view`, app-wide).
 

@@ -5,8 +5,9 @@ use egui::{Color32, ComboBox, Grid, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
-    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, ImageInterpolation,
-    IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition, TextColors, VrColorRule,
+    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors,
+    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition,
+    TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -14,6 +15,7 @@ enum Tab {
     General,
     Query,
     Image,
+    Preview,
     Contour,
     ThreeD,
     TextColors,
@@ -89,6 +91,8 @@ pub struct SettingsDialog {
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
     orientation_marker: OrientationMarker,
+    figure_hand_colors: FigureHandColors,
+    show_value_tooltip: bool,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -99,6 +103,7 @@ pub struct SettingsDialog {
     dirty: bool,
     image_interpolation_changed: bool,
     orientation_marker_changed: bool,
+    show_value_tooltip_changed: bool,
     contour_display_changed: bool,
     show_contour_vertices_changed: bool,
     contour_capture_changed: bool,
@@ -124,6 +129,13 @@ pub struct SettingsDialog {
     vr_row_texts: Vec<String>,
     /// `true` while the "Restore defaults" confirmation is showing.
     text_colors_restore_confirm: bool,
+    // ── Series Overview thumbnails ──────────────────────────────────────────
+    series_preview_thumb_px: u32,
+    series_preview_parallel: usize,
+    series_preview_cache_mb: u64,
+    /// Cache size as of the last time the Preview tab measured it; `None`
+    /// until measured. Refreshed on opening the tab and after clearing.
+    preview_cache_stats: Option<crate::preview_cache::CacheStats>,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -138,6 +150,8 @@ impl Default for SettingsDialog {
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
             orientation_marker: OrientationMarker::default(),
+            figure_hand_colors: FigureHandColors::default(),
+            show_value_tooltip: false,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -148,6 +162,7 @@ impl Default for SettingsDialog {
             dirty: false,
             image_interpolation_changed: false,
             orientation_marker_changed: false,
+            show_value_tooltip_changed: false,
             contour_display_changed: false,
             show_contour_vertices_changed: false,
             contour_capture_changed: false,
@@ -164,6 +179,10 @@ impl Default for SettingsDialog {
             vr_row_texts: vr_row_texts_from(&TextColors::default().vr_rules),
             text_colors: TextColors::default(),
             text_colors_restore_confirm: false,
+            series_preview_thumb_px: 128,
+            series_preview_parallel: 4,
+            series_preview_cache_mb: 512,
+            preview_cache_stats: None,
         }
     }
 }
@@ -175,6 +194,8 @@ impl SettingsDialog {
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.orientation_marker = s.orientation_marker;
+        self.figure_hand_colors = s.figure_hand_colors;
+        self.show_value_tooltip = s.show_value_tooltip;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -189,11 +210,16 @@ impl SettingsDialog {
         self.text_colors = s.text_colors.clone();
         self.vr_row_texts = vr_row_texts_from(&self.text_colors.vr_rules);
         self.text_colors_restore_confirm = false;
+        self.series_preview_thumb_px = s.series_preview_thumb_px;
+        self.series_preview_parallel = s.series_preview_parallel;
+        self.series_preview_cache_mb = s.series_preview_cache_mb;
+        self.preview_cache_stats = None;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
         self.image_interpolation_changed = false;
         self.orientation_marker_changed = false;
+        self.show_value_tooltip_changed = false;
         self.contour_display_changed = false;
         self.show_contour_vertices_changed = false;
         self.contour_capture_changed = false;
@@ -222,6 +248,7 @@ impl SettingsDialog {
                     ui.selectable_value(&mut self.active_tab, Tab::General, "General");
                     ui.selectable_value(&mut self.active_tab, Tab::Query, "Query");
                     ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
+                    ui.selectable_value(&mut self.active_tab, Tab::Preview, "Preview");
                     ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
                     ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
                     ui.selectable_value(&mut self.active_tab, Tab::TextColors, "Text Colors");
@@ -231,6 +258,7 @@ impl SettingsDialog {
 
                 match self.active_tab {
                     Tab::General => self.show_general_tab(ui),
+                    Tab::Preview => self.show_preview_tab(ui),
                     Tab::Query => self.show_query_tab(ui),
                     Tab::Image => self.show_image_tab(ui),
                     Tab::Contour => self.show_contour_tab(ui),
@@ -434,6 +462,89 @@ impl SettingsDialog {
         );
     }
 
+    /// Series Overview thumbnail settings, plus the on-disk cache they fill.
+    ///
+    /// Changing the size or parallelism affects the *next* overview opened;
+    /// thumbnails already cached at another size stay valid and are not
+    /// re-rendered, which is why there is no "takes effect" warning here.
+    fn show_preview_tab(&mut self, ui: &mut egui::Ui) {
+        let cache = crate::preview_cache::PreviewCache::open_default();
+        if self.preview_cache_stats.is_none() {
+            self.preview_cache_stats = Some(cache.stats());
+        }
+
+        Grid::new("settings_preview_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Thumbnail size:");
+                let before = self.series_preview_thumb_px;
+                ComboBox::from_id_salt("series_preview_thumb_px_combo")
+                    .selected_text(format!("{} px", self.series_preview_thumb_px))
+                    .show_ui(ui, |ui| {
+                        for v in [64u32, 96, 128, 192, 256] {
+                            ui.selectable_value(
+                                &mut self.series_preview_thumb_px,
+                                v,
+                                format!("{v} px"),
+                            );
+                        }
+                    });
+                if self.series_preview_thumb_px != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Parallel fetches:");
+                let before = self.series_preview_parallel;
+                ui.add(egui::Slider::new(&mut self.series_preview_parallel, 1..=16));
+                if self.series_preview_parallel != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Cache limit:");
+                let before = self.series_preview_cache_mb;
+                ui.add(
+                    egui::Slider::new(&mut self.series_preview_cache_mb, 32..=4096).suffix(" MB"),
+                );
+                if self.series_preview_cache_mb != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "DIMSE connections also limit themselves to the connection's maximum \
+                 associations, so parallel fetches is an upper bound.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let stats = self.preview_cache_stats.unwrap_or_default();
+            ui.label(format!(
+                "Cache: {} thumbnail(s), {:.1} MB",
+                stats.rows,
+                stats.bytes as f64 / (1024.0 * 1024.0)
+            ));
+            if ui
+                .button("Clear preview cache")
+                .on_hover_text(format!("{}", cache.path().display()))
+                .clicked()
+            {
+                cache.clear();
+                self.preview_cache_stats = Some(cache.stats());
+            }
+        });
+    }
+
     fn show_image_tab(&mut self, ui: &mut egui::Ui) {
         Grid::new("settings_image_grid")
             .num_columns(2)
@@ -468,18 +579,42 @@ impl SettingsDialog {
                     self.orientation_marker_changed = true;
                 }
                 ui.end_row();
-            });
 
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(
-                "The orientation figure is a small patient mannequin in the corner of each MPR \
-                 viewport and the 3D pane, seen from the direction that view looks from. The \
-                 anatomical letters (R/L/A/P/S/I) are drawn either way.",
-            )
-            .small()
-            .weak(),
-        );
+                ui.label("Figure hand colours:");
+                let before = self.figure_hand_colors;
+                let figure_shown = self.orientation_marker.shows_figure();
+                ui.add_enabled_ui(figure_shown, |ui| {
+                    ComboBox::from_id_salt("figure_hand_colors_combo")
+                        .selected_text(self.figure_hand_colors.label())
+                        .show_ui(ui, |ui| {
+                            for v in [FigureHandColors::RedRight, FigureHandColors::RedLeft] {
+                                ui.selectable_value(&mut self.figure_hand_colors, v, v.label());
+                            }
+                        });
+                });
+                if self.figure_hand_colors != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Value tooltip:");
+                let before = self.show_value_tooltip;
+                ui.checkbox(
+                    &mut self.show_value_tooltip,
+                    "Show coordinate / value / dose under the cursor",
+                )
+                .on_hover_text(
+                    "Follows the cursor in the MPR viewports with the patient (LPS) coordinate, \
+                     the image value at that voxel, and the dose there when a dose overlay is \
+                     shown. A right-button double-click inside a viewport turns it on or off for \
+                     that viewer without changing this default.",
+                );
+                if self.show_value_tooltip != before {
+                    self.dirty = true;
+                    self.show_value_tooltip_changed = true;
+                }
+                ui.end_row();
+            });
     }
 
     fn show_contour_tab(&mut self, ui: &mut egui::Ui) {
@@ -560,7 +695,7 @@ impl SettingsDialog {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Capture range controls which recorded contour planes appear on an axial slice \
+                "Capture range controls which recorded contour planes appear on a transversal slice \
                  in raw mode. \"Auto\" adapts to the contour spacing, so dense (HDSS) stacks show \
                  only the nearest plane instead of piling several onto one image slice.",
             )
@@ -808,6 +943,18 @@ impl SettingsDialog {
 
     /// Text colours applied on Apply. Caller assigns to `AppSettings::text_colors`
     /// and calls `crate::ui::text_colors::set` to make it live immediately.
+    pub fn applied_series_preview_thumb_px(&self) -> u32 {
+        self.series_preview_thumb_px
+    }
+
+    pub fn applied_series_preview_parallel(&self) -> usize {
+        self.series_preview_parallel
+    }
+
+    pub fn applied_series_preview_cache_mb(&self) -> u64 {
+        self.series_preview_cache_mb
+    }
+
     pub fn applied_text_colors(&self) -> TextColors {
         self.text_colors.clone()
     }
@@ -854,8 +1001,23 @@ impl SettingsDialog {
         self.orientation_marker
     }
 
+    pub fn applied_figure_hand_colors(&self) -> FigureHandColors {
+        self.figure_hand_colors
+    }
+
     pub fn orientation_marker_changed(&self) -> bool {
         self.orientation_marker_changed
+    }
+
+    pub fn applied_show_value_tooltip(&self) -> bool {
+        self.show_value_tooltip
+    }
+
+    /// `true` if the value-tooltip default changed since the dialog was opened —
+    /// only then is it pushed into already-open viewers, so a viewer whose
+    /// tooltip was toggled by right double-click keeps its own state.
+    pub fn show_value_tooltip_changed(&self) -> bool {
+        self.show_value_tooltip_changed
     }
 
     pub fn applied_iso_smoothing(&self) -> IsoSurfaceSmoothing {

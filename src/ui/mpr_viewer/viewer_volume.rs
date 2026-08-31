@@ -28,6 +28,12 @@ impl MprViewer {
         self.show_contour_vertices = on;
     }
 
+    /// Show or hide the cursor value readout. Paint-time only — nothing is
+    /// cached, so the next frame reflects the change.
+    pub fn set_show_value_tooltip(&mut self, on: bool) {
+        self.show_value_tooltip = on;
+    }
+
     /// Set the raw-mode axial capture range. Display-only, no rebuild needed.
     pub fn set_contour_capture(&mut self, mode: ContourCapture, custom_mm: f32) {
         self.contour_capture = mode;
@@ -94,6 +100,20 @@ impl MprViewer {
         self.frames.push(frame);
         self.frame_order.push((instance_order, frame_in_instance));
         self.frame_sop_uids.push(sop_uid);
+    }
+
+    /// The frames accumulated so far, for inspection before the build starts.
+    ///
+    /// Read by the radial check in `finalize_completed_mpr_builds`, which has to
+    /// look at the per-frame orientations *without* consuming them — an
+    /// ordinary series still needs them for the volume build.
+    pub fn frames(&self) -> &[RawFrame] {
+        &self.frames
+    }
+
+    /// InstanceNumber per accumulated frame, parallel to [`Self::frames`].
+    pub fn frame_instance_numbers(&self) -> Vec<usize> {
+        self.frame_order.iter().map(|(n, _)| *n).collect()
     }
 
     /// Drain the accumulated frames and order for off-thread volume construction.

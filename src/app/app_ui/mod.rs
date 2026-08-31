@@ -193,6 +193,8 @@ impl eframe::App for DicomBrowserApp {
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
             s.orientation_marker = self.settings_dialog.applied_orientation_marker();
+            s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
+            s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             (s.contour_capture, s.contour_capture_mm) =
@@ -205,11 +207,19 @@ impl eframe::App for DicomBrowserApp {
             s.query_checkin_secs = self.settings_dialog.applied_query_checkin_secs();
             s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
             s.text_colors = self.settings_dialog.applied_text_colors();
+            s.series_preview_thumb_px = self.settings_dialog.applied_series_preview_thumb_px();
+            s.series_preview_parallel = self.settings_dialog.applied_series_preview_parallel();
+            s.series_preview_cache_mb = self.settings_dialog.applied_series_preview_cache_mb();
+            self.series_preview_thumb_px = s.series_preview_thumb_px;
+            self.series_preview_parallel = s.series_preview_parallel;
             self.tab_bar_position = s.tab_bar_position;
             self.query_checkin_secs = s.query_checkin_secs;
             // Apply the new webhook port live; it rebinds on the next create/refresh.
             self.fhir_state.bind_port = s.webhook_bind_port;
             crate::ui::text_colors::set(&s.text_colors);
+            // Process-global, so every open badge picks it up on the next
+            // frame — no per-viewer plumbing to keep in step.
+            crate::ui::mpr_viewer::set_figure_hand_colors(s.figure_hand_colors);
             if s.disable_splash {
                 self.splash_start = None;
             }
@@ -245,6 +255,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Orientation marker set to {:?}", s.orientation_marker);
+            }
+            if self.settings_dialog.show_value_tooltip_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_show_value_tooltip(s.show_value_tooltip);
+                    }
+                }
+                log::info!("MPR value tooltip set to {}", s.show_value_tooltip);
             }
             if self.settings_dialog.contour_display_changed() {
                 for tab in &mut self.instance_tabs {

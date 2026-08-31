@@ -1,5 +1,6 @@
 use egui::{Color32, RichText};
 
+use crate::ui::series_overview::SeriesOverviewPanel;
 use crate::ui::structure_view::{self, QueryAttributesSearch, StructureViewContent};
 use crate::ui::tree_view;
 
@@ -355,6 +356,7 @@ impl DicomBrowserApp {
             ui,
             &self.browser_tabs[bi].structure_view_content,
             self.browser_tabs[bi].rt_bundle_state.is_some(),
+            self.browser_tabs[bi].series_overview_state.is_some(),
         );
         for action in strip_actions {
             match action {
@@ -366,6 +368,9 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].structure_view_content =
                         StructureViewContent::QueryAttributes;
                 }
+                StructureTabAction::CloseSeriesOverview => {
+                    self.close_series_overview(bi);
+                }
                 StructureTabAction::HidePanel => self.show_structure_view = false,
             }
         }
@@ -373,6 +378,11 @@ impl DicomBrowserApp {
         // selection) falls back to the always-present Attributes tab.
         if self.browser_tabs[bi].structure_view_content == StructureViewContent::RtBundles
             && self.browser_tabs[bi].rt_bundle_state.is_none()
+        {
+            self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
+        }
+        if self.browser_tabs[bi].structure_view_content == StructureViewContent::SeriesOverview
+            && self.browser_tabs[bi].series_overview_state.is_none()
         {
             self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
         }
@@ -390,6 +400,22 @@ impl DicomBrowserApp {
             total: tab.search.total,
         };
         let mut rt_bundle_actions = Vec::new();
+        let mut overview_actions = Vec::new();
+        // The Series cards raise the same `TreeAction`s the tree's series menu
+        // does; kept separate from `rt_bundle_actions` only because both are
+        // borrowed at once, and drained into the same handler below.
+        let mut overview_tree_actions = Vec::new();
+        let mut visible_series = std::collections::HashSet::new();
+        let mut overview_panel = SeriesOverviewPanel {
+            state: tab.series_overview_state.as_mut(),
+            textures: &mut tab.series_overview_textures,
+            visible: &mut visible_series,
+            actions: &mut overview_actions,
+            patients: &tab.patients,
+            tree_actions: &mut overview_tree_actions,
+            has_delete_backend: tab.delete_backend.is_some(),
+            thumbs_running: tab.series_overview_queue.is_some(),
+        };
         let search_triggered = structure_view::show_structure_view(
             ui,
             &tab.structure_view_content,
@@ -398,7 +424,15 @@ impl DicomBrowserApp {
             &mut search_ctx,
             tab.rt_bundle_state.as_ref(),
             &mut rt_bundle_actions,
+            &mut overview_panel,
         );
+        // Tell the thumbnail pool what is on screen, so those cards are fetched
+        // first. Only worth doing while the tab is actually showing.
+        if tab.structure_view_content == StructureViewContent::SeriesOverview
+            && let Some(queue) = tab.series_overview_queue.as_ref()
+        {
+            queue.set_visible(visible_series);
+        }
         if close_request {
             // Esc in an empty search field: close the panel and drop highlights.
             self.browser_tabs[self.active_browser].search.active = false;
@@ -420,8 +454,12 @@ impl DicomBrowserApp {
                 self.start_search_queries(self.active_browser, ui.ctx());
             }
         }
+        rt_bundle_actions.append(&mut overview_tree_actions);
         if !rt_bundle_actions.is_empty() {
             self.handle_tree_actions(rt_bundle_actions, ui);
+        }
+        for action in overview_actions {
+            self.handle_series_overview_action(action, ui);
         }
     }
     /// Browser panel body for a connected tab: header, load progress,

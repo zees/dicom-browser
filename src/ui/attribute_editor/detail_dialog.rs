@@ -303,7 +303,10 @@ fn decode_pixel_frame_from_obj(
             rescale_slope: slope,
             rescale_intercept: intercept,
             invert,
+            // Single-frame preview: nothing downstream needs the geometry.
             image_position: None,
+            image_orientation: None,
+            pixel_spacing_mm: None,
         }
     };
 
