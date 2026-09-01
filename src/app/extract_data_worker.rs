@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::model::extract_data::ExtractRow;
 
 // ---------------------------------------------------------------------------
@@ -73,27 +73,34 @@ pub fn run_extraction(
             }
         };
 
-        for instance in &instances {
-            let obj = match backend.get_instance_object(
-                study_uid,
-                series_uid,
-                &instance.sop_instance_uid,
-                &instance.sop_class_uid,
-            ) {
-                Ok(o) => o,
-                Err(e) => {
-                    log::warn!(
-                        "extract_data: get_instance_object failed for {}: {e}",
-                        instance.sop_instance_uid
-                    );
-                    continue;
-                }
-            };
+        // One batch per series (plan-32 §4). Rows are collected with their
+        // batch index and sorted afterwards, because the row order is shown to
+        // the user and must not depend on which retrieval finished first.
+        let items: Vec<RetrieveRef> = instances
+            .iter()
+            .map(|inst| {
+                RetrieveRef::new(
+                    study_uid,
+                    series_uid,
+                    &inst.sop_instance_uid,
+                    &inst.sop_class_uid,
+                )
+            })
+            .collect();
 
-            let filename = format!("{}.dcm", instance.sop_instance_uid);
-            let values = extract_tags_from_object(&obj, &tags);
-            rows.push(ExtractRow { filename, values });
+        let mut series_rows: Vec<(usize, ExtractRow)> = Vec::with_capacity(items.len());
+        if let Err(e) = backend.get_instance_objects(&items, None, &mut |out| match out.object {
+            Ok(obj) => {
+                let filename = format!("{}.dcm", out.item.sop_uid);
+                let values = extract_tags_from_object(&obj, &tags);
+                series_rows.push((out.index, ExtractRow { filename, values }));
+            }
+            Err(e) => log::warn!("extract_data: retrieve failed for {}: {e}", out.item.sop_uid),
+        }) {
+            log::warn!("extract_data: batch retrieval failed for series {series_uid}: {e}");
         }
+        series_rows.sort_by_key(|(index, _)| *index);
+        rows.extend(series_rows.into_iter().map(|(_, row)| row));
     }
 
     let _ = tx.send(Ok(rows));

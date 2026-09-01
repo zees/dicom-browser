@@ -15,15 +15,22 @@ pub enum RetrieveMethod {
     CMove,
 }
 
-/// How series pixel data is retrieved via DIMSE.
+/// How instances are retrieved via DIMSE.
+///
+/// This selects the protocol operation for a *series* retrieval, and — since
+/// plan-32 — also the association budget for **every** multi-instance
+/// retrieval (RTSTRUCT reference images, KOS references, the RT bundle scan,
+/// ZIP/workspace export), via `DicomBackend::retrieve_parallelism`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum RetrieveMode {
-    /// Single SERIES-level C-GET association.
+    /// Single SERIES-level C-GET association. Batches elsewhere also run one
+    /// instance at a time, honouring the same "one association" intent.
     #[default]
     SeriesGet,
-    /// One IMAGE-level C-GET association per instance, run in parallel.
+    /// One IMAGE-level C-GET association per instance, run in parallel up to
+    /// `max_associations`. Applies to every batch, not just series retrieval.
     ParallelInstanceGet,
 }
 

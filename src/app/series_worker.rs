@@ -1,5 +1,6 @@
 use log::error;
 use std::sync::mpsc::{self};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dicom_core::Tag;
@@ -234,12 +235,23 @@ pub(super) fn decode_series_frames(
     // ── Spawn retrieval thread ───────────────────────────────────────────────
     let study_uid_for_ref = study_uid.clone();
     let series_uid_for_ref = series_uid.clone();
+    // Instance count, published by the backend as soon as it knows it — before
+    // the first object arrives. 0 means "not known", which keeps the
+    // indeterminate spinner (plan-32 §3.6).
+    let retrieve_total = Arc::new(AtomicUsize::new(0));
     {
         let backend_r = Arc::clone(&backend);
+        let retrieve_total = Arc::clone(&retrieve_total);
         std::thread::spawn(move || {
-            if let Err(e) = backend_r.get_series_objects(&study_uid, &series_uid, &mut |obj| {
-                let _ = obj_tx.send(obj);
-            }) {
+            let result = backend_r.get_series_objects_with_total(
+                &study_uid,
+                &series_uid,
+                &mut |total| retrieve_total.store(total, Ordering::Relaxed),
+                &mut |obj| {
+                    let _ = obj_tx.send(obj);
+                },
+            );
+            if let Err(e) = result {
                 error!("Series retrieval error: {e}");
             }
         });
@@ -271,7 +283,9 @@ pub(super) fn decode_series_frames(
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_idx,
                     retrieved,
-                    total: 0, // total unknown until retrieval is complete
+                    // 0 while the backend could not state a count up front; the
+                    // tab then keeps its indeterminate spinner.
+                    total: retrieve_total.load(Ordering::Relaxed),
                 });
 
                 // Use actual InstanceNumber as the sort key; negatives are treated as 0.

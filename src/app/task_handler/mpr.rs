@@ -168,8 +168,12 @@ impl DicomBrowserApp {
                 viewer, loading, ..
             } = &mut tab.content
         {
+            let (missing, filled) = (volume.missing_slices(), volume.filled_slices());
             viewer.apply_volume(volume);
             *loading = false;
+            if let Some(notice) = missing_slice_notice(missing, filled) {
+                viewer.warnings.push(notice);
+            }
             self.status = "MPR volume ready".to_owned();
         }
         // Apply workspace-restored settings now the volume exists. RT tabs also
@@ -303,6 +307,10 @@ impl DicomBrowserApp {
                     viewer.prepare_for_build();
                 let tx = self.task_tx.clone();
                 let ctx = ui.ctx().clone();
+                // Read once here rather than per volume inside the thread; it
+                // only takes effect for series opened from now on either way.
+                let fill_single_slice_gaps =
+                    crate::config::AppSettings::load_or_default().fill_single_slice_gaps;
                 std::thread::spawn(move || {
                     // Compute slice normal from IOP via cross product of
                     // the row and column direction cosines.  Falls back
@@ -387,12 +395,29 @@ impl DicomBrowserApp {
                             }
                         },
                     );
-                    if let Some(volume) = volume {
+                    if let Some(mut volume) = volume {
+                        if fill_single_slice_gaps {
+                            volume.fill_single_slice_gaps();
+                        }
+                        // The builder inserts slices where the series is
+                        // missing instances, so Z indices no longer line up
+                        // with the frame list — re-index the UIDs through the
+                        // volume's own layout. Gaps get none, a copied slice
+                        // included: it has a neighbour's pixels, not its
+                        // identity, and must not open as that instance.
+                        let sop_uids = match &volume.slice_source {
+                            Some(slots) => slots
+                                .iter()
+                                .map(|slot| {
+                                    slot.instance()
+                                        .and_then(|i| sorted_sop_uids.get(i).cloned())
+                                        .unwrap_or_default()
+                                })
+                                .collect(),
+                            None => sorted_sop_uids,
+                        };
                         let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
-                        let _ = tx.send(TaskResult::MprSliceSopUids {
-                            tab_idx,
-                            sop_uids: sorted_sop_uids,
-                        });
+                        let _ = tx.send(TaskResult::MprSliceSopUids { tab_idx, sop_uids });
                         ctx.request_repaint();
                     }
                 });
@@ -400,5 +425,64 @@ impl DicomBrowserApp {
                 self.status = "Building MPR volume…".to_owned();
             }
         }
+    }
+}
+
+/// Wording for the viewer's banner when a series arrived with holes in it.
+///
+/// `missing` counts every slice with no acquired instance, `filled` how many of
+/// those carry a copy of a neighbour instead of nothing. `None` for a complete
+/// series — there is nothing to say.
+fn missing_slice_notice(missing: usize, filled: usize) -> Option<String> {
+    if missing == 0 {
+        return None;
+    }
+    let blank = missing - filled;
+    let slices = |n: usize| {
+        if n == 1 {
+            "1 slice".to_owned()
+        } else {
+            format!("{n} slices")
+        }
+    };
+    let head = format!("This series is missing {}", slices(missing));
+    Some(match (filled, blank) {
+        (0, _) => format!(
+            "{head} — the gaps are left blank so the images that are present keep their true              spatial position."
+        ),
+        (_, 0) => format!(
+            "{head} — each gap is one slice wide and holds a copy of the slice below it."
+        ),
+        _ => format!(
+            "{head} — {} filled with a copy of the slice below, {} left blank (those gaps are              wider than one slice).",
+            slices(filled),
+            slices(blank),
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_slice_notice;
+
+    #[test]
+    fn a_complete_series_says_nothing() {
+        assert!(missing_slice_notice(0, 0).is_none());
+    }
+
+    #[test]
+    fn wording_tracks_what_was_actually_done() {
+        let unfilled = missing_slice_notice(3, 0).expect("notice");
+        assert!(unfilled.contains("missing 3 slices"), "{unfilled}");
+        assert!(unfilled.contains("left blank"), "{unfilled}");
+
+        let filled = missing_slice_notice(1, 1).expect("notice");
+        assert!(filled.contains("missing 1 slice"), "{filled}");
+        assert!(filled.contains("copy of the slice below"), "{filled}");
+        assert!(!filled.contains("blank"), "{filled}");
+
+        let mixed = missing_slice_notice(4, 1).expect("notice");
+        assert!(mixed.contains("1 slice filled"), "{mixed}");
+        assert!(mixed.contains("3 slices left blank"), "{mixed}");
     }
 }

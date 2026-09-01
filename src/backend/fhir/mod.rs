@@ -469,14 +469,59 @@ impl DicomBackend for FhirBackend {
         )
     }
 
-    fn get_series_objects(
+    fn get_series_objects_with_total(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         let backend = self.dicomweb_for_study(study_instance_uid)?;
-        backend.get_series_objects(study_instance_uid, series_instance_uid, on_instance)
+        backend.get_series_objects_with_total(
+            study_instance_uid,
+            series_instance_uid,
+            on_total,
+            on_instance,
+        )
+    }
+
+    fn get_instance_objects(
+        &self,
+        items: &[crate::backend::RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        // Every item in one batch must resolve through the same study's
+        // DICOMweb endpoint; group by study so a mixed batch still works.
+        // Grouping renumbers the items, so each outcome is re-pointed at the
+        // caller's original slice — `item` and `index` stay meaningful there.
+        let mut by_study: std::collections::BTreeMap<&str, Vec<(usize, crate::backend::RetrieveRef)>> =
+            std::collections::BTreeMap::new();
+        for (index, item) in items.iter().enumerate() {
+            by_study
+                .entry(item.study_uid.as_str())
+                .or_default()
+                .push((index, item.clone()));
+        }
+        for (study_uid, group) in by_study {
+            let backend = self.dicomweb_for_study(study_uid)?;
+            let group_items: Vec<crate::backend::RetrieveRef> =
+                group.iter().map(|(_, item)| item.clone()).collect();
+            backend.get_instance_objects(&group_items, stop_tag, &mut |out| {
+                let index = group[out.index].0;
+                on_instance(crate::backend::RetrieveOutcome {
+                    item: &items[index],
+                    index,
+                    object: out.object,
+                });
+            })?;
+        }
+        Ok(())
+    }
+
+    fn retrieve_parallelism(&self) -> usize {
+        // Mirrors the DICOMweb bound; the concrete per-study backend applies it.
+        crate::backend::dicomweb::WADO_RETRIEVE_PARALLELISM
     }
 
     fn store_instance(&self, _file_path: &std::path::Path) -> Result<(), BackendError> {

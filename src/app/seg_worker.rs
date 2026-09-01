@@ -661,7 +661,11 @@ pub(super) fn load_source_volume(
         });
         let origin = gray_ipp(frames.first()?).unwrap_or([0.0, 0.0, 0.0]);
 
-        let volume = ImageVolume::build(&frames, spacing_mm, Some(origin), iop, modality, |_| {})?;
+        let mut volume =
+            ImageVolume::build(&frames, spacing_mm, Some(origin), iop, modality, |_| {})?;
+        if crate::config::AppSettings::load_or_default().fill_single_slice_gaps {
+            volume.fill_single_slice_gaps();
+        }
         return Some((origin, volume, window));
     }
     None
@@ -727,6 +731,7 @@ pub(super) fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume
         origin: lo,
         iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
         modality: Some("SEG".to_owned()),
+        slice_source: None,
     }
 }
 

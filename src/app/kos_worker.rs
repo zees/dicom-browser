@@ -28,7 +28,7 @@ use std::sync::{Arc, mpsc};
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::backend::references::ReferenceQueryable;
 use crate::model::{Structure3D, StructureSource};
 
@@ -180,9 +180,10 @@ pub(super) fn load_kos_into_mpr(
     // ── 3. Fetch & parse the SEG / RTSTRUCT objects up-front ───────────────
     // (needed both to decode structures and, in the fallback, to resolve a
     // background volume from their own referenced images.)
-    let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> = seg_refs
-        .iter()
-        .filter_map(|r| fetch_object(&backend, r, &study_uid))
+    let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> = fetch_objects(
+        &backend, &seg_refs, &study_uid,
+    )
+    .into_iter()
         .filter_map(|obj| match parse_seg_instance(&obj) {
             Ok(p) => Some(p),
             Err(e) => {
@@ -192,11 +193,11 @@ pub(super) fn load_kos_into_mpr(
         })
         .collect();
 
-    let struct_parsed: Vec<super::rtstruct_worker::ParsedRtStruct> = struct_refs
-        .iter()
-        .filter_map(|r| fetch_object(&backend, r, &study_uid))
-        .map(|obj| parse_rtstruct(&obj))
-        .collect();
+    let struct_parsed: Vec<super::rtstruct_worker::ParsedRtStruct> =
+        fetch_objects(&backend, &struct_refs, &study_uid)
+            .into_iter()
+            .map(|obj| parse_rtstruct(&obj))
+            .collect();
 
     // ── 4. Group images by series & pick the canvas (overlay-frame) set ─────
     // A KOS can reference several image sets in different frames of reference;
@@ -550,9 +551,8 @@ fn build_alt_bases(
     reg_refs: &[KosRef],
 ) -> Vec<BaseImageSetMsg> {
     // Parse all referenced REG objects into a frame-of-reference graph.
-    let regs: Vec<Vec<RegItem>> = reg_refs
-        .iter()
-        .filter_map(|r| fetch_object(backend, r, fallback_study_uid))
+    let regs: Vec<Vec<RegItem>> = fetch_objects(backend, reg_refs, fallback_study_uid)
+        .into_iter()
         .map(|obj| parse_registration_items(&obj))
         .filter(|items| !items.is_empty())
         .collect();
@@ -623,19 +623,36 @@ fn ref_uids(r: &KosRef, fallback_study: &str) -> (String, String, String, String
     )
 }
 
-fn fetch_object(
+/// Retrieve every referenced object in one batch (plan-32 §4), so a KOS that
+/// cites a dozen SEG/RTSTRUCT/REG objects pays the backend's parallel retrieval
+/// rather than one association each. Objects come back in **reference order**
+/// regardless of completion order; unavailable ones are logged and dropped,
+/// exactly as the per-object path did.
+fn fetch_objects(
     backend: &Arc<dyn DicomBackend>,
-    r: &KosRef,
+    refs: &[KosRef],
     fallback_study: &str,
-) -> Option<DefaultDicomObject> {
-    let (study, series, sop, class) = ref_uids(r, fallback_study);
-    match backend.get_instance_object(&study, &series, &sop, &class) {
-        Ok(o) => Some(o),
-        Err(e) => {
-            warn!("KOS: referenced instance {sop} unavailable: {e}");
-            None
-        }
+) -> Vec<DefaultDicomObject> {
+    let items: Vec<RetrieveRef> = refs
+        .iter()
+        .map(|r| {
+            let (study, series, sop, class) = ref_uids(r, fallback_study);
+            RetrieveRef::new(study, series, sop, class)
+        })
+        .collect();
+    let mut slots: Vec<Option<DefaultDicomObject>> = std::iter::repeat_with(|| None)
+        .take(items.len())
+        .collect();
+    if let Err(e) = backend.get_instance_objects(&items, None, &mut |out| match out.object {
+        Ok(obj) => slots[out.index] = Some(obj),
+        Err(e) => warn!(
+            "KOS: referenced instance {} unavailable: {e}",
+            out.item.sop_uid
+        ),
+    }) {
+        warn!("KOS: batch retrieval failed: {e}");
     }
+    slots.into_iter().flatten().collect()
 }
 
 fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_idx: usize, error: String) {

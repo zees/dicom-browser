@@ -18,8 +18,9 @@ use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
-    Study, StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
+    RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery, is_image_modality, is_rtdose,
+    is_rtplan, is_rtstruct,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
 use assoc::aet_implied_port;
@@ -138,6 +139,28 @@ impl DimseBackend {
         AssocPermit {
             sem: Arc::clone(&self.assoc_sem),
         }
+    }
+
+    /// NumberOfSeriesRelatedInstances (0020,1209) for one series, via a
+    /// SERIES-level C-FIND. Used to seed a determinate progress bar before a
+    /// series-level C-GET starts streaming (plan-32 §3.6). Returns `None` when
+    /// the archive does not supply the attribute — the caller then keeps the
+    /// indeterminate spinner rather than guessing.
+    fn series_instance_count(&self, study_uid: &str, series_uid: &str) -> Option<usize> {
+        let id_obj = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES"),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+            DataElement::new(tags::NUMBER_OF_SERIES_RELATED_INSTANCES, VR::IS, ""),
+        ]);
+        let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj).ok()?;
+        datasets.iter().find_map(|ds| {
+            get_str(ds, tags::NUMBER_OF_SERIES_RELATED_INSTANCES)
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+        })
     }
 
     /// Shared Study-Root C-FIND body for both the plain and cancellable
@@ -388,26 +411,59 @@ impl DicomBackend for DimseBackend {
         }
     }
 
-    fn get_series_objects(
+    fn get_series_objects_with_total(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         match self.config.retrieve_method {
             RetrieveMethod::CGet => match self.config.retrieve_mode {
                 RetrieveMode::SeriesGet => {
+                    // A series-level C-GET streams without knowing the count up
+                    // front. NumberOfSeriesRelatedInstances is the only count
+                    // available before the first instance arrives; when the
+                    // archive omits it, report nothing and the UI keeps its
+                    // indeterminate spinner (plan-32 §3.6).
+                    if let Some(n) = self.series_instance_count(study_instance_uid, series_instance_uid)
+                    {
+                        on_total(n);
+                    }
                     self.do_cget_series(study_instance_uid, series_instance_uid, on_instance)
                 }
                 RetrieveMode::ParallelInstanceGet => self.do_cget_parallel_instances(
                     study_instance_uid,
                     series_instance_uid,
+                    on_total,
                     on_instance,
                 ),
             },
             RetrieveMethod::CMove => {
                 self.do_cmove_series(study_instance_uid, series_instance_uid, on_instance)
             }
+        }
+    }
+
+    fn get_instance_objects(
+        &self,
+        items: &[RetrieveRef],
+        // C-GET always transfers the whole instance — there is no way to bound
+        // the read on the wire, so `stop_tag` is accepted and ignored, exactly
+        // as `get_instance_object_until` documents for this backend.
+        _stop_tag: Option<dicom_core::Tag>,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.do_cget_batch(items, "batch", on_instance)
+    }
+
+    /// The association budget is the single limit shared by the retrieval pool
+    /// and the association semaphore (plan-32 §3.3). `SeriesGet` is the user
+    /// asking for single-association behaviour, so batches honour that too.
+    fn retrieve_parallelism(&self) -> usize {
+        match self.config.retrieve_mode {
+            RetrieveMode::SeriesGet => 1,
+            RetrieveMode::ParallelInstanceGet => self.config.max_associations.max(1),
         }
     }
 

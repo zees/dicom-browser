@@ -6,7 +6,7 @@ use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
-use crate::backend::{DicomBackend, modality_from_sop_class_uid};
+use crate::backend::{DicomBackend, RetrieveRef, modality_from_sop_class_uid};
 use crate::model::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource,
     Structure3D, StructureGeometry, StructureSource,
@@ -14,6 +14,23 @@ use crate::model::{
 
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
+
+/// Advance the retrieve counter and publish it. Every reference — retrieved,
+/// unresolvable or undecodable — bumps it exactly once, so the readout stays
+/// monotonic and always reaches its total even when instances are skipped.
+fn bump_retrieve_progress(
+    tx: &mpsc::Sender<TaskResult>,
+    tab_idx: usize,
+    retrieved: &mut usize,
+    total: usize,
+) {
+    *retrieved += 1;
+    let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
+        tab_idx,
+        retrieved: *retrieved,
+        total,
+    });
+}
 
 const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
 const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
@@ -370,26 +387,22 @@ pub(super) fn decode_reference_images(
     // all of them go to the log.
     let mut failures: Vec<String> = Vec::new();
 
-    #[allow(clippy::explicit_counter_loop)]
+    // Resolve every reference in one batch (plan-32 §4) so the backend's own
+    // concurrency policy applies — on a DIMSE connection set to
+    // `parallel_instance_get` that is `max_associations` retrievals in flight
+    // instead of one, which is the whole point on a high-latency link.
+    // References with no series UID can never be retrieved, so they are failed
+    // here rather than taking a slot in the batch; `item_source[i]` maps
+    // `items[i]` back to its `referenced_images` index because results arrive
+    // out of order.
+    let mut items: Vec<RetrieveRef> = Vec::with_capacity(total_instances);
+    let mut item_source: Vec<usize> = Vec::with_capacity(total_instances);
     for (fallback_order, img_ref) in referenced_images.iter().enumerate() {
         let study_uid = if img_ref.study_instance_uid.is_empty() {
             fallback_study_uid
         } else {
             img_ref.study_instance_uid.as_str()
         };
-
-        // Every failure below skips this one image and continues with the rest —
-        // see the doc comment. `progress` keeps the retrieve counter monotonic so
-        // the progress readout still reaches its total.
-        let mut progress = |tx: &mpsc::Sender<TaskResult>| {
-            retrieved += 1;
-            let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
-                tab_idx,
-                retrieved,
-                total: total_instances,
-            });
-        };
-
         if img_ref.series_instance_uid.is_empty() {
             failures.push(reference_failure_message(
                 "resolve",
@@ -398,16 +411,34 @@ pub(super) fn decode_reference_images(
                 origin,
                 "Missing referenced SeriesInstanceUID",
             ));
-            progress(tx);
+            bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
             continue;
         }
-
-        let img_obj = match backend.get_instance_object(
+        items.push(RetrieveRef::new(
             study_uid,
             &img_ref.series_instance_uid,
             &img_ref.sop_instance_uid,
             &img_ref.sop_class_uid,
-        ) {
+        ));
+        item_source.push(fallback_order);
+    }
+
+    // Retrieval runs on the backend's worker threads; this callback (decode and
+    // frame dispatch) runs on the calling thread, so decoding one instance
+    // overlaps the fetches still in flight rather than stalling them.
+    let batch = backend.get_instance_objects(&items, None, &mut |out| {
+        let fallback_order = item_source[out.index];
+        let img_ref = &referenced_images[fallback_order];
+        let study_uid = if img_ref.study_instance_uid.is_empty() {
+            fallback_study_uid
+        } else {
+            img_ref.study_instance_uid.as_str()
+        };
+
+        // Every failure below skips this one image and continues with the rest —
+        // see the doc comment. The retrieve counter stays monotonic so the
+        // progress readout still reaches its total.
+        let img_obj = match out.object {
             Ok(o) => o,
             Err(e) => {
                 failures.push(reference_failure_message(
@@ -417,8 +448,8 @@ pub(super) fn decode_reference_images(
                     origin,
                     &e.to_string(),
                 ));
-                progress(tx);
-                continue;
+                bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
+                return;
             }
         };
 
@@ -441,8 +472,8 @@ pub(super) fn decode_reference_images(
                     origin,
                     &e.to_string(),
                 ));
-                progress(tx);
-                continue;
+                bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
+                return;
             }
         };
 
@@ -522,8 +553,11 @@ pub(super) fn decode_reference_images(
             });
         }
 
-        progress(tx);
+        bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
         ctx.request_repaint();
+    });
+    if let Err(e) = batch {
+        error!("[decode_reference_images] batch retrieval failed: {e}");
     }
 
     for failure in &failures {

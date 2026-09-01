@@ -5,12 +5,13 @@
 //!     instances), streaming each discovered level back to the tab so the
 //!     checkbox tree fills in incrementally.
 //!   * **Retrieve** – as instances are discovered they are fed to a second
-//!     thread that pulls each Part-10 file (via the backend) into the tab's
-//!     temporary folder. Retrieval is sequential to stay friendly to DIMSE
-//!     peers (one association at a time), but it runs in parallel with querying.
+//!     pool that pulls each Part-10 file (via the backend) into the tab's
+//!     temporary folder. The pool is sized by the backend's
+//!     `retrieve_parallelism()`, so a DIMSE peer sees at most its configured
+//!     `max_associations`; retrieval runs in parallel with querying.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
@@ -52,27 +53,58 @@ pub fn run_zip_worker(
     let r_ctx = ctx.clone();
     let r_guard = Arc::clone(&temp_guard);
     let r_cancel = Arc::clone(&cancel);
+    // Items are discovered by the query below and streamed in, so there is no
+    // complete list to hand to `get_instance_objects`. A pool of retrieval
+    // workers draining the queue gets the same effect (plan-32 §4): the
+    // backend's own parallelism applies, and its internal limit — the DIMSE
+    // association semaphore — still bounds real concurrency.
+    let workers = r_backend.retrieve_parallelism().max(1);
+    let ret_rx = Arc::new(Mutex::new(ret_rx));
     let r_handle = std::thread::spawn(move || {
-        for item in ret_rx {
-            if r_cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            match retrieve_one(&r_backend, &item, &r_guard.path) {
-                Ok(path) => {
-                    let _ = r_tx.send(ZipMsg::Retrieved {
-                        sop_uid: item.sop_uid,
-                        path,
-                    });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (backend, tx, ctx, guard, cancel, rx) = (
+                Arc::clone(&r_backend),
+                r_tx.clone(),
+                r_ctx.clone(),
+                Arc::clone(&r_guard),
+                Arc::clone(&r_cancel),
+                Arc::clone(&ret_rx),
+            );
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    // Hold the queue lock only to take one item, never across
+                    // the retrieval itself.
+                    let item = {
+                        let queue = rx.lock().unwrap();
+                        queue.recv()
+                    };
+                    let Ok(item) = item else { return };
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match retrieve_one(&backend, &item, &guard.path) {
+                        Ok(path) => {
+                            let _ = tx.send(ZipMsg::Retrieved {
+                                sop_uid: item.sop_uid,
+                                path,
+                            });
+                        }
+                        Err(e) => {
+                            log::warn!("create_zip retrieve {}: {e}", item.sop_uid);
+                            let _ = tx.send(ZipMsg::RetrieveError {
+                                sop_uid: item.sop_uid,
+                                error: e,
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
                 }
-                Err(e) => {
-                    log::warn!("create_zip retrieve {}: {e}", item.sop_uid);
-                    let _ = r_tx.send(ZipMsg::RetrieveError {
-                        sop_uid: item.sop_uid,
-                        error: e,
-                    });
-                }
-            }
-            r_ctx.request_repaint();
+            }));
+        }
+        // `RetrieveDone` must not be announced until every worker has stopped.
+        for handle in handles {
+            let _ = handle.join();
         }
         let _ = r_tx.send(ZipMsg::RetrieveDone);
         r_ctx.request_repaint();

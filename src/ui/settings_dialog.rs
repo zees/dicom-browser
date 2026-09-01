@@ -93,6 +93,7 @@ pub struct SettingsDialog {
     orientation_marker: OrientationMarker,
     figure_hand_colors: FigureHandColors,
     show_value_tooltip: bool,
+    fill_single_slice_gaps: bool,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -152,6 +153,7 @@ impl Default for SettingsDialog {
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,
+            fill_single_slice_gaps: false,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -196,6 +198,7 @@ impl SettingsDialog {
         self.orientation_marker = s.orientation_marker;
         self.figure_hand_colors = s.figure_hand_colors;
         self.show_value_tooltip = s.show_value_tooltip;
+        self.fill_single_slice_gaps = s.fill_single_slice_gaps;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -614,6 +617,25 @@ impl SettingsDialog {
                     self.show_value_tooltip_changed = true;
                 }
                 ui.end_row();
+
+                ui.label("Missing slices:");
+                let before = self.fill_single_slice_gaps;
+                ui.checkbox(
+                    &mut self.fill_single_slice_gaps,
+                    "Fill a one-slice gap with a copy of its neighbour",
+                )
+                .on_hover_text(
+                    "A series missing an instance is reconstructed with the hole left open, so \
+                     the slices around it keep their true patient position. Turn this on to \
+                     paper over a hole exactly one slice wide by repeating the slice below it. \
+                     Wider gaps are never filled — that would invent anatomy that was never \
+                     acquired. Applies to series opened after Apply; a filled slice is a copy, \
+                     not an instance, so it has no attributes to open.",
+                );
+                if self.fill_single_slice_gaps != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
             });
     }
 
@@ -1011,6 +1033,10 @@ impl SettingsDialog {
 
     pub fn applied_show_value_tooltip(&self) -> bool {
         self.show_value_tooltip
+    }
+
+    pub fn applied_fill_single_slice_gaps(&self) -> bool {
+        self.fill_single_slice_gaps
     }
 
     /// `true` if the value-tooltip default changed since the dialog was opened —

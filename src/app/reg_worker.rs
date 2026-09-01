@@ -473,7 +473,7 @@ fn build_reg_volume_spatial(
 
     let modality = instances.iter().find_map(|r| r.modality.clone());
 
-    let volume = ImageVolume::build(
+    let mut volume = ImageVolume::build(
         &frames,
         Some(spacing_mm),
         Some(origin),
@@ -484,6 +484,9 @@ fn build_reg_volume_spatial(
     .ok_or_else(|| {
         format!("Could not build {label} volume: ImageVolume::build failed unexpectedly")
     })?;
+    if crate::config::AppSettings::load_or_default().fill_single_slice_gaps {
+        volume.fill_single_slice_gaps();
+    }
 
     Ok((volume, iop))
 }

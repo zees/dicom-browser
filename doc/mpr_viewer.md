@@ -107,6 +107,14 @@ When a series is first opened, frames are decoded and assembled into a 3-D volum
 - A progress indicator `(slices_done / total_slices)` appears on the viewer.
 - The full MPR becomes available incrementally as slices are decoded.
 
+### Missing slices
+
+Slices are placed by their `ImagePositionPatient`, not by how many arrived. If a series is missing an instance, the gap stays a gap: the images around it keep their true patient position, and the coronal and sagittal views show a blank band where nothing was acquired rather than silently closing up and shifting everything above the hole. A banner at the top of the viewer reports how many slices are missing.
+
+The blank band is honest, but it can be distracting on an otherwise usable series. **File → Settings → Image → Missing slices** will fill a gap that is *exactly one slice wide* with a copy of the slice below it. Wider gaps are never filled — repeating one image across a larger hole would invent anatomy that was never scanned. The setting is off by default and is read when a volume is built, so it applies to series opened afterwards, not to ones already on screen.
+
+A filled slice carries a neighbour's pixels but is not an instance, so the eye button (open this slice's native instance in an Attribute Viewer tab) is absent on it, just as it is on a blank one.
+
 ---
 
 ## Info Sidebar

@@ -33,6 +33,13 @@ pub struct AppSettings {
     /// viewport toggles it for that viewer without touching this default.
     #[serde(default)]
     pub show_value_tooltip: bool,
+    /// Fill a gap left by a missing instance with a copy of the slice below
+    /// it, but only where the gap is exactly one slice wide — a wider hole
+    /// would mean inventing anatomy that was never acquired, so it stays
+    /// blank. Off by default. Read when a volume is built, so it applies to
+    /// series opened after the change, not to ones already on screen.
+    #[serde(default)]
+    pub fill_single_slice_gaps: bool,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -245,6 +252,7 @@ impl Default for AppSettings {
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,
+            fill_single_slice_gaps: false,
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -345,6 +353,23 @@ mod tests {
         // A settings file predating the key leaves the readout off.
         let old: AppSettings = toml::from_str("log_level = \"info\"\n").expect("deserialize");
         assert!(!old.show_value_tooltip);
+    }
+
+    #[test]
+    fn fill_single_slice_gaps_round_trips_and_defaults_off() {
+        let s = AppSettings {
+            fill_single_slice_gaps: true,
+            ..AppSettings::default()
+        };
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+        assert!(back.fill_single_slice_gaps);
+
+        // A settings file predating the key leaves gaps blank, which is the
+        // reconstruction that does not invent slices.
+        let old: AppSettings = toml::from_str("log_level = \"info\"
+").expect("deserialize");
+        assert!(!old.fill_single_slice_gaps);
     }
 
     #[test]

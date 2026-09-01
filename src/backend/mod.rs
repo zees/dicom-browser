@@ -14,12 +14,14 @@ mod address;
 mod cancel;
 mod modality;
 mod model;
+mod retrieve;
 mod store;
 
 pub use address::*;
 pub use cancel::*;
 pub use modality::*;
 pub use model::*;
+pub use retrieve::*;
 pub use send_rs::{
     SendRsResult, SendRsScope, SendRsStatus, new_transaction_uid, parse_send_result,
 };
@@ -234,26 +236,132 @@ pub trait DicomBackend: Send + Sync {
         )
     }
 
+    /// Retrieve a set of instances, delivering each as it completes (plan-32).
+    ///
+    /// Results arrive in **completion order, not submission order** — every
+    /// [`RetrieveOutcome`] carries the `RetrieveRef` (and its index in `items`)
+    /// that it answers, so callers can re-associate an out-of-order object with
+    /// the reference that asked for it.
+    ///
+    /// `stop_tag` follows [`get_instance_object_until`](Self::get_instance_object_until)
+    /// semantics; `None` reads the full object. One instance failing does **not**
+    /// abort the batch: the error is delivered for that item and the rest
+    /// continue. The returned `Result` reports only batch-level failure.
+    ///
+    /// The default implementation is serial. Backends that can retrieve in
+    /// parallel (DIMSE, filesystem) override this and report their budget
+    /// through [`retrieve_parallelism`](Self::retrieve_parallelism).
+    fn get_instance_objects(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        for (index, item) in items.iter().enumerate() {
+            let object = match stop_tag {
+                Some(tag) => self.get_instance_object_until(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                    tag,
+                ),
+                None => self.get_instance_object(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                ),
+            };
+            on_instance(RetrieveOutcome {
+                item,
+                index,
+                object,
+            });
+        }
+        Ok(())
+    }
+
+    /// How many retrievals may usefully run in parallel against this backend.
+    ///
+    /// The DIMSE backend returns its association budget so the retrieval pool
+    /// and the association semaphore share **one** limit (plan-10 §8, plan-32
+    /// §3.3). The default is serial, matching the default
+    /// [`get_instance_objects`](Self::get_instance_objects).
+    fn retrieve_parallelism(&self) -> usize {
+        1
+    }
+
     /// Retrieve all instances in a series as parsed DICOM objects.
-    /// The default implementation calls `get_instance_object` per instance.
-    /// Backends with series-level retrieval (DIMSE) override `get_series_objects` directly.
+    /// The default implementation queries the instance list and hands it to
+    /// [`get_instance_objects`](Self::get_instance_objects), so every backend
+    /// inherits that backend's one concurrency policy.
+    /// Backends with series-level retrieval (DIMSE) override this directly.
     fn get_series_objects(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
+        self.get_series_objects_with_total(
+            study_instance_uid,
+            series_instance_uid,
+            &mut |_| {},
+            on_instance,
+        )
+    }
+
+    /// Like [`get_series_objects`](Self::get_series_objects), but reports the
+    /// instance count through `on_total` as soon as it is known — before the
+    /// first object arrives — so the UI can show a determinate progress bar
+    /// instead of an indeterminate spinner (plan-32 §3.6).
+    ///
+    /// `on_total` is called at most once, and not at all when the count cannot
+    /// be established up front.
+    fn get_series_objects_with_total(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        on_total: &mut dyn FnMut(usize),
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
         let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
-        for inst in &instances {
-            let obj = self.get_instance_object(
-                study_instance_uid,
-                series_instance_uid,
-                &inst.sop_instance_uid,
-                &inst.sop_class_uid,
-            )?;
-            on_instance(obj);
+        let items: Vec<RetrieveRef> = instances
+            .iter()
+            .map(|inst| {
+                RetrieveRef::new(
+                    study_instance_uid,
+                    series_instance_uid,
+                    &inst.sop_instance_uid,
+                    &inst.sop_class_uid,
+                )
+            })
+            .collect();
+        on_total(items.len());
+
+        // Partial success is useful (a volume missing one slice still opens),
+        // but a series where *nothing* arrived must surface an error rather
+        // than look like an empty series — so keep the first failure and
+        // report it only if no instance made it through.
+        let mut received = 0usize;
+        let mut first_error: Option<BackendError> = None;
+        self.get_instance_objects(&items, None, &mut |out| match out.object {
+            Ok(obj) => {
+                received += 1;
+                on_instance(obj);
+            }
+            Err(e) => {
+                log::warn!(
+                    "get_series_objects: instance {} unavailable: {e}",
+                    out.item.sop_uid
+                );
+                first_error.get_or_insert(e);
+            }
+        })?;
+        match first_error {
+            Some(e) if received == 0 => Err(e),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Resolve on-disk Part-10 file paths for every instance of a series, as

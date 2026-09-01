@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::DefaultDicomObject;
 
-use crate::backend::{DicomBackend, Series, is_rtdose, is_rtplan, is_rtstruct};
+use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
 use crate::model::{RtBundle, RtDoseInfo, RtPlanInfo, RtStructInfo};
 
 use super::types::TaskResult;
@@ -341,12 +341,47 @@ fn compute_label(
 // RTSTRUCT retrieval helper (shared by Phase 1 and Phase 2 orphan handling)
 // ---------------------------------------------------------------------------
 
+/// Turn SOP UIDs into a retrieval batch, dropping any the lookup cannot place.
+/// The RT scan retrieves header-only slices of many objects, so batching lets
+/// the backend's concurrency policy apply instead of one association each
+/// (plan-32 §4).
+fn batch_items(sop_uids: &[String], lookup: &RtInstanceLookup) -> Vec<RetrieveRef> {
+    sop_uids
+        .iter()
+        .filter_map(|sop_uid| {
+            let (study_uid, series_uid, sop_class_uid, _) = lookup.get(sop_uid)?;
+            Some(RetrieveRef::new(
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            ))
+        })
+        .collect()
+}
+
+/// Extract the bundle-level RTSTRUCT metadata from a (header-only) object.
+/// Shared by the batch path and the lazy single-object fallbacks below.
+fn rtstruct_info(item: &RetrieveRef, obj: &DefaultDicomObject) -> RtStructInfo {
+    RtStructInfo {
+        sop_uid: item.sop_uid.clone(),
+        study_uid: item.study_uid.clone(),
+        series_uid: item.series_uid.clone(),
+        sop_class_uid: item.sop_class_uid.clone(),
+        ss_label: prim_str(obj, TAG_STRUCT_SET_LABEL),
+        ss_date: prim_str(obj, TAG_STRUCT_SET_DATE),
+        ss_time: prim_str(obj, TAG_STRUCT_SET_TIME),
+        num_rois: seq_len(obj, TAG_STRUCT_SET_ROI_SEQ),
+    }
+}
+
 fn fetch_rtstruct(
     backend: &dyn DicomBackend,
     sop_uid: &str,
     lookup: &RtInstanceLookup,
 ) -> Option<RtStructInfo> {
     let (study_uid, series_uid, sop_class_uid, _) = lookup.get(sop_uid)?;
+    let item = RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid);
     match backend.get_instance_object_until(
         study_uid,
         series_uid,
@@ -354,22 +389,7 @@ fn fetch_rtstruct(
         sop_class_uid,
         TAG_STOP_RTSTRUCT,
     ) {
-        Ok(obj) => {
-            let ss_label = prim_str(&obj, TAG_STRUCT_SET_LABEL);
-            let ss_date = prim_str(&obj, TAG_STRUCT_SET_DATE);
-            let ss_time = prim_str(&obj, TAG_STRUCT_SET_TIME);
-            let num_rois = seq_len(&obj, TAG_STRUCT_SET_ROI_SEQ);
-            Some(RtStructInfo {
-                sop_uid: sop_uid.to_owned(),
-                study_uid: study_uid.clone(),
-                series_uid: series_uid.clone(),
-                sop_class_uid: sop_class_uid.clone(),
-                ss_label,
-                ss_date,
-                ss_time,
-                num_rois,
-            })
-        }
+        Ok(obj) => Some(rtstruct_info(&item, &obj)),
         Err(e) => {
             error!("[rt_bundle_worker] get_instance_object_until RTSTRUCT {sop_uid} failed: {e}");
             None
@@ -450,17 +470,10 @@ pub(super) fn run_rt_bundle_worker(
         .collect();
 
     let mut rt_plan_infos: Vec<RtPlanInfo> = Vec::new();
-    for sop_uid in &rtplan_sop_uids {
-        let Some((study_uid, series_uid, sop_class_uid, _)) = lookup.get(sop_uid) else {
-            continue;
-        };
-        match backend.get_instance_object_until(
-            study_uid,
-            series_uid,
-            sop_uid,
-            sop_class_uid,
-            TAG_STOP_RTPLAN,
-        ) {
+    let rtplan_items = batch_items(&rtplan_sop_uids, &lookup);
+    if let Err(e) = backend.get_instance_objects(&rtplan_items, Some(TAG_STOP_RTPLAN), &mut |out| {
+        let sop_uid = &out.item.sop_uid;
+        match out.object {
             Ok(obj) => {
                 let plan_label = prim_str(&obj, TAG_RT_PLAN_LABEL);
                 let plan_name = prim_str(&obj, TAG_RT_PLAN_NAME);
@@ -470,9 +483,9 @@ pub(super) fn run_rt_bundle_worker(
                 let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ);
                 rt_plan_infos.push(RtPlanInfo {
                     sop_uid: sop_uid.clone(),
-                    study_uid: study_uid.clone(),
-                    series_uid: series_uid.clone(),
-                    sop_class_uid: sop_class_uid.clone(),
+                    study_uid: out.item.study_uid.clone(),
+                    series_uid: out.item.series_uid.clone(),
+                    sop_class_uid: out.item.sop_class_uid.clone(),
                     plan_label,
                     plan_name,
                     plan_date,
@@ -482,10 +495,18 @@ pub(super) fn run_rt_bundle_worker(
                 });
             }
             Err(e) => {
-                error!("[rt_bundle_worker] get_instance_object_until RTPLAN {sop_uid} failed: {e}");
+                error!("[rt_bundle_worker] retrieve RTPLAN {sop_uid} failed: {e}");
             }
         }
+    }) {
+        error!("[rt_bundle_worker] RTPLAN batch failed: {e}");
     }
+    // Results arrive in completion order; restore the caller's order so the
+    // bundle list does not reshuffle between loads.
+    rt_plan_infos.sort_by(|a, b| {
+        let key = |p: &RtPlanInfo| rtplan_sop_uids.iter().position(|u| *u == p.sop_uid);
+        key(a).cmp(&key(b))
+    });
 
     // Retrieve RTSTRUCT objects that are referenced by at least one plan (and present in lookup).
     let mut rtstruct_infos: HashMap<String, RtStructInfo> = HashMap::new();
@@ -496,13 +517,26 @@ pub(super) fn run_rt_bundle_worker(
         .map(|uid| uid.to_owned())
         .collect();
 
-    for ss_uid in &referenced_ss_uids {
-        if rtstruct_infos.contains_key(ss_uid.as_str()) {
-            continue; // already fetched (two plans may reference the same RTSTRUCT)
+    // Two plans may reference the same RTSTRUCT, so de-duplicate before the
+    // batch rather than skipping inside it.
+    let pending_ss_uids: Vec<String> = referenced_ss_uids
+        .iter()
+        .filter(|uid| !rtstruct_infos.contains_key(uid.as_str()))
+        .cloned()
+        .collect();
+    let ss_items = batch_items(&pending_ss_uids, &lookup);
+    if let Err(e) = backend.get_instance_objects(&ss_items, Some(TAG_STOP_RTSTRUCT), &mut |out| {
+        match out.object {
+            Ok(obj) => {
+                rtstruct_infos.insert(out.item.sop_uid.clone(), rtstruct_info(out.item, &obj));
+            }
+            Err(e) => error!(
+                "[rt_bundle_worker] retrieve RTSTRUCT {} failed: {e}",
+                out.item.sop_uid
+            ),
         }
-        if let Some(info) = fetch_rtstruct(backend.as_ref(), ss_uid, &lookup) {
-            rtstruct_infos.insert(ss_uid.clone(), info);
-        }
+    }) {
+        error!("[rt_bundle_worker] RTSTRUCT batch failed: {e}");
     }
 
     // All RTSTRUCT UIDs referenced by any plan — used to exclude them from standalone bundles.
@@ -582,30 +616,46 @@ pub(super) fn run_rt_bundle_worker(
         .map(|(uid, _)| uid.clone())
         .collect();
 
+    // Retrieve every dose header in one batch, then process them in the
+    // original order: bundle assembly below appends doses to bundles, so the
+    // completion order the batch delivers must not leak into the result.
+    let dose_items = batch_items(&rtdose_sop_uids, &lookup);
+    let mut dose_objs: HashMap<String, DefaultDicomObject> = HashMap::new();
+    if let Err(e) = backend.get_instance_objects(&dose_items, Some(TAG_STOP_RTDOSE), &mut |out| {
+        match out.object {
+            Ok(obj) => {
+                dose_objs.insert(out.item.sop_uid.clone(), obj);
+            }
+            Err(e) => error!(
+                "[rt_bundle_worker] retrieve RTDOSE {} failed: {e}",
+                out.item.sop_uid
+            ),
+        }
+    }) {
+        error!("[rt_bundle_worker] RTDOSE batch failed: {e}");
+    }
+
     for sop_uid in &rtdose_sop_uids {
         let Some((study_uid, series_uid, sop_class_uid, _)) = lookup.get(sop_uid) else {
             continue;
         };
-        match backend.get_instance_object_until(
-            study_uid,
-            series_uid,
-            sop_uid,
-            sop_class_uid,
-            TAG_STOP_RTDOSE,
-        ) {
-            Ok(obj) => {
-                let dose_comment = prim_str(&obj, TAG_DOSE_COMMENT);
-                let dose_type = prim_str(&obj, TAG_DOSE_TYPE);
-                let dose_summation_type = prim_str(&obj, TAG_DOSE_SUMMATION_TYPE);
-                let referenced_plan_uid = first_ref_sop_uid(&obj, TAG_REF_RT_PLAN_SEQ);
+        let Some(obj) = dose_objs.get(sop_uid) else {
+            continue;
+        };
+        {
+            {
+                let dose_comment = prim_str(obj, TAG_DOSE_COMMENT);
+                let dose_type = prim_str(obj, TAG_DOSE_TYPE);
+                let dose_summation_type = prim_str(obj, TAG_DOSE_SUMMATION_TYPE);
+                let referenced_plan_uid = first_ref_sop_uid(obj, TAG_REF_RT_PLAN_SEQ);
                 // Prefer the top-level Referenced Structure Set Sequence; fall back to a
                 // structure-set reference nested in the Plan Overview Sequence (newer
                 // composite doses carry the link there).
-                let referenced_rtstruct_uid = first_ref_sop_uid(&obj, TAG_REF_STRUCT_SET_SEQ)
-                    .or_else(|| plan_overview_ref_rtstruct_uid(&obj));
-                let beam_number = referenced_beam_number(&obj);
-                let frame_of_reference_uid = prim_str(&obj, TAG_FRAME_OF_REFERENCE);
-                let extent_mm = dose_extent_mm(&obj);
+                let referenced_rtstruct_uid = first_ref_sop_uid(obj, TAG_REF_STRUCT_SET_SEQ)
+                    .or_else(|| plan_overview_ref_rtstruct_uid(obj));
+                let beam_number = referenced_beam_number(obj);
+                let frame_of_reference_uid = prim_str(obj, TAG_FRAME_OF_REFERENCE);
+                let extent_mm = dose_extent_mm(obj);
                 if extent_mm.is_none() {
                     warn!("[rt_bundle_worker] RTDOSE {sop_uid}: grid extent unknown");
                 }
@@ -688,9 +738,6 @@ pub(super) fn run_rt_bundle_worker(
                         });
                     }
                 }
-            }
-            Err(e) => {
-                error!("[rt_bundle_worker] get_instance_object_until RTDOSE {sop_uid} failed: {e}");
             }
         }
     }

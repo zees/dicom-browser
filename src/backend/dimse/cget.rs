@@ -10,7 +10,7 @@ use super::pdu::{
     build_cget_rq, build_cstore_rsp, collect_data_pdus, encode_dataset, parse_as_dcm_object,
     parse_command_field_status, split_command_data,
 };
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, RetrieveRef, RetrieveOutcome};
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
@@ -27,7 +27,16 @@ impl DimseBackend {
         sop_uid: &str,
         sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
+        // Phase timers (plan-32 §6): separate the round-trip costs (establish,
+        // final RSP) from the bytes-on-the-wire cost (transfer) and the CPU
+        // cost (parse), so a slow link can be told apart from a slow archive.
+        let t_total = std::time::Instant::now();
         let _permit = self.acquire_assoc_permit();
+        let t_assoc = std::time::Instant::now();
+        let mut ms_transfer = 0.0f64;
+        let mut ms_parse = 0.0f64;
+        let mut ms_wait = 0.0f64;
+        let mut bytes = 0usize;
 
         // Propose Study Root C-GET + common storage SOP classes for sub-ops.
         let mut opts = with_read_timeout(
@@ -54,6 +63,15 @@ impl DimseBackend {
         }
 
         let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET")?;
+        let ms_establish = t_assoc.elapsed().as_secs_f64() * 1000.0;
+        // The acceptor's max PDU length caps how much data rides in one PDU. A
+        // peer that negotiates far below what we proposed throttles a
+        // high-latency link hard, and is otherwise invisible.
+        debug!(
+            "C-GET: established in {ms_establish:.0}ms, PDU proposed={} accepted={}",
+            self.config.effective_transfer_pdu_length(),
+            assoc.acceptor_max_pdu_length(),
+        );
 
         // Find the presentation context for the C-GET service.
         let get_pc = assoc
@@ -99,10 +117,14 @@ impl DimseBackend {
         let mut result: Option<DefaultDicomObject> = None;
 
         'recv: loop {
-            match assoc
+            // Time blocked on the socket = archive think time + one round trip.
+            let t_recv = std::time::Instant::now();
+            let pdu = assoc
                 .receive()
-                .map_err(|e| BackendError(format!("Receive: {e}")))?
-            {
+                .map_err(|e| BackendError(format!("Receive: {e}")))?;
+            ms_wait += t_recv.elapsed().as_secs_f64() * 1000.0;
+
+            match pdu {
                 Pdu::PData { data } => {
                     let (cmd_pdv, data_pdv) = split_command_data(data);
                     if let Some((cmd_pc_id, cmd_bytes)) = cmd_pdv {
@@ -111,6 +133,7 @@ impl DimseBackend {
 
                         match command_field {
                             CF_C_STORE_RQ => {
+                                let t_sub = std::time::Instant::now();
                                 let cmd_obj = decode_implicit_le(&cmd_bytes)?;
                                 let store_sop_class =
                                     get_str(&cmd_obj, tags::AFFECTED_SOP_CLASS_UID);
@@ -134,6 +157,8 @@ impl DimseBackend {
                                     None => Vec::new(),
                                 };
 
+                                ms_transfer += t_sub.elapsed().as_secs_f64() * 1000.0;
+                                bytes += store_data.len();
                                 debug!("C-GET sub-op dataset: {} bytes", store_data.len());
 
                                 let ts_from_pc =
@@ -157,12 +182,15 @@ impl DimseBackend {
 
                                 // Parse only the first received instance into memory.
                                 if result.is_none() {
-                                    match parse_as_dcm_object(
+                                    let t_parse = std::time::Instant::now();
+                                    let parsed = parse_as_dcm_object(
                                         &store_data,
                                         &store_ts,
                                         &store_sop_class,
                                         &store_sop_instance,
-                                    ) {
+                                    );
+                                    ms_parse += t_parse.elapsed().as_secs_f64() * 1000.0;
+                                    match parsed {
                                         Ok(obj) => result = Some(obj),
                                         Err(e) => {
                                             let tail_offset = store_data.len().saturating_sub(32);
@@ -252,6 +280,25 @@ impl DimseBackend {
         }
 
         let _ = assoc.release();
+
+        // Phase breakdown. `wait` is round trips + archive think time, `xfer`
+        // is bytes on the wire, `parse` is CPU. On a high-latency link `wait`
+        // dominating means parallelism will help; `xfer` dominating means the
+        // link is already saturated and it will not.
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        debug!(
+            "C-GET {sop_uid}: total={total_ms:.0}ms (establish={ms_establish:.0} \
+             wait={ms_wait:.0} xfer={ms_transfer:.0} parse={ms_parse:.0}) {bytes} bytes{}",
+            if ms_transfer > 0.0 {
+                format!(
+                    ", {:.2} Mbit/s during transfer",
+                    bytes as f64 * 8.0 / 1e6 / (ms_transfer / 1000.0)
+                )
+            } else {
+                String::new()
+            },
+        );
+
         // Yield before releasing the semaphore permit so the OS network stack
         // has a chance to flush the TCP teardown. Without this, the server
         // briefly sees N+1 simultaneous associations (the old one still closing
@@ -457,11 +504,14 @@ impl DimseBackend {
     }
 
     /// Retrieve all instances via parallel IMAGE-level C-GET associations
-    /// (one association per instance, up to `max_associations` concurrent).
+    /// (up to `retrieve_parallelism()` concurrent). `on_total` reports the
+    /// instance count once the C-FIND has resolved it, before the first
+    /// instance arrives.
     pub(super) fn do_cget_parallel_instances(
         &self,
         study_uid: &str,
         series_uid: &str,
+        on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         let t_total = std::time::Instant::now();
@@ -479,74 +529,102 @@ impl DimseBackend {
             return Ok(());
         }
 
-        let total = instances.len();
+        let items: Vec<RetrieveRef> = instances
+            .into_iter()
+            .map(|inst| {
+                RetrieveRef::new(
+                    study_uid,
+                    series_uid,
+                    inst.sop_instance_uid,
+                    inst.sop_class_uid,
+                )
+            })
+            .collect();
+        on_total(items.len());
 
-        // Spawn one thread per instance. The association semaphore inside
-        // `do_cget` limits actual concurrent associations to `max_associations`.
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<
-            Result<(usize, DefaultDicomObject, std::time::Duration), String>,
-        >();
+        self.do_cget_batch(&items, "parallel-get", &mut |out| match out.object {
+            Ok(obj) => on_instance(obj),
+            Err(e) => error!("C-GET parallel-get instance error: {e}"),
+        })?;
 
-        for (idx, inst) in instances.into_iter().enumerate() {
-            let result_tx = result_tx.clone();
-            // SAFETY: `self` outlives all spawned threads — this function
-            // blocks on result_rx until all `total` results are received.
-            let backend_ptr = self as *const DimseBackend as usize;
-            let study_uid = study_uid.to_owned();
-            let series_uid = series_uid.to_owned();
-            std::thread::spawn(move || {
-                let backend = unsafe { &*(backend_ptr as *const DimseBackend) };
-                let t_inst = std::time::Instant::now();
-                let out = backend
-                    .do_cget(
-                        &study_uid,
-                        &series_uid,
-                        &inst.sop_instance_uid,
-                        &inst.sop_class_uid,
-                    )
-                    .map(|p| (idx, p, t_inst.elapsed()))
-                    .map_err(|e| e.0);
-                let _ = result_tx.send(out);
-            });
+        debug!(
+            "C-GET parallel-get: {} instances in {:.0}ms (incl. C-FIND)",
+            items.len(),
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
+    }
+
+    /// Retrieve an arbitrary set of instances over a bounded pool of parallel
+    /// IMAGE-level C-GET associations (plan-32 §3.4).
+    ///
+    /// The pool is sized by `retrieve_parallelism()` — `max_associations` under
+    /// `ParallelInstanceGet`, 1 under `SeriesGet` — and workers drain a shared
+    /// index queue, so a 500-instance batch spawns `parallelism` threads rather
+    /// than 500. The association semaphore inside `do_cget` remains the single
+    /// authority on concurrent associations; the pool never exceeds it.
+    ///
+    /// `label` only tags the log lines with the calling path.
+    pub(super) fn do_cget_batch(
+        &self,
+        items: &[RetrieveRef],
+        label: &str,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        if items.is_empty() {
+            return Ok(());
         }
-        drop(result_tx); // close so result_rx terminates after `total` items
+        let t_total = std::time::Instant::now();
+        let total = items.len();
+        let workers = self.retrieve_parallelism().clamp(1, total);
+        debug!("C-GET {label}: {total} instance(s), {workers} parallel association(s)");
 
         let mut received = 0usize;
+        let mut failed = 0usize;
         let mut t_first: Option<std::time::Duration> = None;
 
-        for result in result_rx {
-            match result {
-                Ok((idx, obj, inst_elapsed)) => {
-                    received += 1;
-                    let elapsed = t_total.elapsed();
-                    if t_first.is_none() {
-                        t_first = Some(elapsed);
-                    }
-                    debug!(
-                        "C-GET parallel-get: instance {:>3}/{total} (idx {idx}) at {:.0}ms (assoc+transfer {:.0}ms)",
-                        received,
-                        elapsed.as_secs_f64() * 1000.0,
-                        inst_elapsed.as_secs_f64() * 1000.0,
-                    );
-                    on_instance(obj);
+        crate::backend::run_batch(
+            items,
+            workers,
+            |item| {
+                self.do_cget(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                )
+            },
+            &mut |out| {
+                let elapsed = t_total.elapsed();
+                t_first.get_or_insert(elapsed);
+                match &out.object {
+                    Ok(_) => received += 1,
+                    Err(_) => failed += 1,
                 }
-                Err(e) => error!("C-GET parallel-get instance error: {e}"),
-            }
-        }
+                debug!(
+                    "C-GET {label}: {:>3}/{total} (idx {}) at {:.0}ms{}",
+                    received + failed,
+                    out.index,
+                    elapsed.as_secs_f64() * 1000.0,
+                    if out.object.is_err() { " FAILED" } else { "" },
+                );
+                on_instance(out);
+            },
+        );
 
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         let first_ms = t_first
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(f64::NAN);
         info!(
-            "C-GET parallel-get DONE: {received}/{total} instances, first={first_ms:.0}ms, total={total_ms:.0}ms, avg={:.0}ms/instance",
+            "C-GET {label} DONE: {received}/{total} instances ({failed} failed), \
+             {workers} parallel, first={first_ms:.0}ms, total={total_ms:.0}ms, avg={:.0}ms/instance",
             if received > 0 {
                 total_ms / received as f64
             } else {
                 f64::NAN
             },
         );
-
         Ok(())
     }
 }

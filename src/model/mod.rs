@@ -10,6 +10,7 @@ pub mod rt_bundle;
 pub mod rt_dose_ref;
 pub mod rt_plan;
 pub mod series_overview;
+pub mod slice_lattice;
 pub mod structures;
 pub mod windowing;
 
@@ -18,7 +19,7 @@ pub use cursor::Cursor3D;
 pub use fluence::{
     FluenceGrid, FluenceMap, FluenceOptions, FluenceStats, compute_fluence, empty_map,
 };
-pub use image_volume::ImageVolume;
+pub use image_volume::{ImageVolume, SliceOrigin};
 pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,
@@ -40,6 +41,7 @@ pub use series_overview::{
     SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage, ThumbState,
     sort_newest_first,
 };
+pub use slice_lattice::{SliceLattice, plan_slice_lattice};
 pub use structures::{
     ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource, SegMask,
     Structure3D, StructureGeometry, StructureSource,

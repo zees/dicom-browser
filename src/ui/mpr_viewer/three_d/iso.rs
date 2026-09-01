@@ -657,6 +657,7 @@ mod tests {
             origin: [10.0, 20.0, 30.0],
             iop,
             modality: Some("CT".to_owned()),
+            slice_source: None,
         }
     }
 

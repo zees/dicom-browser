@@ -19,8 +19,8 @@ use super::scan::{
     FilesystemBackend, fs_series_read_workers, normalize_path_sep, open_series_object,
 };
 use crate::backend::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
-    StudyQuery,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
+    RetrieveOutcome, RetrieveRef, Series, StudyQuery,
 };
 
 // ---------------------------------------------------------------------------
@@ -285,10 +285,46 @@ impl DicomBackend for FilesystemBackend {
         crate::dicomhelper::open::open_lenient_until(&path, stop_tag).map_err(BackendError)
     }
 
-    fn get_series_objects(
+    /// The retrieval pool is the disk reader pool: `get_instance_objects` reads
+    /// and parses files across the same worker count `get_series_objects` uses.
+    fn retrieve_parallelism(&self) -> usize {
+        fs_series_read_workers()
+    }
+
+    fn get_instance_objects(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        crate::backend::run_batch(
+            items,
+            self.retrieve_parallelism(),
+            |item| match stop_tag {
+                Some(tag) => self.get_instance_object_until(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                    tag,
+                ),
+                None => self.get_instance_object(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                ),
+            },
+            on_instance,
+        );
+        Ok(())
+    }
+
+    fn get_series_objects_with_total(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
+        on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         // Resolve every instance's on-disk path in a single DB round-trip, then
@@ -306,6 +342,7 @@ impl DicomBackend for FilesystemBackend {
             "FS get_series_objects: series={series_instance_uid}, {} instance(s)",
             entries.len()
         );
+        on_total(entries.len());
         if entries.is_empty() {
             return Ok(());
         }
