@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use crate::app::TempDirGuard;
-use crate::ui::create_zip_tab::{CreateZipTab, ZipMsg};
+use crate::backend::scope_fetch::{ScopeFetchMsg, ScopeSpec};
+use crate::ui::create_zip_tab::{CreateZipTab, SCOPE_TREE_SALT};
+use crate::ui::scope_tree::ScopeTree;
 
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, ViewerTab};
@@ -17,7 +19,7 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         ui: &mut egui::Ui,
     ) {
-        use super::super::create_zip_worker::{ZipWorkerScope, run_zip_worker};
+        use super::super::scope_fetch_worker::run_scope_fetch;
 
         let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
@@ -77,15 +79,8 @@ impl DicomBrowserApp {
             ),
         };
 
-        let (tx, rx) = std::sync::mpsc::channel::<ZipMsg>();
-        let mut tab = CreateZipTab::new(
-            context_label,
-            patient_name,
-            patient_id,
-            Arc::clone(&temp_guard),
-            Arc::clone(&cancel),
-            rx,
-        );
+        let (tx, rx) = std::sync::mpsc::channel::<ScopeFetchMsg>();
+        let mut tree = ScopeTree::new(patient_name, patient_id, SCOPE_TREE_SALT);
 
         // Seed the initial tree from the in-memory model and build the worker scope.
         let scope = match (si, ri, ii) {
@@ -93,7 +88,7 @@ impl DicomBrowserApp {
             (None, _, _) => {
                 let mut uids = Vec::new();
                 for study in &patient.studies {
-                    tab.seed_study(
+                    tree.seed_study(
                         study.study_instance_uid.clone(),
                         study.study_date.clone(),
                         study.study_description.clone(),
@@ -102,32 +97,32 @@ impl DicomBrowserApp {
                     );
                     uids.push(study.study_instance_uid.clone());
                 }
-                ZipWorkerScope::Studies(uids)
+                ScopeSpec::Studies(uids)
             }
             // Study scope.
             (Some(si), None, _) => {
                 let study = &patient.studies[si];
-                tab.seed_study(
+                tree.seed_study(
                     study.study_instance_uid.clone(),
                     study.study_date.clone(),
                     study.study_description.clone(),
                     true,
                     true,
                 );
-                ZipWorkerScope::Studies(vec![study.study_instance_uid.clone()])
+                ScopeSpec::Studies(vec![study.study_instance_uid.clone()])
             }
             // Series scope.
             (Some(si), Some(ri), None) => {
                 let study = &patient.studies[si];
                 let series = &study.series[ri];
-                tab.seed_study(
+                tree.seed_study(
                     study.study_instance_uid.clone(),
                     study.study_date.clone(),
                     study.study_description.clone(),
                     false,
                     true,
                 );
-                tab.seed_series(
+                tree.seed_series(
                     &study.study_instance_uid,
                     series.series_instance_uid.clone(),
                     series.modality.clone(),
@@ -135,7 +130,7 @@ impl DicomBrowserApp {
                     true,
                     true,
                 );
-                ZipWorkerScope::Series(vec![(
+                ScopeSpec::Series(vec![(
                     study.study_instance_uid.clone(),
                     series.series_instance_uid.clone(),
                     series.modality.clone(),
@@ -146,14 +141,14 @@ impl DicomBrowserApp {
                 let study = &patient.studies[si];
                 let series = &study.series[ri];
                 let inst = &series.instances[ii];
-                tab.seed_study(
+                tree.seed_study(
                     study.study_instance_uid.clone(),
                     study.study_date.clone(),
                     study.study_description.clone(),
                     false,
                     true,
                 );
-                tab.seed_series(
+                tree.seed_series(
                     &study.study_instance_uid,
                     series.series_instance_uid.clone(),
                     series.modality.clone(),
@@ -161,14 +156,14 @@ impl DicomBrowserApp {
                     false,
                     true,
                 );
-                tab.seed_instance(
+                tree.seed_instance(
                     &study.study_instance_uid,
                     &series.series_instance_uid,
                     inst.sop_instance_uid.clone(),
                     inst.sop_class_uid.clone(),
                     inst.instance_number.clone(),
                 );
-                ZipWorkerScope::Instances(vec![(
+                ScopeSpec::Instances(vec![(
                     study.study_instance_uid.clone(),
                     series.series_instance_uid.clone(),
                     inst.sop_instance_uid.clone(),
@@ -176,6 +171,14 @@ impl DicomBrowserApp {
                 )])
             }
         };
+
+        let tab = CreateZipTab::new(
+            context_label,
+            tree,
+            Arc::clone(&temp_guard),
+            Arc::clone(&cancel),
+            rx,
+        );
 
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
@@ -197,7 +200,7 @@ impl DicomBrowserApp {
         );
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
-            run_zip_worker(backend, scope, temp_guard, cancel, tx, ctx);
+            run_scope_fetch(backend, scope, temp_guard, cancel, tx, ctx);
         });
     }
 }

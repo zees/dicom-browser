@@ -5,7 +5,6 @@ use eframe::CreationContext;
 
 mod app_ui;
 mod browser_tab;
-mod create_zip_worker;
 mod delete_worker;
 mod diff;
 mod dose_worker;
@@ -23,6 +22,7 @@ mod reg_worker;
 mod rt_bundle_worker;
 mod rtplan_worker;
 mod rtstruct_worker;
+mod scope_fetch_worker;
 mod search;
 mod seg_worker;
 mod series_overview;

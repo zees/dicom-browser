@@ -5,6 +5,7 @@ pub mod fhir;
 pub mod filesystem;
 pub mod recording_backend;
 pub mod references;
+pub mod scope_fetch;
 pub mod send_rs;
 pub mod tls;
 pub mod trans_move;

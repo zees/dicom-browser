@@ -11,194 +11,26 @@
 //! clears its children; individual children can be re-checked afterwards) and
 //! finally press **Zip it** to write the checked subset into a hierarchical
 //! `.zip` archive at a location of their choosing.
+//!
+//! The scope tree itself and the worker that fills it are shared:
+//! [`crate::ui::scope_tree::ScopeTree`] and
+//! [`crate::app::scope_fetch_worker`]. What lives here is the zip-specific
+//! part — the archive layout and the writer's progress.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, RichText};
 
 use crate::app::TempDirGuard;
+use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
+use crate::ui::scope_tree::ScopeTree;
 
-// ---------------------------------------------------------------------------
-// Messages from the background worker (see app::create_zip_worker)
-// ---------------------------------------------------------------------------
-
-/// Series metadata discovered by a SERIES-level query.
-pub struct SeriesSeed {
-    pub series_uid: String,
-    pub modality: String,
-    pub description: String,
-}
-
-/// Instance metadata discovered by an IMAGE-level query.
-pub struct InstanceSeed {
-    pub sop_uid: String,
-    pub sop_class_uid: String,
-    pub instance_number: String,
-}
-
-pub enum ZipMsg {
-    /// Series of a study have been queried.
-    SeriesFound {
-        study_uid: String,
-        series: Vec<SeriesSeed>,
-    },
-    /// Instances of a series have been queried.
-    InstancesFound {
-        study_uid: String,
-        series_uid: String,
-        instances: Vec<InstanceSeed>,
-    },
-    /// A non-fatal query error (one study/series failed).
-    QueryError(String),
-    /// All hierarchy querying finished.
-    QueryDone,
-    /// One instance file has been written into the temp folder.
-    Retrieved { sop_uid: String, path: PathBuf },
-    /// Retrieval of one instance failed (non-fatal).
-    RetrieveError { sop_uid: String, error: String },
-    /// All retrieval finished.
-    RetrieveDone,
-}
-
-// ---------------------------------------------------------------------------
-// Tree model
-// ---------------------------------------------------------------------------
-
-struct InstanceNode {
-    sop_uid: String,
-    #[allow(dead_code)]
-    sop_class_uid: String,
-    instance_number: String,
-    /// User selection (source of truth; parent states are derived).
-    checked: bool,
-    /// True once the file is present in the temp folder.
-    available: bool,
-    /// Temp-folder path of the retrieved file.
-    path: Option<PathBuf>,
-    /// Retrieval error, if any.
-    error: Option<String>,
-}
-
-struct SeriesNode {
-    series_uid: String,
-    modality: String,
-    description: String,
-    instances: Vec<InstanceNode>,
-    /// Instances are still being queried.
-    loading: bool,
-    open: bool,
-    /// Check value applied to instances that arrive later.
-    desired_check: bool,
-}
-
-struct StudyNode {
-    study_uid: String,
-    date: String,
-    description: String,
-    series: Vec<SeriesNode>,
-    /// Series are still being queried.
-    loading: bool,
-    open: bool,
-    desired_check: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tri {
-    Unchecked,
-    Partial,
-    Checked,
-}
-
-fn series_tri(s: &SeriesNode) -> Tri {
-    if s.instances.is_empty() {
-        return if s.desired_check {
-            Tri::Checked
-        } else {
-            Tri::Unchecked
-        };
-    }
-    let checked = s.instances.iter().filter(|i| i.checked).count();
-    if checked == 0 {
-        Tri::Unchecked
-    } else if checked == s.instances.len() {
-        Tri::Checked
-    } else {
-        Tri::Partial
-    }
-}
-
-fn study_tri(st: &StudyNode) -> Tri {
-    if st.series.is_empty() {
-        return if st.desired_check {
-            Tri::Checked
-        } else {
-            Tri::Unchecked
-        };
-    }
-    let mut all_checked = true;
-    let mut all_unchecked = true;
-    for s in &st.series {
-        match series_tri(s) {
-            Tri::Checked => all_unchecked = false,
-            Tri::Unchecked => all_checked = false,
-            Tri::Partial => {
-                all_checked = false;
-                all_unchecked = false;
-            }
-        }
-    }
-    if all_checked {
-        Tri::Checked
-    } else if all_unchecked {
-        Tri::Unchecked
-    } else {
-        Tri::Partial
-    }
-}
-
-fn patient_tri(studies: &[StudyNode]) -> Tri {
-    if studies.is_empty() {
-        return Tri::Unchecked;
-    }
-    let mut all_checked = true;
-    let mut all_unchecked = true;
-    for st in studies {
-        match study_tri(st) {
-            Tri::Checked => all_unchecked = false,
-            Tri::Unchecked => all_checked = false,
-            Tri::Partial => {
-                all_checked = false;
-                all_unchecked = false;
-            }
-        }
-    }
-    if all_checked {
-        Tri::Checked
-    } else if all_unchecked {
-        Tri::Unchecked
-    } else {
-        Tri::Partial
-    }
-}
-
-fn set_series_checked(s: &mut SeriesNode, val: bool) {
-    s.desired_check = val;
-    for i in &mut s.instances {
-        i.checked = val;
-    }
-}
-
-fn set_study_checked(st: &mut StudyNode, val: bool) {
-    st.desired_check = val;
-    for s in &mut st.series {
-        set_series_checked(s, val);
-    }
-}
+/// Row-id prefix for this tab's scope tree.
+pub const SCOPE_TREE_SALT: &str = "create_zip";
 
 // ---------------------------------------------------------------------------
 // Zip layout / status
@@ -247,24 +79,13 @@ fn sanitize_or(label: &str, fallback: &str) -> String {
 // Tab
 // ---------------------------------------------------------------------------
 
-const AVAILABLE_COLOR: Color32 = Color32::from_rgb(232, 232, 236);
-const MISSING_COLOR: Color32 = Color32::from_rgb(120, 120, 128);
-
 pub struct CreateZipTab {
     /// Long label shown on tab hover.
     pub context_label: String,
-    patient_name: String,
-    patient_id: String,
-    studies: Vec<StudyNode>,
+    /// The scope, its selection, and the progress of the fetch filling it.
+    tree: ScopeTree,
 
-    rx: Option<Receiver<ZipMsg>>,
-    query_done: bool,
-    retrieve_done: bool,
-    query_errors: Vec<String>,
-    /// Files retrieved before their instance node existed in the tree.
-    pending_retrieved: HashMap<String, PathBuf>,
-    /// Retrieval errors received before their instance node existed.
-    pending_errors: HashMap<String, String>,
+    rx: Option<Receiver<ScopeFetchMsg>>,
 
     /// Shared handle to the temp folder; the folder is removed when this and
     /// the worker's handle are both dropped. Held so the retrieved files stay
@@ -281,23 +102,15 @@ pub struct CreateZipTab {
 impl CreateZipTab {
     pub fn new(
         context_label: String,
-        patient_name: String,
-        patient_id: String,
+        tree: ScopeTree,
         temp_guard: Arc<TempDirGuard>,
         cancel: Arc<AtomicBool>,
-        rx: Receiver<ZipMsg>,
+        rx: Receiver<ScopeFetchMsg>,
     ) -> Self {
         Self {
             context_label,
-            patient_name,
-            patient_id,
-            studies: Vec::new(),
+            tree,
             rx: Some(rx),
-            query_done: false,
-            retrieve_done: false,
-            query_errors: Vec::new(),
-            pending_retrieved: HashMap::new(),
-            pending_errors: HashMap::new(),
             temp_guard,
             cancel,
             zip_rx: None,
@@ -305,88 +118,11 @@ impl CreateZipTab {
         }
     }
 
-    // ── Seeding (called by the app to build the initial scope tree) ───────
-
-    pub fn seed_study(
-        &mut self,
-        study_uid: String,
-        date: String,
-        description: String,
-        loading: bool,
-        open: bool,
-    ) {
-        if self.studies.iter().any(|s| s.study_uid == study_uid) {
-            return;
-        }
-        self.studies.push(StudyNode {
-            study_uid,
-            date,
-            description,
-            series: Vec::new(),
-            loading,
-            open,
-            desired_check: true,
-        });
-    }
-
-    pub fn seed_series(
-        &mut self,
-        study_uid: &str,
-        series_uid: String,
-        modality: String,
-        description: String,
-        loading: bool,
-        open: bool,
-    ) {
-        if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid) {
-            if st.series.iter().any(|s| s.series_uid == series_uid) {
-                return;
-            }
-            let desired_check = st.desired_check;
-            st.series.push(SeriesNode {
-                series_uid,
-                modality,
-                description,
-                instances: Vec::new(),
-                loading,
-                open,
-                desired_check,
-            });
-        }
-    }
-
-    pub fn seed_instance(
-        &mut self,
-        study_uid: &str,
-        series_uid: &str,
-        sop_uid: String,
-        sop_class_uid: String,
-        instance_number: String,
-    ) {
-        if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid)
-            && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid)
-        {
-            if s.instances.iter().any(|i| i.sop_uid == sop_uid) {
-                return;
-            }
-            let checked = s.desired_check;
-            s.instances.push(InstanceNode {
-                sop_uid,
-                sop_class_uid,
-                instance_number,
-                checked,
-                available: false,
-                path: None,
-                error: None,
-            });
-        }
-    }
-
     // ── Message handling ──────────────────────────────────────────────────
 
     fn poll(&mut self, ctx: &egui::Context) {
-        // Drain into a buffer first so the receiver borrow ends before we call
-        // the &mut self handlers.
+        // Drain into a buffer first so the receiver borrow ends before the tree
+        // is mutated.
         let mut msgs = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = &self.rx {
@@ -401,18 +137,11 @@ impl CreateZipTab {
                 }
             }
         }
-        let got_any = !msgs.is_empty();
-        for msg in msgs {
-            self.apply_msg(msg);
-        }
+        self.tree.apply_msgs(msgs);
         if disconnected {
             // Worker gone; assume everything that was coming has arrived.
-            self.query_done = true;
-            self.retrieve_done = true;
+            self.tree.mark_fetch_finished();
             self.rx = None;
-        }
-        if got_any {
-            self.apply_pending();
         }
         // Poll the zip writer.
         let mut zip_disconnected = false;
@@ -442,208 +171,42 @@ impl CreateZipTab {
             self.zip_rx = None;
         }
         // Keep the UI repainting while background work is in flight.
-        if !self.query_done
-            || !self.retrieve_done
+        if !self.tree.query_done()
+            || !self.tree.retrieve_done()
             || matches!(self.zip_status, ZipStatus::Running { .. })
         {
             ctx.request_repaint();
         }
     }
 
-    fn apply_msg(&mut self, msg: ZipMsg) {
-        match msg {
-            ZipMsg::SeriesFound { study_uid, series } => {
-                if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid) {
-                    st.loading = false;
-                    let desired_check = st.desired_check;
-                    for seed in series {
-                        if st.series.iter().any(|s| s.series_uid == seed.series_uid) {
-                            continue;
-                        }
-                        st.series.push(SeriesNode {
-                            series_uid: seed.series_uid,
-                            modality: seed.modality,
-                            description: seed.description,
-                            instances: Vec::new(),
-                            loading: true,
-                            open: false,
-                            desired_check,
-                        });
-                    }
-                }
-            }
-            ZipMsg::InstancesFound {
-                study_uid,
-                series_uid,
-                instances,
-            } => {
-                if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid)
-                    && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid)
-                {
-                    s.loading = false;
-                    let checked = s.desired_check;
-                    for seed in instances {
-                        if s.instances.iter().any(|i| i.sop_uid == seed.sop_uid) {
-                            continue;
-                        }
-                        s.instances.push(InstanceNode {
-                            sop_uid: seed.sop_uid,
-                            sop_class_uid: seed.sop_class_uid,
-                            instance_number: seed.instance_number,
-                            checked,
-                            available: false,
-                            path: None,
-                            error: None,
-                        });
-                    }
-                }
-            }
-            ZipMsg::QueryError(e) => self.query_errors.push(e),
-            ZipMsg::QueryDone => {
-                self.query_done = true;
-                for st in &mut self.studies {
-                    st.loading = false;
-                    for s in &mut st.series {
-                        s.loading = false;
-                    }
-                }
-            }
-            ZipMsg::Retrieved { sop_uid, path } => {
-                if !self.mark_retrieved(&sop_uid, &path) {
-                    self.pending_retrieved.insert(sop_uid, path);
-                }
-            }
-            ZipMsg::RetrieveError { sop_uid, error } => {
-                if !self.mark_error(&sop_uid, &error) {
-                    self.pending_errors.insert(sop_uid, error);
-                }
-            }
-            ZipMsg::RetrieveDone => self.retrieve_done = true,
-        }
-    }
-
-    fn mark_retrieved(&mut self, sop_uid: &str, path: &Path) -> bool {
-        for st in &mut self.studies {
-            for s in &mut st.series {
-                for i in &mut s.instances {
-                    if i.sop_uid == sop_uid {
-                        i.available = true;
-                        i.path = Some(path.to_owned());
-                        i.error = None;
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn mark_error(&mut self, sop_uid: &str, error: &str) -> bool {
-        for st in &mut self.studies {
-            for s in &mut st.series {
-                for i in &mut s.instances {
-                    if i.sop_uid == sop_uid {
-                        i.error = Some(error.to_owned());
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn apply_pending(&mut self) {
-        if self.pending_retrieved.is_empty() && self.pending_errors.is_empty() {
-            return;
-        }
-        let mut retrieved = std::mem::take(&mut self.pending_retrieved);
-        let mut errors = std::mem::take(&mut self.pending_errors);
-        for st in &mut self.studies {
-            for s in &mut st.series {
-                for i in &mut s.instances {
-                    if let Some(p) = retrieved.remove(&i.sop_uid) {
-                        i.available = true;
-                        i.path = Some(p);
-                        i.error = None;
-                    }
-                    if let Some(e) = errors.remove(&i.sop_uid) {
-                        i.error = Some(e);
-                    }
-                }
-            }
-        }
-        self.pending_retrieved = retrieved;
-        self.pending_errors = errors;
-    }
-
-    // ── Counts ────────────────────────────────────────────────────────────
-
-    /// (total instances known, retrieved instances).
-    fn retrieval_counts(&self) -> (usize, usize) {
-        let mut total = 0;
-        let mut available = 0;
-        for st in &self.studies {
-            for s in &st.series {
-                for i in &s.instances {
-                    total += 1;
-                    if i.available {
-                        available += 1;
-                    }
-                }
-            }
-        }
-        (total, available)
-    }
-
-    /// (checked instances, checked instances that are available).
-    fn selection_counts(&self) -> (usize, usize) {
-        let mut checked = 0;
-        let mut ready = 0;
-        for st in &self.studies {
-            for s in &st.series {
-                for i in &s.instances {
-                    if i.checked {
-                        checked += 1;
-                        if i.available {
-                            ready += 1;
-                        }
-                    }
-                }
-            }
-        }
-        (checked, ready)
-    }
+    // ── Archive layout ────────────────────────────────────────────────────
 
     fn collect_entries(&self) -> Vec<ZipEntry> {
         let mut out = Vec::new();
         let patient_dir = sanitize_or(
-            &format!("{}_{}", self.patient_id, self.patient_name),
+            &format!("{}_{}", self.tree.patient_id(), self.tree.patient_name()),
             "patient",
         );
-        for st in &self.studies {
-            let study_dir = sanitize_or(&format!("{}_{}", st.date, st.description), &st.study_uid);
-            for s in &st.series {
-                let series_dir =
-                    sanitize_or(&format!("{}_{}", s.modality, s.description), &s.series_uid);
-                for i in &s.instances {
-                    if i.checked
-                        && i.available
-                        && let Some(path) = &i.path
-                    {
-                        out.push(ZipEntry {
-                            archive_path: format!(
-                                "{}/{}/{}/{}.dcm",
-                                patient_dir,
-                                study_dir,
-                                series_dir,
-                                sanitize(&i.sop_uid)
-                            ),
-                            source: path.clone(),
-                        });
-                    }
-                }
-            }
-        }
+        self.tree.for_each_selected(|inst| {
+            let study_dir = sanitize_or(
+                &format!("{}_{}", inst.study_date, inst.study_description),
+                inst.study_uid,
+            );
+            let series_dir = sanitize_or(
+                &format!("{}_{}", inst.modality, inst.series_description),
+                inst.series_uid,
+            );
+            out.push(ZipEntry {
+                archive_path: format!(
+                    "{}/{}/{}/{}.dcm",
+                    patient_dir,
+                    study_dir,
+                    series_dir,
+                    sanitize(inst.sop_uid)
+                ),
+                source: inst.path.to_owned(),
+            });
+        });
         out
     }
 
@@ -652,8 +215,8 @@ impl CreateZipTab {
     pub fn show_inline(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
 
-        let (total, available) = self.retrieval_counts();
-        let (checked, ready) = self.selection_counts();
+        let (total, available) = self.tree.retrieval_counts();
+        let (checked, ready) = self.tree.selection_counts();
 
         // ── Header ────────────────────────────────────────────────────────
         ui.horizontal(|ui| {
@@ -663,7 +226,7 @@ impl CreateZipTab {
         ui.add_space(2.0);
 
         // ── Query status ───────────────────────────────────────────────────
-        if !self.query_done {
+        if !self.tree.query_done() {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.0));
                 ui.label("Querying hierarchy…");
@@ -671,7 +234,7 @@ impl CreateZipTab {
         }
 
         // ── Retrieval progress ─────────────────────────────────────────────
-        if !self.retrieve_done {
+        if !self.tree.retrieve_done() {
             let frac = if total == 0 {
                 0.0
             } else {
@@ -697,15 +260,16 @@ impl CreateZipTab {
             );
         }
 
-        if !self.query_errors.is_empty() {
+        let query_errors = self.tree.query_errors();
+        if !query_errors.is_empty() {
             ui.label(
                 RichText::new(format!(
                     "⚠ {} query problem(s) — some items may be missing.",
-                    self.query_errors.len()
+                    query_errors.len()
                 ))
                 .color(Color32::from_rgb(220, 180, 80)),
             )
-            .on_hover_text(self.query_errors.join("\n"));
+            .on_hover_text(query_errors.join("\n"));
         }
 
         ui.separator();
@@ -713,10 +277,10 @@ impl CreateZipTab {
         // ── Action toolbar ─────────────────────────────────────────────────
         ui.horizontal(|ui| {
             let zip_running = matches!(self.zip_status, ZipStatus::Running { .. });
-            let can_zip = self.retrieve_done && ready > 0 && !zip_running;
+            let can_zip = self.tree.retrieve_done() && ready > 0 && !zip_running;
             let resp = ui
                 .add_enabled(can_zip, egui::Button::new("📦 Zip it…"))
-                .on_disabled_hover_text(if !self.retrieve_done {
+                .on_disabled_hover_text(if !self.tree.retrieve_done() {
                     "Wait for all instances to be retrieved"
                 } else if ready == 0 {
                     "Select at least one available instance"
@@ -766,146 +330,8 @@ impl CreateZipTab {
             .id_salt("create_zip_tree")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Self::show_tree(ui, &mut self.studies, &self.patient_name, &self.patient_id);
+                self.tree.show(ui);
             });
-    }
-
-    /// Render the checkbox tree. Free function over the fields it needs so the
-    /// egui closures borrow disjoint data rather than all of `self`.
-    // Index-based iteration is deliberate: `si`/`ri`/`ii` feed egui's per-row ID
-    // salts and index parallel nested Vecs, so `enumerate()` would not simplify it.
-    #[allow(clippy::needless_range_loop)]
-    fn show_tree(ui: &mut Ui, studies: &mut [StudyNode], patient_name: &str, patient_id: &str) {
-        // ── Patient row ────────────────────────────────────────────────────
-        ui.horizontal(|ui| {
-            let tri = patient_tri(studies);
-            if let Some(val) = tri_checkbox(ui, tri) {
-                for st in studies.iter_mut() {
-                    set_study_checked(st, val);
-                }
-            }
-            ui.label(RichText::new(format!("👤 {patient_name} [{patient_id}]")).strong());
-        });
-
-        for si in 0..studies.len() {
-            // ── Study row ──────────────────────────────────────────────────
-            let stu_tri = study_tri(&studies[si]);
-            let stu_open = studies[si].open;
-            ui.indent(("zip_stu", si), |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::selectable(
-                            false,
-                            if stu_open { "▾" } else { "▸" },
-                        ))
-                        .clicked()
-                    {
-                        studies[si].open = !studies[si].open;
-                    }
-                    if let Some(val) = tri_checkbox(ui, stu_tri) {
-                        set_study_checked(&mut studies[si], val);
-                    }
-                    let st = &studies[si];
-                    let label = format!(
-                        "📋 {} – {}",
-                        if st.date.is_empty() { "—" } else { &st.date },
-                        if st.description.is_empty() {
-                            "(no description)"
-                        } else {
-                            &st.description
-                        }
-                    );
-                    ui.label(label);
-                    if st.loading {
-                        ui.add(egui::Spinner::new().size(12.0));
-                    }
-                });
-
-                if !studies[si].open {
-                    return;
-                }
-
-                for ri in 0..studies[si].series.len() {
-                    // ── Series row ─────────────────────────────────────────
-                    let ser_tri = series_tri(&studies[si].series[ri]);
-                    let ser_open = studies[si].series[ri].open;
-                    ui.indent(("zip_ser", si, ri), |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::Button::selectable(
-                                    false,
-                                    if ser_open { "▾" } else { "▸" },
-                                ))
-                                .clicked()
-                            {
-                                studies[si].series[ri].open = !studies[si].series[ri].open;
-                            }
-                            if let Some(val) = tri_checkbox(ui, ser_tri) {
-                                set_series_checked(&mut studies[si].series[ri], val);
-                            }
-                            let s = &studies[si].series[ri];
-                            let label = format!(
-                                "📁 [{}] {} ({} img)",
-                                if s.modality.is_empty() {
-                                    "??"
-                                } else {
-                                    &s.modality
-                                },
-                                if s.description.is_empty() {
-                                    "(no description)"
-                                } else {
-                                    &s.description
-                                },
-                                s.instances.len()
-                            );
-                            ui.label(label);
-                            if s.loading {
-                                ui.add(egui::Spinner::new().size(12.0));
-                            }
-                        });
-
-                        if !studies[si].series[ri].open {
-                            return;
-                        }
-
-                        for ii in 0..studies[si].series[ri].instances.len() {
-                            // ── Instance row ───────────────────────────────
-                            ui.indent(("zip_inst", si, ri, ii), |ui| {
-                                ui.horizontal(|ui| {
-                                    let inst = &mut studies[si].series[ri].instances[ii];
-                                    let mut checked = inst.checked;
-                                    if ui.add(egui::Checkbox::without_text(&mut checked)).clicked()
-                                    {
-                                        inst.checked = checked;
-                                    }
-                                    let inst = &studies[si].series[ri].instances[ii];
-                                    let uid_tail = {
-                                        let u = &inst.sop_uid;
-                                        &u[u.len().saturating_sub(12)..]
-                                    };
-                                    let label =
-                                        format!("🖼 #{} […{}]", inst.instance_number, uid_tail);
-                                    let color = if inst.available {
-                                        AVAILABLE_COLOR
-                                    } else {
-                                        MISSING_COLOR
-                                    };
-                                    let resp = ui.label(RichText::new(label).color(color));
-                                    if let Some(err) = &inst.error {
-                                        ui.label(RichText::new("⚠").color(Color32::RED))
-                                            .on_hover_text(err);
-                                    } else if inst.available {
-                                        resp.on_hover_text(&inst.sop_uid);
-                                    } else {
-                                        resp.on_hover_text("Not yet retrieved");
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-            });
-        }
     }
 
     fn start_zip(&mut self, ctx: &egui::Context) {
@@ -917,7 +343,7 @@ impl CreateZipTab {
         let default_name = format!(
             "{}.zip",
             sanitize_or(
-                &format!("{}_{}", self.patient_id, self.patient_name),
+                &format!("{}_{}", self.tree.patient_id(), self.tree.patient_name()),
                 "dicom_export"
             )
         );
@@ -952,19 +378,4 @@ impl Drop for CreateZipTab {
         // by `TempDirGuard` once every holder (this tab and the worker) is gone.
         self.cancel.store(true, Ordering::Relaxed);
     }
-}
-
-// ---------------------------------------------------------------------------
-// Tri-state checkbox helper
-// ---------------------------------------------------------------------------
-
-/// Render a tri-state checkbox. Returns `Some(new_value)` when clicked: a click
-/// on a fully-checked box clears it; a click on an unchecked or partial box
-/// selects everything below.
-fn tri_checkbox(ui: &mut Ui, state: Tri) -> Option<bool> {
-    let mut checked = matches!(state, Tri::Checked);
-    let resp = ui.add(
-        egui::Checkbox::without_text(&mut checked).indeterminate(matches!(state, Tri::Partial)),
-    );
-    if resp.clicked() { Some(checked) } else { None }
 }

@@ -1,4 +1,5 @@
-//! Background worker for the "Create Zip file…" tab.
+//! Background worker for the tabs that operate on a whole tree scope
+//! ("Create Zip file…", and the anonymizer of plan-33).
 //!
 //! Runs two jobs that overlap in time:
 //!   * **Query** – walk the DICOM hierarchy below the selected scope (series and
@@ -9,6 +10,9 @@
 //!     temporary folder. The pool is sized by the backend's
 //!     `retrieve_parallelism()`, so a DIMSE peer sees at most its configured
 //!     `max_associations`; retrieval runs in parallel with querying.
+//!
+//! The message and seed types are egui-free and live in
+//! [`crate::backend::scope_fetch`]; this module is the egui-aware driver.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,17 +21,7 @@ use std::sync::mpsc::Sender;
 
 use crate::app::TempDirGuard;
 use crate::backend::DicomBackend;
-use crate::ui::create_zip_tab::{InstanceSeed, SeriesSeed, ZipMsg};
-
-/// What to query / retrieve.
-pub enum ZipWorkerScope {
-    /// Patient or study scope: query series + instances for these study UIDs.
-    Studies(Vec<String>),
-    /// Series scope: `(study_uid, series_uid, modality)` — query instances only.
-    Series(Vec<(String, String, String)>),
-    /// Instance scope: `(study_uid, series_uid, sop_uid, sop_class_uid)` — retrieve directly.
-    Instances(Vec<(String, String, String, String)>),
-}
+use crate::backend::scope_fetch::{InstanceSeed, ScopeFetchMsg, ScopeSpec, SeriesSeed};
 
 /// One instance to retrieve into the temp folder.
 struct RetrieveItem {
@@ -37,12 +31,12 @@ struct RetrieveItem {
     sop_class_uid: String,
 }
 
-pub fn run_zip_worker(
+pub fn run_scope_fetch(
     backend: Arc<dyn DicomBackend>,
-    scope: ZipWorkerScope,
+    scope: ScopeSpec,
     temp_guard: Arc<TempDirGuard>,
     cancel: Arc<AtomicBool>,
-    ui_tx: Sender<ZipMsg>,
+    ui_tx: Sender<ScopeFetchMsg>,
     ctx: egui::Context,
 ) {
     let (ret_tx, ret_rx) = std::sync::mpsc::channel::<RetrieveItem>();
@@ -85,14 +79,14 @@ pub fn run_zip_worker(
                     }
                     match retrieve_one(&backend, &item, &guard.path) {
                         Ok(path) => {
-                            let _ = tx.send(ZipMsg::Retrieved {
+                            let _ = tx.send(ScopeFetchMsg::Retrieved {
                                 sop_uid: item.sop_uid,
                                 path,
                             });
                         }
                         Err(e) => {
-                            log::warn!("create_zip retrieve {}: {e}", item.sop_uid);
-                            let _ = tx.send(ZipMsg::RetrieveError {
+                            log::warn!("scope fetch retrieve {}: {e}", item.sop_uid);
+                            let _ = tx.send(ScopeFetchMsg::RetrieveError {
                                 sop_uid: item.sop_uid,
                                 error: e,
                             });
@@ -106,13 +100,13 @@ pub fn run_zip_worker(
         for handle in handles {
             let _ = handle.join();
         }
-        let _ = r_tx.send(ZipMsg::RetrieveDone);
+        let _ = r_tx.send(ScopeFetchMsg::RetrieveDone);
         r_ctx.request_repaint();
     });
 
     // ── Query (on this thread) ────────────────────────────────────────────
     match scope {
-        ZipWorkerScope::Instances(items) => {
+        ScopeSpec::Instances(items) => {
             for (study_uid, series_uid, sop_uid, sop_class_uid) in items {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -125,7 +119,7 @@ pub fn run_zip_worker(
                 });
             }
         }
-        ZipWorkerScope::Series(targets) => {
+        ScopeSpec::Series(targets) => {
             for (study_uid, series_uid, modality) in targets {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -141,7 +135,7 @@ pub fn run_zip_worker(
                 );
             }
         }
-        ZipWorkerScope::Studies(study_uids) => {
+        ScopeSpec::Studies(study_uids) => {
             for study_uid in study_uids {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -156,7 +150,7 @@ pub fn run_zip_worker(
                                 description: s.series_description.clone(),
                             })
                             .collect();
-                        let _ = ui_tx.send(ZipMsg::SeriesFound {
+                        let _ = ui_tx.send(ScopeFetchMsg::SeriesFound {
                             study_uid: study_uid.clone(),
                             series: seeds,
                         });
@@ -178,7 +172,7 @@ pub fn run_zip_worker(
                     }
                     Err(e) => {
                         let _ =
-                            ui_tx.send(ZipMsg::QueryError(format!("Series for {study_uid}: {e}")));
+                            ui_tx.send(ScopeFetchMsg::QueryError(format!("Series for {study_uid}: {e}")));
                         ctx.request_repaint();
                     }
                 }
@@ -189,7 +183,7 @@ pub fn run_zip_worker(
     // Querying is finished; closing the queue lets the retrieval thread drain
     // and finish.
     drop(ret_tx);
-    let _ = ui_tx.send(ZipMsg::QueryDone);
+    let _ = ui_tx.send(ScopeFetchMsg::QueryDone);
     ctx.request_repaint();
     let _ = r_handle.join();
 }
@@ -199,7 +193,7 @@ fn query_instances(
     study_uid: &str,
     series_uid: &str,
     modality: &str,
-    ui_tx: &Sender<ZipMsg>,
+    ui_tx: &Sender<ScopeFetchMsg>,
     ret_tx: &Sender<RetrieveItem>,
     ctx: &egui::Context,
 ) {
@@ -213,7 +207,7 @@ fn query_instances(
                     instance_number: i.instance_number.clone(),
                 })
                 .collect();
-            let _ = ui_tx.send(ZipMsg::InstancesFound {
+            let _ = ui_tx.send(ScopeFetchMsg::InstancesFound {
                 study_uid: study_uid.to_owned(),
                 series_uid: series_uid.to_owned(),
                 instances: seeds,
@@ -229,7 +223,7 @@ fn query_instances(
             }
         }
         Err(e) => {
-            let _ = ui_tx.send(ZipMsg::QueryError(format!(
+            let _ = ui_tx.send(ScopeFetchMsg::QueryError(format!(
                 "Instances for series {series_uid}: {e}"
             )));
             ctx.request_repaint();
