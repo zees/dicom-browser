@@ -55,6 +55,10 @@ pub enum Action {
     Dummy,
     /// `U` — replace with a consistently remapped UID.
     NewUid,
+    /// Not a Table E.1-1 code: the date stage moved the value. Reports say
+    /// "shifted" rather than "dummy" because the two mean very different things
+    /// to someone reviewing what a job did.
+    Shifted,
 }
 
 impl Action {
@@ -84,6 +88,7 @@ impl Action {
             Self::Zero => "zero",
             Self::Dummy => "dummy",
             Self::NewUid => "new UID",
+            Self::Shifted => "shifted",
         }
     }
 }

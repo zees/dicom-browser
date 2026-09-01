@@ -17,20 +17,25 @@
 //! implements today are marked; the rest arrive with later phases and slot in
 //! at the numbered positions.
 //!
-//! 1. Snapshot the original identity                    *(phase 2)*
-//! 2. Private attributes                                *(phase 2)*
+//! 1. **Snapshot** the original identity
+//! 2. **Private attributes** — remove, or keep the Table E.3.10-1 safe blocks
 //! 3. **Profile actions** — walk depth-first, apply `X`/`Z`/`D`/`U`/`K`
-//! 4. UID sweep                                         *(phase 2)*
-//! 5. Dates                                             *(phase 2)*
-//! 6. Identity overrides                                *(phase 2)*
+//! 4. **UID sweep** — map every remaining `UI` value the exclusions allow
+//! 5. **Dates** — shift `DA`/`DT` by the job offset
+//! 6. **Identity overrides** — name, id, birth date, other ids
 //! 7. Custom rules                                      *(phase 3)*
 //! 8. **Provenance stamp**
 //! 9. **File meta**
 //! 10. **Report**
 
 pub mod config;
+pub mod dates;
+pub mod private;
 pub mod profile;
 pub mod report;
+pub mod uids;
+
+use std::sync::Arc;
 
 use dicom_core::value::DataSetSequence;
 use dicom_core::value::Value as DicomValue;
@@ -41,10 +46,20 @@ use dicom_object::{DefaultDicomObject, FileMetaTable};
 pub use config::{
     BirthDateMode, DateMode, DeidConfig, Preset, PrivateMode, ReplaceMode, UidMode,
 };
+pub use dates::DatePolicy;
+pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
 pub use report::{DeidChange, DeidReport};
+pub use uids::UidMapper;
 
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
+const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
+const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
+const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
+const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
+const TAG_OTHER_PATIENT_IDS: Tag = Tag(0x0010, 0x1000);
+const TAG_OTHER_PATIENT_IDS_SEQ: Tag = Tag(0x0010, 0x1002);
 const TAG_PATIENT_IDENTITY_REMOVED: Tag = Tag(0x0012, 0x0062);
 const TAG_DEIDENTIFICATION_METHOD: Tag = Tag(0x0012, 0x0063);
 const TAG_DEIDENTIFICATION_METHOD_CODE_SEQ: Tag = Tag(0x0012, 0x0064);
@@ -66,9 +81,13 @@ const MAX_SEQUENCE_DEPTH: u8 = 32;
 /// A job shares one implementation across every instance (and, once retrieval
 /// runs in parallel, across threads), which is what makes references survive:
 /// an RTSTRUCT's `ReferencedSOPInstanceUID` and the image it points at map to
-/// the same new value. The consistent mapper arrives with phase 2; until then
-/// the engine runs with [`RetainUids`], which is also what `UidMode::Retain`
-/// uses.
+/// the same new value. [`UidMapper`] is the consistent implementation;
+/// [`RetainUids`] is the identity one used for `UidMode::Retain`.
+///
+/// An implementation **must be idempotent**: a value it has already issued maps
+/// to itself. An attribute the profile table marks `U` passes through both the
+/// profile stage and the UID sweep, while one the table does not list passes
+/// only through the sweep, and the two must agree.
 pub trait UidSource: Send + Sync {
     fn map_uid(&self, original: &str) -> String;
 }
@@ -107,21 +126,63 @@ const CODE_RETAIN_INST_ID: (&str, &str) = ("113112", "Retain Institution Identit
 // Engine
 // ---------------------------------------------------------------------------
 
+/// What the object said before anything was changed (pipeline step 1).
+///
+/// The identity stage needs it because the profile has already zeroed these
+/// attributes by the time it runs: *keeping* a birth date means putting the
+/// original back, not leaving it alone.
+#[derive(Debug, Clone, Default)]
+struct Snapshot {
+    sop_uid: String,
+    birth_date: String,
+}
+
+impl Snapshot {
+    fn of(obj: &DefaultDicomObject) -> Self {
+        Self {
+            sop_uid: string_at(obj, TAG_SOP_INSTANCE_UID),
+            birth_date: string_at(obj, TAG_PATIENT_BIRTH_DATE),
+        }
+    }
+}
+
 pub struct Deidentifier {
     config: DeidConfig,
     options: ProfileOptions,
+    dates: DatePolicy,
     table: &'static ProfileTable,
-    uids: std::sync::Arc<dyn UidSource>,
+    safe_private: &'static SafePrivateList,
+    uids: Arc<dyn UidSource>,
+    /// False when `UidMode::Retain` is in effect, so the UID sweep is skipped
+    /// rather than run as an identity mapping over every element.
+    remap_uids: bool,
 }
 
 impl Deidentifier {
-    pub fn new(config: DeidConfig, uids: std::sync::Arc<dyn UidSource>) -> Self {
-        let options = config.profile_options();
+    /// `dates` is the *resolved* policy. `DateMode::ShiftToAnchor` needs the
+    /// scope's earliest study date and `ShiftRandom` needs the patient id, and
+    /// neither is knowable from one object, so the caller resolves them once
+    /// per job with [`DatePolicy::resolve`].
+    pub fn new(config: DeidConfig, uids: Arc<dyn UidSource>, dates: DatePolicy) -> Self {
+        let remap_uids = !matches!(config.uids, UidMode::Retain);
+        let mut options = config.profile_options();
+
+        // The *resolved* policy is the single source of truth for the two date
+        // columns. Taking them from `config.dates` instead would open a hole:
+        // a `ShiftToAnchor` that failed to resolve degrades to `Profile`, and
+        // if the table still thought Modified Dates were on it would keep every
+        // date for a stage that is no longer going to shift them.
+        options.retain_longitudinal_full_dates = matches!(dates, DatePolicy::Keep);
+        options.retain_longitudinal_modified_dates = matches!(dates, DatePolicy::Shift(_));
+
         Self {
             config,
             options,
+            dates,
             table: ProfileTable::shipped(),
+            safe_private: SafePrivateList::shipped(),
             uids,
+            remap_uids,
         }
     }
 
@@ -131,13 +192,31 @@ impl Deidentifier {
 
     /// De-identify `obj` in place, returning what changed.
     pub fn apply(&self, obj: &mut DefaultDicomObject) -> DeidReport {
+        // Step 1 — snapshot, before anything is touched.
+        let snapshot = Snapshot::of(obj);
         let mut report = DeidReport {
-            original_sop_uid: string_at(obj, TAG_SOP_INSTANCE_UID),
+            original_sop_uid: snapshot.sop_uid.clone(),
             ..Default::default()
         };
 
+        // Step 2 — private attributes.
+        self.remove_private(obj, 0, &mut report);
+
         // Step 3 — profile actions.
         self.apply_profile(obj, 0, &mut report);
+
+        // Step 4 — UID sweep: anything with VR `UI` the table did not list.
+        if self.remap_uids {
+            self.sweep_uids(obj, 0, &mut report);
+        }
+
+        // Step 5 — dates.
+        if let DatePolicy::Shift(days) = self.dates {
+            self.shift_dates(obj, days, 0, &mut report);
+        }
+
+        // Step 6 — identity overrides, which always win over the profile.
+        self.apply_identity(obj, &snapshot, &mut report);
 
         // Step 8 — provenance.
         self.stamp_provenance(obj);
@@ -147,6 +226,59 @@ impl Deidentifier {
         update_file_meta(obj.meta_mut(), &report.new_sop_uid);
 
         report
+    }
+
+    // ── Step 2 ────────────────────────────────────────────────────────────
+
+    /// Remove private attributes, recursively.
+    ///
+    /// The Private Creator values are read for the whole data set first: once a
+    /// creator is gone the elements of its block can no longer be attributed to
+    /// a vendor, and an unattributable private element can never be judged safe.
+    fn remove_private(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
+        if depth > MAX_SEQUENCE_DEPTH {
+            return;
+        }
+        let mode = self.config.private;
+
+        let mut creators = private::CreatorMap::new();
+        for element in ds.iter() {
+            let tag = element.header().tag;
+            if private::is_private_creator(tag)
+                && let Ok(value) = element.value().to_str()
+            {
+                creators.insert(
+                    (tag.group(), (tag.element() & 0x00FF) as u8),
+                    value.trim().to_owned(),
+                );
+            }
+        }
+
+        let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
+        for tag in tags {
+            if private::is_private_group(tag.group())
+                && !private::keep_private(tag, mode, &creators, self.safe_private)
+            {
+                let before_len = ds.get(tag).map(|e| value_len(e.value())).unwrap_or(0);
+                ds.remove_element(tag);
+                report.record(tag, depth, Action::Remove, before_len, 0);
+                continue;
+            }
+            // Only descend into what survives — an odd-group sequence that was
+            // just removed took its contents with it.
+            let is_sequence = ds
+                .get(tag)
+                .is_some_and(|e| matches!(e.value(), DicomValue::Sequence(_)));
+            if is_sequence {
+                ds.update_value(tag, |value| {
+                    if let Some(items) = value.items_mut() {
+                        for item in items.iter_mut() {
+                            self.remove_private(item, depth + 1, report);
+                        }
+                    }
+                });
+            }
+        }
     }
 
     // ── Step 3 ────────────────────────────────────────────────────────────
@@ -184,7 +316,8 @@ impl Deidentifier {
             let before_len = value_len(element.value());
 
             match action {
-                Action::Keep => continue,
+                // `Shifted` is a report-only action; the table never yields it.
+                Action::Keep | Action::Shifted => continue,
                 Action::Remove => {
                     ds.remove_element(tag);
                     report.record(tag, depth, action, before_len, 0);
@@ -266,6 +399,212 @@ impl Deidentifier {
             // value is the closest honest answer and is reported as `Z`.
             _ => zero_value(vr),
         }
+    }
+
+    // ── Step 4 ────────────────────────────────────────────────────────────
+
+    /// Map every remaining `UI` value the exclusions allow.
+    ///
+    /// The profile table only names the UID attributes the standard knew about
+    /// when it was written. This catches the rest: newer standard attributes
+    /// when the table lags, and any UID attribute the table simply does not
+    /// list. Private UIDs are already gone by now (step 2). Re-mapping a value
+    /// step 3 already mapped is harmless — the map is idempotent.
+    fn sweep_uids(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
+        if depth > MAX_SEQUENCE_DEPTH {
+            return;
+        }
+        let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
+        for tag in tags {
+            let Some(element) = ds.get(tag) else { continue };
+
+            if matches!(element.value(), DicomValue::Sequence(_)) {
+                ds.update_value(tag, |value| {
+                    if let Some(items) = value.items_mut() {
+                        for item in items.iter_mut() {
+                            self.sweep_uids(item, depth + 1, report);
+                        }
+                    }
+                });
+                continue;
+            }
+            if element.header().vr() != VR::UI {
+                continue;
+            }
+            let Ok(current) = element.value().to_str() else {
+                continue;
+            };
+            let current = current.trim().to_owned();
+            if !uids::is_mappable(tag, &current) {
+                continue;
+            }
+            let mapped = self.uids.map_uid(&current);
+            if mapped == current {
+                continue;
+            }
+            let before_len = value_len(element.value());
+            ds.put(DataElement::new(
+                tag,
+                VR::UI,
+                DicomValue::from(PrimitiveValue::from(mapped.clone())),
+            ));
+            report.record(tag, depth, Action::NewUid, before_len, mapped.len());
+        }
+    }
+
+    // ── Step 5 ────────────────────────────────────────────────────────────
+
+    /// Shift every `DA` and `DT` value that survived the profile.
+    ///
+    /// `TM` is left alone: a time of day carries no longitudinal information by
+    /// itself, and moving it would break acquisition ordering within a series
+    /// for no privacy gain.
+    fn shift_dates(
+        &self,
+        ds: &mut InMemDicomObject,
+        days: i64,
+        depth: u8,
+        report: &mut DeidReport,
+    ) {
+        if depth > MAX_SEQUENCE_DEPTH {
+            return;
+        }
+        let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
+        for tag in tags {
+            let Some(element) = ds.get(tag) else { continue };
+            let vr = element.header().vr();
+
+            if matches!(element.value(), DicomValue::Sequence(_)) {
+                ds.update_value(tag, |value| {
+                    if let Some(items) = value.items_mut() {
+                        for item in items.iter_mut() {
+                            self.shift_dates(item, days, depth + 1, report);
+                        }
+                    }
+                });
+                continue;
+            }
+            if !matches!(vr, VR::DA | VR::DT) {
+                continue;
+            }
+            let Ok(current) = element.value().to_str() else {
+                continue;
+            };
+            let current = current.trim().to_owned();
+            // `shift_value` returns `None` when nothing in the value parsed, so
+            // an unreadable date is left exactly as it is rather than rewritten.
+            let Some(shifted) = dates::shift_value(&current, days, vr == VR::DT) else {
+                continue;
+            };
+            let before_len = value_len(element.value());
+            let after_len = shifted.len();
+            ds.put(DataElement::new(
+                tag,
+                vr,
+                DicomValue::from(PrimitiveValue::from(shifted)),
+            ));
+            report.record(tag, depth, Action::Shifted, before_len, after_len);
+        }
+    }
+
+    // ── Step 6 ────────────────────────────────────────────────────────────
+
+    /// The replacement identity. Runs after the profile so it always wins.
+    fn apply_identity(
+        &self,
+        obj: &mut DefaultDicomObject,
+        snapshot: &Snapshot,
+        report: &mut DeidReport,
+    ) {
+        self.replace_identity_value(obj, TAG_PATIENT_NAME, VR::PN, &self.config.patient_name, report);
+        self.replace_identity_value(obj, TAG_PATIENT_ID, VR::LO, &self.config.patient_id, report);
+
+        // The birth date participates in the job's shift like every other date,
+        // so an age computed from it stays correct; the mode controls only how
+        // much precision survives.
+        let effective_birth = match self.dates {
+            DatePolicy::Shift(days) => dates::shift_da(&snapshot.birth_date, days)
+                .unwrap_or_else(|| snapshot.birth_date.clone()),
+            _ => snapshot.birth_date.clone(),
+        };
+        let birth = match self.config.birth_date {
+            BirthDateMode::Remove => String::new(),
+            BirthDateMode::Keep => effective_birth,
+            BirthDateMode::YearOnly => dates::year_only(&effective_birth).unwrap_or_default(),
+        };
+        if !snapshot.birth_date.is_empty() || !birth.is_empty() {
+            let before_len = obj
+                .element_opt(TAG_PATIENT_BIRTH_DATE)
+                .ok()
+                .flatten()
+                .map(|e| value_len(e.value()))
+                .unwrap_or(0);
+            let action = if birth.is_empty() {
+                Action::Zero
+            } else {
+                Action::Dummy
+            };
+            let after_len = birth.len();
+            obj.put(DataElement::new(
+                TAG_PATIENT_BIRTH_DATE,
+                VR::DA,
+                PrimitiveValue::from(birth),
+            ));
+            report.record(TAG_PATIENT_BIRTH_DATE, 0, action, before_len, after_len);
+        }
+
+        if self.config.other_ids {
+            // The Basic Profile already zeroes these, so this is belt and
+            // braces — but the checkbox promises the IDs are replaced, and that
+            // promise should not quietly depend on the table continuing to say
+            // `Z`. Nothing here can restore a value, only clear one.
+            for (tag, vr) in [
+                (TAG_ACCESSION_NUMBER, VR::SH),
+                (TAG_STUDY_ID, VR::SH),
+                (TAG_OTHER_PATIENT_IDS, VR::LO),
+            ] {
+                if let Some(element) = obj.element_opt(tag).ok().flatten() {
+                    let before_len = value_len(element.value());
+                    if before_len == 0 {
+                        continue;
+                    }
+                    obj.put(DataElement::new(tag, vr, PrimitiveValue::Empty));
+                    report.record(tag, 0, Action::Zero, before_len, 0);
+                }
+            }
+            if obj
+                .element_opt(TAG_OTHER_PATIENT_IDS_SEQ)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                obj.remove_element(TAG_OTHER_PATIENT_IDS_SEQ);
+                report.record(TAG_OTHER_PATIENT_IDS_SEQ, 0, Action::Remove, 0, 0);
+            }
+        }
+    }
+
+    fn replace_identity_value(
+        &self,
+        obj: &mut DefaultDicomObject,
+        tag: Tag,
+        vr: VR,
+        mode: &ReplaceMode,
+        report: &mut DeidReport,
+    ) {
+        let before_len = obj
+            .element_opt(tag)
+            .ok()
+            .flatten()
+            .map(|e| value_len(e.value()))
+            .unwrap_or(0);
+        let (value, action) = match mode {
+            ReplaceMode::Remove => (String::new(), Action::Zero),
+            ReplaceMode::Fixed(text) => (text.clone(), Action::Dummy),
+        };
+        let after_len = value.len();
+        obj.put(DataElement::new(tag, vr, PrimitiveValue::from(value)));
+        report.record(tag, 0, action, before_len, after_len);
     }
 
     // ── Step 8 ────────────────────────────────────────────────────────────
