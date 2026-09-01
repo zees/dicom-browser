@@ -1,0 +1,550 @@
+# Plan 33 — DICOM Anonymizer (PS3.15 Annex E de-identification)
+
+Status: **proposed**. New tool, opened from the tree context menu like *Create Zip
+file…* / *Delete*. Adds a de-identification engine in `dicomhelper/`, an
+`Anonymize` tab in `ui/`, a worker in `app/`, and a generated PS3.15 Table E.1-1
+action table. Also flips two "Not implemented" statements in the conformance
+statement (`doc/dcs/01_overview.md` §1.6, `doc/dcs/08_security.md` §8.4.4).
+
+See also: `plan-08-layering-assessment.md` (where code may live),
+`plan-32-harmonized-retrieval.md` (`retrieve_parallelism`, the fetch pool this
+reuses), `plan-22-dwz-workspace-archive.md` (the "no de-identification" note this
+plan makes obsolete for the new tool).
+
+---
+
+## 1. Goal and non-goals
+
+### 1.1 Goal
+
+One tool that turns any tree scope (Patient / Study / Series / Instance) into a
+de-identified copy, driven by [DICOM PS3.15 Annex E](https://dicom.nema.org/medical/dicom/current/output/chtml/part15/chapter_E.html),
+with the six explicit controls the request names:
+
+| # | Control | PS3.15 mapping |
+|---|---|---|
+| 1 | Re-define Patient Name and Patient ID | `D` action with a user-supplied dummy |
+| 2 | Remove/replace patient characteristics everywhere | inverse of *Retain Patient Characteristics Option* |
+| 3 | Consistently replace Study/Series/SOP Instance UIDs | `U` action + a job-wide UID map |
+| 4 | Change dates, optionally retaining relative dates | *Retain Longitudinal Temporal Information — Modified Dates Option* |
+| 5 | Remove private attributes | inverse of *Retain Safe Private Option* |
+| 6 | Adapt other basic attributes | the Basic Application Level Confidentiality Profile (`X`/`Z`/`D`) |
+
+plus a custom rule language for add/modify/delete with sequence descent (§6),
+which runs **after** the profile so the user can always override it.
+
+### 1.2 Non-goals (must be stated in UI, docs and conformance statement)
+
+- **Pixel data is not cleaned.** *Clean Pixel Data*, *Clean Recognizable Visual
+  Features* and *Clean Graphics* are out of scope. Burned-in annotations survive.
+  The tab warns when the scope contains `BurnedInAnnotation = YES` or a modality
+  that commonly carries burned-in text (US, SC, XA, OT, DOC).
+- **Clean Structured Content** is out of scope: SR content items and encapsulated
+  documents are treated as ordinary attributes (removed/kept per the table), not
+  parsed for free-text PHI.
+- **Not a certified de-identifier.** The output must be reviewed before release.
+  The tool reduces work, it does not discharge responsibility.
+- Nothing is ever written back into the source archive.
+
+---
+
+## 2. Where the code lives
+
+`tools/check-layering.sh` forbids `dicom_object::open_file` in `src/ui`, and
+`model/` today has no DICOM dependency at all. The engine parses and rewrites
+datasets, so it belongs in `dicomhelper/` — "DICOM file/diff/SOP-class
+utilities" — next to `private_attributes.rs`, which it reuses.
+
+| New file | Layer | Contents |
+|---|---|---|
+| `src/dicomhelper/deident/mod.rs` | dicomhelper | `Deidentifier` — the per-job engine and its `apply()` entry point |
+| `src/dicomhelper/deident/config.rs` | dicomhelper | `DeidConfig` + presets, serde-serializable |
+| `src/dicomhelper/deident/profile.rs` | dicomhelper | PS3.15 Table E.1-1 loader/matcher (`Action`, `TagPattern`) |
+| `src/dicomhelper/deident/part15_e1.csv` | data | generated table, `include_str!`-ed |
+| `src/dicomhelper/deident/uids.rs` | dicomhelper | job-wide `UidMapper` |
+| `src/dicomhelper/deident/dates.rs` | dicomhelper | date/time policy |
+| `src/dicomhelper/deident/private.rs` | dicomhelper | private-block removal, safe-private list |
+| `src/dicomhelper/deident/rules.rs` | dicomhelper | the `(gggg,eeee)->(gggg,eeee):n` rule language |
+| `src/dicomhelper/deident/report.rs` | dicomhelper | per-instance `DeidReport` (what changed) |
+| `src/app/anonymize_worker.rs` | app | drives fetch → anonymize → write, sends `AnonMsg` |
+| `src/ui/anonymize_tab.rs` | ui | the tab: settings, scope tree, progress, report |
+| `src/app/tree_actions/anonymize_actions.rs` | app | opens the tab from the tree action |
+| `tools/extract_deident_table.py` | tools | generator for `part15_e1.csv` (sibling of `extract_sop_class_map.py`) |
+
+Touched: [`ui/tree_view.rs`](../ui/tree_view.rs) (menu entries +
+`TreeAction::Anonymize`), [`app/tree_actions/mod.rs`](../app/tree_actions/mod.rs)
+(dispatch), [`app/types.rs`](../app/types.rs) (`TabContent::Anonymize`),
+[`app/tabs/tab_content_view.rs`](../app/tabs/tab_content_view.rs) (render),
+[`backend/zip_writer.rs`](../backend/zip_writer.rs) (drop the stale `DeidMode`
+seam), `doc/*`.
+
+**Why the table is embedded, not loaded from disk.** `private_attributes.csv`
+and `sop_class_map.json` are read from the working directory and silently
+degrade when missing. An anonymizer that silently degrades is a safety hazard,
+so `part15_e1.csv` is `include_str!`-ed at compile time and validated by a test.
+
+---
+
+## 3. The profile table
+
+### 3.1 Generator
+
+`tools/extract_deident_table.py` fetches `part15/chapter_E.html` and emits a CSV
+with one row per Table E.1-1 entry:
+
+```
+tag;keyword;basic;rtn_dev_id;rtn_inst_id;rtn_pat_chars;rtn_long_full;rtn_long_modif;rtn_uids;clean_desc
+(0010,0010);PatientName;Z;;;;;;;
+(0020,000D);StudyInstanceUID;U;;;;;;K;
+(0008,0080);InstitutionName;X;;K;;;;;
+```
+
+An empty option cell means the option does not change the basic action. The
+generator is run by hand when the standard is revised; the CSV is checked in, and
+the tests pin the rows the engine depends on.
+
+### 3.2 Actions
+
+| Code | Meaning | Engine behaviour |
+|---|---|---|
+| `X` | remove | `remove_element` |
+| `Z` | zero length | replace value with empty, keep tag and VR |
+| `D` | dummy | replace with a generated non-empty value valid for the VR |
+| `U` | new UID | map through `UidMapper` (§4) |
+| `C` | clean | out of scope for the clean-* options; treated as `X` |
+| `K` | keep | leave untouched |
+
+Table E.1-1 also carries compound entries (`X/Z`, `X/D`, `X/Z/D`, `Z/D`,
+`X/Z/U*`) meaning "the more strict of the alternatives that keeps the object
+valid". The IOD type of an attribute is not available from `dicom-rs`'s
+dictionary, so the engine resolves them deterministically to the **least
+destructive alternative that still de-identifies**, which is what keeps Type 1
+attributes present:
+
+```
+Z/D → D    X/Z → Z    X/D → D    X/Z/D → D    X/Z/U* → U
+```
+
+Documented in the module header and covered by a test, so the choice is visible
+rather than incidental.
+
+### 3.3 Repeating groups
+
+Table E.1-1 contains masked entries — `(60xx,4000)` Overlay Comments,
+`(50xx,xxxx)` Curve Data. The loader parses those into
+
+```rust
+struct TagPattern { group: u16, group_mask: u16, element: u16, element_mask: u16 }
+```
+
+and the matcher tries exact tags first, masked patterns second. A plain tag is
+just a pattern with `0xFFFF` masks, so lookup stays one code path.
+
+---
+
+## 4. Consistent UID replacement
+
+The hard requirement is that references survive: an RTSTRUCT's
+`ReferencedSOPInstanceUID`, a REG's `FrameOfReferenceUID`, a KOS's evidence
+sequence must all land on the same new UIDs as the objects they point at.
+
+**`UidMapper`** is one `Arc<Mutex<HashMap<String, String>>>` shared by every
+instance in a job (`Arc` because the worker anonymizes in parallel, sized by
+`retrieve_parallelism()` as in plan-32 §4).
+
+**Which values are mapped.** Every element with VR `UI`, at any sequence depth,
+except:
+
+1. values under the DICOM-defined root `1.2.840.10008.` (SOP Class UIDs,
+   transfer syntaxes, coding schemes, well-known instances) — never mapped, and
+2. an explicit deny list: `(0008,0016)` SOP Class UID, `(0002,0002)`,
+   `(0002,0010)`, `(0002,0012)`, `(0004,1510)`.
+
+Rule 1 alone is nearly sufficient; rule 2 protects private SOP class UIDs, which
+do not sit under the DICOM root.
+
+**How a new UID is derived.** Deterministically from a job seed:
+
+```
+new = "2.25." + u128_from(sha256(seed || "\0" || original))
+```
+
+`2.25.` is the UUID-derived root of PS3.5 §B.2, which needs no registration;
+`sha2` is already a dependency. Deterministic derivation buys two things a random
+generator cannot: anonymizing a follow-up study months later with the same seed
+yields the same UIDs (so the two link up), and a job is reproducible. The seed
+defaults to a fresh random value per job and can be typed in or saved with a
+profile.
+
+Collision handling: the map is checked before insert; a collision (never observed
+in practice at 128 bits) re-derives with a counter suffix.
+
+**`UidMode::Retain`** short-circuits the mapper to identity, for the PS3.15
+*Retain UIDs Option*.
+
+**Optional mapping export.** "Save UID map…" writes `original,new` CSV. This is
+re-identification material: the button carries a warning and is off the main
+path.
+
+---
+
+## 5. Dates
+
+`DateMode` in the config:
+
+| Mode | Behaviour | PS3.15 |
+|---|---|---|
+| `Remove` | dates/times follow the table (`Z`/`X`) | Basic profile |
+| `ShiftFixed { days }` | every `DA`/`DT` value shifted by the same offset; `TM` untouched | *Retain Longitudinal Temporal Information — Modified Dates* |
+| `ShiftToAnchor { anchor }` | offset chosen so the **earliest StudyDate in the scope** lands on `anchor` | same option, friendlier input |
+| `ShiftPerPatient { max_days }` | one offset per patient, derived from `sha256(seed ‖ patient_id)`, so every study of a patient shifts together but different patients do not | same option |
+| `Keep` | dates untouched | *Retain Longitudinal Temporal Information — Full Dates* |
+
+Any shift mode retains relative timing exactly, which is the "retain relative
+dates" requirement. `chrono` (already a dependency) does the arithmetic; values
+that do not parse are logged at `warn!` and left as-is rather than corrupting the
+object — the lenient-parse convention from CLAUDE.md.
+
+`ShiftToAnchor` needs the scope's earliest study date, which the tab already has
+from the hierarchy query, so it is resolved to a concrete `days` offset before
+the worker starts and is a `ShiftFixed` from then on.
+
+**Patient birth date** is handled separately from the general policy, because it
+is the one date whose precision matters most: `Remove` (default, Basic profile
+`Z`), `YearOnly` (`YYYY0101`), or `Keep`. `PatientAge` (0010,1010) follows the
+*patient characteristics* switch, not this one.
+
+---
+
+## 6. The rule language
+
+The syntax carried over from the user's existing tool:
+
+```
+(gggg,eeee)->(gggg,eee1):n
+```
+
+### 6.1 Grammar
+
+```
+rule    := delete | assign
+delete  := "-" path
+assign  := path "=" value
+path    := step ( "->" step )*
+step    := "(" hex4 "," hex4 ")" [ ":" index ]
+index   := digits | "*"
+value   := text                      # "\" separates VM components, as in DICOM
+```
+
+- `->` descends into the sequence named by the step on its left.
+- `:n` is the **1-based item index** of that descent; `:*` or an omitted index
+  means *every item*, matching the existing tool's "adding/modifying/deleting the
+  attribute in all sequence items".
+- **Trailing-index compatibility:** the request writes the index at the end of
+  the whole path — `(gggg,eeee)->(gggg,eee1):n`. When an index appears on the
+  final step and that step does not name a sequence, it is read as the item index
+  of the *preceding* descent, i.e. `(gggg,eeee):n->(gggg,eee1)`. Both spellings
+  parse to the same rule, so existing rule files keep working.
+  *(This is the one interpretation to confirm before implementation — see §12.)*
+- `path =` with an empty value sets a zero-length value (`Z`), which is distinct
+  from `-path` (remove the attribute, `X`).
+
+### 6.2 Values
+
+VR comes from the standard dictionary
+([`dicom_attribute_lookup.rs`](../dicom_attribute_lookup.rs)), so the user writes
+text and the engine encodes it. A small, closed macro set:
+
+| Macro | Expands to |
+|---|---|
+| `${uid}` | a UID from the job's `UidMapper`, keyed by the attribute's current value (so the same source value maps identically everywhere) |
+| `${today}` | job start date, `YYYYMMDD` |
+| `${patient_id}` / `${patient_name}` | the replacement identity from §7 |
+| `${keep}` | leave the current value (useful to create the attribute only when absent) |
+
+### 6.3 Creation semantics
+
+- A leaf that does not exist is **created** by an assign rule.
+- A missing intermediate sequence is created with one item only when the path is
+  unambiguous (`:1` or no index); `:*` on a missing sequence is a no-op and is
+  reported.
+- Rules run last, after every profile action, so a rule always wins.
+
+### 6.4 Editing
+
+A multi-line text box in the tab, one rule per line, `#` comments. Parsing is
+live: bad lines are marked with their line number and the run button is disabled
+while any line fails to parse. Rules are stored with the profile.
+
+---
+
+## 7. Configuration surface
+
+```rust
+pub struct DeidConfig {
+    pub preset: Preset,                       // Basic | Research | Pseudonymize | Custom
+    // 1 — identity
+    pub patient_name: ReplaceMode,            // Remove | Fixed(String) | PerPatient { prefix }
+    pub patient_id:   ReplaceMode,
+    pub other_ids: bool,                      // AccessionNumber, StudyID, OtherPatientIDs…
+    // 2 — characteristics
+    pub retain_patient_characteristics: bool, // sex, age, weight, size, ethnicity, …
+    pub birth_date: BirthDateMode,            // Remove | YearOnly | Keep
+    // 3 — UIDs
+    pub uids: UidMode,                        // Remap { seed: Option<String> } | Retain
+    // 4 — dates
+    pub dates: DateMode,
+    // 5 — private
+    pub private: PrivateMode,                 // RemoveAll | RetainSafe | Retain
+    // 6 — the rest
+    pub retain_device_identity: bool,
+    pub retain_institution_identity: bool,
+    pub clean_descriptors: bool,
+    // custom
+    pub rules: Vec<String>,
+}
+```
+
+`PerPatient { prefix }` numbers patients within a job (`ANON001`, `ANON002`, …)
+keyed by the original `(PatientID, PatientName)` pair, so a multi-patient scope
+stays separable without carrying the original identity.
+
+**Presets** (the "quick settings" of the request):
+
+| Preset | Effect |
+|---|---|
+| **Full de-identification** | Basic Profile, everything on: identity replaced, characteristics removed, UIDs remapped, dates removed, private removed |
+| **Research** | Basic + Retain Longitudinal (Modified Dates, shift per patient) + Retain Patient Characteristics + Retain Device Identity |
+| **Pseudonymize only** | new Patient Name/ID + UID remap, everything else kept. Labelled *not a PS3.15 profile* in the UI |
+| **Custom** | whatever the user set; selecting a preset then editing switches to Custom |
+
+Named profiles persist to `config_dir()/deident_profiles.json`, following the
+`ExtractPresets` pattern in [`model/extract_data.rs`](../model/extract_data.rs).
+
+---
+
+## 8. Per-object pipeline
+
+Order matters; this is the contract the tests pin.
+
+1. **Snapshot** the original SOP Instance UID, patient identity and study date.
+2. **Private attributes** — remove every odd-group element (excluding groups
+   `0001`, `0003`, `0005`, `0007`, `FFFF`) recursively, including the Private
+   Creator elements of removed blocks. `RetainSafe` keeps blocks on the Table
+   E.3-1 safe list, matched by creator + block offset via the existing block
+   logic in [`private_attributes.rs`](../dicomhelper/private_attributes.rs).
+3. **Profile actions** — walk the dataset depth-first; for each element look up
+   the action for the active option columns and apply `X`/`Z`/`D`/`U`/`K`.
+   Sequences are descended into before the parent's own action is considered.
+4. **UID sweep** — map every remaining VR-`UI` value not excluded by §4. This
+   catches UID attributes the table does not list (private ones are already gone,
+   but also newer standard attributes when the CSV lags the standard).
+5. **Dates** — apply `DateMode` to the `DA`/`DT` values that survived step 3.
+6. **Identity overrides** — Patient Name / Patient ID / other IDs / birth date.
+7. **Custom rules** — §6, in file order.
+8. **Provenance stamp** — `(0012,0062) PatientIdentityRemoved = YES`,
+   `(0012,0063) DeidentificationMethod` = a human-readable summary of the active
+   settings, and `(0012,0064) DeidentificationMethodCodeSequence` with the codes
+   of what was actually applied (`113100` Basic Application Confidentiality
+   Profile, `113107` Retain Longitudinal Modified Dates, `113108` Retain Patient
+   Characteristics, `113109` Retain Device Identity, `113110` Retain UIDs,
+   `113111` Retain Safe Private) from scheme `DCM`. `(0400,0561)` Original
+   Attributes Sequence is **removed**, never written — it would carry the
+   original values straight back in.
+9. **File meta** — `media_storage_sop_instance_uid` set to the new SOP Instance
+   UID, `source_application_entity_title` cleared, private information
+   `(0002,0100)`/`(0002,0102)` dropped. `FileMetaTable` exposes public fields via
+   `meta_mut()`, so this is direct.
+10. **Report** — a `DeidReport` listing per-tag `(tag, action, before_len,
+    after_len)` for the tab and the exported run report. Values are **not**
+    recorded — the report must not become a PHI leak.
+
+Step 3 changes content, so a new SOP Instance UID is mandatory unless *Retain
+UIDs* is on; the UI marks Retain UIDs as advanced and explains that the copy then
+shares identity with the original.
+
+---
+
+## 9. The tab and the worker
+
+### 9.1 Shared scope fetching (small refactor first)
+
+[`app/create_zip_worker.rs`](../app/create_zip_worker.rs) already does exactly
+what the anonymizer needs — stream the hierarchy below a scope and pull every
+instance into a temp folder with a `retrieve_parallelism()`-sized pool — but its
+message type `ZipMsg` and the seeds live in
+[`ui/create_zip_tab.rs`](../ui/create_zip_tab.rs).
+
+**Phase 0** moves the egui-free types to `src/backend/scope_fetch.rs`
+(`ScopeFetchMsg`, `SeriesSeed`, `InstanceSeed`, `ScopeSpec`) — the same argument
+`backend/trans_move.rs` makes for itself — renames the worker to
+`app::scope_fetch_worker`, and points *Create Zip* at it with no behaviour
+change. The anonymizer is then the second consumer instead of the second copy.
+
+The tri-state checkbox tree in `create_zip_tab.rs` (nodes, `Tri`, `tri_checkbox`,
+`show_tree`) moves to `src/ui/scope_tree.rs` and serves both tabs.
+[`ui/delete_tab.rs`](../ui/delete_tab.rs) keeps its own tree — its nodes carry a
+`shared` flag and no availability state — and is called out as a follow-up rather
+than forced into the shared type.
+
+### 9.2 Tab layout
+
+```
+Anonymize — Patient X [ID] ▸ scope label
+[ Profile: (Full de-identification ▾) ] [Save as…] [Delete]      ⚠ warnings
+─ Settings ───────────────────────────────────────────────────────
+ Identity     Patient Name  (○ Remove ● Fixed [ANONYMOUS      ] ○ Per patient)
+              Patient ID    (○ Remove ● Fixed [ANON001        ] ○ Per patient)
+              ☑ Replace Accession Number / Study ID / other IDs
+ Patient      ☐ Retain patient characteristics (sex, age, size, weight, …)
+              Birth date (● Remove ○ Year only ○ Keep)
+ UIDs         ● Replace consistently   seed [__________] (blank = random)
+              ○ Retain UIDs  ⚠ the copy keeps the original identity
+ Dates        ○ Remove ● Shift by [ -3650 ] days ○ Shift to anchor [2000-01-01]
+              ○ Shift per patient (max ± [ 365 ] d) ○ Keep
+ Private      ● Remove all ○ Retain safe private ○ Retain all
+ Other        ☐ Retain device identity  ☐ Retain institution identity
+              ☑ Clean descriptors
+ Rules        [ multi-line editor, live parse errors ]
+─ Output ─────────────────────────────────────────────────────────
+ ● Folder […]   ○ Zip archive […]
+─ Scope ──────────────────────────────────────────────────────────
+ [tri-state tree, instances brighten as they are retrieved]
+[ Preview one instance… ]   [ 🕶 Anonymize ]   progress / report
+```
+
+The **Preview** button anonymizes the highlighted instance into the temp folder
+and opens the existing diff viewer with `DiffSource::Local` on both sides
+(original vs. anonymized) — the before/after review comes free from
+[`app/diff.rs`](../app/diff.rs) and [`ui/diff_viewer.rs`](../ui/diff_viewer.rs).
+This is what makes the settings trustworthy and should not be cut.
+
+### 9.3 Worker
+
+`app::anonymize_worker` mirrors `create_zip_worker`'s shape: a pool of
+`retrieve_parallelism()` threads consuming retrieved files, each running
+`Deidentifier::apply` and writing to the output folder as
+`PatientDir/StudyDir/SeriesDir/<new-sop-uid>.dcm` — directory names built from
+the **anonymized** values, since a folder tree named after the original patient
+would defeat the tool. Messages: `Progress { done, total }`, `InstanceDone {
+old_sop, new_sop, changed }`, `InstanceError`, `Done(report)`.
+
+For zip output the worker anonymizes into the temp folder and hands the files to
+`backend::zip_writer::run_zip` verbatim. The dormant `DeidMode` enum in
+[`zip_writer.rs`](../backend/zip_writer.rs) is deleted — the seam is filled by a
+pipeline stage, not by a per-file hook.
+
+### 9.4 Tree action
+
+`TreeAction::Anonymize { pi, si: Option, ri: Option, ii: Option }`, added to all
+four context menus next to *Create Zip file…*, dispatched in `tree_actions/mod.rs`
+to `handle_anonymize` in the new `tree_actions/anonymize_actions.rs` — which is
+[`zip_actions.rs`](../app/tree_actions/zip_actions.rs) with a different tab type.
+
+---
+
+## 10. Tests
+
+All machine-independent, on synthetic in-memory objects — no fixture paths, per
+the workflow rule in CLAUDE.md.
+
+| # | Test | Asserts |
+|---|---|---|
+| 1 | `table_parses` | row count in range, no unparsed action codes |
+| 2 | `table_anchors` | PatientName=Z, PatientID=Z, StudyInstanceUID=U, InstitutionName=X, PatientSex retained under *Retain Patient Characteristics* |
+| 3 | `compound_actions` | `X/Z`→Z, `Z/D`→D, `X/Z/U*`→U |
+| 4 | `masked_patterns` | `(6000,4000)` and `(6012,4000)` both match `(60xx,4000)` |
+| 5 | `nested_recursion` | an `X` attribute inside two levels of sequence is removed |
+| 6 | `uid_consistency` | the same source UID in two objects maps to the same new UID; a `ReferencedSOPInstanceUID` inside a sequence follows its target |
+| 7 | `uid_exclusions` | `1.2.840.10008.*` values and `(0008,0016)` untouched |
+| 8 | `uid_determinism` | same seed ⇒ same output; different seed ⇒ different |
+| 9 | `date_shift_keeps_deltas` | two studies 30 days apart stay 30 days apart; `TM` untouched; an unparsable date survives with a warning |
+| 10 | `birth_date_year_only` | `19740312` → `19740101` |
+| 11 | `private_removed` | odd-group elements and their creators gone, including nested; `RetainSafe` keeps a listed block |
+| 12 | `rule_parser` | every grammar form of §6.1, both index placements, `:*`, comments; each malformed form rejected with a line number |
+| 13 | `rule_precedence` | a rule setting `(0010,0010)` overrides the profile's `Z` |
+| 14 | `rule_creates_missing` | leaf creation, one-item sequence creation, `:*` on a missing sequence is a reported no-op |
+| 15 | `provenance_stamp` | `(0012,0062)=YES`, method code sequence matches the enabled options, `(0400,0561)` absent |
+| 16 | `meta_follows_sop_uid` | `media_storage_sop_instance_uid` equals the new `(0008,0018)`; source AET cleared |
+| 17 | `roundtrip` | write + re-read a de-identified object; nothing lost, no PHI tag survives from a PHI-rich fixture built in code |
+| 18 | `report_has_no_values` | the report struct carries tags and lengths only |
+
+`cargo build`, `cargo clippy --all-targets`, `cargo test`, then the manual GUI
+checklist (§13).
+
+---
+
+## 11. Phasing
+
+| Phase | Deliverable | Reviewable on its own |
+|---|---|---|
+| 0 | `backend/scope_fetch.rs` + `app/scope_fetch_worker.rs` + `ui/scope_tree.rs`; *Create Zip* migrated, behaviour unchanged | yes — pure refactor |
+| 1 | Generator + `part15_e1.csv` + `profile.rs` + engine core (steps 3, 8, 9 of §8) + tests 1–5, 15–18 | yes — headless |
+| 2 | `uids.rs`, `dates.rs`, `private.rs`, identity overrides + tests 6–11 | yes — headless |
+| 3 | `rules.rs` + tests 12–14 | yes — headless |
+| 4 | `TabContent::Anonymize`, tab, worker, tree action, folder + zip output | first GUI-visible phase |
+| 5 | Preview via the diff viewer, profile persistence, run-report export, warnings for burned-in / SR content | |
+| 6 | *Optional:* send the anonymized set to a connection (reuse the Trans-Move destination picker and `store_shard`); Table E.3-1 safe-private list; `C` clean-descriptors beyond plain removal | |
+
+Phases 1–3 are the engine and are fully testable without any UI, which is where
+the correctness risk sits.
+
+---
+
+## 12. Open questions
+
+1. **Trailing `:n`** — §6.1 assumes `(gggg,eeee)->(gggg,eee1):n` means item `n`
+   of the sequence `(gggg,eeee)`. Confirm against the existing tool; if it
+   instead means "item `n` of the *leaf* when the leaf is itself a sequence",
+   the parser changes by one branch.
+2. **Default when no index is given** — assumed *all items*, per the request's
+   wording. Confirmed?
+3. **Output destinations** — folder + zip in phase 4. Is "send to a connection"
+   wanted in the first release (moves phase 6 forward)?
+4. **Multi-patient scopes** — `PerPatient` numbering assumes patients should stay
+   separable. Confirm that is wanted rather than collapsing them into one
+   pseudonym.
+
+---
+
+## 13. Manual GUI checklist (phase 4+)
+
+1. Right-click a patient / study / series / instance → **Anonymize…** opens a tab
+   at each level; the scope tree fills in and instances brighten as they arrive.
+2. Preset *Full de-identification* → **Preview one instance…** → the diff viewer
+   shows Patient Name/ID replaced, UIDs changed, dates gone, private tags gone,
+   `(0012,0062)` present.
+3. Switch to *Research* → preview again: dates shifted by a constant, patient sex
+   and age retained, UIDs still changed.
+4. Set Dates → *Shift to anchor* with a date; preview two studies of one patient
+   and confirm the interval between their StudyDates is unchanged.
+5. Enter a rule `(0008,1030)=Anonymized Study` and one `-(0008,0080)`; preview
+   shows both applied over the profile.
+6. Enter a malformed rule; the run button disables and the offending line is
+   marked.
+7. Run to a **folder** on a full study: the folder tree carries no original
+   patient name, the file count matches the selection, and re-opening the output
+   folder as a filesystem connection shows the anonymized patient.
+8. Run to a **zip**: the archive opens and its contents match the folder run.
+9. Anonymize an RT set (CT + RTSTRUCT + RTPLAN + RTDOSE) in one job, open the
+   output as a filesystem connection, and open the MPR viewer with structures —
+   the references still resolve, which is the real proof of §4.
+10. Close the tab mid-run: the worker stops and the temp folder is removed.
+11. A scope containing an ultrasound or secondary-capture series shows the
+    burned-in-pixel-data warning.
+
+---
+
+## 14. Documentation to update
+
+- `doc/tools.md` — a new **Anonymizer** section (settings, rule syntax, limits).
+- `doc/context_menus.md` — the *Anonymize…* entry at all four levels.
+- `doc/index.md` — the "What You Can Do" list.
+- `doc/dcs/01_overview.md` §1.6 — replace "Not implemented" with the supported
+  profile and options, and the explicit list of unsupported clean-* options.
+- `doc/dcs/08_security.md` §8.4.4 — the same, in conformance-statement form.
+- `doc/menus.md` line 34 and the header of
+  [`app/workspace_export.rs`](../app/workspace_export.rs) keep their "workspaces
+  are not de-identified" statement — that stays true; add a pointer to the new
+  tool.
+- `CHANGELOG.md`.
