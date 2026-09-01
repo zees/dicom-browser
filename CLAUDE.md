@@ -59,6 +59,16 @@ the UI thread on network/disk.
 - **`ImageVolume`/`SegMask` layout** is `[nz, ny, nx]` with `spacing = (dz, dy, dx)`;
   SEG masks are resampled onto patient-axis-aligned grids (increasing index =
   increasing patient coordinate, regardless of source IOP).
+- **A volume's Z index is not a frame index.** When a series is missing instances,
+  `ImageVolume::build` lays the frames out on the lattice their `ImagePositionPatient`
+  values actually lie on (`model::slice_lattice`) and leaves the unclaimed slots
+  blank, so nothing gets pulled down into a missing slice's place. `slice_source`
+  then maps Z → `SliceOrigin`, and every per-slice side array (`slice_sop_uids`, …)
+  must be re-indexed through it. It is `None` — identity — for a complete stack.
+  Only `SliceOrigin::Instance` names a real instance: with the *Image → Missing
+  slices* setting on, a one-slice gap holds a neighbour's pixels
+  (`ImageVolume::fill_single_slice_gaps`) but is still `Copied`, never `Instance` —
+  nothing may attribute a copied slice to the instance it was copied from.
 - **`Structure3D.geometry`** is either `Contours` (RTSTRUCT) or `VoxelMask` (SEG);
   downstream code must handle both — they reconstruct into the same mesh type.
 - Workers signal completion carefully: streamed-frame paths need

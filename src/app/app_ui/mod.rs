@@ -195,6 +195,7 @@ impl eframe::App for DicomBrowserApp {
             s.orientation_marker = self.settings_dialog.applied_orientation_marker();
             s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
             s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
+            s.fill_single_slice_gaps = self.settings_dialog.applied_fill_single_slice_gaps();
             s.contour_display = self.settings_dialog.applied_contour_display();
             s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
             (s.contour_capture, s.contour_capture_mm) =

@@ -1,0 +1,335 @@
+//! Placing a sorted slice stack onto the spatial lattice it actually lies on.
+//!
+//! An [`ImageVolume`](super::ImageVolume) is a uniform grid: slice `z` sits at
+//! `origin + z * dz` along the slice normal. Dropping the frames that happen to
+//! be present onto consecutive `z` indices is only correct while the series is
+//! complete. When instances are missing — a retrieval that lost objects, a
+//! sparsely archived study, a series someone pruned — the stack *closes up*
+//! over the hole: every slice above the gap is reconstructed at the wrong
+//! patient coordinate, so the coronal/sagittal views are squashed and every
+//! structure, dose and registration overlay lands on the wrong anatomy.
+//!
+//! [`plan_slice_lattice`] recovers the grid instead. It reads the frames'
+//! `ImagePositionPatient` projections onto the slice normal, infers the step
+//! the present slices share, and reports which lattice slot each frame owns —
+//! leaving the slots nobody claims empty, so the images that *are* there keep
+//! their true position.
+//!
+//! Deliberately conservative: every rejection path falls back to plain
+//! consecutive stacking, which is what the builder did before. A wrong lattice
+//! would misplace a series that is perfectly fine today, which is far worse
+//! than declining to repair one that is not.
+
+use super::raw_frame::RawFrame;
+
+// ── Thresholds ───────────────────────────────────────────────────────────────
+
+/// Below this, consecutive deltas say nothing about the underlying step.
+const MIN_FRAMES: usize = 3;
+/// Two positions closer together than this are the same plane, not a step.
+const MIN_STEP_MM: f32 = 1e-3;
+/// How far a gap may sit from an exact multiple of the inferred step, as a
+/// fraction of that step. At 0.5 the nearest multiple is ambiguous; well below
+/// it keeps genuinely irregular spacing out.
+const LATTICE_TOL: f32 = 0.2;
+/// Blank slices cost exactly as much memory as real ones, so a stack is only
+/// expanded while the filler stays under this budget. Beyond it the "gap" is
+/// almost certainly two unrelated acquisitions sharing a SeriesInstanceUID
+/// rather than a handful of lost instances.
+const MAX_GAP_BYTES: usize = 256 * 1024 * 1024;
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+/// The uniform grid a sorted slice stack lies on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceLattice {
+    /// Distance between neighbouring lattice slots in mm, measured from the
+    /// frame positions themselves rather than taken from `SliceThickness` /
+    /// `SpacingBetweenSlices`.
+    pub spacing_mm: f32,
+    /// One entry per Z slot, in the order the volume stores them: the index of
+    /// the frame occupying it, or `None` where the series has no image.
+    pub slots: Vec<Option<usize>>,
+}
+
+impl SliceLattice {
+    /// Number of slots with no image behind them.
+    pub fn missing(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_none()).count()
+    }
+
+    /// Total number of Z slots, gaps included.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+// ── Planning ─────────────────────────────────────────────────────────────────
+
+/// Work out the lattice `frames` occupies, or `None` when they are not an
+/// evenly stepped parallel stack and the caller should keep stacking them
+/// consecutively.
+///
+/// `frames` must already be sorted ascending along the slice normal — the
+/// order the volume builder stacks them in. `iop` is the series
+/// ImageOrientationPatient; when absent the frames' own is used, falling back
+/// to a patient-axial normal.
+///
+/// A complete stack comes back as an identity lattice (`missing() == 0`), which
+/// callers can treat as "nothing to repair".
+pub fn plan_slice_lattice(frames: &[RawFrame], iop: Option<[f32; 6]>) -> Option<SliceLattice> {
+    if frames.len() < MIN_FRAMES {
+        return None;
+    }
+
+    let reference_iop = iop
+        .or_else(|| frames.iter().find_map(|f| f.image_orientation()))
+        .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    // Projecting a stack onto one normal only means something if every image
+    // shares that plane orientation. A multi-orientation localizer must not be
+    // laid out on a lattice at all.
+    if frames
+        .iter()
+        .filter_map(|f| f.image_orientation())
+        .any(|o| !iop_matches(o, reference_iop))
+    {
+        return None;
+    }
+    let normal = slice_normal(reference_iop);
+
+    // Projection of each frame's IPP onto the normal — its coordinate along the
+    // stacking axis.
+    let mut offsets = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let p = frame.image_position()?;
+        offsets.push(p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2]);
+    }
+
+    // Strictly increasing is the caller's contract; anything else (duplicate
+    // positions from a multi-frame instance, an unsorted or reversed list) is
+    // not a stack this can reason about.
+    let deltas: Vec<f32> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+    if deltas.iter().any(|&d| d < MIN_STEP_MM) {
+        return None;
+    }
+
+    // The true step is the smallest one present — every gap is a whole multiple
+    // of it. The median is the fallback for stacks whose smallest delta is
+    // itself an outlier (a near-duplicate slice, say).
+    let mut sorted = deltas.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let candidates = [sorted[0], sorted[(sorted.len() - 1) / 2]];
+
+    let slice_bytes = {
+        let (rows, cols) = frames[0].dims();
+        rows as usize * cols as usize * std::mem::size_of::<f32>()
+    };
+
+    for step in candidates {
+        if step < MIN_STEP_MM {
+            continue;
+        }
+        let Some(steps) = fit_lattice(&deltas, step) else {
+            continue;
+        };
+        let inserted: usize = steps.iter().map(|k| k - 1).sum();
+        if inserted.saturating_mul(slice_bytes) > MAX_GAP_BYTES {
+            log::warn!(
+                "Slice stack has gaps needing {inserted} blank slices ({:.0} MB) — over budget, \
+                 leaving the stack consecutive; check whether this series holds two acquisitions",
+                (inserted * slice_bytes) as f64 / (1024.0 * 1024.0)
+            );
+            return None;
+        }
+
+        let mut slots = vec![None; frames.len() + inserted];
+        slots[0] = Some(0);
+        let mut z = 0usize;
+        for (i, k) in steps.iter().enumerate() {
+            z += k;
+            slots[z] = Some(i + 1);
+        }
+        // Refine the step across the whole stack rather than trusting a single
+        // delta: the total span over the slots it covers averages out IPP
+        // rounding jitter.
+        let span = offsets[offsets.len() - 1] - offsets[0];
+        let spacing_mm = if slots.len() > 1 {
+            span / (slots.len() - 1) as f32
+        } else {
+            step
+        };
+        return Some(SliceLattice { spacing_mm, slots });
+    }
+
+    None
+}
+
+/// How many lattice steps each delta spans, or `None` if any of them is not
+/// (close enough to) a whole number of `step`s.
+fn fit_lattice(deltas: &[f32], step: f32) -> Option<Vec<usize>> {
+    let tol = step * LATTICE_TOL;
+    deltas
+        .iter()
+        .map(|&d| {
+            let k = (d / step).round();
+            (k >= 1.0 && (d - k * step).abs() <= tol).then_some(k as usize)
+        })
+        .collect()
+}
+
+/// Unit slice normal = row cosine × column cosine.
+fn slice_normal(iop: [f32; 6]) -> [f32; 3] {
+    let r = [iop[0], iop[1], iop[2]];
+    let c = [iop[3], iop[4], iop[5]];
+    let n = [
+        r[1] * c[2] - r[2] * c[1],
+        r[2] * c[0] - r[0] * c[2],
+        r[0] * c[1] - r[1] * c[0],
+    ];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len > f32::EPSILON {
+        [n[0] / len, n[1] / len, n[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Same plane orientation, allowing for the rounding in a DS-encoded cosine.
+fn iop_matches(a: [f32; 6], b: [f32; 6]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-3)
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AXIAL: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    fn frame_at(z: f32) -> RawFrame {
+        frame_at_oriented(z, AXIAL)
+    }
+
+    fn frame_at_oriented(z: f32, iop: [f32; 6]) -> RawFrame {
+        RawFrame::Gray {
+            bytes: vec![0; 2],
+            rows: 1,
+            cols: 1,
+            bits_allocated: 16,
+            pixel_repr: 0,
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            invert: false,
+            image_position: Some([0.0, 0.0, z]),
+            image_orientation: Some(iop),
+            pixel_spacing_mm: Some((1.0, 1.0)),
+        }
+    }
+
+    fn stack(zs: &[f32]) -> Vec<RawFrame> {
+        zs.iter().map(|&z| frame_at(z)).collect()
+    }
+
+    #[test]
+    fn complete_stack_is_an_identity_lattice() {
+        let lattice = plan_slice_lattice(&stack(&[0.0, 3.0, 6.0, 9.0]), Some(AXIAL)).expect("fit");
+        assert_eq!(lattice.missing(), 0);
+        assert_eq!(lattice.slots, vec![Some(0), Some(1), Some(2), Some(3)]);
+        assert!((lattice.spacing_mm - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn one_missing_slice_leaves_its_slot_empty() {
+        // 6.0 is absent.
+        let lattice = plan_slice_lattice(&stack(&[0.0, 3.0, 9.0, 12.0]), Some(AXIAL)).expect("fit");
+        assert_eq!(lattice.slots, vec![Some(0), Some(1), None, Some(2), Some(3)]);
+        assert_eq!(lattice.missing(), 1);
+        assert!((lattice.spacing_mm - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_run_of_missing_slices() {
+        // Present: 0, 2, 8, 10 on a 2 mm grid — two lost in the middle.
+        let lattice = plan_slice_lattice(&stack(&[0.0, 2.0, 8.0, 10.0]), Some(AXIAL)).expect("fit");
+        assert_eq!(
+            lattice.slots,
+            vec![Some(0), Some(1), None, None, Some(2), Some(3)]
+        );
+        assert_eq!(lattice.missing(), 2);
+        assert!((lattice.spacing_mm - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn descending_or_duplicate_positions_are_rejected() {
+        assert!(plan_slice_lattice(&stack(&[9.0, 6.0, 3.0, 0.0]), Some(AXIAL)).is_none());
+        // Every frame of a multi-frame instance carries the instance IPP.
+        assert!(plan_slice_lattice(&stack(&[0.0, 0.0, 0.0, 0.0]), Some(AXIAL)).is_none());
+    }
+
+    #[test]
+    fn irregular_spacing_is_rejected() {
+        // 2.0 is not a whole number of 1.3 mm steps.
+        assert!(plan_slice_lattice(&stack(&[0.0, 1.3, 3.3, 4.6]), Some(AXIAL)).is_none());
+    }
+
+    #[test]
+    fn uniformly_coarse_stack_is_not_a_gap() {
+        // Every second slice absent looks exactly like a 6 mm series, and a
+        // 6 mm series is what it geometrically is.
+        let lattice =
+            plan_slice_lattice(&stack(&[0.0, 6.0, 12.0, 18.0]), Some(AXIAL)).expect("fit");
+        assert_eq!(lattice.missing(), 0);
+        assert!((lattice.spacing_mm - 6.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn position_jitter_still_fits() {
+        let lattice =
+            plan_slice_lattice(&stack(&[0.0, 2.98, 6.01, 9.0]), Some(AXIAL)).expect("fit");
+        assert_eq!(lattice.missing(), 0);
+        assert!((lattice.spacing_mm - 3.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn mixed_orientations_are_rejected() {
+        let frames = vec![
+            frame_at_oriented(0.0, AXIAL),
+            frame_at_oriented(3.0, AXIAL),
+            frame_at_oriented(6.0, [1.0, 0.0, 0.0, 0.0, 0.0, -1.0]),
+        ];
+        assert!(plan_slice_lattice(&frames, None).is_none());
+    }
+
+    #[test]
+    fn absurd_gap_is_refused_rather_than_filled() {
+        // Three neighbours and one image 100 m away: filling that lattice would
+        // cost hundreds of GB, so the stack is left alone.
+        let mut frames = stack(&[0.0, 1.0, 2.0, 100_000.0]);
+        for f in &mut frames {
+            if let RawFrame::Gray { rows, cols, .. } = f {
+                *rows = 512;
+                *cols = 512;
+            }
+        }
+        assert!(plan_slice_lattice(&frames, Some(AXIAL)).is_none());
+    }
+
+    #[test]
+    fn too_few_frames_to_infer_anything() {
+        assert!(plan_slice_lattice(&stack(&[0.0, 3.0]), Some(AXIAL)).is_none());
+    }
+
+    #[test]
+    fn frames_without_positions_are_rejected() {
+        let mut frames = stack(&[0.0, 3.0, 6.0]);
+        if let RawFrame::Gray { image_position, .. } = &mut frames[1] {
+            *image_position = None;
+        }
+        assert!(plan_slice_lattice(&frames, Some(AXIAL)).is_none());
+    }
+}

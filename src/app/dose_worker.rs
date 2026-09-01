@@ -128,6 +128,7 @@ fn send_dose_as_primary(tx: &mpsc::Sender<TaskResult>, tab_idx: usize, decoded: 
             origin: v.origin,
             iop: v.iop,
             modality: v.modality.clone(),
+            slice_source: v.slice_source.clone(),
         },
     });
 }
@@ -308,6 +309,7 @@ fn combine_doses(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
             origin: grids[0].volume.origin,
             iop: Some(grids[0].iop),
             modality: Some("RTDOSE".to_owned()),
+            slice_source: None,
         };
         return Ok(DecodedDose {
             volume: Arc::new(volume),
@@ -498,6 +500,7 @@ fn resample_and_sum(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
         origin: min,
         iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
         modality: Some("RTDOSE".to_owned()),
+        slice_source: None,
     };
     Ok(DecodedDose {
         volume: Arc::new(volume),
@@ -696,6 +699,7 @@ fn decode_dose(
         // RTDose volumes self-identify so the 3D pane uses the Otsu strategy
         // (HU thresholds make no sense for dose values).
         modality: Some("RTDOSE".to_owned()),
+        slice_source: None,
     };
     Ok((
         DecodedDose {
@@ -725,6 +729,7 @@ mod tests {
                 origin,
                 iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
                 modality: Some("RTDOSE".to_owned()),
+                slice_source: None,
             }),
             iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             max_gy: fill,
