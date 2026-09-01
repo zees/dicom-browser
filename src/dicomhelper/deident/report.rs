@@ -31,6 +31,10 @@ pub struct DeidReport {
     /// exported run report should be handled as carefully as the UID map.
     pub original_sop_uid: String,
     pub new_sop_uid: String,
+    /// Things a custom rule could not do and would not guess at — a missing
+    /// intermediate sequence, an out-of-range item index, a value that does not
+    /// fit the attribute's VR. Carries tags and reasons, never values.
+    pub notes: Vec<String>,
 }
 
 impl DeidReport {
@@ -49,6 +53,11 @@ impl DeidReport {
             before_len,
             after_len,
         });
+    }
+
+    pub fn note(&mut self, message: String) {
+        log::debug!("de-identification: {message}");
+        self.notes.push(message);
     }
 
     /// How many attributes were acted on with `action`.

@@ -23,7 +23,7 @@
 //! 4. **UID sweep** — map every remaining `UI` value the exclusions allow
 //! 5. **Dates** — shift `DA`/`DT` by the job offset
 //! 6. **Identity overrides** — name, id, birth date, other ids
-//! 7. Custom rules                                      *(phase 3)*
+//! 7. **Custom rules** — the path language of §6, in file order
 //! 8. **Provenance stamp**
 //! 9. **File meta**
 //! 10. **Report**
@@ -33,6 +33,7 @@ pub mod dates;
 pub mod private;
 pub mod profile;
 pub mod report;
+pub mod rules;
 pub mod uids;
 
 use std::sync::Arc;
@@ -50,6 +51,7 @@ pub use dates::DatePolicy;
 pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
 pub use report::{DeidChange, DeidReport};
+pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
 
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
@@ -156,6 +158,10 @@ pub struct Deidentifier {
     /// False when `UidMode::Retain` is in effect, so the UID sweep is skipped
     /// rather than run as an identity mapping over every element.
     remap_uids: bool,
+    /// The parsed custom rules, in file order.
+    rules: Vec<Rule>,
+    /// `${today}` — fixed when the job starts so every instance agrees.
+    job_date: String,
 }
 
 impl Deidentifier {
@@ -163,7 +169,18 @@ impl Deidentifier {
     /// scope's earliest study date and `ShiftRandom` needs the patient id, and
     /// neither is knowable from one object, so the caller resolves them once
     /// per job with [`DatePolicy::resolve`].
-    pub fn new(config: DeidConfig, uids: Arc<dyn UidSource>, dates: DatePolicy) -> Self {
+    /// Fails when a custom rule does not parse. Refusing to build an engine is
+    /// deliberate: running a job while silently ignoring a rule the operator
+    /// wrote would be worse than not running it at all.
+    pub fn new(
+        config: DeidConfig,
+        uids: Arc<dyn UidSource>,
+        dates: DatePolicy,
+    ) -> Result<Self, Vec<RuleError>> {
+        let (rules, rule_errors) = rules::parse_all(&config.rules);
+        if !rule_errors.is_empty() {
+            return Err(rule_errors);
+        }
         let remap_uids = !matches!(config.uids, UidMode::Retain);
         let mut options = config.profile_options();
 
@@ -175,7 +192,7 @@ impl Deidentifier {
         options.retain_longitudinal_full_dates = matches!(dates, DatePolicy::Keep);
         options.retain_longitudinal_modified_dates = matches!(dates, DatePolicy::Shift(_));
 
-        Self {
+        Ok(Self {
             config,
             options,
             dates,
@@ -183,7 +200,14 @@ impl Deidentifier {
             safe_private: SafePrivateList::shipped(),
             uids,
             remap_uids,
-        }
+            rules,
+            job_date: chrono::Local::now().format("%Y%m%d").to_string(),
+        })
+    }
+
+    /// The parsed rules, for the tab to show what will run.
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
     }
 
     pub fn config(&self) -> &DeidConfig {
@@ -217,6 +241,9 @@ impl Deidentifier {
 
         // Step 6 — identity overrides, which always win over the profile.
         self.apply_identity(obj, &snapshot, &mut report);
+
+        // Step 7 — custom rules, last, so a rule always wins.
+        self.apply_rules(obj, &mut report);
 
         // Step 8 — provenance.
         self.stamp_provenance(obj);
@@ -607,6 +634,187 @@ impl Deidentifier {
         report.record(tag, 0, action, before_len, after_len);
     }
 
+    // ── Step 7 ────────────────────────────────────────────────────────────
+
+    /// Run the custom rules, in file order. They come last so a rule always
+    /// wins over the profile.
+    fn apply_rules(&self, obj: &mut DefaultDicomObject, report: &mut DeidReport) {
+        for rule in &self.rules {
+            let steps = rule.path.steps.clone();
+            self.apply_rule_at(obj, rule, &steps, 0, report);
+        }
+    }
+
+    fn apply_rule_at(
+        &self,
+        ds: &mut InMemDicomObject,
+        rule: &Rule,
+        steps: &[rules::PathStep],
+        depth: u8,
+        report: &mut DeidReport,
+    ) {
+        let Some((step, rest)) = steps.split_first() else {
+            self.apply_rule_leaf(ds, rule, depth, report);
+            return;
+        };
+        if depth > MAX_SEQUENCE_DEPTH {
+            return;
+        }
+        let creating = matches!(rule.action, rules::RuleAction::Assign(_));
+        let line = rule.line;
+        let name = tag_text(step.tag);
+
+        if ds.get(step.tag).is_none() {
+            // A missing intermediate sequence is materialized only for an
+            // explicit `:1`. With no index or `:*` there are no items to walk,
+            // and with `:n` (n > 1) there is no defined way to make n items.
+            if creating && step.index == rules::Index::Item(1) {
+                ds.put(DataElement::new(
+                    step.tag,
+                    VR::SQ,
+                    DicomValue::Sequence(DataSetSequence::from(vec![
+                        InMemDicomObject::new_empty(),
+                    ])),
+                ));
+            } else if creating {
+                report.note(format!(
+                    "rule on line {line}: sequence {name} is missing; only a step \
+                     written `:1` creates one, so nothing was added"
+                ));
+                return;
+            } else {
+                return;
+            }
+        }
+
+        let is_sequence = ds
+            .get(step.tag)
+            .is_some_and(|e| matches!(e.value(), DicomValue::Sequence(_)));
+        if !is_sequence {
+            report.note(format!(
+                "rule on line {line}: {name} is not a sequence and cannot be \
+                 descended into"
+            ));
+            return;
+        }
+
+        let item_count = ds
+            .get(step.tag)
+            .and_then(|e| e.value().items())
+            .map(|items| items.len())
+            .unwrap_or(0);
+        match step.index {
+            rules::Index::Item(n) if n > item_count => {
+                report.note(format!(
+                    "rule on line {line}: {name} has {item_count} item(s), so item \
+                     {n} does not exist"
+                ));
+                return;
+            }
+            rules::Index::All if item_count == 0 => {
+                report.note(format!(
+                    "rule on line {line}: {name} has no items to walk"
+                ));
+                return;
+            }
+            _ => {}
+        }
+
+        ds.update_value(step.tag, |value| {
+            let Some(items) = value.items_mut() else {
+                return;
+            };
+            match step.index {
+                rules::Index::All => {
+                    for item in items.iter_mut() {
+                        self.apply_rule_at(item, rule, rest, depth + 1, report);
+                    }
+                }
+                rules::Index::Item(n) => {
+                    if let Some(item) = items.get_mut(n - 1) {
+                        self.apply_rule_at(item, rule, rest, depth + 1, report);
+                    }
+                }
+            }
+        });
+    }
+
+    fn apply_rule_leaf(
+        &self,
+        ds: &mut InMemDicomObject,
+        rule: &Rule,
+        depth: u8,
+        report: &mut DeidReport,
+    ) {
+        let tag = rule.path.leaf;
+        let existing = ds.get(tag);
+        let before_len = existing.map(|e| value_len(e.value())).unwrap_or(0);
+
+        match &rule.action {
+            rules::RuleAction::Delete => {
+                // Deleting an attribute that is not there is a successful no-op,
+                // not something worth a note on every instance of a job.
+                if existing.is_some() {
+                    ds.remove_element(tag);
+                    report.record(tag, depth, Action::Remove, before_len, 0);
+                }
+            }
+            rules::RuleAction::Assign(value) => {
+                let current = existing
+                    .and_then(|e| e.value().to_str().ok())
+                    .map(|s| s.into_owned())
+                    .unwrap_or_default();
+                // An attribute already in the data set knows its own VR better
+                // than the dictionary does; the dictionary is only needed when
+                // the rule is creating the attribute.
+                let vr = existing.map(|e| e.header().vr()).or_else(|| dictionary_vr(tag));
+                let Some(vr) = vr else {
+                    report.note(format!(
+                        "rule on line {}: no VR is known for {}, so it cannot be \
+                         created; add it to an object that already has it",
+                        rule.line,
+                        tag_text(tag)
+                    ));
+                    return;
+                };
+
+                let expanded = rules::expand(
+                    value,
+                    &current,
+                    &self.macro_context(),
+                    &|uid| self.uids.map_uid(uid),
+                );
+                let encoded = match encode_value(vr, &expanded) {
+                    Ok(encoded) => encoded,
+                    Err(why) => {
+                        report.note(format!(
+                            "rule on line {}: {} — {why}",
+                            rule.line,
+                            tag_text(tag)
+                        ));
+                        return;
+                    }
+                };
+                let after_len = value_len(&encoded);
+                let action = if after_len == 0 {
+                    Action::Zero
+                } else {
+                    Action::Dummy
+                };
+                ds.put(DataElement::new(tag, vr, encoded));
+                report.record(tag, depth, action, before_len, after_len);
+            }
+        }
+    }
+
+    fn macro_context(&self) -> rules::MacroContext<'_> {
+        rules::MacroContext {
+            today: &self.job_date,
+            patient_name: replacement_text(&self.config.patient_name),
+            patient_id: replacement_text(&self.config.patient_id),
+        }
+    }
+
     // ── Step 8 ────────────────────────────────────────────────────────────
 
     /// Stamp what was done. `(0400,0561)` Original Attributes Sequence is
@@ -715,6 +923,122 @@ fn string_at(obj: &DefaultDicomObject, tag: Tag) -> String {
         .and_then(|e| e.value().to_str().ok())
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// `(GGGG,EEEE)`, for messages.
+fn tag_text(tag: Tag) -> String {
+    format!("({:04X},{:04X})", tag.group(), tag.element())
+}
+
+/// The replacement identity a `${patient_name}` / `${patient_id}` macro yields.
+fn replacement_text(mode: &ReplaceMode) -> &str {
+    match mode {
+        ReplaceMode::Remove => "",
+        ReplaceMode::Fixed(text) => text,
+    }
+}
+
+/// The VR the standard dictionary gives `tag`, when it gives one unambiguously.
+///
+/// `VirtualVr::relaxed` is deliberately not used: it guesses `US` for `xs` and
+/// `OW` for the `ox`/`px`/`lt` families, and writing a value under a guessed VR
+/// is how an object becomes unreadable. A rule that names such an attribute is
+/// refused with a note instead.
+fn dictionary_vr(tag: Tag) -> Option<VR> {
+    use dicom_core::dictionary::DataDictionary as _;
+    dicom_dictionary_std::StandardDataDictionary
+        .by_tag(tag)
+        .and_then(|entry| entry.vr.exact())
+}
+
+/// Encode the text of a rule value for `vr`.
+///
+/// DICOM separates the components of a multi-valued attribute with `\`, and so
+/// does the rule language, so numeric VRs are parsed component by component.
+fn encode_value(
+    vr: VR,
+    text: &str,
+) -> Result<DicomValue<InMemDicomObject, InMemFragment>, String> {
+    use dicom_core::value::C;
+
+    if text.is_empty() {
+        return Ok(zero_value(vr));
+    }
+    let components = || text.split('\\');
+    fn numeric<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> String {
+        move |e| format!("{e}: {what} expects numbers separated by `\\`")
+    }
+
+    Ok(match vr {
+        // Text VRs take the value as written.
+        VR::AE
+        | VR::AS
+        | VR::CS
+        | VR::DA
+        | VR::DS
+        | VR::DT
+        | VR::IS
+        | VR::LO
+        | VR::LT
+        | VR::PN
+        | VR::SH
+        | VR::ST
+        | VR::TM
+        | VR::UC
+        | VR::UI
+        | VR::UR
+        | VR::UT => DicomValue::from(PrimitiveValue::from(text.to_owned())),
+
+        VR::US => {
+            let v: Result<C<u16>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::U16(v.map_err(numeric("US"))?))
+        }
+        VR::SS => {
+            let v: Result<C<i16>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::I16(v.map_err(numeric("SS"))?))
+        }
+        VR::UL => {
+            let v: Result<C<u32>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::U32(v.map_err(numeric("UL"))?))
+        }
+        VR::SL => {
+            let v: Result<C<i32>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::I32(v.map_err(numeric("SL"))?))
+        }
+        VR::UV => {
+            let v: Result<C<u64>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::U64(v.map_err(numeric("UV"))?))
+        }
+        VR::SV => {
+            let v: Result<C<i64>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::I64(v.map_err(numeric("SV"))?))
+        }
+        VR::FL => {
+            let v: Result<C<f32>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::F32(v.map_err(|e| {
+                format!("{e}: FL expects decimal numbers separated by `\\`")
+            })?))
+        }
+        VR::FD => {
+            let v: Result<C<f64>, _> = components().map(|c| c.trim().parse()).collect();
+            DicomValue::from(PrimitiveValue::F64(v.map_err(|e| {
+                format!("{e}: FD expects decimal numbers separated by `\\`")
+            })?))
+        }
+
+        VR::SQ => {
+            return Err(
+                "is a sequence; a rule can delete it or descend into it with `->`, \
+                 but cannot assign it a text value"
+                    .to_owned(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "has VR {other}, which holds binary data a text rule cannot express"
+            ));
+        }
+    })
 }
 
 /// A zero-length value of the right shape for `vr`.

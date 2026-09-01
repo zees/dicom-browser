@@ -126,13 +126,13 @@ fn phi_object() -> DefaultDicomObject {
 
 fn engine(config: DeidConfig) -> Deidentifier {
     let dates = DatePolicy::resolve(config.dates, Some("20240115"), "test-seed", "PAT1");
-    Deidentifier::new(config, Arc::new(RetainUids), dates)
+    Deidentifier::new(config, Arc::new(RetainUids), dates).expect("rules should parse")
 }
 
 /// An engine with the real consistent mapper, seeded for reproducibility.
 fn engine_with_mapper(config: DeidConfig, mapper: Arc<UidMapper>) -> Deidentifier {
     let dates = DatePolicy::resolve(config.dates, Some("20240115"), "test-seed", "PAT1");
-    Deidentifier::new(config, mapper, dates)
+    Deidentifier::new(config, mapper, dates).expect("rules should parse")
 }
 
 fn text_at(obj: &DefaultDicomObject, tag: Tag) -> Option<String> {
@@ -437,7 +437,8 @@ fn meta_follows_sop_uid() {
         DeidConfig::default(),
         Arc::new(PrefixMapper),
         DatePolicy::Profile,
-    );
+    )
+    .expect("rules should parse");
     let report = engine.apply(&mut obj);
 
     let new_sop = text_at(&obj, Tag(0x0008, 0x0018)).expect("SOPInstanceUID");
@@ -763,7 +764,9 @@ fn unresolvable_anchor_does_not_retain_dates() {
     assert_eq!(policy, DatePolicy::Profile);
 
     let mut obj = dated_object("20240115");
-    Deidentifier::new(config, Arc::new(RetainUids), policy).apply(&mut obj);
+    Deidentifier::new(config, Arc::new(RetainUids), policy)
+        .expect("rules should parse")
+        .apply(&mut obj);
     assert_eq!(
         text_at(&obj, Tag(0x0008, 0x0020)).as_deref(),
         Some(""),
@@ -993,4 +996,351 @@ fn other_ids_never_restores_a_value() {
         );
         assert!(!has(&obj, Tag(0x0010, 0x1002)));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tests 12–14 — custom rules
+// ---------------------------------------------------------------------------
+
+fn with_rules(rules: &[&str]) -> DeidConfig {
+    DeidConfig {
+        rules: rules.iter().map(|r| (*r).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// Two levels of sequence, two items at each level, with a leaf Table E.1-1
+/// does not list so the profile leaves it alone and only the rule moves it.
+///
+/// ```text
+/// (0008,1115) item 1 -> (0008,1140) item 1 -> (0020,0013) = A1
+///                                    item 2 -> (0020,0013) = A2
+///             item 2 -> (0008,1140) item 1 -> (0020,0013) = B1
+///                                    item 2 -> (0020,0013) = B2
+/// ```
+fn two_level_object() -> DefaultDicomObject {
+    let leaf = |value: &str| {
+        InMemDicomObject::from_element_iter(vec![str_el(Tag(0x0020, 0x0013), VR::IS, value)])
+    };
+    let outer_item = |a: &str, b: &str| {
+        InMemDicomObject::from_element_iter(vec![seq_el(
+            Tag(0x0008, 0x1140),
+            vec![leaf(a), leaf(b)],
+        )])
+    };
+    as_file(InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0008, 0x0016), VR::UI, SOP_CT),
+        str_el(Tag(0x0008, 0x0018), VR::UI, ORIGINAL_SOP),
+        seq_el(
+            Tag(0x0008, 0x1115),
+            vec![outer_item("A1", "A2"), outer_item("B1", "B2")],
+        ),
+    ]))
+}
+
+/// The four leaf values, in `[outer][inner]` order.
+fn two_level_values(obj: &DefaultDicomObject) -> Vec<String> {
+    let outer = obj
+        .element_opt(Tag(0x0008, 0x1115))
+        .ok()
+        .flatten()
+        .and_then(|e| e.value().items().map(|i| i.to_vec()))
+        .expect("outer sequence");
+    let mut out = Vec::new();
+    for outer_item in &outer {
+        let inner = outer_item
+            .element_opt(Tag(0x0008, 0x1140))
+            .ok()
+            .flatten()
+            .and_then(|e| e.value().items().map(|i| i.to_vec()))
+            .expect("inner sequence");
+        for inner_item in &inner {
+            out.push(
+                inner_item
+                    .element_opt(Tag(0x0020, 0x0013))
+                    .ok()
+                    .flatten()
+                    .and_then(|e| e.value().to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    out
+}
+
+/// Test 12, applied: the two example paths of §6 reach *different* items. This
+/// is what "`:n` binds to the step it is written on" means in practice.
+#[test]
+fn rule_index_binds_to_its_own_step() {
+    // Every item of 1115, item 2 of 1140.
+    let mut obj = two_level_object();
+    engine(with_rules(&[
+        "(0008,1115)->(0008,1140):2->(0020,0013)=X",
+    ]))
+    .apply(&mut obj);
+    assert_eq!(two_level_values(&obj), ["A1", "X", "B1", "X"]);
+
+    // Item 2 of 1115, every item of 1140.
+    let mut obj = two_level_object();
+    engine(with_rules(&[
+        "(0008,1115):2->(0008,1140)->(0020,0013)=X",
+    ]))
+    .apply(&mut obj);
+    assert_eq!(two_level_values(&obj), ["A1", "A2", "X", "X"]);
+
+    // No index anywhere is the full cartesian walk.
+    let mut obj = two_level_object();
+    engine(with_rules(&["(0008,1115)->(0008,1140)->(0020,0013)=X"])).apply(&mut obj);
+    assert_eq!(two_level_values(&obj), ["X", "X", "X", "X"]);
+
+    // `:*` is the same as omitting the index.
+    let mut obj = two_level_object();
+    engine(with_rules(&["(0008,1115):*->(0008,1140):1->(0020,0013)=X"])).apply(&mut obj);
+    assert_eq!(two_level_values(&obj), ["X", "A2", "X", "B2"]);
+}
+
+#[test]
+fn rule_deletes_inside_a_sequence() {
+    let mut obj = two_level_object();
+    engine(with_rules(&["-(0008,1115):1->(0008,1140):2->(0020,0013)"])).apply(&mut obj);
+    // The deleted leaf reads as absent; the others are untouched.
+    assert_eq!(two_level_values(&obj), ["A1", "", "B1", "B2"]);
+}
+
+/// An item index past the end of a sequence is a reported no-op, not a panic.
+#[test]
+fn rule_out_of_range_index_is_reported() {
+    let mut obj = two_level_object();
+    let report = engine(with_rules(&["(0008,1115):5->(0020,0013)=X"])).apply(&mut obj);
+    assert_eq!(two_level_values(&obj), ["A1", "A2", "B1", "B2"]);
+    assert!(
+        report.notes.iter().any(|n| n.contains("item 5 does not exist")),
+        "expected a note, got {:?}",
+        report.notes
+    );
+}
+
+// ── Test 13 — precedence ──────────────────────────────────────────────────
+
+/// A rule wins over both the profile action and the identity stage.
+#[test]
+fn rule_precedence() {
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0010,0010)=SMITH^JANE"])).apply(&mut obj);
+
+    // The profile says `Z` for PatientName and the identity stage sets
+    // ANONYMOUS; the rule runs after both.
+    assert_eq!(
+        text_at(&obj, Tag(0x0010, 0x0010)).as_deref(),
+        Some("SMITH^JANE")
+    );
+    assert!(report.notes.is_empty(), "unexpected notes: {:?}", report.notes);
+
+    // A delete rule beats the profile too: PatientID is `Z/D` → dummied, and
+    // the identity stage sets ANON001, but the rule removes it outright.
+    let mut obj = phi_object();
+    engine(with_rules(&["-(0010,0020)"])).apply(&mut obj);
+    assert!(!has(&obj, Tag(0x0010, 0x0020)));
+
+    // Rules run in file order, so the last one to touch a tag wins.
+    let mut obj = phi_object();
+    engine(with_rules(&["(0010,0010)=FIRST", "(0010,0010)=SECOND"])).apply(&mut obj);
+    assert_eq!(text_at(&obj, Tag(0x0010, 0x0010)).as_deref(), Some("SECOND"));
+}
+
+/// An empty value sets a zero-length value; `-path` removes the attribute.
+#[test]
+fn rule_empty_value_is_not_a_delete() {
+    let mut obj = phi_object();
+    engine(with_rules(&["(0010,0020)="])).apply(&mut obj);
+    assert_eq!(text_at(&obj, Tag(0x0010, 0x0020)).as_deref(), Some(""));
+}
+
+#[test]
+fn rule_macros_expand_against_the_job() {
+    let mapper = Arc::new(UidMapper::new("job-seed"));
+    let config = with_rules(&[
+        "(0008,1030)=study of ${patient_id}",
+        "(0018,1000)=${today}",
+        "(0020,0010)=${keep}",
+    ]);
+    let mut obj = phi_object();
+    engine_with_mapper(config, Arc::clone(&mapper)).apply(&mut obj);
+
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x1030)).as_deref(),
+        Some("study of ANON001")
+    );
+    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    assert_eq!(text_at(&obj, Tag(0x0018, 0x1000)).as_deref(), Some(&*today));
+    // `${keep}` leaves what the pipeline had already put there — StudyID is
+    // zeroed by the profile, so it stays zero-length rather than reverting.
+    assert_eq!(text_at(&obj, Tag(0x0020, 0x0010)).as_deref(), Some(""));
+}
+
+/// `${uid}` routes through the job mapper, so a rule-assigned UID is consistent
+/// with every other reference to the same source value.
+#[test]
+fn rule_uid_macro_uses_the_job_mapper() {
+    let mapper = Arc::new(UidMapper::new("job-seed"));
+    let config = with_rules(&["(0008,1155)=${uid}"]);
+    let mut obj = as_file(InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0008, 0x0016), VR::UI, SOP_CT),
+        str_el(Tag(0x0008, 0x0018), VR::UI, ORIGINAL_SOP),
+        str_el(Tag(0x0008, 0x1155), VR::UI, "1.2.3.4.5.900"),
+    ]));
+    engine_with_mapper(config, Arc::clone(&mapper)).apply(&mut obj);
+
+    let assigned = text_at(&obj, Tag(0x0008, 0x1155)).expect("ReferencedSOPInstanceUID");
+    assert!(assigned.starts_with("2.25."));
+    // The rule sees the value the UID stage already produced, and mapping a
+    // replacement again is a no-op, so it lands on that same value.
+    assert_eq!(assigned, mapper.map_uid("1.2.3.4.5.900"));
+}
+
+// ── Test 14 — creation ────────────────────────────────────────────────────
+
+#[test]
+fn rule_creates_missing() {
+    // A leaf that does not exist is created at the top level.
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0008,103E)=SERIES LABEL"])).apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x103E)).as_deref(),
+        Some("SERIES LABEL")
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // A missing intermediate sequence is created — with one item — only for an
+    // explicit `:1`.
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0008,1110):1->(0020,0013)=7"])).apply(&mut obj);
+    let items = obj
+        .element_opt(Tag(0x0008, 0x1110))
+        .ok()
+        .flatten()
+        .and_then(|e| e.value().items().map(|i| i.to_vec()))
+        .expect("the sequence should have been created");
+    assert_eq!(items.len(), 1, "exactly one item is materialized");
+    assert_eq!(
+        items[0]
+            .element_opt(Tag(0x0020, 0x0013))
+            .ok()
+            .flatten()
+            .and_then(|e| e.value().to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .as_deref(),
+        Some("7")
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // `:*` on a missing sequence has no items to walk: a reported no-op.
+    for rule in [
+        "(0008,1110):*->(0020,0013)=7",
+        "(0008,1110)->(0020,0013)=7",
+        "(0008,1110):2->(0020,0013)=7",
+    ] {
+        let mut obj = phi_object();
+        let report = engine(with_rules(&[rule])).apply(&mut obj);
+        assert!(
+            !has(&obj, Tag(0x0008, 0x1110)),
+            "{rule} should not have created a sequence"
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("(0008,1110)") && n.contains("missing")),
+            "{rule} should have been reported, got {:?}",
+            report.notes
+        );
+    }
+
+    // A delete rule never creates anything, and says nothing about it.
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["-(0008,1110):1->(0020,0013)"])).apply(&mut obj);
+    assert!(!has(&obj, Tag(0x0008, 0x1110)));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A rule that names an attribute whose VR cannot be known is refused, not
+/// guessed at.
+#[test]
+fn rule_without_a_known_vr_is_reported() {
+    let mut obj = phi_object();
+    // A private data element: the standard dictionary cannot say what VR it
+    // holds, and guessing is how an object becomes unreadable.
+    let report = engine(with_rules(&["(0009,1055)=ACME"])).apply(&mut obj);
+    assert!(!has(&obj, Tag(0x0009, 0x1055)));
+    assert!(
+        report.notes.iter().any(|n| n.contains("no VR is known")),
+        "expected a note, got {:?}",
+        report.notes
+    );
+}
+
+/// A Private Creator, on the other hand, has a VR the dictionary does know, so
+/// a rule can declare one. (The private-removal stage runs before rules, so a
+/// block added this way survives.)
+#[test]
+fn rule_can_declare_a_private_creator() {
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0009,0010)=ACME PRIVATE"])).apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0009, 0x0010)).as_deref(),
+        Some("ACME PRIVATE")
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// Descending into something that is not a sequence is reported, not forced.
+#[test]
+fn rule_through_a_non_sequence_is_reported() {
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0010,0010):1->(0020,0013)=7"])).apply(&mut obj);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("is not a sequence")),
+        "expected a note, got {:?}",
+        report.notes
+    );
+}
+
+/// A value that does not fit the attribute's VR is reported rather than written.
+#[test]
+fn rule_value_must_fit_the_vr() {
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0028,0010)=not a number"])).apply(&mut obj);
+    assert_eq!(text_at(&obj, Tag(0x0028, 0x0010)).as_deref(), Some("64"));
+    assert!(
+        report.notes.iter().any(|n| n.contains("(0028,0010)")),
+        "expected a note, got {:?}",
+        report.notes
+    );
+
+    // A sequence cannot be assigned a text value.
+    let mut obj = phi_object();
+    let report = engine(with_rules(&["(0008,1115)=x"])).apply(&mut obj);
+    assert!(
+        report.notes.iter().any(|n| n.contains("is a sequence")),
+        "expected a note, got {:?}",
+        report.notes
+    );
+}
+
+/// An engine cannot be built at all while a rule does not parse: running a job
+/// that silently ignored an operator's rule would be worse than not running.
+#[test]
+fn unparsable_rules_refuse_to_build_an_engine() {
+    let config = with_rules(&["(0010,0010)=A", "rubbish", "(0010,0020):1=B"]);
+    let dates = DatePolicy::resolve(config.dates, None, "seed", "PAT1");
+    let errors = Deidentifier::new(config, Arc::new(RetainUids), dates)
+        .err()
+        .expect("an engine must not be built from unparsable rules");
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].line, 2);
+    assert_eq!(errors[1].line, 3);
 }
