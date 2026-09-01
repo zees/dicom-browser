@@ -44,7 +44,11 @@ which runs **after** the profile so the user can always override it.
   parsed for free-text PHI.
 - **Not a certified de-identifier.** The output must be reviewed before release.
   The tool reduces work, it does not discharge responsibility.
-- Nothing is ever written back into the source archive.
+- **Nothing is ever pushed back to a remote archive.** A local folder is the one
+  exception, and there the write-back is the deliberate default (§9.3).
+- **One patient per job.** The scope is always a single patient's data — batch
+  processing of several patients is out of scope, which keeps the replacement
+  identity and the date offset single-valued.
 
 ---
 
@@ -197,8 +201,11 @@ path.
 | `Remove` | dates/times follow the table (`Z`/`X`) | Basic profile |
 | `ShiftFixed { days }` | every `DA`/`DT` value shifted by the same offset; `TM` untouched | *Retain Longitudinal Temporal Information — Modified Dates* |
 | `ShiftToAnchor { anchor }` | offset chosen so the **earliest StudyDate in the scope** lands on `anchor` | same option, friendlier input |
-| `ShiftPerPatient { max_days }` | one offset per patient, derived from `sha256(seed ‖ patient_id)`, so every study of a patient shifts together but different patients do not | same option |
+| `ShiftRandom { max_days }` | one offset for the whole job, drawn from `sha256(seed ‖ patient_id)` within ±`max_days` | same option |
 | `Keep` | dates untouched | *Retain Longitudinal Temporal Information — Full Dates* |
+
+A job covers one patient (§1.2), so a single offset applies to everything in it
+and every study of that patient keeps its distance from every other.
 
 Any shift mode retains relative timing exactly, which is the "retain relative
 dates" requirement. `chrono` (already a dependency) does the arithmetic; values
@@ -221,7 +228,8 @@ is the one date whose precision matters most: `Remove` (default, Basic profile
 The syntax carried over from the user's existing tool:
 
 ```
-(gggg,eeee)->(gggg,eee1):n
+(gggg,eeee)->(gggg,eee1):n->(gggg,eee2)
+(gggg,eeee):n->(gggg,eee1)->(gggg,eee2)
 ```
 
 ### 6.1 Grammar
@@ -230,22 +238,30 @@ The syntax carried over from the user's existing tool:
 rule    := delete | assign
 delete  := "-" path
 assign  := path "=" value
-path    := step ( "->" step )*
-step    := "(" hex4 "," hex4 ")" [ ":" index ]
+path    := ( seq "->" )* leaf
+seq     := "(" hex4 "," hex4 ")" [ ":" index ]   # a sequence being descended into
+leaf    := "(" hex4 "," hex4 ")"                 # the attribute acted on — never indexed
 index   := digits | "*"
 value   := text                      # "\" separates VM components, as in DICOM
 ```
 
-- `->` descends into the sequence named by the step on its left.
-- `:n` is the **1-based item index** of that descent; `:*` or an omitted index
-  means *every item*, matching the existing tool's "adding/modifying/deleting the
-  attribute in all sequence items".
-- **Trailing-index compatibility:** the request writes the index at the end of
-  the whole path — `(gggg,eeee)->(gggg,eee1):n`. When an index appears on the
-  final step and that step does not name a sequence, it is read as the item index
-  of the *preceding* descent, i.e. `(gggg,eeee):n->(gggg,eee1)`. Both spellings
-  parse to the same rule, so existing rule files keep working.
-  *(This is the one interpretation to confirm before implementation — see §12.)*
+- Every step **before** a `->` names a sequence and is descended into. The
+  **last** step always names the attribute to add / modify / delete and therefore
+  never carries an index.
+- `:n` is the **1-based item index of the step it is written on** — not of the
+  step that follows it. The two example paths above differ:
+  `(gggg,eeee)->(gggg,eee1):n->(gggg,eee2)` walks *every* item of `(gggg,eeee)`
+  and, inside each, item `n` of `(gggg,eee1)`;
+  `(gggg,eeee):n->(gggg,eee1)->(gggg,eee2)` walks item `n` of `(gggg,eeee)` and
+  then *every* item of `(gggg,eee1)`. Both end at `(gggg,eee2)`.
+- An omitted index (or `:*`) means **every item** of that sequence — the existing
+  tool's "adding/modifying/deleting the attribute in all sequence items". Indices
+  compose: a path with no index anywhere is the full cartesian walk of all items
+  at every level.
+- An index on the final step is a **parse error**, not a reinterpretation:
+  `(0008,1115)->(0008,1140):2` is rejected with "an index may only appear on a
+  step that is descended into with `->`". Silently guessing what the author meant
+  is exactly the failure mode an anonymizer must not have.
 - `path =` with an empty value sets a zero-length value (`Z`), which is distinct
   from `-path` (remove the attribute, `X`).
 
@@ -264,10 +280,12 @@ text and the engine encodes it. A small, closed macro set:
 
 ### 6.3 Creation semantics
 
-- A leaf that does not exist is **created** by an assign rule.
-- A missing intermediate sequence is created with one item only when the path is
-  unambiguous (`:1` or no index); `:*` on a missing sequence is a no-op and is
-  reported.
+- A leaf that does not exist is **created** by an assign rule, in every item the
+  path resolves to.
+- A missing intermediate sequence is created — with one item — only when its step
+  carries an explicit `:1`. With no index or `:*` there are no items to walk, and
+  with `:n` (n > 1) there is no defined way to materialize n items, so both are a
+  no-op and are reported rather than guessed at.
 - Rules run last, after every profile action, so a rule always wins.
 
 ### 6.4 Editing
@@ -284,7 +302,7 @@ while any line fails to parse. Rules are stored with the profile.
 pub struct DeidConfig {
     pub preset: Preset,                       // Basic | Research | Pseudonymize | Custom
     // 1 — identity
-    pub patient_name: ReplaceMode,            // Remove | Fixed(String) | PerPatient { prefix }
+    pub patient_name: ReplaceMode,            // Remove | Fixed(String)
     pub patient_id:   ReplaceMode,
     pub other_ids: bool,                      // AccessionNumber, StudyID, OtherPatientIDs…
     // 2 — characteristics
@@ -305,16 +323,18 @@ pub struct DeidConfig {
 }
 ```
 
-`PerPatient { prefix }` numbers patients within a job (`ANON001`, `ANON002`, …)
-keyed by the original `(PatientID, PatientName)` pair, so a multi-patient scope
-stays separable without carrying the original identity.
+One patient per job (§1.2), so `Fixed` is a single replacement identity for the
+whole run and there is no per-patient numbering to keep. The tab pre-fills the
+fields with `ANONYMOUS` / a `ANON`-prefixed id derived from the UID seed, so the
+common case is one click. A multi-patient batch mode would add a numbering
+policy here and nothing else — the engine is already identity-agnostic.
 
 **Presets** (the "quick settings" of the request):
 
 | Preset | Effect |
 |---|---|
 | **Full de-identification** | Basic Profile, everything on: identity replaced, characteristics removed, UIDs remapped, dates removed, private removed |
-| **Research** | Basic + Retain Longitudinal (Modified Dates, shift per patient) + Retain Patient Characteristics + Retain Device Identity |
+| **Research** | Basic + Retain Longitudinal (Modified Dates) + Retain Patient Characteristics + Retain Device Identity |
 | **Pseudonymize only** | new Patient Name/ID + UID remap, everything else kept. Labelled *not a PS3.15 profile* in the UI |
 | **Custom** | whatever the user set; selecting a preset then editing switches to Custom |
 
@@ -401,13 +421,14 @@ Anonymize — Patient X [ID] ▸ scope label
  UIDs         ● Replace consistently   seed [__________] (blank = random)
               ○ Retain UIDs  ⚠ the copy keeps the original identity
  Dates        ○ Remove ● Shift by [ -3650 ] days ○ Shift to anchor [2000-01-01]
-              ○ Shift per patient (max ± [ 365 ] d) ○ Keep
+              ○ Shift randomly (max ± [ 365 ] d) ○ Keep
  Private      ● Remove all ○ Retain safe private ○ Retain all
  Other        ☐ Retain device identity  ☐ Retain institution identity
               ☑ Clean descriptors
  Rules        [ multi-line editor, live parse errors ]
 ─ Output ─────────────────────────────────────────────────────────
- ● Folder […]   ○ Zip archive […]
+ (folder source)     ● Back into this folder  ○ Other folder […]  ○ Zip […]
+ (connection source) ● Download to folder […]  ○ Zip archive […]
 ─ Scope ──────────────────────────────────────────────────────────
  [tri-state tree, instances brighten as they are retrieved]
 [ Preview one instance… ]   [ 🕶 Anonymize ]   progress / report
@@ -419,22 +440,54 @@ and opens the existing diff viewer with `DiffSource::Local` on both sides
 [`app/diff.rs`](../app/diff.rs) and [`ui/diff_viewer.rs`](../ui/diff_viewer.rs).
 This is what makes the settings trustworthy and should not be cut.
 
-### 9.3 Worker
+### 9.3 Output destinations — derived from the source
+
+The offered destinations depend on what the browser tab is connected to, which
+`classify_address` ([`backend/address.rs:16`](../backend/address.rs#L16)) already
+tells us:
+
+| Source | Destinations | Default |
+|---|---|---|
+| **Folder** (`AddressKind::FileSystem`) | write back into the same folder · another folder · zip | write back |
+| **Connection** (DIMSE / DICOMweb / FHIR) | download to a folder · zip | download |
+
+**Write-back** goes through the backend's own
+`store_instance_object` ([`filesystem/backend_impl.rs:445`](../backend/filesystem/backend_impl.rs#L445)),
+which writes `<new-sop-uid>.dcm` into the archive root — no path building, no
+second code path for indexing. The worker then sends
+`TaskResult::AnonymizeDone { browser_id, … }`, whose handler calls
+`refresh_tab_from_backend`, exactly as `on_delete_done` does
+([`task_handler/misc.rs:109`](../app/task_handler/misc.rs#L109)); the filesystem
+backend re-scans on query, so the anonymized patient appears in the tree as a
+sibling of the original. Originals are never touched or removed.
+
+**Write-back requires new UIDs.** With *Retain UIDs* on, the output file name is
+the input file name and the write-back would overwrite the original. So the
+write-back destination and `UidMode::Retain` are mutually exclusive: choosing one
+disables the other in the UI, with the reason spelled out.
+
+**Never to a connection.** A remote source offers no push-back destination at
+all. Sending an anonymized set *elsewhere* (a research node) is a different
+feature and stays in phase 6.
+
+### 9.4 Worker
 
 `app::anonymize_worker` mirrors `create_zip_worker`'s shape: a pool of
 `retrieve_parallelism()` threads consuming retrieved files, each running
-`Deidentifier::apply` and writing to the output folder as
-`PatientDir/StudyDir/SeriesDir/<new-sop-uid>.dcm` — directory names built from
-the **anonymized** values, since a folder tree named after the original patient
-would defeat the tool. Messages: `Progress { done, total }`, `InstanceDone {
-old_sop, new_sop, changed }`, `InstanceError`, `Done(report)`.
+`Deidentifier::apply` and then either handing the object to
+`store_instance_object` (write-back) or writing it to the output folder as
+`StudyDir/SeriesDir/<new-sop-uid>.dcm` — directory names built from the
+**anonymized** values, since a folder tree named after the original patient would
+defeat the tool. One patient per job, so there is no patient level in the layout.
+Messages: `Progress { done, total }`, `InstanceDone { old_sop, new_sop, changed }`,
+`InstanceError`, `Done(report)`.
 
 For zip output the worker anonymizes into the temp folder and hands the files to
 `backend::zip_writer::run_zip` verbatim. The dormant `DeidMode` enum in
 [`zip_writer.rs`](../backend/zip_writer.rs) is deleted — the seam is filled by a
 pipeline stage, not by a per-file hook.
 
-### 9.4 Tree action
+### 9.5 Tree action
 
 `TreeAction::Anonymize { pi, si: Option, ri: Option, ii: Option }`, added to all
 four context menus next to *Create Zip file…*, dispatched in `tree_actions/mod.rs`
@@ -461,7 +514,7 @@ the workflow rule in CLAUDE.md.
 | 9 | `date_shift_keeps_deltas` | two studies 30 days apart stay 30 days apart; `TM` untouched; an unparsable date survives with a warning |
 | 10 | `birth_date_year_only` | `19740312` → `19740101` |
 | 11 | `private_removed` | odd-group elements and their creators gone, including nested; `RetainSafe` keeps a listed block |
-| 12 | `rule_parser` | every grammar form of §6.1, both index placements, `:*`, comments; each malformed form rejected with a line number |
+| 12 | `rule_parser` | every grammar form of §6.1; `:n` binds to its own step (the two §6 example paths resolve to different targets in a two-level fixture); an index on the leaf is rejected; `:*`, comments; each malformed form rejected with a line number |
 | 13 | `rule_precedence` | a rule setting `(0010,0010)` overrides the profile's `Z` |
 | 14 | `rule_creates_missing` | leaf creation, one-item sequence creation, `:*` on a missing sequence is a reported no-op |
 | 15 | `provenance_stamp` | `(0012,0062)=YES`, method code sequence matches the enabled options, `(0400,0561)` absent |
@@ -482,28 +535,29 @@ checklist (§13).
 | 1 | Generator + `part15_e1.csv` + `profile.rs` + engine core (steps 3, 8, 9 of §8) + tests 1–5, 15–18 | yes — headless |
 | 2 | `uids.rs`, `dates.rs`, `private.rs`, identity overrides + tests 6–11 | yes — headless |
 | 3 | `rules.rs` + tests 12–14 | yes — headless |
-| 4 | `TabContent::Anonymize`, tab, worker, tree action, folder + zip output | first GUI-visible phase |
+| 4 | `TabContent::Anonymize`, tab, worker, tree action, the three destinations of §9.3 | first GUI-visible phase |
 | 5 | Preview via the diff viewer, profile persistence, run-report export, warnings for burned-in / SR content | |
-| 6 | *Optional:* send the anonymized set to a connection (reuse the Trans-Move destination picker and `store_shard`); Table E.3-1 safe-private list; `C` clean-descriptors beyond plain removal | |
+| 6 | *Optional:* send an anonymized set to a **different** connection (reuse the Trans-Move destination picker and `store_shard`); multi-patient batch scope; Table E.3-1 safe-private list; `C` clean-descriptors beyond plain removal | |
 
 Phases 1–3 are the engine and are fully testable without any UI, which is where
 the correctness risk sits.
 
 ---
 
-## 12. Open questions
+## 12. Settled decisions
 
-1. **Trailing `:n`** — §6.1 assumes `(gggg,eeee)->(gggg,eee1):n` means item `n`
-   of the sequence `(gggg,eeee)`. Confirm against the existing tool; if it
-   instead means "item `n` of the *leaf* when the leaf is itself a sequence",
-   the parser changes by one branch.
-2. **Default when no index is given** — assumed *all items*, per the request's
-   wording. Confirmed?
-3. **Output destinations** — folder + zip in phase 4. Is "send to a connection"
-   wanted in the first release (moves phase 6 forward)?
-4. **Multi-patient scopes** — `PerPatient` numbering assumes patients should stay
-   separable. Confirm that is wanted rather than collapsing them into one
-   pseudonym.
+No open questions — these were resolved while the plan was written and are
+recorded here so the reasoning is not re-litigated during implementation.
+
+| Decision | Where |
+|---|---|
+| `:n` binds to the step it is written on, never to the step that follows; the leaf step is never indexed (an index there is a parse error); an omitted index means every item | §6.1 |
+| Destinations follow the source: write-back / other folder / zip for a folder, download / zip for a connection; never a push back to a remote archive | §9.3 |
+| Write-back is **flat** in the archive root as `<new-sop-uid>.dcm`, via the backend's own `store_instance_object` — the same layout Trans-Move already produces in that folder | §9.3 |
+| Write-back and *Retain UIDs* are mutually exclusive (identical file name would overwrite the original) | §9.3 |
+| One patient per job; batch scope is a phase-6 addition that only needs a numbering policy | §1.2, §7 |
+| Compound table actions resolve to the least destructive alternative that still de-identifies (`X/Z`→Z, `Z/D`→D, `X/Z/U*`→U) | §3.2 |
+| The Table E.1-1 CSV is compiled in, not read from the working directory | §2 |
 
 ---
 
@@ -522,15 +576,21 @@ the correctness risk sits.
    shows both applied over the profile.
 6. Enter a malformed rule; the run button disables and the offending line is
    marked.
-7. Run to a **folder** on a full study: the folder tree carries no original
-   patient name, the file count matches the selection, and re-opening the output
-   folder as a filesystem connection shows the anonymized patient.
-8. Run to a **zip**: the archive opens and its contents match the folder run.
-9. Anonymize an RT set (CT + RTSTRUCT + RTPLAN + RTDOSE) in one job, open the
-   output as a filesystem connection, and open the MPR viewer with structures —
-   the references still resolve, which is the real proof of §4.
-10. Close the tab mid-run: the worker stops and the temp folder is removed.
-11. A scope containing an ultrasound or secondary-capture series shows the
+7. **Folder source, write back** (the default): run on a full study of a folder
+   connection. The tree refreshes on its own and shows a second, anonymized
+   patient; the original patient is untouched and still complete.
+8. **Folder source, Retain UIDs**: the write-back destination is disabled with a
+   reason, and picking write-back first disables Retain UIDs.
+9. **Connection source** (DIMSE or DICOMweb): only *Download to folder* and *Zip*
+   are offered — no write-back. Download a full study: the folder tree carries no
+   original patient name, the file count matches the selection, and re-opening
+   that folder as a filesystem connection shows the anonymized patient.
+10. Run to a **zip**: the archive opens and its contents match the download run.
+11. Anonymize an RT set (CT + RTSTRUCT + RTPLAN + RTDOSE) in one job, open the
+    output as a filesystem connection, and open the MPR viewer with structures —
+    the references still resolve, which is the real proof of §4.
+12. Close the tab mid-run: the worker stops and the temp folder is removed.
+13. A scope containing an ultrasound or secondary-capture series shows the
     burned-in-pixel-data warning.
 
 ---
