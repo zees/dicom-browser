@@ -141,6 +141,7 @@ impl DeleteCapable for FilesystemBackend {
         self.with_db_connection(|conn| {
             let mut report = DeleteReport::default();
             let mut to_purge: Vec<String> = Vec::new();
+            let mut deleted_paths: Vec<String> = Vec::new();
 
             for (idx, target) in checked.iter().enumerate() {
                 let sop = &target.sop_instance_uid;
@@ -149,6 +150,7 @@ impl DeleteCapable for FilesystemBackend {
                         Ok(()) => {
                             report.deleted.push(sop.clone());
                             to_purge.push(sop.clone());
+                            deleted_paths.push(path.clone());
                         }
                         Err(e) => {
                             // A file that already vanished is fine — let the row go.
@@ -158,6 +160,7 @@ impl DeleteCapable for FilesystemBackend {
                             } else {
                                 report.deleted.push(sop.clone());
                                 to_purge.push(sop.clone());
+                                deleted_paths.push(path.clone());
                             }
                         }
                     },
@@ -172,12 +175,54 @@ impl DeleteCapable for FilesystemBackend {
             }
 
             delete_sops_in_root_txn(conn, &to_purge, &root)?;
+            self.prune_empty_dirs(&deleted_paths);
             Ok(report)
         })
     }
 
     fn removal_mode(&self) -> crate::backend::delete::RemovalMode {
         crate::backend::delete::RemovalMode::RecycleBin
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Empty-folder cleanup (plan-34 §3.5)
+// ---------------------------------------------------------------------------
+
+impl FilesystemBackend {
+    /// Remove directories left empty by a delete, walking upward from each
+    /// deleted file and stopping at the archive root.
+    ///
+    /// With a `patient/study/series` layout, deleting a whole series otherwise
+    /// leaves its folders behind. They are invisible to the scan (which filters
+    /// to files), so the index is unaffected — they just accumulate.
+    ///
+    /// `remove_dir` refuses a non-empty directory, which is what terminates the
+    /// walk and makes it safe against a concurrent write. Deliberately not
+    /// `trash::delete`: an empty directory the app itself created is not user
+    /// data worth putting in the recycle bin.
+    fn prune_empty_dirs(&self, deleted_paths: &[String]) {
+        // Both sides normalized the same way, so `starts_with` is a reliable
+        // containment test (DB paths come from `normalize_path_sep`).
+        let root = std::path::PathBuf::from(self.root_path_str());
+        for path in deleted_paths {
+            let mut dir = match std::path::Path::new(path).parent() {
+                Some(d) => d.to_path_buf(),
+                None => continue,
+            };
+            // Never remove the root itself, and never step outside it.
+            while dir != root && dir.starts_with(&root) {
+                if let Err(e) = std::fs::remove_dir(&dir) {
+                    log::debug!("[FS] delete: not pruning {}: {e}", dir.display());
+                    break;
+                }
+                log::debug!("[FS] delete: pruned empty {}", dir.display());
+                match dir.parent() {
+                    Some(p) => dir = p.to_path_buf(),
+                    None => break,
+                }
+            }
+        }
     }
 }
 
@@ -241,9 +286,66 @@ mod delete_tests {
                 name: None,
                 address: root.to_owned(),
                 query_on_connect: true,
+                store_layout: crate::config::StoreLayout::default(),
+                watch: crate::config::WatchMode::default(),
             },
             db.to_owned(),
         )
+    }
+
+    /// A delete under a `patient/study/series` layout must take the now-empty
+    /// folders with it, but never the archive root itself (plan-34 §3.5).
+    #[test]
+    fn prune_removes_empty_ancestors_but_not_the_root() {
+        let (dir, db, root) = temp_env();
+        let series_dir = dir.join("PAT001_Doe").join("20260902_Head").join("CT_Axial");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        let file = series_dir.join("img.dcm");
+        std::fs::write(&file, b"x").unwrap();
+
+        let conn = open_db(&db).unwrap();
+        conn.execute(
+            "INSERT INTO instances (file_path, file_mtime, patient_id, patient_name,
+                 patient_birth_date, patient_sex, study_instance_uid, study_date,
+                 study_description, accession_number, series_instance_uid, series_number,
+                 modality, series_description, sop_instance_uid, sop_class_uid, instance_number)
+             VALUES (?1, 0, 'PAT001', 'Doe', '', '', 'st', '', '', '', 'se', '', 'CT', '', 's1', '', '')",
+            params![file.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        finalize_db_connection(conn).unwrap();
+
+        let be = backend(&root, &db);
+        let target = DeleteTarget {
+            patient_id: "PAT001".to_owned(),
+            patient_name: "Doe".to_owned(),
+            study_instance_uid: "st".to_owned(),
+            study_date: String::new(),
+            study_description: String::new(),
+            series_instance_uid: "se".to_owned(),
+            modality: "CT".to_owned(),
+            series_description: String::new(),
+            sop_instance_uid: "s1".to_owned(),
+            sop_class_uid: String::new(),
+            instance_number: String::new(),
+            file_path: file.to_string_lossy().into_owned(),
+            shared: false,
+        };
+        let report = be
+            .delete_instances(
+                std::slice::from_ref(&target),
+                std::slice::from_ref(&target),
+                crate::backend::delete::CoverLevel::Instance,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(report.deleted, vec!["s1".to_owned()]);
+
+        assert!(!series_dir.exists(), "series folder not pruned");
+        assert!(!dir.join("PAT001_Doe").exists(), "patient folder not pruned");
+        assert!(dir.exists(), "archive root must survive");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

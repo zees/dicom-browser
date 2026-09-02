@@ -91,6 +91,10 @@ impl DicomBrowserApp {
                 } => {
                     self.on_patients_load_progress(browser_id, query_gen, processed, total, parsed)
                 }
+                TaskResult::FolderSynced {
+                    browser_ids,
+                    update,
+                } => self.on_folder_synced(&browser_ids, *update),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,
@@ -343,6 +347,11 @@ impl DicomBrowserApp {
                     deleted,
                     failed,
                 } => self.on_delete_done(browser_id, deleted, failed),
+                TaskResult::AnonymizeDone {
+                    browser_id,
+                    written,
+                    failed,
+                } => self.on_anonymize_done(browser_id, written, failed),
             }
         }
         // Avoid rendering all streamed updates in one frame when producers are

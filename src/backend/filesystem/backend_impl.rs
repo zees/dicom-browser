@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use rusqlite::params;
 use uuid::Uuid;
 
+use dicom_core::Tag;
+use dicom_core::value::Value as DicomValue;
 use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, warn};
@@ -22,6 +24,7 @@ use crate::backend::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
     RetrieveOutcome, RetrieveRef, Series, StudyQuery,
 };
+use crate::dicomhelper::store_layout::{MAX_STORE_PATH_LEN, PathParts, relative_dirs};
 
 // ---------------------------------------------------------------------------
 // DicomBackend implementation
@@ -414,8 +417,11 @@ impl DicomBackend for FilesystemBackend {
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         info!("FS store_instance: {}", file_path.display());
-        let dest_name = dicom_object::open_file(file_path)
-            .ok()
+        // Opened once for both the SOP UID and the folder names. A file we
+        // cannot read still gets stored — under its own name, in the root.
+        let obj = dicom_object::open_file(file_path).ok();
+        let dest_name = obj
+            .as_ref()
             .and_then(|obj| {
                 let uid = obj
                     .meta()
@@ -435,7 +441,8 @@ impl DicomBackend for FilesystemBackend {
             })
             .unwrap_or_else(|| format!("{}.dcm", Uuid::new_v4()));
 
-        let dest = self.root_path.join(&dest_name);
+        let parts = obj.as_ref().map(LayoutParts::from_object);
+        let dest = self.store_dir(parts.as_ref(), &dest_name).join(&dest_name);
         std::fs::copy(file_path, &dest).map_err(|e| {
             error!("FS store_instance: copy to {} failed: {e}", dest.display());
             BackendError(format!("FS store: copy to {}: {e}", dest.display()))
@@ -455,7 +462,8 @@ impl DicomBackend for FilesystemBackend {
         } else {
             format!("{uid}.dcm")
         };
-        let dest = self.root_path.join(&dest_name);
+        let parts = LayoutParts::from_object(obj);
+        let dest = self.store_dir(Some(&parts), &dest_name).join(&dest_name);
         info!("FS store_instance_object: sop={uid} → {}", dest.display());
         obj.write_to_file(&dest).map_err(|e| {
             error!(
@@ -465,5 +473,499 @@ impl DicomBackend for FilesystemBackend {
             BackendError(format!("FS store: write to {}: {e}", dest.display()))
         })?;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store folder layout (plan-34)
+// ---------------------------------------------------------------------------
+
+const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
+const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
+const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
+const TAG_STUDY_DESCRIPTION: Tag = Tag(0x0008, 0x1030);
+const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
+const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
+const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+
+fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
+    obj.element(tag)
+        .ok()
+        .and_then(|e| match e.value() {
+            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Owned counterpart of [`PathParts`], which borrows. Missing attributes come
+/// back empty and `relative_dirs` falls back to the UID (or `patient`), so a
+/// sparsely-populated object still gets a usable folder.
+struct LayoutParts {
+    patient_id: String,
+    patient_name: String,
+    study_date: String,
+    study_description: String,
+    study_uid: String,
+    modality: String,
+    series_description: String,
+    series_uid: String,
+}
+
+impl LayoutParts {
+    fn from_object(obj: &DefaultDicomObject) -> Self {
+        Self {
+            patient_id: prim_str(obj, TAG_PATIENT_ID),
+            patient_name: prim_str(obj, TAG_PATIENT_NAME),
+            study_date: prim_str(obj, TAG_STUDY_DATE),
+            study_description: prim_str(obj, TAG_STUDY_DESCRIPTION),
+            study_uid: prim_str(obj, TAG_STUDY_INSTANCE_UID),
+            modality: prim_str(obj, TAG_MODALITY),
+            series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
+            series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
+        }
+    }
+
+    fn as_parts(&self) -> PathParts<'_> {
+        PathParts {
+            patient_id: &self.patient_id,
+            patient_name: &self.patient_name,
+            study_date: &self.study_date,
+            study_description: &self.study_description,
+            study_uid: &self.study_uid,
+            modality: &self.modality,
+            series_description: &self.series_description,
+            series_uid: &self.series_uid,
+        }
+    }
+}
+
+impl FilesystemBackend {
+    /// Directory an instance named `file_name` should be written to.
+    ///
+    /// Degrades to the archive root — never fails — when there is no readable
+    /// object, when the layout is `Flat`, when the path would exceed the
+    /// platform limit, or when the directory cannot be created. A store must
+    /// not fail because of where we wanted to put it, and a root holding both
+    /// flat and nested files indexes correctly either way.
+    fn store_dir(&self, parts: Option<&LayoutParts>, file_name: &str) -> PathBuf {
+        let Some(parts) = parts else {
+            return self.root_path.clone();
+        };
+        let dirs = relative_dirs(self.store_layout, &parts.as_parts());
+        if dirs.is_empty() {
+            return self.root_path.clone();
+        }
+        let dest_dir = dirs
+            .iter()
+            .fold(self.root_path.clone(), |acc, c| acc.join(c));
+
+        let full_len = dest_dir.join(file_name).as_os_str().len();
+        if full_len > MAX_STORE_PATH_LEN {
+            warn!(
+                "FS store: {} chars exceeds the {MAX_STORE_PATH_LEN}-char limit; \
+                 storing in the archive root instead",
+                full_len
+            );
+            return self.root_path.clone();
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+            warn!(
+                "FS store: cannot create {}: {e}; storing in the archive root instead",
+                dest_dir.display()
+            );
+            return self.root_path.clone();
+        }
+        dest_dir
+    }
+}
+
+#[cfg(test)]
+mod store_layout_tests {
+    use super::*;
+    use crate::backend::filesystem::db::open_db;
+    use crate::config::{FileSystemConfig, StoreLayout};
+    use dicom_core::{DataElement, VR};
+    use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
+    const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    pub(super) fn temp_env() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dcmb-store-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("cache.db");
+        (dir, db)
+    }
+
+    pub(super) fn backend(root: &std::path::Path, db: &std::path::Path, layout: StoreLayout) -> FilesystemBackend {
+        FilesystemBackend::new(
+            FileSystemConfig {
+                name: None,
+                address: root.to_string_lossy().into_owned(),
+                query_on_connect: true,
+                store_layout: layout,
+                watch: crate::config::WatchMode::default(),
+            },
+            db.to_owned(),
+        )
+    }
+
+    pub(super) fn object(sop_uid: &str) -> DefaultDicomObject {
+        object_with(sop_uid, "1.2.3.4", "1.2.3.4.5")
+    }
+
+    /// Same patient, same study date/description and series modality/description
+    /// — only the UIDs differ. That is the collision case.
+    fn object_with(sop_uid: &str, study_uid: &str, series_uid: &str) -> DefaultDicomObject {
+        let obj = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(dicom_dictionary_std::tags::SOP_CLASS_UID, VR::UI, CT),
+            DataElement::new(dicom_dictionary_std::tags::SOP_INSTANCE_UID, VR::UI, sop_uid),
+            DataElement::new(dicom_dictionary_std::tags::PATIENT_ID, VR::LO, "PAT001"),
+            DataElement::new(dicom_dictionary_std::tags::PATIENT_NAME, VR::PN, "Doe^John"),
+            DataElement::new(dicom_dictionary_std::tags::STUDY_DATE, VR::DA, "20260902"),
+            DataElement::new(dicom_dictionary_std::tags::STUDY_DESCRIPTION, VR::LO, "Head"),
+            DataElement::new(
+                dicom_dictionary_std::tags::STUDY_INSTANCE_UID,
+                VR::UI,
+                study_uid,
+            ),
+            DataElement::new(dicom_dictionary_std::tags::MODALITY, VR::CS, "CT"),
+            DataElement::new(dicom_dictionary_std::tags::SERIES_DESCRIPTION, VR::LO, "Axial"),
+            DataElement::new(
+                dicom_dictionary_std::tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                series_uid,
+            ),
+            DataElement::new(dicom_dictionary_std::tags::SERIES_NUMBER, VR::IS, "1"),
+            DataElement::new(dicom_dictionary_std::tags::INSTANCE_NUMBER, VR::IS, "1"),
+        ]);
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid(CT)
+            .media_storage_sop_instance_uid(sop_uid)
+            .transfer_syntax(EXPLICIT_VR_LE)
+            .build()
+            .unwrap();
+        obj.with_exact_meta(meta)
+    }
+
+    /// The expected nested location for `object()`. Built from the same
+    /// `relative_dirs` the backend uses, because the study and series folders
+    /// carry a UID digest that keeps same-labelled objects apart.
+    fn nested(root: &std::path::Path, sop: &str) -> PathBuf {
+        let dirs = relative_dirs(
+            StoreLayout::PatientStudySeries,
+            &PathParts {
+                patient_id: "PAT001",
+                patient_name: "Doe^John",
+                study_date: "20260902",
+                study_description: "Head",
+                study_uid: "1.2.3.4",
+                modality: "CT",
+                series_description: "Axial",
+                series_uid: "1.2.3.4.5",
+            },
+        );
+        // Shape check: readable prefixes, patient folder undigested.
+        assert_eq!(dirs[0], "PAT001_Doe^John");
+        assert!(dirs[1].starts_with("20260902_Head_"), "{}", dirs[1]);
+        assert!(dirs[2].starts_with("CT_Axial_"), "{}", dirs[2]);
+        dirs.iter()
+            .fold(root.to_path_buf(), |acc, d| acc.join(d))
+            .join(format!("{sop}.dcm"))
+    }
+
+    /// Rows straight from the DB, **without** triggering a scan — otherwise a
+    /// `sync_paths` test would be satisfied by the full rescan that
+    /// `query_studies` performs.
+    pub(super) fn db_rows(be: &FilesystemBackend) -> Vec<String> {
+        let conn = open_db(&be.db_path).unwrap();
+        let mut stmt = conn.prepare("SELECT file_path FROM instances").unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
+    }
+
+    fn indexed_paths(be: &FilesystemBackend) -> Vec<String> {
+        let patients = be.query_studies(&StudyQuery::default()).unwrap();
+        assert!(!patients.is_empty(), "expected at least one patient");
+        let conn = open_db(&be.db_path).unwrap();
+        let mut stmt = conn.prepare("SELECT file_path FROM instances").unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
+    }
+
+    #[test]
+    fn hierarchy_lands_at_expected_path_and_indexes() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::PatientStudySeries);
+        let sop = "1.2.826.0.1.3680043.9.7777.1";
+        be.store_instance_object(&object(sop)).unwrap();
+
+        assert!(nested(&dir, sop).is_file(), "not written to the nested path");
+
+        let patients = be.query_studies(&StudyQuery::default()).unwrap();
+        assert_eq!(patients.len(), 1);
+        assert_eq!(patients[0].patient_id, "PAT001");
+        assert_eq!(patients[0].studies.len(), 1);
+        assert_eq!(patients[0].studies[0].study_instance_uid, "1.2.3.4");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flat_layout_still_writes_into_the_root() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.7777.2";
+        be.store_instance_object(&object(sop)).unwrap();
+
+        assert!(dir.join(format!("{sop}.dcm")).is_file());
+        assert!(!nested(&dir, sop).exists());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn storing_twice_overwrites_in_place() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::PatientStudySeries);
+        let sop = "1.2.826.0.1.3680043.9.7777.3";
+        be.store_instance_object(&object(sop)).unwrap();
+        be.store_instance_object(&object(sop)).unwrap();
+
+        assert_eq!(indexed_paths(&be).len(), 1, "duplicate row for one SOP");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The upgrade scenario: a root that already holds flat files gains nested
+    /// ones. Both must index, because every row is keyed by its own full path.
+    #[test]
+    fn mixed_flat_and_nested_root_indexes_both() {
+        let (dir, db) = temp_env();
+        let flat_sop = "1.2.826.0.1.3680043.9.7777.4";
+        let nested_sop = "1.2.826.0.1.3680043.9.7777.5";
+
+        let flat = backend(&dir, &db, StoreLayout::Flat);
+        flat.store_instance_object(&object(flat_sop)).unwrap();
+
+        let hier = backend(&dir, &db, StoreLayout::PatientStudySeries);
+        hier.store_instance_object(&object(nested_sop)).unwrap();
+
+        let paths = indexed_paths(&hier);
+        assert_eq!(paths.len(), 2, "expected both files indexed: {paths:?}");
+        assert!(paths.iter().any(|p| p.contains(flat_sop)));
+        assert!(paths.iter().any(|p| p.contains(nested_sop)));
+        assert!(dir.join(format!("{flat_sop}.dcm")).is_file());
+        assert!(nested(&dir, nested_sop).is_file());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two studies of one patient with the same date and description, and two
+    /// series with the same modality and description, must not share a folder.
+    #[test]
+    fn same_labelled_studies_and_series_do_not_share_a_folder() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::PatientStudySeries);
+        be.store_instance_object(&object_with("1.2.826.0.1.3680043.9.7777.7", "1.2.3.4", "1.2.3.4.5"))
+            .unwrap();
+        be.store_instance_object(&object_with("1.2.826.0.1.3680043.9.7777.8", "1.2.3.9", "1.2.3.9.5"))
+            .unwrap();
+
+        let paths = indexed_paths(&be);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        let parents: std::collections::HashSet<PathBuf> = paths
+            .iter()
+            .map(|p| std::path::Path::new(p).parent().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(parents.len(), 2, "distinct studies shared a folder: {paths:?}");
+
+        // Both studies still sit under the one patient folder.
+        let patient_dirs: std::collections::HashSet<PathBuf> = parents
+            .iter()
+            .map(|p| p.parent().unwrap().parent().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(patient_dirs.len(), 1, "patient folder was split");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_instance_from_file_uses_the_layout() {
+        let (dir, db) = temp_env();
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let sop = "1.2.826.0.1.3680043.9.7777.6";
+        let src = src_dir.join("input.dcm");
+        object(sop).write_to_file(&src).unwrap();
+
+        // Store into a *separate* root so the source copy is not itself indexed.
+        let root = dir.join("archive");
+        std::fs::create_dir_all(&root).unwrap();
+        let be = backend(&root, &db, StoreLayout::PatientStudySeries);
+        be.store_instance(&src).unwrap();
+
+        assert!(nested(&root, sop).is_file());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental watch sync (plan-35)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod watch_sync_tests {
+    use super::store_layout_tests::*;
+    use crate::backend::watch::WatchableRoot;
+    use crate::config::StoreLayout;
+
+    #[test]
+    fn sync_paths_indexes_a_new_file() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.6666.1";
+        let path = dir.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+
+        assert!(db_rows(&be).is_empty(), "nothing should be indexed yet");
+        assert!(!be.sync_paths(std::slice::from_ref(&path)).unwrap().is_empty(), "expected a change");
+
+        let rows = db_rows(&be);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains(sop));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_paths_is_idempotent_when_nothing_changed() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.6666.2";
+        let path = dir.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+
+        assert!(!be.sync_paths(std::slice::from_ref(&path)).unwrap().is_empty());
+        // Second call sees the same mtime: no work, and the caller is told so
+        // it can skip a pointless UI refresh.
+        assert!(be.sync_paths(&[path]).unwrap().is_empty(), "expected no change");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_paths_removes_a_vanished_file() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.6666.3";
+        let path = dir.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+        be.sync_paths(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(db_rows(&be).len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!be.sync_paths(&[path]).unwrap().is_empty(), "expected a change");
+        assert!(db_rows(&be).is_empty(), "row survived the file");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A directory event must reconcile the whole subtree, not be ignored —
+    /// this is how a newly created patient folder full of files arrives, and it
+    /// closes the inotify race where per-file events for a brand-new directory
+    /// are never delivered.
+    #[test]
+    fn sync_paths_walks_a_new_directory() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sub = dir.join("PAT001").join("study").join("series");
+        std::fs::create_dir_all(&sub).unwrap();
+        for n in 0..3 {
+            let sop = format!("1.2.826.0.1.3680043.9.6666.4{n}");
+            object(&sop).write_to_file(sub.join(format!("{sop}.dcm"))).unwrap();
+        }
+
+        // Only the top folder is named, as a recursive create event would.
+        assert!(!be.sync_paths(&[dir.join("PAT001")]).unwrap().is_empty());
+        assert_eq!(db_rows(&be).len(), 3, "subtree not walked");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_paths_removes_every_row_under_a_deleted_directory() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sub = dir.join("PAT001");
+        std::fs::create_dir_all(&sub).unwrap();
+        for n in 0..3 {
+            let sop = format!("1.2.826.0.1.3680043.9.6666.5{n}");
+            object(&sop).write_to_file(sub.join(format!("{sop}.dcm"))).unwrap();
+        }
+        be.sync_paths(std::slice::from_ref(&sub)).unwrap();
+        assert_eq!(db_rows(&be).len(), 3);
+
+        std::fs::remove_dir_all(&sub).unwrap();
+        assert!(!be.sync_paths(&[sub]).unwrap().is_empty());
+        assert!(db_rows(&be).is_empty(), "rows survived the folder");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Events can name paths outside the root we asked about. Indexing those
+    /// would attribute another archive's files to this one.
+    #[test]
+    fn sync_paths_ignores_paths_outside_the_root() {
+        let (dir, db) = temp_env();
+        let root = dir.join("archive");
+        let outside = dir.join("elsewhere");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let sop = "1.2.826.0.1.3680043.9.6666.6";
+        let stray = outside.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&stray).unwrap();
+
+        let be = backend(&root, &db, StoreLayout::Flat);
+        assert!(be.sync_paths(&[stray]).unwrap().is_empty(), "outside path was accepted");
+        assert!(db_rows(&be).is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    /// A vanished root (unmounted share, disconnected drive) must not be read
+    /// as "every file was deleted" — that would wipe an index which is
+    /// expensive to rebuild and still describes what was there.
+    #[test]
+    fn sync_paths_leaves_the_index_alone_when_the_root_vanishes() {
+        let (dir, db) = temp_env();
+        let root = dir.join("archive");
+        std::fs::create_dir_all(&root).unwrap();
+        let be = backend(&root, &db, StoreLayout::Flat);
+
+        let sop = "1.2.826.0.1.3680043.9.6666.7";
+        let path = root.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+        be.sync_paths(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(db_rows(&be).len(), 1);
+
+        // The whole root disappears, and the watcher reports it.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(be.sync_paths(std::slice::from_ref(&root)).unwrap().is_empty(), "expected no change");
+        assert_eq!(db_rows(&be).len(), 1, "index was wiped by an unreachable root");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

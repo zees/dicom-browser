@@ -169,6 +169,14 @@ pub(super) fn show_active_tab_content(
             TabContent::CreateZip { viewer } => {
                 viewer.show_inline(ui);
             }
+            TabContent::Anonymize { viewer, .. } => {
+                if let Some(request) = viewer.show_inline(ui) {
+                    actions.push(TabAction::StartAnonymize {
+                        tab_idx: active,
+                        request: Box::new(request),
+                    });
+                }
+            }
             TabContent::Delete { viewer, .. } => {
                 if let Some(request) = viewer.show_inline(ui) {
                     actions.push(TabAction::StartDelete {

@@ -342,6 +342,7 @@ impl DicomBrowserApp {
         let built = crate::backend::recording_backend::build_recording_backend(conn.clone());
         bt.reference_backend = built.reference;
         bt.delete_backend = built.delete;
+        bt.watch_backend = built.watch;
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
         bt.connection = Some(conn);
@@ -426,6 +427,7 @@ impl DicomBrowserApp {
         let built = crate::backend::recording_backend::build_recording_backend(conn.clone());
         bt.reference_backend = built.reference;
         bt.delete_backend = built.delete;
+        bt.watch_backend = built.watch;
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
         bt.connection = Some(conn);

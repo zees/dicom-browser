@@ -471,6 +471,14 @@ impl DicomBrowserApp {
                 if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
                     self.refresh_tab_from_backend(self.active_browser);
                 }
+                // The folder changed underneath us and the index has already
+                // been reconciled; only the tree is behind (plan-35 4.4).
+                if self.browser_tabs[self.active_browser].folder_changed {
+                    ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(0xE8, 0xA3, 0x3D)))
+                        .on_hover_text(
+                            "This folder changed on disk. Press ⟳ to show the new contents.",
+                        );
+                }
                 if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
                     for v in &mut self.browser_tabs[self.active_browser]
                         .tree_state

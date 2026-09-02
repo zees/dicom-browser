@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use crate::app::TempDirGuard;
-use crate::ui::create_zip_tab::{CreateZipTab, ZipMsg};
+use crate::ui::create_zip_tab::{CreateZipTab, SCOPE_TREE_SALT};
 
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, ViewerTab};
 
 impl DicomBrowserApp {
-    /// Open a "Create Zip file…" tab for the selected scope and spawn the
-    /// background query + retrieval worker.
+    /// Open a "Create Zip file…" tab for the selected scope. The scope tree,
+    /// the temp folder and the background query + retrieval are set up by
+    /// [`DicomBrowserApp::prepare_scope_fetch`], which the Anonymize tab shares.
     pub(super) fn handle_create_zip(
         &mut self,
         pi: usize,
@@ -17,170 +17,23 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         ui: &mut egui::Ui,
     ) {
-        use super::super::create_zip_worker::{ZipWorkerScope, run_zip_worker};
-
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
-            self.status = "No active backend".to_owned();
+        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Zip", SCOPE_TREE_SALT, ui)
+        else {
             return;
         };
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let patient_name = patient.patient_name.clone();
-        let patient_id = patient.patient_id.clone();
 
-        // Per-tab temporary folder for retrieved instances. Wrapped in a
-        // shared guard so it is removed only once both the tab and the worker
-        // have released it. `cancel` lets the tab stop the worker on close.
-        let temp_dir =
-            std::env::temp_dir().join(format!("dicom-browser-zip-{}", uuid::Uuid::new_v4()));
-        if let Err(e) = std::fs::create_dir_all(&temp_dir) {
-            self.status = format!("Failed to create temp folder: {e}");
-            return;
-        }
-        let temp_guard = Arc::new(TempDirGuard { path: temp_dir });
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        // Tab strip label + hover label for the chosen scope.
-        let (tab_label, context_label) = match (si, ri, ii) {
-            (Some(si), Some(ri), Some(ii)) => {
-                let series = &patient.studies[si].series[ri];
-                let inst = &series.instances[ii];
-                (
-                    format!("Zip: #{}", inst.instance_number),
-                    format!(
-                        "Instance #{} of [{}] {}",
-                        inst.instance_number, series.modality, series.series_description
-                    ),
-                )
-            }
-            (Some(si), Some(ri), None) => {
-                let series = &patient.studies[si].series[ri];
-                (
-                    format!("Zip: [{}] {}", series.modality, series.series_description),
-                    format!(
-                        "Series [{}] {} ({} img)",
-                        series.modality,
-                        series.series_description,
-                        series.instances.len()
-                    ),
-                )
-            }
-            (Some(si), _, _) => {
-                let study = &patient.studies[si];
-                (
-                    format!("Zip: {}", study.study_description),
-                    format!("Study {} – {}", study.study_date, study.study_description),
-                )
-            }
-            _ => (
-                format!("Zip: {}", patient_name),
-                format!("Patient {} [{}]", patient_name, patient_id),
-            ),
-        };
-
-        let (tx, rx) = std::sync::mpsc::channel::<ZipMsg>();
-        let mut tab = CreateZipTab::new(
-            context_label,
-            patient_name,
-            patient_id,
-            Arc::clone(&temp_guard),
-            Arc::clone(&cancel),
-            rx,
+        let tab = CreateZipTab::new(
+            open.context_label,
+            open.tree,
+            Arc::clone(&open.temp_guard),
+            Arc::clone(&open.cancel),
+            open.rx,
         );
-
-        // Seed the initial tree from the in-memory model and build the worker scope.
-        let scope = match (si, ri, ii) {
-            // Patient scope: every study of the patient.
-            (None, _, _) => {
-                let mut uids = Vec::new();
-                for study in &patient.studies {
-                    tab.seed_study(
-                        study.study_instance_uid.clone(),
-                        study.study_date.clone(),
-                        study.study_description.clone(),
-                        true,
-                        true,
-                    );
-                    uids.push(study.study_instance_uid.clone());
-                }
-                ZipWorkerScope::Studies(uids)
-            }
-            // Study scope.
-            (Some(si), None, _) => {
-                let study = &patient.studies[si];
-                tab.seed_study(
-                    study.study_instance_uid.clone(),
-                    study.study_date.clone(),
-                    study.study_description.clone(),
-                    true,
-                    true,
-                );
-                ZipWorkerScope::Studies(vec![study.study_instance_uid.clone()])
-            }
-            // Series scope.
-            (Some(si), Some(ri), None) => {
-                let study = &patient.studies[si];
-                let series = &study.series[ri];
-                tab.seed_study(
-                    study.study_instance_uid.clone(),
-                    study.study_date.clone(),
-                    study.study_description.clone(),
-                    false,
-                    true,
-                );
-                tab.seed_series(
-                    &study.study_instance_uid,
-                    series.series_instance_uid.clone(),
-                    series.modality.clone(),
-                    series.series_description.clone(),
-                    true,
-                    true,
-                );
-                ZipWorkerScope::Series(vec![(
-                    study.study_instance_uid.clone(),
-                    series.series_instance_uid.clone(),
-                    series.modality.clone(),
-                )])
-            }
-            // Instance scope.
-            (Some(si), Some(ri), Some(ii)) => {
-                let study = &patient.studies[si];
-                let series = &study.series[ri];
-                let inst = &series.instances[ii];
-                tab.seed_study(
-                    study.study_instance_uid.clone(),
-                    study.study_date.clone(),
-                    study.study_description.clone(),
-                    false,
-                    true,
-                );
-                tab.seed_series(
-                    &study.study_instance_uid,
-                    series.series_instance_uid.clone(),
-                    series.modality.clone(),
-                    series.series_description.clone(),
-                    false,
-                    true,
-                );
-                tab.seed_instance(
-                    &study.study_instance_uid,
-                    &series.series_instance_uid,
-                    inst.sop_instance_uid.clone(),
-                    inst.sop_class_uid.clone(),
-                    inst.instance_number.clone(),
-                );
-                ZipWorkerScope::Instances(vec![(
-                    study.study_instance_uid.clone(),
-                    series.series_instance_uid.clone(),
-                    inst.sop_instance_uid.clone(),
-                    inst.sop_class_uid.clone(),
-                )])
-            }
-        };
 
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
-            label: tab_label,
+            label: open.tab_label,
             detail: None,
             content: TabContent::CreateZip {
                 viewer: Box::new(tab),
@@ -188,16 +41,5 @@ impl DicomBrowserApp {
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
-
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let ctx = ui.ctx().clone();
-        std::thread::spawn(move || {
-            run_zip_worker(backend, scope, temp_guard, cancel, tx, ctx);
-        });
     }
 }
