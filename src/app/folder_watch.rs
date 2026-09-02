@@ -1,0 +1,222 @@
+//! Watching open folder connections for outside changes (plan-35, phase 1).
+//!
+//! Shaped after [`FhirState`](crate::app::fhir_state::FhirState), the other
+//! external-event source in this app: background machinery owned by the app,
+//! drained once per frame by [`FolderWatchState::pump`], stopped on `Drop`.
+//!
+//! What arrives here is a *coalesced set of changed paths*, which is exactly
+//! the input `WatchableRoot::sync_paths` takes — the reconciliation itself is
+//! incremental and never re-walks the whole root.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use log::{debug, info, warn};
+use notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_mini::{DebouncedEvent, Debouncer, new_debouncer};
+
+use crate::backend::DicomBackend;
+use crate::backend::watch::WatchableRoot;
+use crate::config::WatchMode;
+
+/// Quiet period the debouncer coalesces over.
+///
+/// A send into a watched folder writes hundreds of files; without this the app
+/// would sync once per file. Long enough to batch a burst, short enough that a
+/// single dropped-in study feels immediate.
+const DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// One watcher, shared by every tab open on the same root.
+struct WatchEntry {
+    /// Dropping this unwatches. Never read — held for its `Drop`.
+    _debouncer: Debouncer<RecommendedWatcher>,
+    rx: mpsc::Receiver<Vec<PathBuf>>,
+    /// Tabs currently open on this root; the watcher lives while any remain.
+    browser_ids: Vec<u64>,
+    /// The handle used to reconcile the index for this root.
+    backend: Arc<dyn WatchableRoot>,
+    /// The same connection, for the node-content queries.
+    query: Arc<dyn DicomBackend>,
+}
+
+/// One tab's request to watch a root.
+pub struct WatchRequest {
+    pub browser_id: u64,
+    pub mode: WatchMode,
+    pub watch: Arc<dyn WatchableRoot>,
+    /// The same connection as a query backend, so the worker can re-read the
+    /// series of an expanded study through the ordinary `query_series`.
+    pub query: Arc<dyn DicomBackend>,
+}
+
+/// A batch of changed paths under one root, ready to be synced.
+pub struct FolderChange {
+    pub browser_ids: Vec<u64>,
+    pub backend: Arc<dyn WatchableRoot>,
+    pub query: Arc<dyn DicomBackend>,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct FolderWatchState {
+    /// Keyed by the root's display string, so two tabs on one folder share a
+    /// single watcher.
+    watches: HashMap<String, WatchEntry>,
+}
+
+impl FolderWatchState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start watchers for roots that want one and stop those no longer open.
+    ///
+    /// `wanted` is `(browser_id, mode, backend)` for every open tab whose
+    /// backend is watchable — the caller filters by connection, this decides
+    /// what that means for the watcher set.
+    pub fn sync_watches(&mut self, wanted: &[WatchRequest]) {
+        // Group the requests by root, dropping the ones switched off.
+        let mut by_root: HashMap<String, WatchGroup> = HashMap::new();
+        for req in wanted {
+            if matches!(req.mode, WatchMode::Off) {
+                continue;
+            }
+            let key = req.watch.watch_root().to_string_lossy().into_owned();
+            by_root
+                .entry(key)
+                .and_modify(|(ids, _, _, _)| ids.push(req.browser_id))
+                .or_insert_with(|| {
+                    (
+                        vec![req.browser_id],
+                        req.mode,
+                        Arc::clone(&req.watch),
+                        Arc::clone(&req.query),
+                    )
+                });
+        }
+
+        // Stop watchers whose root no longer has an open tab.
+        self.watches.retain(|root, _| {
+            let keep = by_root.contains_key(root);
+            if !keep {
+                info!("folder watch: stopped watching {root}");
+            }
+            keep
+        });
+
+        // Start the missing ones, and refresh the tab list on those we keep.
+        for (root, (ids, mode, backend, query)) in by_root {
+            if let Some(entry) = self.watches.get_mut(&root) {
+                entry.browser_ids = ids;
+                entry.query = query;
+                continue;
+            }
+            match start_watcher(&backend, mode) {
+                Ok((debouncer, rx)) => {
+                    info!("folder watch: watching {root} ({mode:?})");
+                    self.watches.insert(
+                        root,
+                        WatchEntry {
+                            _debouncer: debouncer,
+                            rx,
+                            browser_ids: ids,
+                            backend,
+                            query,
+                        },
+                    );
+                }
+                Err(e) => {
+                    // Not fatal: the folder simply behaves as it did before,
+                    // and the user can still refresh by hand.
+                    warn!("folder watch: cannot watch {root}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Drain every watcher once per frame. Returns one batch per root that
+    /// reported changes, with duplicate paths collapsed.
+    #[must_use]
+    pub fn pump(&mut self) -> Vec<FolderChange> {
+        let mut out = Vec::new();
+        for (root, entry) in &mut self.watches {
+            let mut paths: Vec<PathBuf> = Vec::new();
+            // Several debounce ticks can land between two frames.
+            while let Ok(batch) = entry.rx.try_recv() {
+                paths.extend(batch);
+            }
+            if paths.is_empty() {
+                continue;
+            }
+            paths.sort();
+            paths.dedup();
+            debug!("folder watch: {} changed path(s) under {root}", paths.len());
+            out.push(FolderChange {
+                browser_ids: entry.browser_ids.clone(),
+                backend: Arc::clone(&entry.backend),
+                query: Arc::clone(&entry.query),
+                paths,
+            });
+        }
+        out
+    }
+}
+
+impl Drop for FolderWatchState {
+    fn drop(&mut self) {
+        // Dropping each `Debouncer` releases its OS watch and joins its thread.
+        self.watches.clear();
+    }
+}
+
+/// The tabs, mode and handles collected for one root in `sync_watches`.
+type WatchGroup = (Vec<u64>, WatchMode, Arc<dyn WatchableRoot>, Arc<dyn DicomBackend>);
+
+type StartedWatcher = (Debouncer<RecommendedWatcher>, mpsc::Receiver<Vec<PathBuf>>);
+
+/// Build a debounced recursive watcher for `backend`'s root.
+///
+/// The debouncer's own thread forwards batches over an `mpsc` channel, so
+/// `pump` never blocks the UI thread.
+fn start_watcher(
+    backend: &Arc<dyn WatchableRoot>,
+    mode: WatchMode,
+) -> Result<StartedWatcher, notify::Error> {
+    let root = backend.watch_root();
+    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+
+    let config = match mode {
+        // `Poll` re-stats the whole tree every interval — the cost the
+        // incremental sync exists to avoid — so it is opt-in, for shares whose
+        // kernel never reports remote writes.
+        WatchMode::Poll { secs } => notify::Config::default()
+            .with_poll_interval(Duration::from_secs(u64::from(secs.max(1))))
+            .with_compare_contents(false),
+        WatchMode::Native | WatchMode::Off => notify::Config::default(),
+    };
+
+    let mut debouncer = new_debouncer(DEBOUNCE, move |res: notify_debouncer_mini::DebounceEventResult| {
+        match res {
+            Ok(events) => {
+                let paths: Vec<PathBuf> =
+                    events.into_iter().map(|e: DebouncedEvent| e.path).collect();
+                if !paths.is_empty() {
+                    // Receiver gone means the app dropped the watch; nothing to do.
+                    let _ = tx.send(paths);
+                }
+            }
+            Err(e) => warn!("folder watch: {e}"),
+        }
+    })?;
+
+    debouncer
+        .watcher()
+        .configure(config)
+        .map(|_| ())
+        .unwrap_or_else(|e| debug!("folder watch: config not applied: {e}"));
+    debouncer.watcher().watch(&root, RecursiveMode::Recursive)?;
+    Ok((debouncer, rx))
+}

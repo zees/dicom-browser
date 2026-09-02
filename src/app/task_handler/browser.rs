@@ -4,7 +4,7 @@ use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
 use super::super::instance_title::instance_title;
-use super::super::types::{BrowseHint, PatientTag, TabContent, TabGroup};
+use super::super::types::{BrowseHint, FolderUpdate, PatientTag, TabContent, TabGroup};
 
 fn patient_sort_key(value: &str) -> String {
     value.trim().to_lowercase()
@@ -64,6 +64,84 @@ impl DicomBrowserApp {
                 self.tab_status_prefix(bi)
             )
         };
+    }
+
+    /// A watched folder finished reconciling — apply the change to the tree in
+    /// place (plan-35 §4.3).
+    ///
+    /// Not a reload: re-querying would discard every lazily-loaded series and
+    /// would force the positional view state to be re-keyed, because
+    /// `on_patients_loaded` rebuilds and sorts. Mutating avoids both, and the
+    /// node content in `update` came from the same queries a reload would have
+    /// used, so nothing here reconstructs a node by hand.
+    pub(super) fn on_folder_synced(&mut self, browser_ids: &[u64], update: FolderUpdate) {
+        if update.failed {
+            // The index is up to date but the tree could not be, so tell the
+            // user rather than showing something stale as if it were fresh.
+            self.flag_folders_changed(browser_ids);
+            return;
+        }
+        if update.touched_studies.is_empty() {
+            return; // the events turned out to be nothing
+        }
+
+        let mut any_structural = false;
+        for id in browser_ids {
+            let Some(bi) = self.browser_idx_by_id(*id) else {
+                continue;
+            };
+            // A query is rebuilding this tab wholesale; its result is fresher
+            // than this delta, so let it win rather than racing it.
+            if self.browser_tabs[bi].loading_patients {
+                self.browser_tabs[bi].folder_changed = true;
+                continue;
+            }
+
+            let tab = &mut self.browser_tabs[bi];
+            let mut cursor = crate::app::tree_update::TreeCursor {
+                patients: &mut tab.patients,
+                state: &mut tab.tree_state,
+                selection: &mut tab.selection,
+            };
+            let outcome = crate::app::tree_update::apply_study_refresh(
+                &mut cursor,
+                &update.touched_studies,
+                update.fresh.clone(),
+            );
+            for (patient_id, study_uid, series) in &update.series {
+                crate::app::tree_update::apply_series_refresh(
+                    &mut cursor,
+                    patient_id,
+                    study_uid,
+                    series.clone(),
+                );
+            }
+
+            if outcome.structural {
+                any_structural = true;
+                // Search marks are positional indices into the patient tree and
+                // have no identity to re-key by; recomputing them is the
+                // search's job, not the watcher's.
+                tab.search_marks.clear();
+            }
+            if outcome.needs_refresh {
+                tab.folder_changed = true;
+            }
+        }
+
+        if any_structural {
+            self.status = "Folder updated.".to_owned();
+        }
+    }
+
+    /// Fall back to the "folder changed" badge for these tabs.
+    fn flag_folders_changed(&mut self, browser_ids: &[u64]) {
+        for id in browser_ids {
+            if let Some(bi) = self.browser_idx_by_id(*id) {
+                self.browser_tabs[bi].folder_changed = true;
+            }
+        }
+        self.status = "Folder changed on disk — press ⟳ to reload.".to_owned();
     }
 
     pub(super) fn on_patients_loaded(

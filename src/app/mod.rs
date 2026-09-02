@@ -10,6 +10,8 @@ mod diff;
 mod dose_worker;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
+pub(crate) mod folder_watch;
+pub(crate) mod tree_update;
 mod for_graph;
 mod frame_decode;
 mod instance_title;
@@ -171,6 +173,13 @@ pub struct DicomBrowserApp {
     pub(super) fhir_state: crate::app::fhir_state::FhirState,
     // Whether the one-time startup FHIR-subscription discovery sweep has run.
     fhir_startup_done: bool,
+
+    // Watches the folders of open filesystem tabs and reconciles the index when
+    // they change underneath us (plan-35).
+    pub(super) folder_watch: crate::app::folder_watch::FolderWatchState,
+    // Hash of the open tabs' watch-relevant state; the watcher set is only
+    // rebuilt when this changes, not every frame.
+    pub(super) folder_watch_signature: Option<u64>,
 
     // True while an MPR viewer is covering the full window (no panels, no title bar).
     mpr_fullscreen: bool,
@@ -347,6 +356,8 @@ impl DicomBrowserApp {
                 crate::app::fhir_state::FhirState::new(client_id, s.webhook_bind_port)
             },
             fhir_startup_done: false,
+            folder_watch: crate::app::folder_watch::FolderWatchState::new(),
+            folder_watch_signature: None,
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
                 None

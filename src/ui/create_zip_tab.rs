@@ -27,6 +27,8 @@ use egui::{Color32, RichText};
 use crate::app::TempDirGuard;
 use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
+use crate::config::StoreLayout;
+use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::ui::scope_tree::ScopeTree;
 
 /// Row-id prefix for this tab's scope tree.
@@ -41,38 +43,6 @@ enum ZipStatus {
     Running { done: usize, total: usize },
     Done(PathBuf),
     Error(String),
-}
-
-/// Replace characters that are illegal in path components and trim trailing
-/// dots/whitespace (Windows). Returns `_` for an otherwise-empty result.
-fn sanitize(s: &str) -> String {
-    let mapped: String = s
-        .chars()
-        .map(|c| {
-            if "\\/:*?\"<>|".contains(c) || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = mapped.trim().trim_end_matches('.').trim();
-    if trimmed.is_empty() {
-        "_".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-/// Sanitize `label`, but fall back to `fallback` (e.g. a UID) when the label has
-/// no meaningful content (empty, only separators, or only whitespace).
-fn sanitize_or(label: &str, fallback: &str) -> String {
-    let meaningful = label.chars().any(|c| c.is_alphanumeric());
-    if meaningful {
-        sanitize(label)
-    } else {
-        sanitize(fallback)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -183,25 +153,33 @@ impl CreateZipTab {
 
     fn collect_entries(&self) -> Vec<ZipEntry> {
         let mut out = Vec::new();
-        let patient_dir = sanitize_or(
-            &format!("{}_{}", self.tree.patient_id(), self.tree.patient_name()),
-            "patient",
-        );
+        // Same folder names the filesystem backend stores under, from one
+        // implementation (plan-34 3.2) -- an unzipped export and a
+        // "Send to folder" of the same patient look identical. The study and
+        // series folders carry a UID digest, so two studies recorded on one day
+        // with the same description do not merge.
+        let patient_id = self.tree.patient_id();
+        let patient_name = self.tree.patient_name();
         self.tree.for_each_selected(|inst| {
-            let study_dir = sanitize_or(
-                &format!("{}_{}", inst.study_date, inst.study_description),
-                inst.study_uid,
-            );
-            let series_dir = sanitize_or(
-                &format!("{}_{}", inst.modality, inst.series_description),
-                inst.series_uid,
+            let dirs = relative_dirs(
+                StoreLayout::PatientStudySeries,
+                &PathParts {
+                    patient_id,
+                    patient_name,
+                    study_date: inst.study_date,
+                    study_description: inst.study_description,
+                    study_uid: inst.study_uid,
+                    modality: inst.modality,
+                    series_description: inst.series_description,
+                    series_uid: inst.series_uid,
+                },
             );
             out.push(ZipEntry {
                 archive_path: format!(
                     "{}/{}/{}/{}.dcm",
-                    patient_dir,
-                    study_dir,
-                    series_dir,
+                    dirs[0],
+                    dirs[1],
+                    dirs[2],
                     sanitize(inst.sop_uid)
                 ),
                 source: inst.path.to_owned(),

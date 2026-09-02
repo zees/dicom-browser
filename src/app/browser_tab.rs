@@ -97,6 +97,12 @@ pub(super) struct BrowserTab {
     /// Only populated for backends that support deletion; enables the
     /// Delete / Delete-tree commands.
     pub delete_backend: Option<Arc<dyn DeleteCapable>>,
+    /// Only populated for backends whose storage is a watchable directory tree
+    /// (filesystem). Drives the folder watcher (plan-35).
+    pub watch_backend: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
+    /// Set when the watcher found the folder changed but the tree was not
+    /// reloaded. Cleared by the next refresh.
+    pub folder_changed: bool,
     /// Holds the extracted temp dir alive while a zip-backed backend is active.
     pub backend_zip_guard: Option<Arc<TempDirGuard>>,
     /// Every instance this tab's session fetched, filed by the
@@ -179,6 +185,8 @@ impl BrowserTab {
             backend: None,
             reference_backend: None,
             delete_backend: None,
+            watch_backend: None,
+            folder_changed: false,
             backend_zip_guard: None,
             instance_record: Arc::new(InstanceRecord::default()),
             instance_refs: std::collections::HashMap::new(),

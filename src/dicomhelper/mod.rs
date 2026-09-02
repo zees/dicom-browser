@@ -7,3 +7,4 @@ pub mod embedded_decode;
 pub mod open;
 pub mod private_attributes;
 pub mod sop_class_lookup;
+pub mod store_layout;
