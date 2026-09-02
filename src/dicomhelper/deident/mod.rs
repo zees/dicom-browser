@@ -214,6 +214,21 @@ impl Deidentifier {
         &self.config
     }
 
+    /// The `(patient_id, patient_name)` the job writes, as the output folder
+    /// names need them. `Remove` leaves the attribute empty in the object, so
+    /// the folder name falls back to a fixed placeholder rather than an empty
+    /// path component.
+    pub fn replacement_identity(&self) -> (String, String) {
+        let value = |mode: &ReplaceMode, fallback: &str| match mode {
+            ReplaceMode::Fixed(v) if !v.trim().is_empty() => v.trim().to_owned(),
+            _ => fallback.to_owned(),
+        };
+        (
+            value(&self.config.patient_id, "ANONYMOUS"),
+            value(&self.config.patient_name, "ANONYMOUS"),
+        )
+    }
+
     /// De-identify `obj` in place, returning what changed.
     pub fn apply(&self, obj: &mut DefaultDicomObject) -> DeidReport {
         // Step 1 — snapshot, before anything is touched.

@@ -24,6 +24,7 @@ mod reg_worker;
 mod rt_bundle_worker;
 mod rtplan_worker;
 mod rtstruct_worker;
+mod anonymize_worker;
 mod scope_fetch_worker;
 mod search;
 mod seg_worker;

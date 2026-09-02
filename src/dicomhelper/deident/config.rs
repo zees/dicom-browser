@@ -97,6 +97,44 @@ pub enum Preset {
     Custom,
 }
 
+impl Preset {
+    /// The presets offered in the tab, in the order they are shown. `Custom` is
+    /// not offered: it is what the tab switches to when a setting is edited,
+    /// never something the operator picks.
+    pub const OFFERED: [Preset; 3] = [Preset::Full, Preset::Research, Preset::Pseudonymize];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Full => "Full de-identification",
+            Preset::Research => "Research (retain dates & characteristics)",
+            Preset::Pseudonymize => "Pseudonymize only (not a PS3.15 profile)",
+            Preset::Custom => "Custom",
+        }
+    }
+
+    /// One line explaining what the preset does, for the combo's hover text.
+    pub fn description(self) -> &'static str {
+        match self {
+            Preset::Full => {
+                "PS3.15 Basic Application Level Confidentiality Profile with no retain \
+                 options: identity replaced, patient characteristics removed, UIDs \
+                 replaced, dates removed, private attributes removed."
+            }
+            Preset::Research => {
+                "Basic Profile plus the Retain Longitudinal Temporal Information \
+                 (Modified Dates), Retain Patient Characteristics and Retain Device \
+                 Identity options — the usual trade for research data."
+            }
+            Preset::Pseudonymize => {
+                "Replaces the patient identity and the UIDs and keeps everything else. \
+                 This is NOT a PS3.15 profile and leaves identifying information in \
+                 place — use it only when you know the rest of the data is safe."
+            }
+            Preset::Custom => "Settings edited by hand.",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeidConfig {
     pub preset: Preset,

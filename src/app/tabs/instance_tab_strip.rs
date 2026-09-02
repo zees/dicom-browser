@@ -31,6 +31,10 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
     },
+    StartAnonymize {
+        tab_idx: usize,
+        request: Box<crate::ui::anonymize_tab::AnonymizeRequest>,
+    },
     /// Open an attribute-viewer tab for an instance identified by its UIDs.
     /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances
     /// section; `tab_idx` is the viewer it was clicked in, whose patient the new
@@ -585,6 +589,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::StructuredReport { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
+        TabContent::Anonymize { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
         TabContent::MlcLeaves { loading, .. } => *loading,
@@ -631,6 +636,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
+        TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
         TabContent::MlcLeaves { sop_uid, .. } => sop_uid.clone(),

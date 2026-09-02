@@ -9,6 +9,7 @@ use crate::model::{
 };
 use crate::ui::{
     attribute_editor::AttributeEditorDialog,
+    anonymize_tab::AnonymizeTab,
     create_zip_tab::CreateZipTab,
     delete_tab::DeleteTab,
     diff_viewer::DicomDiffViewer,
@@ -413,6 +414,15 @@ pub(super) enum TaskResult {
         deleted: usize,
         failed: usize,
     },
+    /// A *replace the originals* anonymization rewrote files in a folder
+    /// connection. The browser tab is refreshed so the index — which still
+    /// holds the original patient name and id until it is re-scanned — stops
+    /// describing data that no longer exists (plan-33 §9.3).
+    AnonymizeDone {
+        browser_id: u64,
+        written: usize,
+        failed: usize,
+    },
 }
 
 /// One alternate background image set for a KOS composite tab, carried from the
@@ -590,6 +600,15 @@ pub(super) enum TabContent {
     },
     CreateZip {
         viewer: Box<CreateZipTab>,
+    },
+    /// De-identification job (plan-33). Holds the backend the scope was
+    /// enumerated on so a *replace the originals* run still targets the right
+    /// archive if the user switches browser tabs before confirming, and the
+    /// browser id so the tree can be refreshed once files have been rewritten.
+    Anonymize {
+        viewer: Box<AnonymizeTab>,
+        backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
+        browser_id: u64,
     },
     Delete {
         viewer: Box<DeleteTab>,

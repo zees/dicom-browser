@@ -1,7 +1,9 @@
+mod anonymize_actions;
 mod delete_actions;
 mod fhir_actions;
 mod locator_actions;
 mod remote_open;
+mod scope_open;
 mod series_overview;
 mod viewer_open;
 
@@ -1203,6 +1205,9 @@ impl DicomBrowserApp {
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
+                }
+                TreeAction::Anonymize { pi, si, ri, ii } => {
+                    self.handle_anonymize(pi, si, ri, ii, ui);
                 }
                 TreeAction::DeleteScope { pi, si, ri, ii } => {
                     self.handle_delete_scope(pi, si, ri, ii, ui);

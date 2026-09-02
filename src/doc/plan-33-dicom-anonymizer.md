@@ -1,6 +1,6 @@
 # Plan 33 — DICOM Anonymizer (PS3.15 Annex E de-identification)
 
-Status: **proposed**. New tool, opened from the tree context menu like *Create Zip
+Status: phases 0–4 **implemented**; phases 5–6 open. New tool, opened from the tree context menu like *Create Zip
 file…* / *Delete*. Adds a de-identification engine in `dicomhelper/`, an
 `Anonymize` tab in `ui/`, a worker in `app/`, and a generated PS3.15 Table E.1-1
 action table. Also flips two "Not implemented" statements in the conformance
@@ -45,7 +45,8 @@ which runs **after** the profile so the user can always override it.
 - **Not a certified de-identifier.** The output must be reviewed before release.
   The tool reduces work, it does not discharge responsibility.
 - **Nothing is ever pushed back to a remote archive.** A local folder is the one
-  exception, and there the write-back is the deliberate default (§9.3).
+  exception: it can have its files replaced in place, but only as an explicit,
+  confirmed choice — no destination is ever pre-selected (§9.3).
 - **One patient per job.** The scope is always a single patient's data — batch
   processing of several patients is out of scope, which keeps the replacement
   identity and the date offset single-valued.
@@ -413,8 +414,8 @@ than forced into the shared type.
 Anonymize — Patient X [ID] ▸ scope label
 [ Profile: (Full de-identification ▾) ] [Save as…] [Delete]      ⚠ warnings
 ─ Settings ───────────────────────────────────────────────────────
- Identity     Patient Name  (○ Remove ● Fixed [ANONYMOUS      ] ○ Per patient)
-              Patient ID    (○ Remove ● Fixed [ANON001        ] ○ Per patient)
+ Identity     Patient Name  (○ Remove ● Replace with [ANONYMOUS      ])
+              Patient ID    (○ Remove ● Replace with [ANON001        ])
               ☑ Replace Accession Number / Study ID / other IDs
  Patient      ☐ Retain patient characteristics (sex, age, size, weight, …)
               Birth date (● Remove ○ Year only ○ Keep)
@@ -427,8 +428,9 @@ Anonymize — Patient X [ID] ▸ scope label
               ☑ Clean descriptors
  Rules        [ multi-line editor, live parse errors ]
 ─ Output ─────────────────────────────────────────────────────────
- (folder source)     ● Back into this folder  ○ Other folder […]  ○ Zip […]
- (connection source) ● Download to folder […]  ○ Zip archive […]
+ (nothing pre-selected — see §9.3)
+ (folder source)     ○ Replace the originals  ○ Another folder…  ○ Zip archive…
+ (connection source) ○ Download to folder…    ○ Zip archive…
 ─ Scope ──────────────────────────────────────────────────────────
  [tri-state tree, instances brighten as they are retrieved]
 [ Preview one instance… ]   [ 🕶 Anonymize ]   progress / report
@@ -446,25 +448,53 @@ The offered destinations depend on what the browser tab is connected to, which
 `classify_address` ([`backend/address.rs:16`](../backend/address.rs#L16)) already
 tells us:
 
-| Source | Destinations | Default |
-|---|---|---|
-| **Folder** (`AddressKind::FileSystem`) | write back into the same folder · another folder · zip | write back |
-| **Connection** (DIMSE / DICOMweb / FHIR) | download to a folder · zip | download |
+| Source | Destinations |
+|---|---|
+| **Folder** (`AddressKind::FileSystem`) | replace the originals · another folder · zip |
+| **Connection** (DIMSE / DICOMweb / FHIR) | download to a folder · zip |
 
-**Write-back** goes through the backend's own
-`store_instance_object` ([`filesystem/backend_impl.rs:445`](../backend/filesystem/backend_impl.rs#L445)),
-which writes `<new-sop-uid>.dcm` into the archive root — no path building, no
-second code path for indexing. The worker then sends
-`TaskResult::AnonymizeDone { browser_id, … }`, whose handler calls
-`refresh_tab_from_backend`, exactly as `on_delete_done` does
-([`task_handler/misc.rs:109`](../app/task_handler/misc.rs#L109)); the filesystem
-backend re-scans on query, so the anonymized patient appears in the tree as a
-sibling of the original. Originals are never touched or removed.
+**No destination is pre-selected**, and the run button stays disabled until one
+is chosen. One of them destroys the source data, and a default that can do that
+by accident is not a default worth having; making the choice explicit costs one
+click per run and is the same control for both source kinds.
 
-**Write-back requires new UIDs.** With *Retain UIDs* on, the output file name is
-the input file name and the write-back would overwrite the original. So the
-write-back destination and `UidMode::Retain` are mutually exclusive: choosing one
-disables the other in the UI, with the reason spelled out.
+**Replace the originals** overwrites the files the job read. This is what most
+people mean by de-identifying a folder — the alternative, dropping anonymized
+copies beside the originals, leaves the same patient in the tree twice, once
+identified and once not, which is its own hazard: the wrong one gets sent. It
+carries four conditions:
+
+- **An explicit confirmation** naming the folder and the file count, because the
+  originals cannot be recovered and §1.2 says the output must be reviewed before
+  release — which is impossible once the input is gone.
+- **The full scope only.** The scope tree can prune a selection; replacing a
+  *subset* in place leaves originals carrying PHI next to anonymized objects
+  referencing UIDs that no longer exist. Pruning and replacing are mutually
+  exclusive: the tree's checkboxes are disabled for this destination.
+- **A forced re-index.** The scan keys on path + mtime, so
+  `filesystem_cache.db` self-heals on the next scan — but until then it still
+  holds the original `patient_name`, `patient_id` and `patient_birth_date`
+  ([`db/schema.rs:84`](../backend/filesystem/db/schema.rs#L84)) in
+  `%APPDATA%`, and "that folder is anonymized" would be false at rest. The
+  worker forces the rescan before it reports done.
+- **Write-temp-then-rename**, so a crash cannot leave a truncated file where a
+  valid one was.
+
+With new UIDs, "replace" means writing `<new-sop-uid>.dcm` and deleting the file
+it came from — a rename — because a file named after a UID it no longer contains
+is wrong. With *Retain UIDs* the name is unchanged and it is a true overwrite;
+the two are **compatible**, unlike the copies-alongside design this replaced.
+
+`store_instance_object` ([`filesystem/backend_impl.rs:447`](../backend/filesystem/backend_impl.rs#L447))
+always writes `<sop-uid>.dcm` into the archive root and cannot target an
+original path, so replacement needs its own write path in the filesystem
+backend rather than reusing it.
+
+**Another folder** writes `StudyDir/SeriesDir/<new-sop-uid>.dcm` under the
+chosen root, with the directory names built from the **anonymized** values — a
+folder tree named after the original patient would defeat the tool. When the
+target is the tab's own archive root, this is the copies-alongside case and is
+refused: use *replace* or pick a different folder.
 
 **Never to a connection.** A remote source offers no push-back destination at
 all. Sending an anonymized set *elsewhere* (a research node) is a different
@@ -475,7 +505,7 @@ feature and stays in phase 6.
 `app::anonymize_worker` mirrors `create_zip_worker`'s shape: a pool of
 `retrieve_parallelism()` threads consuming retrieved files, each running
 `Deidentifier::apply` and then either handing the object to
-`store_instance_object` (write-back) or writing it to the output folder as
+the filesystem backend's in-place write (replace) or writing it to the output folder as
 `StudyDir/SeriesDir/<new-sop-uid>.dcm` — directory names built from the
 **anonymized** values, since a folder tree named after the original patient would
 defeat the tool. One patient per job, so there is no patient level in the layout.
@@ -535,12 +565,40 @@ checklist (§13).
 | 1 | Generator + `part15_e1.csv` + `profile.rs` + engine core (steps 3, 8, 9 of §8) + tests 1–5, 15–18 | yes — headless |
 | 2 | `uids.rs`, `dates.rs`, `private.rs`, identity overrides + tests 6–11 | yes — headless |
 | 3 | `rules.rs` + tests 12–14 | yes — headless |
-| 4 | `TabContent::Anonymize`, tab, worker, tree action, the three destinations of §9.3 | first GUI-visible phase |
+| 4 | `TabContent::Anonymize`, tab, worker, tree action, the three destinations of §9.3 — **implemented** | first GUI-visible phase |
 | 5 | Preview via the diff viewer, profile persistence, run-report export, warnings for burned-in / SR content | |
 | 6 | *Optional:* send an anonymized set to a **different** connection (reuse the Trans-Move destination picker and `store_shard`); multi-patient batch scope; Table E.3-1 safe-private list; `C` clean-descriptors beyond plain removal | |
 
 Phases 1–3 are the engine and are fully testable without any UI, which is where
 the correctness risk sits.
+
+---
+
+## 11.1 Deviations in phase 4 (as built)
+
+1. **The scope-open path is shared, not copied.** Seeding the tree and starting
+   the fetch is `DicomBrowserApp::prepare_scope_fetch`
+   ([`tree_actions/scope_open.rs`](../app/tree_actions/scope_open.rs)); *Create
+   Zip* was migrated onto it in the same change, so `zip_actions.rs` went from
+   203 lines to 44 and the two tabs cannot drift apart.
+2. **Folder and zip output use the shared store layout**, not a hand-built
+   `StudyDir/SeriesDir`: `relative_dirs(StoreLayout::PatientStudySeries, …)`
+   from [`dicomhelper/store_layout.rs`](../dicomhelper/store_layout.rs), which
+   plan-34 introduced after this plan was written. An anonymized folder
+   therefore looks like every other export. The parts are filled from the
+   *anonymized* identity (`Deidentifier::replacement_identity`), and the study
+   and series descriptors are deliberately left empty so the folder names fall
+   back to the (already replaced) UIDs rather than leaking a description the
+   object no longer carries.
+3. **The anonymize pass is single-threaded.** Retrieval already ran in parallel;
+   what is left is parsing and rewriting the same files, and the *replace* path
+   deletes as it goes, which is far easier to reason about in order.
+4. **The zip destination stages into a temp folder** and hands the files to the
+   existing `run_zip`, so both file destinations produce byte-identical trees.
+5. **`AnonymizeRequest` carries the temp-folder guard.** The worker reads the
+   retrieved copies, so closing the tab mid-job must not delete them underneath
+   it — the guard travels with the request rather than being held only by the
+   tab.
 
 ---
 
@@ -552,9 +610,11 @@ recorded here so the reasoning is not re-litigated during implementation.
 | Decision | Where |
 |---|---|
 | `:n` binds to the step it is written on, never to the step that follows; the leaf step is never indexed (an index there is a parse error); an omitted index means every item | §6.1 |
-| Destinations follow the source: write-back / other folder / zip for a folder, download / zip for a connection; never a push back to a remote archive | §9.3 |
-| Write-back is **flat** in the archive root as `<new-sop-uid>.dcm`, via the backend's own `store_instance_object` — the same layout Trans-Move already produces in that folder | §9.3 |
-| Write-back and *Retain UIDs* are mutually exclusive (identical file name would overwrite the original) | §9.3 |
+| Destinations follow the source: replace / other folder / zip for a folder, download / zip for a connection; never a push back to a remote archive | §9.3 |
+| **No destination is pre-selected**; the run button is disabled until one is chosen, because one of them destroys the source data | §9.3 |
+| *Replace the originals* overwrites the files the job read — the copies-alongside design was dropped, because leaving the same patient in the tree twice (identified and not) is its own hazard | §9.3 |
+| Replacing requires the **full scope**, a confirmation, a forced re-index (the SQLite cache holds patient name/id/birth date until rescanned) and write-temp-then-rename | §9.3 |
+| Replacing and *Retain UIDs* are **compatible**; with new UIDs a replace is a write-and-delete rename, since a file named after a UID it no longer contains is wrong | §9.3 |
 | One patient per job; batch scope is a phase-6 addition that only needs a numbering policy | §1.2, §7 |
 | Compound table actions resolve to the least destructive alternative that still de-identifies (`X/Z`→Z, `Z/D`→D, `X/Z/U*`→U) | §3.2 |
 | The Table E.1-1 CSV is compiled in, not read from the working directory | §2 |
@@ -576,21 +636,27 @@ recorded here so the reasoning is not re-litigated during implementation.
    shows both applied over the profile.
 6. Enter a malformed rule; the run button disables and the offending line is
    marked.
-7. **Folder source, write back** (the default): run on a full study of a folder
-   connection. The tree refreshes on its own and shows a second, anonymized
-   patient; the original patient is untouched and still complete.
-8. **Folder source, Retain UIDs**: the write-back destination is disabled with a
-   reason, and picking write-back first disables Retain UIDs.
-9. **Connection source** (DIMSE or DICOMweb): only *Download to folder* and *Zip*
-   are offered — no write-back. Download a full study: the folder tree carries no
-   original patient name, the file count matches the selection, and re-opening
-   that folder as a filesystem connection shows the anonymized patient.
-10. Run to a **zip**: the archive opens and its contents match the download run.
-11. Anonymize an RT set (CT + RTSTRUCT + RTPLAN + RTDOSE) in one job, open the
+7. **No destination chosen**: the Anonymize button is disabled and says why.
+8. **Folder source, replace**: run on a full study of a folder connection. The
+   confirmation names the folder and the file count. Afterwards the tree
+   refreshes on its own and shows exactly one patient, anonymized; the file
+   count is unchanged and no original file remains. Re-opening the folder in a
+   new tab shows no original patient name — including straight after, with the
+   SQLite cache still warm.
+9. **Folder source, replace, pruned selection**: the scope checkboxes are
+   disabled for this destination, so a subset cannot be replaced.
+10. **Folder source, replace with Retain UIDs**: allowed, file names unchanged.
+11. **Connection source** (DIMSE or DICOMweb): only *Download to folder* and
+    *Zip* are offered — no replace. Download a full study: the folder tree
+    carries no original patient name, the file count matches the selection, and
+    re-opening that folder as a filesystem connection shows the anonymized
+    patient.
+12. Run to a **zip**: the archive opens and its contents match the download run.
+13. Anonymize an RT set (CT + RTSTRUCT + RTPLAN + RTDOSE) in one job, open the
     output as a filesystem connection, and open the MPR viewer with structures —
     the references still resolve, which is the real proof of §4.
-12. Close the tab mid-run: the worker stops and the temp folder is removed.
-13. A scope containing an ultrasound or secondary-capture series shows the
+14. Close the tab mid-run: the worker stops and the temp folder is removed.
+15. A scope containing an ultrasound or secondary-capture series shows the
     burned-in-pixel-data warning.
 
 ---

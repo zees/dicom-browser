@@ -243,6 +243,14 @@ pub enum TreeAction {
         ri: Option<usize>,
         ii: Option<usize>,
     },
+    /// User chose "Anonymize…" on any hierarchy level. `si`/`ri`/`ii` are
+    /// `None` for levels above the chosen scope, exactly as for `CreateZip`.
+    Anonymize {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
     /// User chose "Delete" on any hierarchy level (filesystem backend only).
     /// `si`/`ri`/`ii` are `None` for levels above the chosen scope, selecting
     /// the whole Patient / Study / Series / Instance respectively.
@@ -605,6 +613,15 @@ pub fn patient_menu(
         });
         ui.close();
     }
+    if ui.button("Anonymize…").clicked() {
+        actions.push(TreeAction::Anonymize {
+            pi,
+            si: None,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
     if has_delete_backend {
         ui.separator();
         if ui.button("Delete").clicked() {
@@ -687,6 +704,15 @@ pub fn study_menu(
         });
         ui.close();
     }
+    if ui.button("Anonymize…").clicked() {
+        actions.push(TreeAction::Anonymize {
+            pi,
+            si: Some(si),
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
     if has_delete_backend {
         ui.separator();
         if ui.button("Delete").clicked() {
@@ -746,6 +772,15 @@ pub fn series_menu(
     }
     if ui.button("Create Zip file…").clicked() {
         actions.push(TreeAction::CreateZip {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui.button("Anonymize…").clicked() {
+        actions.push(TreeAction::Anonymize {
             pi,
             si: Some(si),
             ri: Some(ri),
@@ -901,6 +936,15 @@ pub fn instance_menu(
     ui.separator();
     if ui.button("Create Zip file…").clicked() {
         actions.push(TreeAction::CreateZip {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    if ui.button("Anonymize…").clicked() {
+        actions.push(TreeAction::Anonymize {
             pi,
             si: Some(si),
             ri: Some(ri),

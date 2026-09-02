@@ -544,6 +544,40 @@ impl DicomBrowserApp {
                         );
                     });
                 }
+                TabAction::StartAnonymize { tab_idx, request } => {
+                    use crate::app::anonymize_worker::run_anonymize_worker;
+                    use std::sync::Arc;
+
+                    // Use the backend captured when the tab was opened — the
+                    // active browser tab may have changed since, and a
+                    // *replace the originals* run must target the archive the
+                    // scope was read from.
+                    let Some(super::super::types::TabContent::Anonymize {
+                        viewer,
+                        backend,
+                        browser_id,
+                    }) = self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                    else {
+                        self.status = "Anonymize: the tab is gone.".to_owned();
+                        continue;
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    viewer.set_run_channel(rx, request.items.len());
+                    let backend = Arc::clone(backend);
+                    let browser_id = *browser_id;
+                    let task_tx = self.task_tx.clone();
+                    let ctx_clone = ctx.clone();
+                    std::thread::spawn(move || {
+                        run_anonymize_worker(
+                            backend,
+                            browser_id,
+                            *request,
+                            tx,
+                            task_tx,
+                            ctx_clone,
+                        );
+                    });
+                }
             }
         }
     }

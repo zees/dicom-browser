@@ -118,4 +118,19 @@ impl DicomBrowserApp {
             self.refresh_tab_from_backend(bi);
         }
     }
+
+    /// A *replace the originals* anonymization rewrote files in a folder
+    /// connection. The refresh is not cosmetic: until the archive is
+    /// re-scanned the index still describes the identified data that was
+    /// overwritten (plan-33 §9.3).
+    pub(super) fn on_anonymize_done(&mut self, browser_id: u64, written: usize, failed: usize) {
+        self.status = if failed == 0 {
+            format!("Anonymized {written} instance(s) in place.")
+        } else {
+            format!("Anonymized {written} instance(s) in place; {failed} failed.")
+        };
+        if let Some(bi) = self.browser_idx_by_id(browser_id) {
+            self.refresh_tab_from_backend(bi);
+        }
+    }
 }
