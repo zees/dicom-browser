@@ -66,6 +66,24 @@ impl DicomBrowserApp {
         };
     }
 
+    /// A watched folder finished reconciling. Phase 1 flags the tab rather than
+    /// reloading the tree: `refresh_tab_from_backend` clears `patients`,
+    /// `tree_state` and `selection`, and both of the latter are keyed by
+    /// *position* while `on_patients_loaded` sorts the patient list — so an
+    /// automatic reload would silently move the user's expansion and selection
+    /// onto different nodes. The state-preserving reload is plan-35 phase 2.
+    pub(super) fn on_folder_synced(&mut self, browser_ids: &[u64], changed: bool) {
+        if !changed {
+            return;
+        }
+        for id in browser_ids {
+            if let Some(bi) = self.browser_idx_by_id(*id) {
+                self.browser_tabs[bi].folder_changed = true;
+            }
+        }
+        self.status = "Folder changed on disk — press ⟳ to reload.".to_owned();
+    }
+
     pub(super) fn on_patients_loaded(
         &mut self,
         browser_id: u64,

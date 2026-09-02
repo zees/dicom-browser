@@ -7,7 +7,7 @@ use egui::{Color32, RichText};
 use rfd::FileDialog;
 
 use super::DicomBrowserApp;
-use super::types::TabContent;
+use super::types::{TabContent, TaskResult};
 use crate::config::AppSettings;
 
 impl eframe::App for DicomBrowserApp {
@@ -55,6 +55,11 @@ impl eframe::App for DicomBrowserApp {
         if let Some(msg) = self.fhir_state.pump(ui.ctx()) {
             self.status = msg;
         }
+
+        // Same contract for watched folder connections: keep the watcher set in
+        // step with the open tabs, then hand any coalesced change batches to a
+        // worker (plan-35).
+        self.pump_folder_watch(ui.ctx());
 
         // Ctrl-Tab / Ctrl-Shift-Tab cycle the active viewer tab. Handled before
         // the fullscreen sync below so a switch is reflected the same frame.
@@ -458,6 +463,78 @@ impl eframe::App for DicomBrowserApp {
                 self.persist_address_history();
                 self.start_trans_move(req, &ctx);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folder watching (plan-35)
+// ---------------------------------------------------------------------------
+
+impl super::DicomBrowserApp {
+    /// Keep the watcher set in step with the open tabs, then dispatch whatever
+    /// the watchers reported to a worker thread.
+    ///
+    /// The reconciliation is `sync_paths` — incremental, scoped to the changed
+    /// paths — so it must not run on the UI thread but is far cheaper than the
+    /// full rescan a query performs.
+    pub(super) fn pump_folder_watch(&mut self, ctx: &egui::Context) {
+        // Rebuilding the watch set means allocating a root string per tab, and
+        // this runs every frame — so do it only when the tabs actually changed.
+        // Address and mode are in the signature because a tab can be
+        // reconnected to a different folder, or have its setting edited,
+        // without its id changing.
+        let signature = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for tab in &self.browser_tabs {
+                if tab.watch_backend.is_none() {
+                    continue;
+                }
+                tab.id.hash(&mut h);
+                tab.address.hash(&mut h);
+                if let Some(crate::config::Connection::FileSystem(cfg)) = &tab.connection {
+                    cfg.watch.hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        if self.folder_watch_signature != Some(signature) {
+            self.folder_watch_signature = Some(signature);
+            let wanted: Vec<crate::app::folder_watch::WatchRequest> = self
+                .browser_tabs
+                .iter()
+                .filter_map(|tab| {
+                    let backend = tab.watch_backend.as_ref()?;
+                    // Only a filesystem connection carries a watch preference;
+                    // anything else that became watchable defaults to Native.
+                    let mode = match &tab.connection {
+                        Some(crate::config::Connection::FileSystem(cfg)) => cfg.watch,
+                        _ => crate::config::WatchMode::default(),
+                    };
+                    Some((tab.id, mode, std::sync::Arc::clone(backend)))
+                })
+                .collect();
+            self.folder_watch.sync_watches(&wanted);
+        }
+
+        for change in self.folder_watch.pump() {
+            let tx = self.task_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let changed = match change.backend.sync_paths(&change.paths) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        log::warn!("folder watch: sync failed: {e}");
+                        false
+                    }
+                };
+                let _ = tx.send(TaskResult::FolderSynced {
+                    browser_ids: change.browser_ids,
+                    changed,
+                });
+                ctx.request_repaint();
+            });
         }
     }
 }

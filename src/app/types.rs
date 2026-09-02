@@ -40,6 +40,12 @@ pub(super) enum TaskResult {
         parsed: usize,
     },
     /// Initial patient/study list loaded from the backend.
+    /// A watched folder was reconciled with the index (plan-35).
+    /// `changed` is false when the events turned out to be nothing.
+    FolderSynced {
+        browser_ids: Vec<u64>,
+        changed: bool,
+    },
     PatientsLoaded {
         browser_id: u64,
         query_gen: u64,

@@ -5,7 +5,7 @@ use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
 use crate::config::{
     Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod,
-    RetrieveMode, StoreLayout,
+    RetrieveMode, StoreLayout, WatchMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -102,6 +102,11 @@ struct EntryEditBuffer {
     query_on_connect: bool,
     // FileSystem — folder layout used when storing into this connection.
     store_layout: StoreLayout,
+    // FileSystem — watch the folder for outside changes while a tab has it open.
+    watch: WatchMode,
+    // Editable poll interval; kept separate so it survives toggling away from
+    // Poll and back.
+    watch_poll_secs: String,
     // Authentication
     jwt_token: String,
     // FHIR — server-reachable callback base URL for subscription webhooks.
@@ -136,6 +141,8 @@ impl Default for EntryEditBuffer {
             address: String::new(),
             query_on_connect: defaults.query_on_connect,
             store_layout: StoreLayout::default(),
+            watch: WatchMode::default(),
+            watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
@@ -158,6 +165,22 @@ impl Default for EntryEditBuffer {
 }
 
 impl EntryEditBuffer {
+    /// The watch mode as configured, folding the edited poll interval back in.
+    fn watch_mode(&self) -> WatchMode {
+        match self.watch {
+            WatchMode::Poll { .. } => WatchMode::Poll {
+                secs: self
+                    .watch_poll_secs
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|s| *s > 0)
+                    .unwrap_or(WatchMode::DEFAULT_POLL_SECS),
+            },
+            other => other,
+        }
+    }
+
     fn from_connection(c: &Connection) -> Self {
         let mut buf = Self {
             kind: ConnectionKind::from_connection(c),
@@ -168,6 +191,10 @@ impl EntryEditBuffer {
         buf.query_on_connect = c.query_on_connect();
         if let Connection::FileSystem(d) = c {
             buf.store_layout = d.store_layout;
+            buf.watch = d.watch;
+            if let WatchMode::Poll { secs } = d.watch {
+                buf.watch_poll_secs = secs.to_string();
+            }
         }
         if let Connection::DicomWeb(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
@@ -245,6 +272,7 @@ impl EntryEditBuffer {
                 address,
                 query_on_connect: self.query_on_connect,
                 store_layout: self.store_layout,
+                watch: self.watch_mode(),
             }),
             ConnectionKind::Dimse => Connection::Dimse(DimseConfig {
                 name,
@@ -678,6 +706,44 @@ impl ConnectionSettingsDialog {
                                  folder are left where they are, and are still found when \
                                  reading.",
                             );
+                        ui.end_row();
+
+                        ui.label("Watch folder:");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("fs_watch_mode")
+                                .selected_text(self.buffer.watch.label())
+                                .width(if matches!(self.buffer.watch, WatchMode::Poll { .. }) {
+                                    190.0
+                                } else {
+                                    280.0
+                                })
+                                .show_ui(ui, |ui| {
+                                    for mode in WatchMode::all() {
+                                        let selected = self.buffer.watch.same_kind(mode);
+                                        if ui.selectable_label(selected, mode.label()).clicked() {
+                                            self.buffer.watch = mode;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "While this folder is open in a tab, notice files added, \
+                                     changed or removed by other programs and update the index.\n\n\
+                                     Network shares often cannot report changes made by another \
+                                     computer — use Poll for those.",
+                                );
+                            if matches!(self.buffer.watch, WatchMode::Poll { .. }) {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.buffer.watch_poll_secs)
+                                        .desired_width(40.0),
+                                )
+                                .on_hover_text(
+                                    "Seconds between checks. Each check re-reads the whole \
+                                     folder tree, so keep it high on a large archive.",
+                                );
+                                ui.label("s");
+                            }
+                        });
                         ui.end_row();
                     }
 

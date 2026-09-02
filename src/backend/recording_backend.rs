@@ -445,6 +445,7 @@ pub struct RecordedBackend {
     pub backend: Arc<dyn DicomBackend>,
     pub reference: Option<Arc<dyn ReferenceQueryable>>,
     pub delete: Option<Arc<dyn DeleteCapable>>,
+    pub watch: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
     pub record: Arc<InstanceRecord>,
 }
 
@@ -456,6 +457,7 @@ pub fn build_recording_backend(connection: crate::config::Connection) -> Recorde
         backend,
         reference: built.reference,
         delete: built.delete,
+        watch: built.watch,
         record,
     }
 }

@@ -91,6 +91,10 @@ impl DicomBrowserApp {
                 } => {
                     self.on_patients_load_progress(browser_id, query_gen, processed, total, parsed)
                 }
+                TaskResult::FolderSynced {
+                    browser_ids,
+                    changed,
+                } => self.on_folder_synced(&browser_ids, changed),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,

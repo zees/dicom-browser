@@ -288,6 +288,58 @@ impl CFindCharacterSet {
     }
 }
 
+/// How a filesystem connection watches its folder for outside changes
+/// (plan-35).
+///
+/// `Native` uses the OS mechanism `notify` selects for the platform
+/// (`ReadDirectoryChangesW`, `inotify`, `FSEvents`). Those are cheap, but they
+/// only report activity the local kernel sees: a write made by *another host*
+/// to an NFS/SMB mount never fires one. `Poll` re-stats the tree on a timer
+/// instead, which is the fallback for a network share -- at the cost of doing
+/// the expensive walk repeatedly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchMode {
+    /// Do not watch this folder.
+    Off,
+    /// Platform-native change notifications.
+    #[default]
+    Native,
+    /// Re-stat the tree every `secs` seconds.
+    Poll { secs: u32 },
+}
+
+impl WatchMode {
+    /// Default interval offered when the user switches to polling. High on
+    /// purpose: a poll costs a full tree walk.
+    pub const DEFAULT_POLL_SECS: u32 = 30;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchMode::Off => "Off",
+            WatchMode::Native => "Watch for changes (recommended)",
+            WatchMode::Poll { .. } => "Poll (for network shares)",
+        }
+    }
+
+    /// Variants offered in the settings dialog.
+    pub fn all() -> [WatchMode; 3] {
+        [
+            WatchMode::Native,
+            WatchMode::Poll {
+                secs: Self::DEFAULT_POLL_SECS,
+            },
+            WatchMode::Off,
+        ]
+    }
+
+    /// Compare by variant, ignoring the poll interval, so the combo box keeps
+    /// showing "Poll" as selected while the user edits the number.
+    pub fn same_kind(self, other: WatchMode) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+}
+
 /// Folder layout used when a filesystem connection **stores** an instance.
 ///
 /// Reading has always been recursive, and the ZIP export has always written

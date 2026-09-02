@@ -593,26 +593,27 @@ mod store_layout_tests {
     const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
     const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
 
-    fn temp_env() -> (PathBuf, PathBuf) {
+    pub(super) fn temp_env() -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("dcmb-store-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("cache.db");
         (dir, db)
     }
 
-    fn backend(root: &std::path::Path, db: &std::path::Path, layout: StoreLayout) -> FilesystemBackend {
+    pub(super) fn backend(root: &std::path::Path, db: &std::path::Path, layout: StoreLayout) -> FilesystemBackend {
         FilesystemBackend::new(
             FileSystemConfig {
                 name: None,
                 address: root.to_string_lossy().into_owned(),
                 query_on_connect: true,
                 store_layout: layout,
+                watch: crate::config::WatchMode::default(),
             },
             db.to_owned(),
         )
     }
 
-    fn object(sop_uid: &str) -> DefaultDicomObject {
+    pub(super) fn object(sop_uid: &str) -> DefaultDicomObject {
         object_with(sop_uid, "1.2.3.4", "1.2.3.4.5")
     }
 
@@ -674,6 +675,20 @@ mod store_layout_tests {
         dirs.iter()
             .fold(root.to_path_buf(), |acc, d| acc.join(d))
             .join(format!("{sop}.dcm"))
+    }
+
+    /// Rows straight from the DB, **without** triggering a scan — otherwise a
+    /// `sync_paths` test would be satisfied by the full rescan that
+    /// `query_studies` performs.
+    pub(super) fn db_rows(be: &FilesystemBackend) -> Vec<String> {
+        let conn = open_db(&be.db_path).unwrap();
+        let mut stmt = conn.prepare("SELECT file_path FROM instances").unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
     }
 
     fn indexed_paths(be: &FilesystemBackend) -> Vec<String> {
@@ -802,6 +817,154 @@ mod store_layout_tests {
         be.store_instance(&src).unwrap();
 
         assert!(nested(&root, sop).is_file());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental watch sync (plan-35)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod watch_sync_tests {
+    use super::store_layout_tests::*;
+    use crate::backend::watch::WatchableRoot;
+    use crate::config::StoreLayout;
+
+    #[test]
+    fn sync_paths_indexes_a_new_file() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.6666.1";
+        let path = dir.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+
+        assert!(db_rows(&be).is_empty(), "nothing should be indexed yet");
+        assert!(be.sync_paths(std::slice::from_ref(&path)).unwrap(), "expected a change");
+
+        let rows = db_rows(&be);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains(sop));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_paths_is_idempotent_when_nothing_changed() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.6666.2";
+        let path = dir.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+
+        assert!(be.sync_paths(std::slice::from_ref(&path)).unwrap());
+        // Second call sees the same mtime: no work, and the caller is told so
+        // it can skip a pointless UI refresh.
+        assert!(!be.sync_paths(&[path]).unwrap(), "expected no change");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_paths_removes_a_vanished_file() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sop = "1.2.826.0.1.3680043.9.6666.3";
+        let path = dir.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+        be.sync_paths(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(db_rows(&be).len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(be.sync_paths(&[path]).unwrap(), "expected a change");
+        assert!(db_rows(&be).is_empty(), "row survived the file");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A directory event must reconcile the whole subtree, not be ignored —
+    /// this is how a newly created patient folder full of files arrives, and it
+    /// closes the inotify race where per-file events for a brand-new directory
+    /// are never delivered.
+    #[test]
+    fn sync_paths_walks_a_new_directory() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sub = dir.join("PAT001").join("study").join("series");
+        std::fs::create_dir_all(&sub).unwrap();
+        for n in 0..3 {
+            let sop = format!("1.2.826.0.1.3680043.9.6666.4{n}");
+            object(&sop).write_to_file(sub.join(format!("{sop}.dcm"))).unwrap();
+        }
+
+        // Only the top folder is named, as a recursive create event would.
+        assert!(be.sync_paths(&[dir.join("PAT001")]).unwrap());
+        assert_eq!(db_rows(&be).len(), 3, "subtree not walked");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_paths_removes_every_row_under_a_deleted_directory() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        let sub = dir.join("PAT001");
+        std::fs::create_dir_all(&sub).unwrap();
+        for n in 0..3 {
+            let sop = format!("1.2.826.0.1.3680043.9.6666.5{n}");
+            object(&sop).write_to_file(sub.join(format!("{sop}.dcm"))).unwrap();
+        }
+        be.sync_paths(std::slice::from_ref(&sub)).unwrap();
+        assert_eq!(db_rows(&be).len(), 3);
+
+        std::fs::remove_dir_all(&sub).unwrap();
+        assert!(be.sync_paths(&[sub]).unwrap());
+        assert!(db_rows(&be).is_empty(), "rows survived the folder");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Events can name paths outside the root we asked about. Indexing those
+    /// would attribute another archive's files to this one.
+    #[test]
+    fn sync_paths_ignores_paths_outside_the_root() {
+        let (dir, db) = temp_env();
+        let root = dir.join("archive");
+        let outside = dir.join("elsewhere");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let sop = "1.2.826.0.1.3680043.9.6666.6";
+        let stray = outside.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&stray).unwrap();
+
+        let be = backend(&root, &db, StoreLayout::Flat);
+        assert!(!be.sync_paths(&[stray]).unwrap(), "outside path was accepted");
+        assert!(db_rows(&be).is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    /// A vanished root (unmounted share, disconnected drive) must not be read
+    /// as "every file was deleted" — that would wipe an index which is
+    /// expensive to rebuild and still describes what was there.
+    #[test]
+    fn sync_paths_leaves_the_index_alone_when_the_root_vanishes() {
+        let (dir, db) = temp_env();
+        let root = dir.join("archive");
+        std::fs::create_dir_all(&root).unwrap();
+        let be = backend(&root, &db, StoreLayout::Flat);
+
+        let sop = "1.2.826.0.1.3680043.9.6666.7";
+        let path = root.join(format!("{sop}.dcm"));
+        object(sop).write_to_file(&path).unwrap();
+        be.sync_paths(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(db_rows(&be).len(), 1);
+
+        // The whole root disappears, and the watcher reports it.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!be.sync_paths(std::slice::from_ref(&root)).unwrap(), "expected no change");
+        assert_eq!(db_rows(&be).len(), 1, "index was wiped by an unreachable root");
 
         let _ = std::fs::remove_dir_all(dir);
     }

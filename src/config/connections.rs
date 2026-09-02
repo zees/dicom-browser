@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::enums::{RetrieveMethod, RetrieveMode, StoreLayout};
+use super::enums::{RetrieveMethod, RetrieveMode, StoreLayout, WatchMode};
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -154,6 +154,10 @@ pub struct FileSystemConfig {
     /// the default applies to pre-existing connections too.
     #[serde(default)]
     pub store_layout: StoreLayout,
+    /// Whether to watch this folder for changes made outside the app while a
+    /// tab has it open (plan-35).
+    #[serde(default)]
+    pub watch: WatchMode,
 }
 
 impl FileSystemConfig {
@@ -163,6 +167,7 @@ impl FileSystemConfig {
             address: address.into(),
             query_on_connect: default_query_on_connect(),
             store_layout: StoreLayout::default(),
+            watch: WatchMode::default(),
         }
     }
 }

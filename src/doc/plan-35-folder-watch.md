@@ -1,6 +1,7 @@
 # Plan 35 — Watch open folder connections for changes
 
-Status: **proposed**. Closes
+Status: **phase 1 implemented** (2026-09-02); phase 2 (the automatic tree
+reload, 4.3) not started. Closes
 [#149](https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/issues/149)
 (milestone 0.9.7).
 

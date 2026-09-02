@@ -15,6 +15,7 @@ use super::db::{
     stamp_root, store_references,
 };
 use super::parser::{InstanceRecord, ParsedInstance, file_mtime, now_unix, parse_dicom_file};
+use crate::backend::watch::{WatchableRoot, is_within_root};
 use crate::backend::{BackendError, QueryCancel};
 use crate::config::{FileSystemConfig, StoreLayout};
 
@@ -156,143 +157,106 @@ impl FilesystemBackend {
         // Load DB state: normalized path → mtime (DICOM files only)
         let db_files = load_file_mtimes_for_root(conn, &root_path_str)?;
 
-        // Compute diff
-        let to_process: Vec<String> = disk_files
-            .iter()
-            .filter(|&(path, &mtime)| db_files.get(path).copied() != Some(mtime))
-            .map(|(path, _)| path.clone())
-            .collect();
-        let to_remove: Vec<String> = db_files
-            .keys()
-            .filter(|path| !disk_files.contains_key(*path))
-            .cloned()
-            .collect();
-
-        debug!(
-            "FS scan_and_sync: disk={total}, db={}, to_process={}, to_remove={}",
-            db_files.len(),
-            to_process.len(),
-            to_remove.len()
-        );
-
-        // Fast path: nothing changed
-        if to_process.is_empty() && to_remove.is_empty() {
-            let cached_records = load_all_for_root(conn, &root_path_str)?;
+        if !apply_sync(conn, &disk_files, &db_files, total, cancel, on_progress)? {
             on_progress(FsScanProgress {
                 processed: total,
                 total,
                 parsed: 0,
             });
-            debug!(
-                "FS scan_and_sync: fast path (no changes), {} cached records",
-                cached_records.len()
-            );
-            return Ok(cached_records);
+            debug!("FS scan_and_sync: fast path (no changes)");
         }
-
-        // Remove DB rows for files that no longer exist on disk
-        for path in &to_remove {
-            conn.execute(
-                "DELETE FROM instance_references \
-                 WHERE from_sop_instance_uid = \
-                   (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
-                params![path],
-            )
-            .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
-            conn.execute("DELETE FROM instances WHERE file_path = ?1", params![path])
-                .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
-        }
-
-        // Parse new or modified files on a small worker pool (pure file I/O +
-        // decode), while all DB writes stay on this thread — SQLite has a
-        // single writer. Inserts are batched into chunked transactions so the
-        // scan does not pay one commit per file; a chunk commits every
-        // `SCAN_TXN_CHUNK` files so a cancelled scan keeps most of its work.
-        // Non-DICOM files parse to None and are skipped.
-        const SCAN_TXN_CHUNK: usize = 512;
-        let txn = |sql: &str| {
-            if let Err(e) = conn.execute_batch(sql) {
-                warn!("[FS] scan: {sql} failed (non-fatal): {e}");
-            }
-        };
-
-        let (work_tx, work_rx) = mpsc::channel::<String>();
-        for path_str in &to_process {
-            let _ = work_tx.send(path_str.clone());
-        }
-        drop(work_tx);
-        let work_rx = Arc::new(Mutex::new(work_rx));
-
-        let (res_tx, res_rx) = mpsc::channel::<(String, Option<ParsedInstance>)>();
-        for _ in 0..fs_series_read_workers() {
-            let work_rx = Arc::clone(&work_rx);
-            let res_tx = res_tx.clone();
-            std::thread::spawn(move || {
-                loop {
-                    let path_str = {
-                        let guard = work_rx.lock().unwrap();
-                        guard.recv()
-                    };
-                    let Ok(path_str) = path_str else { return };
-                    let result = parse_dicom_file(std::path::Path::new(&path_str), &path_str);
-                    // Consumer gone (scan cancelled) → stop working.
-                    if res_tx.send((path_str, result)).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-        drop(res_tx);
-
-        let mut parsed = 0usize;
-        let mut processed = 0usize;
-        let mut cancelled: Option<BackendError> = None;
-        txn("BEGIN");
-        while let Ok((path_str, result)) = res_rx.recv() {
-            processed += 1;
-            if processed.is_multiple_of(64)
-                && let Err(e) = cancel.check()
-            {
-                cancelled = Some(e);
-                break;
-            }
-            match result {
-                Some(p) => {
-                    for (seq_tag, seq_name, refs) in &p.references {
-                        store_references(conn, &p.record.sop_instance_uid, refs, seq_tag, seq_name);
-                    }
-                    insert_instance(conn, &p.record, disk_files[&path_str]);
-                    trace!(
-                        "FS parsed: sop={} path={path_str}",
-                        p.record.sop_instance_uid
-                    );
-                    parsed += 1;
-                }
-                None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),
-            }
-            on_progress(FsScanProgress {
-                processed,
-                total,
-                parsed,
-            });
-            if processed.is_multiple_of(SCAN_TXN_CHUNK) {
-                txn("COMMIT");
-                txn("BEGIN");
-            }
-        }
-        // Unblock the workers before committing, then persist what was parsed
-        // so far — also on cancellation, so the next scan resumes from here.
-        drop(res_rx);
-        txn("COMMIT");
-        if let Some(e) = cancelled {
-            return Err(e);
-        }
-
-        info!(
-            "FS scan_and_sync done: parsed={parsed}, removed={}",
-            to_remove.len()
-        );
         load_all_for_root(conn, &root_path_str)
+    }
+
+    /// Reconcile the index for exactly `paths` instead of the whole root.
+    ///
+    /// This is the watcher's entry point (plan-35 3.1): a full `scan_and_sync`
+    /// enumerates and stats every file under the root, which is the expensive
+    /// phase on a network share, so reacting to a handful of changed files must
+    /// not pay it. The diff/parse/insert machinery is the same `apply_sync` the
+    /// full scan uses; only the way `disk_files` is gathered differs.
+    pub(super) fn sync_paths_in(
+        &self,
+        conn: &rusqlite::Connection,
+        paths: &[PathBuf],
+    ) -> Result<bool, BackendError> {
+        // If the root itself is gone -- an unmounted share, a disconnected
+        // drive, a renamed folder -- every path under it reads as "removed" and
+        // a naive reconciliation would wipe the whole index for this root. That
+        // index is expensive to rebuild and still an accurate description of
+        // what was there, so leave it alone and let the next successful query
+        // reconcile it (plan-35 9.4).
+        if !self.root_path.exists() {
+            warn!(
+                "FS sync_paths: root {} is not reachable; leaving the index untouched",
+                self.root_path.display()
+            );
+            return Ok(false);
+        }
+
+        let mut disk_files: HashMap<String, i64> = HashMap::new();
+        // Path prefixes whose DB rows take part in this reconciliation. A row
+        // under a scope that is no longer on disk is a removal.
+        let mut scopes: Vec<String> = Vec::new();
+
+        for path in paths {
+            if !is_within_root(path, &self.root_path) {
+                // Events can name paths outside the root we asked about (a
+                // shared parent, a symlink, a stale event after a reconnect).
+                // Writing rows for those would attribute another archive's
+                // files to this one.
+                continue;
+            }
+            let norm = normalize_path_sep(path.to_string_lossy().into_owned());
+            if path.is_dir() {
+                // A directory event means "reconcile this subtree". Walking it
+                // rather than trusting per-file events also closes the inotify
+                // race where files created inside a brand-new directory land
+                // before the watch on that directory does.
+                for entry in WalkDir::new(path)
+                    .follow_links(true)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_file())
+                {
+                    let p = normalize_path_sep(entry.path().to_string_lossy().into_owned());
+                    let mtime = file_mtime(entry.path()).unwrap_or(0);
+                    disk_files.insert(p, mtime);
+                }
+            } else if path.is_file() {
+                disk_files.insert(norm.clone(), file_mtime(path).unwrap_or(0));
+            }
+            // A path that is neither any more (it is gone) contributes no disk
+            // entry, so every row in its scope becomes a removal -- which is
+            // right whether it was a single file or a whole folder.
+            scopes.push(norm);
+        }
+
+        if scopes.is_empty() {
+            return Ok(false);
+        }
+
+        // `load_file_mtimes_for_root` scopes by "this path, or anything under
+        // it" (`root_scope_params`), which holds for any prefix: a subtree is
+        // just a narrower root.
+        let mut db_files: HashMap<String, i64> = HashMap::new();
+        for scope in &scopes {
+            db_files.extend(load_file_mtimes_for_root(conn, scope)?);
+        }
+
+        let total = disk_files.len();
+        let changed = apply_sync(
+            conn,
+            &disk_files,
+            &db_files,
+            total,
+            &QueryCancel::none(),
+            &mut |_| {},
+        )?;
+        if changed {
+            info!("FS sync_paths: index updated from {} path(s)", paths.len());
+        }
+        Ok(changed)
     }
 
     /// The active root as the normalized string used for DB path scoping.
@@ -301,6 +265,147 @@ impl FilesystemBackend {
         normalize_path_sep(self.root_path.to_string_lossy().into_owned())
     }
 }
+
+/// Reconcile `db_files` (what the index holds) against `disk_files` (what is on
+/// disk) over whatever scope the caller gathered them for: the whole root in
+/// `scan_and_sync`, a handful of paths in `sync_paths_in`.
+///
+/// Returns `false` when nothing differed, so the caller can take its fast path.
+fn apply_sync(
+    conn: &rusqlite::Connection,
+    disk_files: &HashMap<String, i64>,
+    db_files: &HashMap<String, i64>,
+    total: usize,
+    cancel: &QueryCancel,
+    on_progress: &mut dyn FnMut(FsScanProgress),
+) -> Result<bool, BackendError> {
+    let to_process: Vec<String> = disk_files
+        .iter()
+        .filter(|&(path, &mtime)| db_files.get(path).copied() != Some(mtime))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let to_remove: Vec<String> = db_files
+        .keys()
+        .filter(|path| !disk_files.contains_key(*path))
+        .cloned()
+        .collect();
+
+    debug!(
+        "FS apply_sync: disk={total}, db={}, to_process={}, to_remove={}",
+        db_files.len(),
+        to_process.len(),
+        to_remove.len()
+    );
+
+    if to_process.is_empty() && to_remove.is_empty() {
+        return Ok(false);
+    }
+
+    // Remove DB rows for files that no longer exist on disk
+    for path in &to_remove {
+        conn.execute(
+            "DELETE FROM instance_references \
+             WHERE from_sop_instance_uid = \
+               (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
+            params![path],
+        )
+        .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
+        conn.execute("DELETE FROM instances WHERE file_path = ?1", params![path])
+            .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
+    }
+
+    // Parse new or modified files on a small worker pool (pure file I/O +
+    // decode), while all DB writes stay on this thread -- SQLite has a single
+    // writer. Inserts are batched into chunked transactions so the scan does
+    // not pay one commit per file; a chunk commits every `SCAN_TXN_CHUNK`
+    // files so a cancelled scan keeps most of its work. Non-DICOM files parse
+    // to None and are skipped.
+    const SCAN_TXN_CHUNK: usize = 512;
+    let txn = |sql: &str| {
+        if let Err(e) = conn.execute_batch(sql) {
+            warn!("[FS] scan: {sql} failed (non-fatal): {e}");
+        }
+    };
+
+    let (work_tx, work_rx) = mpsc::channel::<String>();
+    for path_str in &to_process {
+        let _ = work_tx.send(path_str.clone());
+    }
+    drop(work_tx);
+    let work_rx = Arc::new(Mutex::new(work_rx));
+
+    let (res_tx, res_rx) = mpsc::channel::<(String, Option<ParsedInstance>)>();
+    for _ in 0..fs_series_read_workers() {
+        let work_rx = Arc::clone(&work_rx);
+        let res_tx = res_tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                let path_str = {
+                    let guard = work_rx.lock().unwrap();
+                    guard.recv()
+                };
+                let Ok(path_str) = path_str else { return };
+                let result = parse_dicom_file(std::path::Path::new(&path_str), &path_str);
+                // Consumer gone (scan cancelled) -> stop working.
+                if res_tx.send((path_str, result)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    drop(res_tx);
+
+    let mut parsed = 0usize;
+    let mut processed = 0usize;
+    let mut cancelled: Option<BackendError> = None;
+    txn("BEGIN");
+    while let Ok((path_str, result)) = res_rx.recv() {
+        processed += 1;
+        if processed.is_multiple_of(64)
+            && let Err(e) = cancel.check()
+        {
+            cancelled = Some(e);
+            break;
+        }
+        match result {
+            Some(p) => {
+                for (seq_tag, seq_name, refs) in &p.references {
+                    store_references(conn, &p.record.sop_instance_uid, refs, seq_tag, seq_name);
+                }
+                insert_instance(conn, &p.record, disk_files[&path_str]);
+                trace!(
+                    "FS parsed: sop={} path={path_str}",
+                    p.record.sop_instance_uid
+                );
+                parsed += 1;
+            }
+            None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),
+        }
+        on_progress(FsScanProgress {
+            processed,
+            total,
+            parsed,
+        });
+        if processed.is_multiple_of(SCAN_TXN_CHUNK) {
+            txn("COMMIT");
+            txn("BEGIN");
+        }
+    }
+    // Unblock the workers before committing, then persist what was parsed so
+    // far -- also on cancellation, so the next scan resumes from here.
+    drop(res_rx);
+    txn("COMMIT");
+    if let Some(e) = cancelled {
+        return Err(e);
+    }
+
+    info!(
+        "FS apply_sync done: parsed={parsed}, removed={}",
+        to_remove.len()
+    );
+    Ok(true)
+}
+
 
 /// Number of parallel reader threads used by `get_series_objects`. Bounded so a
 /// large series does not oversubscribe the machine, while still overlapping disk
@@ -322,4 +427,21 @@ pub(super) fn open_series_object(path: &std::path::Path) -> Option<DefaultDicomO
     crate::dicomhelper::open::open_lenient(path)
         .map_err(|e| warn!("FS get_series_objects: read {} failed: {e}", path.display()))
         .ok()
+}
+
+// ---------------------------------------------------------------------------
+// Watch capability (plan-35)
+// ---------------------------------------------------------------------------
+
+impl WatchableRoot for FilesystemBackend {
+    fn watch_root(&self) -> PathBuf {
+        self.root_path.clone()
+    }
+
+    fn sync_paths(&self, paths: &[PathBuf]) -> Result<bool, BackendError> {
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        self.with_db_connection(|conn| self.sync_paths_in(conn, paths))
+    }
 }

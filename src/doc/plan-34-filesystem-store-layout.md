@@ -1,6 +1,6 @@
 # Plan 34 — Patient/Study/Series folders for filesystem storage
 
-Status: **proposed**. Closes
+Status: **implemented** (2026-09-02). Closes
 [#150](https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/issues/150)
 (milestone 0.9.7).
 
