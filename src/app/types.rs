@@ -19,6 +19,26 @@ use crate::ui::{
     sr_viewer::SrViewer,
 };
 
+/// Everything the in-place tree update needs, gathered on a worker thread so
+/// the UI thread never queries (plan-35 4.3).
+///
+/// Node content is fetched through the ordinary scan-free calls
+/// (`refresh_studies`, `query_series`) rather than reconstructed from the
+/// delta, which is what keeps the update path from drifting away from the
+/// query path.
+#[derive(Debug, Default)]
+pub(super) struct FolderUpdate {
+    /// Study UIDs the delta mentioned, in stable order.
+    pub touched_studies: Vec<String>,
+    /// Patients/studies that still have instances, from `refresh_studies`.
+    pub fresh: Vec<crate::backend::Patient>,
+    /// Refreshed series lists for studies that are currently expanded, as
+    /// `(patient_id, study_uid, series)`.
+    pub series: Vec<(String, String, Vec<crate::backend::Series>)>,
+    /// The update could not be gathered; show the badge instead.
+    pub failed: bool,
+}
+
 // Fields are hand-aligned into columns for readability; keep rustfmt off this
 // enum so the alignment survives.
 #[rustfmt::skip]
@@ -39,13 +59,13 @@ pub(super) enum TaskResult {
         total: usize,
         parsed: usize,
     },
-    /// Initial patient/study list loaded from the backend.
-    /// A watched folder was reconciled with the index (plan-35).
-    /// `changed` is false when the events turned out to be nothing.
+    /// A watched folder was reconciled with the index, and everything the
+    /// tree update needs has been fetched off the UI thread (plan-35).
     FolderSynced {
         browser_ids: Vec<u64>,
-        changed: bool,
+        update: Box<FolderUpdate>,
     },
+    /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         browser_id: u64,
         query_gen: u64,

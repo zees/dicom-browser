@@ -14,9 +14,12 @@ use super::db::{
     load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
     stamp_root, store_references,
 };
-use super::parser::{InstanceRecord, ParsedInstance, file_mtime, now_unix, parse_dicom_file};
-use crate::backend::watch::{WatchableRoot, is_within_root};
-use crate::backend::{BackendError, QueryCancel};
+use super::db::records_for_scope;
+use super::parser::{
+    InstanceRecord, ParsedInstance, file_mtime, group_into_patients, now_unix, parse_dicom_file,
+};
+use crate::backend::watch::{IndexDelta, TouchedSeries, WatchableRoot, is_within_root};
+use crate::backend::{BackendError, LoadState, Patient, QueryCancel};
 use crate::config::{FileSystemConfig, StoreLayout};
 
 // ---------------------------------------------------------------------------
@@ -157,7 +160,7 @@ impl FilesystemBackend {
         // Load DB state: normalized path → mtime (DICOM files only)
         let db_files = load_file_mtimes_for_root(conn, &root_path_str)?;
 
-        if !apply_sync(conn, &disk_files, &db_files, total, cancel, on_progress)? {
+        if !apply_sync(conn, &disk_files, &db_files, total, cancel, on_progress, None)? {
             on_progress(FsScanProgress {
                 processed: total,
                 total,
@@ -179,7 +182,7 @@ impl FilesystemBackend {
         &self,
         conn: &rusqlite::Connection,
         paths: &[PathBuf],
-    ) -> Result<bool, BackendError> {
+    ) -> Result<IndexDelta, BackendError> {
         // If the root itself is gone -- an unmounted share, a disconnected
         // drive, a renamed folder -- every path under it reads as "removed" and
         // a naive reconciliation would wipe the whole index for this root. That
@@ -191,7 +194,7 @@ impl FilesystemBackend {
                 "FS sync_paths: root {} is not reachable; leaving the index untouched",
                 self.root_path.display()
             );
-            return Ok(false);
+            return Ok(IndexDelta::default());
         }
 
         let mut disk_files: HashMap<String, i64> = HashMap::new();
@@ -233,7 +236,7 @@ impl FilesystemBackend {
         }
 
         if scopes.is_empty() {
-            return Ok(false);
+            return Ok(IndexDelta::default());
         }
 
         // `load_file_mtimes_for_root` scopes by "this path, or anything under
@@ -245,18 +248,25 @@ impl FilesystemBackend {
         }
 
         let total = disk_files.len();
-        let changed = apply_sync(
+        let mut touched: Vec<TouchedSeries> = Vec::new();
+        apply_sync(
             conn,
             &disk_files,
             &db_files,
             total,
             &QueryCancel::none(),
             &mut |_| {},
+            Some(&mut touched),
         )?;
-        if changed {
-            info!("FS sync_paths: index updated from {} path(s)", paths.len());
+        let delta = IndexDelta::from_touches(touched);
+        if !delta.is_empty() {
+            info!(
+                "FS sync_paths: {} series touched by {} path(s)",
+                delta.touched.len(),
+                paths.len()
+            );
         }
-        Ok(changed)
+        Ok(delta)
     }
 
     /// The active root as the normalized string used for DB path scoping.
@@ -264,6 +274,23 @@ impl FilesystemBackend {
     pub(super) fn root_path_str(&self) -> String {
         normalize_path_sep(self.root_path.to_string_lossy().into_owned())
     }
+}
+
+/// Coordinates of the instance stored at `path`, read before its row is deleted.
+fn touched_series_for_path(conn: &rusqlite::Connection, path: &str) -> Option<TouchedSeries> {
+    conn.query_row(
+        "SELECT patient_id, study_instance_uid, series_instance_uid \
+         FROM instances WHERE file_path = ?1",
+        params![path],
+        |row| {
+            Ok(TouchedSeries {
+                patient_id: row.get(0)?,
+                study_instance_uid: row.get(1)?,
+                series_instance_uid: row.get(2)?,
+            })
+        },
+    )
+    .ok()
 }
 
 /// Reconcile `db_files` (what the index holds) against `disk_files` (what is on
@@ -278,6 +305,9 @@ fn apply_sync(
     total: usize,
     cancel: &QueryCancel,
     on_progress: &mut dyn FnMut(FsScanProgress),
+    // `Some` only on the incremental path: collecting coordinates costs one
+    // extra SELECT per removed file, which a full scan has no use for.
+    mut touched: Option<&mut Vec<TouchedSeries>>,
 ) -> Result<bool, BackendError> {
     let to_process: Vec<String> = disk_files
         .iter()
@@ -303,6 +333,13 @@ fn apply_sync(
 
     // Remove DB rows for files that no longer exist on disk
     for path in &to_remove {
+        // Read the coordinates before deleting: afterwards there is nothing
+        // left to say which series lost an instance.
+        if let Some(acc) = touched.as_deref_mut()
+            && let Some(t) = touched_series_for_path(conn, path)
+        {
+            acc.push(t);
+        }
         conn.execute(
             "DELETE FROM instance_references \
              WHERE from_sop_instance_uid = \
@@ -372,6 +409,13 @@ fn apply_sync(
                 for (seq_tag, seq_name, refs) in &p.references {
                     store_references(conn, &p.record.sop_instance_uid, refs, seq_tag, seq_name);
                 }
+                if let Some(acc) = touched.as_deref_mut() {
+                    acc.push(TouchedSeries {
+                        patient_id: p.record.patient_id.clone(),
+                        study_instance_uid: p.record.study_instance_uid.clone(),
+                        series_instance_uid: p.record.series_instance_uid.clone(),
+                    });
+                }
                 insert_instance(conn, &p.record, disk_files[&path_str]);
                 trace!(
                     "FS parsed: sop={} path={path_str}",
@@ -438,10 +482,39 @@ impl WatchableRoot for FilesystemBackend {
         self.root_path.clone()
     }
 
-    fn sync_paths(&self, paths: &[PathBuf]) -> Result<bool, BackendError> {
+    fn sync_paths(&self, paths: &[PathBuf]) -> Result<IndexDelta, BackendError> {
         if paths.is_empty() {
-            return Ok(false);
+            return Ok(IndexDelta::default());
         }
         self.with_db_connection(|conn| self.sync_paths_in(conn, paths))
+    }
+
+    /// `group_into_patients` over `records_for_scope` — the same grouping a
+    /// full query performs, narrowed to these studies and with no `WalkDir`.
+    fn refresh_studies(&self, study_uids: &[String]) -> Result<Vec<Patient>, BackendError> {
+        if study_uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.root_path_str();
+        self.with_db_connection(|conn| {
+            let mut records: Vec<InstanceRecord> = Vec::new();
+            for uid in study_uids {
+                records.extend(records_for_scope(
+                    conn,
+                    "study_instance_uid",
+                    uid,
+                    &root,
+                )?);
+            }
+            let mut patients = group_into_patients(records);
+            // Series load lazily, exactly as they do after `query_studies`.
+            for patient in &mut patients {
+                for study in &mut patient.studies {
+                    study.series.clear();
+                    study.load_state = LoadState::NotLoaded;
+                }
+            }
+            Ok(patients)
+        })
     }
 }

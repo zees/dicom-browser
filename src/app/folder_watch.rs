@@ -18,6 +18,7 @@ use log::{debug, info, warn};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebouncedEvent, Debouncer, new_debouncer};
 
+use crate::backend::DicomBackend;
 use crate::backend::watch::WatchableRoot;
 use crate::config::WatchMode;
 
@@ -37,15 +38,25 @@ struct WatchEntry {
     browser_ids: Vec<u64>,
     /// The handle used to reconcile the index for this root.
     backend: Arc<dyn WatchableRoot>,
+    /// The same connection, for the node-content queries.
+    query: Arc<dyn DicomBackend>,
 }
 
-/// One tab's request to watch a root: `(browser id, mode, backend)`.
-pub type WatchRequest = (u64, WatchMode, Arc<dyn WatchableRoot>);
+/// One tab's request to watch a root.
+pub struct WatchRequest {
+    pub browser_id: u64,
+    pub mode: WatchMode,
+    pub watch: Arc<dyn WatchableRoot>,
+    /// The same connection as a query backend, so the worker can re-read the
+    /// series of an expanded study through the ordinary `query_series`.
+    pub query: Arc<dyn DicomBackend>,
+}
 
 /// A batch of changed paths under one root, ready to be synced.
 pub struct FolderChange {
     pub browser_ids: Vec<u64>,
     pub backend: Arc<dyn WatchableRoot>,
+    pub query: Arc<dyn DicomBackend>,
     pub paths: Vec<PathBuf>,
 }
 
@@ -69,15 +80,22 @@ impl FolderWatchState {
     pub fn sync_watches(&mut self, wanted: &[WatchRequest]) {
         // Group the requests by root, dropping the ones switched off.
         let mut by_root: HashMap<String, WatchGroup> = HashMap::new();
-        for (id, mode, backend) in wanted {
-            if matches!(mode, WatchMode::Off) {
+        for req in wanted {
+            if matches!(req.mode, WatchMode::Off) {
                 continue;
             }
-            let key = backend.watch_root().to_string_lossy().into_owned();
+            let key = req.watch.watch_root().to_string_lossy().into_owned();
             by_root
                 .entry(key)
-                .and_modify(|(ids, _, _)| ids.push(*id))
-                .or_insert_with(|| (vec![*id], *mode, Arc::clone(backend)));
+                .and_modify(|(ids, _, _, _)| ids.push(req.browser_id))
+                .or_insert_with(|| {
+                    (
+                        vec![req.browser_id],
+                        req.mode,
+                        Arc::clone(&req.watch),
+                        Arc::clone(&req.query),
+                    )
+                });
         }
 
         // Stop watchers whose root no longer has an open tab.
@@ -90,9 +108,10 @@ impl FolderWatchState {
         });
 
         // Start the missing ones, and refresh the tab list on those we keep.
-        for (root, (ids, mode, backend)) in by_root {
+        for (root, (ids, mode, backend, query)) in by_root {
             if let Some(entry) = self.watches.get_mut(&root) {
                 entry.browser_ids = ids;
+                entry.query = query;
                 continue;
             }
             match start_watcher(&backend, mode) {
@@ -105,6 +124,7 @@ impl FolderWatchState {
                             rx,
                             browser_ids: ids,
                             backend,
+                            query,
                         },
                     );
                 }
@@ -137,6 +157,7 @@ impl FolderWatchState {
             out.push(FolderChange {
                 browser_ids: entry.browser_ids.clone(),
                 backend: Arc::clone(&entry.backend),
+                query: Arc::clone(&entry.query),
                 paths,
             });
         }
@@ -151,8 +172,8 @@ impl Drop for FolderWatchState {
     }
 }
 
-/// The tabs, mode and handle collected for one root in `sync_watches`.
-type WatchGroup = (Vec<u64>, WatchMode, Arc<dyn WatchableRoot>);
+/// The tabs, mode and handles collected for one root in `sync_watches`.
+type WatchGroup = (Vec<u64>, WatchMode, Arc<dyn WatchableRoot>, Arc<dyn DicomBackend>);
 
 type StartedWatcher = (Debouncer<RecommendedWatcher>, mpsc::Receiver<Vec<PathBuf>>);
 

@@ -841,7 +841,7 @@ mod watch_sync_tests {
         object(sop).write_to_file(&path).unwrap();
 
         assert!(db_rows(&be).is_empty(), "nothing should be indexed yet");
-        assert!(be.sync_paths(std::slice::from_ref(&path)).unwrap(), "expected a change");
+        assert!(!be.sync_paths(std::slice::from_ref(&path)).unwrap().is_empty(), "expected a change");
 
         let rows = db_rows(&be);
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -858,10 +858,10 @@ mod watch_sync_tests {
         let path = dir.join(format!("{sop}.dcm"));
         object(sop).write_to_file(&path).unwrap();
 
-        assert!(be.sync_paths(std::slice::from_ref(&path)).unwrap());
+        assert!(!be.sync_paths(std::slice::from_ref(&path)).unwrap().is_empty());
         // Second call sees the same mtime: no work, and the caller is told so
         // it can skip a pointless UI refresh.
-        assert!(!be.sync_paths(&[path]).unwrap(), "expected no change");
+        assert!(be.sync_paths(&[path]).unwrap().is_empty(), "expected no change");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -877,7 +877,7 @@ mod watch_sync_tests {
         assert_eq!(db_rows(&be).len(), 1);
 
         std::fs::remove_file(&path).unwrap();
-        assert!(be.sync_paths(&[path]).unwrap(), "expected a change");
+        assert!(!be.sync_paths(&[path]).unwrap().is_empty(), "expected a change");
         assert!(db_rows(&be).is_empty(), "row survived the file");
 
         let _ = std::fs::remove_dir_all(dir);
@@ -899,7 +899,7 @@ mod watch_sync_tests {
         }
 
         // Only the top folder is named, as a recursive create event would.
-        assert!(be.sync_paths(&[dir.join("PAT001")]).unwrap());
+        assert!(!be.sync_paths(&[dir.join("PAT001")]).unwrap().is_empty());
         assert_eq!(db_rows(&be).len(), 3, "subtree not walked");
 
         let _ = std::fs::remove_dir_all(dir);
@@ -919,7 +919,7 @@ mod watch_sync_tests {
         assert_eq!(db_rows(&be).len(), 3);
 
         std::fs::remove_dir_all(&sub).unwrap();
-        assert!(be.sync_paths(&[sub]).unwrap());
+        assert!(!be.sync_paths(&[sub]).unwrap().is_empty());
         assert!(db_rows(&be).is_empty(), "rows survived the folder");
 
         let _ = std::fs::remove_dir_all(dir);
@@ -940,7 +940,7 @@ mod watch_sync_tests {
         object(sop).write_to_file(&stray).unwrap();
 
         let be = backend(&root, &db, StoreLayout::Flat);
-        assert!(!be.sync_paths(&[stray]).unwrap(), "outside path was accepted");
+        assert!(be.sync_paths(&[stray]).unwrap().is_empty(), "outside path was accepted");
         assert!(db_rows(&be).is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
@@ -963,7 +963,7 @@ mod watch_sync_tests {
 
         // The whole root disappears, and the watcher reports it.
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(!be.sync_paths(std::slice::from_ref(&root)).unwrap(), "expected no change");
+        assert!(be.sync_paths(std::slice::from_ref(&root)).unwrap().is_empty(), "expected no change");
         assert_eq!(db_rows(&be).len(), 1, "index was wiped by an unreachable root");
 
         let _ = std::fs::remove_dir_all(dir);

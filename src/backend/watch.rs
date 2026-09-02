@@ -5,9 +5,58 @@
 //! — the same shape as `ReferenceQueryable` and `DeleteCapable`, handed out by
 //! `build_backend` in [`BuiltBackend`](super::BuiltBackend).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::BackendError;
+use super::{BackendError, Patient};
+
+/// One series whose instance set changed, named by coordinates only.
+///
+/// Deliberately carries **no display fields**. If a delta carried patient
+/// names, study dates or instance attributes, the code applying it would become
+/// a second implementation of `group_into_patients` and
+/// `instance_attributes_from_record`, free to drift from the one every query
+/// uses. Saying only *where* something changed keeps node construction in one
+/// place (plan-35 4.3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TouchedSeries {
+    pub patient_id: String,
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+}
+
+/// What a reconciliation changed, as coordinates into the patient tree.
+#[derive(Debug, Clone, Default)]
+pub struct IndexDelta {
+    /// Sorted and de-duplicated; a series appears once however many of its
+    /// files changed.
+    pub touched: Vec<TouchedSeries>,
+}
+
+impl IndexDelta {
+    pub fn is_empty(&self) -> bool {
+        self.touched.is_empty()
+    }
+
+    /// Collect coordinates, collapsing duplicates.
+    pub fn from_touches(touches: impl IntoIterator<Item = TouchedSeries>) -> Self {
+        let set: BTreeSet<TouchedSeries> = touches.into_iter().collect();
+        Self {
+            touched: set.into_iter().collect(),
+        }
+    }
+
+    /// The distinct study UIDs mentioned, in stable order.
+    pub fn study_uids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .touched
+            .iter()
+            .map(|t| t.study_instance_uid.clone())
+            .collect();
+        out.dedup();
+        out
+    }
+}
 
 /// A backend whose contents live in a directory tree that can be watched.
 pub trait WatchableRoot: Send + Sync {
@@ -21,10 +70,18 @@ pub trait WatchableRoot: Send + Sync {
     /// not cost that. Paths outside the root are ignored, a path that no longer
     /// exists means "remove", and a directory means "reconcile that subtree".
     ///
-    /// Returns `true` when the index actually changed, so the caller can skip
-    /// a UI refresh for events that turned out to be nothing (a touched
-    /// non-DICOM file, a directory mtime bump).
-    fn sync_paths(&self, paths: &[PathBuf]) -> Result<bool, BackendError>;
+    /// The returned [`IndexDelta`] is empty when the events turned out to be
+    /// nothing (a touched non-DICOM file, a directory mtime bump), so the
+    /// caller can skip the UI work entirely.
+    fn sync_paths(&self, paths: &[PathBuf]) -> Result<IndexDelta, BackendError>;
+
+    /// Patients (with their studies, series stripped) for exactly these study
+    /// UIDs, read from the index **without scanning**.
+    ///
+    /// This is how the tree update gets node content: the same
+    /// `group_into_patients` a full query uses, narrowed to the studies a delta
+    /// mentioned. A study absent from the result no longer has any instances.
+    fn refresh_studies(&self, study_uids: &[String]) -> Result<Vec<Patient>, BackendError>;
 }
 
 /// Whether `path` lies inside `root` (or is `root` itself).

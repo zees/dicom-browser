@@ -93,8 +93,8 @@ impl DicomBrowserApp {
                 }
                 TaskResult::FolderSynced {
                     browser_ids,
-                    changed,
-                } => self.on_folder_synced(&browser_ids, changed),
+                    update,
+                } => self.on_folder_synced(&browser_ids, *update),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,

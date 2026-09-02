@@ -1,7 +1,7 @@
 # Plan 35 — Watch open folder connections for changes
 
-Status: **phase 1 implemented** (2026-09-02); phase 2 (the automatic tree
-reload, 4.3) not started. Closes
+Status: **implemented** (2026-09-02) — phase 1 (watch + incremental index sync)
+and phase 2 (the in-place tree update, §4.3). Closes
 [#149](https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/issues/149)
 (milestone 0.9.7).
 
@@ -91,13 +91,17 @@ This is the same "index `i` is identity" hazard `CLAUDE.md` calls out for
 re-key by **identity** — patient ID, study UID, series UID, SOP UID — never by
 position.
 
-### 1.4 Studies lose their series on every reload
+### 1.4 A reload also throws away everything loaded lazily
 
 `query_studies*` deliberately strips series and marks each study `NotLoaded`
 ([`backend_impl.rs:60`](../backend/filesystem/backend_impl.rs#L60)); series are
-fetched lazily when a study is expanded. So a reload also empties every study the
-user had open. Preserving "expanded" without re-fetching those series would
-leave the user staring at a tree that collapsed into spinners — §4.3.
+fetched when a study is expanded, instances when a series is. So re-querying
+does not just reset the *view* state of §1.3 — it discards the data behind every
+node the user opened, collapsing an explored tree back to its top level.
+
+Sections 1.3 and 1.4 together are the argument against reloading at all. Both
+are consequences of rebuilding, and both disappear if the tree is **updated**
+instead — see §4.3.
 
 ---
 
@@ -106,8 +110,8 @@ leave the user staring at a tree that collapsed into spinners — §4.3.
 1. While a filesystem tab is open, changes under its root reach the DB without
    the user asking.
 2. The reaction is proportional: a change to N files costs O(N), not O(root).
-3. The tree reflects the change **without losing expansion, selection, or
-   already-loaded series**.
+3. The tree reflects the change **without being rebuilt**: expansion,
+   selection and already-loaded series survive because nothing is discarded.
 4. A busy folder (a send in progress) produces a bounded number of updates, not
    one per file.
 5. Watching is per connection and can be turned off; a network share that the
@@ -251,51 +255,106 @@ memory on a large root.
 Debouncing is what keeps goal 4: a plan-34 send of 500 instances collapses into
 a handful of batches rather than 500 syncs.
 
-### 4.3 Reloading the tree without destroying it
+### 4.3 Updating the tree in place, not reloading it
 
-The new `reload_tab_preserving_state(tab_idx)` sits beside
-`refresh_tab_from_backend`, sharing its worker but not its reset. It carries a
-`preserve: bool` on the query so `on_patients_loaded` takes the merge branch.
+A reload is the wrong instrument. `sync_paths` already knows exactly what
+changed; discarding that to re-derive it from a fresh query is slower *and* more
+dangerous, because rebuilding is precisely what forces the positional state
+(§1.3) to be re-keyed by identity and what throws away every lazily-loaded
+series (§1.4). Both problems are self-inflicted by the reload.
 
-**Before the query** — capture identity, never indices:
+So the watcher returns a **delta**, and the app mutates `tab.patients` in place.
+
+#### The delta carries coordinates, not content
 
 ```rust
-struct TreeAnchors {
-    open_patients: HashSet<String>,                     // patient_id
-    open_studies:  HashSet<String>,                     // study_uid
-    open_series:   HashSet<String>,                     // series_uid
-    loaded_studies: HashSet<String>,                    // study_uid, LoadState::Loaded
-    selection: Option<(String, Option<String>, Option<String>, Option<String>)>,
+// backend/watch.rs
+pub struct TouchedSeries {
+    pub patient_id: String,
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+}
+pub struct IndexDelta {
+    pub touched: Vec<TouchedSeries>,
 }
 ```
 
-**After the new list is sorted**, rebuild `TreeViewState::from_patients` and then
-re-apply the anchors by lookup:
+Deliberately **no display fields**. If the delta carried patient names, study
+dates and instance attributes, the update path would become a second
+implementation of `group_into_patients` and `instance_attributes_from_record`,
+free to drift from the one every query uses. Carrying only *where* something
+changed keeps node construction in exactly one place.
 
-- a patient/study/series whose key is in the anchor set → `open = true`;
-- keys that no longer exist are dropped silently (the node is gone);
-- the selection resolves to the deepest level that still exists — a selected
-  instance whose SOP UID vanished falls back to its series, then its study, then
-  its patient, then `TreeSelection::default()`. Never to a *different* node;
-- `refs_open` is dropped (it is keyed by four indices with no identity to anchor
-  to, and it is cheap for the user to re-open). Worth stating as a deliberate
-  loss rather than an oversight.
+#### Node content comes from scan-free queries that already exist
 
-**Then re-request series** for every study in `loaded_studies` that still exists,
-through the existing lazy-load path, so §1.4's collapse does not happen.
+| Need | Call |
+|---|---|
+| Patient/Study nodes for touched studies | **new** `refresh_studies(&[study_uid])` |
+| Series of a loaded study | `query_series(study_uid)` |
+| Instances of a loaded series | `query_instances(study, series, modality)` |
 
-**Suppression rules** — the reload is skipped, and the tab flagged instead
-(§4.4), when: a query is already in flight (`loading_patients`), a modal or
-context menu is open, or a drag/rename is in progress. A tree must never move
-under a click.
+`refresh_studies` is the only addition, and it is `group_into_patients` over
+`records_for_scope` ([`db/read.rs:219`](../backend/filesystem/db/read.rs#L219),
+already indexed and root-scoped) — the same grouping a full query performs, just
+narrowed to a few study UIDs instead of the whole root, and with no `WalkDir`.
 
-### 4.4 When a reload is not applied: the changed badge
+#### Only what is loaded is touched
 
-If the index changed but the reload was suppressed, the tab shows a subtle
-indicator next to the ⟳ button ("folder changed"), and the next manual or
-unsuppressed reload clears it. This is also the whole of **phase 1** (§6): it is
-worth shipping on its own, because the DB is already correct at that point and
-the user is told.
+| The delta lands in | Action |
+|---|---|
+| An unknown patient | insert Patient + Study (`NotLoaded`) |
+| A known patient, unknown study | insert Study (`NotLoaded`) |
+| A study that is `NotLoaded` | **nothing** — its series load on expand |
+| A loaded study whose series set changed | replace its series list, keeping loaded ones |
+| A series that is `NotLoaded` | **nothing** |
+| A loaded series | re-read its instances |
+| A study with no instances left | remove it; remove the patient if it was the last |
+
+The deeper the change, the more likely the answer is "do nothing", so the work
+is proportional to what is actually on screen rather than to the archive.
+
+#### The positional fix-ups
+
+This is the real invariant surface, and unlike the reload it is explicit and
+testable. Inserting or removing a patient at index `k` means, in one place:
+
+- `tree_state.patients_open.insert(k, false)` / `.remove(k)`
+- `tree_state.studies_open` and `series_open` likewise
+- every `refs_open` key with `pi >= k` shifts
+- `selection.patient_idx` (and its children) shift, or clear if the node is gone
+
+and the same one level down for studies and series. All of it lives in one
+module, `app/tree_update.rs`, so there is a single place to get right.
+
+Two deliberate simplifications:
+
+- **A loaded study's series list is replaced wholesale**, with load state and
+  instances carried over by UID, rather than surgically spliced. The re-keying
+  is then scoped to one study's handful of series instead of the whole tree.
+- **`refs_open` entries for an affected series are dropped.** They are keyed by
+  four indices with no identity to anchor to, and re-opening a reference node is
+  a click. Stated here so it reads as a decision, not an oversight.
+
+`search_marks` is positional too ([`search.rs:307`](../app/search.rs#L307)) and
+is **cleared** on any structural change — it is a transient search result, and
+recomputing it is the search's job, not the watcher's.
+
+#### The invariant that holds it together
+
+> Applying a delta must leave `tab.patients` equal to what a fresh query would
+> have produced.
+
+That is a checkable property, and the test for it is what stops the update path
+from drifting away from the query path (§6). Anything the update cannot apply
+confidently falls back to the §4.4 badge, so phase 1 remains the floor.
+
+### 4.4 When the update is not applied: the changed badge
+
+When the index changed but the tree was not updated — phase 1, or an update the
+app declines to apply — the tab shows a subtle indicator next to the ⟳ button
+("folder changed"), cleared by the next refresh. This is the whole of **phase 1**
+(§6) and is worth shipping on its own, because the DB is already correct at that
+point and the user is told.
 
 ---
 
@@ -373,13 +432,14 @@ badge. The index is correct at all times and the user sees that something
 changed; pressing ⟳ (which already exists) shows it. No change to how the tree is
 built, so no possibility of the §1.3 bug class.
 
-**Phase 2 — reload the tree automatically.** §4.3: the anchor capture, the
-identity re-keying, the series re-request, the suppression rules. This is where
-the work and the risk are.
+**Phase 2 — update the tree in place.** §4.3: the delta, `refresh_studies`,
+`app/tree_update.rs` with its positional fix-ups, and the apply-delta ≡ re-query
+test. Phase 1's `bool` becomes an `IndexDelta`; nothing else about phase 1
+changes.
 
 Phase 1 alone is a defensible answer to the issue's "update the DB"; phase 2 is
-"and the tree". Splitting them means the risky part can be reviewed and reverted
-on its own.
+"and the tree". Splitting them keeps the mutation logic reviewable on its own,
+with the badge as the fallback if an update cannot be applied.
 
 ---
 
@@ -475,13 +535,15 @@ creates yet — speculative code with no honest test.
 
 ## 9. Open questions
 
-### 9.1 Is an automatic tree reload actually wanted, or is the badge enough?
+### 9.1 Reload or update? — resolved: update
 
-Recommendation: **build phase 1, then decide phase 2 from use.** The issue asks
-for the tree to update, and §4.3 describes how to do it safely — but a tree that
-rearranges itself while being read is a real cost, and the badge may turn out to
-be the better behaviour for a folder that changes constantly. Phasing (§6) keeps
-that decision open at no extra cost, since phase 2 is additive.
+Originally posed as "is an automatic reload wanted, or is the badge enough?",
+which took the reload for granted. It should not have been: **update the tree,
+do not reload it** (§4.3). Re-querying to discover what the watcher already told
+us is slower, discards lazily-loaded data, and manufactures the positional
+re-keying problem that made an automatic refresh look risky in the first place.
+Mutating in place has none of those properties, and its cost is proportional to
+what is on screen.
 
 ### 9.2 Should a UNC path default to `Poll`?
 

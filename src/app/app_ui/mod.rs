@@ -505,14 +505,20 @@ impl super::DicomBrowserApp {
                 .browser_tabs
                 .iter()
                 .filter_map(|tab| {
-                    let backend = tab.watch_backend.as_ref()?;
+                    let watch = tab.watch_backend.as_ref()?;
+                    let query = tab.backend.as_ref()?;
                     // Only a filesystem connection carries a watch preference;
                     // anything else that became watchable defaults to Native.
                     let mode = match &tab.connection {
                         Some(crate::config::Connection::FileSystem(cfg)) => cfg.watch,
                         _ => crate::config::WatchMode::default(),
                     };
-                    Some((tab.id, mode, std::sync::Arc::clone(backend)))
+                    Some(crate::app::folder_watch::WatchRequest {
+                        browser_id: tab.id,
+                        mode,
+                        watch: std::sync::Arc::clone(watch),
+                        query: std::sync::Arc::clone(query),
+                    })
                 })
                 .collect();
             self.folder_watch.sync_watches(&wanted);
@@ -521,20 +527,86 @@ impl super::DicomBrowserApp {
         for change in self.folder_watch.pump() {
             let tx = self.task_tx.clone();
             let ctx = ctx.clone();
+            // Which studies are expanded is UI state, so it is snapshotted here
+            // and handed to the worker; the worker never touches the tree.
+            let loaded: Vec<(String, String)> = self
+                .browser_tabs
+                .iter()
+                .filter(|t| change.browser_ids.contains(&t.id))
+                .flat_map(|t| {
+                    t.patients.iter().flat_map(|p| {
+                        p.studies
+                            .iter()
+                            .filter(|s| s.load_state == crate::backend::LoadState::Loaded)
+                            .map(|s| (p.patient_id.clone(), s.study_instance_uid.clone()))
+                    })
+                })
+                .collect();
+
             std::thread::spawn(move || {
-                let changed = match change.backend.sync_paths(&change.paths) {
-                    Ok(changed) => changed,
-                    Err(e) => {
-                        log::warn!("folder watch: sync failed: {e}");
-                        false
-                    }
-                };
+                let update = gather_folder_update(&change, &loaded);
                 let _ = tx.send(TaskResult::FolderSynced {
                     browser_ids: change.browser_ids,
-                    changed,
+                    update: Box::new(update),
                 });
                 ctx.request_repaint();
             });
         }
+    }
+}
+
+/// Reconcile the index for the changed paths, then fetch what the tree update
+/// needs. Runs on a worker thread; every call here reads the index, none walks
+/// the filesystem.
+fn gather_folder_update(
+    change: &crate::app::folder_watch::FolderChange,
+    loaded_studies: &[(String, String)],
+) -> crate::app::types::FolderUpdate {
+    use crate::app::types::FolderUpdate;
+
+    let failed = || FolderUpdate {
+        failed: true,
+        ..FolderUpdate::default()
+    };
+
+    let delta = match change.backend.sync_paths(&change.paths) {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("folder watch: sync failed: {e}");
+            return failed();
+        }
+    };
+    if delta.is_empty() {
+        return FolderUpdate::default();
+    }
+
+    let touched_studies = delta.study_uids();
+    let fresh = match change.backend.refresh_studies(&touched_studies) {
+        Ok(p) => p,
+        Err(e) => {
+            // The index is correct; only the tree update could not be built, so
+            // fall back to the badge rather than leaving the tree wrong.
+            log::warn!("folder watch: refresh_studies failed: {e}");
+            return failed();
+        }
+    };
+
+    // Only studies the user has actually expanded need their series re-read.
+    let mut series = Vec::new();
+    for (patient_id, study_uid) in loaded_studies {
+        if !touched_studies.contains(study_uid) {
+            continue;
+        }
+        match change.query.query_series(study_uid) {
+            Ok(list) => series.push((patient_id.clone(), study_uid.clone(), list)),
+            Err(e) => log::warn!("folder watch: query_series({study_uid}) failed: {e}"),
+        }
+    }
+
+    FolderUpdate {
+        touched_studies,
+        fresh,
+        series,
+        failed: false,
     }
 }

@@ -12,6 +12,7 @@ mod dose_worker;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
 pub(crate) mod folder_watch;
+pub(crate) mod tree_update;
 mod for_graph;
 mod frame_decode;
 mod instance_title;

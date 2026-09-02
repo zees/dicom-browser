@@ -279,9 +279,12 @@ may freely hold both flat and nested files. Choose *Flat* to keep everything
 directly in the root.
 
 **Watch folder (File System).** While a folder connection is open in a tab, the
-browser can notice files that other programs add, change or remove and bring its
-index up to date without a full re-scan. When something changed, an amber dot
-appears next to the **⟳** button — press it to show the new contents.
+browser can notice files that other programs add, change or remove and bring both
+its index and the tree up to date, without a full re-scan and without collapsing
+what you have open: patients and studies appear and disappear in place, and your
+expanded nodes, your selection and any series you have already loaded are kept.
+If an update cannot be applied, an amber dot appears next to the **⟳** button
+instead — press it to reload.
 
 *Watch for changes* uses the operating system's own notification mechanism, which
 costs almost nothing. It has one important limitation: on Linux and macOS the
