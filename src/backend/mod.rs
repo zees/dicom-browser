@@ -8,6 +8,7 @@ pub mod references;
 pub mod send_rs;
 pub mod tls;
 pub mod trans_move;
+pub mod watch;
 pub mod zip_writer;
 
 mod address;
@@ -34,6 +35,7 @@ use uuid::Uuid;
 
 use crate::backend::delete::DeleteCapable;
 use crate::backend::references::ReferenceQueryable;
+use crate::backend::watch::WatchableRoot;
 use crate::config::Connection;
 
 // ---------------------------------------------------------------------------
@@ -42,11 +44,14 @@ use crate::config::Connection;
 
 /// The runtime backend handles built from a [`Connection`]. `reference` is only
 /// populated for the filesystem backend; `delete` for backends that support
-/// deletion (DICOMweb via a non-standard extension, filesystem).
+/// deletion (DICOMweb via a non-standard extension, filesystem); `watch` for
+/// backends whose storage is a directory tree the OS can report changes for
+/// (filesystem only).
 pub struct BuiltBackend {
     pub backend: Arc<dyn DicomBackend>,
     pub reference: Option<Arc<dyn ReferenceQueryable>>,
     pub delete: Option<Arc<dyn DeleteCapable>>,
+    pub watch: Option<Arc<dyn WatchableRoot>>,
 }
 
 /// Instantiate the runtime backend(s) for a connection. Centralizes the
@@ -58,6 +63,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             backend: Arc::new(dimse::DimseBackend::new(cfg)),
             reference: None,
             delete: None,
+            watch: None,
         },
         Connection::DicomWeb(cfg) => {
             let dw = Arc::new(dicomweb::DicomwebBackend::new(cfg));
@@ -65,12 +71,14 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 delete: Some(Arc::clone(&dw) as Arc<dyn DeleteCapable>),
                 backend: dw as Arc<dyn DicomBackend>,
                 reference: None,
+                watch: None,
             }
         }
         Connection::Fhir(cfg) => BuiltBackend {
             backend: Arc::new(fhir::FhirBackend::new(cfg)),
             reference: None,
             delete: None,
+            watch: None,
         },
         Connection::FileSystem(cfg) => {
             let db_path = crate::config::config_dir().join("filesystem_cache.db");
@@ -78,6 +86,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             BuiltBackend {
                 reference: Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>),
                 delete: Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>),
+                watch: Some(Arc::clone(&fs) as Arc<dyn WatchableRoot>),
                 backend: fs as Arc<dyn DicomBackend>,
             }
         }

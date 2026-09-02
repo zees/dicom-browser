@@ -22,6 +22,8 @@ use egui::{Color32, RichText, Ui};
 
 use crate::app::TempDirGuard;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
+use crate::config::StoreLayout;
+use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 
 // ---------------------------------------------------------------------------
 // Messages from the background worker (see app::create_zip_worker)
@@ -209,38 +211,6 @@ enum ZipStatus {
     Running { done: usize, total: usize },
     Done(PathBuf),
     Error(String),
-}
-
-/// Replace characters that are illegal in path components and trim trailing
-/// dots/whitespace (Windows). Returns `_` for an otherwise-empty result.
-fn sanitize(s: &str) -> String {
-    let mapped: String = s
-        .chars()
-        .map(|c| {
-            if "\\/:*?\"<>|".contains(c) || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = mapped.trim().trim_end_matches('.').trim();
-    if trimmed.is_empty() {
-        "_".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-/// Sanitize `label`, but fall back to `fallback` (e.g. a UID) when the label has
-/// no meaningful content (empty, only separators, or only whitespace).
-fn sanitize_or(label: &str, fallback: &str) -> String {
-    let meaningful = label.chars().any(|c| c.is_alphanumeric());
-    if meaningful {
-        sanitize(label)
-    } else {
-        sanitize(fallback)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -616,15 +586,25 @@ impl CreateZipTab {
 
     fn collect_entries(&self) -> Vec<ZipEntry> {
         let mut out = Vec::new();
-        let patient_dir = sanitize_or(
-            &format!("{}_{}", self.patient_id, self.patient_name),
-            "patient",
-        );
         for st in &self.studies {
-            let study_dir = sanitize_or(&format!("{}_{}", st.date, st.description), &st.study_uid);
             for s in &st.series {
-                let series_dir =
-                    sanitize_or(&format!("{}_{}", s.modality, s.description), &s.series_uid);
+                // Same folder names the filesystem backend stores under, from
+                // one implementation (plan-34 3.2) -- an unzipped export and a
+                // "Send to folder" of the same patient look identical.
+                let dirs = relative_dirs(
+                    StoreLayout::PatientStudySeries,
+                    &PathParts {
+                        patient_id: &self.patient_id,
+                        patient_name: &self.patient_name,
+                        study_date: &st.date,
+                        study_description: &st.description,
+                        study_uid: &st.study_uid,
+                        modality: &s.modality,
+                        series_description: &s.description,
+                        series_uid: &s.series_uid,
+                    },
+                );
+                let (patient_dir, study_dir, series_dir) = (&dirs[0], &dirs[1], &dirs[2]);
                 for i in &s.instances {
                     if i.checked
                         && i.available

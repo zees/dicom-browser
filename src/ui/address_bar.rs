@@ -43,7 +43,9 @@ impl AddressBar {
         if !current.is_empty() && !history.iter().any(|c| c.address() == current) {
             history.insert(0, default_connection_for_address(&current));
         }
-        history.truncate(20);
+        // No cap: this list is the user's saved connections (the settings
+        // dialog appends new ones at the end), not an MRU. Truncating it here
+        // silently deleted every connection past the limit on the next save.
 
         Self {
             editing: current.clone(),
@@ -214,4 +216,27 @@ pub(crate) fn should_persist_in_server_history(address: &str) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DimseConfig;
+
+    /// The saved-connection list is not an MRU and must never be capped:
+    /// the settings dialog appends new connections at the end, so dropping
+    /// the tail deletes exactly the connection the user just created.
+    #[test]
+    fn from_history_keeps_every_saved_connection() {
+        let saved: Vec<Connection> = (0..25)
+            .map(|i| Connection::Dimse(DimseConfig::new(format!("AE{i}@host{i}:104"))))
+            .collect();
+        let last = saved[0].address().to_owned();
+
+        let bar = AddressBar::from_history(saved.clone(), last);
+
+        assert_eq!(bar.history.len(), saved.len());
+        let newest = saved.last().unwrap().address();
+        assert!(bar.history.iter().any(|c| c.address() == newest));
+    }
 }
