@@ -22,7 +22,8 @@ use egui::{Color32, RichText, Ui};
 use crate::app::TempDirGuard;
 use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::dicomhelper::deident::{
-    BirthDateMode, DateMode, DeidConfig, Preset, PrivateMode, ReplaceMode, UidMode, rules,
+    BirthDateMode, DateMode, DeidConfig, DeidProfiles, Preset, PrivateMode, ReplaceMode, RunReport,
+    UidMode, rules,
 };
 use crate::ui::scope_tree::ScopeTree;
 
@@ -106,6 +107,8 @@ pub struct AnonymizeRequest {
     pub earliest_study_date: Option<String>,
     /// Original patient id, which seeds `DateMode::ShiftRandom`.
     pub patient_id: String,
+    /// Preset or saved-profile name the settings came from, for the report.
+    pub profile_label: String,
     /// Keeps the temp folder holding `items[..].path` alive for as long as the
     /// worker runs, even if the tab is closed mid-job.
     pub temp_guard: Arc<TempDirGuard>,
@@ -129,13 +132,8 @@ pub enum AnonMsg {
         sop_uid: String,
         error: String,
     },
-    /// The whole job finished.
-    Done {
-        written: usize,
-        failed: usize,
-        notes: Vec<String>,
-        destination: String,
-    },
+    /// The whole job finished; the report is what the job did, aggregated.
+    Done { report: Box<RunReport> },
     Error(String),
 }
 
@@ -170,6 +168,22 @@ pub struct AnonymizeTab {
     rules_text: String,
     rule_errors: Vec<rules::RuleError>,
 
+    /// Saved configurations, loaded once when the tab opens. Two tabs open at
+    /// the same time each hold their own copy and a save writes the whole file,
+    /// so the last save wins — the same trade `ExtractPresets` makes, for a list
+    /// that is short and edited by hand.
+    profiles: DeidProfiles,
+    /// Name of the saved profile the settings came from, cleared as soon as any
+    /// setting is edited: the config is then no longer that profile.
+    active_profile: Option<String>,
+    /// The "Save as…" row — open, the name being typed, and whether the UID
+    /// seed travels with the profile.
+    save_open: bool,
+    save_name: String,
+    save_seed: bool,
+    /// Outcome of the last save or delete, shown under the row.
+    profile_status: Option<String>,
+
     /// Chosen output. `None` until the operator picks one — see [`Destination`].
     destination: Option<Destination>,
     /// Set once the replace confirmation has been given for the current run.
@@ -184,6 +198,11 @@ pub struct AnonymizeTab {
     /// Attributes acted on across the whole job, summed from the per-instance
     /// reports — the headline number that says the job did something.
     attrs_changed: usize,
+    /// The finished job's report, kept so it can be saved. Cleared when the
+    /// next run starts.
+    run_report: Option<Box<RunReport>>,
+    /// Outcome of the last report save, shown beside the button.
+    report_status: Option<String>,
     errors: Vec<String>,
 
     /// Shared handle to the temp folder; removed once both this and the worker
@@ -213,6 +232,12 @@ impl AnonymizeTab {
             rules_text: String::new(),
             rule_errors: Vec::new(),
             config,
+            profiles: DeidProfiles::load_or_default(),
+            active_profile: None,
+            save_open: false,
+            save_name: String::new(),
+            save_seed: true,
+            profile_status: None,
             destination: None,
             replace_confirmed: false,
             confirm_open: false,
@@ -221,6 +246,8 @@ impl AnonymizeTab {
             status: RunStatus::Idle,
             notes: Vec::new(),
             attrs_changed: 0,
+            run_report: None,
+            report_status: None,
             errors: Vec::new(),
             temp_guard,
             cancel,
@@ -234,6 +261,8 @@ impl AnonymizeTab {
         self.notes.clear();
         self.errors.clear();
         self.attrs_changed = 0;
+        self.run_report = None;
+        self.report_status = None;
     }
 
     // ── Message handling ──────────────────────────────────────────────────
@@ -272,18 +301,18 @@ impl AnonymizeTab {
                     Ok(AnonMsg::InstanceError { sop_uid, error }) => {
                         self.errors.push(format!("{sop_uid}: {error}"));
                     }
-                    Ok(AnonMsg::Done {
-                        written,
-                        failed,
-                        notes,
-                        destination,
-                    }) => {
-                        self.notes = notes;
+                    Ok(AnonMsg::Done { report }) => {
+                        self.notes = report
+                            .note_rows()
+                            .into_iter()
+                            .map(|(text, count)| format!("({count}×) {text}"))
+                            .collect();
                         self.status = RunStatus::Done {
-                            written,
-                            failed,
-                            destination,
+                            written: report.instances_written,
+                            failed: report.instances_failed,
+                            destination: report.destination.clone(),
                         };
+                        self.run_report = Some(report);
                         run_disconnected = true;
                     }
                     Ok(AnonMsg::Error(e)) => {
@@ -400,6 +429,10 @@ impl AnonymizeTab {
             items: self.collect_items(),
             earliest_study_date: self.earliest_study_date(),
             patient_id: self.tree.patient_id().to_owned(),
+            profile_label: match &self.active_profile {
+                Some(name) => name.clone(),
+                None => self.config.preset.label().to_owned(),
+            },
             temp_guard: Arc::clone(&self.temp_guard),
         }
     }
@@ -494,36 +527,173 @@ impl AnonymizeTab {
 
     // ── Settings ──────────────────────────────────────────────────────────
 
-    fn show_settings(&mut self, ui: &mut Ui) {
+    /// Preset / saved-profile picker plus the save and delete controls.
+    ///
+    /// One combo lists both, because both answer the same question: a preset is
+    /// a starting point compiled into the binary, a saved profile is a whole
+    /// configuration the operator kept. Picking either replaces the settings.
+    fn show_profile_row(&mut self, ui: &mut Ui) {
+        // Deferred so the combo closure does not mutate what it is drawing.
+        let mut load_preset = None;
+        let mut load_profile = None;
+
         ui.horizontal(|ui| {
             ui.label(RichText::new("Profile").strong());
-            let current = self.config.preset;
-            egui::ComboBox::from_id_salt("anon_preset")
-                .selected_text(current.label())
+            let selected_text = match &self.active_profile {
+                Some(name) => name.clone(),
+                None => self.config.preset.label().to_owned(),
+            };
+            egui::ComboBox::from_id_salt("anon_profile")
+                .selected_text(selected_text)
                 .width(280.0)
                 .show_ui(ui, |ui| {
+                    ui.weak("Presets");
                     for preset in Preset::OFFERED {
+                        let selected =
+                            self.active_profile.is_none() && self.config.preset == preset;
                         if ui
-                            .selectable_label(current == preset, preset.label())
+                            .selectable_label(selected, preset.label())
                             .on_hover_text(preset.description())
                             .clicked()
-                            && current != preset
                         {
-                            self.config = DeidConfig::preset(preset);
-                            self.rules_text.clear();
-                            self.rule_errors.clear();
+                            load_preset = Some(preset);
                         }
                     }
-                    if current == Preset::Custom {
-                        ui.separator();
+                    if self.active_profile.is_none() && self.config.preset == Preset::Custom {
                         ui.weak(Preset::Custom.label());
                     }
+                    if !self.profiles.profiles.is_empty() {
+                        ui.separator();
+                        ui.weak("Saved profiles");
+                        for profile in &self.profiles.profiles {
+                            let selected =
+                                self.active_profile.as_deref() == Some(profile.name.as_str());
+                            let label = if profile.has_seed() {
+                                format!("{} 🔑", profile.name)
+                            } else {
+                                profile.name.clone()
+                            };
+                            let hover = if profile.has_seed() {
+                                "Carries a UID seed: runs from this profile map the same \
+                                 original UIDs to the same new ones."
+                            } else {
+                                "No UID seed: every run draws a fresh random one."
+                            };
+                            if ui
+                                .selectable_label(selected, label)
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                load_profile = Some(profile.name.clone());
+                            }
+                        }
+                    }
                 });
-            if self.config.preset == Preset::Pseudonymize {
+
+            if ui.button("Save as…").clicked() {
+                self.save_open = !self.save_open;
+                self.save_name = self.active_profile.clone().unwrap_or_default();
+                self.save_seed = self.config.seed().is_some();
+                self.profile_status = None;
+            }
+            let deletable = self.active_profile.clone();
+            if ui
+                .add_enabled(deletable.is_some(), egui::Button::new("Delete"))
+                .on_disabled_hover_text("Select a saved profile to delete it")
+                .clicked()
+                && let Some(name) = deletable
+            {
+                self.profiles.remove(&name);
+                self.profile_status = Some(match self.profiles.save() {
+                    Ok(()) => format!("Deleted profile {name}."),
+                    Err(e) => format!("Could not save the profile list: {e}"),
+                });
+                self.active_profile = None;
+            }
+
+            if self.config.preset == Preset::Pseudonymize && self.active_profile.is_none() {
                 ui.label(RichText::new("⚠ not a PS3.15 profile").color(WARN_COLOR))
                     .on_hover_text(Preset::Pseudonymize.description());
             }
         });
+
+        if let Some(preset) = load_preset {
+            self.apply_config(DeidConfig::preset(preset), None);
+        }
+        if let Some(name) = load_profile
+            && let Some(profile) = self.profiles.get(&name)
+        {
+            let config = profile.config.clone();
+            self.apply_config(config, Some(name));
+        }
+
+        if self.save_open {
+            self.show_save_row(ui);
+        }
+        if let Some(status) = &self.profile_status {
+            ui.label(RichText::new(status).weak());
+        }
+    }
+
+    /// Replace the whole settings surface, keeping the rules editor in step
+    /// with the config it now shows.
+    fn apply_config(&mut self, config: DeidConfig, profile: Option<String>) {
+        self.rules_text = config.rules.join("\n");
+        self.config = config;
+        let lines: Vec<String> = self.rules_text.lines().map(|l| l.to_owned()).collect();
+        let (_, errors) = rules::parse_all(&lines);
+        self.rule_errors = errors;
+        self.active_profile = profile;
+        self.profile_status = None;
+    }
+
+    fn show_save_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.save_name)
+                    .desired_width(200.0)
+                    .hint_text("Trial ABC intake"),
+            );
+            let has_seed = self.config.seed().is_some();
+            if has_seed {
+                ui.checkbox(&mut self.save_seed, "Save the UID seed")
+                    .on_hover_text(
+                        "With the seed, later runs from this profile map the same \
+                         original UIDs to the same new ones, which is what links a \
+                         follow-up study to this one. It is also linkage material at \
+                         rest: anyone holding this file and the source archive can \
+                         recompute the mapping.",
+                    );
+            }
+            let name = self.save_name.trim().to_owned();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Save"))
+                .on_disabled_hover_text("Give the profile a name")
+                .clicked()
+            {
+                let mut config = self.config.clone();
+                if has_seed && !self.save_seed {
+                    config.clear_seed();
+                }
+                let replaced = self.profiles.get(&name).is_some();
+                self.profiles.insert(name.clone(), config);
+                self.profile_status = Some(match self.profiles.save() {
+                    Ok(()) if replaced => format!("Replaced profile {name}."),
+                    Ok(()) => format!("Saved profile {name}."),
+                    Err(e) => format!("Could not save: {e}"),
+                });
+                self.active_profile = Some(name);
+                self.save_open = false;
+            }
+            if ui.button("Cancel").clicked() {
+                self.save_open = false;
+            }
+        });
+    }
+
+    fn show_settings(&mut self, ui: &mut Ui) {
+        self.show_profile_row(ui);
 
         ui.add_space(4.0);
         egui::Grid::new("anon_settings")
@@ -538,13 +708,36 @@ impl AnonymizeTab {
                 self.row_other(ui);
             });
 
+        let deviations = self.config.profile_deviations();
+        if !deviations.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "⚠ These settings do not implement a PS3.15 profile ({}). The \
+                     objects will carry no DeidentificationMethodCodeSequence and will \
+                     be stamped PatientIdentityRemoved = NO.",
+                    deviations.join("; ").to_lowercase()
+                ))
+                .color(WARN_COLOR),
+            )
+            .on_hover_text(
+                "Every other retain switch maps onto a PS3.15 option code, so a run \
+                 using those still implements the Basic Profile with options and says \
+                 so. Retaining all private attributes or the real birth date does not, \
+                 and stamping a profile the data does not meet would be a false claim.",
+            );
+        }
+
         ui.add_space(4.0);
         self.show_rules(ui);
     }
 
-    /// Any edit below moves the config off its preset.
+    /// Any edit below moves the config off its preset — and off the saved
+    /// profile it came from, which it no longer is.
     fn touched(&mut self) {
         self.config.preset = Preset::Custom;
+        self.active_profile = None;
+        self.profile_status = None;
     }
 
     fn row_identity(&mut self, ui: &mut Ui) {
@@ -1020,6 +1213,50 @@ impl AnonymizeTab {
         answer
     }
 
+    /// Offer the finished job's report for saving.
+    ///
+    /// It records tags, actions and counts — never values — so it is evidence
+    /// of what was done rather than a copy of what was removed.
+    fn show_report_row(&mut self, ui: &mut Ui) {
+        let Some(report) = &self.run_report else {
+            return;
+        };
+        let mut save_to = None;
+        ui.horizontal(|ui| {
+            if ui
+                .button("💾 Save run report…")
+                .on_hover_text(
+                    "What the job did: per attribute, the action taken and how many \
+                     instances it affected, plus the PS3.15 option codes the written \
+                     objects claim. Records no attribute values.",
+                )
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("deidentification-report.md")
+                    .add_filter("Markdown", &["md"])
+                    .add_filter("Text", &["txt"])
+                    .save_file()
+            {
+                save_to = Some(path);
+            }
+            ui.weak(format!(
+                "{} attribute(s) over {} row(s)",
+                report.total_changes(),
+                report.rows().len()
+            ));
+        });
+        if let Some(path) = save_to {
+            let text = report.to_markdown();
+            self.report_status = Some(match std::fs::write(&path, text) {
+                Ok(()) => format!("Report written to {}", path.display()),
+                Err(e) => format!("Could not write the report: {e}"),
+            });
+        }
+        if let Some(status) = &self.report_status {
+            ui.label(RichText::new(status).weak());
+        }
+    }
+
     fn show_status(&mut self, ui: &mut Ui) {
         match &self.status {
             RunStatus::Idle => {}
@@ -1052,6 +1289,7 @@ impl AnonymizeTab {
                 };
                 let color = if *failed == 0 { OK_COLOR } else { WARN_COLOR };
                 ui.label(RichText::new(text).color(color));
+                self.show_report_row(ui);
             }
             RunStatus::Error(e) => {
                 ui.label(RichText::new(format!("Anonymization failed: {e}")).color(Color32::RED));

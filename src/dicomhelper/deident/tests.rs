@@ -332,6 +332,101 @@ fn provenance_stamp() {
     assert!(method.contains("Basic Application Confidentiality Profile"));
 }
 
+/// Settings that keep every private attribute, or the real birth date, do not
+/// implement the Basic Profile — and the objects must not say they do.
+#[test]
+fn unclaimable_settings_claim_nothing() {
+    let mut obj = phi_object();
+    engine(DeidConfig::preset(Preset::Pseudonymize)).apply(&mut obj);
+
+    assert_eq!(
+        text_at(&obj, Tag(0x0012, 0x0062)).as_deref(),
+        Some("NO"),
+        "identity cannot be asserted removed while private attributes stay"
+    );
+    assert!(
+        obj.element_opt(Tag(0x0012, 0x0064))
+            .ok()
+            .flatten()
+            .is_none(),
+        "no code sequence may be written when no profile is claimed"
+    );
+
+    // The free text has to say what actually happened instead.
+    let method = text_at(&obj, Tag(0x0012, 0x0063)).expect("DeidentificationMethod");
+    assert!(method.contains("No PS3.15 confidentiality profile applied"));
+    assert!(method.contains("Private attributes retained"));
+    assert!(method.contains("Patient birth date retained"));
+    assert!(
+        !method.contains("Basic Application Confidentiality Profile"),
+        "the profile must not be named at all: {method}"
+    );
+}
+
+/// Each deviation on its own is enough to void the claim.
+#[test]
+fn each_deviation_voids_the_claim() {
+    let cases = [
+        DeidConfig {
+            private: PrivateMode::Retain,
+            ..Default::default()
+        },
+        DeidConfig {
+            birth_date: BirthDateMode::Keep,
+            ..Default::default()
+        },
+    ];
+    for config in cases {
+        let mut obj = phi_object();
+        engine(config).apply(&mut obj);
+        assert!(method_codes(&obj).is_empty());
+        assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("NO"));
+    }
+}
+
+/// A source object may already carry a previous de-identifier's claim. Leaving
+/// it would let that claim stand for work this run did not do.
+#[test]
+fn stale_claim_is_removed_not_left_standing() {
+    let mut obj = phi_object();
+    // Stamp a full Basic-Profile claim first, then run settings that cannot
+    // claim it, over the same object.
+    engine(DeidConfig::default()).apply(&mut obj);
+    assert!(!method_codes(&obj).is_empty(), "precondition: a claim exists");
+
+    engine(DeidConfig::preset(Preset::Pseudonymize)).apply(&mut obj);
+    assert!(
+        obj.element_opt(Tag(0x0012, 0x0064))
+            .ok()
+            .flatten()
+            .is_none(),
+        "the earlier code sequence must not survive"
+    );
+    assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("NO"));
+}
+
+/// Retain *options* are covered by CID 7050, so a run using them still
+/// implements the profile and keeps saying so.
+#[test]
+fn covered_options_still_claim_the_profile() {
+    let mut obj = phi_object();
+    engine(DeidConfig::preset(Preset::Research)).apply(&mut obj);
+    assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("YES"));
+    let codes = method_codes(&obj);
+    assert!(codes.contains(&"113100".to_owned()));
+    assert!(codes.contains(&"113108".to_owned()), "patient characteristics");
+
+    // Safe-private is a real option; retaining *everything* is not.
+    let mut obj = phi_object();
+    engine(DeidConfig {
+        private: PrivateMode::RetainSafe,
+        ..Default::default()
+    })
+    .apply(&mut obj);
+    assert!(method_codes(&obj).contains(&"113111".to_owned()));
+    assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("YES"));
+}
+
 /// The Clean Descriptors code asserts that descriptors were cleaned rather than
 /// removed. This engine does not clean, so it must never claim the option — not
 /// even when the operator ticks the box.

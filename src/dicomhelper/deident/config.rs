@@ -223,6 +223,150 @@ impl DeidConfig {
             clean_descriptors: self.clean_descriptors,
         }
     }
+
+    /// Settings that deviate from the Basic Application Level Confidentiality
+    /// Profile with **no PS3.15 option to cover them**, shortest-first.
+    ///
+    /// Every other retain switch maps onto a CID 7050 option code, so a run
+    /// using them still implements the Basic Profile *with options* and may say
+    /// so. These two do not:
+    ///
+    /// * *Retain all private attributes* — PS3.15 defines only *Retain Safe
+    ///   Private* (`113111`), for the blocks on Table E.3.10-1. Keeping every
+    ///   private attribute is not an option of the profile, and the profile
+    ///   requires removing them.
+    /// * *Keep the patient birth date* — `(0010,0030)` is `Z` in Table E.1-1
+    ///   with no `K` under Retain Patient Characteristics, unlike PatientSex
+    ///   and PatientAge which have one.
+    ///
+    /// Empty means the run can honestly claim the profile. Each string is a
+    /// component of the multi-valued DeidentificationMethod (0012,0063), so it
+    /// must stay inside the 64 characters of VR `LO`.
+    ///
+    /// Custom rules are deliberately not considered: a rule that re-introduced
+    /// an identifier would break the claim too, but rules are arbitrary and
+    /// cannot be judged mechanically. The operator wrote them.
+    pub fn profile_deviations(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if matches!(self.private, PrivateMode::Retain) {
+            out.push("Private attributes retained");
+        }
+        if matches!(self.birth_date, BirthDateMode::Keep) {
+            out.push("Patient birth date retained");
+        }
+        out
+    }
+
+    /// True when the run implements the Basic Profile and may say so in
+    /// DeidentificationMethodCodeSequence.
+    pub fn claims_basic_profile(&self) -> bool {
+        self.profile_deviations().is_empty()
+    }
+
+    /// The UID seed this config would run with, when it has one.
+    pub fn seed(&self) -> Option<&str> {
+        match &self.uids {
+            UidMode::Remap { seed } => seed.as_deref(),
+            UidMode::Retain => None,
+        }
+    }
+
+    /// Drop the UID seed, so the next run draws a fresh random one.
+    pub fn clear_seed(&mut self) {
+        if let UidMode::Remap { seed } = &mut self.uids {
+            *seed = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Saved profiles
+// ---------------------------------------------------------------------------
+
+/// One configuration the operator saved under a name.
+///
+/// The built-in [`Preset`]s are starting points compiled into the binary; a
+/// profile is a whole [`DeidConfig`] — identity, dates, private policy and the
+/// custom rules — kept so a recurring job is set up once rather than every time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeidProfile {
+    pub name: String,
+    pub config: DeidConfig,
+}
+
+impl DeidProfile {
+    /// True when the saved config carries a UID seed.
+    ///
+    /// Saving the seed is usually the point — the same seed maps the same UIDs
+    /// to the same new values, which is what links a follow-up study to the one
+    /// anonymized months earlier. It is also linkage material at rest: anyone
+    /// holding this file *and* the source archive can recompute the mapping. So
+    /// the operator chooses per profile, and the UI marks the ones that carry
+    /// one.
+    pub fn has_seed(&self) -> bool {
+        self.config.seed().is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeidProfiles {
+    pub profiles: Vec<DeidProfile>,
+}
+
+impl DeidProfiles {
+    fn path() -> std::path::PathBuf {
+        crate::config::config_dir().join("deident_profiles.json")
+    }
+
+    /// Read the saved profiles, or an empty set when the file is missing or
+    /// unreadable. A corrupt file must not stop the tool from running: the
+    /// operator can still work from the built-in presets.
+    pub fn load_or_default() -> Self {
+        let path = Self::path();
+        if !path.exists() {
+            return Self::default();
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                log::warn!("de-identification profiles at {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(e) => {
+                log::warn!("reading {}: {e}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serializing de-identification profiles: {e}"))?;
+        std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&DeidProfile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// Add `config` under `name`, replacing a profile of the same name. Saving
+    /// over an existing name is how a profile is edited, so it is a replace
+    /// rather than a second entry with a duplicate name.
+    pub fn insert(&mut self, name: String, config: DeidConfig) {
+        match self.profiles.iter_mut().find(|p| p.name == name) {
+            Some(existing) => existing.config = config,
+            None => self.profiles.push(DeidProfile { name, config }),
+        }
+        self.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.profiles.retain(|p| p.name != name);
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +400,114 @@ mod tests {
         assert!(!config.profile_options().retain_uids);
         config.uids = UidMode::Retain;
         assert!(config.profile_options().retain_uids);
+    }
+
+    #[test]
+    fn profiles_insert_replaces_by_name() {
+        let mut profiles = DeidProfiles::default();
+        profiles.insert("trial".to_owned(), DeidConfig::preset(Preset::Full));
+        profiles.insert("trial".to_owned(), DeidConfig::preset(Preset::Research));
+        assert_eq!(profiles.profiles.len(), 1, "same name must replace, not duplicate");
+        assert_eq!(profiles.get("trial").unwrap().config.preset, Preset::Research);
+    }
+
+    #[test]
+    fn profiles_stay_sorted_and_removable() {
+        let mut profiles = DeidProfiles::default();
+        for name in ["zeta", "alpha", "mid"] {
+            profiles.insert(name.to_owned(), DeidConfig::default());
+        }
+        let names: Vec<&str> = profiles.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "mid", "zeta"]);
+        profiles.remove("mid");
+        assert!(profiles.get("mid").is_none());
+        assert_eq!(profiles.profiles.len(), 2);
+    }
+
+    /// A profile round-trips through JSON with its rules and seed intact —
+    /// that is the whole point of saving one.
+    #[test]
+    fn profile_roundtrips_through_json() {
+        let mut config = DeidConfig::preset(Preset::Research);
+        config.uids = UidMode::Remap {
+            seed: Some("trial-abc".to_owned()),
+        };
+        config.rules = vec!["(0008,1030)=Anonymized".to_owned()];
+        config.patient_id = ReplaceMode::Fixed("ABC-001".to_owned());
+
+        let mut profiles = DeidProfiles::default();
+        profiles.insert("trial".to_owned(), config.clone());
+        let text = serde_json::to_string(&profiles).expect("serialize");
+        let back: DeidProfiles = serde_json::from_str(&text).expect("deserialize");
+
+        let restored = back.get("trial").expect("profile survives the round trip");
+        assert_eq!(restored.config, config);
+        assert!(restored.has_seed());
+    }
+
+    #[test]
+    fn seed_can_be_dropped_before_saving() {
+        let mut config = DeidConfig {
+            uids: UidMode::Remap {
+                seed: Some("secret".to_owned()),
+            },
+            ..Default::default()
+        };
+        assert_eq!(config.seed(), Some("secret"));
+        config.clear_seed();
+        assert_eq!(config.seed(), None);
+        // Clearing the seed must not turn UID replacement off.
+        assert!(matches!(config.uids, UidMode::Remap { .. }));
+    }
+
+    /// Retain-UIDs has no seed to save, and asking for one must not panic or
+    /// silently switch the mode.
+    #[test]
+    fn retain_uids_has_no_seed() {
+        let mut config = DeidConfig {
+            uids: UidMode::Retain,
+            ..Default::default()
+        };
+        assert_eq!(config.seed(), None);
+        config.clear_seed();
+        assert!(matches!(config.uids, UidMode::Retain));
+    }
+
+    /// The presets that keep private attributes or the birth date cannot claim
+    /// the Basic Profile; the ones that only use retain *options* can.
+    #[test]
+    fn only_covered_presets_claim_the_profile() {
+        assert!(DeidConfig::preset(Preset::Full).claims_basic_profile());
+        assert!(
+            DeidConfig::preset(Preset::Research).claims_basic_profile(),
+            "Research uses retain options, each of which has a CID 7050 code"
+        );
+        let pseudo = DeidConfig::preset(Preset::Pseudonymize);
+        assert!(!pseudo.claims_basic_profile());
+        assert_eq!(
+            pseudo.profile_deviations(),
+            ["Private attributes retained", "Patient birth date retained"]
+        );
+    }
+
+    /// Retaining only the *safe* private blocks is a real PS3.15 option, so it
+    /// is not a deviation.
+    #[test]
+    fn retain_safe_private_is_not_a_deviation() {
+        let config = DeidConfig {
+            private: PrivateMode::RetainSafe,
+            ..Default::default()
+        };
+        assert!(config.claims_basic_profile());
+    }
+
+    /// Each deviation string is a component of a VR `LO` value.
+    #[test]
+    fn deviation_strings_fit_lo() {
+        let config = DeidConfig::preset(Preset::Pseudonymize);
+        for text in config.profile_deviations() {
+            assert!(text.len() <= 64, "{text:?} exceeds VR LO");
+        }
     }
 
     /// Full and Modified dates are mutually exclusive options.

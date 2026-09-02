@@ -45,12 +45,13 @@ use dicom_object::mem::{InMemDicomObject, InMemFragment};
 use dicom_object::{DefaultDicomObject, FileMetaTable};
 
 pub use config::{
-    BirthDateMode, DateMode, DeidConfig, Preset, PrivateMode, ReplaceMode, UidMode,
+    BirthDateMode, DateMode, DeidConfig, DeidProfile, DeidProfiles, Preset, PrivateMode,
+    ReplaceMode, UidMode,
 };
 pub use dates::DatePolicy;
 pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
-pub use report::{DeidChange, DeidReport};
+pub use report::{AttributeSummary, DeidChange, DeidReport, RunReport};
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
 
@@ -841,20 +842,58 @@ impl Deidentifier {
         obj.put(DataElement::new(
             TAG_PATIENT_IDENTITY_REMOVED,
             VR::CS,
-            PrimitiveValue::from("YES"),
+            PrimitiveValue::from(if self.config.claims_basic_profile() {
+                "YES"
+            } else {
+                "NO"
+            }),
         ));
 
         let codes = self.method_codes();
-        let summary = codes
-            .iter()
-            .map(|(_, meaning)| *meaning)
-            .collect::<Vec<_>>()
-            .join("\\");
+
+        // An empty code list means the settings do not implement the Basic
+        // Profile (config::profile_deviations). Three things follow, and all
+        // three are about not lying in the data:
+        //
+        //  * no code sequence — the option codes are options *of* the profile,
+        //    so claiming them without it says nothing true. Any sequence the
+        //    source already carried is removed, or a previous de-identifier's
+        //    claim would stand for work this run did not do;
+        //  * a plain-text method naming what was kept instead;
+        //  * PatientIdentityRemoved = NO. The patient's name and id were
+        //    replaced either way, but with every private attribute or the real
+        //    birth date still in place this engine cannot assert that the
+        //    identity is gone — and a consumer trusting a false YES is worse off
+        //    than one that sees NO and looks.
+        let summary: String = if codes.is_empty() {
+            let mut parts = vec![
+                "No PS3.15 confidentiality profile applied".to_owned(),
+                "Patient identity replaced or removed".to_owned(),
+            ];
+            parts.extend(
+                self.config
+                    .profile_deviations()
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+            parts.join("\\")
+        } else {
+            codes
+                .iter()
+                .map(|(_, meaning)| *meaning)
+                .collect::<Vec<_>>()
+                .join("\\")
+        };
         obj.put(DataElement::new(
             TAG_DEIDENTIFICATION_METHOD,
             VR::LO,
             PrimitiveValue::from(summary),
         ));
+
+        if codes.is_empty() {
+            obj.remove_element(TAG_DEIDENTIFICATION_METHOD_CODE_SEQ);
+            return;
+        }
 
         let items: Vec<InMemDicomObject> = codes
             .iter()
@@ -877,8 +916,18 @@ impl Deidentifier {
         ));
     }
 
-    /// The CID 7050 codes for the options actually in effect.
-    fn method_codes(&self) -> Vec<(&'static str, &'static str)> {
+    /// The CID 7050 codes for the options actually in effect. Public so the run
+    /// report can state what the written objects themselves claim, rather than
+    /// re-deriving it from the config and risking the two drifting apart.
+    ///
+    /// **Empty** when the settings deviate from the Basic Profile in a way no
+    /// option covers ([`DeidConfig::profile_deviations`]). The option codes are
+    /// options *of* the Basic Profile, so without it there is nothing truthful
+    /// to claim.
+    pub fn method_codes(&self) -> Vec<(&'static str, &'static str)> {
+        if !self.config.claims_basic_profile() {
+            return Vec::new();
+        }
         let mut codes = vec![CODE_BASIC];
         if self.options.retain_longitudinal_full_dates {
             codes.push(CODE_RETAIN_FULL_DATES);

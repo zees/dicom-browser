@@ -22,7 +22,7 @@ use crate::backend::DicomBackend;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::{
-    DatePolicy, Deidentifier, RetainUids, UidMapper, UidMode, UidSource,
+    DatePolicy, DeidReport, Deidentifier, RetainUids, RunReport, UidMapper, UidMode, UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::ui::anonymize_tab::{AnonMsg, AnonymizeItem, AnonymizeRequest, Destination};
@@ -41,6 +41,7 @@ pub fn run_anonymize_worker(
     task_tx: Sender<TaskResult>,
     ctx: egui::Context,
 ) {
+    let started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     // Held for the whole run: the retrieved copies live in the tab's temp
     // folder, and closing the tab must not delete them out from under us.
     let _temp_guard = Arc::clone(&request.temp_guard);
@@ -122,16 +123,21 @@ pub fn run_anonymize_worker(
 
     // ── The run ───────────────────────────────────────────────────────────
     let total = request.items.len();
-    let mut written = 0usize;
-    let mut failed = 0usize;
-    let mut notes: Vec<String> = Vec::new();
+    let mut run = RunReport::new(
+        started,
+        request.profile_label.clone(),
+        engine
+            .method_codes()
+            .into_iter()
+            .map(|(value, meaning)| (value.to_owned(), meaning.to_owned()))
+            .collect(),
+    );
     let mut zip_entries: Vec<ZipEntry> = Vec::new();
 
     for (idx, item) in request.items.iter().enumerate() {
         match anonymize_one(&engine, item, out_root.as_deref(), originals.as_ref()) {
             Ok(outcome) => {
-                written += 1;
-                notes.extend(outcome.notes);
+                run.add(&outcome.report);
                 if let (Some(root), Some(rel)) = (out_root.as_ref(), outcome.relative.as_ref()) {
                     zip_entries.push(ZipEntry {
                         archive_path: rel.clone(),
@@ -139,12 +145,12 @@ pub fn run_anonymize_worker(
                     });
                 }
                 let _ = tab_tx.send(AnonMsg::InstanceDone {
-                    changed: outcome.changed,
+                    changed: outcome.report.len(),
                 });
             }
             Err(e) => {
-                failed += 1;
                 log::warn!("anonymize {}: {e}", item.sop_uid);
+                run.add_failure(item.sop_uid.clone(), e.clone());
                 let _ = tab_tx.send(AnonMsg::InstanceError {
                     sop_uid: item.sop_uid.clone(),
                     error: e,
@@ -188,27 +194,24 @@ pub fn run_anonymize_worker(
     if matches!(request.destination, Destination::ReplaceOriginals) {
         let _ = task_tx.send(TaskResult::AnonymizeDone {
             browser_id,
-            written,
-            failed,
+            written: run.instances_written,
+            failed: run.instances_failed,
         });
     }
 
+    run.destination = destination_label;
     let _ = tab_tx.send(AnonMsg::Done {
-        written,
-        failed,
-        notes,
-        destination: destination_label,
+        report: Box::new(run),
     });
     notify();
 }
 
 /// What one instance produced.
 struct Outcome {
-    changed: usize,
+    report: DeidReport,
     /// Archive-relative path of the written file, for the zip writer. `None`
     /// when the file replaced an original.
     relative: Option<String>,
-    notes: Vec<String>,
 }
 
 fn anonymize_one(
@@ -241,9 +244,8 @@ fn anonymize_one(
                     .map_err(|e| format!("removing {}: {e}", original.display()))?;
             }
             Ok(Outcome {
-                changed: report.len(),
+                report,
                 relative: None,
-                notes: report.notes,
             })
         }
         (Some(root), _) => {
@@ -255,9 +257,8 @@ fn anonymize_one(
             }
             write_atomic(&obj, &dest)?;
             Ok(Outcome {
-                changed: report.len(),
+                report,
                 relative: Some(relative),
-                notes: report.notes,
             })
         }
         (None, None) => Err("no destination".to_owned()),

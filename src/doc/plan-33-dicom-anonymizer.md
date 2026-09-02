@@ -1,6 +1,6 @@
 # Plan 33 — DICOM Anonymizer (PS3.15 Annex E de-identification)
 
-Status: phases 0–4 **implemented**; phases 5–6 open. New tool, opened from the tree context menu like *Create Zip
+Status: phases 0-5 **implemented**; the optional phase 6 is open. New tool, opened from the tree context menu like *Create Zip
 file…* / *Delete*. Adds a de-identification engine in `dicomhelper/`, an
 `Anonymize` tab in `ui/`, a worker in `app/`, and a generated PS3.15 Table E.1-1
 action table. Also flips two "Not implemented" statements in the conformance
@@ -36,9 +36,11 @@ which runs **after** the profile so the user can always override it.
 ### 1.2 Non-goals (must be stated in UI, docs and conformance statement)
 
 - **Pixel data is not cleaned.** *Clean Pixel Data*, *Clean Recognizable Visual
-  Features* and *Clean Graphics* are out of scope. Burned-in annotations survive.
-  The tab warns when the scope contains `BurnedInAnnotation = YES` or a modality
-  that commonly carries burned-in text (US, SC, XA, OT, DOC).
+  Features* and *Clean Graphics* are out of scope, and burned-in annotations
+  survive. The tool does not detect them either: an automatic
+  `BurnedInAnnotation` warning was considered and dropped, so knowing whether a
+  series carries burned-in identity is the operator's job. Say so in the docs
+  (§14) rather than implying the tool checks.
 - **Clean Structured Content** is out of scope: SR content items and encapsulated
   documents are treated as ordinary attributes (removed/kept per the table), not
   parsed for free-text PHI.
@@ -340,7 +342,17 @@ policy here and nothing else — the engine is already identity-agnostic.
 | **Custom** | whatever the user set; selecting a preset then editing switches to Custom |
 
 Named profiles persist to `config_dir()/deident_profiles.json`, following the
-`ExtractPresets` pattern in [`model/extract_data.rs`](../model/extract_data.rs).
+`ExtractPresets` pattern in [`model/extract_data.rs`](../model/extract_data.rs):
+`DeidProfiles` in [`deident/config.rs`](../dicomhelper/deident/config.rs) loads
+once per tab and rewrites the whole file on save, so with two tabs open the last
+save wins — acceptable for a short, hand-edited list.
+
+The saved config includes the **UID seed**, which is the point of a named
+profile: the same seed maps the same original UIDs to the same new ones, so a
+follow-up study anonymized months later links up with this one. It is also
+linkage material at rest — with the file *and* the source archive the mapping
+can be recomputed — so the save row offers *Save the UID seed* as a per-profile
+choice and the picker marks seeded profiles with a key.
 
 ---
 
@@ -372,13 +384,53 @@ Order matters; this is the contract the tests pin.
    `113111` Retain Safe Private) from scheme `DCM`. `(0400,0561)` Original
    Attributes Sequence is **removed**, never written — it would carry the
    original values straight back in.
+
+   **The stamp is a conformance claim, so it is only made when it is true.**
+   Most retain switches map onto a CID 7050 option code, so a run using them
+   still implements the Basic Profile *with options* and may say so. Two
+   settings have no code to cover them and are therefore deviations
+   ([`DeidConfig::profile_deviations`](../dicomhelper/deident/config.rs)):
+
+   | Setting | Why no option covers it |
+   |---|---|
+   | *Retain all private attributes* | PS3.15 defines only *Retain Safe Private* (`113111`), for the Table E.3.10-1 blocks; the profile requires removing the rest |
+   | *Keep the patient birth date* | `(0010,0030)` is `Z` in Table E.1-1 with no `K` under Retain Patient Characteristics — unlike PatientSex and PatientAge, which have one |
+
+   With either in effect `method_codes()` returns **empty** and the stamp
+   changes: no `(0012,0064)` at all — and any sequence the source already
+   carried is *removed*, so an earlier de-identifier's claim cannot stand for
+   work this run did not do — a plain-text `(0012,0063)` naming what was kept,
+   and `(0012,0062) = NO`. The patient name and id were replaced either way, but
+   with every private attribute or the real birth date still present the engine
+   cannot assert the identity is gone, and a consumer trusting a false `YES` is
+   worse off than one that sees `NO` and looks. The **Pseudonymize** preset
+   turns on both, so it is exactly this case; the tab warns before the run
+   rather than letting it surface in the data.
+
+   This is the rule already applied to `113105` Clean Descriptors, which the
+   engine never claims because it removes descriptors rather than cleaning
+   them — now applied in the other direction too.
 9. **File meta** — `media_storage_sop_instance_uid` set to the new SOP Instance
    UID, `source_application_entity_title` cleared, private information
    `(0002,0100)`/`(0002,0102)` dropped. `FileMetaTable` exposes public fields via
    `meta_mut()`, so this is direct.
 10. **Report** — a `DeidReport` listing per-tag `(tag, action, before_len,
-    after_len)` for the tab and the exported run report. Values are **not**
-    recorded — the report must not become a PHI leak.
+    after_len)`. Values are **not** recorded — the report must not become a PHI
+    leak.
+
+    The worker folds each instance's report into one `RunReport`
+    ([`deident/report.rs`](../dicomhelper/deident/report.rs)), aggregated to one
+    row per `(tag, action)` with instance and occurrence counts and the deepest
+    nesting seen. A per-instance dump would be 500 near-identical rows per tag
+    for a CT series and says less; aggregating also means the report carries **no
+    UID mapping at all**, so it stops being linkage material. An original SOP
+    Instance UID appears only for an instance that *failed*, which the operator
+    needs in order to act on it. The tab offers it as Markdown after a run: the
+    audience is a person — a data controller, or the operator checking that a
+    rule fired — and the attribute table is a plain pipe table, so a spreadsheet
+    import is a paste away. It also states the CID 7050 codes the written
+    objects themselves claim, taken from `Deidentifier::method_codes` rather
+    than re-derived from the config, so the report and the data cannot drift.
 
 Step 3 changes content, so a new SOP Instance UID is mandatory unless *Retain
 UIDs* is on; the UI marks Retain UIDs as advanced and explains that the copy then
@@ -433,14 +485,13 @@ Anonymize — Patient X [ID] ▸ scope label
  (connection source) ○ Download to folder…    ○ Zip archive…
 ─ Scope ──────────────────────────────────────────────────────────
  [tri-state tree, instances brighten as they are retrieved]
-[ Preview one instance… ]   [ 🕶 Anonymize ]   progress / report
+[ 🕶 Anonymize ]   progress / report
 ```
 
-The **Preview** button anonymizes the highlighted instance into the temp folder
-and opens the existing diff viewer with `DiffSource::Local` on both sides
-(original vs. anonymized) — the before/after review comes free from
-[`app/diff.rs`](../app/diff.rs) and [`ui/diff_viewer.rs`](../ui/diff_viewer.rs).
-This is what makes the settings trustworthy and should not be cut.
+**Dropped: the diff-viewer preview.** Earlier drafts had a *Preview one
+instance…* button opening the existing diff viewer on the original and the
+anonymized copy. It is not built. The equivalent check is to run to a folder or
+zip and open the result, which costs a step but needs no new code path.
 
 ### 9.3 Output destinations — derived from the source
 
@@ -548,6 +599,7 @@ the workflow rule in CLAUDE.md.
 | 13 | `rule_precedence` | a rule setting `(0010,0010)` overrides the profile's `Z` |
 | 14 | `rule_creates_missing` | leaf creation, one-item sequence creation, `:*` on a missing sequence is a reported no-op |
 | 15 | `provenance_stamp` | `(0012,0062)=YES`, method code sequence matches the enabled options, `(0400,0561)` absent |
+| 15a | `unclaimable_settings_claim_nothing`, `each_deviation_voids_the_claim`, `stale_claim_is_removed_not_left_standing`, `covered_options_still_claim_the_profile` | a run that does not implement the profile writes no `(0012,0064)`, removes a stale one, stamps `NO`, and names what it kept; runs using real options still claim `YES` + their codes |
 | 16 | `meta_follows_sop_uid` | `media_storage_sop_instance_uid` equals the new `(0008,0018)`; source AET cleared |
 | 17 | `roundtrip` | write + re-read a de-identified object; nothing lost, no PHI tag survives from a PHI-rich fixture built in code |
 | 18 | `report_has_no_values` | the report struct carries tags and lengths only |
@@ -566,7 +618,7 @@ checklist (§13).
 | 2 | `uids.rs`, `dates.rs`, `private.rs`, identity overrides + tests 6–11 | yes — headless |
 | 3 | `rules.rs` + tests 12–14 | yes — headless |
 | 4 | `TabContent::Anonymize`, tab, worker, tree action, the three destinations of §9.3 — **implemented** | first GUI-visible phase |
-| 5 | Preview via the diff viewer, profile persistence, run-report export, warnings for burned-in / SR content | |
+| 5 | Saved profiles and run-report export — **implemented**. *Preview via the diff viewer* and *burned-in / SR warnings* were **cancelled**, not deferred | |
 | 6 | *Optional:* send an anonymized set to a **different** connection (reuse the Trans-Move destination picker and `store_shard`); multi-patient batch scope; Table E.3-1 safe-private list; `C` clean-descriptors beyond plain removal | |
 
 Phases 1–3 are the engine and are fully testable without any UI, which is where
@@ -618,6 +670,10 @@ recorded here so the reasoning is not re-litigated during implementation.
 | One patient per job; batch scope is a phase-6 addition that only needs a numbering policy | §1.2, §7 |
 | Compound table actions resolve to the least destructive alternative that still de-identifies (`X/Z`→Z, `Z/D`→D, `X/Z/U*`→U) | §3.2 |
 | The Table E.1-1 CSV is compiled in, not read from the working directory | §2 |
+| A saved profile keeps the UID seed by choice: the save row offers *Save the UID seed*, and seeded profiles are marked with a key — it is what links a follow-up study to an earlier run, and linkage material at rest | §7 |
+| The run report is **aggregated**, one row per `(tag, action)`, and therefore carries no UID map; only failed instances are named | §8 |
+| The run report is Markdown, not CSV — its audience is a person, and its table pastes into a spreadsheet anyway | §8 |
+| A conformance claim is stamped only when it is true: retaining all private attributes or the real birth date has no PS3.15 option, so those runs write no `(0012,0064)`, remove any stale one, and stamp `(0012,0062) = NO` | §8 |
 
 ---
 
@@ -625,17 +681,25 @@ recorded here so the reasoning is not re-litigated during implementation.
 
 1. Right-click a patient / study / series / instance → **Anonymize…** opens a tab
    at each level; the scope tree fills in and instances brighten as they arrive.
-2. Preset *Full de-identification* → **Preview one instance…** → the diff viewer
-   shows Patient Name/ID replaced, UIDs changed, dates gone, private tags gone,
-   `(0012,0062)` present.
-3. Switch to *Research* → preview again: dates shifted by a constant, patient sex
-   and age retained, UIDs still changed.
-4. Set Dates → *Shift to anchor* with a date; preview two studies of one patient
+2. Preset *Full de-identification* → run to a folder → open the output as a
+   filesystem connection: Patient Name/ID replaced, UIDs changed, dates gone,
+   private tags gone, `(0012,0062)` present in the attribute viewer.
+3. Switch to *Research* → run again: dates shifted by a constant, patient sex and
+   age retained, UIDs still changed.
+4. Set Dates → *Shift to anchor* with a date; run over two studies of one patient
    and confirm the interval between their StudyDates is unchanged.
-5. Enter a rule `(0008,1030)=Anonymized Study` and one `-(0008,0080)`; preview
+5. Enter a rule `(0008,1030)=Anonymized Study` and one `-(0008,0080)`; the output
    shows both applied over the profile.
 6. Enter a malformed rule; the run button disables and the offending line is
    marked.
+6a. **Saved profiles**: configure settings and rules, *Save as…* a name; the
+   combo lists it under *Saved profiles*; reopen the tab (or open a second one)
+   and pick it — every setting and every rule line comes back. Editing any
+   setting drops the profile name from the combo. *Delete* removes it.
+6b. **Seeded profiles**: with a UID seed set, *Save as…* offers *Save the UID
+   seed*; a profile saved with one is marked 🔑 in the list, and two runs from
+   it map the same original UIDs to the same new ones. Saved with the box
+   cleared, the profile has no 🔑 and each run draws a fresh seed.
 7. **No destination chosen**: the Anonymize button is disabled and says why.
 8. **Folder source, replace**: run on a full study of a folder connection. The
    confirmation names the folder and the file count. Afterwards the tree
@@ -656,8 +720,16 @@ recorded here so the reasoning is not re-litigated during implementation.
     output as a filesystem connection, and open the MPR viewer with structures —
     the references still resolve, which is the real proof of §4.
 14. Close the tab mid-run: the worker stops and the temp folder is removed.
-15. A scope containing an ultrasound or secondary-capture series shows the
-    burned-in-pixel-data warning.
+15. **Honest claims**: with the *Pseudonymize* preset (or any settings that
+    retain all private attributes or the birth date) the tab warns before the
+    run, and an output object shows `(0012,0062) = NO`, no `(0012,0064)`, and a
+    `(0012,0063)` naming what was retained. With *Full* or *Research* it shows
+    `YES` and the expected CID 7050 codes.
+16. **Run report**: after a job, *Save run report…* writes a Markdown file whose
+    attribute table matches what was done (PatientName zeroed in every instance,
+    UID attributes remapped), whose options section lists the CID 7050 codes,
+    and which contains no attribute values. A job with a failing instance lists
+    it under *Failures*; a clean job has no *Notes* or *Failures* heading.
 
 ---
 
