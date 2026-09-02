@@ -5,7 +5,7 @@ use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
 use crate::config::{
     Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod,
-    RetrieveMode,
+    RetrieveMode, StoreLayout,
 };
 
 // ---------------------------------------------------------------------------
@@ -100,6 +100,8 @@ struct EntryEditBuffer {
     address: String,
     // Query the archive immediately on connect (all kinds).
     query_on_connect: bool,
+    // FileSystem — folder layout used when storing into this connection.
+    store_layout: StoreLayout,
     // Authentication
     jwt_token: String,
     // FHIR — server-reachable callback base URL for subscription webhooks.
@@ -133,6 +135,7 @@ impl Default for EntryEditBuffer {
             name: String::new(),
             address: String::new(),
             query_on_connect: defaults.query_on_connect,
+            store_layout: StoreLayout::default(),
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
@@ -163,6 +166,9 @@ impl EntryEditBuffer {
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         buf.query_on_connect = c.query_on_connect();
+        if let Connection::FileSystem(d) = c {
+            buf.store_layout = d.store_layout;
+        }
         if let Connection::DicomWeb(d) = c {
             buf.jwt_token = d.jwt_token.clone().unwrap_or_default();
             buf.tls_client_cert = d.tls_client_cert.clone().unwrap_or_default();
@@ -238,6 +244,7 @@ impl EntryEditBuffer {
                 name,
                 address,
                 query_on_connect: self.query_on_connect,
+                store_layout: self.store_layout,
             }),
             ConnectionKind::Dimse => Connection::Dimse(DimseConfig {
                 name,
@@ -648,6 +655,31 @@ impl ConnectionSettingsDialog {
                          prompts you to search for a patient name or ID.",
                     );
                     ui.end_row();
+
+                    if self.buffer.kind == ConnectionKind::FileSystem {
+                        ui.label("Store layout:");
+                        egui::ComboBox::from_id_salt("fs_store_layout")
+                            .selected_text(self.buffer.store_layout.label())
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for layout in StoreLayout::ALL {
+                                    ui.selectable_value(
+                                        &mut self.buffer.store_layout,
+                                        layout,
+                                        layout.label(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Folder structure used when data is stored into this folder:\n\
+                                 <patient>/<study>/<series>/<sop-uid>.dcm\n\n\
+                                 Applies to newly stored files only — files already in the \
+                                 folder are left where they are, and are still found when \
+                                 reading.",
+                            );
+                        ui.end_row();
+                    }
 
                     if self.buffer.kind != ConnectionKind::FileSystem {
                         ui.label("JWT token\n(optional):");

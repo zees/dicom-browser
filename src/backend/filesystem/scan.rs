@@ -16,7 +16,7 @@ use super::db::{
 };
 use super::parser::{InstanceRecord, ParsedInstance, file_mtime, now_unix, parse_dicom_file};
 use crate::backend::{BackendError, QueryCancel};
-use crate::config::FileSystemConfig;
+use crate::config::{FileSystemConfig, StoreLayout};
 
 // ---------------------------------------------------------------------------
 // Backend struct
@@ -54,6 +54,8 @@ pub struct FilesystemBackend {
     // modules of `filesystem`, not descendants of `scan` — can read them.
     pub(super) root_path: PathBuf,
     pub(super) db_path: PathBuf,
+    /// Folder layout used when storing into this root (plan-34).
+    pub(super) store_layout: StoreLayout,
     /// Guards the one-time schema maintenance pass (`migrate_db_schema`): it
     /// runs on the first backend call — always a worker thread — so per-call
     /// connection opens stay cheap and the UI thread never pays for ANALYZE.
@@ -76,6 +78,7 @@ impl FilesystemBackend {
         Self {
             root_path: PathBuf::from(&config.address),
             db_path,
+            store_layout: config.store_layout,
             schema_init: Once::new(),
         }
     }

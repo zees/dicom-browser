@@ -248,6 +248,7 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **Type** | all | *DIMSE*, *DICOMWeb*, *FHIR*, or *File System* |
 | **Name (optional)** | all | Custom display label for the connection |
 | **Address** | all | Server address or path (hint text varies by type) |
+| **Store layout** | File System | Folder structure used when data is *stored into* this folder: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)*. See below. |
 | **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
 | **Retrieve method** | DIMSE | *C-GET (default)* or *C-MOVE*. C-MOVE reveals **Local Move AET** and an optional **Local Move port** for the local receiver. |
 | **Retrieve mode** | DIMSE | *Series C-GET (default)* or *Parallel instance C-GET* |
@@ -255,6 +256,26 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **Client certificate (optional)** | DIMSE / DICOMweb / FHIR | Path to a PEM certificate chain (leaf first) presented when the server asks for one (mutual TLS), with a **Browse…** picker and **✖** to clear. The subject and expiry date of the selected certificate are shown beneath the field, or an error if it cannot be read. |
 | **Client key (optional)** | DIMSE / DICOMweb / FHIR | Path to the PEM private key. Leave empty when the key is in the certificate file (combined PEM). Encrypted keys and `.pfx`/`.p12` archives are not supported — convert them with `openssl` first. |
 | **Expert settings** | DIMSE | Collapsible: calling AE title, connect/response timeouts, max PDU length, transfer PDU length, max associations |
+
+**Store layout (File System).** When the browser writes into a folder connection — a
+**Send** in Direct mode, for example — the default layout files each instance as
+`<patient-id>_<patient-name>/<study-date>_<study-description>_<id>/<modality>_<series-description>_<id>/<sop-uid>.dcm`,
+the same structure the **Create Zip file…** export produces. A component with no
+usable text falls back to the corresponding UID, and each one is shortened to 64
+characters so the path stays within the Windows limit.
+
+The short `_<id>` on the study and series folders is derived from that object's
+UID. It is what keeps two studies recorded on the same date with the same
+description — or two series with the same modality and description — in separate
+folders instead of merged into one. It is stable, so re-sending the same data
+lands in the folder it is already in. The patient folder carries no such suffix
+unless its Patient ID contains characters that are illegal in a folder name.
+
+The setting affects **newly stored files only**. Files already in the folder are
+left exactly where they are and are still found when reading, because folders are
+scanned recursively and the index records each file's own full path — so a folder
+may freely hold both flat and nested files. Choose *Flat* to keep everything
+directly in the root.
 
 **Per-connection actions:** **🔔 Echo** (test connectivity — C-ECHO for DIMSE, capability/metadata fetch for DICOMweb/FHIR, path check for filesystem; result shown as ✓ / ✗ / ⚠), **✏ Edit**, **🗑 Delete**.
 

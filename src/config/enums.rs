@@ -287,3 +287,40 @@ impl CFindCharacterSet {
         }
     }
 }
+
+/// Folder layout used when a filesystem connection **stores** an instance.
+///
+/// Reading has always been recursive, and the ZIP export has always written
+/// `patient/study/series/`; the flat store was the one place that disagreed
+/// (plan-34 §1.2). The hierarchy is therefore the default, including for
+/// connections saved before the setting existed — `#[serde(default)]` resolves
+/// a missing field to `PatientStudySeries`. Nothing on disk is migrated: files
+/// already stored flat stay where they are and stay indexed, because the index
+/// is keyed by full path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreLayout {
+    /// All files directly in the connection root (the pre-0.9.7 behaviour).
+    Flat,
+    /// One folder per patient.
+    Patient,
+    /// patient / study / series — matches the ZIP export.
+    #[default]
+    PatientStudySeries,
+}
+
+impl StoreLayout {
+    pub const ALL: [StoreLayout; 3] = [
+        StoreLayout::PatientStudySeries,
+        StoreLayout::Patient,
+        StoreLayout::Flat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StoreLayout::Flat => "Flat (all files in root)",
+            StoreLayout::Patient => "Patient folder",
+            StoreLayout::PatientStudySeries => "Patient / Study / Series folders",
+        }
+    }
+}

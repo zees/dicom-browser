@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::enums::{RetrieveMethod, RetrieveMode};
+use super::enums::{RetrieveMethod, RetrieveMode, StoreLayout};
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -149,6 +149,11 @@ pub struct FileSystemConfig {
     /// only checks the folder is reachable and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Folder layout used when *storing* into this connection. A missing field
+    /// resolves to [`StoreLayout::PatientStudySeries`] — see its docs for why
+    /// the default applies to pre-existing connections too.
+    #[serde(default)]
+    pub store_layout: StoreLayout,
 }
 
 impl FileSystemConfig {
@@ -157,6 +162,7 @@ impl FileSystemConfig {
             name: None,
             address: address.into(),
             query_on_connect: default_query_on_connect(),
+            store_layout: StoreLayout::default(),
         }
     }
 }

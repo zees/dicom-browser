@@ -191,15 +191,42 @@ present duplication is exactly what let them disagree in the first place.
 
 Component rules (the ZIP rules, plus one addition):
 
-| Level | Label | Fallback |
-|---|---|---|
-| Patient | `<PatientID>_<PatientName>` | `patient` |
-| Study | `<StudyDate>_<StudyDescription>` | `<StudyInstanceUID>` |
-| Series | `<Modality>_<SeriesDescription>` | `<SeriesInstanceUID>` |
+| Level | Label | Identity | Fallback |
+|---|---|---|---|
+| Patient | `<PatientID>_<PatientName>` | `PatientID` | `patient` |
+| Study | `<StudyDate>_<StudyDescription>` | `StudyInstanceUID` | the UID |
+| Series | `<Modality>_<SeriesDescription>` | `SeriesInstanceUID` | the UID |
 
 ID-before-name at the patient level is the ZIP export's order and stays that way
 (§7.3): it sorts and de-duplicates correctly in a folder listing, which matters
 more there than readability.
+
+**A label does not identify anything.** Two studies of one patient can share a
+date and description, and two series a modality and description — rare, but it
+happens, and the ZIP export has always merged them into one folder. No file is
+lost (names are SOP UIDs, and the index is parsed from file *contents*), but the
+folder tree then misrepresents the data.
+
+The fix has to be a **pure function of the one instance being written**:
+`store_instance_object` sees a single object, and `store_shard` can fan out
+across threads, so "look at what is already there and pick the next free suffix"
+would be both racy and unstable across runs. So:
+
+> Each component ends with a short digest of the identity that level is keyed
+> by — **unless the sanitized label already contains that identity verbatim.**
+
+The exception is what keeps the common case clean, and it falls out of the same
+rule in three places: a patient folder normally carries `PatientID` literally, so
+it gets no digest; a study or series with no usable label *is* named after its
+UID, so it gets none either; and a `PatientID` that sanitization or the length
+cap mangled (`PAT/01` and `PAT_01` both → `PAT_01`) does get one, closing the
+same hole at that level.
+
+The digest is 8 hex characters of **FNV-1a**, hand-rolled: `std`'s
+`DefaultHasher` explicitly does not promise a stable value across Rust releases,
+and a folder name must not move when the toolchain does. Distinct UIDs therefore
+give distinct folders, and a re-send of the same instance lands on the folder it
+is already in.
 
 **New: each component is truncated to 64 characters** (on a char boundary, then
 re-trimmed for trailing dots and spaces). Series descriptions run long, and three
@@ -339,6 +366,14 @@ Unit tests in `store_layout.rs` (pure, machine-independent — no fixtures):
 - Illegal characters (`\ / : * ? " < > |`, controls) → `_`.
 - Trailing dot and trailing space trimmed (Windows).
 - Empty and separator-only labels → the UID fallback; empty patient → `patient`.
+- **Same label, different UID → different folder** (two studies sharing a date
+  and description; two series sharing a modality and description). The
+  regression test for the collision this fixes.
+- Same UID → same folder on every call, so a re-send lands where the data
+  already is.
+- The UID-fallback name carries no digest (the UID already identifies it).
+- A `PatientID` mangled by sanitizing (`PAT/01` vs `PAT_01`) gets a digest; an
+  intact one keeps its clean name.
 - A 200-character series description → truncated to 64, no trailing dot, no
   broken UTF-8 (test with a multi-byte description).
 - The ZIP export's existing expectations still hold after the swap.
@@ -349,6 +384,8 @@ tests already use, [`delete_impl.rs:194`](../backend/filesystem/delete_impl.rs#L
 - `store_instance_object` with `PatientStudySeries` lands at the expected
   relative path, and a following `scan_and_sync` indexes it with the right
   patient/study/series.
+- Two same-labelled studies (and series) that differ only by UID land in
+  **different** folders, while staying under the one patient folder.
 - The same object stored twice overwrites in place — no duplicate row.
 - **Mixed root:** seed a root with flat files, store one instance under the
   hierarchy, scan → both are indexed and both resolve to the right series. This
