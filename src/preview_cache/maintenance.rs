@@ -36,15 +36,7 @@ impl PreviewCache {
     /// Bytes the cache occupies: the main file plus the WAL, which can hold a
     /// meaningful share of recent writes.
     fn disk_bytes(&self) -> u64 {
-        let mut total = 0;
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = self.db_path.clone().into_os_string();
-            p.push(suffix);
-            if let Ok(meta) = std::fs::metadata(std::path::PathBuf::from(p)) {
-                total += meta.len();
-            }
-        }
-        total
+        crate::sqlite_cache::db_disk_bytes(&self.db_path)
     }
 
     /// Sweep rows from an older thumbnail generation, then evict least-recently
@@ -113,6 +105,33 @@ impl PreviewCache {
         }
     }
 
+    /// Drop every row belonging to one archive.
+    ///
+    /// Called when a saved connection is deleted, or when editing one changes
+    /// its address (and so its `archive_key`). Deleting a connection is an
+    /// explicit "I am done with this archive", and these rows hold patient ids
+    /// and rendered patient pixels — they should not linger until LRU pressure
+    /// happens to evict them. The cost of being wrong is one cold rebuild.
+    pub fn forget_archive(&self, archive_key: &str) {
+        let conn = match open_db(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => return soft_fail("open", e),
+        };
+        match conn.execute(
+            "DELETE FROM series_preview WHERE archive_key = ?1",
+            [archive_key],
+        ) {
+            Ok(0) => {}
+            Ok(n) => {
+                info!("[preview_cache] dropped {n} row(s) for {archive_key}");
+                if let Err(e) = conn.execute_batch("VACUUM") {
+                    soft_fail("vacuum", e);
+                }
+            }
+            Err(e) => soft_fail("forget_archive", e),
+        }
+    }
+
     /// Drop every cached thumbnail (Settings → Clear preview cache).
     pub fn clear(&self) {
         let conn = match open_db(&self.db_path) {
@@ -174,6 +193,24 @@ mod tests {
         assert_eq!(cache.stats().rows, 2);
         cache.clear();
         assert_eq!(cache.stats().rows, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Deleting a connection evicts that archive's thumbnails, and only that
+    /// archive's — two connections may point at the same server, and another
+    /// archive's rendered patient pixels are none of this one's business.
+    #[test]
+    fn forget_archive_is_scoped_to_one_archive() {
+        let (cache, dir) = tmp_cache("forget");
+        cache.put("dimse:pacs", &row("S1", 16));
+        cache.put("dimse:pacs", &row("S2", 16));
+        cache.put("fs:/export", &row("S1", 16));
+
+        cache.forget_archive("dimse:pacs");
+
+        assert!(cache.get("dimse:pacs", "S1").is_none());
+        assert!(cache.get("dimse:pacs", "S2").is_none());
+        assert!(cache.get("fs:/export", "S1").is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 

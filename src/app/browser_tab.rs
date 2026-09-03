@@ -149,6 +149,10 @@ pub(super) struct BrowserTab {
     /// RT bundles queried for a scope in this tab; `None` until "View RT Data"
     /// runs. Its presence is what puts the RT Bundles tab in the strip.
     pub rt_bundle_state: Option<RtBundleState>,
+    /// Bumped per "View RT Data" run. A reply carrying an older generation is
+    /// dropped: the cached phase paints instantly, so a slow reply from a
+    /// superseded run must not overwrite it (plan-37).
+    pub rt_bundle_generation: u64,
     /// Series Overview for a scope in this tab; `None` until "Series Overview"
     /// runs. Its presence is what puts the Series tab in the strip.
     pub series_overview_state: Option<SeriesOverviewState>,
@@ -203,6 +207,7 @@ impl BrowserTab {
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
             rt_bundle_state: None,
+            rt_bundle_generation: 0,
             series_overview_state: None,
             series_overview_queue: None,
             series_overview_cancel: None,

@@ -137,6 +137,8 @@ pub struct SettingsDialog {
     /// Cache size as of the last time the Preview tab measured it; `None`
     /// until measured. Refreshed on opening the tab and after clearing.
     preview_cache_stats: Option<crate::preview_cache::CacheStats>,
+    /// RT scan cache size as of the last time the Preview tab measured it.
+    rt_cache_stats: Option<crate::rt_bundle_cache::RtCacheStats>,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -185,6 +187,7 @@ impl Default for SettingsDialog {
             series_preview_parallel: 4,
             series_preview_cache_mb: 512,
             preview_cache_stats: None,
+            rt_cache_stats: None,
         }
     }
 }
@@ -217,6 +220,7 @@ impl SettingsDialog {
         self.series_preview_parallel = s.series_preview_parallel;
         self.series_preview_cache_mb = s.series_preview_cache_mb;
         self.preview_cache_stats = None;
+        self.rt_cache_stats = None;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
@@ -544,6 +548,36 @@ impl SettingsDialog {
             {
                 cache.clear();
                 self.preview_cache_stats = Some(cache.stats());
+            }
+        });
+
+        // The RT scan cache (plan-37) is a separate store with its own file: it
+        // holds RT discovery metadata rather than thumbnails, and has no size
+        // slider because its rows carry no blobs.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let rt_cache = crate::rt_bundle_cache::RtBundleCache::open_default();
+            if self.rt_cache_stats.is_none() {
+                self.rt_cache_stats = Some(rt_cache.stats());
+            }
+            let stats = self.rt_cache_stats.unwrap_or_default();
+            ui.label(format!(
+                "RT scan cache: {} object(s), {:.1} MB",
+                stats.rows,
+                stats.bytes as f64 / (1024.0 * 1024.0)
+            ));
+            if ui
+                .button("Clear RT scan cache")
+                .on_hover_text(format!(
+                    "{}
+
+The next \"View RT Data\" re-reads every RT object.",
+                    rt_cache.path().display()
+                ))
+                .clicked()
+            {
+                rt_cache.clear();
+                self.rt_cache_stats = Some(rt_cache.stats());
             }
         });
     }

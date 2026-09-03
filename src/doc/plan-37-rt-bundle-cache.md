@@ -131,6 +131,8 @@ is excluded from this run's bundles but survives for the session that can. Only 
 | Shared plumbing | Extract `archive_key`, `now_secs`, `soft_fail`, `open_cache_db` into `src/sqlite_cache.rs`; both caches use it | Prevents two copies of the WAL/busy-timeout/soft-fail boilerplate drifting apart. |
 | Freshness check | Always re-query `query_series` + `query_instances` for the scope; diff against cached UIDs | The query *is* the refresh, exactly as in plan-31. |
 | Stale rows | A cached SOP UID absent from the live set is dropped from **this run's** working set and has its `last_seen_at` left behind; `prune` deletes rows unseen for N days | Immediate deletion lets a narrow or partially-visible view of an archive wipe rows another session legitimately holds. See *Binding* above. |
+| Bounding growth | `prune` at startup: other `scan_gen`, then rows unseen for 30 days, then LRU beyond ~66k rows per table | Rows are tiny and blob-free, so age is the meaningful axis, not bytes. |
+| A connection is deleted or re-addressed | Its archive's rows are dropped **at once**, in this cache *and* the preview cache | See *Lifecycle* below. |
 | Failed retrievals | Cached as an `error` row, **not** auto-retried; a manual **Rescan** clears the scope | A failing heavy retrieval is as expensive as a succeeding one. |
 | In-place edits under the same SOP UID | Not detected; covered by **Rescan** | Rare, and cheap to recover from. See *Risks*. |
 | Generation | `RT_SCAN_GEN` const, bumped when extraction changes | Same mechanism as `THUMB_GEN`. |
@@ -207,14 +209,29 @@ cache uses.
 // src/rt_bundle_cache/mod.rs
 pub const RT_SCAN_GEN: i64 = 1;
 
+/// A retrieval that failed, remembered so it is not paid for again. The series
+/// UID is kept because the diff needs it: a cached row is only treated as
+/// absent when the query over *its* series actually succeeded.
+pub struct FailedScan {
+    pub series_uid: String,
+    pub message: String,
+}
+
 /// Everything cached for one scope, plus the failures we must not retry.
 #[derive(Debug, Default, Clone)]
 pub struct CachedRtScope {
     pub plans:   HashMap<String, RtPlanInfo>,    // by SOP UID
     pub structs: HashMap<String, RtStructInfo>,
     pub doses:   HashMap<String, RtDoseInfo>,
-    /// SOP UIDs whose retrieval failed last time, with the message.
-    pub failed:  HashMap<String, String>,
+    pub failed:  HashMap<String, FailedScan>,
+}
+
+impl CachedRtScope {
+    /// This SOP UID has been scanned before — successfully or not.
+    pub fn knows(&self, sop_uid: &str) -> bool;
+    /// Which series a cached row belongs to, whatever its state.
+    pub fn series_of(&self, sop_uid: &str) -> Option<&str>;
+    pub fn all_uids(&self) -> Vec<String>;
 }
 
 impl RtBundleCache {
@@ -225,13 +242,15 @@ impl RtBundleCache {
     pub fn put_plans(&self, archive_key: &str, infos: &[RtPlanInfo]);
     pub fn put_structs(&self, archive_key: &str, infos: &[RtStructInfo]);
     pub fn put_doses(&self, archive_key: &str, infos: &[RtDoseInfo]);
-    pub fn put_failure(&self, archive_key: &str, modality: RtKind, item: &RetrieveRef, msg: &str);
+    pub fn put_failure(&self, archive_key: &str, kind: RtKind, item: &RetrieveRef, msg: &str);
     /// Refresh `last_seen_at` for the SOP UIDs the live query confirmed, and
     /// `last_used_at` for the whole scope. Rows *not* listed are left alone —
     /// they are excluded from this run's bundles but not deleted.
     pub fn mark_seen(&self, archive_key: &str, sop_uids: &[String]);
     pub fn forget_studies(&self, archive_key: &str, study_uids: &[String]); // Rescan
-    pub fn stats(&self) -> CacheStats;
+    /// Drop every row for one archive — a connection was deleted or re-addressed.
+    pub fn forget_archive(&self, archive_key: &str);
+    pub fn stats(&self) -> RtCacheStats;
     /// Deletes rows of another `scan_gen`, rows unseen for `max_unseen_days`
     /// (default 30), and — beyond `max_rows` — the least recently used.
     pub fn prune(&self, max_rows: u64, max_unseen_days: u64);
@@ -260,11 +279,15 @@ Phase A — freshness sweep (cheap, always runs)
   for each RTPLAN/RTSTRUCT/RTDOSE series: query_instances
   → live: RtInstanceLookup (SOP UID → study/series/sop_class/modality)
 
-Diff (pure function, unit-tested)
-  hit   = live ∩ cached          → reuse, no retrieval
-  new   = live − cached          → retrieve headers (minus cached.failed)
-  stale = cached − live          → drop from this run's working set only
-                                   (no DELETE; `last_seen_at` simply stops advancing)
+Diff (pure function, unit-tested) — `ScopeDiff { usable, fetch, unseen }`
+  usable = live ∩ known          → reuse, no retrieval
+                                   (`known` includes cached *failures*, so a
+                                    heavy retrieval that failed is not repaid)
+                                 + cached rows whose series query FAILED, held
+                                   over rather than reported gone
+  fetch  = live − known          → retrieve headers, sorted for determinism
+  unseen = cached − live         → dropped from this run's working set only
+                                   (no DELETE; `last_seen_at` stops advancing)
 
 Phase 1 — retrieve new RTPLANs, then the RTSTRUCTs in `new`
   cache.put_plans / put_structs  (and put_failure for the ones that fail)
@@ -297,11 +320,17 @@ Notes on the restructuring this implies:
 
   ```rust
   pub fn assemble_bundles(
-      plans:   &[RtPlanInfo],     // in a stable order
-      structs: &HashMap<String, RtStructInfo>,
-      doses:   &[RtDoseInfo],
+      plans:      &[RtPlanInfo],   // in a stable order
+      structs:    &HashMap<String, RtStructInfo>,
+      doses:      &[RtDoseInfo],   // in a stable order
+      struct_uids: &[String],      // every structure set in scope, display order
   ) -> Vec<RtBundle>
   ```
+
+  `struct_uids` is separate from `structs` because claiming and resolving are
+  different questions: a structure set a plan references but whose fetch failed
+  has a UID and no info, and must still count as claimed so it cannot reappear
+  as a duplicate standalone bundle.
 
   One behavioural change is forced by the move: today the orphan-dose path can *lazily
   fetch* a missing RTSTRUCT (`fetch_rtstruct`, line 729). A pure function cannot fetch.
@@ -317,20 +346,57 @@ Notes on the restructuring this implies:
 
 ### Message and state changes
 
-- `TaskResult::RtBundlesCached { browser_id, generation, bundles }` — new; mirrors
-  `SeriesOverviewRows { replace: true }`.
-- `generation: u64` added to `RtBundlesCached`/`Phase1`/`Phase2`/`Error`, with a
-  `rt_bundle_generation` counter on `BrowserTab`. The cache makes this necessary: the
-  instant Phase 0 paint of a *new* run can otherwise be overwritten by a slow Phase 2
-  from a *previous* run on the same `browser_id`.
-- `RtBundleState` gains `si: Option<usize>` (so Rescan can replay the exact scope) and
-  `from_cache: bool` (so the panel can show a quiet "cached — checking for new data…"
-  line while Phase A runs).
+- `TaskResult::RtBundlesCached { browser_id, update }` — new; mirrors
+  `SeriesOverviewRows { replace: true }`. All three phases carry one
+  `RtBundleUpdate { generation, bundles, failed }` rather than widening each message.
+- `generation: u64` on every RT bundle message, with a `rt_bundle_generation` counter on
+  `BrowserTab`. The cache makes this necessary: the instant Phase 0 paint of a *new* run
+  can otherwise be overwritten by a slow Phase 2 from a *previous* run on the same
+  `browser_id`.
+- `RtBundleState` gains `si: Option<usize>` (so Rescan can replay the exact scope),
+  `generation: u64`, `from_cache: bool` (so the panel can show a quiet "cached —
+  checking for new data…" line while Phase A runs) and `failed_scans`.
 - `TreeAction::ViewRtData { pi, si }` gains `ignore_cache: bool` — three call sites
   ([tree_view.rs:586](../ui/tree_view.rs#L586),
   [tree_view.rs:657](../ui/tree_view.rs#L657) pass `false`; a new **↻ Rescan** button in
   the RT Bundles panel header passes `true`, and the handler calls
   `cache.forget_studies(...)` before starting the worker).
+
+---
+
+## Lifecycle: what bounds the database
+
+Three mechanisms, in increasing order of bluntness. Only the last is user-visible.
+
+1. **`prune` at startup** (off the UI thread, alongside the preview cache's):
+   rows of a superseded `RT_SCAN_GEN`, then rows no live query has confirmed for 30
+   days, then — beyond ~66k rows per table — the least recently used. So the file is
+   bounded without anyone doing anything.
+2. **`forget_archive`, on a connection being deleted or re-addressed.** The 30-day
+   sweep would get there eventually, but that is the wrong answer to the wrong
+   question: deleting a saved connection is an explicit *"I am done with this
+   archive"*, and these rows hold plan labels, structure-set labels, dose comments and
+   UIDs. They should go with it.
+
+   The same hook clears the **preview cache**, where it matters more: those rows hold
+   patient ids and *rendered patient pixels*, and that cache has no age sweep at all —
+   its only bound is the 512 MB LRU cap, so a removed connection's thumbnails could sit
+   there indefinitely.
+
+   Two details keep this from over-reaching:
+   - an `archive_key` another saved connection still points at is **kept** — two
+     connections may aim at the same server;
+   - editing a connection evicts only when the edit changes its `archive_key`. Renaming
+     it, or changing its JWT or retrieve method, does not.
+
+   Nothing here is unrecoverable: an archive still reachable ad hoc from the address bar
+   simply opens cold once.
+3. **Settings ▸ Preview ▸ Clear RT scan cache**, and the panel's ↻ Rescan for one scope.
+
+**Deliberately not done: an orphan sweep** that deletes every `archive_key` matching no
+saved connection. The address bar connects to any address typed into it without saving
+anything (`resolve_address`), so that sweep would permanently un-cache every archive the
+user reaches ad hoc.
 
 ---
 
@@ -361,7 +427,7 @@ Notes on the restructuring this implies:
 3. **`src/rt_bundle_cache/`** — `mod.rs`, `schema.rs`, `read.rs`, `write.rs`,
    `maintenance.rs`, following the `preview_cache` layout. Round-trip tests.
 4. **Diff helper** — `fn diff_scope(live: &RtInstanceLookup, cached: &CachedRtScope,
-   queried_series: &HashSet<String>) -> ScopeDiff { hits, fetch, unseen }`, pure and
+   queried_series: &HashSet<String>) -> ScopeDiff { usable, fetch, unseen }`, pure and
    unit-tested, including the failed-instance-query guard. `unseen` never drives a
    delete — only this run's working set.
 5. **Worker rewiring** — Phase 0, the up-front instance sweep, the diff, cache writes,
@@ -370,10 +436,34 @@ Notes on the restructuring this implies:
    from_cache}`, `ViewRtData::ignore_cache`, task-handler arms.
 7. **UI** — "cached — checking for new data…" hint, ↻ Rescan button, failed-object
    tooltip in the RT Bundles panel.
-8. **Maintenance** — extend the startup prune thread in
-   [app/mod.rs:242-250](../app/mod.rs#L242-L250) to prune both caches; add an "RT scan
-   cache: N rows / X MB" line and a "Clear RT cache" button to the Settings ▸ Preview
-   section next to the existing thumbnail cache controls.
+8. **Maintenance** — extend the startup prune thread in `app/mod.rs` to prune both
+   caches; add an "RT scan cache: N object(s) / X MB" line and a "Clear RT scan cache"
+   button to the Settings ▸ Preview section next to the thumbnail cache controls.
+
+### Where it landed
+
+| Piece | File |
+|---|---|
+| Shared cache plumbing, `archive_key` | `src/sqlite_cache.rs` |
+| The cache | `src/rt_bundle_cache/{mod,schema,read,write,maintenance,tests}.rs` |
+| Pure assembly + its scenario tests | `src/model/rt_bundle.rs` |
+| Header extraction (tags, `*_info` builders) | `src/app/rt_bundle_worker/extract.rs` |
+| The diff + its tests | `src/app/rt_bundle_worker/diff.rs` |
+| The four phases | `src/app/rt_bundle_worker/mod.rs` |
+| Starting a run / Rescan | `src/app/tree_actions/rt_bundles.rs` |
+| Eviction on connection delete/re-address | `DicomBrowserApp::forget_cached_archives`, `src/app/navigation.rs` |
+| Phase handling, generation guard | `src/app/task_handler/rt.rs` |
+
+Two behaviours changed with the refactor, both deliberate:
+
+- **RTSTRUCTs are fetched in one batch.** The old code batched the plan-referenced ones
+  and fell back to a serial `fetch_rtstruct` per standalone one. Every structure set was
+  fetched either way, so this is the same work through the backend's concurrency policy
+  instead of one association each. `fetch_rtstruct` is gone.
+- **A structure set whose fetch failed no longer produces an empty bundle.** It used to
+  yield a bundle with no plan, no structure set and no doses, labelled "Unknown Bundle".
+  Only resolved structure sets are standalone-bundle candidates now; the failure is
+  reported in the panel header instead.
 
 Steps 1–4 are behaviour-preserving refactors that can land and be verified on their own;
 5–8 are the feature.
@@ -390,9 +480,11 @@ Machine-independent unit tests only (per the repo's workflow rule):
 - **Archive isolation**: the same SOP UID written under two `archive_key`s yields two
   independent rows, and `scope_rows` for one never returns the other's; a scope opened
   on archive B with a narrower instance list leaves archive A's rows byte-identical.
-- `diff_scope`: hit/fetch/unseen partitioning; failed retrievals count as hits; a series
-  whose instance query failed contributes **no** unseen entries; `unseen` produces no
-  writes at all.
+- `forget_archive` (both caches): drops one archive's rows, failures included, and
+  leaves every other archive's untouched.
+- `diff_scope`: usable/fetch/unseen partitioning; failed retrievals count as known and
+  are not refetched; a series whose instance query failed contributes **no** unseen
+  entries; the output lists are sorted.
 - `assemble_bundles` — one test per row of the table in *The one design correction*:
   1. plan + known struct → single bundle, no duplicate standalone struct bundle;
   2. struct + dose bundle, then a plan appears → still one bundle, dose attached;

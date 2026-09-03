@@ -22,7 +22,9 @@ mod write;
 
 use std::path::PathBuf;
 
-use crate::config::{Connection, config_dir};
+use crate::config::config_dir;
+
+pub use crate::sqlite_cache::archive_key;
 
 pub use maintenance::CacheStats;
 
@@ -91,37 +93,6 @@ impl CachedPreview {
         match (self.instance_count, live_count) {
             (Some(cached), Some(live)) => cached == live,
             _ => true,
-        }
-    }
-}
-
-/// Stable identity of a connection, used to scope cached thumbnails.
-///
-/// Keyed per archive rather than by SeriesInstanceUID alone because
-/// anonymisers do reuse UIDs across datasets — two archives may legitimately
-/// hold different pixel data under the same series UID.
-///
-/// Normalisation matters: two spellings of the same server must not split the
-/// cache, so the address is lowercased and stripped of a trailing slash.
-pub fn archive_key(connection: &Connection) -> String {
-    fn norm(address: &str) -> String {
-        address.trim().trim_end_matches('/').to_lowercase()
-    }
-    match connection {
-        Connection::Dimse(c) => format!("dimse:{}", norm(&c.address)),
-        Connection::DicomWeb(c) => format!("web:{}", norm(&c.address)),
-        Connection::Fhir(c) => format!("fhir:{}", norm(&c.address)),
-        // Filesystem roots are compared as paths: canonicalise when the root
-        // still exists so `/data/dicom` and `/data/./dicom` share a key, and
-        // fall back to the raw string when it does not.
-        Connection::FileSystem(c) => {
-            let raw = c.address.trim();
-            let canonical = std::fs::canonicalize(raw)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| raw.to_owned());
-            #[cfg(windows)]
-            let canonical = canonical.to_lowercase();
-            format!("fs:{}", canonical.trim_end_matches(['/', '\\']))
         }
     }
 }

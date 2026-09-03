@@ -8,7 +8,9 @@ pub mod dicomhelper;
 mod logging;
 pub mod model;
 mod preview_cache;
+mod rt_bundle_cache;
 mod single_instance;
+mod sqlite_cache;
 mod ui;
 mod workspace;
 

@@ -31,7 +31,7 @@ pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo,
-    classify_plan_doses, extents_identical, extents_overlap,
+    assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{

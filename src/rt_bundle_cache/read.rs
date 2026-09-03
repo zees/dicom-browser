@@ -1,0 +1,196 @@
+//! Reads from the RT bundle cache.
+
+use rusqlite::Row;
+
+use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+
+use super::schema::{COMMON_SELECT, TABLES, open_db, placeholders, soft_fail};
+use super::{CachedRtScope, FailedScan, RT_SCAN_GEN, RtBundleCache};
+
+/// The identity fields shared by all three row types, plus the failure state.
+struct Common {
+    sop_uid: String,
+    study_uid: String,
+    series_uid: String,
+    sop_class_uid: String,
+    failed: Option<FailedScan>,
+}
+
+fn common(row: &Row) -> rusqlite::Result<Common> {
+    let state: String = row.get("state")?;
+    Ok(Common {
+        sop_uid: row.get("sop_uid")?,
+        study_uid: row.get("study_uid")?,
+        series_uid: row.get("series_uid")?,
+        sop_class_uid: row.get("sop_class_uid")?,
+        failed: (state != "ok").then(|| FailedScan {
+            series_uid: row.get("series_uid").unwrap_or_default(),
+            message: row.get("fetch_error").unwrap_or_default(),
+        }),
+    })
+}
+
+/// `''` in the database means "the reference was absent", not "empty UID".
+fn opt(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn row_to_plan(row: &Row) -> rusqlite::Result<(Common, RtPlanInfo)> {
+    let c = common(row)?;
+    let info = RtPlanInfo {
+        sop_uid: c.sop_uid.clone(),
+        study_uid: c.study_uid.clone(),
+        series_uid: c.series_uid.clone(),
+        sop_class_uid: c.sop_class_uid.clone(),
+        plan_label: row.get("plan_label")?,
+        plan_name: row.get("plan_name")?,
+        plan_date: row.get("plan_date")?,
+        plan_time: row.get("plan_time")?,
+        num_beams: row.get::<_, i64>("num_beams")?.max(0) as usize,
+        referenced_rtstruct_uid: opt(row.get("ref_rtstruct_uid")?),
+    };
+    Ok((c, info))
+}
+
+fn row_to_struct(row: &Row) -> rusqlite::Result<(Common, RtStructInfo)> {
+    let c = common(row)?;
+    let info = RtStructInfo {
+        sop_uid: c.sop_uid.clone(),
+        study_uid: c.study_uid.clone(),
+        series_uid: c.series_uid.clone(),
+        sop_class_uid: c.sop_class_uid.clone(),
+        ss_label: row.get("ss_label")?,
+        ss_date: row.get("ss_date")?,
+        ss_time: row.get("ss_time")?,
+        num_rois: row.get::<_, i64>("num_rois")?.max(0) as usize,
+    };
+    Ok((c, info))
+}
+
+fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
+    let c = common(row)?;
+    // The six extent bounds are written and read as a group: any NULL among
+    // them means the grid geometry was unknown at scan time.
+    let bounds: [Option<f64>; 6] = [
+        row.get("ext_min_x")?,
+        row.get("ext_min_y")?,
+        row.get("ext_min_z")?,
+        row.get("ext_max_x")?,
+        row.get("ext_max_y")?,
+        row.get("ext_max_z")?,
+    ];
+    let extent_mm = if bounds.iter().all(Option::is_some) {
+        let v: Vec<f32> = bounds.iter().map(|b| b.unwrap() as f32).collect();
+        Some(([v[0], v[1], v[2]], [v[3], v[4], v[5]]))
+    } else {
+        None
+    };
+    let info = RtDoseInfo {
+        sop_uid: c.sop_uid.clone(),
+        study_uid: c.study_uid.clone(),
+        series_uid: c.series_uid.clone(),
+        sop_class_uid: c.sop_class_uid.clone(),
+        dose_comment: row.get("dose_comment")?,
+        dose_type: row.get("dose_type")?,
+        dose_summation_type: row.get("dose_summation_type")?,
+        referenced_plan_uid: opt(row.get("ref_plan_uid")?),
+        referenced_rtstruct_uid: opt(row.get("ref_rtstruct_uid")?),
+        referenced_beam_number: row.get::<_, Option<i64>>("ref_beam_number")?.map(|n| n as i32),
+        frame_of_reference_uid: row.get("frame_of_reference_uid")?,
+        extent_mm,
+    };
+    Ok((c, info))
+}
+
+const PLAN_COLS: &str = "plan_label, plan_name, plan_date, plan_time, num_beams, ref_rtstruct_uid";
+const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois";
+const DOSE_COLS: &str = "dose_comment, dose_type, dose_summation_type, ref_plan_uid, \
+     ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid, \
+     ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z";
+
+impl RtBundleCache {
+    /// Every cached row for these studies in this archive.
+    ///
+    /// Rows from an older [`RT_SCAN_GEN`] are filtered out here rather than
+    /// deleted — pruning is [`RtBundleCache::prune`]'s job, and a read must
+    /// never block on a write.
+    ///
+    /// An empty `study_uids` returns an empty scope rather than the whole
+    /// archive: a caller with no scope wants nothing, not everything.
+    pub fn scope_rows(&self, archive_key: &str, study_uids: &[String]) -> CachedRtScope {
+        let mut scope = CachedRtScope::default();
+        if study_uids.is_empty() {
+            return scope;
+        }
+        let conn = match open_db(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                soft_fail("open", e);
+                return scope;
+            }
+        };
+
+        // Bound parameters: ?1 = archive_key, ?2 = scan_gen, then the studies.
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&archive_key, &RT_SCAN_GEN];
+        for uid in study_uids {
+            params.push(uid);
+        }
+        let list = placeholders(study_uids.len(), 2);
+
+        for (table, extra) in TABLES
+            .iter()
+            .zip([PLAN_COLS, STRUCT_COLS, DOSE_COLS].iter())
+        {
+            let sql = format!(
+                "SELECT {COMMON_SELECT}, {extra} FROM {table}
+                 WHERE archive_key = ?1 AND scan_gen = ?2 AND study_uid IN ({list})"
+            );
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    soft_fail("prepare scope_rows", e);
+                    continue;
+                }
+            };
+            // One arm per table so each decodes into its own typed struct.
+            let outcome = match *table {
+                "rt_plan" => stmt
+                    .query_map(params.as_slice(), row_to_plan)
+                    .map(|rows| collect(rows, &mut scope, |s, info| s.plans.insert(info.sop_uid.clone(), info))),
+                "rt_struct" => stmt
+                    .query_map(params.as_slice(), row_to_struct)
+                    .map(|rows| collect(rows, &mut scope, |s, info| s.structs.insert(info.sop_uid.clone(), info))),
+                _ => stmt
+                    .query_map(params.as_slice(), row_to_dose)
+                    .map(|rows| collect(rows, &mut scope, |s, info| s.doses.insert(info.sop_uid.clone(), info))),
+            };
+            if let Err(e) = outcome {
+                soft_fail(&format!("query {table}"), e);
+            }
+        }
+        scope
+    }
+}
+
+/// Drain a typed row iterator into the scope: `ok` rows go through `store`,
+/// failures into `failed`. A row that fails to decode is skipped and logged —
+/// a corrupt row degrades to a cache miss, never to a lost scan.
+fn collect<T, I, F>(rows: I, scope: &mut CachedRtScope, mut store: F)
+where
+    I: Iterator<Item = rusqlite::Result<(Common, T)>>,
+    F: FnMut(&mut CachedRtScope, T) -> Option<T>,
+{
+    for row in rows {
+        match row {
+            Ok((c, info)) => match c.failed {
+                Some(failure) => {
+                    scope.failed.insert(c.sop_uid, failure);
+                }
+                None => {
+                    store(scope, info);
+                }
+            },
+            Err(e) => soft_fail("decode row", e),
+        }
+    }
+}

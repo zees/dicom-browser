@@ -3,14 +3,14 @@ use std::sync::Arc;
 use dicom_object::DefaultDicomObject;
 
 use crate::model::{
-    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RtBundle, RtBundlePhase, RtPlan,
-    Structure3D,
+    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RtBundlePhase, RtBundleState,
+    RtPlan, Structure3D,
 };
 use crate::ui::diff_viewer::DicomDiffViewer;
 use crate::ui::mpr_viewer::BaseImageSet;
 
 use super::super::DicomBrowserApp;
-use super::super::types::{BaseImageSetMsg, PatientTag, TabContent, TabGroup};
+use super::super::types::{BaseImageSetMsg, PatientTag, RtBundleUpdate, TabContent, TabGroup};
 
 impl DicomBrowserApp {
     pub(super) fn on_structures3d_ready(
@@ -297,35 +297,75 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_phase1(&mut self, browser_id: u64, bundles: Vec<RtBundle>) {
-        let Some(bi) = self.browser_idx_by_id(browser_id) else {
-            return; // tab closed
-        };
-        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
-            state.bundles = bundles;
-            state.phase = RtBundlePhase::Phase2InProgress;
-        }
+    /// Phase 0: bundles rebuilt from the RT bundle cache. Painted immediately,
+    /// flagged `from_cache` so the panel can say the live sweep is still
+    /// running, and left in `Phase1InProgress` — the run has not been
+    /// confirmed by any query yet.
+    pub(super) fn on_rt_bundles_cached(&mut self, browser_id: u64, update: RtBundleUpdate) {
+        self.apply_rt_bundle_update(browser_id, update, |state| {
+            state.from_cache = true;
+            state.phase = RtBundlePhase::Phase1InProgress;
+        });
     }
 
-    pub(super) fn on_rt_bundles_phase2(&mut self, browser_id: u64, bundles: Vec<RtBundle>) {
-        let Some(bi) = self.browser_idx_by_id(browser_id) else {
-            return; // tab closed
-        };
-        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
-            let count = bundles.len();
-            state.bundles = bundles;
+    pub(super) fn on_rt_bundles_phase1(&mut self, browser_id: u64, update: RtBundleUpdate) {
+        self.apply_rt_bundle_update(browser_id, update, |state| {
+            state.from_cache = false;
+            state.phase = RtBundlePhase::Phase2InProgress;
+        });
+    }
+
+    pub(super) fn on_rt_bundles_phase2(&mut self, browser_id: u64, update: RtBundleUpdate) {
+        let count = update.bundles.len();
+        let applied = self.apply_rt_bundle_update(browser_id, update, |state| {
+            state.from_cache = false;
             state.phase = RtBundlePhase::Complete;
+        });
+        if applied {
             self.status = format!("RT data loaded: {count} bundle(s)");
         }
     }
 
-    pub(super) fn on_rt_bundles_error(&mut self, browser_id: u64, message: String) {
+    pub(super) fn on_rt_bundles_error(&mut self, browser_id: u64, generation: u64, message: String) {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
             return; // tab closed
         };
-        if let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() {
-            state.phase = RtBundlePhase::Error(message.clone());
+        let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() else {
+            return;
+        };
+        if state.generation != generation {
+            return; // a superseded run
         }
+        // Bundles painted from the cache stay on screen behind the banner:
+        // stale data plus a warning beats an empty panel.
+        state.phase = RtBundlePhase::Error(message.clone());
         self.status = format!("RT data error: {message}");
+    }
+
+    /// Land one phase's bundles on the tab that asked for them.
+    ///
+    /// Returns whether the update was applied: a reply whose generation does
+    /// not match the tab's current run is dropped. With Phase 0 painting
+    /// instantly, a slow Phase 2 from a superseded run would otherwise
+    /// overwrite the fresh list (plan-37).
+    fn apply_rt_bundle_update(
+        &mut self,
+        browser_id: u64,
+        update: RtBundleUpdate,
+        set_phase: impl FnOnce(&mut RtBundleState),
+    ) -> bool {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return false; // tab closed
+        };
+        let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() else {
+            return false;
+        };
+        if state.generation != update.generation {
+            return false;
+        }
+        state.bundles = update.bundles;
+        state.failed_scans = update.failed;
+        set_phase(state);
+        true
     }
 }

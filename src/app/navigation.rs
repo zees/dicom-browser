@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use log::info;
+
 use crate::backend::{
     LoadState, NavigationTarget, QueryCancel, StudyQuery, looks_like_address_input, resolve_address,
 };
@@ -340,6 +342,50 @@ impl DicomBrowserApp {
         self.address_bar.current = addr.clone();
         self.address_bar.editing = addr;
         self.address_bar.search.clear();
+    }
+
+    /// Evict everything the app-level caches hold for archives that just
+    /// stopped existing — a saved connection deleted, or edited to point at a
+    /// different address.
+    ///
+    /// Both caches age out or LRU-evict on their own, so this is about hygiene
+    /// rather than size: the rows hold patient ids, rendered patient pixels,
+    /// plan and structure-set labels, and deleting a connection is an explicit
+    /// "I am done with this archive". Nothing is lost that a rescan cannot
+    /// rebuild, so an archive still reachable ad hoc from the address bar just
+    /// opens cold once.
+    ///
+    /// An archive another saved connection still points at is kept: two
+    /// connections can share one `archive_key`.
+    pub(super) fn forget_cached_archives(&mut self, dropped: Vec<Connection>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let still_saved: std::collections::HashSet<String> = self
+            .address_bar
+            .history
+            .iter()
+            .map(crate::sqlite_cache::archive_key)
+            .collect();
+        let keys: Vec<String> = dropped
+            .iter()
+            .map(crate::sqlite_cache::archive_key)
+            .filter(|k| !still_saved.contains(k))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        self.status = format!("Cleared cached data for {} archive(s)", keys.len());
+        // Off the UI thread: two DELETEs plus a VACUUM.
+        std::thread::spawn(move || {
+            let previews = crate::preview_cache::PreviewCache::open_default();
+            let rt = crate::rt_bundle_cache::RtBundleCache::open_default();
+            for key in &keys {
+                info!("[cache] forgetting archive {key}");
+                previews.forget_archive(key);
+                rt.forget_archive(key);
+            }
+        });
     }
 
     pub(super) fn persist_address_history(&self) {

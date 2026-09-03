@@ -237,8 +237,8 @@ impl DicomBrowserApp {
         let app_settings = AppSettings::load_or_default();
         crate::ui::text_colors::set(&app_settings.text_colors);
 
-        // Sweep the thumbnail cache down to its size limit, off the UI thread:
-        // it walks the whole table and may VACUUM, neither of which belongs in
+        // Sweep both app-level caches down to their limits, off the UI thread:
+        // they walk whole tables and may VACUUM, neither of which belongs in
         // startup's critical path.
         {
             let cap = app_settings
@@ -246,6 +246,10 @@ impl DicomBrowserApp {
                 .saturating_mul(1024 * 1024);
             std::thread::spawn(move || {
                 crate::preview_cache::PreviewCache::open_default().prune(cap);
+                crate::rt_bundle_cache::RtBundleCache::open_default().prune(
+                    crate::rt_bundle_cache::DEFAULT_MAX_ROWS,
+                    crate::rt_bundle_cache::DEFAULT_MAX_UNSEEN_DAYS,
+                );
             });
         }
         crate::ui::mpr_viewer::set_figure_hand_colors(app_settings.figure_hand_colors);

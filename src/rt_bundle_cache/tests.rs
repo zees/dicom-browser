@@ -1,0 +1,321 @@
+//! Round-trip and scoping tests for the RT bundle cache.
+
+use std::path::PathBuf;
+
+use crate::backend::RetrieveRef;
+use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+
+use super::{RtBundleCache, RtKind};
+
+struct TempCache {
+    cache: RtBundleCache,
+    dir: PathBuf,
+}
+
+impl Drop for TempCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tmp_cache(tag: &str) -> TempCache {
+    let dir = std::env::temp_dir().join(format!(
+        "dicom_browser_rt_cache_test_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempCache {
+        cache: RtBundleCache::at(dir.join("rt_bundle_cache.db")),
+        dir,
+    }
+}
+
+fn plan(sop: &str, ref_ss: Option<&str>) -> RtPlanInfo {
+    RtPlanInfo {
+        sop_uid: sop.to_owned(),
+        study_uid: "ST1".to_owned(),
+        series_uid: "SE1".to_owned(),
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.5".to_owned(),
+        plan_label: "Plan A".to_owned(),
+        plan_name: "prostate_vmat".to_owned(),
+        plan_date: "20260115".to_owned(),
+        plan_time: "143022.000".to_owned(),
+        num_beams: 4,
+        referenced_rtstruct_uid: ref_ss.map(str::to_owned),
+    }
+}
+
+fn structure(sop: &str) -> RtStructInfo {
+    RtStructInfo {
+        sop_uid: sop.to_owned(),
+        study_uid: "ST1".to_owned(),
+        series_uid: "SE2".to_owned(),
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.3".to_owned(),
+        ss_label: "Organs at risk".to_owned(),
+        ss_date: "20260114".to_owned(),
+        ss_time: "091500".to_owned(),
+        num_rois: 23,
+    }
+}
+
+fn dose(sop: &str, extent: Option<([f32; 3], [f32; 3])>, beam: Option<i32>) -> RtDoseInfo {
+    RtDoseInfo {
+        sop_uid: sop.to_owned(),
+        study_uid: "ST1".to_owned(),
+        series_uid: "SE3".to_owned(),
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.2".to_owned(),
+        dose_comment: "Composite".to_owned(),
+        dose_type: "PHYSICAL".to_owned(),
+        dose_summation_type: "PLAN".to_owned(),
+        referenced_plan_uid: Some("P1".to_owned()),
+        referenced_rtstruct_uid: None,
+        referenced_beam_number: beam,
+        frame_of_reference_uid: "1.2.3.FOR".to_owned(),
+        extent_mm: extent,
+    }
+}
+
+const STUDIES: [&str; 1] = ["ST1"];
+
+fn studies() -> Vec<String> {
+    STUDIES.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn plan_round_trip() {
+    let t = tmp_cache("plan");
+    t.cache.put_plans("k", &[plan("P1", Some("SS1"))]);
+    let scope = t.cache.scope_rows("k", &studies());
+    let got = scope.plans.get("P1").expect("plan row");
+    assert_eq!(got.plan_label, "Plan A");
+    assert_eq!(got.plan_name, "prostate_vmat");
+    assert_eq!(got.num_beams, 4);
+    assert_eq!(got.referenced_rtstruct_uid.as_deref(), Some("SS1"));
+    assert_eq!(got.series_uid, "SE1");
+}
+
+/// An absent reference is stored as `''` and must read back as `None`, not as
+/// an empty-string UID that would then match nothing during assembly.
+#[test]
+fn absent_reference_round_trips_as_none() {
+    let t = tmp_cache("noref");
+    t.cache.put_plans("k", &[plan("P1", None)]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.plans["P1"].referenced_rtstruct_uid, None);
+}
+
+#[test]
+fn struct_round_trip() {
+    let t = tmp_cache("struct");
+    t.cache.put_structs("k", &[structure("SS1")]);
+    let scope = t.cache.scope_rows("k", &studies());
+    let got = scope.structs.get("SS1").expect("struct row");
+    assert_eq!(got.ss_label, "Organs at risk");
+    assert_eq!(got.num_rois, 23);
+    assert_eq!(got.ss_date, "20260114");
+}
+
+#[test]
+fn dose_round_trip_with_extent() {
+    let t = tmp_cache("dose");
+    let extent = ([-100.5, -50.0, 12.25], [100.5, 50.0, 212.25]);
+    t.cache.put_doses("k", &[dose("D1", Some(extent), Some(3))]);
+    let scope = t.cache.scope_rows("k", &studies());
+    let got = scope.doses.get("D1").expect("dose row");
+    assert_eq!(got.extent_mm, Some(extent));
+    assert_eq!(got.referenced_beam_number, Some(3));
+    assert_eq!(got.referenced_plan_uid.as_deref(), Some("P1"));
+    assert_eq!(got.referenced_rtstruct_uid, None);
+    assert_eq!(got.frame_of_reference_uid, "1.2.3.FOR");
+}
+
+/// Unknown geometry is six NULLs, and must not read back as a zero box.
+#[test]
+fn dose_without_extent_round_trips_as_none() {
+    let t = tmp_cache("noextent");
+    t.cache.put_doses("k", &[dose("D1", None, None)]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.doses["D1"].extent_mm, None);
+    assert_eq!(scope.doses["D1"].referenced_beam_number, None);
+}
+
+/// A failed retrieval is remembered as a failure, counts as "known", and does
+/// not appear among the usable infos.
+#[test]
+fn failure_round_trips_and_counts_as_known() {
+    let t = tmp_cache("failure");
+    let item = RetrieveRef::new("ST1", "SE3", "D1", "1.2.840.10008.5.1.4.1.1.481.2");
+    t.cache
+        .put_failure("k", RtKind::Dose, &item, "association rejected");
+    let scope = t.cache.scope_rows("k", &studies());
+    assert!(scope.doses.is_empty());
+    assert_eq!(
+        scope.failed["D1"].message,
+        "association rejected"
+    );
+    assert_eq!(scope.failed["D1"].series_uid, "SE3");
+    assert!(scope.knows("D1"));
+}
+
+/// The same SOP UID under two archives is two independent rows: the whole point
+/// of keying on the archive. Neither read can see the other.
+#[test]
+fn archives_are_isolated() {
+    let t = tmp_cache("archives");
+    let mut a = plan("P1", Some("SS_A"));
+    a.plan_label = "Archive A plan".to_owned();
+    let mut b = plan("P1", Some("SS_B"));
+    b.plan_label = "Archive B plan".to_owned();
+    t.cache.put_plans("dimse:pacs", &[a]);
+    t.cache.put_plans("fs:/export", &[b]);
+
+    assert_eq!(
+        t.cache.scope_rows("dimse:pacs", &studies()).plans["P1"].plan_label,
+        "Archive A plan"
+    );
+    assert_eq!(
+        t.cache.scope_rows("fs:/export", &studies()).plans["P1"].plan_label,
+        "Archive B plan"
+    );
+}
+
+/// Opening a scope on a second archive that holds less must leave the first
+/// archive's rows untouched — no cross-archive cache wiping.
+#[test]
+fn partial_archive_does_not_disturb_complete_one() {
+    let t = tmp_cache("partial");
+    t.cache.put_plans("dimse:pacs", &[plan("P1", Some("SS1"))]);
+    t.cache.put_structs("dimse:pacs", &[structure("SS1")]);
+    t.cache.put_doses("dimse:pacs", &[dose("D1", None, None)]);
+
+    // The export holds only the structure set, and gets scanned.
+    t.cache.put_structs("fs:/export", &[structure("SS1")]);
+    t.cache.mark_seen("fs:/export", &["SS1".to_owned()]);
+
+    let pacs = t.cache.scope_rows("dimse:pacs", &studies());
+    assert_eq!(pacs.plans.len(), 1);
+    assert_eq!(pacs.structs.len(), 1);
+    assert_eq!(pacs.doses.len(), 1);
+
+    let export = t.cache.scope_rows("fs:/export", &studies());
+    assert!(export.plans.is_empty() && export.doses.is_empty());
+    assert_eq!(export.structs.len(), 1);
+}
+
+/// Rows are scoped by study: a scope that does not include a study never sees
+/// its rows, and an empty scope reads nothing at all.
+#[test]
+fn rows_are_scoped_by_study() {
+    let t = tmp_cache("studyscope");
+    let mut other = plan("P2", None);
+    other.study_uid = "ST2".to_owned();
+    t.cache.put_plans("k", &[plan("P1", None), other]);
+
+    let only_st1 = t.cache.scope_rows("k", &studies());
+    assert_eq!(only_st1.plans.len(), 1);
+    assert!(only_st1.plans.contains_key("P1"));
+
+    let both = t.cache.scope_rows("k", &["ST1".to_owned(), "ST2".to_owned()]);
+    assert_eq!(both.plans.len(), 2);
+
+    assert!(t.cache.scope_rows("k", &[]).is_empty());
+}
+
+/// Rescan drops the scope's rows outright — the one place a user action deletes.
+#[test]
+fn forget_studies_clears_the_scope() {
+    let t = tmp_cache("forget");
+    t.cache.put_plans("k", &[plan("P1", Some("SS1"))]);
+    t.cache.put_structs("k", &[structure("SS1")]);
+    t.cache.forget_studies("k", &studies());
+    assert!(t.cache.scope_rows("k", &studies()).is_empty());
+}
+
+/// `mark_seen` must never delete the rows it was not given: a UID missing from
+/// one live query may simply be invisible to that session.
+#[test]
+fn mark_seen_leaves_unlisted_rows_alone() {
+    let t = tmp_cache("markseen");
+    t.cache.put_plans("k", &[plan("P1", None)]);
+    t.cache.put_structs("k", &[structure("SS1")]);
+    t.cache.mark_seen("k", &["P1".to_owned()]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert!(scope.plans.contains_key("P1"));
+    assert!(
+        scope.structs.contains_key("SS1"),
+        "an unlisted row must survive"
+    );
+}
+
+/// Rows written under a different scan generation are invisible on read and
+/// swept by prune.
+#[test]
+fn stale_generation_is_hidden_and_pruned() {
+    let t = tmp_cache("gen");
+    t.cache.put_plans("k", &[plan("P1", None)]);
+    // Simulate a generation bump by rewriting the stored generation.
+    {
+        let conn = super::schema::open_db(t.cache.path()).unwrap();
+        conn.execute("UPDATE rt_plan SET scan_gen = 999", []).unwrap();
+    }
+    assert!(t.cache.scope_rows("k", &studies()).plans.is_empty());
+
+    t.cache.prune(super::DEFAULT_MAX_ROWS, super::DEFAULT_MAX_UNSEEN_DAYS);
+    assert_eq!(t.cache.stats().rows, 0);
+}
+
+/// Rows no live query has confirmed for long enough are dropped by prune —
+/// the only path that removes a genuinely deleted object.
+#[test]
+fn long_unseen_rows_are_pruned() {
+    let t = tmp_cache("unseen");
+    t.cache.put_plans("k", &[plan("P1", None)]);
+    t.cache.put_structs("k", &[structure("SS1")]);
+    {
+        // Age the plan past the window; leave the structure set fresh.
+        let conn = super::schema::open_db(t.cache.path()).unwrap();
+        conn.execute("UPDATE rt_plan SET last_seen_at = 0", []).unwrap();
+    }
+    t.cache.prune(super::DEFAULT_MAX_ROWS, 30);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert!(scope.plans.is_empty());
+    assert!(scope.structs.contains_key("SS1"));
+}
+
+#[test]
+fn clear_empties_every_table() {
+    let t = tmp_cache("clear");
+    t.cache.put_plans("k", &[plan("P1", None)]);
+    t.cache.put_structs("k", &[structure("SS1")]);
+    t.cache.put_doses("k", &[dose("D1", None, None)]);
+    assert_eq!(t.cache.stats().rows, 3);
+    t.cache.clear();
+    assert_eq!(t.cache.stats().rows, 0);
+}
+
+/// Deleting a connection evicts that archive's rows and only that archive's:
+/// the same patient cached from another archive is untouched.
+#[test]
+fn forget_archive_is_scoped_to_one_archive() {
+    let t = tmp_cache("forgetarchive");
+    t.cache.put_plans("dimse:pacs", &[plan("P1", Some("SS1"))]);
+    t.cache.put_structs("dimse:pacs", &[structure("SS1")]);
+    t.cache.put_doses("dimse:pacs", &[dose("D1", None, None)]);
+    t.cache.put_plans("fs:/export", &[plan("P1", Some("SS1"))]);
+
+    t.cache.forget_archive("dimse:pacs");
+
+    assert!(t.cache.scope_rows("dimse:pacs", &studies()).is_empty());
+    assert_eq!(t.cache.scope_rows("fs:/export", &studies()).plans.len(), 1);
+}
+
+/// Failure rows go with the rest — an archive that is gone leaves nothing.
+#[test]
+fn forget_archive_drops_failures_too() {
+    let t = tmp_cache("forgetfail");
+    let item = RetrieveRef::new("ST1", "SE3", "D1", "1.2.840.10008.5.1.4.1.1.481.2");
+    t.cache.put_failure("k", RtKind::Dose, &item, "boom");
+    t.cache.forget_archive("k");
+    assert_eq!(t.cache.stats().rows, 0);
+}

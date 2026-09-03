@@ -212,7 +212,14 @@ pub enum TreeAction {
     },
     /// User selected "View RT Data" on a Patient or Study node.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
-    ViewRtData { pi: usize, si: Option<usize> },
+    /// Discover the RT objects in a patient/study scope and group them into
+    /// bundles. `ignore_cache` is the Rescan path: drop the scope's cached
+    /// metadata first and read every object from the archive again.
+    ViewRtData {
+        pi: usize,
+        si: Option<usize>,
+        ignore_cache: bool,
+    },
     /// User selected "Series Overview" on a Patient or Study node.
     /// `si` is `None` for patient scope, `Some(si)` for a single study.
     ViewSeriesOverview { pi: usize, si: Option<usize> },
@@ -583,7 +590,11 @@ pub fn patient_menu(
         ui.close();
     }
     if ui.button("View RT Data").clicked() {
-        actions.push(TreeAction::ViewRtData { pi, si: None });
+        actions.push(TreeAction::ViewRtData {
+            pi,
+            si: None,
+            ignore_cache: false,
+        });
         ui.close();
     }
     if ui.button("Series Overview").clicked() {
@@ -654,7 +665,11 @@ pub fn study_menu(
         ui.close();
     }
     if ui.button("View RT Data").clicked() {
-        actions.push(TreeAction::ViewRtData { pi, si: Some(si) });
+        actions.push(TreeAction::ViewRtData {
+            pi,
+            si: Some(si),
+            ignore_cache: false,
+        });
         ui.close();
     }
     if ui.button("Series Overview").clicked() {

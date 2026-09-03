@@ -1,0 +1,449 @@
+//! RT bundle discovery: find every RTPLAN / RTSTRUCT / RTDOSE in a scope,
+//! read the bundle-level metadata out of each, and group them into bundles.
+//!
+//! The expensive step is reading the metadata: the stop tags below bound
+//! *parsing*, not *transfer*, and DIMSE always sends the whole object — a full
+//! contour payload or dose grid for a handful of scalars. So results are cached
+//! per archive in [`rt_bundle_cache`](crate::rt_bundle_cache) and a re-open
+//! retrieves only what is genuinely new (plan-37).
+//!
+//! The run has four stages:
+//!
+//! - **Phase 0** paints bundles rebuilt from the cache, before any query runs.
+//! - **Phase A** re-queries series and instances — the cheap part, and the
+//!   freshness check. Its result is diffed against the cache.
+//! - **Phase 1** retrieves the new RTPLANs and RTSTRUCTs.
+//! - **Phase 2** retrieves the new RTDOSEs.
+//!
+//! Each phase re-derives the whole bundle list with
+//! [`assemble_bundles`](crate::model::assemble_bundles) rather than patching
+//! the previous one. Assembly is pure and cheap, and re-deriving is the only
+//! way "a plan appeared for a structure set we already knew" and "a plan was
+//! deleted" both come out right.
+
+mod diff;
+mod extract;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, mpsc};
+
+use log::{debug, error, info, warn};
+
+use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
+use crate::model::{RtBundle, RtDoseInfo, RtPlanInfo, RtStructInfo, assemble_bundles};
+use crate::rt_bundle_cache::{CachedRtScope, RtBundleCache, RtKind};
+
+use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
+use self::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT};
+
+use super::types::{RtBundleUpdate, TaskResult};
+
+/// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
+/// the only place that knows about the browser tab.
+pub(in crate::app) struct RtBundleRequest {
+    pub backend: Arc<dyn DicomBackend>,
+    /// Identifies the browser tab that asked, so a late reply lands on the tab
+    /// that started the query rather than on whichever is active when it lands.
+    pub browser_id: u64,
+    /// Bumped per open; results from a superseded run are dropped by the UI.
+    pub generation: u64,
+    pub archive_key: String,
+    pub study_uids: Vec<String>,
+    pub cache: RtBundleCache,
+    /// Rescan: drop this scope's cached rows first and retrieve everything.
+    pub ignore_cache: bool,
+    pub tx: mpsc::Sender<TaskResult>,
+    pub ctx: egui::Context,
+}
+
+/// The infos gathered so far, in the deterministic order the UI shows them.
+///
+/// Rebuilt from scratch for every phase, from `cached ∪ fetched` — never
+/// patched. Keeping it a plain struct of the three info sets is what lets
+/// assembly stay a pure function.
+#[derive(Default)]
+struct WorkingSet {
+    plans: HashMap<String, RtPlanInfo>,
+    structs: HashMap<String, RtStructInfo>,
+    doses: HashMap<String, RtDoseInfo>,
+    /// SOP UID → error for retrievals that failed, live or remembered.
+    failed: Vec<(String, String)>,
+}
+
+impl WorkingSet {
+    /// Seed from the cache, keeping only what this run may use.
+    fn from_cache(cached: &CachedRtScope, usable: &HashSet<String>) -> Self {
+        let keep = |uid: &String| usable.contains(uid.as_str());
+        let mut failed: Vec<(String, String)> = cached
+            .failed
+            .iter()
+            .filter(|(uid, _)| keep(uid))
+            .map(|(uid, f)| (uid.clone(), f.message.clone()))
+            .collect();
+        failed.sort();
+        Self {
+            plans: cached
+                .plans
+                .iter()
+                .filter(|(uid, _)| keep(uid))
+                .map(|(uid, info)| (uid.clone(), info.clone()))
+                .collect(),
+            structs: cached
+                .structs
+                .iter()
+                .filter(|(uid, _)| keep(uid))
+                .map(|(uid, info)| (uid.clone(), info.clone()))
+                .collect(),
+            doses: cached
+                .doses
+                .iter()
+                .filter(|(uid, _)| keep(uid))
+                .map(|(uid, info)| (uid.clone(), info.clone()))
+                .collect(),
+            failed,
+        }
+    }
+
+    /// Everything cached for the scope, for the Phase 0 paint (no live query
+    /// has run yet, so nothing can be excluded).
+    fn from_whole_cache(cached: &CachedRtScope) -> Self {
+        let all: HashSet<String> = cached.all_uids().into_iter().collect();
+        Self::from_cache(cached, &all)
+    }
+
+    /// Re-derive the bundle list. Ordering is by (study, series, SOP UID)
+    /// throughout, so a cached open and a cold open agree — the info maps are
+    /// `HashMap`s and their iteration order must never reach the UI.
+    fn bundles(&self) -> Vec<RtBundle> {
+        fn key<'a>(study: &'a str, series: &'a str, sop: &'a str) -> (&'a str, &'a str, &'a str) {
+            (study, series, sop)
+        }
+
+        let mut plans: Vec<RtPlanInfo> = self.plans.values().cloned().collect();
+        plans.sort_by(|a, b| {
+            key(&a.study_uid, &a.series_uid, &a.sop_uid)
+                .cmp(&key(&b.study_uid, &b.series_uid, &b.sop_uid))
+        });
+
+        let mut doses: Vec<RtDoseInfo> = self.doses.values().cloned().collect();
+        doses.sort_by(|a, b| {
+            key(&a.study_uid, &a.series_uid, &a.sop_uid)
+                .cmp(&key(&b.study_uid, &b.series_uid, &b.sop_uid))
+        });
+
+        // Only structure sets we actually resolved are candidates for a
+        // standalone bundle: one whose retrieval failed would otherwise become
+        // an empty "Unknown Bundle" row with nothing in it.
+        let mut structs: Vec<&RtStructInfo> = self.structs.values().collect();
+        structs.sort_by(|a, b| {
+            key(&a.study_uid, &a.series_uid, &a.sop_uid)
+                .cmp(&key(&b.study_uid, &b.series_uid, &b.sop_uid))
+        });
+        let struct_uids: Vec<String> = structs.iter().map(|s| s.sop_uid.clone()).collect();
+
+        assemble_bundles(&plans, &self.structs, &doses, &struct_uids)
+    }
+
+    fn update(&self, generation: u64) -> RtBundleUpdate {
+        RtBundleUpdate {
+            generation,
+            bundles: self.bundles(),
+            failed: self.failed.clone(),
+        }
+    }
+}
+
+/// The canonical DICOM spelling of an RT modality this worker handles, or
+/// `None` for a series it does not care about.
+fn canonical_rt_modality(modality: &str) -> Option<&'static str> {
+    if is_rtplan(modality) {
+        Some("RTPLAN")
+    } else if is_rtstruct(modality) {
+        Some("RTSTRUCT")
+    } else if is_rtdose(modality) {
+        Some("RTDOSE")
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
+    std::thread::spawn(move || run(req));
+}
+
+fn run(req: RtBundleRequest) {
+    let RtBundleRequest {
+        backend,
+        browser_id,
+        generation,
+        archive_key,
+        study_uids,
+        cache,
+        ignore_cache,
+        tx,
+        ctx,
+    } = req;
+
+    let send = |msg: TaskResult| {
+        if tx.send(msg).is_ok() {
+            ctx.request_repaint();
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // Phase 0: paint whatever the cache already holds
+    // ------------------------------------------------------------------
+
+    if ignore_cache {
+        info!("[rt_bundle_worker] rescan: dropping cached rows for {} study(ies)", study_uids.len());
+        cache.forget_studies(&archive_key, &study_uids);
+    }
+    let cached = cache.scope_rows(&archive_key, &study_uids);
+    if !cached.is_empty() {
+        let seed = WorkingSet::from_whole_cache(&cached);
+        debug!(
+            "[rt_bundle_worker] cache hit: {} plan(s), {} struct(s), {} dose(s)",
+            seed.plans.len(),
+            seed.structs.len(),
+            seed.doses.len()
+        );
+        send(TaskResult::RtBundlesCached {
+            browser_id,
+            update: seed.update(generation),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Phase A: the freshness sweep — cheap queries only
+    // ------------------------------------------------------------------
+
+    let mut series_by_study: HashMap<String, Vec<Series>> = HashMap::new();
+    for study_uid in &study_uids {
+        match backend.query_series(study_uid) {
+            Ok(series) => {
+                series_by_study.insert(study_uid.clone(), series);
+            }
+            Err(e) => {
+                warn!("[rt_bundle_worker] query_series failed for study {study_uid}: {e}");
+                // Continue with other studies; partial results are fine.
+            }
+        }
+    }
+
+    if series_by_study.is_empty() {
+        // Anything painted from the cache stays on screen behind the banner.
+        send(TaskResult::RtBundlesError {
+            browser_id,
+            generation,
+            message: "No series could be queried for the selected scope.".to_owned(),
+        });
+        return;
+    }
+
+    // Every RT instance the archive lists, and the series we managed to ask.
+    // Both modalities' instance queries happen here rather than being split
+    // across the phases: the diff needs the full live set before it can decide
+    // what to retrieve.
+    let mut live: RtInstanceLookup = HashMap::new();
+    let mut queried_series: HashSet<String> = HashSet::new();
+    for (study_uid, series) in &series_by_study {
+        for s in series {
+            // The canonical spelling, not the archive's: some backends pass the
+            // modality straight into a C-FIND key, and an archive that reported
+            // "rtplan" must not turn into a query that matches nothing.
+            let Some(modality) = canonical_rt_modality(&s.modality) else {
+                continue;
+            };
+            match backend.query_instances(study_uid, &s.series_instance_uid, modality) {
+                Ok(instances) => {
+                    queried_series.insert(s.series_instance_uid.clone());
+                    for inst in instances {
+                        live.insert(
+                            inst.sop_instance_uid.clone(),
+                            (
+                                study_uid.clone(),
+                                s.series_instance_uid.clone(),
+                                inst.sop_class_uid.clone(),
+                                modality.to_owned(),
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    // Not recorded in `queried_series`, so this series' cached
+                    // rows are held over rather than reported as gone.
+                    warn!(
+                        "[rt_bundle_worker] query_instances failed for series {}: {e}",
+                        s.series_instance_uid
+                    );
+                }
+            }
+        }
+    }
+
+    let ScopeDiff {
+        usable,
+        fetch,
+        unseen,
+    } = diff_scope(&live, &cached, &queried_series);
+    info!(
+        "[rt_bundle_worker] {} RT instance(s) live, {} reused from cache, {} to retrieve, {} no longer listed",
+        live.len(),
+        usable.len(),
+        fetch.len(),
+        unseen.len()
+    );
+
+    let mut work = WorkingSet::from_cache(&cached, &usable);
+
+    // Partition the retrieval list by modality, keeping the sorted order.
+    let by_modality = |pred: fn(&str) -> bool| -> Vec<String> {
+        fetch
+            .iter()
+            .filter(|uid| live.get(*uid).is_some_and(|(_, _, _, m)| pred(m)))
+            .cloned()
+            .collect()
+    };
+
+    // ------------------------------------------------------------------
+    // Phase 1: RT Plan + RT Structure Set
+    // ------------------------------------------------------------------
+
+    let new_plans = by_modality(is_rtplan);
+    let new_structs = by_modality(is_rtstruct);
+
+    retrieve(
+        &*backend,
+        &cache,
+        &archive_key,
+        RtKind::Plan,
+        &new_plans,
+        &live,
+        TAG_STOP_RTPLAN,
+        &mut work,
+    );
+    retrieve(
+        &*backend,
+        &cache,
+        &archive_key,
+        RtKind::Struct,
+        &new_structs,
+        &live,
+        TAG_STOP_RTSTRUCT,
+        &mut work,
+    );
+
+    send(TaskResult::RtBundlesPhase1 {
+        browser_id,
+        update: work.update(generation),
+    });
+
+    // ------------------------------------------------------------------
+    // Phase 2: RT Dose
+    // ------------------------------------------------------------------
+
+    let new_doses = by_modality(is_rtdose);
+    retrieve(
+        &*backend,
+        &cache,
+        &archive_key,
+        RtKind::Dose,
+        &new_doses,
+        &live,
+        TAG_STOP_RTDOSE,
+        &mut work,
+    );
+
+    send(TaskResult::RtBundlesPhase2 {
+        browser_id,
+        update: work.update(generation),
+    });
+
+    // Confirm liveness for everything the archive listed. Rows *not* listed are
+    // deliberately left alone — see `RtBundleCache::mark_seen`.
+    let live_uids: Vec<String> = live.keys().cloned().collect();
+    cache.mark_seen(&archive_key, &live_uids);
+}
+
+/// Retrieve one modality's new instances, extract their metadata, write it to
+/// the cache and fold it into the working set.
+///
+/// Batched so the backend's concurrency policy applies instead of one
+/// association per object (plan-32 §4). A single instance failing does not stop
+/// the batch: the failure is cached so it is not paid for again, and the run
+/// continues without that object.
+#[allow(clippy::too_many_arguments)]
+fn retrieve(
+    backend: &dyn DicomBackend,
+    cache: &RtBundleCache,
+    archive_key: &str,
+    kind: RtKind,
+    sop_uids: &[String],
+    live: &RtInstanceLookup,
+    stop_tag: dicom_core::Tag,
+    work: &mut WorkingSet,
+) {
+    if sop_uids.is_empty() {
+        return;
+    }
+    let items: Vec<RetrieveRef> = sop_uids
+        .iter()
+        .filter_map(|sop_uid| {
+            let (study_uid, series_uid, sop_class_uid, _) = live.get(sop_uid)?;
+            Some(RetrieveRef::new(
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            ))
+        })
+        .collect();
+
+    let mut plans: Vec<RtPlanInfo> = Vec::new();
+    let mut structs: Vec<RtStructInfo> = Vec::new();
+    let mut doses: Vec<RtDoseInfo> = Vec::new();
+
+    let batch = backend.get_instance_objects(&items, Some(stop_tag), &mut |out| {
+        let sop_uid = out.item.sop_uid.clone();
+        match out.object {
+            Ok(obj) => match kind {
+                RtKind::Plan => {
+                    let info = extract::plan_info(out.item, &obj);
+                    work.plans.insert(sop_uid, info.clone());
+                    plans.push(info);
+                }
+                RtKind::Struct => {
+                    let info = extract::rtstruct_info(out.item, &obj);
+                    work.structs.insert(sop_uid, info.clone());
+                    structs.push(info);
+                }
+                RtKind::Dose => {
+                    let info = extract::dose_info(out.item, &obj);
+                    work.doses.insert(sop_uid, info.clone());
+                    doses.push(info);
+                }
+            },
+            Err(e) => {
+                let message = e.to_string();
+                error!("[rt_bundle_worker] retrieve {sop_uid} failed: {message}");
+                cache.put_failure(archive_key, kind, out.item, &message);
+                work.failed.push((sop_uid, message));
+            }
+        }
+    });
+    if let Err(e) = batch {
+        error!("[rt_bundle_worker] {kind:?} batch failed: {e}");
+    }
+
+    // One transaction per modality rather than one per object.
+    match kind {
+        RtKind::Plan => cache.put_plans(archive_key, &plans),
+        RtKind::Struct => cache.put_structs(archive_key, &structs),
+        RtKind::Dose => cache.put_doses(archive_key, &doses),
+    }
+    work.failed.sort();
+}
