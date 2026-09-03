@@ -21,7 +21,7 @@ use crate::model::{MrAcquisition, SequenceWeighting};
 
 use super::SurfaceMesh;
 use super::mask::{self, Sandwich};
-use super::mesher::{IsoGrid, box_blur_3d, otsu_threshold};
+use super::mesher::{IsoGrid, box_blur_3d, otsu_threshold, otsu_threshold_below};
 
 // ── MrAnatomy tuning (plan-38) ───────────────────────────────────────────────
 //
@@ -55,6 +55,50 @@ const SKULL_OPENING_MM: f32 = 4.0;
 const SKULL_PROBE_MM: f32 = 3.0;
 /// Closing radius that bridges pinholes in the finished shell.
 const SKULL_CLOSE_MM: f32 = 1.5;
+/// A mask this large is not a body, it is the whole field of view — the split
+/// that produced it was wrong, so the previous one is used instead.
+const BODY_FRACTION_IMPLAUSIBLE: f32 = 0.95;
+
+/// The intensity separating the patient from the air around them.
+///
+/// **A single Otsu split does not find this on MR.** Otsu assumes two modes;
+/// an MR image has at least three — air, mid-grey tissue (muscle, cord, discs,
+/// grey matter) and bright signal (fat, CSF, marrow, fluid). When the patient
+/// fills most of the field of view, as in any spine or abdomen acquisition, the
+/// largest between-class variance is the one that splits *tissue from tissue*,
+/// and the resulting "body" is a scatter of bright ribbons — fat planes and
+/// fluid — instead of an outline. That is what the first version of this code
+/// meshed, and what it looked like.
+///
+/// So Otsu is applied twice: once over everything, which lands somewhere inside
+/// the patient, and again over the darker class alone, which is then a genuinely
+/// two-mode histogram — air against dark tissue. The lower boundary is the body
+/// boundary.
+///
+/// Returns `(body, bright)`: the air/tissue split the mask is built from, and
+/// the tissue/bright split that tells dark anatomy from bright anatomy *inside*
+/// the patient. They answer different questions and the skull test needs the
+/// second one.
+fn body_threshold(data: &[f32]) -> (f32, f32) {
+    let bright = otsu_threshold(data);
+    let body = otsu_threshold_below(data, bright);
+    if body >= bright {
+        // Degenerate: fewer than two modes below the first split (a mask
+        // volume, a synthetic phantom). Nothing to refine.
+        return (bright, bright);
+    }
+    let fraction = data.iter().filter(|&&v| v > body).count() as f32 / data.len().max(1) as f32;
+    if fraction > BODY_FRACTION_IMPLAUSIBLE {
+        warn!(
+            "[3D] MR: air/tissue split {body:.2} would call {:.1}% of the volume body — falling \
+             back to the single split at {bright:.2}",
+            fraction * 100.0
+        );
+        return (bright, bright);
+    }
+    (body, bright)
+}
+
 /// Body envelope — and optionally an experimental skull — from an MR volume.
 ///
 /// The envelope is the actual fix for the nested-shell rendering: threshold to
@@ -73,8 +117,9 @@ pub(super) fn mr_anatomy_surfaces(
     let spacing = grid.spacing;
     info!("[3D] MR probe: {}", mr.summary());
 
-    // 1 — Otsu on the unblurred buffer.
-    let thr = otsu_threshold(data);
+    // 1 — thresholds from the unblurred buffer. `thr` is the body outline;
+    // `thr_bright` separates dark from bright anatomy *inside* it.
+    let (thr, thr_bright) = body_threshold(data);
     let mask = mask::binarize(data, thr);
     let fg = mask.iter().filter(|&&m| m).count();
     let frac = fg as f32 / mask.len().max(1) as f32;
@@ -91,7 +136,8 @@ pub(super) fn mr_anatomy_surfaces(
     let comps = mask::components_above_fraction(&mask, dims, BODY_COMPONENT_FRACTION);
     let shown: Vec<usize> = comps.sizes.iter().copied().take(6).collect();
     info!(
-        "[3D] MR: thr={thr:.2} foreground={fg} ({:.1}%) components={} kept={} sizes={shown:?}",
+        "[3D] MR: thr_body={thr:.2} thr_bright={thr_bright:.2} foreground={fg} ({:.1}%) \
+         components={} kept={} sizes={shown:?}",
         frac * 100.0,
         comps.sizes.len(),
         comps.kept,
@@ -121,7 +167,7 @@ pub(super) fn mr_anatomy_surfaces(
     // The skull rides on the *unsmoothed* field: it measures depth in
     // millimetres, and a blurred distance field is no longer a distance.
     let bone = if skull {
-        mr_skull_surface(data, grid, &body, &sdf, thr, mr)
+        mr_skull_surface(data, grid, &body, &sdf, thr_bright, mr)
     } else {
         None
     };
@@ -140,6 +186,8 @@ fn mr_skull_surface(
     grid: IsoGrid,
     body: &[bool],
     sdf: &[f32],
+    // `thr` is the tissue/bright split, **not** the air/tissue one the body
+    // mask was built from: inside the patient, "dark" means darker than tissue.
     thr: f32,
     mr: MrAcquisition,
 ) -> Option<SurfaceMesh> {
@@ -303,6 +351,90 @@ mod tests {
             region,
             ..MrAcquisition::default()
         }
+    }
+
+    /// Air, mid-grey tissue and bright fat/fluid, with the patient filling
+    /// three quarters of the field of view — the histogram of any spine or
+    /// abdomen MR, and the one that broke the first version of this code.
+    /// Every mode carries a little spread, because real air is noise and not a
+    /// constant, and a threshold has to land in the gap between modes rather
+    /// than on a single exact value.
+    const TM_AIR: f32 = 5.0;
+    const TM_TISSUE: f32 = 100.0;
+    const TM_BRIGHT: f32 = 250.0;
+    const TM_SPREAD: f32 = 5.0;
+
+    fn three_mode_data() -> Vec<f32> {
+        let (nx, ny, nz) = (40usize, 40usize, 40usize);
+        let mut data = vec![0.0f32; nx * ny * nz];
+        // Deterministic spread, so the test cannot flake.
+        let mut seed = 0x2545_F491u32;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) as f32 / 32768.0 - 1.0) * TM_SPREAD
+        };
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let level = if k < 10 {
+                        TM_AIR
+                    } else if (14..22).contains(&k) {
+                        // Bright fat planes and fluid inside the body, a fifth
+                        // of the volume — enough to outweigh the air.
+                        TM_BRIGHT
+                    } else {
+                        TM_TISSUE
+                    };
+                    data[k * nx * ny + j * nx + i] = level + jitter();
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn body_threshold_splits_air_from_tissue_not_tissue_from_fat() {
+        let data = three_mode_data();
+        let air = data
+            .iter()
+            .filter(|&&v| v < TM_TISSUE - 4.0 * TM_SPREAD)
+            .count();
+        let body = data.len() - air;
+
+        // The trap: with the patient filling the frame, the largest
+        // between-class variance is tissue against fat, so a single Otsu split
+        // lands *inside* the patient and calls only the bright planes "body".
+        let single = otsu_threshold(&data);
+        let single_kept = mask::binarize(&data, single).iter().filter(|&&m| m).count();
+        assert!(
+            single_kept * 3 < body,
+            "a single split kept {single_kept} of {body} body voxels — the phantom no longer \
+             reproduces the failure it exists for"
+        );
+
+        let (thr_body, thr_bright) = body_threshold(&data);
+        assert_eq!(thr_bright, single, "the bright split is the plain Otsu one");
+        // Somewhere in the gap between the two modes. The exact value lands on
+        // a histogram bin edge at the top of the air class, so the mask below
+        // is the assertion that matters.
+        assert!(
+            thr_body > TM_AIR && thr_body < TM_TISSUE - 4.0 * TM_SPREAD,
+            "body threshold {thr_body} is not in the gap between air and tissue"
+        );
+
+        // And the mask that follows is the patient, not a scatter of ribbons.
+        let kept = mask::binarize(&data, thr_body)
+            .iter()
+            .filter(|&&m| m)
+            .count();
+        assert!(kept >= body, "every tissue voxel is in the body");
+        // A little noise above the split is normal — the component filter is
+        // what removes it — but it must be a trickle, not a second body.
+        let leak = kept - body;
+        assert!(
+            leak * 50 < air,
+            "{leak} of {air} air voxels leaked past the split"
+        );
     }
 
     #[test]

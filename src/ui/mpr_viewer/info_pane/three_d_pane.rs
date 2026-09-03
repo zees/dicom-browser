@@ -142,9 +142,9 @@ pub(super) fn render_three_d(
     let has_any_mesh = viewer.three_d_state.skin.is_some() || viewer.three_d_state.bone.is_some();
     if !has_any_mesh {
         let msg = if viewer.three_d_state.build_failed {
-            "Failed to extract surfaces from the CT volume."
+            "Failed to extract surfaces from the image volume."
         } else {
-            "Building 3D surfaces from the CT volume…"
+            "Building 3D surfaces from the image volume…"
         };
         painter.text(
             rect.center(),

@@ -78,15 +78,27 @@ pub(super) fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
 /// the right cut to separate dark background (air, signal void) from tissue
 /// for modalities without a calibrated scale (MR, PET, …).
 pub(super) fn otsu_threshold(data: &[f32]) -> f32 {
+    otsu_threshold_below(data, f32::INFINITY)
+}
+
+/// The same split, computed over the values **strictly below `upper`** only.
+///
+/// Applying it to the darker class of a previous split is how a three-mode
+/// histogram gets its *lower* boundary. MR needs that: a single split on a body
+/// that fills the field of view lands between mid-grey tissue and bright fluid
+/// or fat, not between air and the patient — see
+/// [`super::mr_surface::body_threshold`].
+pub(super) fn otsu_threshold_below(data: &[f32], upper: f32) -> f32 {
     if data.is_empty() {
         return 0.0;
     }
+    let admits = |v: f32| v.is_finite() && v < upper;
 
     // Find min/max in a single pass.
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
     for &v in data {
-        if v.is_finite() {
+        if admits(v) {
             if v < min {
                 min = v;
             }
@@ -105,7 +117,7 @@ pub(super) fn otsu_threshold(data: &[f32]) -> f32 {
     let mut hist = [0u64; BINS];
     let mut n: u64 = 0;
     for &v in data {
-        if !v.is_finite() {
+        if !admits(v) {
             continue;
         }
         let b = ((v - min) * scale).round().clamp(0.0, (BINS - 1) as f32) as usize;

@@ -54,7 +54,7 @@ pub(super) struct ThreeDState {
     pub(super) pending: Option<mpsc::Receiver<IsoBuildResult>>,
     pub(super) build_started: bool,
     pub(super) build_failed: bool,
-    /// Bumps every time the CT volume changes OR a visible RT structure mesh
+    /// Bumps every time the image volume changes OR a visible RT structure mesh
     /// list changes — rendering uploads matching the current generation are
     /// cached on the GPU side.
     pub(super) generation: u64,
@@ -82,7 +82,7 @@ impl ThreeDState {
         }
     }
 
-    /// Discard cached meshes — called when a new CT volume is loaded.
+    /// Discard cached meshes — called when a new image volume is loaded.
     pub(super) fn invalidate(&mut self) {
         self.skin = None;
         self.bone = None;

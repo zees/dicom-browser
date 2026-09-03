@@ -299,12 +299,14 @@ pub struct MprViewer {
     pub contour_capture: ContourCapture,
     pub contour_capture_mm: f32,
 
-    /// Pre-blur strength applied to the CT volume when extracting the 3D-pane
-    /// skin/bone iso-surfaces. Controlled via File→Settings; a change forces
-    /// a fresh iso-surface build.
+    /// How heavily the 3D-pane iso-surfaces are smoothed: a pre-blur of the
+    /// image volume on the CT/Otsu paths, of the body's distance field on the
+    /// MR path. Controlled via File→Settings; a change forces a fresh
+    /// iso-surface build.
     pub iso_smoothing: IsoSurfaceSmoothing,
 
-    /// Whether the bone iso-surface is drawn in the 3D pane for CT volumes.
+    /// Whether the bone iso-surface is drawn in the 3D pane — the calibrated
+    /// one on CT, or the MR estimate where [`Self::mr_bone_surface`] built one.
     /// Controlled via File→Settings; the toggle takes effect immediately
     /// (no rebuild required — the bone mesh stays cached on the GPU and is
     /// simply skipped during the paint callback while this is `false`).

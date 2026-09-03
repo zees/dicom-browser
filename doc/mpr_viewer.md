@@ -171,13 +171,43 @@ The **3D**, **DVH**, and **MLC** View panes have a **⛶** button (top-right) to
 
 **Button:** `3D` — **when shown:** a volume is loaded.
 
-A 3-D surface rendering built from the CT volume:
+A 3-D surface rendering built from the loaded image volume:
 
-- A translucent skin iso-surface and a bone iso-surface (toggle with **Show bone iso-surface**), with visible RT structure meshes rendered so internal structures show through.
+- A translucent skin iso-surface (the body envelope) and, where one exists, an opaque bone surface inside it. Toggle either with **Show skin iso-surface** / **Show bone iso-surface**; visible RT structure meshes are rendered so internal structures show through.
 - Patient orientation labels (L/R/A/P/S/I) and coloured axis lines at the viewport edges.
 - RT Plan beams can be overlaid: **Display treatment beams** (red) and **Display setup beams** (blue) draw lines from source to isocenter (arc paths when the gantry rotates). Hover a beam line for a tooltip with beam name, gantry/couch angles, and SAD.
 
-**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the CT volume…"*.
+**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the image volume…"*.
+
+#### How the surfaces are found
+
+What "skin" and "bone" mean depends on the modality, because only CT has a calibrated scale.
+
+| Modality | Envelope | Bone |
+|---|---|---|
+| **CT** | Fixed −300 HU threshold | Fixed +250 HU threshold |
+| **MR** | Cleaned mask (see below) | Only when the experimental estimate is switched on |
+| Everything else (PET, RT Dose, unlabelled) | Intensity level found by an automatic histogram split | None |
+
+On **MR** the envelope is not a threshold of the images but of a *mask* built from them: the histogram split separates body from air, small detached pieces (noise, ghosting, parts of the coil) are dropped, and pockets of dark that the outside air cannot reach — sinuses, the oral cavity, the ventricles — are filled in. Only then is a surface extracted. This is why an MR head shows one clean closed envelope rather than a tangle of surfaces nested inside each other. A series that is missing instances is handled deliberately: a blank slice cuts the body in two, and both halves are kept.
+
+The MR path also reads the sequence from the series — weighting (T1, T2, PD, FLAIR, STIR), whether fat is suppressed, and which part of the patient was scanned. Nothing about the envelope changes with it; it only informs the bone estimate below. Every decision it makes is written to the log.
+
+#### Settings → 3D
+
+- **Surface smoothing** (*Coarse* / *Medium* / *Smooth*) — how heavily the data is blurred before a surface is extracted. Coarser data (thick slices) benefits from more smoothing; fine detail survives better with less. On MR the smoothing is applied to the body's distance field, so its strength is in millimetres and does not depend on the slice spacing. Changing this re-extracts the surfaces of every open volume.
+- **Show bone iso-surface** — display only: it hides or reveals a surface that has already been extracted, so it takes effect at once and costs nothing. The same toggle sits in the 3D pane's own controls.
+- **Estimate bone surface on MR (experimental)** — off by default. Switching it on re-extracts the surfaces, because on MR the bone mesh is not built at all until it is asked for.
+
+  MR renders cortical bone as a *signal void*: it is dark, exactly like the air around the patient, so it cannot be found by brightness alone. The estimate instead looks for a thin dark layer sandwiched between bright scalp and bright brain, just under the skin. That reasoning holds for the skull cap and nowhere else, so:
+
+  - it is reasonable on near-isotropic head MR (1–1.5 mm slices), where the skull is a clean connected shell;
+  - it **degrades badly at 4–5 mm slice spacing**, which is much of routine clinical MR;
+  - the **face and skull base come out wrong** — sinuses, the thin bones around the orbit and the teeth all break the shell it is looking for, and the surface simply stops there;
+  - it is **never attempted outside the head**. The region comes from Body Part Examined, or from the series description when that tag is empty; a spine, knee or abdomen series is refused and the refusal is logged;
+  - on a fat-suppressed series the scalp is dark too, so half the test is dropped and the result is flagged as low confidence in the log.
+
+  It is a plausibility rendering, not a segmentation — judge it against the images, and read the `[3D]` lines in the log (**File → Settings → General → Open Logs Folder**) for the sequence it detected and how much of the volume survived each stage.
 
 ### MLC Pane
 
