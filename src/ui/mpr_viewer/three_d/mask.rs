@@ -42,9 +42,16 @@ fn edt(features: &[bool], dims: [usize; 3], spacing_mm: [f32; 3], feature_value:
 
 // ── Thresholding ─────────────────────────────────────────────────────────────
 
-/// Voxels at or above `threshold` — the foreground of an Otsu split.
+/// Voxels **strictly above** `threshold` — the foreground of an Otsu split.
+///
+/// Strict, and deliberately so: `otsu_threshold` returns the top of the
+/// background class, and `extract_iso_mesh` likewise places its surface at
+/// `value == threshold` with above counting as inside. A mask that included the
+/// threshold value itself would disagree with both, and on flat synthetic data
+/// — background exactly at the returned level — it would call the entire volume
+/// foreground.
 pub(super) fn binarize(data: &[f32], threshold: f32) -> Vec<bool> {
-    data.iter().map(|&v| v >= threshold).collect()
+    data.iter().map(|&v| v > threshold).collect()
 }
 
 // ── Connected components ─────────────────────────────────────────────────────
@@ -345,8 +352,8 @@ pub(super) fn sandwich_test(
                         p[2] - inward[2] * probe,
                     ],
                 );
-                let inner_ok = inner >= params.bright_threshold;
-                let outer_ok = !params.require_outer_bright || outer >= params.bright_threshold;
+                let inner_ok = inner > params.bright_threshold;
+                let outer_ok = !params.require_outer_bright || outer > params.bright_threshold;
                 out[v] = inner_ok && outer_ok;
             }
         }

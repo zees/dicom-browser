@@ -93,6 +93,9 @@ pub(super) fn render_three_d(
             viewer.iso_smoothing.blur_passes(),
             // Modality now lives on the volume itself — single source of truth.
             volume.modality.clone(),
+            volume.mr,
+            // Wired to Settings → 3D in plan-38 step 6; off until then.
+            false,
         ));
     }
 

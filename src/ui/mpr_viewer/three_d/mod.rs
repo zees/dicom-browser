@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// 3D surface view of the patient — skin and bone iso-surfaces from the CT
+// 3D surface view of the patient — skin and bone iso-surfaces from the image
 // volume plus any visible RT structure meshes. Rendered with wgpu via an
 // egui_wgpu paint callback so we get a real depth buffer (necessary for the
 // transparent-skin-over-opaque-bone composition).
@@ -15,15 +15,15 @@ use std::sync::mpsc;
 mod camera;
 mod gpu;
 mod iso;
-// Written ahead of its only consumer: every function here lands in `iso.rs`'s
-// `MrAnatomy` arm (plan-38 step 5), which does not exist yet.
-#[allow(dead_code)]
 mod mask;
+mod mesher;
+mod mr_surface;
 mod shaders;
 
 pub(super) use camera::build_view_proj;
 pub(super) use gpu::{MeshUpload, ThreeDPaintCallback, ensure_renderer};
-pub(super) use iso::{spawn_iso_build, structure_to_surface_with_offset};
+pub(super) use iso::spawn_iso_build;
+pub(super) use mesher::structure_to_surface_with_offset;
 
 /// Monotonic, process-wide source of generation IDs. Used so every
 /// `MprViewer` (and every successive build inside one) gets a value that's
