@@ -8,7 +8,7 @@ use crate::model::{
     LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtMlcDefinition, RtPlan, RtPlanBeam,
     SegmentMeterset,
 };
-use crate::ui::mlc_fluence;
+use crate::ui::{mlc_dynamics, mlc_fluence};
 
 pub(super) const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 235, 235);
 pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(205, 205, 205);
@@ -30,12 +30,16 @@ pub struct MlcView {
     /// false it is drawn upright (0°), ignoring the rotation.
     pub apply_collimator: bool,
     pub fluence: mlc_fluence::FluenceSettings,
+    /// The beam-dynamics graph's settings; its window is opened from the header.
+    pub dynamics: mlc_dynamics::DynamicsSettings,
     /// Share of the side column's flexible height given to the beam table; the
     /// leaf table takes the rest. Dragged by the splitter between the two.
     beam_split: f32,
     /// Recomputed lazily by `mlc_fluence::ensure`; `None` until the fluence layer
     /// is switched on, or when the beam has no usable MLC.
     fluence_cache: Option<mlc_fluence::FluenceCache>,
+    /// Per-segment dynamics of the selected beam; rebuilt when the beam changes.
+    dynamics_cache: Option<mlc_dynamics::DynamicsCache>,
     /// Whether the room's-eye linac badge is drawn over the aperture — the same
     /// setting that governs the MPR viewer's corner figures, taken from the
     /// config at construction and updated live by
@@ -71,9 +75,11 @@ impl Default for MlcView {
             zoom: 1.0,
             apply_collimator: true,
             fluence: mlc_fluence::FluenceSettings::default(),
+            dynamics: mlc_dynamics::DynamicsSettings::default(),
             beam_split: 0.35,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             fluence_cache: None,
+            dynamics_cache: None,
             meterset: None,
             pending_beam_number: None,
             layer_shown: Vec::new(),
@@ -88,6 +94,7 @@ impl MlcView {
         self.selected_beam = 0;
         self.selected_cp = 0;
         self.fluence_cache = None;
+        self.dynamics_cache = None;
         self.meterset = None;
         if let Some(number) = self.pending_beam_number.take() {
             self.select_beam_number(number);
@@ -169,6 +176,29 @@ impl MlcView {
             .map(|m| m.layers.iter().map(|l| l.label.clone()).collect())
             .unwrap_or_default();
         mlc_fluence::options_window(ui.ctx(), &mut self.fluence, &layer_labels);
+
+        // The dynamics graph runs off the meterset `draw_mlc_view` just cached,
+        // so the ladder that resolves it — and the warning it logs — stays a
+        // once-per-beam event. That cache is absent only when the centre pane
+        // bailed out early, and then there is nothing to plot either.
+        if self.dynamics.open
+            && let Some(beam) = self
+                .plan
+                .as_ref()
+                .and_then(|p| p.beams.get(self.selected_beam))
+            && let Some((i, ms)) = self.meterset.as_ref().filter(|(i, _)| *i == self.selected_beam)
+        {
+            mlc_dynamics::ensure(&mut self.dynamics_cache, *i, beam, ms);
+        }
+        if let Some(cp) = mlc_dynamics::window(
+            ui.ctx(),
+            &mut self.dynamics,
+            self.dynamics_cache.as_ref(),
+            &layer_labels,
+            self.selected_cp,
+        ) {
+            self.selected_cp = cp;
+        }
     }
 }
 
@@ -515,6 +545,7 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
         // plan is borrowed immutably for the rest of the header.
         let apply_coll = &mut state.apply_collimator;
         let fluence = &mut state.fluence;
+        let dynamics_open = &mut state.dynamics.open;
         let layer_shown = &mut state.layer_shown;
         let fluence_cache = state.fluence_cache.as_ref();
         let meterset = state.meterset.as_ref().map(|(_, m)| m);
@@ -626,6 +657,28 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
                     );
                     detail_sep(ui);
                     detail_pair(ui, "Fluence", &fluence_txt).on_hover_text(fluence_hover);
+                    detail_sep(ui);
+                    // The graph describes the segments *between* control points,
+                    // so a beam with only one has nothing to plot.
+                    let has_segments = cp_count > 1;
+                    let btn = ui
+                        .add_enabled(
+                            has_segments,
+                            egui::Button::new(RichText::new("Dynamics…").small()).small(),
+                        )
+                        .on_hover_text(
+                            "Meterset, MU/°, leaf speed and gantry speed across the \
+                             beam's control points",
+                        );
+                    if btn.clicked() {
+                        *dynamics_open = true;
+                    }
+                    if !has_segments {
+                        btn.on_disabled_hover_text(
+                            "This beam has a single control point, so there is no \
+                             segment to plot.",
+                        );
+                    }
                 });
                 // Row 3 — the fluence layer's own controls.
                 ui.horizontal(|ui| {

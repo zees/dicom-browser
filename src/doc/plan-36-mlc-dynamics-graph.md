@@ -350,7 +350,9 @@ the x tick labels, so three axis label strips are not spent on one shared axis:
 3. **Max leaf speed** — one step polyline per layer in `layer_color(l)`, so the
    graph, the canvas legend and the leaf table agree on what `X1` means.
    Breaks at undefined segments. Axis `mm/°`, or `mm/seg` for a static beam.
-   With the dose rate applied, a second axis label line reads `mm/s`.
+   mm/s appears in the hover readout but **not** as a second axis label: the
+   segment durations differ, so mm/s is not a fixed multiple of mm/° and one
+   axis cannot carry both scales.
 4. **Gantry speed** — one step polyline in a cool grey. Axis `°/seg` or `°/s`,
    the latter with its dashed nominal 6 °/s line.
 

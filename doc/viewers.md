@@ -94,3 +94,55 @@ value under the cursor. A warning line appears below the controls whenever the
 weighting had to fall back (no cumulative meterset weights in the plan), the unit
 is relative rather than MU, or the collimator angle varies across the integrated
 control points.
+
+### Beam dynamics
+
+**Dynamics…** on the control-point row opens a graph of what the beam does
+*between* its control points, plotted against the gantry angle they carry. Up to
+four panels share that one axis:
+
+- **Meterset per segment** — how much beam is delivered from one control point to
+  the next. This is the *difference* of the cumulative meterset weight, not the
+  cumulative value.
+- **Meterset per degree** — the same figure divided by the segment's rotation.
+  This is the quantity a VMAT plan actually fixes: on the machine both the dose
+  rate and the gantry speed are free, and what the plan pins down is their ratio.
+  Where MU/° peaks, the delivery must either raise the dose rate or slow the
+  gantry.
+- **Fastest leaf** — every leaf position compared with its position at the
+  previous control point, in mm per degree, reporting the leaf that moves
+  fastest. A stacked dual-layer MLC gets one curve per layer, in the same colours
+  the aperture legend uses.
+- **Gantry speed** — the rotation per segment, or degrees per second under an
+  assumed dose rate (see below).
+
+Every value belongs to the interval *between* two control points, so each is
+drawn as a step spanning that interval rather than as a line through the control
+points. Hovering reads out the segment under the cursor — angles, meterset, and
+the fastest leaf of each layer by number and bank; clicking selects that
+segment's control point, so the aperture canvas follows the graph. The white
+line marks the control point currently selected.
+
+The x axis is the gantry angle, *unwrapped* so that an arc crossing 0/360°
+stays continuous, with the tick labels showing the angle the plan writes. The
+beam always reads left to right in plan order, so a counter-clockwise arc has a
+descending axis. A beam whose gantry never moves has no angle axis: it is
+indexed by control point instead, and the leaf panel switches to mm per segment.
+
+**The dose rate is an assumption.** A plan carries no time, so nothing in it
+gives a speed in seconds. Set a maximum dose rate — 600 MU/min is conventional
+for a flattened beam, FFF beams run far higher — and the graph derives the
+segment's shortest possible duration from it, and from that the gantry speed in
+°/s, leaf speed in mm/s, and the beam's minimum on-time. Read those as *bounds*:
+they are the fastest an axis would have to move if the segment ran at full dose
+rate. Where that exceeds what a machine can do, the delivery must slow down —
+which is what the panel is for. The dashed 6 °/s line is a nominal
+one-rotation-per-minute limit, not a commissioned value for any machine. Plans
+without `BeamMeterset` carry no MU at all, so the per-second mode is unavailable
+for them.
+
+Warnings appear under the panels whenever a number means something narrower than
+its axis says: the meterset weighting had to fall back, the unit is relative
+rather than MU, segments hold the gantry still (every per-degree value is
+undefined there and the curves break), leaf positions could not be compared, or
+the gantry reverses so the plot retraces part of its axis.
