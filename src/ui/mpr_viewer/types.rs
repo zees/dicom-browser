@@ -408,6 +408,9 @@ pub struct PendingVolumeMeta {
     pub spacing_mm: Option<(f32, f32, f32)>,
     pub iop: Option<[f32; 6]>,
     pub modality: Option<String>,
+    /// MR sequence, region and fat suppression (plan-38); `None` for every
+    /// other modality.
+    pub mr: Option<crate::model::MrAcquisition>,
 }
 
 /// A point marker — either placed by the user via double-click or derived from

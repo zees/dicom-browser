@@ -38,6 +38,12 @@ pub struct ImageVolume {
     /// Callers that keep per-slice side data (SOP instance UIDs, say) must
     /// re-index it through this map, or it desynchronizes from the volume.
     pub slice_source: Option<Vec<SliceOrigin>>,
+    /// What kind of MR acquisition this is (plan-38) — `None` for every other
+    /// modality, and for an MR volume whose probe message had not arrived by
+    /// the time the build started. Travels with the volume for the same reason
+    /// [`Self::modality`] does: the 3-D surface extraction needs to know what
+    /// the intensities mean, and has no other way to ask.
+    pub mr: Option<super::mr_acquisition::MrAcquisition>,
 }
 
 /// What occupies one Z slice of an [`ImageVolume`] built from a slice stack.
@@ -203,6 +209,7 @@ impl ImageVolume {
                     .map(|s| s.map_or(SliceOrigin::Blank, SliceOrigin::Instance))
                     .collect()
             }),
+            mr: None,
         })
     }
 

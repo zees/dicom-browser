@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::config::{
     ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
 };
-use crate::model::{Cursor3D, ImageVolume, RawFrame};
+use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame};
 
 use super::{BaseImageSet, MprViewer};
 
@@ -13,7 +13,8 @@ type PrepareForBuildResult = (
     Option<(f32, f32, f32)>,
     Option<[f32; 6]>,
     Option<String>,
-    Vec<String>, // per-frame SOPInstanceUIDs, same index as frames
+    Vec<String>,           // per-frame SOPInstanceUIDs, same index as frames
+    Option<MrAcquisition>, // MR sequence/region probe, MR series only
 );
 
 impl MprViewer {
@@ -131,6 +132,7 @@ impl MprViewer {
             pending.iop,
             pending.modality,
             std::mem::take(&mut self.frame_sop_uids),
+            pending.mr,
         )
     }
 

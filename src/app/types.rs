@@ -194,6 +194,17 @@ pub(super) enum TaskResult {
         tab_idx:  usize,
         modality: String,
     },
+    /// What kind of MR acquisition the series is (plan-38), probed from the
+    /// first decoded instance. Only MR series send it.
+    ///
+    /// Separate from [`TaskResult::SeriesViewerModality`] rather than folded
+    /// into it: modality is seeded early from *series-level* metadata, which
+    /// carries no instance tags, so widening that message would force the
+    /// seeding site to invent empty acquisition parameters.
+    SeriesViewerMrAcquisition {
+        tab_idx: usize,
+        mr:      crate::model::MrAcquisition,
+    },
     /// A representative instance from the native (acquired) plane of the series.
     /// Used to populate the eye-button shortcut in the Axial viewport so the
     /// user can jump straight to the DICOM attributes of the current series.

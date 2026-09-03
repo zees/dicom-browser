@@ -378,6 +378,7 @@ pub(super) fn decode_reference_images(
     let mut iop_sent = false;
     let mut patient_position_sent = false;
     let mut modality_sent = false;
+    let mut mr_sent = false;
     let mut native_ref_sent = false;
     let mut iop_for_origin: Option<[f32; 6]> = None;
     let mut ref_image_positions: HashMap<String, [f32; 3]> = HashMap::new();
@@ -506,6 +507,10 @@ pub(super) fn decode_reference_images(
                 modality: m,
             });
             modality_sent = true;
+        }
+        if !mr_sent && let Some(mr) = decoded.mr {
+            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_idx, mr });
+            mr_sent = true;
         }
 
         if !native_ref_sent && !img_ref.sop_instance_uid.is_empty() {

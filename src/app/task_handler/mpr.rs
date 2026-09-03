@@ -129,6 +129,20 @@ impl DicomBrowserApp {
         }
     }
 
+    pub(super) fn on_series_viewer_mr_acquisition(
+        &mut self,
+        tab_idx: usize,
+        mr: crate::model::MrAcquisition,
+    ) {
+        // Staged like the modality above: the build thread attaches it to the
+        // finished ImageVolume, and the 3D pane reads it back from there.
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.pending.mr = Some(mr);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_series_viewer_native_ref(
         &mut self,
@@ -303,7 +317,7 @@ impl DicomBrowserApp {
             {
                 // Hand off the heavy build to a background thread so
                 // the UI stays responsive (the spinner keeps animating).
-                let (frames, order, spacing_mm, iop, modality, sop_uids) =
+                let (frames, order, spacing_mm, iop, modality, sop_uids, mr) =
                     viewer.prepare_for_build();
                 let tx = self.task_tx.clone();
                 let ctx = ui.ctx().clone();
@@ -396,6 +410,9 @@ impl DicomBrowserApp {
                         },
                     );
                     if let Some(mut volume) = volume {
+                        // Not a `build` parameter: it says nothing about the
+                        // lattice, it only travels with the finished volume.
+                        volume.mr = mr;
                         if fill_single_slice_gaps {
                             volume.fill_single_slice_gaps();
                         }

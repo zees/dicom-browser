@@ -129,6 +129,7 @@ fn send_dose_as_primary(tx: &mpsc::Sender<TaskResult>, tab_idx: usize, decoded: 
             iop: v.iop,
             modality: v.modality.clone(),
             slice_source: v.slice_source.clone(),
+            mr: v.mr,
         },
     });
 }
@@ -310,6 +311,7 @@ fn combine_doses(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
             iop: Some(grids[0].iop),
             modality: Some("RTDOSE".to_owned()),
             slice_source: None,
+            mr: None,
         };
         return Ok(DecodedDose {
             volume: Arc::new(volume),
@@ -501,6 +503,7 @@ fn resample_and_sum(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
         iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
         modality: Some("RTDOSE".to_owned()),
         slice_source: None,
+        mr: None,
     };
     Ok(DecodedDose {
         volume: Arc::new(volume),
@@ -700,6 +703,7 @@ fn decode_dose(
         // (HU thresholds make no sense for dose values).
         modality: Some("RTDOSE".to_owned()),
         slice_source: None,
+        mr: None,
     };
     Ok((
         DecodedDose {
@@ -730,6 +734,7 @@ mod tests {
                 iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
                 modality: Some("RTDOSE".to_owned()),
                 slice_source: None,
+                mr: None,
             }),
             iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             max_gy: fill,

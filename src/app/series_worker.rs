@@ -1,4 +1,4 @@
-use log::error;
+use log::{debug, error};
 use std::sync::mpsc::{self};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,9 +8,19 @@ use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::DicomBackend;
-use crate::model::{RawFrame, compute_auto_window};
+use crate::model::{MrAcquisition, RawFrame, compute_auto_window};
 
 use super::types::TaskResult;
+
+// MR acquisition parameters (plan-38). Read only for MR instances, where they
+// tell the 3-D surface extraction what "bright" and "dark" mean.
+const TAG_REPETITION_TIME: Tag = Tag(0x0018, 0x0080);
+const TAG_ECHO_TIME: Tag = Tag(0x0018, 0x0081);
+const TAG_INVERSION_TIME: Tag = Tag(0x0018, 0x0082);
+const TAG_SCANNING_SEQUENCE: Tag = Tag(0x0018, 0x0020);
+const TAG_SCAN_OPTIONS: Tag = Tag(0x0018, 0x0022);
+const TAG_BODY_PART_EXAMINED: Tag = Tag(0x0018, 0x0015);
+const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 
 pub(super) struct InstanceResult {
     pub instance_number: i32,
@@ -31,6 +41,9 @@ pub(super) struct InstanceResult {
     pub sop_uid: String,
     /// SOPClassUID (0008,0016).
     pub sop_class_uid: String,
+    /// What kind of MR acquisition this is (plan-38) — `None` for every other
+    /// modality, where the question does not arise.
+    pub mr: Option<MrAcquisition>,
 }
 
 /// Decode all frames from an in-memory DICOM object.
@@ -173,6 +186,8 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
         .unwrap_or_default();
 
+    let mr = (modality.as_deref() == Some("MR")).then(|| mr_acquisition(&obj));
+
     Ok(InstanceResult {
         instance_number,
         frames,
@@ -183,7 +198,40 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         modality,
         sop_uid,
         sop_class_uid,
+        mr,
     })
+}
+
+/// Probe one MR instance for what its sequence was (plan-38).
+///
+/// Every tag here is optional and frequently absent or vendor-flavoured, so
+/// nothing is required and nothing fails: a blank read simply reaches
+/// [`crate::model::mr_acquisition::classify`] as `None`/`""`, which answers
+/// `Unknown` — the value every consumer already has to handle.
+fn mr_acquisition(obj: &DefaultDicomObject) -> MrAcquisition {
+    let ms = |tag: Tag| {
+        obj.element_opt(tag)
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_float64().ok())
+    };
+    let text = |tag: Tag| {
+        obj.element_opt(tag)
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+            .unwrap_or_default()
+    };
+
+    crate::model::mr_acquisition::classify(
+        ms(TAG_REPETITION_TIME),
+        ms(TAG_ECHO_TIME),
+        ms(TAG_INVERSION_TIME),
+        &text(TAG_SCAN_OPTIONS),
+        &text(TAG_SCANNING_SEQUENCE),
+        &text(TAG_SERIES_DESCRIPTION),
+        &text(TAG_BODY_PART_EXAMINED),
+    )
 }
 
 /// Retrieve and decode all frames of a series using a single C-GET association,
@@ -263,6 +311,7 @@ pub(super) fn decode_series_frames(
     let mut iop_sent = false;
     let mut patient_position_sent = false;
     let mut modality_sent = false;
+    let mut mr_sent = false;
     let mut native_ref_sent = false;
     let mut retrieved = 0usize;
 
@@ -278,6 +327,7 @@ pub(super) fn decode_series_frames(
                 modality,
                 sop_uid,
                 sop_class_uid,
+                mr,
             }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
@@ -344,6 +394,13 @@ pub(super) fn decode_series_frames(
                             });
                         }
                         modality_sent = true;
+                    }
+                    if !mr_sent {
+                        if let Some(mr) = mr {
+                            debug!("MR acquisition: {}", mr.summary());
+                            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_idx, mr });
+                        }
+                        mr_sent = true;
                     }
                     let _ = tx.send(TaskResult::SeriesViewerFrame {
                         tab_idx,

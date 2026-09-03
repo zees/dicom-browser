@@ -658,6 +658,7 @@ mod tests {
             iop,
             modality: Some("CT".to_owned()),
             slice_source: None,
+            mr: None,
         }
     }
 
