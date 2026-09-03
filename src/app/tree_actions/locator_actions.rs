@@ -96,4 +96,48 @@ impl DicomBrowserApp {
             }
         }
     }
+
+    /// Open the instance's containing folder in the OS file manager with the
+    /// file selected.
+    ///
+    /// Resolved the same way as [`Self::create_file_locator`]: `get_instance`
+    /// on a filesystem backend is a point lookup in the cache DB plus an
+    /// existence check, so running it on the UI thread costs no more than the
+    /// path-copy command next to it in the menu. It is the existence check
+    /// that makes the error path matter — the index can name a file that has
+    /// since been moved or deleted, and revealing nothing silently would look
+    /// like the command did not work.
+    pub(super) fn reveal_instance_in_file_manager(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    ) {
+        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+
+        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+            return;
+        };
+
+        let path = match backend.get_instance(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                self.status = format!("Failed to get file path: {e}");
+                return;
+            }
+        };
+
+        match crate::reveal::reveal_in_file_manager(&path) {
+            Ok(()) => self.status = format!("Showing {}", path.display()),
+            Err(e) => self.status = e,
+        }
+    }
 }

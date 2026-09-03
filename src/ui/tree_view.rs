@@ -238,6 +238,17 @@ pub enum TreeAction {
         ri: usize,
         ii: usize,
     },
+    /// User chose "Show in Explorer" / "Reveal in Finder" / "Show in File
+    /// Manager" – open this instance's containing folder with the file
+    /// selected. Only emitted when the active backend is a filesystem backend;
+    /// on any other backend `get_instance` would materialise a temp file and
+    /// reveal *that*, which is not what the user asked to see.
+    RevealInFileManager {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
     /// User chose "Extract Data…" on a study node.
     ExtractDataStudy { pi: usize, si: usize },
     /// User chose "Extract Data…" on a series node.
@@ -946,6 +957,12 @@ pub fn instance_menu(
     }
     if has_ref_backend && ui.button("Create FileLocator").clicked() {
         actions.push(TreeAction::CreateFileLocator { pi, si, ri, ii });
+        ui.close();
+    }
+    // Same filesystem-only gate as "Create FileLocator": both answer "where is
+    // this file", one by copying the path and one by showing it.
+    if has_ref_backend && ui.button(crate::reveal::reveal_label()).clicked() {
+        actions.push(TreeAction::RevealInFileManager { pi, si, ri, ii });
         ui.close();
     }
     ui.separator();

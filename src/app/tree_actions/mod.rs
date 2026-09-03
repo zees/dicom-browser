@@ -1108,6 +1108,9 @@ impl DicomBrowserApp {
                 TreeAction::CreateFileLocator { pi, si, ri, ii } => {
                     self.create_file_locator(pi, si, ri, ii, ui.ctx());
                 }
+                TreeAction::RevealInFileManager { pi, si, ri, ii } => {
+                    self.reveal_instance_in_file_manager(pi, si, ri, ii);
+                }
                 TreeAction::ExtractDataStudy { pi, si } => {
                     let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
                     let label = format!("{} – {}", study.study_date, study.study_description);
