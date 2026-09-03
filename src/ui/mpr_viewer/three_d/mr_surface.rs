@@ -75,28 +75,45 @@ const BODY_FRACTION_IMPLAUSIBLE: f32 = 0.95;
 /// two-mode histogram — air against dark tissue. The lower boundary is the body
 /// boundary.
 ///
-/// Returns `(body, bright)`: the air/tissue split the mask is built from, and
-/// the tissue/bright split that tells dark anatomy from bright anatomy *inside*
-/// the patient. They answer different questions and the skull test needs the
-/// second one.
+/// Returns `(body, global)` — the split to use, and the whole-volume one it was
+/// derived from, which is only carried out for the log.
 fn body_threshold(data: &[f32]) -> (f32, f32) {
-    let bright = otsu_threshold(data);
-    let body = otsu_threshold_below(data, bright);
-    if body >= bright {
+    let global = otsu_threshold(data);
+    let body = otsu_threshold_below(data, global);
+    if body >= global {
         // Degenerate: fewer than two modes below the first split (a mask
         // volume, a synthetic phantom). Nothing to refine.
-        return (bright, bright);
+        return (global, global);
     }
     let fraction = data.iter().filter(|&&v| v > body).count() as f32 / data.len().max(1) as f32;
     if fraction > BODY_FRACTION_IMPLAUSIBLE {
         warn!(
             "[3D] MR: air/tissue split {body:.2} would call {:.1}% of the volume body — falling \
-             back to the single split at {bright:.2}",
+             back to the single split at {global:.2}",
             fraction * 100.0
         );
-        return (bright, bright);
+        return (global, global);
     }
-    (body, bright)
+    (body, global)
+}
+
+/// What counts as *bright* **inside the patient** — the split the skull test
+/// measures dark against.
+///
+/// Deliberately computed over the body voxels alone. A split taken over the
+/// whole volume answers a different question every time, because it depends on
+/// how much air the field of view happens to contain: on a head, where air
+/// dominates, it lands at the air/tissue boundary; on a spine, where it does
+/// not, it lands between tissue and fat. Neither is "brighter than the tissue
+/// around it", which is the only thing the sandwich test means by bright.
+fn in_body_threshold(data: &[f32], body: &[bool]) -> f32 {
+    let inside: Vec<f32> = data
+        .iter()
+        .zip(body.iter())
+        .filter(|&(_, &b)| b)
+        .map(|(&v, _)| v)
+        .collect();
+    otsu_threshold(&inside)
 }
 
 /// Body envelope — and optionally an experimental skull — from an MR volume.
@@ -117,9 +134,8 @@ pub(super) fn mr_anatomy_surfaces(
     let spacing = grid.spacing;
     info!("[3D] MR probe: {}", mr.summary());
 
-    // 1 — thresholds from the unblurred buffer. `thr` is the body outline;
-    // `thr_bright` separates dark from bright anatomy *inside* it.
-    let (thr, thr_bright) = body_threshold(data);
+    // 1 — the body threshold, from the unblurred buffer.
+    let (thr, thr_global) = body_threshold(data);
     let mask = mask::binarize(data, thr);
     let fg = mask.iter().filter(|&&m| m).count();
     let frac = fg as f32 / mask.len().max(1) as f32;
@@ -136,8 +152,8 @@ pub(super) fn mr_anatomy_surfaces(
     let comps = mask::components_above_fraction(&mask, dims, BODY_COMPONENT_FRACTION);
     let shown: Vec<usize> = comps.sizes.iter().copied().take(6).collect();
     info!(
-        "[3D] MR: thr_body={thr:.2} thr_bright={thr_bright:.2} foreground={fg} ({:.1}%) \
-         components={} kept={} sizes={shown:?}",
+        "[3D] MR: thr_body={thr:.2} (whole-volume split was {thr_global:.2}) foreground={fg} \
+         ({:.1}%) components={} kept={} sizes={shown:?}",
         frac * 100.0,
         comps.sizes.len(),
         comps.kept,
@@ -167,6 +183,10 @@ pub(super) fn mr_anatomy_surfaces(
     // The skull rides on the *unsmoothed* field: it measures depth in
     // millimetres, and a blurred distance field is no longer a distance.
     let bone = if skull {
+        // Bright and dark are only meaningful relative to the tissue around
+        // them, so this split is taken inside the body, not over the volume.
+        let thr_bright = in_body_threshold(data, &body);
+        info!("[3D] MR skull: in-body bright/dark split at {thr_bright:.2}");
         mr_skull_surface(data, grid, &body, &sdf, thr_bright, mr)
     } else {
         None
@@ -412,8 +432,11 @@ mod tests {
              reproduces the failure it exists for"
         );
 
-        let (thr_body, thr_bright) = body_threshold(&data);
-        assert_eq!(thr_bright, single, "the bright split is the plain Otsu one");
+        let (thr_body, thr_global) = body_threshold(&data);
+        assert_eq!(
+            thr_global, single,
+            "the whole-volume split is the plain Otsu one"
+        );
         // Somewhere in the gap between the two modes. The exact value lands on
         // a histogram bin edge at the top of the air class, so the mask below
         // is the assertion that matters.
