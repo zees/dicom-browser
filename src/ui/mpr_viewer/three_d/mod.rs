@@ -15,6 +15,10 @@ use std::sync::mpsc;
 mod camera;
 mod gpu;
 mod iso;
+// Written ahead of its only consumer: every function here lands in `iso.rs`'s
+// `MrAnatomy` arm (plan-38 step 5), which does not exist yet.
+#[allow(dead_code)]
+mod mask;
 mod shaders;
 
 pub(super) use camera::build_view_proj;
