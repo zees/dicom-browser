@@ -1,6 +1,25 @@
 # Plan 29 — Merge the BEV pane into the MLC pane (slice / DRR background)
 
-Status: **proposed** (2026-08-08). No code written yet.
+Status: **proposed** (2026-08-08; re-validated against the tree 2026-09-03). No
+code written yet.
+
+**Revised 2026-09-03.** Every anchor in §0 and §6 was re-checked against the tree
+and the design still stands: both panes are unchanged in shape, and §1's
+one-argument change is still one argument. Four things have moved under it, each
+marked *(2026-09-03)* where it lands.
+
+1. Missing slices are now real blank Z slots, and they break a path integral in a
+   way they never broke a single slice — §3.2 item 4.
+2. The DRR formula is CT-only, and this pane can be handed an MR — §3.2 item 5.
+3. The MLC pane sizes its texture to the whole window, which the BEV pane never
+   did; a projection at that size costs 60× what the BEV pane costs today —
+   §3.2.1.
+4. §6's claim that `draw_bev_overlay` is the only place drawing the effective
+   aperture is no longer true, and the outline it wanted to carry over has
+   already been built, tried and removed once — §6.
+
+Open question 2 is answerable: the model carries the SAD (§11). Line references
+have been re-pinned; the file otherwise stands as written.
 
 ## 0. What exists today
 
@@ -19,9 +38,17 @@ Two View panes draw the same beam from the same source, and neither is complete:
 | room badge / overlay line | yes | no |
 | maximize | yes (`pane_supports_maximize`) | no |
 
-Both read the same [`BevState`](src/ui/mpr_viewer/types.rs#L77) and the same beam /
+Both read the same [`BevState`](src/ui/mpr_viewer/types.rs#L88) and the same beam /
 control-point selection, and both render on a rayon worker into a texture via
 [viewer_bev.rs](src/ui/mpr_viewer/viewer_bev.rs).
+
+*(2026-09-03)* Neither is the app's quantitative beam view any more. Plans 19, 28
+and 36 have given the standalone [mlc_view.rs](src/ui/mlc_view.rs) a fluence map
+and per-segment dynamics graphs, which makes the division of labour clean and
+argues *for* this merge: the standalone view is where a physicist reads numbers
+off a beam, and the MPR pane's one job is the aperture against the anatomy. The
+merged pane need not carry every physics readout, because a view that does
+already exists.
 
 The end state of this plan: **one pane** — MLC — whose background is either the
 anatomy slice (as now) or the beam projection, with the contoured structures
@@ -120,12 +147,13 @@ mode, window, dose) -> egui::ColorImage` — same shape as
 `render_beam_plane_slice`, so `ensure_beam_plane_texture` dispatches on the mode
 and everything downstream is unchanged.
 
-The pixel loop is today's `render_bev_image` with three changes:
+The pixel loop is today's `render_bev_image` with five changes:
 
 1. plane axes `right_beam` / `up_beam` (§1);
 2. sampling step derived from the volume instead of a fixed 96 samples:
    `step_mm = min(dz, dy, dx).max(0.5)`, sample count clamped to `96..=512` so a
-   thin-slice CT cannot make one repaint take a second;
+   thin-slice CT cannot make one repaint take a second. The clamp is on the
+   *count*: past 512 the step stretches, the loop does not grow;
 3. the accumulator is per-mode:
    - `Mip` — `best = best.max(hu_normalised)`, i.e. today's behaviour.
    - `Drr` — water-equivalent path length. `mu = ((hu + 1000) / 1000).max(0.0)`
@@ -136,8 +164,65 @@ The pixel loop is today's `render_bev_image` with three changes:
 
      This is a first-order DRR: no beam hardening, no spectrum, no inverse-square
      falloff, and a parallel projection rather than a divergent one from the
-     source. It is a *registration-grade* picture, not a dosimetric one, and §7
-     says so on screen.
+     source — though see §11 open question 2, where the SAD turns out to be
+     available. It is a *registration-grade* picture, not a dosimetric one, and
+     §3.4 says so on screen.
+4. **Blank slices must not be integrated.** *(2026-09-03 — new since this plan was
+   written; commit `2cc5e71`.)* A series with missing instances now reconstructs
+   onto the lattice its present slices actually lie on and leaves the gaps blank
+   ([`ImageVolume::slice_source`](src/model/image_volume.rs#L40)); a blank slot is
+   filled by [`gap_fill_value`](src/model/image_volume.rs#L320) — −1000 for CT,
+   but **0.0, i.e. water, for every other modality**.
+
+   In slice mode a gap costs one slice out of a stack the user is scrolling
+   through, and it looks like what it is. A path integral crosses the gap on
+   *every ray that enters it*, so the same gap becomes a band across the image:
+   dark on CT, where the ray integrates through air that is really tissue, and
+   bright on anything else, where the fill reads as water. `Copied` slices are
+   wrong in the other direction — they double-count the neighbour whose place
+   they hold.
+
+   So the projection reads `vol.slice_source`, accumulates only from slots that
+   are `SliceOrigin::Instance`, and scales the result by the ratio of the ray's
+   in-volume path length to the length it actually sampled. A ray crossing a gap
+   is then scaled up to what the missing tissue would have contributed, rather
+   than darkened by its absence. Outside the volume is untouched by this — that is
+   genuinely air, and a partly-covered ray is still not penalised. The distinction
+   the code has to keep is that a gap is *unknown tissue*, not known vacuum.
+   `Mip` skips the same slots for the opposite reason: a −1000 never wins a max,
+   but a non-CT 0.0 fill would.
+5. **DRR is CT-only.** *(2026-09-03.)* `mu = (hu + 1000) / 1000` is an identity
+   about Hounsfield units, and `ImageVolume::modality` says whether it applies. An
+   RT plan can be authored on an MR (MR-only planning, MR-linac), and this pane is
+   then handed an MR volume on which the formula yields a plausible-looking and
+   meaningless picture — the worst failure mode a viewer has. Gate it: the **DRR**
+   button is disabled for a non-CT volume, with a tooltip saying why, and
+   `beam_background` falls back to `Slice` when a workspace restores `Drr` onto
+   one. `Slice` and `Mip` stay offered for every modality — both are windowed
+   intensities, which are defined whatever the values mean.
+
+### 3.2.1 Resolution *(2026-09-03)*
+
+The BEV pane clamps its texture to `avail.min().clamp(64.0, 420.0)`
+([bev_pane.rs:159](src/ui/mpr_viewer/info_pane/bev_pane.rs#L159)). The MLC pane
+does not — it renders at `max_side` px, the whole window when the pane is
+maximized
+([mlc_pane.rs:196-204](src/ui/mpr_viewer/info_pane/mlc_pane.rs#L196-L204)). That
+is free today, because a slice is one trilinear sample per pixel. A projection is
+not:
+
+| | pixels | samples/px | trilinear samples |
+|---|---|---|---|
+| BEV pane today (420 px cap, 96 samples) | 176 k | 96 | 17 M |
+| merged DRR, maximized (1400 px, 512 samples) | 1.96 M | 512 | 1 000 M |
+
+— per repaint, and it repaints on every control-point step, which is what
+scrolling a VMAT arc is. So the projection gets its own side cap (512 px) and is
+drawn upscaled into the same rect: it is a smooth image, and bilinear upscale is
+invisible on it where it would visibly blur the slice.
+`ensure_beam_plane_texture` therefore clamps the requested side *by mode*, and
+`beam_plane_size_px` records the clamped value, so switching mode re-renders at
+the right size instead of reusing the other mode's.
 
 ### 3.3 DRR windowing
 
@@ -171,6 +256,15 @@ gains the mode and, for DRR, what it is a projection of:
 CP 12/166 | G:34.0° C:45.0° T:0.0° | HFS | DRR (Σ attenuation, ±184 mm) | X1+X2 · 2 stacked MLC layers
 ```
 
+*(2026-09-03)* The DRR's unit is mm of water, and the count of blank slices
+appears when it is non-zero. The projection is the one view in which a gap
+changes a whole band of the image rather than one slice of a stack, so it has to
+be named where the picture is:
+
+```
+… | DRR (Σ attenuation, ±184 mm, 3 slices missing) | …
+```
+
 ## 4. Phase 2 — structures in the projection
 
 In slice mode a structure is a cross-section: `intersect_mesh_with_oblique_plane`
@@ -185,12 +279,23 @@ spanning the same `extent_mm` square, cast a ray along `beam_dir` and ask whethe
 it hits the mesh at all; then run marching squares over the resulting coverage
 bitmap to get closed polylines in beam (u, v) mm.
 
-The ray half already exists: [`point_in_mesh`](src/ui/mpr_viewer/structure_mesh/query.rs#L134)
+The ray half already exists: [`point_in_mesh`](src/ui/mpr_viewer/structure_mesh/query.rs#L138)
 is a BVH walk with `moller_trumbore` per triangle, counting crossings along +x.
 Generalise it to `mesh_ray_span(mesh, origin, dir) -> Option<(f32, f32)>`
 returning the first and last hit distances; `point_in_mesh` keeps its parity
 logic on top of the same traversal. The span is free and pays for itself twice —
 it is the coverage test *and* the depth information phase 3 wants.
+
+**Two things do not generalise, and both fail silently** *(2026-09-03)*.
+`point_in_mesh` early-returns `false` for a point outside the mesh AABB
+([query.rs:143-149](src/ui/mpr_viewer/structure_mesh/query.rs#L143-L149)), and a
+silhouette ray *starts* far outside the AABB by construction — on the isocenter
+plane at −`depth_half_mm`. Kept, that early-out reports every structure as missing
+the field, which on screen is indistinguishable from "meshes not built yet". And
+the traversal keeps only crossing *parity*, never the distances, while the span
+wants `min`/`max` over every `t > 0`. Both belong to the span function rather than
+to `point_in_mesh`, which keeps its early-out: factor out the BVH walk and let the
+two callers do their own accumulation.
 
 Alternatives considered and rejected:
 
@@ -268,7 +373,7 @@ walk costs one more interpolation per step. Two products, both useful:
 - **Projected dose wash** — `max` along the ray (the dose the beam line passes
   through at its worst), colour-mapped through the overlay's existing
   `dose_stops` / `display_range` / `colormap` and blended over the DRR grey.
-  Reuses [`composite_dose_wash_pixel`](src/ui/mpr_viewer/slice_extraction/dose.rs#L153)
+  Reuses [`composite_dose_wash_pixel`](src/ui/mpr_viewer/slice_extraction/dose.rs#L151)
   after splitting its "dose value → colour" tail out of its "patient mm → dose
   value" head, so slice mode and projection mode share the colour mapping and
   cannot drift.
@@ -278,6 +383,13 @@ walk costs one more interpolation per step. Two products, both useful:
 
 State: one more `BevState` field for the projection mode (`Max` / `Mean` / off),
 folded into the existing `beam_plane_dose_sig` so a dose change re-renders.
+
+**Fix `beam_plane_dose_sig` while you are in there** *(2026-09-03)*. As written
+([viewer_bev.rs:201](src/ui/mpr_viewer/viewer_bev.rs#L201)) it hashes the dose
+volume pointer, the alpha, the display range and `dose_stops.len()` — not the
+colormap, and not the stop *values*. Changing the colormap or editing a stop
+therefore leaves the beam-plane texture stale today, in slice mode, already. It is
+a two-line fix, and this plan is the first thing that would depend on it.
 
 **Say what it is.** A dose projection is not a delivered dose and not a DVH
 input; the overlay line must read `Dose: max along beam`, never a bare `Dose`.
@@ -307,25 +419,41 @@ Deletions:
   `ensure_active_info_pane` already falls back to the first visible View pane for
   a tab with no plan, so a non-RT tab is unaffected.
 
-**One thing must not be deleted with it.** `draw_bev_overlay` is the *only* place
-in the app that draws the **effective aperture** — the intersection of the MLC
-layers, via `mlc.strips()` / `mlc.opening()`. Per plan-28 §7.2 that requirement
-is already unmet in both MLC views; deleting this pane would make it unmet
-everywhere. So the merge **carries it over**: the opening rectangles become an
-optional overlay in the MLC pane, off by default, behind a checkbox next to the
-background selector:
+**The effective aperture — revised 2026-09-03.** This plan said `draw_bev_overlay`
+was the *only* place in the app drawing the **effective aperture**, and that
+deleting the pane would therefore make plan-28 §7.2's requirement unmet
+everywhere. Neither half survives a look at the tree.
+
+- The fluence layer draws the same intersection from the same `mlc.strips()` /
+  `mlc.opening()` pair ([mlc_fluence.rs](src/ui/mlc_fluence.rs)), including a
+  single-segment mode for the selected control point and a **Combined (as
+  delivered)** / per-layer selector
+  ([mlc_fluence.rs:574-594](src/ui/mlc_fluence.rs#L574-L594)). The intersection is
+  reachable in the UI without this pane.
+- The drawing itself has already been ruled on. Plan-28 §7.2 proposed the outline,
+  it was built, and it was taken back out:
+  [mlc_view.rs:1650](src/ui/mlc_view.rs#L1650) — *"No effective-aperture outline is
+  drawn here. It was tried and read as a second set of boxes over the leaves
+  rather than as the aperture."* The `MlcDraw::show_effective` that
+  [mlc_view.rs:63](src/ui/mlc_view.rs#L63) still documents no longer exists.
+
+So the carry-over drops from a requirement to an option, and it is **not** part of
+the first cut of phase 6: delete `draw_bev_overlay` with the pane. If the GUI pass
+on §9 item 10 finds the fluence map is not close enough — it is an intensity map
+in another view, not a crisp outline over *this* anatomy — add the overlay back
+afterwards as a default-off checkbox beside the background selector:
 
 ```
 Background   [ Slice ] [ DRR ] [ MIP ]
-             ☐ Effective aperture
+             ☐ Effective aperture      ← only if the GUI pass asks for it
 ```
 
-Same fill and stroke it uses today (`(180,140,0)` at α 32 / solid 1.0), drawn
-*rotated by the collimator angle* like everything else in this pane — the one
-change it needs, since it currently assumes BLD-aligned screen axes. Plan-28's
-finding stands (it read as a second set of boxes when always on); a default-off
-toggle is the resolution, and it keeps the physics — the aperture *is* the
-intersection — reachable in the UI.
+with the fill and stroke it uses today (`(180,140,0)` at α 32 / solid 1.0) and
+drawn *rotated by the collimator angle* like everything else in this pane — the one
+change it needs, since it currently assumes BLD-aligned screen axes. Restore
+`MlcDraw::show_effective` rather than duplicating the geometry a third time.
+Either way, [mlc_view.rs:63](src/ui/mlc_view.rs#L63)'s doc comment is stale and
+should be fixed by whichever phase gets there first.
 
 Workspace compatibility ([workspace/mod.rs](src/workspace/mod.rs#L268)):
 
@@ -342,9 +470,15 @@ Workspace compatibility ([workspace/mod.rs](src/workspace/mod.rs#L268)):
   side-array parallel to `structures`. Never filtered, never sorted; missing
   entries are `None`.
 - **MLC layer index `l` is identity.** Untouched — the leaf drawing keeps going
-  through `paint_mlc_aperture` with `uniform_layer_color: true`. The carried-over
-  effective-aperture overlay is the *intersection* of the layers (`strips` /
-  `opening`), never their union, and the checkbox label must say "effective".
+  through `paint_mlc_aperture` with `uniform_layer_color: true`. Should §6's
+  optional effective-aperture overlay come back, it is the *intersection* of the
+  layers (`strips` / `opening`), never their union, and the checkbox label must
+  say "effective".
+- **A volume's Z index is not a frame index.** *(2026-09-03.)* The projection is
+  the first thing in this app that integrates *along* the slice axis, and so the
+  first for which a blank slot is more than a cosmetic gap. §3.2 item 4 is the
+  rule: only `SliceOrigin::Instance` may contribute, and the accumulated value is
+  normalised by the path actually sampled.
 - **Two coordinate frames.** The projection samples in **patient mm** (like
   `render_beam_plane_slice`), while `beam_plane_boundary_segments` and the new
   silhouettes take **origin-relative** coordinates — which is why
@@ -374,6 +508,14 @@ New unit tests, in `bev/frame.rs`, `bev/render.rs` and `bev/silhouette.rs`:
 6. **`mesh_ray_span` agrees with `point_in_mesh`**: a point strictly inside the
    returned span is inside the mesh, one outside it is not, sampled over a mesh
    and a set of rays.
+7. **A blank slice does not band the DRR** *(2026-09-03)*. A water box with one Z
+   slot forced to `SliceOrigin::Blank` and filled with the CT gap value
+   accumulates the same thickness, within one step, as the same box with no gap.
+   The un-normalised version fails it by exactly one slice thickness, which is
+   what makes it worth writing.
+8. **`mesh_ray_span` finds a mesh from outside its AABB** *(2026-09-03)*: a ray
+   starting well outside the bounding box and aimed through the mesh returns a
+   span. This is §4.1's silent failure, and the only test that catches it.
 
 Existing `bev.rs` tests move unchanged into `bev/frame.rs` and must stay green —
 they pin the beam frame and patient positions, which this plan does not touch.
@@ -401,37 +543,62 @@ Open an RT plan bundle with structures, a CT and a dose, on a VMAT beam:
 8. Maximize the pane; both modes fill it without letterboxing.
 9. **MIP** mode looks like the retired BEV pane did (modulo the collimator
    rotation of item 4).
-10. Effective-aperture checkbox on a dual-layer plan: the shaded openings are the
-    *intersection* of the layers, and they sit inside the drawn leaf tips of both.
+10. Dual-layer plan, the effective aperture: open the same beam and control point
+    in the standalone MLC view's fluence map and judge whether it answers "what
+    actually gets through" well enough. If it does, §6's checkbox is not needed and
+    the retired overlay stays retired. If it does not, the checkbox comes back and
+    is checked here instead: the shaded openings are the *intersection* of the
+    layers, and they sit inside the drawn leaf tips of both.
 11. Save a workspace in each mode, reopen: same pane, same mode, same contrast.
     Then open a workspace saved *before* this change with the BEV pane active —
     it must open the MLC pane in DRR mode.
+12. A series with **missing instances** (the log carries "Slice stack is missing N
+    instance(s)"): the DRR shows no dark or bright band where the gap is, and the
+    overlay line names the count. Compare a lateral beam — gantry 90, whose rays
+    run along the gap — against an AP one, since only the first can show the band.
+13. An RT plan on a **non-CT** series: the **DRR** button is disabled and its
+    tooltip says why; **Slice** and **MIP** both work.
 
 ## 10. Sequencing
 
 | | scope | ships |
 |---|---|---|
 | 2 | `bev.rs` → `bev/` module split, pure move | with phase 1 |
-| 3 | background mode + DRR/MIP renderer + DRR windowing + selector | **first PR** |
+| 3 | background mode + DRR/MIP renderer + DRR windowing + selector + resolution clamp + blank-slice handling | **first PR** |
 | 4 | `mesh_ray_span`, silhouette worker + cache + drawing | second PR |
-| 6 | retire the BEV pane, carry over the effective aperture, workspace compat | third PR, after a GUI pass |
+| 6 | retire the BEV pane, workspace compat (effective aperture only if §9 item 10 asks for it) | third PR, after a GUI pass |
 | 5 | dose in the projection (wash, then isodose lines) | fourth PR |
 
 Phase 6 deliberately comes *after* the GUI pass on 3 and 4: as long as the BEV
 pane still exists, the merged pane can be compared against it side by side, which
 is how items 2, 4 and 9 of §9 get judged.
 
+**Documentation** *(2026-09-03 — the plan had none, and this repo keeps `doc/`
+current).* Phase 3 rewrites the MLC pane's section of
+[doc/mpr_viewer.md](doc/mpr_viewer.md) for the background modes and their units.
+Phase 6 deletes the **BEV Pane** section at
+[doc/mpr_viewer.md:233](doc/mpr_viewer.md#L233) and drops the name from the
+View-pane lists at [doc/mpr_viewer.md:25](doc/mpr_viewer.md#L25) and
+[doc/mpr_viewer.md:161](doc/mpr_viewer.md#L161),
+[doc/index.md:43](doc/index.md#L43) and [doc/viewers.md:3](doc/viewers.md#L3).
+
 ## 11. Open questions
 
 1. **Field-sized vs volume-sized DRR** (§1). Deferred to the first GUI pass; the
    fix, if wanted, is a "Field / Volume" extent toggle, not a lower zoom floor.
-2. **Divergent vs parallel projection.** A real DRR diverges from the source
-   (SAD ≈ 1000 mm), which magnifies anatomy off the isocenter plane by up to a
-   few percent and is what makes a DRR match a portal image. Parallel is what the
-   BEV pane does today and is simpler; the aperture drawing is already
-   at-isocenter, so a divergent background would be *more* correct against it,
-   not less. Worth doing in phase 3 if the plan carries an SAD; the ray setup is
-   the only change. Flagged, not decided.
+2. **Divergent vs parallel projection.** *(2026-09-03 — the blocker is gone.)* A
+   real DRR diverges from the source (SAD ≈ 1000 mm), which magnifies anatomy off
+   the isocenter plane by up to a few percent and is what makes a DRR match a
+   portal image. This was flagged as conditional on "if the plan carries an SAD".
+   It does: [`RtPlanBeam::source_axis_distance_mm`](src/model/rt_plan.rs#L124),
+   an `Option<f32>` read from (300A,00B4). So it is decidable inside phase 3
+   rather than deferred past it — ray origins move from
+   `plane_point − depth·beam_dir` to the source point, and each ray runs from the
+   source through its own pixel. Parallel stays the fallback for a beam that
+   carries no SAD, and stays the reference the §8 tests are written against, since
+   a divergent ray no longer integrates a constant thickness through a box. The
+   aperture drawing is already at-isocenter, so a divergent background is *more*
+   correct against it, not less.
 3. **Keep MIP at all?** It is three lines and it is what users of the BEV pane
    have been looking at, so keeping it makes phase 6 a non-event. Drop it later
    if nobody selects it.
