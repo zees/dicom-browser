@@ -134,6 +134,7 @@ impl MprViewer {
             contour_capture_mm: self.contour_capture_mm,
             iso_smoothing: self.iso_smoothing,
             show_bone_surface: self.show_bone_surface,
+            mr_bone_surface: self.mr_bone_surface,
             show_skin_surface: self.show_skin_surface,
             show_treatment_beams: self.show_treatment_beams,
             show_setup_beams: self.show_setup_beams,
@@ -190,6 +191,7 @@ impl MprViewer {
         self.contour_capture_mm = st.contour_capture_mm;
         self.iso_smoothing = st.iso_smoothing;
         self.show_bone_surface = st.show_bone_surface;
+        self.mr_bone_surface = st.mr_bone_surface;
         self.show_skin_surface = st.show_skin_surface;
         self.show_treatment_beams = st.show_treatment_beams;
         self.show_setup_beams = st.show_setup_beams;

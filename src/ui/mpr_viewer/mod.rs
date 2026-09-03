@@ -310,6 +310,12 @@ pub struct MprViewer {
     /// simply skipped during the paint callback while this is `false`).
     pub show_bone_surface: bool,
 
+    /// Whether the 3D pane attempts the experimental bone estimate on MR
+    /// volumes. Controlled via File→Settings. Unlike `show_bone_surface` this
+    /// is not a display flag: the mesh does not exist until it is on, so a
+    /// change forces a fresh iso-surface build.
+    pub mr_bone_surface: bool,
+
     /// Whether the skin (outer body) iso-surface is drawn in the 3D pane.
     /// Like `show_bone_surface`, the toggle takes effect immediately — the
     /// skin mesh stays cached on the GPU and is simply skipped during the
@@ -433,6 +439,7 @@ impl MprViewer {
             contour_capture_mm: crate::config::AppSettings::load_or_default().contour_capture_mm,
             iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
             show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
+            mr_bone_surface: crate::config::AppSettings::load_or_default().mr_bone_surface,
             show_skin_surface: true,
             show_treatment_beams: true,
             show_setup_beams: false,

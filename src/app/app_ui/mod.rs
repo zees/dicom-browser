@@ -209,6 +209,7 @@ impl eframe::App for DicomBrowserApp {
                 self.settings_dialog.applied_contour_capture();
             s.iso_smoothing = self.settings_dialog.applied_iso_smoothing();
             s.show_bone_surface = self.settings_dialog.applied_show_bone_surface();
+            s.mr_bone_surface = self.settings_dialog.applied_mr_bone_surface();
             s.disable_splash = self.settings_dialog.applied_disable_splash();
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
@@ -315,6 +316,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("3D bone surface display set to {}", s.show_bone_surface);
+            }
+            if self.settings_dialog.mr_bone_surface_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_mr_bone_surface(s.mr_bone_surface);
+                    }
+                }
+                log::info!("3D MR bone estimate set to {}", s.mr_bone_surface);
             }
         }
 

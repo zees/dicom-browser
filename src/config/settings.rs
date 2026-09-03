@@ -64,6 +64,16 @@ pub struct AppSettings {
     /// surface, so this toggle is a no-op for them.
     #[serde(default = "default_show_bone_surface")]
     pub show_bone_surface: bool,
+    /// Whether the 3D pane attempts an experimental bone surface on MR
+    /// volumes. Off by default, and deliberately: on MR the skull is a signal
+    /// void rather than a signal, so the estimate is a plausibility rendering
+    /// and not a segmentation — good on near-isotropic head MR, poor at 4-5 mm
+    /// slice spacing, wrong over the face and skull base, and never attempted
+    /// outside the head. Unlike `show_bone_surface`, which only hides a mesh
+    /// that already exists, this one forces a rebuild: the mesh is not
+    /// extracted at all until it is switched on.
+    #[serde(default)]
+    pub mr_bone_surface: bool,
     /// Skip the 3-second splash screen on startup.
     #[serde(default)]
     pub disable_splash: bool,
@@ -259,6 +269,7 @@ impl Default for AppSettings {
             contour_capture_mm: default_contour_capture_mm(),
             iso_smoothing: IsoSurfaceSmoothing::default(),
             show_bone_surface: default_show_bone_surface(),
+            mr_bone_surface: false,
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),

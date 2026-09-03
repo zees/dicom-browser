@@ -66,6 +66,18 @@ impl MprViewer {
         self.show_bone_surface = on;
     }
 
+    /// Toggle the experimental MR bone estimate. Unlike
+    /// [`set_show_bone_surface`](Self::set_show_bone_surface) this invalidates
+    /// the iso build: the skull mesh is not extracted at all while the setting
+    /// is off, so there is nothing cached to reveal.
+    pub fn set_mr_bone_surface(&mut self, on: bool) {
+        if self.mr_bone_surface == on {
+            return;
+        }
+        self.mr_bone_surface = on;
+        self.three_d_state.invalidate();
+    }
+
     /// Change the texture filter used for slice imagery and force a re-upload of
     /// every cached texture so the new filter takes effect on the next frame.
     pub fn set_image_interpolation(&mut self, mode: ImageInterpolation) {
