@@ -1,0 +1,104 @@
+//! Schema creation and connection setup for the RT bundle cache.
+//!
+//! Three tables, one per info type, so every column is typed rather than a
+//! union table of mostly-NULL columns. They share an identity/bookkeeping
+//! prefix:
+//!
+//! - `archive_key`, `sop_uid` — the primary key, see the module docs;
+//! - `study_uid`, `series_uid`, `sop_class_uid` — the retrieval address;
+//! - `state` (`ok` / `error`) and `fetch_error`;
+//! - `scan_gen`, `built_at`;
+//! - `last_used_at` — this scope was opened (LRU);
+//! - `last_seen_at` — a live query still listed this SOP UID (staleness).
+//!
+//! `Option<String>` maps to `''`, `Option<i32>` to NULL, and `extent_mm` to six
+//! REALs that are NULL as a group.
+
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::sqlite_cache::open_cache_db;
+
+pub(super) use crate::sqlite_cache::now_secs;
+
+/// The identity and bookkeeping columns every RT table carries.
+const COMMON_COLS: &str = "
+    archive_key   TEXT NOT NULL,
+    sop_uid       TEXT NOT NULL,
+    study_uid     TEXT NOT NULL DEFAULT '',
+    series_uid    TEXT NOT NULL DEFAULT '',
+    sop_class_uid TEXT NOT NULL DEFAULT '',
+    state         TEXT NOT NULL DEFAULT 'ok',
+    fetch_error   TEXT NOT NULL DEFAULT '',
+    scan_gen      INTEGER NOT NULL,
+    built_at      INTEGER NOT NULL,
+    last_used_at  INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL";
+
+/// Column list shared by every read, in the order [`super::read`] expects.
+pub(super) const COMMON_SELECT: &str =
+    "sop_uid, study_uid, series_uid, sop_class_uid, state, fetch_error";
+
+fn init_sql() -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS rt_plan (
+            {COMMON_COLS},
+            plan_label       TEXT NOT NULL DEFAULT '',
+            plan_name        TEXT NOT NULL DEFAULT '',
+            plan_date        TEXT NOT NULL DEFAULT '',
+            plan_time        TEXT NOT NULL DEFAULT '',
+            num_beams        INTEGER NOT NULL DEFAULT 0,
+            ref_rtstruct_uid TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (archive_key, sop_uid)
+        );
+        CREATE TABLE IF NOT EXISTS rt_struct (
+            {COMMON_COLS},
+            ss_label TEXT NOT NULL DEFAULT '',
+            ss_date  TEXT NOT NULL DEFAULT '',
+            ss_time  TEXT NOT NULL DEFAULT '',
+            num_rois INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (archive_key, sop_uid)
+        );
+        CREATE TABLE IF NOT EXISTS rt_dose (
+            {COMMON_COLS},
+            dose_comment           TEXT NOT NULL DEFAULT '',
+            dose_type              TEXT NOT NULL DEFAULT '',
+            dose_summation_type    TEXT NOT NULL DEFAULT '',
+            ref_plan_uid           TEXT NOT NULL DEFAULT '',
+            ref_rtstruct_uid       TEXT NOT NULL DEFAULT '',
+            ref_beam_number        INTEGER,
+            frame_of_reference_uid TEXT NOT NULL DEFAULT '',
+            ext_min_x REAL, ext_min_y REAL, ext_min_z REAL,
+            ext_max_x REAL, ext_max_y REAL, ext_max_z REAL,
+            PRIMARY KEY (archive_key, sop_uid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rt_plan_study   ON rt_plan(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_struct_study ON rt_struct(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_dose_study   ON rt_dose(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_plan_lru     ON rt_plan(last_used_at);
+        CREATE INDEX IF NOT EXISTS idx_rt_struct_lru   ON rt_struct(last_used_at);
+        CREATE INDEX IF NOT EXISTS idx_rt_dose_lru     ON rt_dose(last_used_at);"
+    )
+}
+
+/// Open (creating if needed) the RT bundle cache database.
+pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {
+    open_cache_db(db_path, &init_sql())
+}
+
+/// Every table in the cache, for the operations that sweep all three.
+pub(super) const TABLES: [&str; 3] = ["rt_plan", "rt_struct", "rt_dose"];
+
+/// A `?1, ?2, …` placeholder list for `n` bound values starting at `offset+1`.
+pub(super) fn placeholders(n: usize, offset: usize) -> String {
+    (0..n)
+        .map(|i| format!("?{}", i + offset + 1))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Log a cache failure without propagating it.
+pub(super) fn soft_fail(op: &str, e: impl std::fmt::Display) {
+    crate::sqlite_cache::soft_fail("rt_bundle_cache", op, e);
+}

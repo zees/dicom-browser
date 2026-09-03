@@ -887,10 +887,10 @@ impl BeamTrajectory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn beam(name: &str, cps: &[(f32, &str)]) -> RtPlanBeam {
+    pub(crate) fn beam(name: &str, cps: &[(f32, &str)]) -> RtPlanBeam {
         RtPlanBeam {
             number: 1,
             name: name.to_owned(),
@@ -926,7 +926,7 @@ mod tests {
 
     /// Attaches a cumulative meterset series (one value per control point) and
     /// the beam MU, so meterset resolution can be exercised without a fixture.
-    fn with_weights(mut b: RtPlanBeam, cum: &[f32], mu: Option<f32>) -> RtPlanBeam {
+    pub(crate) fn with_weights(mut b: RtPlanBeam, cum: &[f32], mu: Option<f32>) -> RtPlanBeam {
         for (cp, &w) in b.control_points.iter_mut().zip(cum) {
             cp.cumulative_meterset_weight = Some(w);
         }
@@ -936,7 +936,7 @@ mod tests {
     }
 
     /// A single-layer MLC of `pairs` leaves `width` mm wide, centred on zero.
-    fn one_layer(device: &str, pairs: usize, width: f32) -> RtMlcDefinition {
+    pub(crate) fn one_layer(device: &str, pairs: usize, width: f32) -> RtMlcDefinition {
         let half = pairs as f32 * width * 0.5;
         RtMlcDefinition {
             layers: vec![RtMlcLayer {
@@ -956,7 +956,7 @@ mod tests {
 
     /// Attaches one leaf-position vector per control point (bank A then bank B,
     /// as DICOM writes them) on a single-layer MLC.
-    fn with_leaves(mut b: RtPlanBeam, per_cp: &[&[f32]]) -> RtPlanBeam {
+    pub(crate) fn with_leaves(mut b: RtPlanBeam, per_cp: &[&[f32]]) -> RtPlanBeam {
         let pairs = per_cp.first().map_or(0, |p| p.len() / 2);
         b.mlc = Some(one_layer("MLCX", pairs.max(1), 5.0));
         for (cp, p) in b.control_points.iter_mut().zip(per_cp) {
@@ -1261,7 +1261,7 @@ mod tests {
 
     /// Two banks of `pairs` leaves `width` mm wide, the second offset along the
     /// boundary axis by `stagger` — the half-leaf offset of a stacked MLC.
-    fn stacked(pairs: usize, width: f32, stagger: f32) -> RtMlcDefinition {
+    pub(crate) fn stacked(pairs: usize, width: f32, stagger: f32) -> RtMlcDefinition {
         let mut def = one_layer("MLCX1", pairs, width);
         let mut second = one_layer("MLCX2", pairs, width);
         for b in &mut second.layers[0].leaf_boundaries_mm {

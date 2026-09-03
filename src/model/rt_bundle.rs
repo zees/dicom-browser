@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 /// Shared data types for the RT Bundle viewer.
 ///
 /// These are used by both `app::rt_bundle_worker` (assembly logic) and
@@ -205,6 +207,133 @@ impl RtBundle {
 }
 
 // ---------------------------------------------------------------------------
+// Bundle assembly
+// ---------------------------------------------------------------------------
+
+/// Group RT instance metadata into bundles.
+///
+/// **Pure and total** — no retrieval, no I/O, no hidden state. That is what
+/// makes the RT bundle cache (plan-37) safe: the cache stores the *ingredients*
+/// (`RtPlanInfo` / `RtStructInfo` / `RtDoseInfo`) and never the grouping, and
+/// every open re-derives the grouping from scratch over
+/// `cached ∪ newly-fetched`. A plan that appears for a structure set already
+/// known, a dose that acquires a plan, or a plan that disappears all come out
+/// right without any incremental patching of a previous bundle list.
+///
+/// The grouping rules, in order:
+///
+/// 1. Every plan opens a bundle, taking the structure set it references
+///    (when that structure set is known).
+/// 2. Every structure set **not** referenced by any plan opens a standalone
+///    bundle. A referenced-but-unresolvable structure set still counts as
+///    claimed, so a failed fetch cannot produce a duplicate bundle.
+/// 3. Every dose joins the bundle of its referenced plan; failing that, the
+///    bundle whose structure set it references; failing that, it opens a
+///    standalone bundle of its own.
+///
+/// `struct_uids` is every structure set in scope, in display order; the ones a
+/// plan claims are skipped by rule 2. It is a separate argument from `structs`
+/// because a structure set whose fetch failed has a UID but no info, and it
+/// must still be claimable.
+///
+/// Order is caller-controlled and preserved: plan bundles in `plans` order,
+/// then standalone structure sets in `struct_uids` order, then orphan doses in
+/// `doses` order. Callers must pass deterministic orders — a cached open and a
+/// cold open have to produce the same list.
+pub fn assemble_bundles(
+    plans: &[RtPlanInfo],
+    structs: &HashMap<String, RtStructInfo>,
+    doses: &[RtDoseInfo],
+    struct_uids: &[String],
+) -> Vec<RtBundle> {
+    let mut bundles: Vec<RtBundle> = Vec::with_capacity(plans.len() + struct_uids.len());
+
+    // 1. One bundle per plan, with its referenced structure set when known.
+    for plan in plans {
+        let structure_set = plan
+            .referenced_rtstruct_uid
+            .as_deref()
+            .and_then(|uid| structs.get(uid).cloned());
+        let label = RtBundle::compute_label(Some(plan), &[], structure_set.as_ref());
+        bundles.push(RtBundle {
+            label,
+            plan: Some(plan.clone()),
+            structure_set,
+            doses: vec![],
+        });
+    }
+
+    // 2. Structure sets no plan claims stand on their own. The claimed set is
+    //    built from the plans' references rather than from the bundles above,
+    //    so a structure set whose fetch failed is still claimed and cannot
+    //    reappear as a duplicate standalone bundle.
+    let claimed_by_plan: HashSet<&str> = plans
+        .iter()
+        .filter_map(|p| p.referenced_rtstruct_uid.as_deref())
+        .collect();
+    for ss_uid in struct_uids {
+        if claimed_by_plan.contains(ss_uid.as_str()) {
+            continue;
+        }
+        let info = structs.get(ss_uid).cloned();
+        let label = RtBundle::compute_label(None, &[], info.as_ref());
+        bundles.push(RtBundle {
+            label,
+            plan: None,
+            structure_set: info,
+            doses: vec![],
+        });
+    }
+
+    // 3. Doses join by plan UID, else by structure-set UID, else stand alone.
+    for dose in doses {
+        let by_plan = dose.referenced_plan_uid.as_deref().and_then(|plan_uid| {
+            bundles
+                .iter()
+                .position(|b| b.plan.as_ref().is_some_and(|p| p.sop_uid == plan_uid))
+        });
+        let target = by_plan.or_else(|| {
+            let ss_uid = dose.referenced_rtstruct_uid.as_deref()?;
+            bundles.iter().position(|b| {
+                b.structure_set
+                    .as_ref()
+                    .is_some_and(|s| s.sop_uid == ss_uid)
+            })
+        });
+
+        match target {
+            Some(i) => {
+                bundles[i].doses.push(dose.clone());
+                bundles[i].label = RtBundle::compute_label(
+                    bundles[i].plan.as_ref(),
+                    &bundles[i].doses,
+                    bundles[i].structure_set.as_ref(),
+                );
+            }
+            None => {
+                // Orphan dose. It may still name a structure set we know of —
+                // one that is claimed by a plan whose own bundle this dose does
+                // not belong to, or one this scope never resolved.
+                let ss_info = dose
+                    .referenced_rtstruct_uid
+                    .as_deref()
+                    .and_then(|uid| structs.get(uid).cloned());
+                let label =
+                    RtBundle::compute_label(None, std::slice::from_ref(dose), ss_info.as_ref());
+                bundles.push(RtBundle {
+                    label,
+                    plan: None,
+                    structure_set: ss_info,
+                    doses: vec![dose.clone()],
+                });
+            }
+        }
+    }
+
+    bundles
+}
+
+// ---------------------------------------------------------------------------
 // App-level state
 // ---------------------------------------------------------------------------
 
@@ -224,6 +353,36 @@ pub struct RtBundleState {
     pub scope_label: String,
     /// Index into `DicomBrowserApp::patients` for the patient that owns these bundles.
     pub pi: usize,
+    /// Study index the scope was opened on, or `None` for the whole patient.
+    /// Kept so Rescan can replay the exact same scope.
+    pub si: Option<usize>,
+    /// Bumped per run; results carrying an older generation are dropped. A
+    /// cached phase paints instantly, so a slow reply from a superseded run
+    /// must not be allowed to overwrite it (plan-37).
+    pub generation: u64,
+    /// These bundles came from the RT bundle cache and the live sweep has not
+    /// confirmed them yet — the panel says so instead of pretending they are
+    /// fresh.
+    pub from_cache: bool,
+    /// SOP UID → error for objects whose retrieval failed. They are cached as
+    /// failures and not retried until the user rescans.
+    pub failed_scans: Vec<(String, String)>,
+}
+
+impl RtBundleState {
+    /// A fresh state for a run that has not produced anything yet.
+    pub fn starting(pi: usize, si: Option<usize>, scope_label: String, generation: u64) -> Self {
+        Self {
+            bundles: Vec::new(),
+            phase: RtBundlePhase::Phase1InProgress,
+            scope_label,
+            pi,
+            si,
+            generation,
+            from_cache: false,
+            failed_scans: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,5 +494,237 @@ mod tests {
         let b = dose("BEAM", "1.2.3", Some(([0.0, 0.0, 0.0], [50.0, 50.0, 50.0])));
         let c = dose("BEAM", "1.2.3", Some(([0.0, 0.0, 0.0], [50.0, 50.0, 50.0])));
         assert_eq!(classify_plan_doses(&[a, b, c]), PlanDoseTopology::Single);
+    }
+
+    // -----------------------------------------------------------------------
+    // assemble_bundles — the scenarios the RT bundle cache must survive
+    // -----------------------------------------------------------------------
+
+    fn plan(sop: &str, label: &str, ref_ss: Option<&str>) -> RtPlanInfo {
+        RtPlanInfo {
+            sop_uid: sop.to_owned(),
+            study_uid: "ST".to_owned(),
+            series_uid: format!("SE.{sop}"),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.5".to_owned(),
+            plan_label: label.to_owned(),
+            plan_name: String::new(),
+            num_beams: 2,
+            referenced_rtstruct_uid: ref_ss.map(str::to_owned),
+            plan_date: String::new(),
+            plan_time: String::new(),
+        }
+    }
+
+    fn ss(sop: &str, label: &str) -> RtStructInfo {
+        RtStructInfo {
+            sop_uid: sop.to_owned(),
+            study_uid: "ST".to_owned(),
+            series_uid: format!("SE.{sop}"),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.3".to_owned(),
+            ss_label: label.to_owned(),
+            num_rois: 7,
+            ss_date: String::new(),
+            ss_time: String::new(),
+        }
+    }
+
+    fn linked_dose(sop: &str, ref_plan: Option<&str>, ref_ss: Option<&str>) -> RtDoseInfo {
+        let mut d = dose("PLAN", "1.2.3", Some(([0.0, 0.0, 0.0], [50.0, 50.0, 50.0])));
+        d.sop_uid = sop.to_owned();
+        d.referenced_plan_uid = ref_plan.map(str::to_owned);
+        d.referenced_rtstruct_uid = ref_ss.map(str::to_owned);
+        d
+    }
+
+    fn struct_map(items: &[RtStructInfo]) -> HashMap<String, RtStructInfo> {
+        items
+            .iter()
+            .map(|s| (s.sop_uid.clone(), s.clone()))
+            .collect()
+    }
+
+    /// A new plan referencing a structure set that was already known claims it —
+    /// no duplicate standalone structure-set bundle appears alongside.
+    #[test]
+    fn plan_claims_known_structure_set() {
+        let structs = struct_map(&[ss("SS1", "Organs")]);
+        let bundles = assemble_bundles(
+            &[plan("P1", "Plan A", Some("SS1"))],
+            &structs,
+            &[],
+            &["SS1".to_owned()],
+        );
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].label, "Plan A");
+        assert_eq!(bundles[0].structure_set.as_ref().unwrap().sop_uid, "SS1");
+    }
+
+    /// A structure set no plan references stands on its own.
+    #[test]
+    fn unreferenced_structure_set_is_standalone() {
+        let structs = struct_map(&[ss("SS1", "Organs"), ss("SS2", "Spare")]);
+        let bundles = assemble_bundles(
+            &[plan("P1", "Plan A", Some("SS1"))],
+            &structs,
+            &[],
+            &["SS1".to_owned(), "SS2".to_owned()],
+        );
+        assert_eq!(bundles.len(), 2);
+        assert_eq!(bundles[1].label, "Spare");
+        assert!(bundles[1].plan.is_none());
+    }
+
+    /// A structure set a plan references but whose fetch failed is still
+    /// claimed: a missing info must not resurrect it as a second bundle.
+    #[test]
+    fn claimed_but_unfetched_structure_set_makes_no_duplicate() {
+        let bundles = assemble_bundles(
+            &[plan("P1", "Plan A", Some("SS1"))],
+            &HashMap::new(),
+            &[],
+            &["SS1".to_owned()],
+        );
+        assert_eq!(bundles.len(), 1);
+        assert!(bundles[0].structure_set.is_none());
+    }
+
+    /// The brief's case: a bundle held only RTSTRUCT + RTDOSE, then a plan
+    /// shows up. Re-assembly yields ONE bundle, not a plan bundle beside an
+    /// orphaned struct/dose bundle.
+    #[test]
+    fn plan_appearing_later_absorbs_struct_and_dose() {
+        let structs = struct_map(&[ss("SS1", "Organs")]);
+        let uids = ["SS1".to_owned()];
+
+        // Before: no plan — struct bundle with the dose attached by SS UID.
+        let before = assemble_bundles(
+            &[],
+            &structs,
+            &[linked_dose("D1", None, Some("SS1"))],
+            &uids,
+        );
+        assert_eq!(before.len(), 1);
+        assert!(before[0].plan.is_none());
+        assert_eq!(before[0].doses.len(), 1);
+
+        // After: the plan arrives. Same dose, same struct, still one bundle.
+        let after = assemble_bundles(
+            &[plan("P1", "Plan A", Some("SS1"))],
+            &structs,
+            &[linked_dose("D1", None, Some("SS1"))],
+            &uids,
+        );
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].plan.as_ref().unwrap().sop_uid, "P1");
+        assert_eq!(after[0].structure_set.as_ref().unwrap().sop_uid, "SS1");
+        assert_eq!(after[0].doses.len(), 1);
+    }
+
+    /// A new dose for an existing plan joins that plan's bundle by plan UID.
+    #[test]
+    fn new_dose_joins_existing_plan() {
+        let structs = struct_map(&[ss("SS1", "Organs")]);
+        let bundles = assemble_bundles(
+            &[plan("P1", "Plan A", Some("SS1")), plan("P2", "Plan B", None)],
+            &structs,
+            &[
+                linked_dose("D1", Some("P1"), None),
+                linked_dose("D2", Some("P1"), None),
+                linked_dose("D3", Some("P2"), None),
+            ],
+            &["SS1".to_owned()],
+        );
+        assert_eq!(bundles.len(), 2);
+        assert_eq!(bundles[0].doses.len(), 2);
+        assert_eq!(bundles[1].doses.len(), 1);
+    }
+
+    /// A plan deleted from the archive: its structure set becomes standalone
+    /// and its dose re-homes onto it. This is the case an incremental patch of
+    /// a previous bundle list would get wrong.
+    #[test]
+    fn removed_plan_rehomes_struct_and_dose() {
+        let structs = struct_map(&[ss("SS1", "Organs")]);
+        let doses = [linked_dose("D1", Some("P1"), Some("SS1"))];
+        let uids = ["SS1".to_owned()];
+
+        let with_plan = assemble_bundles(
+            &[plan("P1", "Plan A", Some("SS1"))],
+            &structs,
+            &doses,
+            &uids,
+        );
+        assert_eq!(with_plan.len(), 1);
+        assert_eq!(with_plan[0].doses.len(), 1);
+
+        // The plan is gone from the live set; only the ingredients change.
+        let without_plan = assemble_bundles(&[], &structs, &doses, &uids);
+        assert_eq!(without_plan.len(), 1);
+        assert!(without_plan[0].plan.is_none());
+        assert_eq!(
+            without_plan[0].structure_set.as_ref().unwrap().sop_uid,
+            "SS1"
+        );
+        assert_eq!(without_plan[0].doses.len(), 1, "dose re-homes by RTSTRUCT UID");
+    }
+
+    /// A dose referencing neither a known plan nor a known structure set opens
+    /// a bundle of its own.
+    #[test]
+    fn orphan_dose_opens_its_own_bundle() {
+        let mut d = linked_dose("D1", Some("P_MISSING"), None);
+        d.dose_comment = "Legacy dose".to_owned();
+        let bundles = assemble_bundles(&[], &HashMap::new(), &[d], &[]);
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].label, "Legacy dose");
+        assert!(bundles[0].plan.is_none() && bundles[0].structure_set.is_none());
+    }
+
+    /// Two plans sharing one structure set produce two bundles, both carrying
+    /// the same structure set info.
+    #[test]
+    fn two_plans_share_one_structure_set() {
+        let structs = struct_map(&[ss("SS1", "Organs")]);
+        let bundles = assemble_bundles(
+            &[
+                plan("P1", "Plan A", Some("SS1")),
+                plan("P2", "Plan B", Some("SS1")),
+            ],
+            &structs,
+            &[],
+            &["SS1".to_owned()],
+        );
+        assert_eq!(bundles.len(), 2);
+        assert_eq!(bundles[0].structure_set.as_ref().unwrap().sop_uid, "SS1");
+        assert_eq!(bundles[1].structure_set.as_ref().unwrap().sop_uid, "SS1");
+    }
+
+    /// Same ingredients in, same list out — a cached open and a cold open must
+    /// not disagree on order or labels.
+    #[test]
+    fn assembly_is_deterministic() {
+        let structs = struct_map(&[ss("SS1", "Organs"), ss("SS2", "Spare")]);
+        let plans = [plan("P1", "Plan A", Some("SS1")), plan("P2", "Plan B", None)];
+        let doses = [
+            linked_dose("D1", Some("P1"), None),
+            linked_dose("D2", None, Some("SS2")),
+        ];
+        let uids = ["SS1".to_owned(), "SS2".to_owned()];
+
+        let a = assemble_bundles(&plans, &structs, &doses, &uids);
+        let b = assemble_bundles(&plans, &structs, &doses, &uids);
+        let key = |v: &[RtBundle]| {
+            v.iter()
+                .map(|x| {
+                    (
+                        x.label.clone(),
+                        x.plan.as_ref().map(|p| p.sop_uid.clone()),
+                        x.structure_set.as_ref().map(|s| s.sop_uid.clone()),
+                        x.doses.iter().map(|d| d.sop_uid.clone()).collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(&a), key(&b));
     }
 }

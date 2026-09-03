@@ -165,6 +165,13 @@ impl AddressBar {
         confirmed
     }
 
+    /// Connections that stopped existing at their old address since this was
+    /// last called — deleted, or edited to a different address. The app evicts
+    /// their cached data.
+    pub fn take_dropped_connections(&mut self) -> Vec<Connection> {
+        std::mem::take(&mut self.settings_dialog.dropped)
+    }
+
     fn current_jwt_state(&self) -> bool {
         self.history
             .iter()

@@ -164,6 +164,8 @@ impl eframe::App for DicomBrowserApp {
                         }
                         if self.address_bar.settings_changed {
                             self.persist_address_history();
+                            let dropped = self.address_bar.take_dropped_connections();
+                            self.forget_cached_archives(dropped);
                         }
                     });
                     ui.add_space(4.0);

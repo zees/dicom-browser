@@ -12,6 +12,7 @@ pub mod extract_data_tab;
 pub mod fhir_notifications_view;
 pub mod fhir_resource_view;
 pub mod fhir_subscriptions_dialog;
+pub mod mlc_dynamics;
 pub mod mlc_fluence;
 pub mod mlc_view;
 pub mod mpr_viewer;

@@ -7,6 +7,7 @@ use crate::config::{
     Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod,
     RetrieveMode, StoreLayout, WatchMode,
 };
+use crate::sqlite_cache::archive_key;
 
 // ---------------------------------------------------------------------------
 // Echo state
@@ -368,6 +369,10 @@ pub struct ConnectionSettingsDialog {
     capabilities_tx: mpsc::Sender<(usize, CapabilitiesState)>,
     capabilities_rx: mpsc::Receiver<(usize, CapabilitiesState)>,
     capabilities_dialog_idx: Option<usize>,
+    /// Connections that have stopped existing at their old address — deleted,
+    /// or edited to point somewhere else. The app drains this to evict their
+    /// cached data; the dialog itself knows nothing about caches.
+    pub dropped: Vec<Connection>,
 }
 
 impl Default for ConnectionSettingsDialog {
@@ -389,6 +394,7 @@ impl Default for ConnectionSettingsDialog {
             capabilities_tx,
             capabilities_rx,
             capabilities_dialog_idx: None,
+            dropped: Vec::new(),
         }
     }
 }
@@ -584,7 +590,8 @@ impl ConnectionSettingsDialog {
             self.spawn_echo(i, conn);
         }
         if let Some(i) = to_delete {
-            entries.remove(i);
+            let removed = entries.remove(i);
+            self.dropped.push(removed);
             self.echo_states.remove(&i);
             self.capabilities_states.remove(&i);
             if self.edit_idx == Some(i) {
@@ -949,7 +956,14 @@ impl ConnectionSettingsDialog {
                 {
                     let conn = self.buffer.to_connection();
                     match self.edit_idx {
-                        Some(i) => entries[i] = conn,
+                        Some(i) => {
+                            // Re-pointing a connection at a different address
+                            // orphans everything cached under the old one.
+                            let previous = std::mem::replace(&mut entries[i], conn);
+                            if archive_key(&previous) != archive_key(&entries[i]) {
+                                self.dropped.push(previous);
+                            }
+                        }
                         None => entries.push(conn),
                     }
                     self.show_form = false;

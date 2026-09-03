@@ -3,6 +3,7 @@ mod delete_actions;
 mod fhir_actions;
 mod locator_actions;
 mod remote_open;
+mod rt_bundles;
 mod scope_open;
 mod series_overview;
 mod viewer_open;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use crate::backend::LoadState;
 use crate::backend::references::RefsLoadState;
-use crate::model::{RtBundlePhase, RtBundleState, RtDoseInfo};
+use crate::model::RtDoseInfo;
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer};
 use crate::ui::structure_view::StructureViewContent;
@@ -1014,66 +1015,12 @@ impl DicomBrowserApp {
                 TreeAction::ViewSeriesOverview { pi, si } => {
                     self.start_series_overview(pi, si, ui.ctx());
                 }
-                TreeAction::ViewRtData { pi, si } => {
-                    let Some(backend) = self.browser_tabs[self.active_browser]
-                        .backend
-                        .as_ref()
-                        .map(Arc::clone)
-                    else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-
-                    // Collect study UIDs for the requested scope.
-                    let study_uids: Vec<String> = if let Some(si) = si {
-                        vec![patient.studies[si].study_instance_uid.clone()]
-                    } else {
-                        patient
-                            .studies
-                            .iter()
-                            .map(|s| s.study_instance_uid.clone())
-                            .collect()
-                    };
-
-                    if study_uids.is_empty() {
-                        self.status =
-                            "No studies loaded — expand the patient node first.".to_owned();
-                        continue;
-                    }
-
-                    let scope_label = if let Some(si) = si {
-                        let study = &patient.studies[si];
-                        if study.study_description.is_empty() {
-                            format!("Study: {}", study.study_instance_uid)
-                        } else {
-                            format!("Study: {}", study.study_description)
-                        }
-                    } else {
-                        format!("Patient: {}", patient.patient_name)
-                    };
-
-                    let browser_id = self.browser_tabs[self.active_browser].id;
-                    let tab = &mut self.browser_tabs[self.active_browser];
-                    tab.rt_bundle_state = Some(RtBundleState {
-                        bundles: vec![],
-                        phase: RtBundlePhase::Phase1InProgress,
-                        scope_label,
-                        pi,
-                    });
-                    // The RT Bundles tab appears as soon as the state exists;
-                    // select it so the query is visible while it runs.
-                    tab.structure_view_content = StructureViewContent::RtBundles;
-                    self.show_structure_view = true;
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        super::rt_bundle_worker::run_rt_bundle_worker(
-                            backend, browser_id, study_uids, tx, ctx,
-                        );
-                    });
-                    self.status = "Querying RT data…".to_owned();
+                TreeAction::ViewRtData {
+                    pi,
+                    si,
+                    ignore_cache,
+                } => {
+                    self.start_rt_bundles(pi, si, ignore_cache, ui.ctx());
                 }
                 TreeAction::NavigateToSop {
                     sop_uid,
@@ -1160,6 +1107,9 @@ impl DicomBrowserApp {
                 }
                 TreeAction::CreateFileLocator { pi, si, ri, ii } => {
                     self.create_file_locator(pi, si, ri, ii, ui.ctx());
+                }
+                TreeAction::RevealInFileManager { pi, si, ri, ii } => {
+                    self.reveal_instance_in_file_manager(pi, si, ri, ii);
                 }
                 TreeAction::ExtractDataStudy { pi, si } => {
                     let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];

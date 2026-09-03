@@ -20,6 +20,21 @@ use crate::ui::{
     sr_viewer::SrViewer,
 };
 
+/// One RT bundle discovery update, carried by all three RT bundle phases.
+///
+/// `generation` is bumped per "View RT Data" run and dropped by the UI when it
+/// does not match the tab's current run: with a cached phase painting
+/// instantly, a slow Phase 2 from a superseded run could otherwise overwrite
+/// the fresh one.
+#[derive(Debug, Clone)]
+pub struct RtBundleUpdate {
+    pub generation: u64,
+    pub bundles: Vec<RtBundle>,
+    /// SOP UID → error for objects whose retrieval failed. Cached as failures
+    /// and not retried until the user rescans, so the panel says so.
+    pub failed: Vec<(String, String)>,
+}
+
 /// Everything the in-place tree update needs, gathered on a worker thread so
 /// the UI thread never queries (plan-35 4.3).
 ///
@@ -317,20 +332,29 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         message: String,
     },
+    /// Phase 0: bundles rebuilt from the RT bundle cache, sent before any query
+    /// runs so the panel is never blank on a scope that has been seen before
+    /// (plan-37). Superseded by Phase 1/2 the moment the live sweep lands.
+    RtBundlesCached {
+        browser_id: u64,
+        update: RtBundleUpdate,
+    },
     /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
     /// Phase 2 (RT Dose) continues in the same background thread.
     RtBundlesPhase1 {
         browser_id: u64,
-        bundles: Vec<RtBundle>,
+        update: RtBundleUpdate,
     },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
         browser_id: u64,
-        bundles: Vec<RtBundle>,
+        update: RtBundleUpdate,
     },
     /// RT bundle query failed unrecoverably (e.g. all series queries failed).
+    /// Any bundles already painted from the cache stay on screen.
     RtBundlesError {
         browser_id: u64,
+        generation: u64,
         message: String,
     },
     /// Series Overview rows. `replace` marks the one-shot batch rebuilt from

@@ -38,7 +38,32 @@ const GRAY: Color32 = Color32::from_gray(140);
 /// tab strip's job (select another tab, or close this one to discard `state`).
 pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut Vec<TreeAction>) {
     // ── Header ──────────────────────────────────────────────────────────────
-    ui.heading("RT Bundles");
+    ui.horizontal(|ui| {
+        ui.heading("RT Bundles");
+        // Rescan re-reads every object in the scope, ignoring the cached
+        // metadata. It is the escape hatch for an object edited in place under
+        // an unchanged SOP Instance UID, and for retrying a failed read.
+        if let Some(state) = state {
+            let busy = matches!(
+                state.phase,
+                RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("↻").small())
+                    .on_hover_text("Rescan: re-read every RT object in this scope")
+                    .on_disabled_hover_text("A scan is already running")
+                    .clicked()
+                {
+                    actions.push(TreeAction::ViewRtData {
+                        pi: state.pi,
+                        si: state.si,
+                        ignore_cache: true,
+                    });
+                }
+            });
+        }
+    });
     // Scope (e.g. patient name) on its own line below the heading, left-aligned.
     if let Some(state) = state {
         ui.label(RichText::new(&state.scope_label).small().color(ACCENT));
@@ -54,10 +79,23 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
     };
 
     // ── Loading / error states ───────────────────────────────────────────────
+    //
+    // A failed sweep does not clear what is already on screen: bundles rebuilt
+    // from the cache plus a banner beat an empty panel when the archive is
+    // unreachable.
     match &state.phase {
         RtBundlePhase::Error(msg) => {
             ui.label(RichText::new(format!("⚠ {msg}")).color(Color32::from_rgb(200, 60, 60)));
-            return;
+            if state.bundles.is_empty() {
+                return;
+            }
+            ui.label(
+                RichText::new("Showing the last known RT data for this scope.")
+                    .small()
+                    .italics()
+                    .color(GRAY),
+            );
+            ui.add_space(2.0);
         }
         RtBundlePhase::Phase1InProgress if state.bundles.is_empty() => {
             ui.horizontal(|ui| {
@@ -71,7 +109,43 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
             ui.ctx().request_repaint();
             return;
         }
+        // Cached bundles are on screen while the live sweep runs. Say so
+        // rather than letting them pass for confirmed.
+        _ if state.from_cache => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(
+                    RichText::new("Cached — checking the archive for new RT data…")
+                        .small()
+                        .color(GRAY),
+                );
+            });
+            ui.ctx().request_repaint();
+            ui.add_space(2.0);
+        }
         _ => {}
+    }
+
+    // Objects whose retrieval failed are remembered as failures and not retried
+    // on the next open, so the panel has to say they are missing.
+    if !state.failed_scans.is_empty() {
+        let detail = state
+            .failed_scans
+            .iter()
+            .map(|(sop, msg)| format!("{sop}: {msg}"))
+            .collect::<Vec<_>>()
+            .join("
+");
+        ui.label(
+            RichText::new(format!(
+                "⚠ {} RT object(s) could not be read — press ↻ to retry",
+                state.failed_scans.len()
+            ))
+            .small()
+            .color(Color32::from_rgb(190, 130, 40)),
+        )
+        .on_hover_text(detail);
+        ui.add_space(2.0);
     }
 
     // ── Bundle list ──────────────────────────────────────────────────────────

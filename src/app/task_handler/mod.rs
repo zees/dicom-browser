@@ -285,18 +285,20 @@ impl DicomBrowserApp {
                     tab_idx,
                     result: boxed_result,
                 } => self.on_diff_viewer_ready(tab_idx, boxed_result),
-                TaskResult::RtBundlesPhase1 {
-                    browser_id,
-                    bundles,
-                } => self.on_rt_bundles_phase1(browser_id, bundles),
-                TaskResult::RtBundlesPhase2 {
-                    browser_id,
-                    bundles,
-                } => self.on_rt_bundles_phase2(browser_id, bundles),
+                TaskResult::RtBundlesCached { browser_id, update } => {
+                    self.on_rt_bundles_cached(browser_id, update)
+                }
+                TaskResult::RtBundlesPhase1 { browser_id, update } => {
+                    self.on_rt_bundles_phase1(browser_id, update)
+                }
+                TaskResult::RtBundlesPhase2 { browser_id, update } => {
+                    self.on_rt_bundles_phase2(browser_id, update)
+                }
                 TaskResult::RtBundlesError {
                     browser_id,
+                    generation,
                     message,
-                } => self.on_rt_bundles_error(browser_id, message),
+                } => self.on_rt_bundles_error(browser_id, generation, message),
                 TaskResult::SeriesOverviewRows {
                     browser_id,
                     generation,

@@ -2,6 +2,7 @@ pub mod cursor;
 pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
+pub mod mlc_dynamics;
 pub mod overlay;
 pub mod patient_position;
 pub mod radial_series;
@@ -20,6 +21,7 @@ pub use fluence::{
     FluenceGrid, FluenceMap, FluenceOptions, FluenceStats, compute_fluence, empty_map,
 };
 pub use image_volume::{ImageVolume, SliceOrigin};
+pub use mlc_dynamics::{BeamDynamics, LeafSpeed, SegmentDynamics, beam_dynamics};
 pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,
@@ -29,7 +31,7 @@ pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo,
-    classify_plan_doses, extents_identical, extents_overlap,
+    assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{
