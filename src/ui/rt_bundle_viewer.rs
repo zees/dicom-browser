@@ -1,9 +1,31 @@
-use egui::{Color32, RichText, Ui};
+//! The RT Bundles panel: one entry per treatment bundle (RT Plan + RT
+//! Structure Set + RT Dose), as a card grid or as detailed rows.
+//!
+//! It wears the same chrome as the Series Overview — patient line, control row,
+//! card geometry, all from `ui::overview_common` — because both panels answer
+//! the same question about a patient over different objects.
+//!
+//! **`bundles` is never reordered or filtered in place.** The rows' collapsing
+//! state is keyed by position in it, so sorting and filtering build a vector of
+//! indices each frame and address the model through that.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Ui, Vec2};
+
+use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, classify_plan_doses,
+    OverviewViewMode, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
+    ThumbImage, classify_plan_doses,
 };
-use crate::ui::tree_view::TreeAction;
+use crate::ui::overview_common::{
+    ACCENT, CARD_GAP, CARD_H, CARD_W, CardColors, TextCursor, card_box_rect, card_colors,
+    card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_scope_header,
+    show_view_controls,
+};
+use crate::ui::series_overview::ThumbTextureCache;
+use crate::ui::tree_view::{TreeAction, wire_row_menu};
 
 /// Which dose(s) to load when a bundle is viewed, driven by the PLAN dose
 /// topology. Returns the anchor dose (tab identity / bundle lookup) and the
@@ -27,8 +49,6 @@ fn initial_dose_selection(doses: &[RtDoseInfo]) -> (&RtDoseInfo, Vec<String>) {
     }
 }
 
-// Accent colour matching the rest of the Structure View.
-const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
 const GREEN_OK: Color32 = Color32::from_rgb(0x22, 0xaa, 0x44);
 const GRAY: Color32 = Color32::from_gray(140);
 
@@ -36,40 +56,12 @@ const GRAY: Color32 = Color32::from_gray(140);
 ///
 /// This is the body of the "RT Bundles" Structure View tab; leaving it is the
 /// tab strip's job (select another tab, or close this one to discard `state`).
-pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut Vec<TreeAction>) {
-    // ── Header ──────────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.heading("RT Bundles");
-        // Rescan re-reads every object in the scope, ignoring the cached
-        // metadata. It is the escape hatch for an object edited in place under
-        // an unchanged SOP Instance UID, and for retrying a failed read.
-        if let Some(state) = state {
-            let busy = matches!(
-                state.phase,
-                RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("↻").small())
-                    .on_hover_text("Rescan: re-read every RT object in this scope")
-                    .on_disabled_hover_text("A scan is already running")
-                    .clicked()
-                {
-                    actions.push(TreeAction::ViewRtData {
-                        pi: state.pi,
-                        si: state.si,
-                        ignore_cache: true,
-                    });
-                }
-            });
-        }
-    });
-    // Scope (e.g. patient name) on its own line below the heading, left-aligned.
-    if let Some(state) = state {
-        ui.label(RichText::new(&state.scope_label).small().color(ACCENT));
-    }
-    ui.separator();
-
+pub fn show_rt_bundles(
+    ui: &mut Ui,
+    state: Option<&mut RtBundleState>,
+    textures: &mut ThumbTextureCache,
+    actions: &mut Vec<TreeAction>,
+) {
     let Some(state) = state else {
         // Not yet initialised.
         ui.centered_and_justified(|ui| {
@@ -77,6 +69,46 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
         });
         return;
     };
+
+    // ── Header ──────────────────────────────────────────────────────────────
+    //
+    // No title of its own: the tab strip above already says "RT Bundles". The
+    // patient the bundles belong to is the useful thing to print here.
+    let (pi, si) = (state.pi, state.si);
+    let busy = matches!(
+        state.phase,
+        RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
+    );
+    show_scope_header(
+        ui,
+        &state.patient_name,
+        &state.patient_id,
+        &state.scope_label,
+        |ui| {
+            // Rescan re-reads every object in the scope, ignoring the cached
+            // metadata. It is the escape hatch for an object edited in place
+            // under an unchanged SOP Instance UID, and for retrying a failed
+            // read.
+            if ui
+                .add_enabled(!busy, egui::Button::new("↻").small())
+                .on_hover_text("Rescan: re-read every RT object in this scope")
+                .on_disabled_hover_text("A scan is already running")
+                .clicked()
+            {
+                actions.push(TreeAction::ViewRtData {
+                    pi,
+                    si,
+                    ignore_cache: true,
+                });
+            }
+        },
+    );
+
+    show_view_controls(ui, &mut state.view, "rt_bundles", |_ui| {});
+    ui.separator();
+
+    // Everything below only reads the state.
+    let state = &*state;
 
     // ── Loading / error states ───────────────────────────────────────────────
     //
@@ -134,8 +166,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
             .iter()
             .map(|(sop, msg)| format!("{sop}: {msg}"))
             .collect::<Vec<_>>()
-            .join("
-");
+            .join("\n");
         ui.label(
             RichText::new(format!(
                 "⚠ {} RT object(s) could not be read — press ↻ to retry",
@@ -149,10 +180,7 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
     }
 
     // ── Bundle list ──────────────────────────────────────────────────────────
-    let phase2_pending = matches!(
-        state.phase,
-        RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
-    );
+    let phase2_pending = busy;
 
     if state.bundles.is_empty() {
         ui.centered_and_justified(|ui| {
@@ -162,73 +190,112 @@ pub fn show_rt_bundles(ui: &mut Ui, state: Option<&RtBundleState>, actions: &mut
                     .color(GRAY),
             );
         });
-    } else {
-        egui::ScrollArea::vertical()
-            .id_salt("rt_bundle_scroll")
-            .show(ui, |ui| {
-                let mut sorted_indices: Vec<usize> = (0..state.bundles.len()).collect();
-                sorted_indices.sort_by(|&a, &b| {
-                    state.bundles[a]
-                        .label
-                        .to_ascii_lowercase()
-                        .cmp(&state.bundles[b].label.to_ascii_lowercase())
-                });
-                for idx in sorted_indices {
-                    show_bundle(
-                        ui,
-                        &state.bundles[idx],
-                        idx,
-                        phase2_pending,
-                        state.pi,
-                        actions,
-                    );
-                    ui.add_space(4.0);
-                }
-
-                // Footer spinner while Phase 2 is still running.
-                if phase2_pending {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(
-                            RichText::new("Querying RTDOSE instances…")
-                                .small()
-                                .color(GRAY),
-                        );
-                    });
-                    ui.ctx().request_repaint();
-                }
-            });
+        return;
     }
+
+    let shown = visible_bundles(state);
+    if shown.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new("No RT bundles match the filter.")
+                    .italics()
+                    .color(GRAY),
+            );
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt("rt_bundle_scroll")
+        .show(ui, |ui| {
+            match state.view.view {
+                OverviewViewMode::Grid => {
+                    let cols = grid_columns(ui);
+                    for chunk in shown.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
+                            for &idx in chunk {
+                                show_bundle_card(
+                                    ui,
+                                    &state.bundles[idx],
+                                    idx,
+                                    phase2_pending,
+                                    state.pi,
+                                    &mut Previews {
+                                        images: &state.previews,
+                                        textures,
+                                    },
+                                    actions,
+                                );
+                            }
+                        });
+                        ui.add_space(CARD_GAP);
+                    }
+                }
+                OverviewViewMode::List => {
+                    for &idx in &shown {
+                        show_bundle_row(
+                            ui,
+                            &state.bundles[idx],
+                            idx,
+                            phase2_pending,
+                            state.pi,
+                            actions,
+                        );
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+
+            // Footer spinner while Phase 2 is still running.
+            if phase2_pending {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(
+                        RichText::new("Querying RTDOSE instances…")
+                            .small()
+                            .color(GRAY),
+                    );
+                });
+                ui.ctx().request_repaint();
+            }
+        });
+}
+
+/// The bundles to draw, in display order — indices into `state.bundles`.
+///
+/// Display-only: the model keeps its assembly order, which is what the rows'
+/// persistent ids are keyed on. Ties break on the label and then the index, so
+/// two identically named bundles keep a stable order.
+fn visible_bundles(state: &RtBundleState) -> Vec<usize> {
+    let needle = state.view.needle();
+    let mut shown: Vec<usize> = (0..state.bundles.len())
+        .filter(|&i| state.bundles[i].matches_filter(&needle))
+        .collect();
+    shown.sort_by(|&a, &b| {
+        let (ba, bb) = (&state.bundles[a], &state.bundles[b]);
+        state
+            .view
+            .compare(
+                (ba.label.as_str(), ba.sort_key()),
+                (bb.label.as_str(), bb.sort_key()),
+            )
+            .then_with(|| ba.label.cmp(&bb.label))
+            .then_with(|| a.cmp(&b))
+    });
+    shown
 }
 
 // ---------------------------------------------------------------------------
-// Per-bundle rendering
+// Shared per-bundle bits
 // ---------------------------------------------------------------------------
 
-fn show_bundle(
-    ui: &mut Ui,
-    bundle: &RtBundle,
-    idx: usize,
-    phase2_pending: bool,
-    pi: usize,
-    actions: &mut Vec<TreeAction>,
-) {
-    let has_all_three =
-        bundle.plan.is_some() && bundle.structure_set.is_some() && !bundle.doses.is_empty();
-
-    // Build the collapsing header title.
-    let title_rich = if has_all_three {
-        RichText::new(format!("✓  {}", bundle.label))
-            .color(GREEN_OK)
-            .strong()
-    } else {
-        RichText::new(bundle.label.clone()).strong()
-    };
-
-    // Determine the view action following DICOM reference priority:
-    // RT Dose → RT Plan → RT Structure Set.
-    let view_action: Option<TreeAction> = if !bundle.doses.is_empty() {
+/// The view action for a bundle, following DICOM reference priority:
+/// RT Dose → RT Plan → RT Structure Set.
+fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
+    if !bundle.doses.is_empty() {
         let ss = bundle.structure_set.as_ref();
         let plan = bundle.plan.as_ref();
         let (anchor, initial_dose_sop_uids) = initial_dose_selection(&bundle.doses);
@@ -272,7 +339,484 @@ fn show_bundle(
                 sop_uid: ss.sop_uid.clone(),
                 sop_class_uid: ss.sop_class_uid.clone(),
             })
+    }
+}
+
+/// "Open attributes" for one component of a bundle.
+fn open_attributes(
+    study_uid: &str,
+    series_uid: &str,
+    sop_uid: &str,
+    sop_class_uid: &str,
+    modality: &str,
+    pi: usize,
+) -> TreeAction {
+    TreeAction::OpenInstanceAttributesByUid {
+        pi,
+        study_uid: study_uid.to_owned(),
+        series_uid: series_uid.to_owned(),
+        sop_uid: sop_uid.to_owned(),
+        sop_class_uid: sop_class_uid.to_owned(),
+        modality: modality.to_owned(),
+    }
+}
+
+/// The bundle's date, formatted — plan date, else structure set date.
+fn bundle_date(bundle: &RtBundle) -> String {
+    if let Some(p) = &bundle.plan
+        && !p.plan_date.trim().is_empty()
+    {
+        return format_dicom_datetime(&p.plan_date, &p.plan_time);
+    }
+    if let Some(s) = &bundle.structure_set {
+        return format_dicom_datetime(&s.ss_date, &s.ss_time);
+    }
+    String::new()
+}
+
+/// "42 ROIs · 3 doses" — the counts, with absent components left out.
+fn bundle_counts(bundle: &RtBundle) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = &bundle.structure_set {
+        parts.push(format!(
+            "{} ROI{}",
+            s.num_rois,
+            if s.num_rois == 1 { "" } else { "s" }
+        ));
+    }
+    if !bundle.doses.is_empty() {
+        parts.push(format!(
+            "{} dose{}",
+            bundle.doses.len(),
+            if bundle.doses.len() == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// The plan line: the RT Plan Name and the beam count, or what stands in for a
+/// bundle without a plan.
+///
+/// RT Plan Name (300A,0003) is the planning system's own name for the plan and
+/// often differs from the RT Plan Label (300A,0002) the card is titled with —
+/// `PROST_70/28` against `Prostate`, say. It is shown when it adds something and
+/// dropped when it would only repeat the title.
+fn bundle_plan_line(bundle: &RtBundle) -> String {
+    let Some(p) = &bundle.plan else {
+        return if bundle.structure_set.is_some() {
+            "Structure set only".to_owned()
+        } else {
+            "Dose only".to_owned()
+        };
     };
+    let beams = format!(
+        "{} beam{}",
+        p.num_beams,
+        if p.num_beams == 1 { "" } else { "s" }
+    );
+    let name = p.plan_name.trim();
+    if name.is_empty() || name == bundle.label.trim() {
+        beams
+    } else {
+        format!("{name} · {beams}")
+    }
+}
+
+/// "Plan: Label (Name)" — both spellings, with the parenthetical dropped when
+/// the plan carries only one of them, or the same text in both.
+fn plan_names(p: &crate::model::RtPlanInfo) -> String {
+    let (label, name) = (p.plan_label.trim(), p.plan_name.trim());
+    match (label.is_empty(), name.is_empty()) {
+        (false, false) if label != name => format!("{label} ({name})"),
+        (false, _) => label.to_owned(),
+        (true, false) => name.to_owned(),
+        (true, true) => "—".to_owned(),
+    }
+}
+
+/// The ⋮ menu shared by the card and the row: view the bundle, then open each
+/// component's attributes. One body, so the two layouts cannot drift.
+fn bundle_menu(
+    ui: &mut Ui,
+    bundle: &RtBundle,
+    pi: usize,
+    phase2_pending: bool,
+    actions: &mut Vec<TreeAction>,
+) {
+    if let Some(action) = view_action(bundle, pi) {
+        if ui
+            .add_enabled(!phase2_pending, egui::Button::new("View"))
+            .on_disabled_hover_text("Wait for the RTDOSE query to finish")
+            .clicked()
+        {
+            actions.push(action);
+            ui.close();
+        }
+        ui.separator();
+    }
+    if let Some(p) = &bundle.plan
+        && ui.button("Open RT Plan attributes").clicked()
+    {
+        actions.push(open_attributes(
+            &p.study_uid,
+            &p.series_uid,
+            &p.sop_uid,
+            &p.sop_class_uid,
+            "RTPLAN",
+            pi,
+        ));
+        ui.close();
+    }
+    if let Some(s) = &bundle.structure_set
+        && ui.button("Open RT Structure Set attributes").clicked()
+    {
+        actions.push(open_attributes(
+            &s.study_uid,
+            &s.series_uid,
+            &s.sop_uid,
+            &s.sop_class_uid,
+            "RTSTRUCT",
+            pi,
+        ));
+        ui.close();
+    }
+    for (n, dose) in bundle.doses.iter().enumerate() {
+        let label = if bundle.doses.len() == 1 {
+            "Open RT Dose attributes".to_owned()
+        } else {
+            format!("Open RT Dose {} attributes", n + 1)
+        };
+        if ui
+            .button(label)
+            .on_hover_text(dose.selection_label())
+            .clicked()
+        {
+            actions.push(open_attributes(
+                &dose.study_uid,
+                &dose.series_uid,
+                &dose.sop_uid,
+                &dose.sop_class_uid,
+                "RTDOSE",
+                pi,
+            ));
+            ui.close();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grid card
+// ---------------------------------------------------------------------------
+
+/// Paint the rendered preview into the card's box, fitted and centred.
+fn paint_preview(
+    ui: &Ui,
+    box_rect: Rect,
+    key: &str,
+    img: &ThumbImage,
+    textures: &mut ThumbTextureCache,
+    c: &CardColors,
+) {
+    ui.painter().rect_filled(box_rect, 3.0, c.box_bg);
+    if img.w == 0 || img.h == 0 {
+        return;
+    }
+    let tex = textures.get_or_upload(ui.ctx(), key, img);
+    let edge = box_rect.width();
+    let scale = (edge / img.w as f32).min(box_rect.height() / img.h as f32);
+    let size = Vec2::new(img.w as f32 * scale, img.h as f32 * scale);
+    ui.painter().image(
+        tex.id(),
+        Rect::from_center_size(box_rect.center(), size),
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+/// The completeness badges over a preview: a translucent strip along the bottom
+/// of the image, so what the bundle is made of survives even when the image
+/// takes the box.
+fn paint_badge_strip(ui: &Ui, box_rect: Rect, bundle: &RtBundle) {
+    let strip = Rect::from_min_max(
+        egui::pos2(box_rect.left(), box_rect.bottom() - 18.0),
+        box_rect.max,
+    );
+    ui.painter()
+        .rect_filled(strip, 0.0, Color32::from_black_alpha(150));
+
+    let mut x = strip.left() + 5.0;
+    if bundle.is_complete() {
+        ui.painter().text(
+            egui::pos2(x, strip.center().y),
+            Align2::LEFT_CENTER,
+            "✓",
+            FontId::proportional(13.0),
+            GREEN_OK,
+        );
+        x += 14.0;
+    }
+    for (text, present) in component_badges(bundle) {
+        let color = if present {
+            Color32::from_rgb(210, 225, 240)
+        } else {
+            Color32::from_gray(110)
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, FontId::proportional(11.0), color);
+        let w = galley.size().x;
+        ui.painter().galley(
+            egui::pos2(x, strip.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        x += w + 7.0;
+    }
+}
+
+/// The P / S / D labels and whether each component is present. A bundle with
+/// several doses says so on the badge itself.
+fn component_badges(bundle: &RtBundle) -> [(String, bool); 3] {
+    let dose = if bundle.doses.len() > 1 {
+        format!("D×{}", bundle.doses.len())
+    } else {
+        "D".to_owned()
+    };
+    [
+        ("P".to_owned(), bundle.plan.is_some()),
+        ("S".to_owned(), bundle.structure_set.is_some()),
+        (dose, !bundle.doses.is_empty()),
+    ]
+}
+
+/// Paint a bundle's status box — the card's answer to a thumbnail.
+///
+/// A bundle has no pixel data, so the box says what the bundle *is made of*: a
+/// ✓ when plan, structure set and dose are all present, and a badge per
+/// component, filled when present and outlined when missing.
+fn paint_status_box(ui: &Ui, box_rect: Rect, bundle: &RtBundle, c: &CardColors) {
+    ui.painter().rect_filled(box_rect, 3.0, c.box_bg);
+
+    let complete = bundle.is_complete();
+    ui.painter().text(
+        egui::pos2(box_rect.center().x, box_rect.top() + 34.0),
+        Align2::CENTER_CENTER,
+        if complete { "✓" } else { "RT" },
+        FontId::proportional(if complete { 34.0 } else { 24.0 }),
+        if complete { GREEN_OK } else { c.weak },
+    );
+
+    let badges = component_badges(bundle);
+    let (bw, bh, gap) = (30.0_f32, 22.0_f32, 6.0_f32);
+    let total = bw * badges.len() as f32 + gap * (badges.len() as f32 - 1.0);
+    let mut x = box_rect.center().x - total / 2.0;
+    let y = box_rect.bottom() - 34.0;
+    for (text, present) in &badges {
+        let (text, present) = (text.as_str(), *present);
+        let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(bw, bh));
+        if present {
+            ui.painter().rect_filled(r, 3.0, ACCENT);
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(12.0),
+                Color32::WHITE,
+            );
+        } else {
+            ui.painter().rect_stroke(
+                r,
+                3.0,
+                egui::Stroke::new(1.0, c.weak),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(12.0),
+                c.weak,
+            );
+        }
+        x += bw + gap;
+    }
+}
+
+/// The previews on hand plus the textures they upload into — the card's two
+/// halves of "draw this bundle's image".
+struct Previews<'a> {
+    images: &'a HashMap<String, Arc<ThumbImage>>,
+    textures: &'a mut ThumbTextureCache,
+}
+
+impl Previews<'_> {
+    /// The preview to show for a bundle, and the key it is cached under.
+    ///
+    /// The anchor dose first — the one `View` would open, so the card shows what
+    /// clicking it gives — then any other dose that has one, then the structure
+    /// set's outline-only fallback.
+    fn lookup(&self, bundle: &RtBundle) -> Option<(String, Arc<ThumbImage>)> {
+        let anchor = (!bundle.doses.is_empty())
+            .then(|| initial_dose_selection(&bundle.doses).0.sop_uid.clone());
+        let candidates = anchor
+            .into_iter()
+            .chain(bundle.doses.iter().map(|d| d.sop_uid.clone()))
+            .chain(bundle.structure_set.iter().map(|s| s.sop_uid.clone()));
+        for key in candidates {
+            if let Some(img) = self.images.get(&key) {
+                return Some((key, Arc::clone(img)));
+            }
+        }
+        None
+    }
+}
+
+fn show_bundle_card(
+    ui: &mut Ui,
+    bundle: &RtBundle,
+    idx: usize,
+    phase2_pending: bool,
+    pi: usize,
+    previews: &mut Previews<'_>,
+    actions: &mut Vec<TreeAction>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let hovered = resp.hovered();
+    let c = card_colors(ui, hovered);
+    paint_card_bg(ui, rect, hovered, &c);
+
+    let box_rect = card_box_rect(rect);
+    match previews.lookup(bundle) {
+        Some((key, img)) => {
+            paint_preview(ui, box_rect, &key, &img, previews.textures, &c);
+            paint_badge_strip(ui, box_rect, bundle);
+        }
+        // Nothing rendered for this bundle — a dose that could not be decoded,
+        // a plan with neither dose nor structure set, or a preview evicted from
+        // the cache. The status box says what the bundle is made of instead.
+        None => paint_status_box(ui, box_rect, bundle, &c),
+    }
+
+    let mut text = TextCursor::new(rect.left() + 8.0, box_rect.bottom() + 5.0, CARD_W - 16.0);
+    text.line(
+        ui,
+        bundle.label.clone(),
+        FontId::proportional(12.0),
+        if bundle.is_complete() {
+            GREEN_OK
+        } else {
+            c.strong
+        },
+    );
+    text.line(
+        ui,
+        bundle_plan_line(bundle),
+        FontId::proportional(12.0),
+        c.normal,
+    );
+    let date = bundle_date(bundle);
+    text.line(
+        ui,
+        if date.is_empty() {
+            "(no date)".to_owned()
+        } else {
+            date
+        },
+        FontId::proportional(11.0),
+        c.weak,
+    );
+    let counts = bundle_counts(bundle);
+    if !counts.is_empty() {
+        text.line(ui, counts, FontId::proportional(11.0), c.weak);
+    }
+
+    finish_bundle_entry(ui, rect, resp, bundle, idx, phase2_pending, pi, actions, &c);
+}
+
+/// The ⋮ menu, the double-click and the hover card of a grid card. The detailed
+/// row uses the collapsing body instead, so this is the card's route to the
+/// component-level actions.
+#[allow(clippy::too_many_arguments)]
+fn finish_bundle_entry(
+    ui: &mut Ui,
+    rect: Rect,
+    resp: egui::Response,
+    bundle: &RtBundle,
+    idx: usize,
+    phase2_pending: bool,
+    pi: usize,
+    actions: &mut Vec<TreeAction>,
+    c: &CardColors,
+) {
+    let menu_rect = card_menu_rect(rect);
+    let menu_resp = ui.interact(
+        menu_rect,
+        ui.id().with(("rt_bundle_card_menu", idx)),
+        Sense::click(),
+    );
+    paint_card_menu(ui, menu_rect, resp.hovered(), &menu_resp, c);
+    let menu_resp = menu_resp.on_hover_text("More actions (or right-click the card)");
+    wire_row_menu(&resp, &menu_resp, |ui: &mut Ui| {
+        bundle_menu(ui, bundle, pi, phase2_pending, actions);
+    });
+
+    if resp.double_clicked()
+        && !phase2_pending
+        && let Some(action) = view_action(bundle, pi)
+    {
+        actions.push(action);
+    }
+
+    let _ = resp.on_hover_ui(|ui| {
+        ui.label(RichText::new(&bundle.label).strong());
+        if let Some(p) = &bundle.plan {
+            ui.label(format!("Plan: {} · {} beam(s)", plan_names(p), p.num_beams));
+        }
+        if let Some(s) = &bundle.structure_set {
+            ui.label(format!("Struct: {} · {} ROI(s)", s.ss_label, s.num_rois));
+        }
+        for d in &bundle.doses {
+            ui.label(format!("Dose: {}", d.selection_label()));
+        }
+        let date = bundle_date(bundle);
+        if !date.is_empty() {
+            ui.label(format!("Date: {date}"));
+        }
+        ui.label(
+            RichText::new("Double-click to open · ⋮ for more actions")
+                .small()
+                .weak(),
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Detailed row
+// ---------------------------------------------------------------------------
+
+fn show_bundle_row(
+    ui: &mut Ui,
+    bundle: &RtBundle,
+    idx: usize,
+    phase2_pending: bool,
+    pi: usize,
+    actions: &mut Vec<TreeAction>,
+) {
+    let has_all_three = bundle.is_complete();
+
+    // Build the collapsing header title.
+    let title_rich = if has_all_three {
+        RichText::new(format!("✓  {}", bundle.label))
+            .color(GREEN_OK)
+            .strong()
+    } else {
+        RichText::new(bundle.label.clone()).strong()
+    };
+
+    let action = view_action(bundle, pi);
 
     let id = ui.make_persistent_id(("rt_bundle", idx));
     let state =
@@ -281,12 +825,16 @@ fn show_bundle(
         .show_header(ui, |ui| {
             ui.strong(title_rich);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(action) = view_action
+                if let Some(action) = action
                     && ui
                         .add_enabled(!phase2_pending, egui::Button::new("View").small())
                         .clicked()
                 {
                     actions.push(action);
+                }
+                let date = bundle_date(bundle);
+                if !date.is_empty() {
+                    ui.label(RichText::new(date).small().color(GRAY));
                 }
             });
         })
@@ -318,14 +866,14 @@ fn show_bundle(
                         .color(GRAY),
                     );
                     if ui.small_button("Open").clicked() {
-                        actions.push(TreeAction::OpenInstanceAttributesByUid {
+                        actions.push(open_attributes(
+                            &plan.study_uid,
+                            &plan.series_uid,
+                            &plan.sop_uid,
+                            &plan.sop_class_uid,
+                            "RTPLAN",
                             pi,
-                            study_uid: plan.study_uid.clone(),
-                            series_uid: plan.series_uid.clone(),
-                            sop_uid: plan.sop_uid.clone(),
-                            sop_class_uid: plan.sop_class_uid.clone(),
-                            modality: "RTPLAN".to_owned(),
-                        });
+                        ));
                     }
                 });
             }
@@ -350,14 +898,14 @@ fn show_bundle(
                         .color(GRAY),
                     );
                     if ui.small_button("Open").clicked() {
-                        actions.push(TreeAction::OpenInstanceAttributesByUid {
+                        actions.push(open_attributes(
+                            &ss.study_uid,
+                            &ss.series_uid,
+                            &ss.sop_uid,
+                            &ss.sop_class_uid,
+                            "RTSTRUCT",
                             pi,
-                            study_uid: ss.study_uid.clone(),
-                            series_uid: ss.series_uid.clone(),
-                            sop_uid: ss.sop_uid.clone(),
-                            sop_class_uid: ss.sop_class_uid.clone(),
-                            modality: "RTSTRUCT".to_owned(),
-                        });
+                        ));
                     }
                 });
             } else if bundle
@@ -414,17 +962,100 @@ fn show_bundle(
                             .color(GRAY),
                         );
                         if ui.small_button("Open").clicked() {
-                            actions.push(TreeAction::OpenInstanceAttributesByUid {
+                            actions.push(open_attributes(
+                                &dose.study_uid,
+                                &dose.series_uid,
+                                &dose.sop_uid,
+                                &dose.sop_class_uid,
+                                "RTDOSE",
                                 pi,
-                                study_uid: dose.study_uid.clone(),
-                                series_uid: dose.series_uid.clone(),
-                                sop_uid: dose.sop_uid.clone(),
-                                sop_class_uid: dose.sop_class_uid.clone(),
-                                modality: "RTDOSE".to_owned(),
-                            });
+                            ));
                         }
                     });
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RtPlanInfo;
+
+    fn plan(label: &str, name: &str, beams: usize) -> RtPlanInfo {
+        RtPlanInfo {
+            sop_uid: "P1".to_owned(),
+            study_uid: "ST1".to_owned(),
+            series_uid: "SE1".to_owned(),
+            sop_class_uid: String::new(),
+            plan_label: label.to_owned(),
+            plan_name: name.to_owned(),
+            num_beams: beams,
+            referenced_rtstruct_uid: None,
+            plan_date: String::new(),
+            plan_time: String::new(),
+        }
+    }
+
+    fn bundle_with(plan: Option<RtPlanInfo>) -> RtBundle {
+        RtBundle {
+            label: RtBundle::compute_label(plan.as_ref(), &[], None),
+            plan,
+            structure_set: None,
+            doses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_card_shows_the_plan_name_beside_the_beam_count() {
+        let b = bundle_with(Some(plan("Prostate", "PROST_70/28", 7)));
+        assert_eq!(bundle_plan_line(&b), "PROST_70/28 · 7 beams");
+    }
+
+    #[test]
+    fn a_plan_name_that_only_repeats_the_title_is_left_out() {
+        // The card is titled with the label, so printing the same text again
+        // under it costs a line and says nothing.
+        let b = bundle_with(Some(plan("Prostate", "Prostate", 7)));
+        assert_eq!(bundle_plan_line(&b), "7 beams");
+        let b = bundle_with(Some(plan("Prostate", "", 7)));
+        assert_eq!(bundle_plan_line(&b), "7 beams");
+    }
+
+    #[test]
+    fn a_plan_with_only_a_name_still_shows_it() {
+        // No label: `compute_label` falls back past the plan, so the name is the
+        // only thing identifying it and must not be dropped.
+        let b = bundle_with(Some(plan("", "PROST_70/28", 1)));
+        assert_eq!(bundle_plan_line(&b), "PROST_70/28 · 1 beam");
+    }
+
+    #[test]
+    fn a_bundle_without_a_plan_says_what_it_is_instead() {
+        let mut b = bundle_with(None);
+        assert_eq!(bundle_plan_line(&b), "Dose only");
+        b.structure_set = Some(crate::model::RtStructInfo {
+            sop_uid: "S1".to_owned(),
+            study_uid: "ST1".to_owned(),
+            series_uid: "SE2".to_owned(),
+            sop_class_uid: String::new(),
+            ss_label: "OARs".to_owned(),
+            num_rois: 3,
+            ss_date: String::new(),
+            ss_time: String::new(),
+        });
+        assert_eq!(bundle_plan_line(&b), "Structure set only");
+    }
+
+    #[test]
+    fn the_hover_text_carries_both_spellings() {
+        assert_eq!(
+            plan_names(&plan("Prostate", "PROST_70/28", 1)),
+            "Prostate (PROST_70/28)"
+        );
+        assert_eq!(plan_names(&plan("Prostate", "Prostate", 1)), "Prostate");
+        assert_eq!(plan_names(&plan("Prostate", "", 1)), "Prostate");
+        assert_eq!(plan_names(&plan("", "PROST_70/28", 1)), "PROST_70/28");
+        assert_eq!(plan_names(&plan("", "", 1)), "—");
+    }
 }

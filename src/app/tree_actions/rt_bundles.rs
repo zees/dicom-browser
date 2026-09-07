@@ -57,17 +57,9 @@ impl DicomBrowserApp {
             return;
         }
 
-        let scope_label = match si {
-            Some(si) => {
-                let study = &patient.studies[si];
-                if study.study_description.is_empty() {
-                    format!("Study: {}", study.study_instance_uid)
-                } else {
-                    format!("Study: {}", study.study_description)
-                }
-            }
-            None => format!("Patient: {}", patient.patient_name),
-        };
+        let scope_label = super::overview_scope_label(patient, si);
+        let patient_name = patient.patient_name.clone();
+        let patient_id = patient.patient_id.clone();
 
         // A fresh run supersedes anything still in flight for this tab.
         self.browser_tabs[bi].rt_bundle_generation += 1;
@@ -87,11 +79,28 @@ impl DicomBrowserApp {
                 state.generation = generation;
                 state.phase = RtBundlePhase::Phase1InProgress;
                 state.scope_label = scope_label;
+                state.patient_name = patient_name;
+                state.patient_id = patient_id;
                 state.failed_scans.clear();
             }
             _ => {
-                tab.rt_bundle_state =
-                    Some(RtBundleState::starting(pi, si, scope_label, generation));
+                // The view options survive a change of scope — see the same
+                // carry-over in `start_series_overview`.
+                let view = tab
+                    .rt_bundle_state
+                    .as_ref()
+                    .map(|s| s.view.clone())
+                    .unwrap_or_default();
+                let mut state = RtBundleState::starting(
+                    pi,
+                    si,
+                    patient_name,
+                    patient_id,
+                    scope_label,
+                    generation,
+                );
+                state.view = view;
+                tab.rt_bundle_state = Some(state);
             }
         }
         // The RT Bundles tab appears as soon as the state exists; select it so

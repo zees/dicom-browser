@@ -53,18 +53,8 @@ impl DicomBrowserApp {
             return;
         }
 
-        let scope_label = match si {
-            Some(si) => {
-                let study = &patient.studies[si];
-                let desc = if study.study_description.trim().is_empty() {
-                    "Study".to_owned()
-                } else {
-                    study.study_description.trim().to_owned()
-                };
-                format!("{} — {desc}", patient.patient_name)
-            }
-            None => patient.patient_name.clone(),
-        };
+        let scope_label = crate::app::tree_actions::overview_scope_label(patient, si);
+        let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
 
         // A fresh run supersedes anything still in flight for this tab.
@@ -77,8 +67,23 @@ impl DicomBrowserApp {
 
         let queue = Arc::new(ThumbQueue::new());
         let cancel = QueryCancel::new();
-        self.browser_tabs[bi].series_overview_state =
-            Some(SeriesOverviewState::new(pi, scope_label, generation));
+        // Whatever filter / sort / layout the user last set carries over to the
+        // new scope: re-opening the overview must not silently throw their
+        // chosen view away.
+        let view = self.browser_tabs[bi]
+            .series_overview_state
+            .as_ref()
+            .map(|s| s.view.clone())
+            .unwrap_or_default();
+        let mut state = SeriesOverviewState::new(
+            pi,
+            patient_name,
+            patient_id.clone(),
+            scope_label,
+            generation,
+        );
+        state.view = view;
+        self.browser_tabs[bi].series_overview_state = Some(state);
         self.browser_tabs[bi].series_overview_queue = Some(Arc::clone(&queue));
         self.browser_tabs[bi].series_overview_cancel = Some(cancel.clone());
         self.browser_tabs[bi].structure_view_content = StructureViewContent::SeriesOverview;

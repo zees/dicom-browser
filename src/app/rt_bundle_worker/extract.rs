@@ -56,20 +56,30 @@ const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 // first root element with tag `>= stop_tag` and exclude it. Each stop tag is chosen to
 // include everything read below while skipping the heavy payload that follows.
 
-/// RTSTRUCT: read through Structure Set ROI Sequence (3006,0020, used for the ROI
-/// count) and Referenced Frame of Reference Sequence (3006,0010, the referenced
-/// images), stopping before ROI Contour Sequence (3006,0039) — the large contour data.
-pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0039);
+/// RTSTRUCT: read through ROI Contour Sequence (3006,0039), stopping before RT ROI
+/// Observations Sequence (3006,0080).
+///
+/// The contour data is included deliberately. On DIMSE and DICOMweb it has already
+/// crossed the wire by the time this runs — `get_instance_object_until` bounds
+/// *parsing*, not transfer — so parsing it costs no retrieval and buys the ROI
+/// outlines drawn on the bundle preview (`super::preview`). The filesystem backend
+/// is the one that genuinely pays: it can stop early on a local file, and now reads
+/// the contours instead. That is a local disk read, and it is what makes previews
+/// work on every backend rather than only the remote ones.
+pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0080);
 
 /// RTPLAN: read through Referenced Structure Set Sequence (300C,0060). This also
 /// covers Beam Sequence (300A,00B0), needed for the beam count. RT Plans carry no
 /// bulk pixel payload, so the modest extra depth is acceptable.
 pub(super) const TAG_STOP_RTPLAN: Tag = Tag(0x300C, 0x0061);
 
-/// RTDOSE: read through Plan Overview Sequence (300C,0116) — the farthest reference
-/// sequence we consult, which may nest a Referenced Structure Set Sequence — stopping
-/// well before Pixel Data (7FE0,0010).
-pub(super) const TAG_STOP_RTDOSE: Tag = Tag(0x300C, 0x0117);
+/// RTDOSE: read through Pixel Data (7FE0,0010), which also covers Plan Overview
+/// Sequence (300C,0116) — the farthest reference sequence we consult.
+///
+/// Same reasoning as [`TAG_STOP_RTSTRUCT`]: the dose grid is already on the wire,
+/// and parsing it is what lets the sweep render the dose slice on the bundle card
+/// without a second retrieval.
+pub(super) const TAG_STOP_RTDOSE: Tag = Tag(0x7FE0, 0x0011);
 
 // ---------------------------------------------------------------------------
 // DICOM primitive helpers

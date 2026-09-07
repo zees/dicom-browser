@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::backend::RetrieveRef;
 use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
 
-use super::{RtBundleCache, RtKind};
+use super::{PreviewBlob, RtBundleCache, RtKind};
 
 struct TempCache {
     cache: RtBundleCache,
@@ -150,10 +150,7 @@ fn failure_round_trips_and_counts_as_known() {
         .put_failure("k", RtKind::Dose, &item, "association rejected");
     let scope = t.cache.scope_rows("k", &studies());
     assert!(scope.doses.is_empty());
-    assert_eq!(
-        scope.failed["D1"].message,
-        "association rejected"
-    );
+    assert_eq!(scope.failed["D1"].message, "association rejected");
     assert_eq!(scope.failed["D1"].series_uid, "SE3");
     assert!(scope.knows("D1"));
 }
@@ -216,7 +213,9 @@ fn rows_are_scoped_by_study() {
     assert_eq!(only_st1.plans.len(), 1);
     assert!(only_st1.plans.contains_key("P1"));
 
-    let both = t.cache.scope_rows("k", &["ST1".to_owned(), "ST2".to_owned()]);
+    let both = t
+        .cache
+        .scope_rows("k", &["ST1".to_owned(), "ST2".to_owned()]);
     assert_eq!(both.plans.len(), 2);
 
     assert!(t.cache.scope_rows("k", &[]).is_empty());
@@ -257,11 +256,13 @@ fn stale_generation_is_hidden_and_pruned() {
     // Simulate a generation bump by rewriting the stored generation.
     {
         let conn = super::schema::open_db(t.cache.path()).unwrap();
-        conn.execute("UPDATE rt_plan SET scan_gen = 999", []).unwrap();
+        conn.execute("UPDATE rt_plan SET scan_gen = 999", [])
+            .unwrap();
     }
     assert!(t.cache.scope_rows("k", &studies()).plans.is_empty());
 
-    t.cache.prune(super::DEFAULT_MAX_ROWS, super::DEFAULT_MAX_UNSEEN_DAYS);
+    t.cache
+        .prune(super::DEFAULT_MAX_ROWS, super::DEFAULT_MAX_UNSEEN_DAYS);
     assert_eq!(t.cache.stats().rows, 0);
 }
 
@@ -275,7 +276,8 @@ fn long_unseen_rows_are_pruned() {
     {
         // Age the plan past the window; leave the structure set fresh.
         let conn = super::schema::open_db(t.cache.path()).unwrap();
-        conn.execute("UPDATE rt_plan SET last_seen_at = 0", []).unwrap();
+        conn.execute("UPDATE rt_plan SET last_seen_at = 0", [])
+            .unwrap();
     }
     t.cache.prune(super::DEFAULT_MAX_ROWS, 30);
     let scope = t.cache.scope_rows("k", &studies());
@@ -318,4 +320,103 @@ fn forget_archive_drops_failures_too() {
     t.cache.put_failure("k", RtKind::Dose, &item, "boom");
     t.cache.forget_archive("k");
     assert_eq!(t.cache.stats().rows, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Card previews
+// ---------------------------------------------------------------------------
+
+fn blob(sop: &str, study: &str, byte: u8) -> PreviewBlob {
+    PreviewBlob {
+        sop_uid: sop.to_owned(),
+        study_uid: study.to_owned(),
+        png: vec![byte; 16],
+        w: 128,
+        h: 96,
+    }
+}
+
+#[test]
+fn preview_round_trips() {
+    let t = tmp_cache("preview_round_trip");
+    t.cache.put_previews("arch", &[blob("D1", "ST1", 7)]);
+    let got = t.cache.previews("arch", &["D1".to_owned()]);
+    assert_eq!(got.get("D1"), Some(&blob("D1", "ST1", 7)));
+}
+
+#[test]
+fn an_unknown_uid_is_simply_absent() {
+    let t = tmp_cache("preview_missing");
+    t.cache.put_previews("arch", &[blob("D1", "ST1", 7)]);
+    let got = t
+        .cache
+        .previews("arch", &["D1".to_owned(), "D2".to_owned()]);
+    assert_eq!(
+        got.len(),
+        1,
+        "a bundle with no preview falls back, not fails"
+    );
+    assert!(!got.contains_key("D2"));
+}
+
+#[test]
+fn previews_are_scoped_to_their_archive() {
+    let t = tmp_cache("preview_archives");
+    t.cache.put_previews("arch_a", &[blob("D1", "ST1", 1)]);
+    t.cache.put_previews("arch_b", &[blob("D1", "ST1", 2)]);
+    assert_eq!(
+        t.cache.previews("arch_a", &["D1".to_owned()])["D1"].png,
+        vec![1u8; 16]
+    );
+    assert_eq!(
+        t.cache.previews("arch_b", &["D1".to_owned()])["D1"].png,
+        vec![2u8; 16]
+    );
+}
+
+#[test]
+fn re_rendering_replaces_rather_than_duplicating() {
+    let t = tmp_cache("preview_replace");
+    t.cache.put_previews("arch", &[blob("D1", "ST1", 1)]);
+    t.cache.put_previews("arch", &[blob("D1", "ST1", 9)]);
+    let got = t.cache.previews("arch", &["D1".to_owned()]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got["D1"].png, vec![9u8; 16]);
+}
+
+#[test]
+fn a_rescan_drops_the_previews_of_the_studies_it_forgets() {
+    // Rescan re-reads the objects and re-renders from them; a preview left
+    // behind would outlive the metadata row it belongs to.
+    let t = tmp_cache("preview_forget_studies");
+    t.cache
+        .put_previews("arch", &[blob("D1", "ST1", 1), blob("D2", "ST2", 2)]);
+    t.cache.forget_studies("arch", &["ST1".to_owned()]);
+    let got = t
+        .cache
+        .previews("arch", &["D1".to_owned(), "D2".to_owned()]);
+    assert!(!got.contains_key("D1"), "forgotten study's preview is gone");
+    assert!(got.contains_key("D2"), "the other study is untouched");
+}
+
+#[test]
+fn forget_archive_and_clear_take_the_previews_too() {
+    let t = tmp_cache("preview_forget_archive");
+    t.cache.put_previews("arch_a", &[blob("D1", "ST1", 1)]);
+    t.cache.put_previews("arch_b", &[blob("D2", "ST1", 2)]);
+    t.cache.forget_archive("arch_a");
+    assert!(t.cache.previews("arch_a", &["D1".to_owned()]).is_empty());
+    assert!(!t.cache.previews("arch_b", &["D2".to_owned()]).is_empty());
+    t.cache.clear();
+    assert!(t.cache.previews("arch_b", &["D2".to_owned()]).is_empty());
+}
+
+#[test]
+fn stats_count_previews_apart_from_metadata_rows() {
+    let t = tmp_cache("preview_stats");
+    t.cache.put_plans("arch", &[plan("P1", None)]);
+    t.cache.put_previews("arch", &[blob("D1", "ST1", 1)]);
+    let stats = t.cache.stats();
+    assert_eq!(stats.rows, 1, "the blob table is not a metadata row");
+    assert_eq!(stats.previews, 1);
 }

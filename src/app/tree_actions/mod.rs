@@ -29,6 +29,28 @@ use super::types::{
 };
 use viewer_open::patient_info_of;
 
+/// The study-scope line both overview panels print under the patient name.
+///
+/// `None` means the whole patient. A single study is named by its description,
+/// qualified by its date — the same shape the Series Overview's "Group by
+/// study" headings use — and falls back to the UID when it carries neither.
+pub(in crate::app) fn overview_scope_label(
+    patient: &crate::backend::Patient,
+    si: Option<usize>,
+) -> String {
+    let Some(study) = si.and_then(|si| patient.studies.get(si)) else {
+        return "All studies".to_owned();
+    };
+    let desc = study.study_description.trim();
+    let date = crate::dicomhelper::datetime::format_dicom_datetime(&study.study_date, "");
+    match (desc.is_empty(), date.is_empty()) {
+        (false, false) => format!("Study: {desc} · {date}"),
+        (false, true) => format!("Study: {desc}"),
+        (true, false) => format!("Study: {date}"),
+        (true, true) => format!("Study: {}", study.study_instance_uid),
+    }
+}
+
 /// The instance-level action that opens `viewer` for one instance of a series.
 /// `None` for the whole-series viewers, which are not addressed per instance.
 fn per_instance_view_action(

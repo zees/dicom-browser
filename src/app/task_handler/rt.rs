@@ -326,7 +326,12 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_error(&mut self, browser_id: u64, generation: u64, message: String) {
+    pub(super) fn on_rt_bundles_error(
+        &mut self,
+        browser_id: u64,
+        generation: u64,
+        message: String,
+    ) {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
             return; // tab closed
         };
@@ -365,6 +370,9 @@ impl DicomBrowserApp {
         }
         state.bundles = update.bundles;
         state.failed_scans = update.failed;
+        // Merged, not replaced: a preview that arrived with an earlier phase
+        // must survive a later update that did not re-send it.
+        state.previews.extend(update.previews);
         set_phase(state);
         true
     }

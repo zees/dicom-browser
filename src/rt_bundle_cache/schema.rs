@@ -13,6 +13,12 @@
 //!
 //! `Option<String>` maps to `''`, `Option<i32>` to NULL, and `extent_mm` to six
 //! REALs that are NULL as a group.
+//!
+//! A fourth table, `rt_preview`, holds the rendered bundle preview PNGs. It is
+//! the only table carrying a blob, so it keeps its own generation
+//! (`RT_PREVIEW_GEN`) and its own row cap rather than sharing the metadata
+//! tables' sweeps. Every table is created with `IF NOT EXISTS` on each open, so
+//! a cache written by an older build gains the table without a migration.
 
 use std::path::Path;
 
@@ -73,12 +79,26 @@ fn init_sql() -> String {
             ext_max_x REAL, ext_max_y REAL, ext_max_z REAL,
             PRIMARY KEY (archive_key, sop_uid)
         );
+        CREATE TABLE IF NOT EXISTS rt_preview (
+            archive_key  TEXT NOT NULL,
+            sop_uid      TEXT NOT NULL,
+            study_uid    TEXT NOT NULL DEFAULT '',
+            png          BLOB NOT NULL,
+            w            INTEGER NOT NULL,
+            h            INTEGER NOT NULL,
+            preview_gen  INTEGER NOT NULL,
+            built_at     INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL,
+            PRIMARY KEY (archive_key, sop_uid)
+        );
         CREATE INDEX IF NOT EXISTS idx_rt_plan_study   ON rt_plan(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_struct_study ON rt_struct(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_dose_study   ON rt_dose(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_plan_lru     ON rt_plan(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_rt_struct_lru   ON rt_struct(last_used_at);
-        CREATE INDEX IF NOT EXISTS idx_rt_dose_lru     ON rt_dose(last_used_at);"
+        CREATE INDEX IF NOT EXISTS idx_rt_dose_lru     ON rt_dose(last_used_at);
+        CREATE INDEX IF NOT EXISTS idx_rt_preview_study ON rt_preview(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_preview_lru   ON rt_preview(last_used_at);"
     )
 }
 
@@ -87,8 +107,14 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {
     open_cache_db(db_path, &init_sql())
 }
 
-/// Every table in the cache, for the operations that sweep all three.
+/// The three metadata tables, in the order [`super::read`] pairs them with its
+/// column lists. `rt_preview` is deliberately **not** here: it holds blobs, has
+/// its own generation and its own row cap, and the sweeps that iterate this
+/// array would pair it with the wrong columns.
 pub(super) const TABLES: [&str; 3] = ["rt_plan", "rt_struct", "rt_dose"];
+
+/// The preview table, handled explicitly wherever it needs to be.
+pub(super) const PREVIEW_TABLE: &str = "rt_preview";
 
 /// A `?1, ?2, …` placeholder list for `n` bound values starting at `offset+1`.
 pub(super) fn placeholders(n: usize, offset: usize) -> String {

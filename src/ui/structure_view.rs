@@ -65,7 +65,8 @@ pub fn show_structure_view(
     patients: &[Patient],
     selection: &TreeSelection,
     search: &mut QueryAttributesSearch,
-    rt_bundle_state: Option<&RtBundleState>,
+    rt_bundle_state: Option<&mut RtBundleState>,
+    rt_bundle_textures: &mut crate::ui::series_overview::ThumbTextureCache,
     rt_bundle_actions: &mut Vec<TreeAction>,
     series_overview: &mut SeriesOverviewPanel<'_>,
 ) -> bool {
@@ -74,7 +75,12 @@ pub fn show_structure_view(
             show_query_attributes(ui, patients, selection, search)
         }
         StructureViewContent::RtBundles => {
-            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions);
+            crate::ui::rt_bundle_viewer::show_rt_bundles(
+                ui,
+                rt_bundle_state,
+                rt_bundle_textures,
+                rt_bundle_actions,
+            );
             false
         }
         StructureViewContent::SeriesOverview => {

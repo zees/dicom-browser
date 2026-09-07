@@ -537,3 +537,58 @@ patient with RTPLAN + RTSTRUCT + RTDOSE):
   `rtstruct_claimed_by_plan` set, which is the subtlest part of the current worker. The
   scenario tests above exist mainly to pin that behaviour down *before* the cache is
   wired in.
+
+---
+
+## Addendum: card previews (built on top of this plan)
+
+The RT Bundles panel draws a rendered preview per bundle rather than a glyph box. The
+whole feature rests on the observation this plan opens with, taken one step further.
+
+**The pixels are already paid for.** The stop tags bound *parsing*, not *transfer*:
+DIMSE's `get_instance_object_until` accepts and ignores `stop_tag` because C-GET always
+sends the whole instance, and the DICOMweb backend says the same about WADO-RS
+(`src/backend/dicomweb/mod.rs`) — it holds the complete bytes and only bounds the parse.
+So a dose grid and a contour payload have crossed the wire by the time `extract` takes
+its scalars out of them, and were being dropped. The preview renderer turns them into a
+128 px PNG on the way past: **no preview costs a retrieval**, only the milliseconds to
+colourise one slice. The filesystem backend is the exception — it genuinely could stop
+early on a local file, and now reads to the end of the pixel data instead. That is a
+local disk read, and it is the price of previews working on every backend.
+
+Consequently the stop tags widened: `TAG_STOP_RTDOSE` to `(7FE0,0011)` (through Pixel
+Data) and `TAG_STOP_RTSTRUCT` to `(3006,0080)` (through ROI Contour Sequence).
+
+**Rendering happens inside the sweep, and only there.** Because this cache exists, a
+second open retrieves nothing at all — so a preview generated any later would trigger a
+fresh full fetch that discovery already paid for once. `app/rt_bundle_worker/preview.rs`
+renders in the `retrieve` callback while the object is in hand, and the PNG goes into the
+cache beside the ingredients.
+
+| Piece | Where |
+|---|---|
+| Renderer (dose wash, outlines, slice geometry) | `src/app/rt_bundle_worker/preview.rs` |
+| `rt_preview` table, `PreviewBlob`, `RT_PREVIEW_GEN` | `src/rt_bundle_cache/` |
+| Render hooks, outline hand-off between phases | `src/app/rt_bundle_worker/mod.rs` |
+| Card drawing, badge strip, texture cache | `src/ui/rt_bundle_viewer.rs` |
+
+Decisions worth keeping:
+
+- **The slice is the one through the dose maximum**, not the geometric middle. The middle
+  frame of a dose grid is frequently air or build-up; the maximum is where the plan is
+  aimed. Finding it is a scan of bytes already in memory (~20 ms for a 24 MB grid).
+- **Dose values are averaged, then colourised.** Downsampling the colours instead would
+  blend across palette bands and invent values that belong to no isodose.
+- **The palette is `model::default_dose_stops`** — the same wash the MPR viewer paints,
+  so a preview is recognisably the plan the user will see when they open it.
+- **Outlines are sweep-scoped, never cached.** Phase 1 extracts decimated contours into
+  `WorkingSet::outlines`; Phase 2's doses draw from them. The rendered PNG is what is
+  worth storing. The consequence is a real (small) gap: a dose that appears when its
+  structure set is already cached — and so is never re-parsed — renders without outlines
+  until a ↻ Rescan. Caching the geometry to close that would cost far more than the PNG
+  it would save.
+- **`rt_preview` is outside `TABLES`.** That array is zipped with three column lists in
+  `read::scope_rows`; the preview table is the only blob, has its own generation and its
+  own row cap (`DEFAULT_MAX_PREVIEWS`), and its rows have no staleness of their own —
+  they live and die with the object they were rendered from. It is created with
+  `IF NOT EXISTS` like every other table, so an existing cache gains it with no migration.

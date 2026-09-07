@@ -548,7 +548,8 @@ impl SettingsDialog {
 
         // The RT scan cache (plan-37) is a separate store with its own file: it
         // holds RT discovery metadata rather than thumbnails, and has no size
-        // slider because its rows carry no blobs.
+        // slider: its metadata rows carry no blobs, and the card previews it
+        // renders alongside them are capped by count.
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let rt_cache = crate::rt_bundle_cache::RtBundleCache::open_default();
@@ -557,8 +558,9 @@ impl SettingsDialog {
             }
             let stats = self.rt_cache_stats.unwrap_or_default();
             ui.label(format!(
-                "RT scan cache: {} object(s), {:.1} MB",
+                "RT scan cache: {} object(s), {} preview(s), {:.1} MB",
                 stats.rows,
+                stats.previews,
                 stats.bytes as f64 / (1024.0 * 1024.0)
             ));
             if ui

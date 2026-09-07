@@ -174,6 +174,10 @@ pub(super) struct BrowserTab {
     /// GPU textures for the thumbnails on screen, bounded and keyed by series
     /// UID. Lives on the tab because the overview does.
     pub series_overview_textures: ThumbTextureCache,
+    /// GPU textures for the RT bundle card previews, keyed by the SOP UID each
+    /// was rendered from. Same bounded cache as the Series Overview's, kept
+    /// separate so closing one tab's panel does not evict the other's.
+    pub rt_bundle_textures: ThumbTextureCache,
     /// Which Structure View tab this browser tab shows.
     pub structure_view_content: StructureViewContent,
 }
@@ -214,6 +218,7 @@ impl BrowserTab {
             series_overview_generation: 0,
             series_overview_pool_id: 0,
             series_overview_textures: ThumbTextureCache::default(),
+            rt_bundle_textures: ThumbTextureCache::default(),
             structure_view_content: StructureViewContent::default(),
         }
     }

@@ -8,8 +8,8 @@ use crate::model::{
     SeriesPreviewRow, Structure3D, ThumbState,
 };
 use crate::ui::{
-    attribute_editor::AttributeEditorDialog,
     anonymize_tab::AnonymizeTab,
+    attribute_editor::AttributeEditorDialog,
     create_zip_tab::CreateZipTab,
     delete_tab::DeleteTab,
     diff_viewer::DicomDiffViewer,
@@ -33,6 +33,10 @@ pub struct RtBundleUpdate {
     /// SOP UID → error for objects whose retrieval failed. Cached as failures
     /// and not retried until the user rescans, so the panel says so.
     pub failed: Vec<(String, String)>,
+    /// Card previews, keyed by the SOP UID they were rendered from (the RTDOSE
+    /// for a bundle that has one, the RTSTRUCT otherwise). Already decoded to
+    /// RGBA on the worker thread — the UI only uploads a texture.
+    pub previews: std::collections::HashMap<String, std::sync::Arc<crate::model::ThumbImage>>,
 }
 
 /// Everything the in-place tree update needs, gathered on a worker thread so

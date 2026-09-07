@@ -48,6 +48,18 @@ pub use maintenance::RtCacheStats;
 /// [`RtBundleCache::prune`].
 pub const RT_SCAN_GEN: i64 = 1;
 
+/// Generation of the preview renderer. Bump whenever
+/// `app::rt_bundle_worker::preview` changes what it draws — stored previews of
+/// another generation are ignored on read and swept by
+/// [`RtBundleCache::prune`]. Separate from [`RT_SCAN_GEN`] so re-rendering the
+/// previews does not force a re-scan of the metadata, or the other way round.
+pub const RT_PREVIEW_GEN: i64 = 1;
+
+/// Upper bound on stored previews, evicted least-recently-used first. Unlike
+/// the metadata rows these are blobs (~5-15 KB each), so the cap is a size
+/// target: 4000 previews is on the order of 40 MB.
+pub const DEFAULT_MAX_PREVIEWS: u64 = 4_000;
+
 /// Rows unseen by any live query for this long are deleted by `prune`.
 ///
 /// Absence from a live query is *not* proof an object is gone — a narrower
@@ -76,6 +88,22 @@ impl RtKind {
             RtKind::Dose => "rt_dose",
         }
     }
+}
+
+/// A rendered bundle preview, keyed by the SOP Instance UID of the object it
+/// was rendered from — the RTDOSE for a bundle that has one, otherwise the
+/// RTSTRUCT.
+///
+/// The PNG is stored rather than the pixels it came from: the dose grid and
+/// contours it was rendered from are megabytes, and the sweep that had them in
+/// hand is the only place they are free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewBlob {
+    pub sop_uid: String,
+    pub study_uid: String,
+    pub png: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
 }
 
 /// A retrieval that failed, remembered so it is not paid for again.
