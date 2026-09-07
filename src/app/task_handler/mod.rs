@@ -180,6 +180,9 @@ impl DicomBrowserApp {
                 TaskResult::SeriesViewerModality { tab_idx, modality } => {
                     self.on_series_viewer_modality(tab_idx, modality)
                 }
+                TaskResult::SeriesViewerMrAcquisition { tab_idx, mr } => {
+                    self.on_series_viewer_mr_acquisition(tab_idx, mr)
+                }
                 TaskResult::SeriesViewerNativeRef {
                     tab_idx,
                     study_uid,

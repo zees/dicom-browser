@@ -235,7 +235,7 @@ The status bar spans the full width at the bottom of the window.
 
 ### Settings Dialog
 
-Opened from **File → Settings…**. Controls application-level settings such as the log level. Changes take effect on the next launch.
+Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
 
 ### Connection Settings Dialog
 

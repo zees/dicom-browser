@@ -114,7 +114,7 @@ pub(super) fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField>
 /// to the nearest *feature* voxel, where a feature is a voxel whose occupancy
 /// equals `feature_occupied`. Voxel layout matches `SignedDistanceField`:
 /// `index = z * ny * nx + y * nx + x`.
-fn euclidean_distance_transform(
+pub(in crate::ui::mpr_viewer) fn euclidean_distance_transform(
     occupancy: &[bool],
     dims: (usize, usize, usize),
     spacing: (f32, f32, f32),

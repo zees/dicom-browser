@@ -11,7 +11,7 @@ The menu bar appears at the very top of the main window and contains the menus *
 | **Open File…** | Opens a file picker. Select a single DICOM file to load it immediately into the browser and open its attributes in the Viewer panel. |
 | **Open Folder…** | Opens a folder picker. All DICOM files found recursively in the selected folder are scanned and loaded into the browser. A progress indicator shows the scan status. |
 | **Open Recent…** | Opens the Recent Items dialog listing previously opened local files. A filter field narrows the list. Click an entry to reopen it. |
-| **Settings…** | Opens the Settings dialog. Currently exposes the log level selector. Changes take effect on the next application launch. |
+| **Settings…** | Opens the [Settings dialog](main_window.md#settings-dialog) — log level and log folder, query behaviour, image display, Series Overview previews, contours, the [3D pane](mpr_viewer.md#3d-pane) and text colours. Most changes apply immediately to open viewers; the log level takes effect on the next launch. |
 | **Exit** | Closes the application. |
 
 ---

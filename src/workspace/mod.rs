@@ -241,6 +241,8 @@ pub struct MprState {
     #[serde(default)]
     pub show_bone_surface: bool,
     #[serde(default)]
+    pub mr_bone_surface: bool,
+    #[serde(default)]
     pub show_skin_surface: bool,
     #[serde(default)]
     pub show_treatment_beams: bool,

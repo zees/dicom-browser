@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// 3D surface view of the patient — skin and bone iso-surfaces from the CT
+// 3D surface view of the patient — skin and bone iso-surfaces from the image
 // volume plus any visible RT structure meshes. Rendered with wgpu via an
 // egui_wgpu paint callback so we get a real depth buffer (necessary for the
 // transparent-skin-over-opaque-bone composition).
@@ -15,11 +15,15 @@ use std::sync::mpsc;
 mod camera;
 mod gpu;
 mod iso;
+mod mask;
+mod mesher;
+mod mr_surface;
 mod shaders;
 
 pub(super) use camera::build_view_proj;
 pub(super) use gpu::{MeshUpload, ThreeDPaintCallback, ensure_renderer};
-pub(super) use iso::{spawn_iso_build, structure_to_surface_with_offset};
+pub(super) use iso::spawn_iso_build;
+pub(super) use mesher::structure_to_surface_with_offset;
 
 /// Monotonic, process-wide source of generation IDs. Used so every
 /// `MprViewer` (and every successive build inside one) gets a value that's
@@ -50,7 +54,7 @@ pub(super) struct ThreeDState {
     pub(super) pending: Option<mpsc::Receiver<IsoBuildResult>>,
     pub(super) build_started: bool,
     pub(super) build_failed: bool,
-    /// Bumps every time the CT volume changes OR a visible RT structure mesh
+    /// Bumps every time the image volume changes OR a visible RT structure mesh
     /// list changes — rendering uploads matching the current generation are
     /// cached on the GPU side.
     pub(super) generation: u64,
@@ -78,7 +82,7 @@ impl ThreeDState {
         }
     }
 
-    /// Discard cached meshes — called when a new CT volume is loaded.
+    /// Discard cached meshes — called when a new image volume is loaded.
     pub(super) fn invalidate(&mut self) {
         self.skin = None;
         self.bone = None;

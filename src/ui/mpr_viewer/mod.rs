@@ -299,16 +299,24 @@ pub struct MprViewer {
     pub contour_capture: ContourCapture,
     pub contour_capture_mm: f32,
 
-    /// Pre-blur strength applied to the CT volume when extracting the 3D-pane
-    /// skin/bone iso-surfaces. Controlled via File→Settings; a change forces
-    /// a fresh iso-surface build.
+    /// How heavily the 3D-pane iso-surfaces are smoothed: a pre-blur of the
+    /// image volume on the CT/Otsu paths, of the body's distance field on the
+    /// MR path. Controlled via File→Settings; a change forces a fresh
+    /// iso-surface build.
     pub iso_smoothing: IsoSurfaceSmoothing,
 
-    /// Whether the bone iso-surface is drawn in the 3D pane for CT volumes.
+    /// Whether the bone iso-surface is drawn in the 3D pane — the calibrated
+    /// one on CT, or the MR estimate where [`Self::mr_bone_surface`] built one.
     /// Controlled via File→Settings; the toggle takes effect immediately
     /// (no rebuild required — the bone mesh stays cached on the GPU and is
     /// simply skipped during the paint callback while this is `false`).
     pub show_bone_surface: bool,
+
+    /// Whether the 3D pane attempts the experimental bone estimate on MR
+    /// volumes. Controlled via File→Settings. Unlike `show_bone_surface` this
+    /// is not a display flag: the mesh does not exist until it is on, so a
+    /// change forces a fresh iso-surface build.
+    pub mr_bone_surface: bool,
 
     /// Whether the skin (outer body) iso-surface is drawn in the 3D pane.
     /// Like `show_bone_surface`, the toggle takes effect immediately — the
@@ -433,6 +441,7 @@ impl MprViewer {
             contour_capture_mm: crate::config::AppSettings::load_or_default().contour_capture_mm,
             iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
             show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
+            mr_bone_surface: crate::config::AppSettings::load_or_default().mr_bone_surface,
             show_skin_surface: true,
             show_treatment_beams: true,
             show_setup_beams: false,

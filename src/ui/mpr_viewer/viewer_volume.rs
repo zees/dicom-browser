@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::config::{
     ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
 };
-use crate::model::{Cursor3D, ImageVolume, RawFrame};
+use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame};
 
 use super::{BaseImageSet, MprViewer};
 
@@ -13,7 +13,8 @@ type PrepareForBuildResult = (
     Option<(f32, f32, f32)>,
     Option<[f32; 6]>,
     Option<String>,
-    Vec<String>, // per-frame SOPInstanceUIDs, same index as frames
+    Vec<String>,           // per-frame SOPInstanceUIDs, same index as frames
+    Option<MrAcquisition>, // MR sequence/region probe, MR series only
 );
 
 impl MprViewer {
@@ -63,6 +64,18 @@ impl MprViewer {
     /// paint reflects the new visibility.
     pub fn set_show_bone_surface(&mut self, on: bool) {
         self.show_bone_surface = on;
+    }
+
+    /// Toggle the experimental MR bone estimate. Unlike
+    /// [`set_show_bone_surface`](Self::set_show_bone_surface) this invalidates
+    /// the iso build: the skull mesh is not extracted at all while the setting
+    /// is off, so there is nothing cached to reveal.
+    pub fn set_mr_bone_surface(&mut self, on: bool) {
+        if self.mr_bone_surface == on {
+            return;
+        }
+        self.mr_bone_surface = on;
+        self.three_d_state.invalidate();
     }
 
     /// Change the texture filter used for slice imagery and force a re-upload of
@@ -131,6 +144,7 @@ impl MprViewer {
             pending.iop,
             pending.modality,
             std::mem::take(&mut self.frame_sop_uids),
+            pending.mr,
         )
     }
 

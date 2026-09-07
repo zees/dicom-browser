@@ -635,6 +635,7 @@ pub(super) fn load_source_volume(
         let mut iop = None;
         let mut modality = None;
         let mut window = None;
+        let mut mr = None;
 
         let res = backend.get_series_objects(study_uid, &candidate.series_uid, &mut |obj| {
             if let Ok(decoded) = decode_instance(obj) {
@@ -642,6 +643,7 @@ pub(super) fn load_source_volume(
                 iop = iop.or(decoded.iop);
                 modality = modality.clone().or(decoded.modality.clone());
                 window = window.or(decoded.window);
+                mr = mr.or(decoded.mr);
                 frames.extend(decoded.frames);
             }
         });
@@ -663,6 +665,7 @@ pub(super) fn load_source_volume(
 
         let mut volume =
             ImageVolume::build(&frames, spacing_mm, Some(origin), iop, modality, |_| {})?;
+        volume.mr = mr;
         if crate::config::AppSettings::load_or_default().fill_single_slice_gaps {
             volume.fill_single_slice_gaps();
         }
@@ -732,6 +735,7 @@ pub(super) fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume
         iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
         modality: Some("SEG".to_owned()),
         slice_source: None,
+        mr: None,
     }
 }
 

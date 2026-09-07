@@ -20,6 +20,9 @@ use bvh::build_bvh;
 use marching::marching_tetrahedra;
 use sdf_contour::build_sdf;
 use sdf_mask::build_sdf_from_mask;
+// The exact anisotropic EDT is the substrate the MR mask pipeline
+// (`three_d::mask`) does its morphology on — same transform, no second copy.
+pub(in crate::ui::mpr_viewer) use sdf_mask::euclidean_distance_transform;
 use types::SignedDistanceField;
 
 use super::types::ResolvedContourSampling;

@@ -3,6 +3,7 @@ pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
 pub mod mlc_dynamics;
+pub mod mr_acquisition;
 pub mod overlay;
 pub mod patient_position;
 pub mod radial_series;
@@ -22,6 +23,7 @@ pub use fluence::{
 };
 pub use image_volume::{ImageVolume, SliceOrigin};
 pub use mlc_dynamics::{BeamDynamics, LeafSpeed, SegmentDynamics, beam_dynamics};
+pub use mr_acquisition::{AnatomicRegion, MrAcquisition, SequenceWeighting};
 pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,

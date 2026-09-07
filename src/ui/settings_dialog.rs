@@ -100,6 +100,7 @@ pub struct SettingsDialog {
     contour_capture_mm: f32,
     iso_smoothing: IsoSurfaceSmoothing,
     show_bone_surface: bool,
+    mr_bone_surface: bool,
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
@@ -110,6 +111,7 @@ pub struct SettingsDialog {
     contour_capture_changed: bool,
     iso_smoothing_changed: bool,
     show_bone_surface_changed: bool,
+    mr_bone_surface_changed: bool,
     disable_splash: bool,
     tab_bar_position: TabBarPosition,
     cfind_charset: CFindCharacterSet,
@@ -162,6 +164,7 @@ impl Default for SettingsDialog {
             contour_capture_mm: 1.0,
             iso_smoothing: IsoSurfaceSmoothing::default(),
             show_bone_surface: true,
+            mr_bone_surface: false,
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
@@ -172,6 +175,7 @@ impl Default for SettingsDialog {
             contour_capture_changed: false,
             iso_smoothing_changed: false,
             show_bone_surface_changed: false,
+            mr_bone_surface_changed: false,
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
             cfind_charset: CFindCharacterSet::default(),
@@ -208,6 +212,7 @@ impl SettingsDialog {
         self.contour_capture_mm = s.contour_capture_mm;
         self.iso_smoothing = s.iso_smoothing;
         self.show_bone_surface = s.show_bone_surface;
+        self.mr_bone_surface = s.mr_bone_surface;
         self.cfind_charset = s.cfind_charset;
         self.query_checkin_secs = s.query_checkin_secs;
         self.query_checkin_text = s.query_checkin_secs.to_string();
@@ -232,6 +237,7 @@ impl SettingsDialog {
         self.contour_capture_changed = false;
         self.iso_smoothing_changed = false;
         self.show_bone_surface_changed = false;
+        self.mr_bone_surface_changed = false;
         self.open = true;
     }
 
@@ -775,16 +781,51 @@ The next \"View RT Data\" re-reads every RT object.",
 
                 ui.label("Bone surface:");
                 let before = self.show_bone_surface;
-                ui.checkbox(
-                    &mut self.show_bone_surface,
-                    "Show bone iso-surface (CT only)",
-                );
+                ui.checkbox(&mut self.show_bone_surface, "Show bone iso-surface")
+                    .on_hover_text(
+                        "Draw the opaque bone surface inside the translucent body envelope. \
+                         Turning it off gives an unobstructed view of the RT structures. It \
+                         hides whichever bone mesh exists — the calibrated one on CT, or the \
+                         estimate below on MR.",
+                    );
                 if self.show_bone_surface != before {
                     self.dirty = true;
                     self.show_bone_surface_changed = true;
                 }
                 ui.end_row();
+
+                ui.label("MR bone surface:");
+                let before = self.mr_bone_surface;
+                ui.checkbox(
+                    &mut self.mr_bone_surface,
+                    "Estimate bone surface on MR (experimental)",
+                )
+                .on_hover_text(
+                    "MR shows cortical bone as a signal void, so the skull can only be \
+                     estimated — from a dark layer sandwiched between bright scalp and bright \
+                     brain. Reasonable on near-isotropic head MR (1-1.5 mm); it degrades badly \
+                     at 4-5 mm slice spacing, is wrong over the face and the skull base, and is \
+                     never attempted outside the head. This is a plausibility rendering, not a \
+                     segmentation. Switching it on rebuilds the 3D surfaces.",
+                );
+                if self.mr_bone_surface != before {
+                    self.dirty = true;
+                    self.mr_bone_surface_changed = true;
+                }
+                ui.end_row();
             });
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Surface smoothing pre-blurs the volume (CT) or the body's distance field (MR) \
+                 before the surfaces are extracted; it changes the meshes, so a change rebuilds \
+                 them. The bone toggles only hide or show a mesh — except the MR estimate, which \
+                 does not exist until it is enabled.",
+            )
+            .small()
+            .weak(),
+        );
     }
 
     fn show_text_colors_tab(&mut self, ui: &mut egui::Ui) {
@@ -1083,6 +1124,17 @@ The next \"View RT Data\" re-reads every RT object.",
 
     pub fn show_bone_surface_changed(&self) -> bool {
         self.show_bone_surface_changed
+    }
+
+    pub fn applied_mr_bone_surface(&self) -> bool {
+        self.mr_bone_surface
+    }
+
+    /// `true` when the MR bone estimate was toggled since the dialog opened.
+    /// Unlike the CT bone toggle this forces an iso-surface rebuild, so it
+    /// must only fire on a real change.
+    pub fn mr_bone_surface_changed(&self) -> bool {
+        self.mr_bone_surface_changed
     }
 
     pub fn applied_disable_splash(&self) -> bool {
