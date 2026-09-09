@@ -1173,6 +1173,24 @@ pub fn show_tree(
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
+                    if ui
+                        .small_button("🖼")
+                        .on_hover_text("Series Overview")
+                        .clicked()
+                    {
+                        actions.push(TreeAction::ViewSeriesOverview { pi, si: None });
+                    }
+                    if ui
+                        .small_button("📦")
+                        .on_hover_text("RT Bundles View")
+                        .clicked()
+                    {
+                        actions.push(TreeAction::ViewRtData {
+                            pi,
+                            si: None,
+                            ignore_cache: false,
+                        });
+                    }
                     let menu_resp = row_menu_button(ui, ("pat_menu", pi), &resp, patient_selected);
                     wire_row_menu(&resp, &menu_resp, |ui| {
                         patient_menu(ui, &mut actions, pi, has_fhir_backend, has_delete_backend);
