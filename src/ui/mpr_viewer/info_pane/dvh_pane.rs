@@ -5,7 +5,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::super::MprViewer;
 use super::super::dvh;
 use super::super::types::PaneDirtyFlags;
-use super::{TAB_STROKE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
+use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn render_dvh(
     viewer: &mut MprViewer,
@@ -75,7 +75,7 @@ pub(super) fn render_dvh(
         .fold(0.0_f32, f32::max)
         .max(1e-6);
 
-    // Layout: caption row, plot area, legend below.
+    // Layout: caption row, then the plot fills the rest of the pane.
     ui.label(
         RichText::new(format!(
             "Cumulative DVH — 100 % dose = {:.2} Gy",
@@ -86,12 +86,9 @@ pub(super) fn render_dvh(
     );
 
     let avail = ui.available_size();
-    let plot_height = (avail.y - 90.0).max(160.0);
+    let plot_height = (avail.y - 8.0).max(160.0);
     let (rect, _resp) = ui.allocate_exact_size(Vec2::new(avail.x, plot_height), Sense::hover());
     let toggle_dose_axis = draw_dvh_plot(ui, rect, &entries, global_max_dose, viewer);
-
-    ui.add_space(6.0);
-    draw_dvh_legend(ui, &entries, viewer);
 
     // `entries` borrows the viewer, so the axis-unit switch is applied here,
     // once the last reader is done with it.
@@ -506,39 +503,6 @@ pub(super) fn draw_dvh_hover_tooltip(
         );
         y += body_row_h + LINE_GAP;
     }
-}
-
-pub(super) fn draw_dvh_legend(ui: &mut Ui, entries: &[(usize, &dvh::Dvh)], viewer: &MprViewer) {
-    ui.horizontal_wrapped(|ui| {
-        for (si, d) in entries {
-            let s = &viewer.structures[*si];
-            let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 10.0), Sense::hover());
-            ui.painter().rect_filled(sw_rect, 1.0, s.color);
-            ui.painter().rect_stroke(
-                sw_rect,
-                1.0,
-                Stroke::new(0.5, TAB_STROKE),
-                egui::StrokeKind::Outside,
-            );
-            // `total_volume_mm3` is the analytic mesh volume, so this matches
-            // the ROI table. When the ROI runs past the edge of the dose grid
-            // the curve describes only the part inside it — say so, rather
-            // than presenting a partial DVH as the whole structure's.
-            let mut label = format!(
-                "{}  ({:.1} cm³, max {:.2} Gy",
-                s.name,
-                d.total_volume_mm3 / 1000.0,
-                d.max_dose_gy,
-            );
-            if d.total_volume_mm3 > 0.0 && d.sampled_volume_mm3 < 0.95 * d.total_volume_mm3 {
-                let pct = 100.0 * d.sampled_volume_mm3 / d.total_volume_mm3;
-                label.push_str(&format!(", {pct:.0} % in dose grid"));
-            }
-            label.push(')');
-            ui.label(RichText::new(label).small().color(TEXT_PRIMARY));
-            ui.add_space(8.0);
-        }
-    });
 }
 
 #[cfg(test)]

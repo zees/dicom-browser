@@ -36,12 +36,16 @@ pub(super) struct Dvh {
     /// `volume_fraction` is monotonically non-increasing and in `[0, 1]`.
     pub(super) points: Vec<(f32, f32)>,
     /// Analytic closed-surface volume of the structure mesh in mm³ — the same
-    /// number the ROI table shows via `structure_volume_mm3`.
+    /// number the ROI table shows via `structure_volume_mm3`. Kept as the
+    /// reference the sampling tests below check against, even though no pane
+    /// displays it any more.
+    #[allow(dead_code)]
     pub(super) total_volume_mm3: f32,
     /// Volume actually integrated, i.e. the part of the structure that lies
     /// inside the dose grid (mm³). Below `total_volume_mm3` when the ROI
     /// extends past the dose grid, in which case the curve describes only that
-    /// sub-volume.
+    /// sub-volume. Test-only reader, as above.
+    #[allow(dead_code)]
     pub(super) sampled_volume_mm3: f32,
     /// Maximum dose value encountered inside the structure (Gy).
     pub(super) max_dose_gy: f32,
