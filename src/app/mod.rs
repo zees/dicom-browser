@@ -192,7 +192,9 @@ pub struct DicomBrowserApp {
 
 impl DicomBrowserApp {
     pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
-        Self::new_with_options(cc, true, true, ipc_rx, None, None, false)
+        // The Structure View drawer starts hidden; it opens on demand (View menu,
+        // or a tree action that fills it).
+        Self::new_with_options(cc, true, false, ipc_rx, None, None, false)
     }
 
     /// Address of the archive the active browser tab is connected to. Recorded

@@ -213,7 +213,7 @@ fn main() -> eframe::Result<()> {
                 Ok(Box::new(app::DicomBrowserApp::new_with_options(
                     cc,
                     true,
-                    true,
+                    false,
                     ipc_rx,
                     None,
                     startup_input.as_deref(),
