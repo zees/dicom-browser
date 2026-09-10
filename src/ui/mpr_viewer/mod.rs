@@ -207,6 +207,9 @@ pub struct MprViewer {
     /// When `true`, the DVH tooltip sorts entries alphabetically by name.
     /// When `false` (default), sorts by volume fraction at cursor (largest first).
     dvh_sort_alphabetical: bool,
+    /// When `true`, the DVH plot labels its dose axis in absolute Gy.
+    /// When `false` (default), as a percentage of the maximum dose.
+    dvh_dose_axis_gy: bool,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -415,6 +418,7 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
+            dvh_dose_axis_gy: false,
             markers: Vec::new(),
             geometry_items: Vec::new(),
             active_geometry_tool: GeometryTool::None,

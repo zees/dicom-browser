@@ -260,6 +260,8 @@ pub struct MprState {
     pub isodose_alpha: f32,
     #[serde(default)]
     pub dvh_sort_alphabetical: bool,
+    #[serde(default)]
+    pub dvh_dose_axis_gy: bool,
 
     /// Label of the selected alternate base image set, if not the native one.
     #[serde(default)]

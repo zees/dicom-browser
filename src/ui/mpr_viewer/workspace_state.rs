@@ -141,6 +141,7 @@ impl MprViewer {
             show_isodose_surfaces: self.show_isodose_surfaces,
             isodose_alpha: self.isodose_alpha,
             dvh_sort_alphabetical: self.dvh_sort_alphabetical,
+            dvh_dose_axis_gy: self.dvh_dose_axis_gy,
             selected_base_label,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
             reg_blend: Some(self.reg_blend),
@@ -205,6 +206,7 @@ impl MprViewer {
             *super::ISODOSE_ALPHA_RANGE.end(),
         );
         self.dvh_sort_alphabetical = st.dvh_sort_alphabetical;
+        self.dvh_dose_axis_gy = st.dvh_dose_axis_gy;
 
         if let Some(b) = st.reg_blend {
             self.reg_blend = b;
