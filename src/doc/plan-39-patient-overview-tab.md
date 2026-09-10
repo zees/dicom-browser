@@ -32,6 +32,8 @@ multi-tab grouping with no singleton anywhere. That's the right home.
 | Study scope | A Study-node request **re-scopes the patient's existing pinned tab** (no second tab) — same "same_scope reuses state" behavior as today, replayed through Rescan. |
 | Structure View panel | Left as-is (`QueryAttributes` only). Not touched by this plan. |
 | Addressing | State moves from `pi`/`si` (indices into one connection tab's tree snapshot) to `TabGroup` + `Arc<dyn DicomBackend>`, resolved once at open time — same pattern `Anonymize`/`Delete`/`MlcLeaves` tabs already use. |
+| Sort | **One shared sort control** (mode + direction) governs both sides at once — no independently-sorted panes. Each side keeps its own *filters* (image-only, group-by-study, grid/list), since those are type-specific. |
+| Relationship-aligned rows | Out of scope here — see "Future: linked layout" below. This plan ships plain, independently-filtered but jointly-sorted columns. |
 
 ## Current architecture (for context)
 
@@ -137,6 +139,13 @@ the shared chrome `overview_common.rs` already built in 8aed1bb (card/list geome
   globally — open question below).
 - Left = `series_overview::show_series_overview(...)`, right =
   `rt_bundle_viewer::show_rt_bundles(...)`, otherwise unchanged.
+- **One sort control, shared.** `OverviewViewOptions` is already the same type on
+  both `RtBundleState.view` and `SeriesOverviewState.view` — today each panel owns an
+  independent copy. The combined tab keeps a single `sort_mode`/`sort_dir` above the
+  split that writes into both sides' `view`, so "Date" or "Alphabetical" always
+  orders both columns consistently. Each side's other view options (image-only,
+  group-by-study, grid/list) stay independent — they're type-specific and have no
+  equivalent on the other side.
 
 ### 5. Card click-through actions need the tab's own identity, not `pi`
 
@@ -184,6 +193,30 @@ architecture.
   (`rt_bundle_cache`/`preview_cache`), Rescan semantics, and filter/sort/view options
   are unchanged — only their *addressing* (`pi`/`si` → `TabGroup`+backend) and their
   *home* (`BrowserTab` singleton → one `PatientOverview` `TabContent` per patient) move.
+
+## Future: linked layout (plan-40, not this plan)
+
+You raised a further idea worth recording for its own plan once this one has shipped:
+instead of two independently date-sorted columns, align each RT Bundle's row with the
+image series it was actually contoured on — so a plan created days after its planning
+CT still lands in that CT's row, with gaps where a series has no bundle (or a bundle's
+source series isn't in scope) rather than being folded into an approximate
+nearest-date guess.
+
+That needs a real, precise link, not proximity — DICOM already carries one:
+RTSTRUCT's `ReferencedFrameOfReferenceSequence → RTReferencedStudySequence →
+RTReferencedSeriesSequence → SeriesInstanceUID`. Nothing parses it today —
+`RtStructInfo` (`src/model/rt_bundle.rs:33`) carries the RTSTRUCT's *own* `series_uid`,
+not the image series it references — and the RT bundle SQLite cache's `rt_struct`
+table (`src/rt_bundle_cache/schema.rs`) has no column for it, so adding it is a schema
+migration, not just a struct field.
+
+Layout questions to settle when that plan is written: a series with more than one
+bundle (replans on the same CT) stacks multiple cards in its row; a bundle whose
+source series isn't in the currently-loaded scope needs a defined home (a trailing
+"Unlinked" group, still date-sorted, is the natural fallback); and "linked" would be a
+distinct third mode alongside Date/Alphabetical — rows can't be independently
+date-sorted and relationship-aligned simultaneously.
 
 ## Open questions for you
 
