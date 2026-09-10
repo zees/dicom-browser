@@ -1,8 +1,22 @@
 # Plan 40 — Transparent isodose surfaces in the 3D pane
 
-Status: **proposed** (2026-09-10). A per-viewer toggle for translucent isodose
-shells in the MPR 3D pane, with the transparency edited from the checkbox's
-hover tooltip.
+Status: **implemented** (2026-09-10). A per-viewer toggle for translucent
+isodose shells in the MPR 3D pane, with the transparency edited from the
+checkbox's hover tooltip.
+
+## As built — two deviations from the plan below
+
+1. **Per-shell alpha ramp.** The plan gave every shell `base_color.a = 1.0` and
+   let the global alpha do all the work. In practice a six-level nested set is
+   a wall: each shell contributes two blended faces (the blend pipeline does not
+   write depth), so at a flat 0.35 the hot spot sits behind ten of them and
+   disappears. Shells now carry a base alpha ramped `0.55 → 1.0` from the
+   coolest to the hottest level, which the slider still scales as a whole — one
+   slider, one meaning ("how solid is the dose"), a legible picture. The ramp is
+   a single expression in `gpu.rs`; deleting it restores the flat behaviour.
+2. **The tooltip reports built shells, not requested levels.** The top stop sits
+   at the grid maximum and normally has no surface, so the requested count
+   over-promised by one.
 
 ## Goal
 

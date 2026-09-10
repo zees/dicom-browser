@@ -54,6 +54,13 @@ pub use types::{
 };
 pub use viewport_render::labels::anatomical_edge_labels;
 
+/// Default opacity of the 3D pane's isodose shells. Low enough that a nested
+/// set stays legible with the hot spot visible through it.
+pub const DEFAULT_ISODOSE_ALPHA: f32 = 0.35;
+/// Opacity bounds for those shells. The floor is above zero so the toggle,
+/// not the slider, is what turns them off.
+pub const ISODOSE_ALPHA_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.0;
+
 // ---------------------------------------------------------------------------
 // MprViewer
 // ---------------------------------------------------------------------------
@@ -329,6 +336,16 @@ pub struct MprViewer {
     /// Whether setup beam overlays are drawn in the 3D pane.
     pub show_setup_beams: bool,
 
+    /// Whether translucent isodose shells are drawn in the 3D pane. One shell
+    /// per dose-wash colour stop, so the 3D levels and the 2D wash always
+    /// agree. The meshes are built only while this is on — see
+    /// `three_d::spawn_isodose_build`.
+    pub show_isodose_surfaces: bool,
+    /// Opacity of those shells in `[0.05, 1.0]`, edited from the checkbox's
+    /// hover tooltip. Applied per frame through the 3D camera uniform, so
+    /// dragging it never rebuilds or re-uploads a mesh.
+    pub isodose_alpha: f32,
+
     /// Index into `structures` of the contour currently under the cursor in
     /// any of the three MPR viewports. Drives cross-viewport highlight, the
     /// ROI tooltip, and the matching DVH curve highlight. Updated each frame
@@ -445,6 +462,8 @@ impl MprViewer {
             show_skin_surface: true,
             show_treatment_beams: true,
             show_setup_beams: false,
+            show_isodose_surfaces: false,
+            isodose_alpha: DEFAULT_ISODOSE_ALPHA,
             hovered_structure: None,
             hovered_vertex: None,
             maximized_quadrant: None,

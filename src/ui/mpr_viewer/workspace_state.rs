@@ -138,6 +138,8 @@ impl MprViewer {
             show_skin_surface: self.show_skin_surface,
             show_treatment_beams: self.show_treatment_beams,
             show_setup_beams: self.show_setup_beams,
+            show_isodose_surfaces: self.show_isodose_surfaces,
+            isodose_alpha: self.isodose_alpha,
             dvh_sort_alphabetical: self.dvh_sort_alphabetical,
             selected_base_label,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
@@ -195,6 +197,13 @@ impl MprViewer {
         self.show_skin_surface = st.show_skin_surface;
         self.show_treatment_beams = st.show_treatment_beams;
         self.show_setup_beams = st.show_setup_beams;
+        self.show_isodose_surfaces = st.show_isodose_surfaces;
+        // Clamp rather than trust the file: a hand-edited 0 would restore
+        // shells that are switched on but invisible.
+        self.isodose_alpha = st.isodose_alpha.clamp(
+            *super::ISODOSE_ALPHA_RANGE.start(),
+            *super::ISODOSE_ALPHA_RANGE.end(),
+        );
         self.dvh_sort_alphabetical = st.dvh_sort_alphabetical;
 
         if let Some(b) = st.reg_blend {

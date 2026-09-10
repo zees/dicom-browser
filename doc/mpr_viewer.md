@@ -176,8 +176,9 @@ A 3-D surface rendering built from the loaded image volume:
 - A translucent skin iso-surface (the body envelope) and, where one exists, an opaque bone surface inside it. Toggle either with **Show skin iso-surface** / **Show bone iso-surface**; visible RT structure meshes are rendered so internal structures show through.
 - Patient orientation labels (L/R/A/P/S/I) and coloured axis lines at the viewport edges.
 - RT Plan beams can be overlaid: **Display treatment beams** (red) and **Display setup beams** (blue) draw lines from source to isocenter (arc paths when the gantry rotates). Hover a beam line for a tooltip with beam name, gantry/couch angles, and SAD.
+- **Show isodose surfaces** — translucent dose shells, one per colour stop of the dose wash and in that stop's colour, so the 3D levels and the 2D wash always mean the same thing. The checkbox appears only when a dose wash is displayed. **Hover it** to open a tooltip with a slider and an entry field for the transparency (5–100 %, default 35 %) — move the pointer into the tooltip to use them. Cooler (outer) levels are drawn more transparent than hotter ones so the high-dose region stays visible through them; the slider scales all of them together. Levels below the wash's lower display threshold, and any level above the maximum in the dose grid, have no surface and are skipped. Changing a stop's Gy value re-builds the affected shell; changing only its colour recolours without a rebuild.
 
-**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the image volume…"*.
+**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the image volume…"*. Isodose shells are meshed in the background the first time they are switched on, and again whenever the displayed dose or its levels change.
 
 #### How the surfaces are found
 

@@ -15,6 +15,7 @@ use std::sync::mpsc;
 mod camera;
 mod gpu;
 mod iso;
+mod isodose;
 mod mask;
 mod mesher;
 mod mr_surface;
@@ -23,6 +24,7 @@ mod shaders;
 pub(super) use camera::build_view_proj;
 pub(super) use gpu::{MeshUpload, ThreeDPaintCallback, ensure_renderer};
 pub(super) use iso::spawn_iso_build;
+pub(super) use isodose::{IsodoseBuildResult, IsodoseShell, spawn_isodose_build};
 pub(super) use mesher::structure_to_surface_with_offset;
 
 /// Monotonic, process-wide source of generation IDs. Used so every
@@ -62,6 +64,19 @@ pub(super) struct ThreeDState {
     /// to detect structure visibility changes and bump `generation` so the
     /// next paint reuploads.
     pub(super) last_structures_signature: u64,
+
+    // Isodose shells — built lazily, and only while the toggle is on.
+    /// Meshed dose levels, ascending by `level_gy`. Colours are *not* stored
+    /// here: they are resolved from the current dose stops at upload time, so
+    /// recolouring a stop never re-meshes.
+    pub(super) isodose: Vec<IsodoseShell>,
+    pub(super) isodose_pending: Option<mpsc::Receiver<IsodoseBuildResult>>,
+    /// Geometry signature the cached shells were built for — the dose grid's
+    /// identity plus the level list. A mismatch (new dose selection, a moved
+    /// stop, a changed display floor) is what triggers a rebuild, so no
+    /// explicit invalidation has to be sprinkled through the dose paths.
+    /// Colours are excluded on purpose.
+    pub(super) isodose_signature: u64,
 }
 
 impl ThreeDState {
@@ -79,6 +94,9 @@ impl ThreeDState {
             build_failed: false,
             generation: fresh_generation(),
             last_structures_signature: 0,
+            isodose: Vec::new(),
+            isodose_pending: None,
+            isodose_signature: 0,
         }
     }
 
@@ -95,6 +113,9 @@ impl ThreeDState {
         // counter (e.g. both at 1 after their first build).
         self.generation = fresh_generation();
         self.last_structures_signature = 0;
+        self.isodose = Vec::new();
+        self.isodose_pending = None;
+        self.isodose_signature = 0;
     }
 }
 

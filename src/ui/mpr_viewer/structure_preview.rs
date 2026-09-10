@@ -193,6 +193,8 @@ impl StructurePreview {
             skin: None,
             bone: None,
             structures: vec![(surface, self.color)],
+            // The single-structure preview never shows dose.
+            isodose: Vec::new(),
         };
         let callback = ThreeDPaintCallback {
             view_proj,
@@ -200,6 +202,7 @@ impl StructurePreview {
             light_dir,
             generation: self.generation,
             viewport_size,
+            isodose_alpha: 1.0,
             upload: Some(upload),
         };
         painter.add(eframe::egui_wgpu::Callback::new_paint_callback(

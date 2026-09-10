@@ -15,6 +15,120 @@ pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
     }
     ui.checkbox(&mut viewer.show_bone_surface, "Show bone iso-surface");
     ui.checkbox(&mut viewer.show_skin_surface, "Show skin iso-surface");
+
+    // Isodose shells — only offered where there is a dose wash to take the
+    // levels from, mirroring how the beam boxes above need an RT plan.
+    let Some(requested) = dose_wash_overlay(viewer).map(|ov| isodose_levels(ov).len()) else {
+        return;
+    };
+    // Report what is actually on screen once the build lands: the top stop
+    // sits at the grid maximum and usually has no surface to show, so the
+    // requested count would over-promise.
+    let n_levels = match viewer.three_d_state.isodose.len() {
+        0 => requested,
+        built => built,
+    };
+
+    // Snapshot + deferred changes: the tooltip closure edits local copies, so
+    // it never holds a borrow of `viewer` across the checkbox's own borrow.
+    let mut show = viewer.show_isodose_surfaces;
+    let mut percent = viewer.isodose_alpha * 100.0;
+    let range = super::super::ISODOSE_ALPHA_RANGE;
+    let (lo, hi) = (*range.start() * 100.0, *range.end() * 100.0);
+
+    // The tooltip holds interactive widgets, which is what keeps it open while
+    // the pointer travels into it (egui only lets a tooltip "stick" when it
+    // has something to interact with).
+    ui.checkbox(&mut show, "Show isodose surfaces")
+        .on_hover_ui(|ui| {
+            ui.label(RichText::new("Isodose surface transparency").small());
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut percent, lo..=hi).show_value(false));
+                ui.add(
+                    egui::DragValue::new(&mut percent)
+                        .speed(1.0)
+                        .range(lo..=hi)
+                        .suffix(" %"),
+                );
+            });
+            ui.label(
+                RichText::new(match n_levels {
+                    0 => "No dose level above the wash's display threshold.".to_owned(),
+                    1 => "1 level, taken from the dose wash.".to_owned(),
+                    n => format!("{n} levels, taken from the dose wash."),
+                })
+                .small()
+                .color(TEXT_SECONDARY),
+            );
+        });
+
+    viewer.show_isodose_surfaces = show;
+    viewer.isodose_alpha = (percent / 100.0).clamp(*range.start(), *range.end());
+}
+
+/// The visible dose-wash overlay — the single source of both the isodose
+/// levels and their colours, so the 3D shells can never disagree with the 2D
+/// wash about what a colour means.
+fn dose_wash_overlay(viewer: &MprViewer) -> Option<&crate::model::OverlayLayer> {
+    viewer
+        .overlays
+        .iter()
+        .find(|o| o.visible && o.colormap == crate::model::Colormap::Wash)
+}
+
+/// Dose levels to surface, ascending: the wash's colour stops at or above its
+/// lower display threshold. Below that threshold the 2D wash draws nothing, so
+/// a 3D shell there would contradict it.
+fn isodose_levels(ov: &crate::model::OverlayLayer) -> Vec<f32> {
+    let mut levels: Vec<f32> = ov
+        .dose_stops
+        .iter()
+        .map(|s| s.dose_gy)
+        .filter(|g| *g > 0.0 && *g >= ov.display_range.0)
+        .collect();
+    levels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    levels
+}
+
+/// Colour for a meshed level: the stop nearest it in dose. Looked up at upload
+/// time rather than baked into the mesh, so recolouring a stop never re-meshes.
+fn isodose_color(ov: &crate::model::OverlayLayer, level_gy: f32) -> Color32 {
+    ov.dose_stops
+        .iter()
+        .min_by(|a, b| {
+            (a.dose_gy - level_gy)
+                .abs()
+                .partial_cmp(&(b.dose_gy - level_gy).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|s| s.color)
+        .unwrap_or(Color32::WHITE)
+}
+
+/// Identity of the dose geometry the shells were meshed from: the grid itself
+/// plus the requested levels. Colours are deliberately absent — they are
+/// resolved at upload time, so a recolour must not invalidate the meshes.
+fn isodose_geometry_signature(ov: &crate::model::OverlayLayer, levels: &[f32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Pointer identity alone would be ambiguous after a free/realloc, so the
+    // grid's shape and placement go in with it.
+    (std::sync::Arc::as_ptr(&ov.volume) as usize).hash(&mut hasher);
+    ov.volume.data.shape().hash(&mut hasher);
+    for c in ov.volume.origin {
+        c.to_bits().hash(&mut hasher);
+    }
+    let (dz, dy, dx) = ov.volume.spacing;
+    for s in [dz, dy, dx] {
+        s.to_bits().hash(&mut hasher);
+    }
+    for c in ov.iop {
+        c.to_bits().hash(&mut hasher);
+    }
+    for l in levels {
+        l.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 pub(super) fn render_three_d(
@@ -80,6 +194,9 @@ pub(super) fn render_three_d(
     if just_built {
         ui.ctx().request_repaint();
     }
+
+    // ── Isodose shells: drain a finished build, start a stale one ───────────
+    sync_isodose_build(viewer, ui);
 
     // ── Kick off a build if we don't have one yet ───────────────────────────
     if !viewer.three_d_state.build_started
@@ -206,12 +323,20 @@ pub(super) fn render_three_d(
 
     // ── Snapshot meshes + structures for the upload path ────────────────────
     let structure_uploads = collect_structure_uploads(viewer);
+    let isodose_uploads = collect_isodose_uploads(viewer);
     // Fold per-frame toggleable flags into the upload signature so a change
     // (e.g. user disabling the bone or skin surface) bumps the generation
     // and forces the GPU cache to re-upload with the new mesh selection.
+    // `isodose_alpha` is deliberately NOT in here — it travels in the camera
+    // uniform, so dragging the slider costs no re-upload.
     let upload_signature = structure_signature(&structure_uploads)
         ^ (viewer.show_bone_surface as u64)
-        ^ ((viewer.show_skin_surface as u64) << 1);
+        ^ ((viewer.show_skin_surface as u64) << 1)
+        ^ ((viewer.show_isodose_surfaces as u64) << 2)
+        ^ structure_signature(&isodose_uploads).rotate_left(17)
+        // Which levels these shells stand for. Triangle counts alone could in
+        // principle repeat across a re-mesh; the geometry signature cannot.
+        ^ viewer.three_d_state.isodose_signature.rotate_left(43);
     if upload_signature != viewer.three_d_state.last_structures_signature {
         viewer.three_d_state.last_structures_signature = upload_signature;
         // Pull a fresh globally-unique id so the shared GPU cache definitely
@@ -233,6 +358,7 @@ pub(super) fn render_three_d(
             None
         },
         structures: structure_uploads,
+        isodose: isodose_uploads,
     };
     let callback = three_d::ThreeDPaintCallback {
         view_proj,
@@ -240,6 +366,7 @@ pub(super) fn render_three_d(
         light_dir,
         generation: viewer.three_d_state.generation,
         viewport_size,
+        isodose_alpha: viewer.isodose_alpha,
         upload: Some(upload),
     };
 
@@ -846,6 +973,88 @@ pub(super) fn collect_structure_uploads(
         }
     }
     out
+}
+
+/// Keep the cached isodose shells in step with the dose that is on screen:
+/// drain a finished background build, and start one whenever the shells are
+/// stale (a new dose selection, a moved stop, a changed display threshold).
+///
+/// Nothing is built while the toggle is off, so users who never ask for dose
+/// surfaces never pay for them.
+fn sync_isodose_build(viewer: &mut MprViewer, ui: &mut Ui) {
+    // Drain first — a build started before the toggle was switched off should
+    // still be collected rather than leaked.
+    if let Some(rx) = viewer.three_d_state.isodose_pending.take() {
+        match rx.try_recv() {
+            Ok(result) => {
+                // Accept only while the request still describes what is shown.
+                if result.signature == viewer.three_d_state.isodose_signature {
+                    log::info!(
+                        "[3D] isodose build delivered to UI: {} shell(s)",
+                        result.shells.len()
+                    );
+                    viewer.three_d_state.isodose = result.shells;
+                    ui.ctx().request_repaint();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                viewer.three_d_state.isodose_pending = Some(rx);
+                ui.ctx().request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("[3D] isodose build channel disconnected (build failed)");
+            }
+        }
+    }
+
+    if !viewer.show_isodose_surfaces {
+        return;
+    }
+    let Some(ov) = dose_wash_overlay(viewer) else {
+        return;
+    };
+    let levels = isodose_levels(ov);
+    let signature = isodose_geometry_signature(ov, &levels);
+    if signature == viewer.three_d_state.isodose_signature {
+        return;
+    }
+
+    // Stale: drop what we have and mesh the current levels in the background.
+    // The dose grid is already in absolute patient LPS — same frame as the
+    // skin/bone meshes — so the shells need no origin shift.
+    let dose = std::sync::Arc::clone(&ov.volume);
+    let iop = ov.iop;
+    viewer.three_d_state.isodose_signature = signature;
+    viewer.three_d_state.isodose = Vec::new();
+    if levels.is_empty() {
+        viewer.three_d_state.isodose_pending = None;
+        return;
+    }
+    viewer.three_d_state.isodose_pending = Some(three_d::spawn_isodose_build(
+        dose,
+        iop,
+        levels,
+        viewer.iso_smoothing.blur_passes(),
+        signature,
+    ));
+    ui.ctx().request_repaint();
+}
+
+/// Pair each cached shell with its current dose-wash colour, ascending by
+/// level so the paint order puts hotter levels on top.
+fn collect_isodose_uploads(viewer: &MprViewer) -> Vec<(three_d::SurfaceMesh, egui::Color32)> {
+    if !viewer.show_isodose_surfaces {
+        return Vec::new();
+    }
+    let Some(ov) = dose_wash_overlay(viewer) else {
+        return Vec::new();
+    };
+    viewer
+        .three_d_state
+        .isodose
+        .iter()
+        .map(|shell| (shell.mesh.clone(), isodose_color(ov, shell.level_gy)))
+        .collect()
 }
 
 pub(super) fn structure_signature(uploads: &[(three_d::SurfaceMesh, egui::Color32)]) -> u64 {

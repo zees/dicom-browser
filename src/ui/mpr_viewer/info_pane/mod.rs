@@ -82,7 +82,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
     },
     InfoPanePlugin {
         kind: InfoPaneKind::RoiTable,
-        label: "ROIs",
+        label: "Objects",
         category: PaneCategory::Meta,
         is_visible: |viewer| !viewer.structures.is_empty(),
         render: render_roi_table,

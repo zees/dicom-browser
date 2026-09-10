@@ -62,6 +62,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_isodose_alpha() -> f32 {
+    crate::ui::mpr_viewer::DEFAULT_ISODOSE_ALPHA
+}
+
 impl Workspace {
     /// Build a header with the current timestamp and app version. Callers fill
     /// in `connections`/`tabs`.
@@ -248,6 +252,12 @@ pub struct MprState {
     pub show_treatment_beams: bool,
     #[serde(default)]
     pub show_setup_beams: bool,
+    #[serde(default)]
+    pub show_isodose_surfaces: bool,
+    /// Needs its own default: a plain `#[serde(default)]` would restore 0.0
+    /// (fully invisible shells) for workspaces written before this existed.
+    #[serde(default = "default_isodose_alpha")]
+    pub isodose_alpha: f32,
     #[serde(default)]
     pub dvh_sort_alphabetical: bool,
 

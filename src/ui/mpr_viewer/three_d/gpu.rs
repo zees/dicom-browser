@@ -24,6 +24,13 @@ struct CameraUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     light_dir: [f32; 4],
+    /// `.x` = global isodose alpha, applied by the shader to any material
+    /// flagged with `params.w = 1.0`. It rides here rather than in the
+    /// per-mesh material buffers because this uniform is rewritten every frame
+    /// anyway — so dragging the transparency slider costs one small buffer
+    /// write instead of re-uploading every vertex buffer in the scene.
+    /// `.yzw` are reserved padding.
+    extra: [f32; 4],
 }
 
 #[repr(C)]
@@ -31,7 +38,9 @@ struct CameraUniform {
 struct MaterialUniform {
     /// base_color.rgb, base_color.a = alpha for blending.
     base_color: [f32; 4],
-    /// .x = ambient, .y = diffuse, .z = specular (currently unused), .w = unused.
+    /// .x = ambient, .y = diffuse, .z = specular (currently unused),
+    /// .w = 1.0 marks an isodose shell, whose alpha the shader scales by the
+    /// live `CameraUniform::extra.x`. Every other material leaves it at 0.
     params: [f32; 4],
 }
 
@@ -75,6 +84,9 @@ struct GpuMeshes {
     skin: Option<GpuMesh>,
     bone: Option<GpuMesh>,
     structures: Vec<StructureGpuMesh>,
+    /// Isodose shells, ascending by dose level — the order they are drawn in,
+    /// so hotter levels paint over cooler ones.
+    isodose: Vec<GpuMesh>,
 }
 
 struct GpuMesh {
@@ -428,6 +440,9 @@ pub(in super::super) struct ThreeDPaintCallback {
     pub(in super::super) light_dir: [f32; 3],
     pub(in super::super) generation: u64,
     pub(in super::super) viewport_size: (u32, u32),
+    /// Opacity of the isodose shells in `[0, 1]`. Applied per frame through
+    /// the camera uniform, so changing it never invalidates the mesh cache.
+    pub(in super::super) isodose_alpha: f32,
     /// Snapshot of the CPU meshes — moved into the callback for upload when
     /// the GPU cache is out of date. `None` means "use whatever is cached".
     pub(in super::super) upload: Option<MeshUpload>,
@@ -437,6 +452,8 @@ pub(in super::super) struct MeshUpload {
     pub(in super::super) skin: Option<SurfaceMesh>,
     pub(in super::super) bone: Option<SurfaceMesh>,
     pub(in super::super) structures: Vec<(SurfaceMesh, Color32)>,
+    /// Isodose shells with their dose-wash colours, ascending by level.
+    pub(in super::super) isodose: Vec<(SurfaceMesh, Color32)>,
 }
 
 impl CallbackTrait for ThreeDPaintCallback {
@@ -457,12 +474,13 @@ impl CallbackTrait for ThreeDPaintCallback {
             && renderer.cached_generation != self.generation
         {
             info!(
-                "[3D] gpu upload gen {} -> {}: skin_v={} bone_v={} structures={}",
+                "[3D] gpu upload gen {} -> {}: skin_v={} bone_v={} structures={} isodose={}",
                 renderer.cached_generation,
                 self.generation,
                 upload.skin.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
                 upload.bone.as_ref().map(|m| m.vertices.len()).unwrap_or(0),
                 upload.structures.len(),
+                upload.isodose.len(),
             );
             log_mesh_aabb("skin", upload.skin.as_ref().map(|m| m.vertices.as_slice()));
             log_mesh_aabb("bone", upload.bone.as_ref().map(|m| m.vertices.as_slice()));
@@ -512,10 +530,45 @@ impl CallbackTrait for ThreeDPaintCallback {
                     structures.push(StructureGpuMesh { mesh: gpu });
                 }
             }
+            // Isodose shells. `params.w = 1.0` hands the transparency to the
+            // per-frame camera uniform; the base alpha carries a gentle ramp
+            // so the *cooler, outer* shells are the more transparent ones.
+            // Without it a nested set is a wall: each shell contributes two
+            // blended faces, so with six levels at a flat alpha the hot spot
+            // would sit behind ten of them and vanish. The slider still scales
+            // the whole ramp, so it keeps meaning "how solid is the dose".
+            let n_isodose = upload.isodose.len();
+            let mut isodose = Vec::with_capacity(n_isodose);
+            for (i, (mesh, color)) in upload.isodose.iter().enumerate() {
+                let base_alpha = if n_isodose <= 1 {
+                    1.0
+                } else {
+                    0.55 + 0.45 * (i as f32 / (n_isodose - 1) as f32)
+                };
+                let material = MaterialUniform {
+                    base_color: [
+                        color.r() as f32 / 255.0,
+                        color.g() as f32 / 255.0,
+                        color.b() as f32 / 255.0,
+                        base_alpha,
+                    ],
+                    params: [0.22, 0.85, 0.0, 1.0],
+                };
+                if let Some(gpu) = build_gpu_mesh(
+                    device,
+                    &renderer.material_bg_layout,
+                    mesh,
+                    material,
+                    &format!("isodose_{i}"),
+                ) {
+                    isodose.push(gpu);
+                }
+            }
             renderer.cached = Some(GpuMeshes {
                 skin,
                 bone,
                 structures,
+                isodose,
             });
             renderer.cached_generation = self.generation;
         }
@@ -594,6 +647,7 @@ impl CallbackTrait for ThreeDPaintCallback {
                 1.0,
             ],
             light_dir: [self.light_dir[0], self.light_dir[1], self.light_dir[2], 0.0],
+            extra: [self.isodose_alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&renderer.camera_buf, 0, bytemuck::bytes_of(&camera));
 
@@ -645,6 +699,15 @@ impl CallbackTrait for ThreeDPaintCallback {
                 pass.set_index_buffer(s.mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..s.mesh.nidx, 0, 0..1);
             }
+            // Isodose shells over the structures, ascending by level: the blend
+            // pipeline does not write depth, so paint order *is* layer order
+            // for transparent geometry and the hotter levels end up on top.
+            for d in &meshes.isodose {
+                pass.set_bind_group(1, &d.material_bg, &[]);
+                pass.set_vertex_buffer(0, d.vbuf.slice(..));
+                pass.set_index_buffer(d.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..d.nidx, 0, 0..1);
+            }
             // Skin last, blended on top of everything.
             if let Some(s) = meshes.skin.as_ref() {
                 pass.set_bind_group(1, &s.material_bg, &[]);
@@ -655,10 +718,11 @@ impl CallbackTrait for ThreeDPaintCallback {
             let bone_n = meshes.bone.as_ref().map(|b| b.nidx).unwrap_or(0);
             let skin_n = meshes.skin.as_ref().map(|s| s.nidx).unwrap_or(0);
             debug!(
-                "[3D] offscreen pass drew bone={} skin={} structures={} viewport={}x{} cam=({:.1},{:.1},{:.1})",
+                "[3D] offscreen pass drew bone={} skin={} structures={} isodose={} viewport={}x{} cam=({:.1},{:.1},{:.1})",
                 bone_n,
                 skin_n,
                 meshes.structures.len(),
+                meshes.isodose.len(),
                 self.viewport_size.0,
                 self.viewport_size.1,
                 self.camera_pos[0],
