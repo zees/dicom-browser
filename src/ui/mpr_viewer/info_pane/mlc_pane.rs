@@ -376,7 +376,7 @@ pub(super) fn render_mlc_view(
     // statement.
     let patient_position_stated = viewer.stated_patient_position(Some(&beam)).is_some();
     let projection =
-        bev::compute_bev_projection(&vol, iop, &cp, patient_position, Some(iso_center), None);
+        bev::compute_bev_projection(&vol, iop, &cp, patient_position, Some(iso_center));
 
     // Jaws: use current CP, fall back to first CP that has the data.
     let jaws_x = cp

@@ -22,7 +22,7 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 
 The names above are the ones a head-first-supine transversal scan produces. Each viewport is in fact labelled from the **patient orientation of the data** — see [Plane labels](#plane-labels).
 
-Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, Overlay, or BEV). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
+Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, or Overlay). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
 
 The three viewports share a common 3-D cursor. Moving the cursor in any viewport instantly updates the slice position shown in the other two.
 
@@ -158,7 +158,7 @@ Dragging any value moves the cursor to the new position, updating all three view
 
 Below the cursor section, buttons switch between the available panes. Only panes relevant to the currently loaded data are shown; the active pane's button is highlighted. There are two groups:
 
-- **View panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**, **BEV**.
+- **View panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**.
 - **Meta panes** (independent of the View pane) render inside the sidebar: **ROIs**, **Dose**, **Geometry**.
 
 The **3D**, **DVH**, and **MLC** View panes have a **⛶** button (top-right) to maximise the pane over all four viewports; **⊟** restores the four-quadrant layout.
@@ -212,9 +212,9 @@ The MR path also reads the sequence from the series — weighting (T1, T2, PD, F
 
 ### MLC Pane
 
-**Button:** `MLC` — **when shown:** an RT Plan is loaded.
+**Button:** `MLC` — **when shown:** an RT Plan is loaded; also serves as the default fallback View pane.
 
-A beam's-eye-view (BEV) at the beam isocenter plane:
+A beam's-eye view at the beam isocenter plane:
 
 - An oblique CT slice through the beam plane as background, with visible ROI contours overlaid. The plane is drawn in the machine's frame — cranial up, or, for a beam with a table kick, the couch's long axis up — so the leaves lie over the anatomy at the angle the machine delivers them. A non-coplanar beam therefore shows the patient rotated by the table angle, and its plane sweeps from coronal toward axial as the gantry turns.
 - Jaw boundaries and MLC leaf positions drawn as an aperture, rotated by the collimator angle. By default only the leaves that *move* during the beam are drawn, faded back from their tips so they do not cover the anatomy; **Full leaves** draws every leaf at its full length as a hard outline, the way the [MLC viewer](viewers.md#mlc-viewer) does.
@@ -261,12 +261,6 @@ Controls the blending of two co-registered volumes:
 | Show secondary checkbox | Toggle visibility of the secondary volume |
 
 Adjust the blend slider to smoothly transition between the two images and evaluate registration quality.
-
-### BEV Pane
-
-**Button:** `BEV` — **when shown:** an RT Plan is loaded; also serves as the default fallback View pane.
-
-Displays a beam's-eye-view rendering with jaw and MLC overlays (see the MLC pane). With no image volume or plan attached it shows a short placeholder message.
 
 ---
 

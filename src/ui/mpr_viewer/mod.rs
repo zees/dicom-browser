@@ -434,7 +434,7 @@ impl MprViewer {
             series_date: String::new(),
             series_time: String::new(),
             patient,
-            active_info_pane: InfoPaneKind::Bev,
+            active_info_pane: InfoPaneKind::MlcView,
             active_meta_pane: None,
             rt_plan: None,
             image_patient_position: None,
@@ -765,13 +765,12 @@ impl MprViewer {
             if !avail.contains(hover_pos) {
                 return 0.0;
             }
-            // Custom-GPU info panes (BEV / MLC / 3D) handle their own
+            // Custom-GPU info panes (MLC / 3D) handle their own
             // Ctrl+scroll zoom; don't also drive the MPR zoom when the cursor
             // is over them. The check covers both normal and maximized layout
             // because `info_content_rect` already expands when maximized.
             if info_visible
-                && (self.active_info_pane == InfoPaneKind::Bev
-                    || self.active_info_pane == InfoPaneKind::MlcView
+                && (self.active_info_pane == InfoPaneKind::MlcView
                     || self.active_info_pane == InfoPaneKind::ThreeD)
                 && info_content_rect.contains(hover_pos)
             {

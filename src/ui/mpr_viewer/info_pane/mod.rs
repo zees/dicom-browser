@@ -4,7 +4,6 @@ use super::MprViewer;
 use super::types::{InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags};
 
 // Submodule declarations
-mod bev_pane;
 mod dose_wash;
 mod dvh_pane;
 mod geometry_pane;
@@ -15,7 +14,6 @@ mod roi_table;
 pub(in crate::ui::mpr_viewer) mod three_d_pane;
 
 // Re-export submodule functions used by this mod
-use bev_pane::{render_bev_dummy, show_bev_meta_controls};
 use dose_wash::render_dose_wash;
 use dvh_pane::render_dvh;
 use geometry_pane::{render_geometry, render_geometry_compact};
@@ -109,13 +107,6 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         category: PaneCategory::View,
         is_visible: |viewer| viewer.reg_secondary.is_some(),
         render: render_registration_overlay,
-    },
-    InfoPanePlugin {
-        kind: InfoPaneKind::Bev,
-        label: "BEV",
-        category: PaneCategory::View,
-        is_visible: |viewer| viewer.rt_plan.is_some(),
-        render: render_bev_dummy,
     },
 ];
 
@@ -320,10 +311,6 @@ fn show_meta_info_section(
         show_mlc_beam_selector(viewer, ui);
         ui.add_space(6.0);
     }
-    if viewer.active_info_pane == InfoPaneKind::Bev {
-        show_bev_meta_controls(viewer, ui);
-        ui.add_space(6.0);
-    }
 
     // Toggle buttons for visible Meta panes — mutually exclusive.
     let visible_meta: Vec<&'static InfoPanePlugin> = INFO_PANES
@@ -412,7 +399,6 @@ pub(super) fn show_info_content(
     // area — skip the header and scroll wrapper so nothing intercepts their events.
     if viewer.active_info_pane == InfoPaneKind::MlcView
         || viewer.active_info_pane == InfoPaneKind::ThreeD
-        || viewer.active_info_pane == InfoPaneKind::Bev
     {
         (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
     } else {

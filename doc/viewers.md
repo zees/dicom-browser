@@ -1,6 +1,6 @@
 # Viewers
 
-Specialised viewers for particular object types. The [MPR Viewer](mpr_viewer.md) (image series, RT structures/dose/registration, 3D, BEV) is documented separately.
+Specialised viewers for particular object types. The [MPR Viewer](mpr_viewer.md) (image series, RT structures/dose/registration, 3D, MLC) is documented separately.
 
 ---
 

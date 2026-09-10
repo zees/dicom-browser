@@ -223,7 +223,7 @@ pub struct MprState {
     #[serde(default)]
     pub maximized_quadrant: Option<String>,
     /// Active info-pane tab: `"roi" | "dose" | "markers" | "registration" |
-    /// "bev" | "dvh" | "mlc" | "three_d"`.
+    /// "dvh" | "mlc" | "three_d"`.
     #[serde(default)]
     pub active_info_pane: Option<String>,
 
@@ -292,17 +292,13 @@ pub struct MprState {
     pub geometry: Vec<GeometryDto>,
 }
 
-/// Beam's-eye-view camera/parameters.
+/// Beam selection and MLC-view parameters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BevCamera {
     #[serde(default)]
     pub active_beam: usize,
     #[serde(default)]
     pub active_control_point: usize,
-    #[serde(default)]
-    pub extent_mm: f32,
-    #[serde(default)]
-    pub zoom: f32,
     #[serde(default)]
     pub window_center: f64,
     #[serde(default)]

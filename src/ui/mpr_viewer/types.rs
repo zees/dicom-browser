@@ -58,7 +58,6 @@ pub(super) enum InfoPaneKind {
     DoseWash,
     Markers,
     Registration,
-    Bev,
     Dvh,
     MlcView,
     ThreeD,
@@ -172,15 +171,8 @@ impl ShadowKey {
 pub(super) struct BevState {
     pub(super) active_beam: usize,
     pub(super) active_control_point: usize,
-    pub(super) requested_size_px: usize,
-    pub(super) base_extent_mm: f32,
-    pub(super) extent_mm: f32,
-    pub(super) zoom: f32,
     pub(super) window_center: f64,
     pub(super) window_width: f64,
-    pub(super) tex: Option<TextureHandle>,
-    pub(super) dirty: bool,
-    pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
     pub(super) mlc_view_zoom: f32,
     /// Draw every leaf at its full length, the way the standalone MLC viewer
     /// does, instead of fading out only the leaves that move during the beam.
@@ -207,15 +199,8 @@ impl BevState {
         Self {
             active_beam: 0,
             active_control_point: 0,
-            requested_size_px: 0,
-            base_extent_mm: 150.0,
-            extent_mm: 150.0,
-            zoom: 1.5,
             window_center: 40.0,
             window_width: 400.0,
-            tex: None,
-            dirty: true,
-            pending: None,
             mlc_view_zoom: 1.0,
             mlc_full_leaves: false,
             mlc_background: MlcBackground::Image,
@@ -230,22 +215,14 @@ impl BevState {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.dirty = true;
         self.beam_plane_dirty = true;
     }
 
     pub(super) fn reset(&mut self) {
         self.active_beam = 0;
         self.active_control_point = 0;
-        self.requested_size_px = 0;
-        self.base_extent_mm = 150.0;
-        self.extent_mm = 150.0;
-        self.zoom = 1.5;
         self.window_center = 40.0;
         self.window_width = 400.0;
-        self.tex = None;
-        self.dirty = true;
-        self.pending = None;
         self.mlc_view_zoom = 1.0;
         self.mlc_full_leaves = false;
         self.mlc_background = MlcBackground::Image;

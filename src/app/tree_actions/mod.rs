@@ -623,7 +623,7 @@ impl DicomBrowserApp {
                         rtstruct_sop_class_uid,
                     ) else {
                         self.status =
-                            "RT Plan BEV requires a linked RT Structure Set with image data."
+                            "RT Plan view requires a linked RT Structure Set with image data."
                                 .to_owned();
                         continue;
                     };

@@ -86,7 +86,6 @@ impl MprViewer {
         }
         self.image_interpolation = mode;
         self.placeholder_tex = None;
-        self.bev_state.tex = None;
         self.bev_state.beam_plane_tex = None;
         self.bev_state.invalidate();
         for vp in &mut self.viewports {
