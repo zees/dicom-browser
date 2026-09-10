@@ -2,16 +2,17 @@
 //! Bundles panel.
 //!
 //! Both answer "what does this patient have?" over different objects, so they
-//! wear the same clothes: a patient line, one control row (filter, sort key,
+//! wear the same clothes: a header row, one control row (filter, sort key,
 //! sort direction, grid-or-list), and the same card geometry in grid view.
 //! Anything drawn in both panels belongs here, so a change to one cannot leave
-//! the other behind.
+//! the other behind. The patient's own name and ID are drawn once by the
+//! combined tab above both panels, not here.
 //!
 //! What is *not* shared is the inside of a card and the shape of a list row: a
 //! series card holds a thumbnail and a bundle card a completeness box, and the
 //! bundle list keeps its collapsing detail rows. Those live with their panels.
 
-use egui::{Color32, FontId, Rect, RichText, Sense, Ui, Vec2};
+use egui::{Color32, FontId, Rect, Sense, Ui, Vec2};
 
 use crate::model::{OverviewSort, OverviewViewMode, OverviewViewOptions};
 
@@ -155,49 +156,36 @@ pub fn paint_card_menu(
 // Header
 // ---------------------------------------------------------------------------
 
-/// The patient line: name, then ID in the panel's accent, then the study scope
-/// on its own smaller line. Both panels open with exactly this.
+/// Each panel's own header row: right-aligned controls only (the RT panel's
+/// Rescan button, the Series panel's thumbnail progress). Both panels open with
+/// exactly this.
 ///
-/// `trailing` draws right-aligned controls on the name's line (the RT panel's
-/// Rescan button, the Series panel's thumbnail progress).
-pub fn show_scope_header(
-    ui: &mut Ui,
-    patient_name: &str,
-    patient_id: &str,
-    scope_label: &str,
-    trailing: impl FnOnce(&mut Ui),
-) {
+/// It used to carry the patient name/ID and a study-scope line as well. The
+/// combined Patient Overview tab prints those once above both halves, and its
+/// single patient-level trigger means the scope is always the whole patient —
+/// so neither belongs in a per-panel header any more.
+pub fn show_panel_header(ui: &mut Ui, trailing: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let name = patient_name.trim();
-        ui.label(
-            RichText::new(if name.is_empty() { "(no name)" } else { name })
-                .strong()
-                .size(14.0),
-        );
-        if !patient_id.trim().is_empty() {
-            ui.label(
-                RichText::new(format!("({})", patient_id.trim()))
-                    .color(ui.visuals().weak_text_color()),
-            );
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
     });
-    if !scope_label.trim().is_empty() {
-        ui.label(RichText::new(scope_label).small().color(ACCENT));
-    }
 }
 
-/// Accent colour of the Structure View panels.
+/// Accent colour of the two overview panels.
 pub const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
 
 /// The control row both panels carry: filter, sort key, sort direction and the
 /// grid/list switch, followed by whatever else the panel wants on the line.
 ///
 /// Everything it touches is display-only — see `model::overview_view`.
+///
+/// `show_sort` is `false` in the combined Patient Overview tab, where one sort
+/// control above the split drives both panels' `opts.sort`/`opts.descending`
+/// directly — a second one here would let the two disagree.
 pub fn show_view_controls(
     ui: &mut Ui,
     opts: &mut OverviewViewOptions,
     id_salt: &str,
+    show_sort: bool,
     extras: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -207,28 +195,8 @@ pub fn show_view_controls(
                 .desired_width(110.0),
         );
 
-        egui::ComboBox::from_id_salt((id_salt, "sort"))
-            .selected_text(opts.sort.label())
-            .width(64.0)
-            .show_ui(ui, |ui| {
-                for key in OverviewSort::ALL {
-                    ui.selectable_value(&mut opts.sort, key, key.label());
-                }
-            })
-            .response
-            .on_hover_text("Sort by");
-
-        // One button, not two radio buttons: the arrow shows the direction in
-        // force and clicking it flips. Its meaning depends on the key, so the
-        // tooltip spells the current order out.
-        let (glyph, tip) = match (opts.sort, opts.descending) {
-            (OverviewSort::Date, true) => ("↓", "Newest first — click for oldest first"),
-            (OverviewSort::Date, false) => ("↑", "Oldest first — click for newest first"),
-            (OverviewSort::Name, true) => ("↓", "Z → A — click for A → Z"),
-            (OverviewSort::Name, false) => ("↑", "A → Z — click for Z → A"),
-        };
-        if ui.button(glyph).on_hover_text(tip).clicked() {
-            opts.descending = !opts.descending;
+        if show_sort {
+            sort_controls(ui, opts, id_salt);
         }
 
         ui.separator();
@@ -237,6 +205,34 @@ pub fn show_view_controls(
 
         extras(ui);
     });
+}
+
+/// The sort key combo box plus the direction-flip button — factored out so the
+/// combined Patient Overview tab can draw one shared copy above the split.
+pub fn sort_controls(ui: &mut Ui, opts: &mut OverviewViewOptions, id_salt: &str) {
+    egui::ComboBox::from_id_salt((id_salt, "sort"))
+        .selected_text(opts.sort.label())
+        .width(64.0)
+        .show_ui(ui, |ui| {
+            for key in OverviewSort::ALL {
+                ui.selectable_value(&mut opts.sort, key, key.label());
+            }
+        })
+        .response
+        .on_hover_text("Sort by");
+
+    // One button, not two radio buttons: the arrow shows the direction in
+    // force and clicking it flips. Its meaning depends on the key, so the
+    // tooltip spells the current order out.
+    let (glyph, tip) = match (opts.sort, opts.descending) {
+        (OverviewSort::Date, true) => ("↓", "Newest first — click for oldest first"),
+        (OverviewSort::Date, false) => ("↑", "Oldest first — click for newest first"),
+        (OverviewSort::Name, true) => ("↓", "Z → A — click for A → Z"),
+        (OverviewSort::Name, false) => ("↑", "A → Z — click for Z → A"),
+    };
+    if ui.button(glyph).on_hover_text(tip).clicked() {
+        opts.descending = !opts.descending;
+    }
 }
 
 fn view_mode_button(

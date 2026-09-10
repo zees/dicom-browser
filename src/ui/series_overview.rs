@@ -13,7 +13,7 @@
 //! * **The visible set is an output.** The app forwards it to the thumbnail
 //!   queue so the cards on screen are fetched first. The panel itself knows
 //!   nothing about workers.
-//! * **The chrome is shared with the RT Bundles panel.** The patient line, the
+//! * **The chrome is shared with the RT Bundles panel.** The header row, the
 //!   control row and the card geometry all come from `ui::overview_common`, so
 //!   the two panels cannot drift apart.
 //!
@@ -33,7 +33,7 @@ use crate::model::{
 };
 use crate::ui::overview_common::{
     CARD_GAP, CARD_H, CARD_W, CardColors, LIST_BOX, TextCursor, allocate_list_row, card_box_rect,
-    card_colors, card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_scope_header,
+    card_colors, card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_panel_header,
     show_view_controls,
 };
 use crate::ui::tree_view::{TreeAction, series_menu, wire_row_menu};
@@ -71,6 +71,11 @@ pub struct SeriesOverviewPanel<'a> {
     pub has_delete_backend: bool,
     /// Whether a thumbnail pool is currently running.
     pub thumbs_running: bool,
+    /// Index of this overview's patient in `patients`, resolved by the caller
+    /// each frame (identity match, since the Patient Overview tab is not tied
+    /// to any one browser tab's tree). `None` when the patient cannot currently
+    /// be found there — card actions that need it degrade gracefully.
+    pub pi: Option<usize>,
 }
 
 /// The card renderers' side of the panel, split off from `state` so the two can
@@ -82,8 +87,9 @@ struct CardSink<'a> {
     patients: &'a [Patient],
     tree_actions: &'a mut Vec<TreeAction>,
     has_delete_backend: bool,
-    /// Patient index the overview is scoped to, for resolving cards.
-    pi: usize,
+    /// Patient index the overview is scoped to, for resolving cards. `None`
+    /// when it cannot currently be resolved — see `SeriesOverviewPanel::pi`.
+    pi: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,9 +174,10 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
         tree_actions,
         has_delete_backend,
         thumbs_running,
+        pi,
     } = panel;
     let thumbs_running = *thumbs_running;
-    let pi = state.as_deref().map(|s| s.pi).unwrap_or(0);
+    let pi = *pi;
     let mut sink = CardSink {
         textures,
         visible,
@@ -282,47 +289,39 @@ fn show_header(
 ) {
     let (done, total) = state.progress();
     let querying = state.phase == SeriesOverviewPhase::QueryingSeries;
-    show_scope_header(
-        ui,
-        &state.patient_name,
-        &state.patient_id,
-        &state.scope_label,
-        |ui| {
-            // Right-to-left layout: written in the order they appear from the
-            // right edge inwards.
-            if querying {
-                ui.spinner();
-            }
-            if total > 0 {
-                if done < total {
-                    if thumbs_running {
-                        if ui
-                            .small_button("Stop")
-                            .on_hover_text(
-                                "Stop fetching thumbnails; what is already loaded is kept",
-                            )
-                            .clicked()
-                        {
-                            actions.push(SeriesOverviewAction::Stop);
-                        }
-                        ui.spinner();
-                    } else if ui
-                        .small_button("Resume")
-                        .on_hover_text("Fetch the remaining thumbnails")
+    show_panel_header(ui, |ui| {
+        // Right-to-left layout: written in the order they appear from the
+        // right edge inwards.
+        if querying {
+            ui.spinner();
+        }
+        if total > 0 {
+            if done < total {
+                if thumbs_running {
+                    if ui
+                        .small_button("Stop")
+                        .on_hover_text("Stop fetching thumbnails; what is already loaded is kept")
                         .clicked()
                     {
-                        actions.push(SeriesOverviewAction::Resume);
+                        actions.push(SeriesOverviewAction::Stop);
                     }
-                    ui.label(
-                        RichText::new(format!("{done} / {total} thumbnails")).color(Color32::GRAY),
-                    );
-                } else {
-                    ui.label(RichText::new(format!("{total} thumbnails")).color(Color32::GRAY));
+                    ui.spinner();
+                } else if ui
+                    .small_button("Resume")
+                    .on_hover_text("Fetch the remaining thumbnails")
+                    .clicked()
+                {
+                    actions.push(SeriesOverviewAction::Resume);
                 }
+                ui.label(
+                    RichText::new(format!("{done} / {total} thumbnails")).color(Color32::GRAY),
+                );
+            } else {
+                ui.label(RichText::new(format!("{total} thumbnails")).color(Color32::GRAY));
             }
-        },
-    );
-    show_view_controls(ui, &mut state.view, "series_overview", |ui| {
+        }
+    });
+    show_view_controls(ui, &mut state.view, "series_overview", false, |ui| {
         ui.checkbox(&mut state.image_only, "Images only")
             .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
         ui.checkbox(&mut state.group_by_study, "Group by study");
@@ -412,7 +411,7 @@ fn show_grid(ui: &mut Ui, state: &SeriesOverviewState, shown: &[usize], sink: &m
 /// possible for a row painted from the cache before its study's live query has
 /// come back, since that query is what fills the tree.
 fn resolve(sink: &CardSink<'_>, row: &SeriesPreviewRow) -> Option<(usize, usize)> {
-    let patient = sink.patients.get(sink.pi)?;
+    let patient = sink.patients.get(sink.pi?)?;
     let si = patient
         .studies
         .iter()
@@ -630,14 +629,15 @@ fn finish_row(
     let menu_resp = menu_resp.on_hover_text("More actions (or right-click the card)");
 
     {
-        let (pi, patients, has_delete) = (sink.pi, sink.patients, sink.has_delete_backend);
+        // `resolved` is only `Some` when `sink.pi` resolved too — see `resolve`.
+        let (patients, has_delete) = (sink.patients, sink.has_delete_backend);
         let tree_actions = &mut *sink.tree_actions;
-        let body = |ui: &mut Ui| match resolved {
-            Some((si, ri)) => {
+        let body = |ui: &mut Ui| match (sink.pi, resolved) {
+            (Some(pi), Some((si, ri))) => {
                 let series = &patients[pi].studies[si].series[ri];
                 series_menu(ui, tree_actions, pi, si, ri, series, has_delete);
             }
-            None => {
+            _ => {
                 ui.add_enabled(false, egui::Button::new("Series not loaded yet"));
             }
         };
@@ -649,11 +649,11 @@ fn finish_row(
         // The generic "open this series" action: an image stack becomes an MPR
         // volume, and every other modality is routed to its own viewer (or
         // refused) by the same dispatcher the tree uses.
-        match resolved {
-            Some((si, ri)) => sink
-                .tree_actions
-                .push(TreeAction::ViewSeries(sink.pi, si, ri)),
-            None => sink.actions.push(SeriesOverviewAction::Select {
+        match (sink.pi, resolved) {
+            (Some(pi), Some((si, ri))) => {
+                sink.tree_actions.push(TreeAction::ViewSeries(pi, si, ri))
+            }
+            _ => sink.actions.push(SeriesOverviewAction::Select {
                 study_uid: row.study_instance_uid.clone(),
                 series_uid: row.series_instance_uid.clone(),
             }),
@@ -726,7 +726,7 @@ mod tests {
 
     fn state_with(rows: Vec<SeriesPreviewRow>) -> SeriesOverviewState {
         let mut st =
-            SeriesOverviewState::new(0, "P".to_owned(), "PID".to_owned(), String::new(), 1);
+            SeriesOverviewState::new(1);
         st.rows = rows;
         st.image_only = false;
         st

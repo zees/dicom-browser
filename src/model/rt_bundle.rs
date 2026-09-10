@@ -397,22 +397,19 @@ pub enum RtBundlePhase {
     Error(String),
 }
 
+/// State of the RT Bundles half of one patient's combined overview tab.
+///
+/// The patient's own name/ID are not here: the combined tab prints them once
+/// in its shared header (`ui::patient_overview`), above both halves.
 #[derive(Debug, Clone)]
 pub struct RtBundleState {
     pub bundles: Vec<RtBundle>,
     pub phase: RtBundlePhase,
-    /// Patient name, shown as the panel's title line.
-    pub patient_name: String,
-    /// Patient ID, shown beside the name.
-    pub patient_id: String,
-    /// The study scope under the title — "All studies", or the study this
-    /// panel was opened on.
-    pub scope_label: String,
-    /// Index into `DicomBrowserApp::patients` for the patient that owns these bundles.
-    pub pi: usize,
-    /// Study index the scope was opened on, or `None` for the whole patient.
-    /// Kept so Rescan can replay the exact same scope.
-    pub si: Option<usize>,
+    /// Study UIDs this run queried — every study the patient has. Used both to
+    /// detect "same scope" (so a Rescan of the same studies keeps what is on
+    /// screen instead of blanking the panel) and to replay a Rescan without
+    /// going back to a browser tree.
+    pub study_uids: Vec<String>,
     /// Bumped per run; results carrying an older generation are dropped. A
     /// cached phase paints instantly, so a slow reply from a superseded run
     /// must not be allowed to overwrite it (plan-37).
@@ -437,22 +434,11 @@ pub struct RtBundleState {
 
 impl RtBundleState {
     /// A fresh state for a run that has not produced anything yet.
-    pub fn starting(
-        pi: usize,
-        si: Option<usize>,
-        patient_name: String,
-        patient_id: String,
-        scope_label: String,
-        generation: u64,
-    ) -> Self {
+    pub fn starting(study_uids: Vec<String>, generation: u64) -> Self {
         Self {
             bundles: Vec::new(),
             phase: RtBundlePhase::Phase1InProgress,
-            patient_name,
-            patient_id,
-            scope_label,
-            pi,
-            si,
+            study_uids,
             generation,
             from_cache: false,
             failed_scans: Vec::new(),

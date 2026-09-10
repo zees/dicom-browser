@@ -75,7 +75,7 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ctx: &egui::Context) {
+    pub(super) fn handle_tab_actions(&mut self, actions: Vec<TabAction>, ui: &mut egui::Ui) {
         for action in actions {
             match action {
                 TabAction::ViewRegistration(tab_idx) => {
@@ -92,7 +92,7 @@ impl DicomBrowserApp {
                             if let Some((pi, si, ri, ii)) =
                                 self.find_instance_indices_by_selection(&selection)
                             {
-                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                                self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
                             } else {
                                 self.status =
                                     "Could not resolve the selected registration instance."
@@ -103,7 +103,7 @@ impl DicomBrowserApp {
                             if let Some((pi, si, ri, ii)) =
                                 self.find_instance_indices_by_sop_uid(&sop_uid)
                             {
-                                self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                                self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
                             } else {
                                 self.status = "View Registration needs the referenced image series loaded from a backend; it can't be shown from a standalone file.".to_owned();
                             }
@@ -124,7 +124,7 @@ impl DicomBrowserApp {
                             if let Some((pi, si, ri, ii)) =
                                 self.find_instance_indices_by_selection(&selection)
                             {
-                                self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
+                                self.open_remote_structured_report_view(pi, si, ri, ii, ui.ctx());
                             } else {
                                 self.status =
                                     "Could not resolve the selected structured report instance."
@@ -153,7 +153,7 @@ impl DicomBrowserApp {
                         self.status = "The selected tab is not ready for diff yet.".to_owned();
                         continue;
                     };
-                    self.open_diff_between(base, right, ctx);
+                    self.open_diff_between(base, right, ui.ctx());
                 }
                 TabAction::CompareWithOpenTab {
                     current_idx,
@@ -168,7 +168,7 @@ impl DicomBrowserApp {
                             "The selected open file is not ready for diff yet.".to_owned();
                         continue;
                     };
-                    self.open_diff_between(other, current, ctx);
+                    self.open_diff_between(other, current, ui.ctx());
                 }
                 TabAction::OpenTransMove(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
@@ -190,7 +190,7 @@ impl DicomBrowserApp {
                                 else {
                                     self.status =
                                         "Trans-Move: no active source backend.".to_owned();
-                                    ctx.request_repaint();
+                                    ui.ctx().request_repaint();
                                     continue;
                                 };
                                 let first_addr = self
@@ -206,7 +206,7 @@ impl DicomBrowserApp {
                                     ),
                                     first_addr.as_deref(),
                                 );
-                                ctx.request_repaint();
+                                ui.ctx().request_repaint();
                             } else {
                                 self.status = format!(
                                     "Could not resolve the tab instance for Trans-Move: {}",
@@ -216,7 +216,7 @@ impl DicomBrowserApp {
                                     "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
                                     selection.study_uid, selection.series_uid, selection.sop_uid,
                                 );
-                                ctx.request_repaint();
+                                ui.ctx().request_repaint();
                             }
                         }
                         DiffSource::Local { path, label, .. } => {
@@ -247,7 +247,7 @@ impl DicomBrowserApp {
                                     );
                                 }
                             }
-                            ctx.request_repaint();
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -314,7 +314,7 @@ impl DicomBrowserApp {
                     self.active_tab = tab_idx;
                     self.show_viewer = true;
                     let tx = self.task_tx.clone();
-                    let ctx2 = ctx.clone();
+                    let ctx2 = ui.ctx().clone();
                     let backend = std::sync::Arc::clone(
                         self.browser_tabs[self.active_browser]
                             .backend
@@ -356,7 +356,7 @@ impl DicomBrowserApp {
                             group,
                         } => {
                             self.open_mlc_viewer(
-                                ctx,
+                                ui.ctx(),
                                 backend,
                                 sel.study_uid,
                                 sel.series_uid,
@@ -374,7 +374,7 @@ impl DicomBrowserApp {
                             group,
                             ..
                         } => {
-                            self.open_local_mlc_viewer(ctx, sop_uid, path, group, beam_number);
+                            self.open_local_mlc_viewer(ui.ctx(), sop_uid, path, group, beam_number);
                         }
                     }
                     self.status = "Loading MLC leaves…".to_owned();
@@ -398,7 +398,7 @@ impl DicomBrowserApp {
                                 continue;
                             }
                             self.open_dose_ref_viewer(
-                                ctx,
+                                ui.ctx(),
                                 sel.study_uid,
                                 sel.series_uid,
                                 sel.sop_uid,
@@ -414,7 +414,7 @@ impl DicomBrowserApp {
                             group,
                             ..
                         } => {
-                            self.open_local_dose_ref_viewer(ctx, sop_uid, path, group);
+                            self.open_local_dose_ref_viewer(ui.ctx(), sop_uid, path, group);
                         }
                     }
                     self.status = "Loading dose references…".to_owned();
@@ -458,7 +458,7 @@ impl DicomBrowserApp {
                             .collect();
                     let as_primary = sel.as_primary;
                     let tx = self.task_tx.clone();
-                    let ctx2 = ctx.clone();
+                    let ctx2 = ui.ctx().clone();
                     std::thread::spawn(move || {
                         super::super::dose_worker::load_dose_selection(
                             backend, selection, cached, as_primary, tab_idx, tx, ctx2,
@@ -506,7 +506,7 @@ impl DicomBrowserApp {
                         viewer.receive_results(rx);
                     }
                     let backend = Arc::clone(backend);
-                    let ctx_clone = ctx.clone();
+                    let ctx_clone = ui.ctx().clone();
                     std::thread::spawn(move || {
                         run_extraction(backend, scope_req, parsed_tags, tx, ctx_clone);
                     });
@@ -532,7 +532,7 @@ impl DicomBrowserApp {
                     let delete_backend = Arc::clone(backend);
                     let browser_id = *browser_id;
                     let task_tx = self.task_tx.clone();
-                    let ctx_clone = ctx.clone();
+                    let ctx_clone = ui.ctx().clone();
                     std::thread::spawn(move || {
                         run_delete_worker(
                             delete_backend,
@@ -566,7 +566,7 @@ impl DicomBrowserApp {
                     let backend = Arc::clone(backend);
                     let browser_id = *browser_id;
                     let task_tx = self.task_tx.clone();
-                    let ctx_clone = ctx.clone();
+                    let ctx_clone = ui.ctx().clone();
                     std::thread::spawn(move || {
                         run_anonymize_worker(
                             backend,
@@ -577,6 +577,26 @@ impl DicomBrowserApp {
                             ctx_clone,
                         );
                     });
+                }
+                TabAction::PatientOverview { tab_idx, action } => {
+                    self.handle_patient_overview_action(tab_idx, action, ui);
+                }
+                TabAction::PatientOverviewTree { tab_idx, actions } => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
+                        continue;
+                    };
+                    // Card actions carry tree indices (`pi`/`si`/`ri`) that only
+                    // resolve against the browser tab this overview was opened
+                    // from — every `TreeAction` handler implicitly addresses
+                    // `self.active_browser`, so make that the origin tab before
+                    // dispatching, exactly as clicking that tab's row would.
+                    if let Some(bi) = self.browser_idx_by_id(*browser_id) {
+                        self.activate_browser_tab(bi);
+                    }
+                    self.handle_tree_actions(actions, ui);
                 }
             }
         }

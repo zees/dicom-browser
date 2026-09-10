@@ -232,17 +232,125 @@ date-sorted and relationship-aligned simultaneously.
 
 ## Manual test checklist (after implementation)
 
-- Open Series Overview for Patient A, then RT Bundles for Patient B (different
-  patients): both tabs exist, pinned first under their own patient tab, each keeps its
-  own thumbnails/bundles independently — switching the patient tab strip doesn't blank
-  either.
-- Trigger "Series Overview" again for Patient A while its RT Bundles half already has
-  results: the tab is *focused*, not duplicated, and the RT half is untouched.
-- Trigger "RT Bundles" from a Study node under Patient A: the existing pinned tab
-  re-scopes (title/scope-label updates), no second tab appears.
-- Open an MPR/Attribute tab for Patient A from elsewhere first, *then* trigger Series
+- The patient row has exactly one shortcut button, 👁 ("Patient Overview"); the patient
+  context menu has one **Patient Overview** entry and no "Series Overview" / "View RT
+  Data"; the study menu has neither.
+- Clicking 👁 (or the menu entry) opens the combined tab with **both** halves running —
+  series cards start appearing on the left and the RT sweep on the right, from the one
+  click. Neither half sits blank or idle.
+- Patient A via 👁, then Patient B via 👁: both tabs exist, pinned first under their own
+  patient tab, each keeps its own thumbnails/bundles independently — switching the
+  patient tab strip doesn't blank either.
+- Trigger Patient Overview again for Patient A while its tab already has results: the
+  tab is *focused*, and both halves re-run (rather than duplicating the tab).
+- Open an MPR/Attribute tab for Patient A from elsewhere first, *then* trigger Patient
   Overview: the overview tab still lands leftmost within Patient A's group.
 - Click through a bundle card's "View" action (RTSTRUCT/RTPLAN/RTDOSE) from the
   combined tab: the resulting viewer tab files under the correct patient group.
 - Close the combined tab (✕), then re-trigger from the tree: it reopens fresh,
   pinned first again.
+- Neither half prints the patient name/ID or an "All studies" line any more — those
+  appear once, in the shared header above the split. Each half's own header row still
+  shows its controls (RT's ↻ Rescan, Series' thumbnail progress / Stop / Resume).
+- ↻ Rescan on the RT half re-runs only that half over the same studies; the Series half
+  and its thumbnails are untouched.
+- Drag the divider between the two halves; resize the window; switch sort mode/
+  direction in the shared control and confirm both halves reorder together while each
+  keeps its own filter text and grid/list choice independently.
+- With two connections open, trigger Patient Overview for a patient on connection A,
+  switch the active browser tab to connection B, then click "View" on a bundle card in
+  connection A's still-open combined tab: the app switches back to connection A before
+  opening the viewer tab (rather than misresolving against connection B's tree).
+- Trigger Patient Overview on a patient whose studies are not loaded yet: the status bar
+  says "No studies loaded — expand the patient node first." and no tab opens.
+
+## As built
+
+Implemented on the `enhancements` branch. Deviations from the plan above, and why:
+
+- **Both halves are `Option`, not always-present state.** The plan's sketch showed
+  `series: SeriesOverviewState, rt_bundles: RtBundleState` as plain (non-`Option`)
+  fields. Building it that way first surfaced a real bug: since the combined tab always
+  renders both halves, an untriggered half (e.g. the user only ran "Series Overview")
+  would show a permanent "Querying…" spinner it could never resolve, because no worker
+  was ever started for it. Matching the old code's `Option<RtBundleState>` /
+  `Option<SeriesOverviewState>` semantics — `None` until that half's own tree action has
+  actually run — fixed it: `show_rt_bundles`/`show_series_overview` already handle
+  `None` correctly (their pre-existing "not yet initialised" / "No series overview
+  loaded" states), so this was a matter of preserving that behavior, not inventing new
+  UI. `PatientOverviewTab` also grew `patient_name`/`patient_id`/`sort`/`sort_descending`
+  fields of its own, since those need a home independent of whichever half happens to be
+  populated.
+- **Card actions switch `self.active_browser` rather than threading `TabGroup` through
+  every `TreeAction`.** The plan's section 5 anticipated needing to give
+  `ViewRtStructureSetFromBundle`, `ViewRtPlan`, `ViewRtDose`, etc. an explicit
+  `TabGroup`-carrying path, mirroring plan-21's `MlcLeaves`/`DoseReference` precedent.
+  In practice every `TreeAction` handler in `tree_actions/mod.rs` already resolves
+  `pi`/`si`/`ri` against `self.active_browser` implicitly and universally — there was no
+  smaller subset to special-case. Rather than rewrite that whole surface, card actions
+  raised from a `PatientOverview` tab now call `self.activate_browser_tab(bi)` (an
+  existing method) for the tab's origin browser id before dispatching the resulting
+  `TreeAction`s through the *same, unmodified* `handle_tree_actions` — every existing
+  handler works unchanged, and the visible side effect (the connection tab strip
+  switches to match) is arguably correct behavior: clicking "View" on a bundle card
+  should take you to that data's connection. `TabAction::PatientOverviewTree` carries
+  the `Vec<TreeAction>` for this; `TabAction::PatientOverview` carries the panel's own
+  inline actions (Rescan, Stop/Resume thumbnails, select-series-by-UID).
+- **`handle_tab_actions` now takes `ui: &mut egui::Ui` instead of `ctx: &egui::Context`.**
+  Needed so `PatientOverviewTree`'s dispatch has a real `Ui` to hand `handle_tree_actions`
+  (which every `tree_actions` submodule needs `ui.ctx()` from, but never anything else —
+  confirmed by grep before touching it). Every existing use of the old `ctx` parameter
+  became `ui.ctx()`, a mechanical rename with no behavior change.
+- **Worker/`TaskResult` routing moved from `browser_id: u64` to `tab_idx: usize`.**
+  Plan section 6 called this "additive plumbing" against `browser_id`; building it
+  showed `browser_id` alone can't disambiguate when a connection has *multiple* open
+  `PatientOverview` tabs (one per patient) — routing had to become `tab_idx`, the same
+  scheme every other worker (`dose_worker`, `kos_worker`, …) already uses. Mechanical
+  rename across `RtBundleRequest`/`SeriesOverviewRequest` and their `TaskResult`
+  variants; `task_handler::rt`/`task_handler::series_overview` now resolve state via
+  `instance_tabs[tab_idx]` instead of `browser_idx_by_id(browser_id)`.
+- **`RtBundleState` gained `study_uids: Vec<String>` in place of `pi`/`si`.** Needed so
+  Rescan and same-scope detection work from the tab's own stored scope rather than
+  round-tripping through a browser tab's tree (which may not be the active one, or may
+  have changed). `SeriesOverviewState` simply dropped `pi` — it never had a same-scope
+  preservation path to begin with (every open already replaced it wholesale).
+- **Divider position is per-tab, not app-wide** (`PatientOverviewTab::split`), resolving
+  the plan's open question the way it leaned — matching how each MPR viewer keeps its
+  own window/level.
+- **Tab label is "Overview"** (the plan's other open question), matching that the
+  patient's name is already on the patient tab strip above it.
+- Everything else matches the plan as designed: `derive_groups` sorts by a display-time
+  key (`!matches!(content, TabContent::PatientOverview { .. })`) rather than any storage
+  reorder; `Structure View` was reduced to a single permanent `QueryAttributes` tab and
+  otherwise left alone; the shared sort control lives above the split and is copied into
+  both halves' `OverviewViewOptions` each frame, while filter/grid-list stay independent
+  per half.
+
+### Follow-up: one trigger, patient level only
+
+Landed right after the above, once the combined tab was usable. The two separate
+triggers stopped making sense the moment both panels became permanently visible in one
+tab: running only one half left the other blank with nothing to distinguish "not
+queried" from "this patient has none".
+
+- `TreeAction::ViewSeriesOverview { pi, si }` and `ViewRtData { pi, si, ignore_cache }`
+  are replaced by a single `TreeAction::ViewPatientOverview { pi }`. Its handler,
+  `start_patient_overview` (`tree_actions/patient_overview_open.rs`), resolves the
+  patient's studies once, opens-or-focuses the tab, and runs **both** halves.
+- `start_series_overview` / `start_rt_bundles` are gone; `run_series_overview_for_tab` /
+  `run_rt_bundles_for_tab` remain as the per-half workhorses, called by the combined
+  starter and (for RT) by the panel's own Rescan.
+- Menu changes: the patient menu carries one **Patient Overview** entry; the study menu
+  carries neither. The patient row's two shortcut buttons (🖼 / 📦) collapsed into one
+  👁 button.
+- **Study scope is gone with them.** With only a patient-level trigger,
+  `overview_scope_label` always returned "All studies", so it and the `scope_label` field
+  on both states were removed — as were `patient_name`/`patient_id` on both states, since
+  the combined tab already prints those once above both halves. `show_scope_header`
+  thereby reduced to `show_panel_header(ui, trailing)`: each panel's own right-aligned
+  controls (RT's Rescan, Series' thumbnail progress) and nothing else.
+- Both halves are still `Option` even though both are now always started together —
+  `None` stays the honest empty state, and it costs nothing.
+
+If study-level scoping is ever wanted back, it should be a re-scope *inside* the tab
+(applying to both halves at once), not a second tree entry.

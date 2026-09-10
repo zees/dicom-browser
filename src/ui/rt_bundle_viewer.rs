@@ -1,7 +1,7 @@
 //! The RT Bundles panel: one entry per treatment bundle (RT Plan + RT
 //! Structure Set + RT Dose), as a card grid or as detailed rows.
 //!
-//! It wears the same chrome as the Series Overview — patient line, control row,
+//! It wears the same chrome as the Series Overview — header row, control row,
 //! card geometry, all from `ui::overview_common` — because both panels answer
 //! the same question about a patient over different objects.
 //!
@@ -21,7 +21,7 @@ use crate::model::{
 };
 use crate::ui::overview_common::{
     ACCENT, CARD_GAP, CARD_H, CARD_W, CardColors, TextCursor, card_box_rect, card_colors,
-    card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_scope_header,
+    card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_panel_header,
     show_view_controls,
 };
 use crate::ui::series_overview::ThumbTextureCache;
@@ -56,11 +56,22 @@ const GRAY: Color32 = Color32::from_gray(140);
 ///
 /// This is the body of the "RT Bundles" Structure View tab; leaving it is the
 /// tab strip's job (select another tab, or close this one to discard `state`).
+/// `pi`: index of this overview's patient in the tree the card actions
+/// address, resolved by the caller each frame (identity match, since the
+/// Patient Overview tab is not tied to any one browser tab's tree). `None`
+/// when it cannot currently be resolved — card actions that need it degrade
+/// to read-only.
+///
+/// `rescan_requested`: set to `true` when the user pressed Rescan; the caller
+/// re-runs the query with `ignore_cache: true` over this tab's own stored
+/// scope.
 pub fn show_rt_bundles(
     ui: &mut Ui,
     state: Option<&mut RtBundleState>,
     textures: &mut ThumbTextureCache,
+    pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
+    rescan_requested: &mut bool,
 ) {
     let Some(state) = state else {
         // Not yet initialised.
@@ -74,37 +85,26 @@ pub fn show_rt_bundles(
     //
     // No title of its own: the tab strip above already says "RT Bundles". The
     // patient the bundles belong to is the useful thing to print here.
-    let (pi, si) = (state.pi, state.si);
     let busy = matches!(
         state.phase,
         RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
     );
-    show_scope_header(
-        ui,
-        &state.patient_name,
-        &state.patient_id,
-        &state.scope_label,
-        |ui| {
-            // Rescan re-reads every object in the scope, ignoring the cached
-            // metadata. It is the escape hatch for an object edited in place
-            // under an unchanged SOP Instance UID, and for retrying a failed
-            // read.
-            if ui
-                .add_enabled(!busy, egui::Button::new("↻").small())
-                .on_hover_text("Rescan: re-read every RT object in this scope")
-                .on_disabled_hover_text("A scan is already running")
-                .clicked()
-            {
-                actions.push(TreeAction::ViewRtData {
-                    pi,
-                    si,
-                    ignore_cache: true,
-                });
-            }
-        },
-    );
+    show_panel_header(ui, |ui| {
+        // Rescan re-reads every object in the scope, ignoring the cached
+        // metadata. It is the escape hatch for an object edited in place
+        // under an unchanged SOP Instance UID, and for retrying a failed
+        // read.
+        if ui
+            .add_enabled(!busy, egui::Button::new("↻").small())
+            .on_hover_text("Rescan: re-read every RT object in this patient")
+            .on_disabled_hover_text("A scan is already running")
+            .clicked()
+        {
+            *rescan_requested = true;
+        }
+    });
 
-    show_view_controls(ui, &mut state.view, "rt_bundles", |_ui| {});
+    show_view_controls(ui, &mut state.view, "rt_bundles", false, |_ui| {});
     ui.separator();
 
     // Everything below only reads the state.
@@ -221,7 +221,7 @@ pub fn show_rt_bundles(
                                     &state.bundles[idx],
                                     idx,
                                     phase2_pending,
-                                    state.pi,
+                                    pi,
                                     &mut Previews {
                                         images: &state.previews,
                                         textures,
@@ -240,7 +240,7 @@ pub fn show_rt_bundles(
                             &state.bundles[idx],
                             idx,
                             phase2_pending,
-                            state.pi,
+                            pi,
                             actions,
                         );
                         ui.add_space(4.0);
@@ -439,11 +439,13 @@ fn plan_names(p: &crate::model::RtPlanInfo) -> String {
 fn bundle_menu(
     ui: &mut Ui,
     bundle: &RtBundle,
-    pi: usize,
+    pi: Option<usize>,
     phase2_pending: bool,
     actions: &mut Vec<TreeAction>,
 ) {
-    if let Some(action) = view_action(bundle, pi) {
+    if let Some(pi) = pi
+        && let Some(action) = view_action(bundle, pi)
+    {
         if ui
             .add_enabled(!phase2_pending, egui::Button::new("View"))
             .on_disabled_hover_text("Wait for the RTDOSE query to finish")
@@ -454,6 +456,7 @@ fn bundle_menu(
         }
         ui.separator();
     }
+    let Some(pi) = pi else { return };
     if let Some(p) = &bundle.plan
         && ui.button("Open RT Plan attributes").clicked()
     {
@@ -676,7 +679,7 @@ fn show_bundle_card(
     bundle: &RtBundle,
     idx: usize,
     phase2_pending: bool,
-    pi: usize,
+    pi: Option<usize>,
     previews: &mut Previews<'_>,
     actions: &mut Vec<TreeAction>,
 ) {
@@ -747,7 +750,7 @@ fn finish_bundle_entry(
     bundle: &RtBundle,
     idx: usize,
     phase2_pending: bool,
-    pi: usize,
+    pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
     c: &CardColors,
 ) {
@@ -765,6 +768,7 @@ fn finish_bundle_entry(
 
     if resp.double_clicked()
         && !phase2_pending
+        && let Some(pi) = pi
         && let Some(action) = view_action(bundle, pi)
     {
         actions.push(action);
@@ -802,7 +806,7 @@ fn show_bundle_row(
     bundle: &RtBundle,
     idx: usize,
     phase2_pending: bool,
-    pi: usize,
+    pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
 ) {
     let has_all_three = bundle.is_complete();
@@ -816,7 +820,7 @@ fn show_bundle_row(
         RichText::new(bundle.label.clone()).strong()
     };
 
-    let action = view_action(bundle, pi);
+    let action = pi.and_then(|pi| view_action(bundle, pi));
 
     let id = ui.make_persistent_id(("rt_bundle", idx));
     let state =
@@ -865,7 +869,9 @@ fn show_bundle_row(
                         .small()
                         .color(GRAY),
                     );
-                    if ui.small_button("Open").clicked() {
+                    if let Some(pi) = pi
+                        && ui.small_button("Open").clicked()
+                    {
                         actions.push(open_attributes(
                             &plan.study_uid,
                             &plan.series_uid,
@@ -897,7 +903,9 @@ fn show_bundle_row(
                         .small()
                         .color(GRAY),
                     );
-                    if ui.small_button("Open").clicked() {
+                    if let Some(pi) = pi
+                        && ui.small_button("Open").clicked()
+                    {
                         actions.push(open_attributes(
                             &ss.study_uid,
                             &ss.series_uid,
@@ -961,7 +969,9 @@ fn show_bundle_row(
                             .small()
                             .color(GRAY),
                         );
-                        if ui.small_button("Open").clicked() {
+                        if let Some(pi) = pi
+                            && ui.small_button("Open").clicked()
+                        {
                             actions.push(open_attributes(
                                 &dose.study_uid,
                                 &dose.series_uid,

@@ -12,11 +12,10 @@ in both the code and the View menu.
 │              │                      │                           │
 │   Browser    │   Structure View     │        Viewer             │
 │              │                      │                           │
-│  Patient /   │  Tabbed, one tab per │  Tabbed viewer area:      │
-│  Study tree  │  StructureView-      │  Instance attributes,     │
-│              │  Content variant:    │  Series (2D), MPR (3D),   │
-│              │  • QueryAttributes   │  SR, Diff, …              │
-│              │  • RtBundles         │                           │
+│  Patient /   │  One permanent tab:  │  Tabbed viewer area:      │
+│  Study tree  │  QueryAttributes     │  Patient Overview, MPR,   │
+│              │                      │  Instance attributes,     │
+│              │                      │  Series (2D), SR, Diff, … │
 │              │                      │                           │
 ├──────────────┴──────────────────────┴───────────────────────────┤
 │  Status bar                                                     │
@@ -40,56 +39,59 @@ active backend (filesystem, DIMSE, DICOMweb). Unchanged by this refactoring.
 ### 2. Structure View (`show_structure_view`)
 
 A tabbed panel; each tab is one `StructureViewContent` variant. This is the
-extension point for different structural representations of DICOM data.
+extension point for different structural representations of DICOM data — today
+that's only `QueryAttributes` (DICOM attributes of the selected tree node, plus
+a search panel for C-FIND queries), always present and non-closable.
 
-Content variants:
-- **`QueryAttributes`** — Shows the DICOM attributes of the selected tree node
-  (patient / study / series / instance level), plus a search panel for C-FIND queries.
-- **`RtBundles`** — Groups RT Dose, RT Plan, RT Structure Set, and image series that
-  belong to a single clinical treatment plan. The individual instances are secondary;
-  the bundle as a whole is the clinical object of interest.
-- **`SeriesOverview`** — One thumbnail card per series of a patient (or study),
-  newest first. Answers "what imaging does this patient have?" where `RtBundles`
-  answers "what treatment objects exist and how do they belong together?".
-
-Unlike the Browser and Viewer strips, the tab set is not a `Vec` the user grows:
-a tab exists when its state exists. `QueryAttributes` always applies to the tree
-selection, so it is always present and non-closable; `RtBundles` appears once
-`BrowserTab::rt_bundle_state` is populated and `SeriesOverview` once
-`BrowserTab::series_overview_state` is, and each ✕ drops its own state.
-
-`structure_view_content` (the active tab), `rt_bundle_state` and
-`series_overview_state` all live on `BrowserTab`, not on `DicomBrowserApp`: both
-states index *that tab's* `patients` by `pi` and resolve against that tab's
-backend, so they are only meaningful relative to one connection. Their workers
-carry the originating `browser_id` and every result returns it, so a late result
-lands on the tab that asked rather than the active one.
-
-`SeriesOverview` adds a second discriminator, `generation`, bumped on every open:
-re-scoping the overview to another patient must not let a slow thumbnail from the
-previous scope land in the new one. Its thumbnail pool carries a third,
-`pool_id`, because Stop and Resume can leave an old pool draining while a new one
-runs on the same generation.
+RT Bundles and Series Overview used to live here too (`RtBundles`,
+`SeriesOverview` variants, each present exactly while a singleton
+`BrowserTab::rt_bundle_state` / `series_overview_state` was populated). Plan-39
+moved both to the Viewer as the combined `PatientOverview` tab — see below —
+because that singleton meant only one patient's RT Bundles (or Series Overview)
+could exist at a time, discarding a second patient's query. The tab strip's
+machinery for multiple/closable tabs is gone with them; what remains is a
+single permanent tab.
 
 The View menu shows/hides the whole panel (`show_structure_view`, app-wide).
 
 - Tab strip drawn by `app::tabs::show_structure_tab_strip`
 - Active tab's body rendered by `ui::structure_view::show_structure_view`
-- Content dispatch inside `show_structure_view` via match on `StructureViewContent`
 
 ### 3. Viewer (`show_viewer`)
 
 The tabbed viewer area. Each tab holds one `ViewerTab` (typed by `TabContent`).
-When the Browser is hidden the Viewer expands to fill the full window.
+When the Browser is hidden the Viewer expands to fill the full window. Tabs are
+grouped by patient (`app::tabs::patient_tab_strip`); within a group, a
+`PatientOverview` tab is always sorted first.
 
 Current tab types (`TabContent`):
 | Variant | Description |
 |---------|-------------|
+| `PatientOverview` | Series Overview (left) + RT Bundles (right) for one patient, resizable split. At most one per patient — see `src/doc/plan-39-patient-overview-tab.md`. |
 | `Attribute` | DICOM attribute tree for a single instance |
 | `Series` | 2D image stack (frame-by-frame) |
 | `Mpr` | 3D MPR viewer (axial / coronal / sagittal) with optional RT Struct overlay |
 | `StructuredReport` | SR document tree |
 | `Diff` | Side-by-side DICOM attribute diff |
+
+One tree action opens it: **Patient Overview**, on a patient node (its context
+menu, or the 👁 button on the row). It runs both halves at once over every study
+the patient has. The two used to be separate entries ("Series Overview" /
+"View RT Data"), offered at patient *and* study level; once both panels became
+permanently visible in one tab, triggering only one left the other blank for no
+reason the user could see, so there is a single patient-level trigger.
+
+`PatientOverview`'s state (`ui::patient_overview::PatientOverviewTab`) holds the
+Series Overview and RT Bundles halves as `Option`s — `None` is the honest empty
+state for a half that has not been run, not a spinner for work nobody started.
+The backend, the originating
+browser tab id and the thumbnail-queue handles live as sibling fields on the
+`TabContent::PatientOverview` variant itself (not inside `PatientOverviewTab`),
+the same split `Anonymize`/`Delete` tabs use — `ui::` modules cannot see
+`app`-private types like the thumbnail queue. Card actions (View, double-click,
+…) switch `active_browser` to that origin browser tab before dispatching the
+resulting `TreeAction`s, since every `TreeAction` handler implicitly addresses
+`self.active_browser`.
 
 - Rendered by `app::tabs::show_instance_tabs`
 - Background loading via `app::TaskResult` channel

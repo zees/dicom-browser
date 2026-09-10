@@ -210,19 +210,16 @@ pub enum TreeAction {
         /// Modality string used to label the new tab (e.g. "RTPLAN").
         modality: String,
     },
-    /// User selected "View RT Data" on a Patient or Study node.
-    /// `si` is `None` for patient scope, `Some(si)` for a single study.
-    /// Discover the RT objects in a patient/study scope and group them into
-    /// bundles. `ignore_cache` is the Rescan path: drop the scope's cached
-    /// metadata first and read every object from the archive again.
-    ViewRtData {
-        pi: usize,
-        si: Option<usize>,
-        ignore_cache: bool,
-    },
-    /// User selected "Series Overview" on a Patient or Study node.
-    /// `si` is `None` for patient scope, `Some(si)` for a single study.
-    ViewSeriesOverview { pi: usize, si: Option<usize> },
+    /// User selected "Patient Overview" on a Patient node: open-or-focus that
+    /// patient's combined Viewer tab and run *both* halves — every series in
+    /// the patient, and the RT objects grouped into bundles.
+    ///
+    /// The two used to be separate entries (`Series Overview` / `View RT
+    /// Data`), also offered at study level. Once plan-39 merged both panels
+    /// into one always-both-visible tab, triggering only one half left the
+    /// other empty for no reason the user could see, so there is now a single
+    /// patient-level trigger.
+    ViewPatientOverview { pi: usize },
     /// User chose "Create DicomLocator" – generate a shareable UID-based URI for this scope.
     CreateDicomLocator {
         pi: usize,
@@ -600,16 +597,8 @@ pub fn patient_menu(
         });
         ui.close();
     }
-    if ui.button("View RT Data").clicked() {
-        actions.push(TreeAction::ViewRtData {
-            pi,
-            si: None,
-            ignore_cache: false,
-        });
-        ui.close();
-    }
-    if ui.button("Series Overview").clicked() {
-        actions.push(TreeAction::ViewSeriesOverview { pi, si: None });
+    if ui.button("Patient Overview").clicked() {
+        actions.push(TreeAction::ViewPatientOverview { pi });
         ui.close();
     }
     if has_fhir_backend && ui.button("Create Notification").clicked() {
@@ -673,18 +662,6 @@ pub fn study_menu(
             ri: None,
             ii: None,
         });
-        ui.close();
-    }
-    if ui.button("View RT Data").clicked() {
-        actions.push(TreeAction::ViewRtData {
-            pi,
-            si: Some(si),
-            ignore_cache: false,
-        });
-        ui.close();
-    }
-    if ui.button("Series Overview").clicked() {
-        actions.push(TreeAction::ViewSeriesOverview { pi, si: Some(si) });
         ui.close();
     }
     if has_fhir_backend {
@@ -1174,22 +1151,11 @@ pub fn show_tree(
                         state.patients_open[pi] = !state.patients_open[pi];
                     }
                     if ui
-                        .small_button("🖼")
-                        .on_hover_text("Series Overview")
+                        .small_button("👁")
+                        .on_hover_text("Patient Overview")
                         .clicked()
                     {
-                        actions.push(TreeAction::ViewSeriesOverview { pi, si: None });
-                    }
-                    if ui
-                        .small_button("📦")
-                        .on_hover_text("RT Bundles View")
-                        .clicked()
-                    {
-                        actions.push(TreeAction::ViewRtData {
-                            pi,
-                            si: None,
-                            ignore_cache: false,
-                        });
+                        actions.push(TreeAction::ViewPatientOverview { pi });
                     }
                     let menu_resp = row_menu_button(ui, ("pat_menu", pi), &resp, patient_selected);
                     wire_row_menu(&resp, &menu_resp, |ui| {

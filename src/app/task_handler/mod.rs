@@ -288,29 +288,29 @@ impl DicomBrowserApp {
                     tab_idx,
                     result: boxed_result,
                 } => self.on_diff_viewer_ready(tab_idx, boxed_result),
-                TaskResult::RtBundlesCached { browser_id, update } => {
-                    self.on_rt_bundles_cached(browser_id, update)
+                TaskResult::RtBundlesCached { tab_idx, update } => {
+                    self.on_rt_bundles_cached(tab_idx, update)
                 }
-                TaskResult::RtBundlesPhase1 { browser_id, update } => {
-                    self.on_rt_bundles_phase1(browser_id, update)
+                TaskResult::RtBundlesPhase1 { tab_idx, update } => {
+                    self.on_rt_bundles_phase1(tab_idx, update)
                 }
-                TaskResult::RtBundlesPhase2 { browser_id, update } => {
-                    self.on_rt_bundles_phase2(browser_id, update)
+                TaskResult::RtBundlesPhase2 { tab_idx, update } => {
+                    self.on_rt_bundles_phase2(tab_idx, update)
                 }
                 TaskResult::RtBundlesError {
-                    browser_id,
+                    tab_idx,
                     generation,
                     message,
-                } => self.on_rt_bundles_error(browser_id, generation, message),
+                } => self.on_rt_bundles_error(tab_idx, generation, message),
                 TaskResult::SeriesOverviewRows {
-                    browser_id,
+                    tab_idx,
                     generation,
                     replace,
                     rows,
                     study_uid,
                     tree_series,
                 } => self.on_series_overview_rows(
-                    browser_id,
+                    tab_idx,
                     generation,
                     replace,
                     rows,
@@ -318,24 +318,23 @@ impl DicomBrowserApp {
                     tree_series,
                 ),
                 TaskResult::SeriesOverviewQueryDone {
-                    browser_id,
+                    tab_idx,
                     generation,
                     live_uids,
                     error,
-                } => self.on_series_overview_query_done(browser_id, generation, live_uids, error),
+                } => self.on_series_overview_query_done(tab_idx, generation, live_uids, error),
                 TaskResult::SeriesOverviewThumb {
-                    browser_id,
+                    tab_idx,
                     generation,
                     series_uid,
                     thumb,
                     sop_uid,
-                } => self
-                    .on_series_overview_thumb(browser_id, generation, series_uid, thumb, sop_uid),
+                } => self.on_series_overview_thumb(tab_idx, generation, series_uid, thumb, sop_uid),
                 TaskResult::SeriesOverviewThumbsDone {
-                    browser_id,
+                    tab_idx,
                     generation,
                     pool_id,
-                } => self.on_series_overview_thumbs_done(browser_id, generation, pool_id),
+                } => self.on_series_overview_thumbs_done(tab_idx, generation, pool_id),
                 TaskResult::ZipExtracted {
                     temp_guard,
                     zip_name,

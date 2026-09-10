@@ -28,7 +28,10 @@ pub(in crate::app) struct StudyScope {
 /// is the only place that knows about the browser tab.
 pub(in crate::app) struct SeriesOverviewRequest {
     pub backend: Arc<dyn DicomBackend>,
-    pub browser_id: u64,
+    /// Index of the `PatientOverview` viewer tab that asked, so a late reply
+    /// lands on the tab that started the run rather than on whichever is
+    /// active when it lands.
+    pub tab_idx: usize,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     /// Identifies this thumbnail pool, so a stopped pool's completion cannot be
@@ -51,7 +54,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             pool_id,
             archive_key,
@@ -83,7 +86,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
                 &tx,
                 &ctx,
                 TaskResult::SeriesOverviewRows {
-                    browser_id,
+                    tab_idx,
                     generation,
                     replace: true,
                     rows: cached_rows,
@@ -174,7 +177,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
                 &tx,
                 &ctx,
                 TaskResult::SeriesOverviewRows {
-                    browser_id,
+                    tab_idx,
                     generation,
                     replace: false,
                     rows,
@@ -192,7 +195,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewQueryDone {
-                browser_id,
+                tab_idx,
                 generation,
                 live_uids: live_uids.clone(),
                 error: all_failed
@@ -215,7 +218,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
         queue.extend(queued);
         run_thumb_pool(ThumbPool {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             archive_key,
             patient_id,
@@ -231,7 +234,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewThumbsDone {
-                browser_id,
+                tab_idx,
                 generation,
                 pool_id,
             },
@@ -248,7 +251,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             pool_id,
             archive_key,
@@ -265,7 +268,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
         queue.extend(items);
         run_thumb_pool(ThumbPool {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             archive_key,
             patient_id,
@@ -281,7 +284,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
             &tx,
             &ctx,
             TaskResult::SeriesOverviewThumbsDone {
-                browser_id,
+                tab_idx,
                 generation,
                 pool_id,
             },
@@ -291,7 +294,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
 
 struct ThumbPool {
     backend: Arc<dyn DicomBackend>,
-    browser_id: u64,
+    tab_idx: usize,
     generation: u64,
     archive_key: String,
     patient_id: String,
@@ -312,7 +315,7 @@ struct ThumbPool {
 fn run_thumb_pool(pool: ThumbPool) {
     let ThumbPool {
         backend,
-        browser_id,
+        tab_idx,
         generation,
         archive_key,
         patient_id,
@@ -347,7 +350,7 @@ fn run_thumb_pool(pool: ThumbPool) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewThumb {
-                            browser_id,
+                            tab_idx,
                             generation,
                             series_uid: item.series_uid.clone(),
                             thumb: ThumbState::Loading,
@@ -370,7 +373,7 @@ fn run_thumb_pool(pool: ThumbPool) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewThumb {
-                            browser_id,
+                            tab_idx,
                             generation,
                             series_uid: item.series_uid.clone(),
                             thumb: outcome.0,

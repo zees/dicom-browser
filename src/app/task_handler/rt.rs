@@ -301,23 +301,23 @@ impl DicomBrowserApp {
     /// flagged `from_cache` so the panel can say the live sweep is still
     /// running, and left in `Phase1InProgress` — the run has not been
     /// confirmed by any query yet.
-    pub(super) fn on_rt_bundles_cached(&mut self, browser_id: u64, update: RtBundleUpdate) {
-        self.apply_rt_bundle_update(browser_id, update, |state| {
+    pub(super) fn on_rt_bundles_cached(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+        self.apply_rt_bundle_update(tab_idx, update, |state| {
             state.from_cache = true;
             state.phase = RtBundlePhase::Phase1InProgress;
         });
     }
 
-    pub(super) fn on_rt_bundles_phase1(&mut self, browser_id: u64, update: RtBundleUpdate) {
-        self.apply_rt_bundle_update(browser_id, update, |state| {
+    pub(super) fn on_rt_bundles_phase1(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+        self.apply_rt_bundle_update(tab_idx, update, |state| {
             state.from_cache = false;
             state.phase = RtBundlePhase::Phase2InProgress;
         });
     }
 
-    pub(super) fn on_rt_bundles_phase2(&mut self, browser_id: u64, update: RtBundleUpdate) {
+    pub(super) fn on_rt_bundles_phase2(&mut self, tab_idx: usize, update: RtBundleUpdate) {
         let count = update.bundles.len();
-        let applied = self.apply_rt_bundle_update(browser_id, update, |state| {
+        let applied = self.apply_rt_bundle_update(tab_idx, update, |state| {
             state.from_cache = false;
             state.phase = RtBundlePhase::Complete;
         });
@@ -326,17 +326,9 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_error(
-        &mut self,
-        browser_id: u64,
-        generation: u64,
-        message: String,
-    ) {
-        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+    pub(super) fn on_rt_bundles_error(&mut self, tab_idx: usize, generation: u64, message: String) {
+        let Some(state) = self.rt_bundle_state_for(tab_idx) else {
             return; // tab closed
-        };
-        let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() else {
-            return;
         };
         if state.generation != generation {
             return; // a superseded run
@@ -347,6 +339,16 @@ impl DicomBrowserApp {
         self.status = format!("RT data error: {message}");
     }
 
+    /// The RT Bundles half of a `PatientOverview` tab, if `tab_idx` still
+    /// names one and it has a run in progress.
+    fn rt_bundle_state_for(&mut self, tab_idx: usize) -> Option<&mut RtBundleState> {
+        let tab = self.instance_tabs.get_mut(tab_idx)?;
+        let TabContent::PatientOverview { viewer, .. } = &mut tab.content else {
+            return None;
+        };
+        viewer.rt_bundles.as_mut()
+    }
+
     /// Land one phase's bundles on the tab that asked for them.
     ///
     /// Returns whether the update was applied: a reply whose generation does
@@ -355,15 +357,12 @@ impl DicomBrowserApp {
     /// overwrite the fresh list (plan-37).
     fn apply_rt_bundle_update(
         &mut self,
-        browser_id: u64,
+        tab_idx: usize,
         update: RtBundleUpdate,
         set_phase: impl FnOnce(&mut RtBundleState),
     ) -> bool {
-        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+        let Some(state) = self.rt_bundle_state_for(tab_idx) else {
             return false; // tab closed
-        };
-        let Some(state) = self.browser_tabs[bi].rt_bundle_state.as_mut() else {
-            return false;
         };
         if state.generation != update.generation {
             return false;

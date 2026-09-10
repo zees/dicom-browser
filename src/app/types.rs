@@ -22,7 +22,7 @@ use crate::ui::{
 
 /// One RT bundle discovery update, carried by all three RT bundle phases.
 ///
-/// `generation` is bumped per "View RT Data" run and dropped by the UI when it
+/// `generation` is bumped per RT sweep and dropped by the UI when it
 /// does not match the tab's current run: with a cached phase painting
 /// instantly, a slow Phase 2 from a superseded run could otherwise overwrite
 /// the fresh one.
@@ -351,24 +351,25 @@ pub(super) enum TaskResult {
     /// runs so the panel is never blank on a scope that has been seen before
     /// (plan-37). Superseded by Phase 1/2 the moment the live sweep lands.
     RtBundlesCached {
-        browser_id: u64,
+        /// The `PatientOverview` viewer tab this run was started from.
+        tab_idx: usize,
         update: RtBundleUpdate,
     },
     /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
     /// Phase 2 (RT Dose) continues in the same background thread.
     RtBundlesPhase1 {
-        browser_id: u64,
+        tab_idx: usize,
         update: RtBundleUpdate,
     },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
-        browser_id: u64,
+        tab_idx: usize,
         update: RtBundleUpdate,
     },
     /// RT bundle query failed unrecoverably (e.g. all series queries failed).
     /// Any bundles already painted from the cache stay on screen.
     RtBundlesError {
-        browser_id: u64,
+        tab_idx: usize,
         generation: u64,
         message: String,
     },
@@ -376,7 +377,8 @@ pub(super) enum TaskResult {
     /// the preview cache (painted before any query returns); later batches are
     /// one study's live series list and are merged in by series UID.
     SeriesOverviewRows {
-        browser_id: u64,
+        /// The `PatientOverview` viewer tab this run was started from.
+        tab_idx: usize,
         generation: u64,
         replace: bool,
         rows: Vec<SeriesPreviewRow>,
@@ -392,7 +394,7 @@ pub(super) enum TaskResult {
     /// Every study in scope has been queried. `live_uids` is the authoritative
     /// series list: cached rows the archive no longer reports are dropped.
     SeriesOverviewQueryDone {
-        browser_id: u64,
+        tab_idx: usize,
         generation: u64,
         live_uids: Vec<String>,
         /// Set only when every study query failed.
@@ -400,7 +402,7 @@ pub(super) enum TaskResult {
     },
     /// One series' thumbnail changed state.
     SeriesOverviewThumb {
-        browser_id: u64,
+        tab_idx: usize,
         generation: u64,
         series_uid: String,
         thumb: ThumbState,
@@ -410,7 +412,7 @@ pub(super) enum TaskResult {
     /// The thumbnail pool drained (or was stopped). `pool_id` distinguishes a
     /// stopped pool finishing from the one a Resume started after it.
     SeriesOverviewThumbsDone {
-        browser_id: u64,
+        tab_idx: usize,
         generation: u64,
         pool_id: u64,
     },
@@ -686,6 +688,34 @@ pub(super) enum TabContent {
         study_uid: String,
         viewer: Box<crate::ui::fhir_resource_view::FhirResourceView>,
         loading: bool,
+    },
+    /// The combined Series Overview / RT Bundles tab for one patient (plan-39).
+    /// At most one exists per patient group — `group` (on the enclosing
+    /// `ViewerTab`) is the dedup key — and it is always sorted to the front of
+    /// its group's tabs (`patient_tab_strip::derive_groups`).
+    PatientOverview {
+        viewer: Box<crate::ui::patient_overview::PatientOverviewTab>,
+        /// Backend this scope was opened against, captured at open time like
+        /// `Anonymize`/`Delete` — the tab must keep working even if the user
+        /// switches to a different connection tab.
+        backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
+        /// Browser tab this scope was opened from. Card actions (View,
+        /// double-click, …) switch the active browser tab to this one before
+        /// dispatching, so they resolve against the tree that knows the
+        /// patient rather than whatever tab happens to be active.
+        browser_id: u64,
+        archive_key: String,
+        /// Shared thumbnail work queue for the in-flight Series Overview run.
+        /// `None` once the pool has drained or been stopped.
+        series_queue: Option<std::sync::Arc<super::series_overview::ThumbQueue>>,
+        /// Cancellation handle for the in-flight Series Overview run.
+        series_cancel: Option<crate::backend::QueryCancel>,
+        /// Id of the thumbnail pool currently believed to be running. Stop then
+        /// Resume can leave an old pool draining while a new one runs on the
+        /// same generation, so completion is matched on this rather than on
+        /// generation alone — otherwise the old pool's "done" would clear the
+        /// new one's queue.
+        series_pool_id: u64,
     },
 }
 

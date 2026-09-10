@@ -454,10 +454,19 @@ impl DicomBrowserApp {
         dose_sop_uid: Option<&str>,
         ss_sop_uid: Option<&str>,
     ) {
-        let Some(state) = self.browser_tabs[self.active_browser]
-            .rt_bundle_state
-            .as_ref()
-        else {
+        // The RT Bundles state now lives on the patient's own `PatientOverview`
+        // tab rather than a per-connection singleton — find that tab by the
+        // same patient group the newly-opened tab (`tab_idx`) was just filed
+        // under.
+        let Some(group) = self.instance_tabs.get(tab_idx).map(|t| t.group.clone()) else {
+            return;
+        };
+        let Some(state) = self.instance_tabs.iter().find_map(|t| match &t.content {
+            TabContent::PatientOverview { viewer, .. } if t.group.same_tab(&group) => {
+                viewer.rt_bundles.as_ref()
+            }
+            _ => None,
+        }) else {
             return;
         };
 

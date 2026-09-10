@@ -48,9 +48,10 @@ use super::types::{RtBundleUpdate, TaskResult};
 /// the only place that knows about the browser tab.
 pub(in crate::app) struct RtBundleRequest {
     pub backend: Arc<dyn DicomBackend>,
-    /// Identifies the browser tab that asked, so a late reply lands on the tab
-    /// that started the query rather than on whichever is active when it lands.
-    pub browser_id: u64,
+    /// Index of the `PatientOverview` viewer tab that asked, so a late reply
+    /// lands on the tab that started the query rather than on whichever is
+    /// active when it lands.
+    pub tab_idx: usize,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     pub archive_key: String,
@@ -278,7 +279,7 @@ pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
 fn run(req: RtBundleRequest) {
     let RtBundleRequest {
         backend,
-        browser_id,
+        tab_idx,
         generation,
         archive_key,
         study_uids,
@@ -318,7 +319,7 @@ fn run(req: RtBundleRequest) {
             seed.doses.len()
         );
         send(TaskResult::RtBundlesCached {
-            browser_id,
+            tab_idx,
             update: seed.update(generation),
         });
     }
@@ -343,7 +344,7 @@ fn run(req: RtBundleRequest) {
     if series_by_study.is_empty() {
         // Anything painted from the cache stays on screen behind the banner.
         send(TaskResult::RtBundlesError {
-            browser_id,
+            tab_idx,
             generation,
             message: "No series could be queried for the selected scope.".to_owned(),
         });
@@ -445,7 +446,7 @@ fn run(req: RtBundleRequest) {
     );
 
     send(TaskResult::RtBundlesPhase1 {
-        browser_id,
+        tab_idx,
         update: work.update(generation),
     });
 
@@ -466,7 +467,7 @@ fn run(req: RtBundleRequest) {
     );
 
     send(TaskResult::RtBundlesPhase2 {
-        browser_id,
+        tab_idx,
         update: work.update(generation),
     });
 

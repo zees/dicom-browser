@@ -145,22 +145,16 @@ pub enum SeriesOverviewPhase {
     Failed,
 }
 
-/// State of one browser tab's Series Overview.
+/// State of the Series Overview half of one patient's combined overview tab.
+///
+/// The patient's own name/ID are not here: the combined tab prints them once
+/// in its shared header (`ui::patient_overview`), above both halves.
 #[derive(Debug, Clone)]
 pub struct SeriesOverviewState {
     /// Sorted newest-first. Display filters never reorder or remove entries
     /// here — they are applied when drawing.
     pub rows: Vec<SeriesPreviewRow>,
     pub phase: SeriesOverviewPhase,
-    /// Patient name, shown as the panel's title line.
-    pub patient_name: String,
-    /// Patient ID, shown beside the name.
-    pub patient_id: String,
-    /// The study scope under the title — "All studies", or the study this
-    /// overview was opened on.
-    pub scope_label: String,
-    /// Index into *this tab's* patients for the patient that owns these rows.
-    pub pi: usize,
     /// Bumped per open; results carrying an older generation are dropped.
     pub generation: u64,
     /// Filter / sort / grid-or-list, shared with the RT Bundles panel.
@@ -179,20 +173,10 @@ pub struct SeriesOverviewState {
 }
 
 impl SeriesOverviewState {
-    pub fn new(
-        pi: usize,
-        patient_name: String,
-        patient_id: String,
-        scope_label: String,
-        generation: u64,
-    ) -> Self {
+    pub fn new(generation: u64) -> Self {
         Self {
             rows: Vec::new(),
             phase: SeriesOverviewPhase::QueryingSeries,
-            patient_name,
-            patient_id,
-            scope_label,
-            pi,
             generation,
             view: OverviewViewOptions::default(),
             image_only: true,
@@ -299,7 +283,7 @@ mod tests {
     #[test]
     fn progress_ignores_rows_that_can_never_have_a_thumbnail() {
         let mut st =
-            SeriesOverviewState::new(0, "P".to_owned(), "PID".to_owned(), String::new(), 1);
+            SeriesOverviewState::new(1);
         let mut a = row("20260312", "", "", "1");
         a.thumb = ThumbState::NotApplicable;
         let mut b = row("20260312", "", "", "2");

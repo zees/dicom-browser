@@ -10,11 +10,47 @@ pub(super) fn show_active_tab_content(
     tabs: &mut [ViewerTab],
     active: usize,
     fhir: &mut crate::app::fhir_state::FhirState,
+    overview_ctx: Option<crate::ui::patient_overview::PatientOverviewCtx<'_>>,
     ui: &mut egui::Ui,
     actions: &mut Vec<TabAction>,
 ) {
     if let Some(tab) = tabs.get_mut(active) {
         match &mut tab.content {
+            TabContent::PatientOverview {
+                viewer,
+                series_queue,
+                ..
+            } => {
+                // `overview_ctx` is `None` only when this tab's origin browser
+                // tab was resolved to a different content type somehow — never
+                // in practice, since the caller peeked at this same `content`
+                // to decide whether to build it. Falls back to an empty,
+                // read-only context rather than skipping the render.
+                let ctx = overview_ctx.unwrap_or(crate::ui::patient_overview::PatientOverviewCtx {
+                    patients: &[],
+                    pi: None,
+                    has_delete_backend: false,
+                    thumbs_running: false,
+                });
+                let output = crate::ui::patient_overview::show_patient_overview(ui, viewer, ctx);
+                // Tell the thumbnail pool what is on screen, so those cards are
+                // fetched first.
+                if let Some(queue) = series_queue.as_ref() {
+                    queue.set_visible(output.visible_series);
+                }
+                if !output.tree_actions.is_empty() {
+                    actions.push(TabAction::PatientOverviewTree {
+                        tab_idx: active,
+                        actions: output.tree_actions,
+                    });
+                }
+                for action in output.actions {
+                    actions.push(TabAction::PatientOverview {
+                        tab_idx: active,
+                        action,
+                    });
+                }
+            }
             TabContent::Attribute { loading: true, .. } => {
                 show_loading_spinner(ui, "Fetching instance...");
             }

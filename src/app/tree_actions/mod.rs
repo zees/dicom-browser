@@ -2,6 +2,7 @@ mod anonymize_actions;
 mod delete_actions;
 mod fhir_actions;
 mod locator_actions;
+mod patient_overview_open;
 mod remote_open;
 mod rt_bundles;
 mod scope_open;
@@ -28,28 +29,6 @@ use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
 };
 use viewer_open::patient_info_of;
-
-/// The study-scope line both overview panels print under the patient name.
-///
-/// `None` means the whole patient. A single study is named by its description,
-/// qualified by its date — the same shape the Series Overview's "Group by
-/// study" headings use — and falls back to the UID when it carries neither.
-pub(in crate::app) fn overview_scope_label(
-    patient: &crate::backend::Patient,
-    si: Option<usize>,
-) -> String {
-    let Some(study) = si.and_then(|si| patient.studies.get(si)) else {
-        return "All studies".to_owned();
-    };
-    let desc = study.study_description.trim();
-    let date = crate::dicomhelper::datetime::format_dicom_datetime(&study.study_date, "");
-    match (desc.is_empty(), date.is_empty()) {
-        (false, false) => format!("Study: {desc} · {date}"),
-        (false, true) => format!("Study: {desc}"),
-        (true, false) => format!("Study: {date}"),
-        (true, true) => format!("Study: {}", study.study_instance_uid),
-    }
-}
 
 /// The instance-level action that opens `viewer` for one instance of a series.
 /// `None` for the whole-series viewers, which are not addressed per instance.
@@ -706,9 +685,8 @@ impl DicomBrowserApp {
                     // dose selection UI and the initial load. When the bundle
                     // is not found (should not happen — the action originates
                     // from the bundle panel), fall back to the anchor dose.
-                    let bundle_doses: Vec<RtDoseInfo> = self.browser_tabs[self.active_browser]
-                        .rt_bundle_state
-                        .as_ref()
+                    let bundle_doses: Vec<RtDoseInfo> = self
+                        .rt_bundle_state_for_patient(pi)
                         .and_then(|st| {
                             st.bundles
                                 .iter()
@@ -1034,15 +1012,8 @@ impl DicomBrowserApp {
                         ctx.request_repaint();
                     });
                 }
-                TreeAction::ViewSeriesOverview { pi, si } => {
-                    self.start_series_overview(pi, si, ui.ctx());
-                }
-                TreeAction::ViewRtData {
-                    pi,
-                    si,
-                    ignore_cache,
-                } => {
-                    self.start_rt_bundles(pi, si, ignore_cache, ui.ctx());
+                TreeAction::ViewPatientOverview { pi } => {
+                    self.start_patient_overview(pi, ui.ctx());
                 }
                 TreeAction::NavigateToSop {
                     sop_uid,

@@ -568,7 +568,7 @@ impl SettingsDialog {
                 .on_hover_text(format!(
                     "{}
 
-The next \"View RT Data\" re-reads every RT object.",
+The next \"Patient Overview\" re-reads every RT object.",
                     rt_cache.path().display()
                 ))
                 .clicked()

@@ -1,6 +1,6 @@
 //! Cross-backend cache of RT discovery metadata (plan-37).
 //!
-//! "View RT Data" has to read a handful of header attributes out of every
+//! The RT sweep has to read a handful of header attributes out of every
 //! RTPLAN, RTSTRUCT and RTDOSE in scope. The stop tags the worker passes bound
 //! *parsing*, not *transfer*: `DicomBackend::get_instance_object_until`'s
 //! default implementation reads the whole object because DIMSE always sends

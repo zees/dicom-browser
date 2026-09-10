@@ -58,6 +58,19 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         indices: Vec<usize>,
     },
+    /// An inline action from the combined Patient Overview tab's panel (Stop /
+    /// Resume thumbnails, Rescan, select a series not yet in the tree).
+    PatientOverview {
+        tab_idx: usize,
+        action: crate::ui::patient_overview::PatientOverviewAction,
+    },
+    /// Card click-throughs from a Patient Overview tab — the same
+    /// `TreeAction`s a tree row's menu or double-click would raise, to be
+    /// dispatched against that tab's origin browser tab.
+    PatientOverviewTree {
+        tab_idx: usize,
+        actions: Vec<crate::ui::tree_view::TreeAction>,
+    },
 }
 
 /// Draw the instance tab strip and the active tab's content.
@@ -66,12 +79,14 @@ pub(in crate::app) enum TabAction {
 /// tab order; only those are drawn. Every index that leaves this function —
 /// in a `TabAction`, in `active_tab`, in a widget id — stays a global index
 /// into `tabs`, which is what keeps the `tab_idx` in every `TaskResult` valid.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
     visible: &[usize],
     position: TabBarPosition,
     fhir: &mut crate::app::fhir_state::FhirState,
+    overview_ctx: Option<crate::ui::patient_overview::PatientOverviewCtx<'_>>,
     ui: &mut egui::Ui,
 ) -> Vec<TabAction> {
     let mut actions = Vec::new();
@@ -172,7 +187,7 @@ pub(in crate::app) fn show_instance_tabs(
         if let Some(i) = clicked_tab {
             *active_tab = i;
         }
-        show_active_tab_content(tabs, *active_tab, fhir, ui, &mut actions);
+        show_active_tab_content(tabs, *active_tab, fhir, overview_ctx, ui, &mut actions);
     });
 
     actions
@@ -595,6 +610,9 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::MlcLeaves { loading, .. } => *loading,
         TabContent::FhirNotifications { .. } => false,
         TabContent::FhirResource { loading, .. } => *loading,
+        // "Loading" here means a spinner over the whole tab; the combined
+        // panel shows its own per-half progress instead.
+        TabContent::PatientOverview { .. } => false,
     }
 }
 
@@ -642,6 +660,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::MlcLeaves { sop_uid, .. } => sop_uid.clone(),
         TabContent::FhirNotifications { .. } => "FHIR notifications".to_owned(),
         TabContent::FhirResource { study_uid, .. } => study_uid.clone(),
+        TabContent::PatientOverview { archive_key, .. } => archive_key.clone(),
     }
 }
 

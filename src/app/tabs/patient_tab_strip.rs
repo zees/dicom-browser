@@ -10,7 +10,7 @@
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Vec2};
 
-use crate::app::types::{PatientTag, ViewerTab};
+use crate::app::types::{PatientTag, TabContent, ViewerTab};
 use crate::ui::mpr_viewer::format_dicom_date;
 use crate::ui::tab_strip::{
     CLOSE_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
@@ -88,6 +88,12 @@ impl ViewerGroup {
 
 /// Partition the open viewer tabs into patient groups, in order of first
 /// appearance, with the "Misc." group (if any) last.
+///
+/// Within a group, a `PatientOverview` tab is always sorted to the front —
+/// plan-39's "always the leftmost tab for this patient" — everything else
+/// keeps insertion order. This is purely a display-time reorder of the
+/// group's index list: `tabs` itself is untouched, so every `tab_idx` a
+/// background worker is holding stays valid.
 pub(in crate::app) fn derive_groups(tabs: &[ViewerTab]) -> Vec<ViewerGroup> {
     let mut groups: Vec<ViewerGroup> = Vec::new();
     let mut misc: Vec<usize> = Vec::new();
@@ -115,6 +121,11 @@ pub(in crate::app) fn derive_groups(tabs: &[ViewerTab]) -> Vec<ViewerGroup> {
             tag: None,
             tabs: misc,
         });
+    }
+    for group in &mut groups {
+        group
+            .tabs
+            .sort_by_key(|&i| !matches!(tabs[i].content, TabContent::PatientOverview { .. }));
     }
     groups
 }
