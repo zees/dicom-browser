@@ -133,8 +133,9 @@ pub(in crate::ui::mpr_viewer) fn intersect_mesh_with_oblique_plane(
     segments
 }
 
-/// Test whether `point` lies inside the closed mesh by casting a +x ray and
-/// counting BVH-accelerated triangle crossings.
+/// Test whether `point` lies inside the closed mesh by casting a ray and
+/// counting BVH-accelerated triangle crossings (odd = inside). The direction
+/// is deliberately oblique — see the comment on `dir` below.
 pub(in crate::ui::mpr_viewer) fn point_in_mesh(mesh: &StructureMesh, point: [f32; 3]) -> bool {
     if mesh.triangles.is_empty() || mesh.bvh.nodes.is_empty() {
         return false;
@@ -149,7 +150,20 @@ pub(in crate::ui::mpr_viewer) fn point_in_mesh(mesh: &StructureMesh, point: [f32
         return false;
     }
 
-    let dir = [1.0_f32, 0.0, 0.0];
+    // Deliberately oblique: `(1/√3, 1/√6, 1/√2)`, unit length with no zero
+    // component. An axis-aligned ray is a trap here — the mesh is reconstructed
+    // by marching an axis-aligned SDF grid, so its triangles lie in grid-aligned
+    // planes and share grid-aligned edges. Any caller whose query points are
+    // commensurate with that grid (the DVH lattice is: dose spacing subdivided
+    // by an integer) then puts sample after sample exactly on a triangle plane
+    // or on a ray that grazes a shared edge, double-counting the crossing and
+    // flipping the parity. That is systematic, not measure-zero: it rejected
+    // ~40 % of a sphere's interior. An oblique direction has no such
+    // relationship to the grid.
+    const INV_SQRT3: f32 = 0.577_350_26;
+    const INV_SQRT6: f32 = 0.408_248_3;
+    const INV_SQRT2: f32 = 0.707_106_77;
+    let dir = [INV_SQRT3, INV_SQRT6, INV_SQRT2];
     let mut hits = 0_u32;
     let mut stack: Vec<usize> = Vec::with_capacity(64);
     stack.push(0);

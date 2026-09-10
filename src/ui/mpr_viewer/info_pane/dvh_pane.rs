@@ -27,8 +27,11 @@ pub(super) fn render_dvh(
         return;
     };
 
-    // Lazily compute DVH for visible structures that have a mesh ready.
-    viewer.ensure_dvh_cache(dose_idx);
+    // Lazily compute DVH for visible structures that have a mesh ready. One
+    // curve per frame, so a dozen ticked ROIs stream in instead of freezing.
+    if viewer.ensure_dvh_cache(dose_idx) {
+        ui.ctx().request_repaint();
+    }
 
     // Collect the (structure_idx, dvh) entries to draw, filtered by the DVH
     // selection set in the ROI table.
@@ -189,17 +192,22 @@ pub(super) fn draw_dvh_plot(
     // sits on top of its neighbours — mirrors the same highlight behaviour
     // the MPR viewports apply to contour outlines.
     let hovered = viewer.hovered_structure;
+    // One polyline rather than a segment per point: the adaptive DVH emits up
+    // to ~1025 points per curve, and per-segment shapes tessellate far worse.
     let draw_curve = |painter: &egui::Painter, si: usize, d: &dvh::Dvh, stroke: Stroke| {
-        let mut prev: Option<Pos2> = None;
-        for (dose_gy, frac) in &d.points {
-            let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
-            let x = plot.left() + dose_pct * plot.width();
-            let y = plot.bottom() - frac.clamp(0.0, 1.0) * plot.height();
-            let p = Pos2::new(x, y);
-            if let Some(pp) = prev {
-                painter.line_segment([pp, p], stroke);
-            }
-            prev = Some(p);
+        let pts: Vec<Pos2> = d
+            .points
+            .iter()
+            .map(|(dose_gy, frac)| {
+                let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
+                Pos2::new(
+                    plot.left() + dose_pct * plot.width(),
+                    plot.bottom() - frac.clamp(0.0, 1.0) * plot.height(),
+                )
+            })
+            .collect();
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts, stroke));
         }
         let _ = si;
     };
@@ -413,16 +421,22 @@ pub(super) fn draw_dvh_legend(ui: &mut Ui, entries: &[(usize, &dvh::Dvh)], viewe
                 Stroke::new(0.5, TAB_STROKE),
                 egui::StrokeKind::Outside,
             );
-            ui.label(
-                RichText::new(format!(
-                    "{}  ({:.1} cm³, max {:.2} Gy)",
-                    s.name,
-                    d.total_volume_mm3 / 1000.0,
-                    d.max_dose_gy,
-                ))
-                .small()
-                .color(TEXT_PRIMARY),
+            // `total_volume_mm3` is the analytic mesh volume, so this matches
+            // the ROI table. When the ROI runs past the edge of the dose grid
+            // the curve describes only the part inside it — say so, rather
+            // than presenting a partial DVH as the whole structure's.
+            let mut label = format!(
+                "{}  ({:.1} cm³, max {:.2} Gy",
+                s.name,
+                d.total_volume_mm3 / 1000.0,
+                d.max_dose_gy,
             );
+            if d.total_volume_mm3 > 0.0 && d.sampled_volume_mm3 < 0.95 * d.total_volume_mm3 {
+                let pct = 100.0 * d.sampled_volume_mm3 / d.total_volume_mm3;
+                label.push_str(&format!(", {pct:.0} % in dose grid"));
+            }
+            label.push(')');
+            ui.label(RichText::new(label).small().color(TEXT_PRIMARY));
             ui.add_space(8.0);
         }
     });

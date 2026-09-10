@@ -192,10 +192,15 @@ impl MprViewer {
         self.dvh_dirty = true;
     }
 
-    /// Lazily fill `dvh_cache` for every visible structure whose mesh is ready,
-    /// using the dose overlay at `dose_idx`. Idempotent and cheap when nothing
-    /// has changed.
-    pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) {
+    /// Lazily fill `dvh_cache` for the structures selected for the DVH, using
+    /// the dose overlay at `dose_idx`. Idempotent and cheap when nothing has
+    /// changed.
+    ///
+    /// Computes **at most one** structure per call and returns whether more
+    /// work remains, so ticking a dozen ROIs streams the curves in over
+    /// consecutive frames instead of freezing the UI thread once. The caller
+    /// must request a repaint while this returns `true`.
+    pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) -> bool {
         let n = self.structures.len();
         if self.dvh_dirty {
             self.dvh_cache.clear();
@@ -206,10 +211,10 @@ impl MprViewer {
         }
 
         let Some(overlay) = self.overlays.get(dose_idx) else {
-            return;
+            return false;
         };
         let Some(cache) = self.structure_masks.as_ref() else {
-            return;
+            return false;
         };
         let dose_volume = Arc::clone(&overlay.volume);
         let dose_iop = overlay.iop;
@@ -218,6 +223,7 @@ impl MprViewer {
         // so DVH dose voxel positions land in the same frame as the mesh.
         let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
 
+        let mut computed_one = false;
         for si in 0..n {
             if !self
                 .structure_dvh_selected
@@ -231,11 +237,18 @@ impl MprViewer {
                 continue;
             }
             let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else {
+                // No mesh yet (still building, or a deferred large ROI) —
+                // nothing to compute, and nothing to wait for on this pass.
                 continue;
             };
+            if computed_one {
+                return true; // more to do, next frame
+            }
             let d = dvh::compute_dvh(mesh, &dose_volume, dose_iop, mesh_frame_origin);
             self.dvh_cache[si] = Some(d);
+            computed_one = true;
         }
+        false
     }
 
     /// Rebuilds the plan-derived markers (isocenters, COORDINATES dose reference

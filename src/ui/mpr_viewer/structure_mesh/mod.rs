@@ -133,51 +133,72 @@ fn compute_aabb(vertices: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     (min, max)
 }
 
+// ── Test fixtures ────────────────────────────────────────────────────────────
+//
+// The synthetic sphere is shared with the DVH tests (`super::dvh`), which need
+// a mesh with a known analytic volume to integrate a dose gradient over.
+
+/// Stack of axial circles approximating a sphere, as resolved contours.
+#[cfg(test)]
+pub(in crate::ui::mpr_viewer) fn synthetic_sphere(
+    center: [f32; 3],
+    radius: f32,
+    n_slices: usize,
+    n_vertices: usize,
+) -> Vec<ResolvedContourSampling> {
+    use crate::model::{SamplingGeometry, SamplingGeometrySource};
+
+    let mut out = Vec::new();
+    let geometry = SamplingGeometry {
+        source: SamplingGeometrySource::ReferencedImage,
+        image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        image_position: Some([0.0, 0.0, 0.0]),
+        pixel_spacing: Some((1.0, 1.0)),
+        slice_spacing: Some(2.0 * radius / n_slices as f32),
+    };
+    for i in 0..n_slices {
+        // Skip the polar caps (radius would be ~0); start one step in.
+        let t = (i as f32 + 0.5) / n_slices as f32; // 0..1
+        let z = center[2] - radius + 2.0 * radius * t;
+        let r = (radius * radius - (z - center[2]).powi(2)).max(0.0).sqrt();
+        if r < 1e-3 {
+            continue;
+        }
+        let mut points = Vec::with_capacity(n_vertices);
+        for k in 0..n_vertices {
+            let a = (k as f32) * (std::f32::consts::TAU / n_vertices as f32);
+            points.push([center[0] + r * a.cos(), center[1] + r * a.sin(), z]);
+        }
+        out.push(ResolvedContourSampling {
+            contour_index: i,
+            points_mm: points,
+            geometry: geometry.clone(),
+            plane_offset_mm: z,
+        });
+    }
+    out
+}
+
+/// [`synthetic_sphere`] reconstructed into a mesh. Panics if the mesh cannot
+/// be built — a test fixture with no valid fallback.
+#[cfg(test)]
+pub(in crate::ui::mpr_viewer) fn synthetic_sphere_mesh(
+    center: [f32; 3],
+    radius: f32,
+    ct_spacing: (f32, f32, f32),
+    n_slices: usize,
+    n_vertices: usize,
+) -> StructureMesh {
+    let resolved = synthetic_sphere(center, radius, n_slices, n_vertices);
+    build_structure_mesh(&resolved, ct_spacing).expect("synthetic sphere mesh")
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{SamplingGeometry, SamplingGeometrySource};
-
-    /// Stack of axial circles approximating a sphere.
-    /// Returns `(resolved_contours, center, radius)`.
-    fn synthetic_sphere(
-        center: [f32; 3],
-        radius: f32,
-        n_slices: usize,
-        n_vertices: usize,
-    ) -> Vec<ResolvedContourSampling> {
-        let mut out = Vec::new();
-        let geometry = SamplingGeometry {
-            source: SamplingGeometrySource::ReferencedImage,
-            image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            image_position: Some([0.0, 0.0, 0.0]),
-            pixel_spacing: Some((1.0, 1.0)),
-            slice_spacing: Some(2.0 * radius / n_slices as f32),
-        };
-        for i in 0..n_slices {
-            // Skip the polar caps (radius would be ~0); start one step in.
-            let t = (i as f32 + 0.5) / n_slices as f32; // 0..1
-            let z = center[2] - radius + 2.0 * radius * t;
-            let r = (radius * radius - (z - center[2]).powi(2)).max(0.0).sqrt();
-            if r < 1e-3 {
-                continue;
-            }
-            let mut points = Vec::with_capacity(n_vertices);
-            for k in 0..n_vertices {
-                let a = (k as f32) * (std::f32::consts::TAU / n_vertices as f32);
-                points.push([center[0] + r * a.cos(), center[1] + r * a.sin(), z]);
-            }
-            out.push(ResolvedContourSampling {
-                contour_index: i,
-                points_mm: points,
-                geometry: geometry.clone(),
-                plane_offset_mm: z,
-            });
-        }
-        out
-    }
 
     fn segment_endpoints_2d(segments: &[([f32; 2], [f32; 2])]) -> Vec<[f32; 2]> {
         let mut out = Vec::with_capacity(segments.len() * 2);
