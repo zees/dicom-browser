@@ -16,7 +16,7 @@ use crate::workspace::{
 };
 
 use super::MprViewer;
-use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant};
+use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant, MlcBackground};
 
 fn info_pane_to_str(p: InfoPaneKind) -> &'static str {
     match p {
@@ -155,6 +155,8 @@ impl MprViewer {
                 window_center: self.bev_state.window_center,
                 window_width: self.bev_state.window_width,
                 mlc_view_zoom: self.bev_state.mlc_view_zoom,
+                mlc_full_leaves: self.bev_state.mlc_full_leaves,
+                mlc_roi_projection: self.bev_state.mlc_background == MlcBackground::RoiProjection,
             }),
             three_d: Some(ThreeDCamera {
                 azimuth_deg: self.three_d_state.azimuth_deg,
@@ -232,6 +234,13 @@ impl MprViewer {
             if bev.mlc_view_zoom > 0.0 {
                 self.bev_state.mlc_view_zoom = bev.mlc_view_zoom;
             }
+            self.bev_state.mlc_full_leaves = bev.mlc_full_leaves;
+            self.bev_state.mlc_background = if bev.mlc_roi_projection {
+                MlcBackground::RoiProjection
+            } else {
+                MlcBackground::Image
+            };
+            self.bev_state.mlc_roi_shadows = None;
             self.bev_state.invalidate();
         }
         if let Some(td) = &st.three_d {

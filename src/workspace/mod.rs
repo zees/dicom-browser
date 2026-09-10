@@ -309,6 +309,14 @@ pub struct BevCamera {
     pub window_width: f64,
     #[serde(default)]
     pub mlc_view_zoom: f32,
+    /// MLC view: every leaf drawn at full length rather than only the moving
+    /// ones. Additive, so a workspace written before it restores the default.
+    #[serde(default)]
+    pub mlc_full_leaves: bool,
+    /// MLC view: ROI shadows on the isocenter plane instead of the
+    /// reconstructed image behind the aperture.
+    #[serde(default)]
+    pub mlc_roi_projection: bool,
 }
 
 /// 3D-view orbit camera.

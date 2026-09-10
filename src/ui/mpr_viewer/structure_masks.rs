@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use super::{
     MprViewer,
@@ -54,7 +54,11 @@ impl MprViewer {
                         if let Some(global_cache) = self.structure_masks.as_mut() {
                             self.structure_volume_mm3[index] = Some(mesh.voxel_mm3);
                             if index < global_cache.per_structure.len() {
-                                global_cache.per_structure[index] = Some(mesh);
+                                // Shared rather than owned: the MLC view's
+                                // shadow worker projects the same mesh off the
+                                // UI thread, and cloning one would be tens of
+                                // megabytes.
+                                global_cache.per_structure[index] = Some(Arc::new(mesh));
                             }
                         }
                         if self

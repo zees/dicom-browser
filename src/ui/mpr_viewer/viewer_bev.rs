@@ -63,6 +63,17 @@ impl MprViewer {
         let max_index = beam.control_points.len().saturating_sub(1) as i32;
         let next =
             (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
+        self.set_bev_control_point(next);
+    }
+
+    /// Jump to one control point of the active beam, clamped to what the beam
+    /// has. Everything derived from the beam geometry is invalidated, exactly as
+    /// for a single step.
+    pub(super) fn set_bev_control_point(&mut self, index: usize) {
+        let Some(beam) = self.active_beam() else {
+            return;
+        };
+        let next = index.min(beam.control_points.len().saturating_sub(1));
         if self.bev_state.active_control_point != next {
             self.bev_state.active_control_point = next;
             self.bev_state.invalidate();

@@ -12,6 +12,7 @@ mod marching;
 mod query;
 mod sdf_contour;
 mod sdf_mask;
+mod shadow;
 mod types;
 
 use crate::model::SegMask;
@@ -28,6 +29,7 @@ use types::SignedDistanceField;
 use super::types::ResolvedContourSampling;
 
 pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh};
+pub(super) use shadow::beam_shadow_outline;
 pub(super) use types::StructureMesh;
 
 #[cfg(test)]
