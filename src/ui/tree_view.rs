@@ -283,6 +283,15 @@ pub enum TreeAction {
         ri: Option<usize>,
         ii: Option<usize>,
     },
+    /// User chose "Download…" on any hierarchy level: copy the scope's files
+    /// into a folder the user picks (plan-42). `si`/`ri`/`ii` are `None` for
+    /// levels above the chosen scope, exactly as for `CreateZip`.
+    Download {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
     /// User chose "Anonymize…" on any hierarchy level. `si`/`ri`/`ii` are
     /// `None` for levels above the chosen scope, exactly as for `CreateZip`.
     Anonymize {
@@ -640,6 +649,22 @@ pub fn patient_menu(
         });
         ui.close();
     }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
+            pi,
+            si: None,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
     if ui.button("Create Zip file…").clicked() {
         actions.push(TreeAction::CreateZip {
             pi,
@@ -702,6 +727,22 @@ pub fn study_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: Some(si),
             ri: None,
@@ -777,6 +818,22 @@ pub fn series_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: Some(si),
             ri: Some(ri),
@@ -914,6 +971,22 @@ pub fn instance_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: Some(si),
             ri: Some(ri),

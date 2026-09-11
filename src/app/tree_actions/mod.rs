@@ -1,5 +1,6 @@
 mod anonymize_actions;
 mod delete_actions;
+mod download_actions;
 mod fhir_actions;
 mod locator_actions;
 mod patient_overview_open;
@@ -1149,6 +1150,9 @@ impl DicomBrowserApp {
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
+                }
+                TreeAction::Download { pi, si, ri, ii } => {
+                    self.handle_download(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::Anonymize { pi, si, ri, ii } => {
                     self.handle_anonymize(pi, si, ri, ii, ui);

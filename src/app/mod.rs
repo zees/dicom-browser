@@ -112,6 +112,10 @@ pub struct DicomBrowserApp {
     // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
     query_checkin_secs: u64,
 
+    // Folder layout used by the tree's "Download…" action (plan-42). Mirrors
+    // AppSettings::download_store_layout; read when a download starts.
+    download_store_layout: crate::config::StoreLayout,
+
     // Series Overview thumbnail settings. Mirror AppSettings; read when a run
     // starts, so changing them in Settings affects the next overview opened.
     series_preview_thumb_px: u32,
@@ -331,6 +335,7 @@ impl DicomBrowserApp {
             pending_done: std::collections::HashSet::new(),
             pending_workspace_mpr: std::collections::HashMap::new(),
             query_checkin_secs: app_settings.query_checkin_secs,
+            download_store_layout: app_settings.download_store_layout,
             series_preview_thumb_px: app_settings.series_preview_thumb_px,
             series_preview_parallel: app_settings.series_preview_parallel,
             status: if preload_file.is_some() {

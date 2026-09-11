@@ -1,6 +1,6 @@
 # Plan 42 — "Download…" to a folder, at every tree level
 
-Status: **proposed**.
+Status: **implemented** (2026-09-11).
 
 > *For all backends add the option to "Download" on all levels (Patient, Study,
 > Series, Instance) in the tree view. To realize this, let the user select a

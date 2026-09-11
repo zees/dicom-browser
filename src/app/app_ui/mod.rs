@@ -213,6 +213,7 @@ impl eframe::App for DicomBrowserApp {
             s.mr_bone_surface = self.settings_dialog.applied_mr_bone_surface();
             s.disable_splash = self.settings_dialog.applied_disable_splash();
             s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
+            s.download_store_layout = self.settings_dialog.applied_download_store_layout();
             s.cfind_charset = self.settings_dialog.applied_cfind_charset();
             s.query_checkin_secs = self.settings_dialog.applied_query_checkin_secs();
             s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();
@@ -223,6 +224,7 @@ impl eframe::App for DicomBrowserApp {
             self.series_preview_thumb_px = s.series_preview_thumb_px;
             self.series_preview_parallel = s.series_preview_parallel;
             self.tab_bar_position = s.tab_bar_position;
+            self.download_store_layout = s.download_store_layout;
             self.query_checkin_secs = s.query_checkin_secs;
             // Apply the new webhook port live; it rebinds on the next create/refresh.
             self.fhir_state.bind_port = s.webhook_bind_port;

@@ -100,8 +100,25 @@ impl NewDestEditor {
 // Dialog state
 // ---------------------------------------------------------------------------
 
+/// Which of the two jobs this dialog is doing. `Send` is the configurable
+/// Trans-Move: pick a transport and a target, then press Send. `Download`
+/// (plan-42) is started by the tree before the dialog opens — the target is
+/// already chosen and the transport is fixed — so it shows the target read-only
+/// and nothing to press but Cancel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DialogMode {
+    Send,
+    Download,
+}
+
 pub struct TransMoveDialog {
     pub open: bool,
+
+    /// Whether this is a configurable Send or a running Download.
+    mode: DialogMode,
+
+    /// Download destination, shown read-only in `DialogMode::Download`.
+    download_dir: Option<std::path::PathBuf>,
 
     /// What to transfer (set when the dialog is opened).
     spec: Option<TransMoveSpec>,
@@ -145,6 +162,8 @@ impl Default for TransMoveDialog {
     fn default() -> Self {
         Self {
             open: false,
+            mode: DialogMode::Send,
+            download_dir: None,
             spec: None,
             source: None,
             target_editing: String::new(),
@@ -172,6 +191,8 @@ impl TransMoveDialog {
         source: TransMoveSource,
         history_first: Option<&str>,
     ) {
+        self.mode = DialogMode::Send;
+        self.download_dir = None;
         self.spec = Some(spec);
         self.source = Some(source);
         self.log.clear();
@@ -188,6 +209,32 @@ impl TransMoveDialog {
         {
             self.target_editing = addr.to_owned();
         }
+        self.open = true;
+    }
+
+    /// Open the dialog as a download progress view. Unlike [`open_for`] the
+    /// transfer is started by the caller straight afterwards (via
+    /// `mark_running`), so this never produces a `TransMoveRequest`.
+    pub fn open_for_download(
+        &mut self,
+        spec: TransMoveSpec,
+        source: TransMoveSource,
+        dir: std::path::PathBuf,
+    ) {
+        self.mode = DialogMode::Download;
+        self.download_dir = Some(dir);
+        self.spec = Some(spec);
+        self.source = Some(source);
+        self.log.clear();
+        self.running = false;
+        self.push_enabled = false;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.current_series.clear();
+        self.done_in_series = 0;
+        self.total_in_series = 0;
+        self.total_done = 0;
+        self.total_errors = 0;
+        self.rx = None;
         self.open = true;
     }
 
@@ -217,8 +264,14 @@ impl TransMoveDialog {
 
         let mut request: Option<TransMoveRequest> = None;
 
+        let is_download = self.mode == DialogMode::Download;
+        // The title is also an egui Window's id by default, so it must be
+        // pinned explicitly now that the title varies — otherwise size and
+        // position reset between the two modes.
+        let title = if is_download { "Download" } else { "Send" };
         let mut still_open = self.open;
-        egui::Window::new("Send")
+        egui::Window::new(title)
+            .id(egui::Id::new("trans_move_window"))
             .open(&mut still_open)
             .collapsible(false)
             .resizable(true)
@@ -244,7 +297,11 @@ impl TransMoveDialog {
                 ui.add_space(6.0);
 
                 // ── Transport selector ───────────────────────────────────
-                if source.supports_any_push() {
+                // A download's transport is fixed (Direct into a folder), so the
+                // radio is Send-only.
+                if is_download {
+                    self.push_enabled = false;
+                } else if source.supports_any_push() {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.push_enabled, false, "Direct");
                         ui.radio_value(&mut self.push_enabled, true, "Server Push");
@@ -255,7 +312,21 @@ impl TransMoveDialog {
                 }
 
                 // ── Target picker ─────────────────────────────────────────
-                if self.push_enabled {
+                if is_download {
+                    // Already chosen in the folder picker — shown, not edited.
+                    ui.horizontal(|ui| {
+                        ui.label("Target:");
+                        let dir = self.download_dir.clone().unwrap_or_default();
+                        ui.label(
+                            RichText::new(dir.to_string_lossy().into_owned())
+                                .monospace()
+                                .small(),
+                        );
+                        if ui.small_button("Open folder").clicked() {
+                            let _ = crate::reveal::open_folder(&dir);
+                        }
+                    });
+                } else if self.push_enabled {
                     // Filter destinations by what the source supports.
                     let is_send_rs = source.supports_send_rs_push();
                     let is_cmove = source.supports_cmove_push();
@@ -367,7 +438,11 @@ impl TransMoveDialog {
 
                 // ── Buttons ──────────────────────────────────────────────
                 ui.horizontal(|ui| {
-                    let can_start = if !self.running {
+                    // A download is already running when the dialog opens; there
+                    // is nothing to start, only to cancel or close.
+                    let can_start = if is_download {
+                        false
+                    } else if !self.running {
                         if self.push_enabled {
                             self.selected_dest_idx
                                 .and_then(|idx| send_destinations.get(idx))
@@ -380,9 +455,10 @@ impl TransMoveDialog {
                     };
 
                     let action_label = source.action_label();
-                    if ui
-                        .add_enabled(can_start, egui::Button::new(action_label))
-                        .clicked()
+                    if !is_download
+                        && ui
+                            .add_enabled(can_start, egui::Button::new(action_label))
+                            .clicked()
                     {
                         let transport = if self.push_enabled {
                             match self
