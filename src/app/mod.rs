@@ -10,6 +10,7 @@ mod diff;
 mod dose_worker;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
+pub(crate) mod change_poll;
 pub(crate) mod folder_watch;
 pub(crate) mod tree_update;
 mod for_graph;
@@ -178,9 +179,11 @@ pub struct DicomBrowserApp {
     // Watches the folders of open filesystem tabs and reconciles the index when
     // they change underneath us (plan-35).
     pub(super) folder_watch: crate::app::folder_watch::FolderWatchState,
+    pub(super) change_poll: crate::app::change_poll::ChangePollState,
     // Hash of the open tabs' watch-relevant state; the watcher set is only
     // rebuilt when this changes, not every frame.
     pub(super) folder_watch_signature: Option<u64>,
+    pub(super) change_poll_signature: Option<u64>,
 
     // True while an MPR viewer is covering the full window (no panels, no title bar).
     mpr_fullscreen: bool,
@@ -364,7 +367,9 @@ impl DicomBrowserApp {
             },
             fhir_startup_done: false,
             folder_watch: crate::app::folder_watch::FolderWatchState::new(),
+            change_poll: crate::app::change_poll::ChangePollState::new(),
             folder_watch_signature: None,
+            change_poll_signature: None,
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
                 None

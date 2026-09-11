@@ -60,6 +60,7 @@ impl eframe::App for DicomBrowserApp {
         // step with the open tabs, then hand any coalesced change batches to a
         // worker (plan-35).
         self.pump_folder_watch(ui.ctx());
+        self.pump_change_poll(ui.ctx());
 
         // Ctrl-Tab / Ctrl-Shift-Tab cycle the active viewer tab. Handled before
         // the fullscreen sync below so a switch is reflected the same frame.
@@ -561,6 +562,62 @@ impl super::DicomBrowserApp {
                     update: Box::new(update),
                 });
                 ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Keep the change-feed pollers in step with the open tabs, then forward
+    /// whatever they reported (plan-41).
+    ///
+    /// Unlike the folder watcher this dispatches no worker: the poller thread
+    /// has already done the I/O, and what arrives is a list of patient IDs that
+    /// only has to reach the tab state.
+    pub(super) fn pump_change_poll(&mut self, ctx: &egui::Context) {
+        let signature = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for tab in &self.browser_tabs {
+                if tab.change_backend.is_none() {
+                    continue;
+                }
+                tab.id.hash(&mut h);
+                tab.address.hash(&mut h);
+                // A tab can have its interval edited without its id changing.
+                if let Some(crate::config::Connection::DicomWeb(cfg)) = &tab.connection {
+                    cfg.change_poll_secs.hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        if self.change_poll_signature != Some(signature) {
+            self.change_poll_signature = Some(signature);
+            let wanted: Vec<crate::app::change_poll::PollRequest> = self
+                .browser_tabs
+                .iter()
+                .filter_map(|tab| {
+                    let feed = tab.change_backend.as_ref()?;
+                    // Only a DICOMweb connection carries a poll interval, and
+                    // only a DICOMweb backend offers a feed at all.
+                    let secs = match &tab.connection {
+                        Some(crate::config::Connection::DicomWeb(cfg)) => cfg.change_poll_secs,
+                        _ => return None,
+                    };
+                    Some(crate::app::change_poll::PollRequest {
+                        browser_id: tab.id,
+                        address: tab.address.clone(),
+                        feed: std::sync::Arc::clone(feed),
+                        interval: std::time::Duration::from_secs(secs),
+                    })
+                })
+                .collect();
+            self.change_poll.sync_pollers(&wanted, ctx);
+        }
+
+        for report in self.change_poll.pump() {
+            let _ = self.task_tx.send(TaskResult::ChangesPolled {
+                browser_ids: report.browser_ids,
+                scopes: report.scopes,
+                truncated: report.truncated,
             });
         }
     }

@@ -134,6 +134,33 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Apply a change-feed report to the tabs on that connection (plan-41 §6.1).
+    ///
+    /// Two signals with distinct meanings: a marker on a patient row says *this
+    /// patient* has data the tree does not show; the tab badge says something is
+    /// new that cannot be pointed at from here — an unloaded patient, or a feed
+    /// that lost entries and can no longer make a per-patient claim.
+    pub(super) fn on_changes_polled(
+        &mut self,
+        browser_ids: &[u64],
+        scopes: &[crate::backend::watch::ChangedScope],
+        truncated: bool,
+    ) {
+        let mut marked = 0usize;
+        for id in browser_ids {
+            let Some(bi) = self.browser_idx_by_id(*id) else {
+                continue;
+            };
+            marked += apply_change_report(&mut self.browser_tabs[bi], scopes, truncated);
+        }
+
+        if truncated {
+            self.status = "Server change feed fell behind — press ⟳ to reload.".to_owned();
+        } else if marked > 0 {
+            self.status = "New data on the server.".to_owned();
+        }
+    }
+
     /// Fall back to the "folder changed" badge for these tabs.
     fn flag_folders_changed(&mut self, browser_ids: &[u64]) {
         for id in browser_ids {
@@ -427,5 +454,285 @@ impl DicomBrowserApp {
                 self.status = format!("Could not retrieve instance object: {e}");
             }
         }
+    }
+}
+
+/// Apply one change-feed report to a single tab. Returns how many patients this
+/// newly marked.
+///
+/// Split out of `on_changes_polled` so the branch table in plan-41 §6.1 can be
+/// tested against a bare `BrowserTab`, without standing up an app.
+fn apply_change_report(
+    tab: &mut crate::app::browser_tab::BrowserTab,
+    scopes: &[crate::backend::watch::ChangedScope],
+    truncated: bool,
+) -> usize {
+    if truncated {
+        // Entries were lost, so "these things changed" is no longer a complete
+        // statement. Keeping the marks would imply everything unmarked is
+        // current, which is precisely what is no longer established.
+        tab.changed_patients.clear();
+        tab.changed_studies.clear();
+        tab.changed_series.clear();
+        tab.folder_changed = true;
+        return 0;
+    }
+
+    let mut marked = 0usize;
+    for scope in scopes {
+        let Some(patient) = tab
+            .patients
+            .iter()
+            .find(|p| p.patient_id == scope.patient_id)
+        else {
+            // Nothing in this tree to point at: a patient the tab has not
+            // loaded, or one that did not exist at the last query.
+            tab.folder_changed = true;
+            continue;
+        };
+
+        // Mark the deepest coordinate that actually has a row, and every
+        // ancestor above it. Marking only the deepest would hide the signal
+        // whenever the user collapses the patient; marking the chain traces the
+        // path down to what moved, the way a file tree propagates a modified
+        // marker to parent folders.
+        let mut deepest_marked_new = false;
+
+        if let Some(study_uid) = &scope.study_instance_uid {
+            let study = patient
+                .studies
+                .iter()
+                .find(|s| &s.study_instance_uid == study_uid);
+            match study {
+                Some(study) => {
+                    // A series that just arrived has no row yet — series are
+                    // loaded lazily — so the study is the deepest truthful mark.
+                    let series_present = scope.series_instance_uid.as_ref().is_some_and(|uid| {
+                        study.series.iter().any(|se| &se.series_instance_uid == uid)
+                    });
+                    if series_present {
+                        let uid = scope.series_instance_uid.clone().unwrap_or_default();
+                        deepest_marked_new |= tab.changed_series.insert(uid);
+                    }
+                    deepest_marked_new |= tab.changed_studies.insert(study_uid.clone());
+                }
+                None => {
+                    // The study itself is new or not loaded; the patient row is
+                    // as deep as this tree can point.
+                    tab.folder_changed = true;
+                }
+            }
+        }
+
+        deepest_marked_new |= tab.changed_patients.insert(scope.patient_id.clone());
+        if deepest_marked_new {
+            marked += 1;
+        }
+    }
+    marked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::browser_tab::BrowserTab;
+    use crate::backend::watch::ChangedScope;
+    use crate::backend::{DicomAttribute, LoadState, Patient, Series, Study};
+
+    fn series(uid: &str) -> Series {
+        Series {
+            series_instance_uid: uid.to_owned(),
+            series_number: String::new(),
+            series_description: String::new(),
+            modality: String::new(),
+            series_date: String::new(),
+            series_time: String::new(),
+            number_of_series_related_instances: None,
+            instances: Vec::new(),
+            attributes: Vec::new(),
+            load_state: LoadState::NotLoaded,
+        }
+    }
+
+    fn study(uid: &str, series_uids: &[&str]) -> Study {
+        Study {
+            study_instance_uid: uid.to_owned(),
+            study_date: String::new(),
+            study_description: String::new(),
+            accession_number: String::new(),
+            series: series_uids.iter().map(|u| series(u)).collect(),
+            attributes: Vec::new(),
+            load_state: LoadState::NotLoaded,
+        }
+    }
+
+    fn patient_with(id: &str, studies: Vec<Study>) -> Patient {
+        Patient {
+            patient_id: id.to_owned(),
+            patient_name: format!("Name^{id}"),
+            birth_date: String::new(),
+            sex: String::new(),
+            studies,
+            attributes: vec![DicomAttribute::new("(0010,0020)", "PatientID", id)],
+        }
+    }
+
+    fn patient(id: &str) -> Patient {
+        patient_with(id, Vec::new())
+    }
+
+    fn tab_with(patients: Vec<Patient>) -> BrowserTab {
+        let mut tab = BrowserTab::new(1);
+        tab.patients = patients;
+        tab
+    }
+
+    fn scope(patient: &str, study: Option<&str>, series: Option<&str>) -> ChangedScope {
+        ChangedScope {
+            patient_id: patient.to_owned(),
+            study_instance_uid: study.map(str::to_owned),
+            series_instance_uid: series.map(str::to_owned),
+        }
+    }
+
+    // ── Patient-level feed (a gateway without `level=series`) ─────────────
+
+    #[test]
+    fn a_loaded_patient_is_marked_and_the_badge_stays_off() {
+        let mut tab = tab_with(vec![patient("P1"), patient("P2")]);
+        let marked = apply_change_report(&mut tab, &[ChangedScope::patient("P1")], false);
+        assert_eq!(marked, 1);
+        assert!(tab.changed_patients.contains("P1"));
+        assert!(!tab.changed_patients.contains("P2"));
+        assert!(
+            !tab.folder_changed,
+            "a patient that could be marked must not also raise the tab badge"
+        );
+    }
+
+    #[test]
+    fn an_unknown_patient_raises_the_badge_instead() {
+        // There is no row to mark, so the coarse signal is the honest one.
+        let mut tab = tab_with(vec![patient("P1")]);
+        let marked = apply_change_report(&mut tab, &[ChangedScope::patient("P9")], false);
+        assert_eq!(marked, 0);
+        assert!(tab.changed_patients.is_empty());
+        assert!(tab.folder_changed);
+    }
+
+    #[test]
+    fn marking_the_same_patient_twice_counts_once() {
+        let mut tab = tab_with(vec![patient("P1")]);
+        let one = [ChangedScope::patient("P1")];
+        assert_eq!(apply_change_report(&mut tab, &one, false), 1);
+        assert_eq!(
+            apply_change_report(&mut tab, &one, false),
+            0,
+            "a repeat report must not re-announce an already-marked patient"
+        );
+        assert_eq!(tab.changed_patients.len(), 1);
+    }
+
+    #[test]
+    fn truncated_clears_every_mark_and_raises_the_badge() {
+        // Entries were lost: the marks that survive would falsely imply
+        // everything else is current.
+        let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
+        apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R1"))], false);
+        assert!(!tab.changed_series.is_empty());
+
+        let marked = apply_change_report(&mut tab, &[ChangedScope::patient("P1")], true);
+        assert_eq!(marked, 0);
+        assert!(tab.changed_patients.is_empty());
+        assert!(tab.changed_studies.is_empty());
+        assert!(
+            tab.changed_series.is_empty(),
+            "a truncated feed must not leave stale per-scope claims"
+        );
+        assert!(tab.folder_changed);
+    }
+
+    #[test]
+    fn marks_are_keyed_by_identity_so_they_survive_a_reordered_tree() {
+        // The poller knows nothing about tree positions; `search_marks` is
+        // positional and has to be cleared on every structural change, and this
+        // is the property that lets these marks avoid that.
+        let mut tab = tab_with(vec![
+            patient_with("P1", vec![study("S1", &["R1"])]),
+            patient_with("P2", vec![study("S2", &["R2"])]),
+        ]);
+        apply_change_report(&mut tab, &[scope("P2", Some("S2"), Some("R2"))], false);
+
+        tab.patients.reverse();
+        tab.patients.insert(0, patient("P0"));
+
+        assert!(tab.changed_patients.contains("P2"));
+        assert!(tab.changed_studies.contains("S2"));
+        assert!(tab.changed_series.contains("R2"));
+    }
+
+    // ── Series-level feed: the escalation ladder ──────────────────────────
+
+    #[test]
+    fn a_loaded_series_marks_the_whole_ancestor_chain() {
+        // Marking only the deepest node would hide the signal the moment the
+        // user collapses the patient.
+        let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
+        let marked = apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R1"))], false);
+        assert_eq!(marked, 1);
+        assert!(tab.changed_series.contains("R1"));
+        assert!(tab.changed_studies.contains("S1"));
+        assert!(tab.changed_patients.contains("P1"));
+        assert!(!tab.folder_changed);
+    }
+
+    #[test]
+    fn a_series_not_yet_in_the_tree_marks_the_study() {
+        // The common case for "a new series arrived": series are loaded lazily,
+        // so the series that just appeared has no row. The study is the deepest
+        // truthful mark — and claiming the series would point at nothing.
+        let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
+        let marked = apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R_NEW"))], false);
+        assert_eq!(marked, 1);
+        assert!(
+            tab.changed_series.is_empty(),
+            "a series with no row must not be marked"
+        );
+        assert!(tab.changed_studies.contains("S1"));
+        assert!(tab.changed_patients.contains("P1"));
+        assert!(
+            !tab.folder_changed,
+            "the study could be marked, so the coarse badge is not needed"
+        );
+    }
+
+    #[test]
+    fn a_study_not_yet_in_the_tree_marks_the_patient_and_raises_the_badge() {
+        let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
+        let marked = apply_change_report(&mut tab, &[scope("P1", Some("S_NEW"), None)], false);
+        assert_eq!(marked, 1);
+        assert!(tab.changed_studies.is_empty());
+        assert!(tab.changed_patients.contains("P1"));
+        assert!(
+            tab.folder_changed,
+            "a study with no row is something the tree cannot point at"
+        );
+    }
+
+    #[test]
+    fn an_unloaded_study_does_not_get_a_series_mark_from_another_study() {
+        // Series UIDs are globally unique, but the lookup must still be scoped
+        // to the study the feed named — otherwise a same-named row elsewhere
+        // could satisfy it.
+        let mut tab = tab_with(vec![patient_with(
+            "P1",
+            vec![study("S1", &["R1"]), study("S2", &["R2"])],
+        )]);
+        apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R2"))], false);
+        assert!(
+            tab.changed_series.is_empty(),
+            "R2 does not belong to S1, so nothing under S1 may be marked as R2"
+        );
+        assert!(tab.changed_studies.contains("S1"));
     }
 }

@@ -85,6 +85,14 @@ pub(super) enum TaskResult {
         browser_ids: Vec<u64>,
         update: Box<FolderUpdate>,
     },
+    /// An archive's change feed reported patients whose server-side data this
+    /// tree does not show (plan-41).
+    ChangesPolled {
+        browser_ids: Vec<u64>,
+        scopes: Vec<crate::backend::watch::ChangedScope>,
+        /// Entries were lost, so no per-scope claim can be trusted.
+        truncated: bool,
+    },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         browser_id: u64,

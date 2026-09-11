@@ -101,6 +101,9 @@ struct EntryEditBuffer {
     address: String,
     // Query the archive immediately on connect (all kinds).
     query_on_connect: bool,
+    // DICOMweb — seconds between change-feed polls; "0" disables. Kept as text
+    // so a half-typed value does not collapse to a default mid-edit.
+    change_poll_secs: String,
     // FileSystem — folder layout used when storing into this connection.
     store_layout: StoreLayout,
     // FileSystem — watch the folder for outside changes while a tab has it open.
@@ -144,6 +147,7 @@ impl Default for EntryEditBuffer {
             store_layout: StoreLayout::default(),
             watch: WatchMode::default(),
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
+            change_poll_secs: DicomWebConfig::DEFAULT_CHANGE_POLL_SECS.to_string(),
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
@@ -166,6 +170,20 @@ impl Default for EntryEditBuffer {
 }
 
 impl EntryEditBuffer {
+    /// The change-feed poll interval as edited.
+    ///
+    /// `0` is meaningful (polling off), so unlike `watch_mode` a zero is kept.
+    /// Unparseable text falls back to the default rather than to `0`: a typo
+    /// should not silently switch the feature off.
+    fn change_poll_secs(&self) -> u64 {
+        let text = self.change_poll_secs.trim();
+        if text.is_empty() {
+            return DicomWebConfig::DEFAULT_CHANGE_POLL_SECS;
+        }
+        text.parse::<u64>()
+            .unwrap_or(DicomWebConfig::DEFAULT_CHANGE_POLL_SECS)
+    }
+
     /// The watch mode as configured, folding the edited poll interval back in.
     fn watch_mode(&self) -> WatchMode {
         match self.watch {
@@ -190,6 +208,9 @@ impl EntryEditBuffer {
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         buf.query_on_connect = c.query_on_connect();
+        if let Connection::DicomWeb(d) = c {
+            buf.change_poll_secs = d.change_poll_secs.to_string();
+        }
         if let Connection::FileSystem(d) = c {
             buf.store_layout = d.store_layout;
             buf.watch = d.watch;
@@ -255,6 +276,7 @@ impl EntryEditBuffer {
                 tls_client_cert: self.client_cert(),
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
+                change_poll_secs: self.change_poll_secs(),
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
                 name,
@@ -691,6 +713,24 @@ impl ConnectionSettingsDialog {
                     );
                     ui.end_row();
 
+                    if self.buffer.kind == ConnectionKind::DicomWeb {
+                        ui.label("Change polling:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.buffer.change_poll_secs)
+                                    .desired_width(60.0),
+                            );
+                            ui.label("seconds (0 = off)");
+                        })
+                        .response
+                        .on_hover_text(
+                            "How often to ask the archive what changed, so patients with new \
+                             data are marked in the tree. Only has an effect against a server \
+                             that offers a change feed; others are never asked.",
+                        );
+                        ui.end_row();
+                    }
+
                     if self.buffer.kind == ConnectionKind::FileSystem {
                         ui.label("Store layout:");
                         egui::ComboBox::from_id_salt("fs_store_layout")
@@ -988,6 +1028,7 @@ impl ConnectionSettingsDialog {
                 tls_client_cert: self.buffer.client_cert(),
                 tls_client_key: self.buffer.client_key(),
                 query_on_connect: self.buffer.query_on_connect,
+                change_poll_secs: self.buffer.change_poll_secs(),
             };
             self.spawn_capabilities(i, cfg);
             self.capabilities_dialog_idx = Some(i);

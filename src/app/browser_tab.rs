@@ -97,9 +97,31 @@ pub(super) struct BrowserTab {
     /// Only populated for backends whose storage is a watchable directory tree
     /// (filesystem). Drives the folder watcher (plan-35).
     pub watch_backend: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
+    /// Only populated for backends that can report server-side changes
+    /// (DICOMweb). Drives the change poller (plan-41).
+    pub change_backend: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
     /// Set when the watcher found the folder changed but the tree was not
-    /// reloaded. Cleared by the next refresh.
+    /// reloaded, or when the server reported a change this tree cannot show
+    /// (an unknown patient, or a truncated feed). Cleared by the next refresh.
     pub folder_changed: bool,
+    /// Patient IDs with data on the server that this tree does not show.
+    ///
+    /// Keyed by patient ID — **identity, not position**. `search_marks` is
+    /// keyed by index into `patients` and has to be cleared whenever the tree
+    /// changes shape; these marks are set by a background poll that knows
+    /// nothing about the current tree and must survive inserts, removals and
+    /// re-sorts.
+    ///
+    /// Every marked study and series also marks its ancestors here, so a
+    /// collapsed patient row still shows that something below it moved.
+    pub changed_patients: std::collections::HashSet<String>,
+    /// Study Instance UIDs the feed flagged. A new *series* usually lands here
+    /// rather than in `changed_series`: series are loaded lazily, so a series
+    /// that just arrived has no row in the tree to mark.
+    pub changed_studies: std::collections::HashSet<String>,
+    /// Series Instance UIDs the feed flagged — an existing series that gained
+    /// instances, or one already loaded when it changed.
+    pub changed_series: std::collections::HashSet<String>,
     /// Holds the extracted temp dir alive while a zip-backed backend is active.
     pub backend_zip_guard: Option<Arc<TempDirGuard>>,
     /// Every instance this tab's session fetched, filed by the
@@ -159,7 +181,11 @@ impl BrowserTab {
             reference_backend: None,
             delete_backend: None,
             watch_backend: None,
+            change_backend: None,
             folder_changed: false,
+            changed_patients: std::collections::HashSet::new(),
+            changed_studies: std::collections::HashSet::new(),
+            changed_series: std::collections::HashSet::new(),
             backend_zip_guard: None,
             instance_record: Arc::new(InstanceRecord::default()),
             instance_refs: std::collections::HashMap::new(),

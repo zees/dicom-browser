@@ -409,7 +409,9 @@ impl DicomBrowserApp {
                         egui::RichText::new("●").color(egui::Color32::from_rgb(0xE8, 0xA3, 0x3D)),
                     )
                     .on_hover_text(
-                        "This folder changed on disk. Press ⟳ to show the new contents.",
+                        "There is data this tree does not show — a folder changed on \
+                         disk, or the server reported a change that cannot be pointed \
+                         at here. Press ⟳ to reload.",
                     );
                 }
                 if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
@@ -521,6 +523,11 @@ impl DicomBrowserApp {
                     &mut tab.selection,
                     &open_attribute_files,
                     &tab.search_marks,
+                    &tree_view::ChangeMarks {
+                        patients: &tab.changed_patients,
+                        studies: &tab.changed_studies,
+                        series: &tab.changed_series,
+                    },
                     &tab.instance_refs,
                     has_ref_backend,
                     has_delete_backend,

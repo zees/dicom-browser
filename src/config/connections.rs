@@ -25,6 +25,10 @@ fn default_query_on_connect() -> bool {
     true
 }
 
+fn default_change_poll_secs() -> u64 {
+    DicomWebConfig::DEFAULT_CHANGE_POLL_SECS
+}
+
 // ---------------------------------------------------------------------------
 // DICOMWeb connection
 // ---------------------------------------------------------------------------
@@ -49,9 +53,23 @@ pub struct DicomWebConfig {
     /// only checks availability and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Seconds between change-feed polls (plan-41). `0` disables polling.
+    ///
+    /// Only has an effect against a server that advertises the feed in its
+    /// capabilities document; elsewhere nothing is ever requested.
+    #[serde(default = "default_change_poll_secs")]
+    pub change_poll_secs: u64,
 }
 
 impl DicomWebConfig {
+    /// Default change-feed poll interval (plan-41).
+    ///
+    /// 30 s because the server answers a poll with one index seek, and the cost
+    /// of being half a minute stale is a marker appearing slightly late.
+    /// Polling faster multiplies load across every connected client for no real
+    /// gain.
+    pub const DEFAULT_CHANGE_POLL_SECS: u64 = 30;
+
     pub fn new(address: impl Into<String>) -> Self {
         Self {
             name: None,
@@ -60,6 +78,7 @@ impl DicomWebConfig {
             tls_client_cert: None,
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
+            change_poll_secs: default_change_poll_secs(),
         }
     }
 }

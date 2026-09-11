@@ -95,6 +95,11 @@ impl DicomBrowserApp {
                     browser_ids,
                     update,
                 } => self.on_folder_synced(&browser_ids, *update),
+                TaskResult::ChangesPolled {
+                    browser_ids,
+                    scopes,
+                    truncated,
+                } => self.on_changes_polled(&browser_ids, &scopes, truncated),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,

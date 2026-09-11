@@ -343,6 +343,7 @@ impl DicomBrowserApp {
         bt.reference_backend = built.reference;
         bt.delete_backend = built.delete;
         bt.watch_backend = built.watch;
+        bt.change_backend = built.changes;
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
         bt.connection = Some(conn);
@@ -428,6 +429,7 @@ impl DicomBrowserApp {
         bt.reference_backend = built.reference;
         bt.delete_backend = built.delete;
         bt.watch_backend = built.watch;
+        bt.change_backend = built.changes;
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
         bt.connection = Some(conn);

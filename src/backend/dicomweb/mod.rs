@@ -6,6 +6,7 @@ mod json;
 mod store_gate;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
@@ -19,6 +20,7 @@ use super::{
     RetrieveOutcome, RetrieveRef, SendRsCapable, SendRsResult, SendRsScope, Series, Study,
     StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct, parse_send_result,
 };
+use crate::backend::watch::{ChangeBatch, ChangeFeed, ChangedScope, PollOutcome};
 use crate::config::DicomWebConfig;
 use http::{
     HttpAuth, build_http_client, https_mismatch_hint, is_transient_request_error,
@@ -40,6 +42,13 @@ pub struct ServiceCapabilities {
     pub mime_types: Vec<String>,
     #[serde(rename = "queryParameters", default)]
     pub query_parameters: Vec<String>,
+    /// Accepted values of the `level` parameter (private extension).
+    ///
+    /// `queryParameters` can only say a parameter exists, not which values it
+    /// takes, so a client that needs a particular collapse level has to check
+    /// here. Absent on a server that predates it.
+    #[serde(default)]
+    pub levels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,11 +61,18 @@ pub struct ResourceCapabilities {
     pub stow_rs: Option<ServiceCapabilities>,
     #[serde(rename = "SEND-RS")]
     pub send_rs: Option<ServiceCapabilities>,
+    /// Private extension: the archive change feed (dicom-gateway plan 16).
+    #[serde(rename = "CHANGES-RS")]
+    pub changes_rs: Option<ServiceCapabilities>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CapabilitiesBody {
     pub studies: Option<ResourceCapabilities>,
+    /// Present only when the server serves a change feed. Its absence *is* the
+    /// feature flag — serde ignores unknown keys, so this stays compatible in
+    /// both directions with servers on either side of the change.
+    pub changes: Option<ResourceCapabilities>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +90,74 @@ pub struct DicomwebBackend {
     auth: HttpAuth,
     /// Keeps large uploads off the wire while anything else is on it.
     store_gate: StoreGate,
+    /// Change-feed discovery result; see [`feed_state`] (plan-41 §4).
+    feed_state: AtomicU8,
+    /// Which [`FeedLevel`] discovery settled on. Only meaningful once
+    /// `feed_state` is `ENABLED`.
+    feed_level: AtomicU8,
+}
+
+/// States of `DicomwebBackend::feed_state`.
+///
+/// An `AtomicU8` rather than a `OnceLock<bool>` because the disabled state is
+/// also reached *after* a successful discovery, when the advertised endpoint
+/// turns out not to work (plan-41 §4.2).
+mod feed_state {
+    pub const UNKNOWN: u8 = 0;
+    pub const ENABLED: u8 = 1;
+    pub const DISABLED: u8 = 2;
+}
+
+/// The collapse level this client asks the feed for.
+///
+/// Only ever the coarsest thing the tree needs and the finest the server
+/// offers — never `instance`, which would mean paging through one row per
+/// stored instance to learn where to put a marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedLevel {
+    /// Which patients changed. The fallback: a gateway that predates
+    /// `level=series`, or one that does not advertise its accepted levels.
+    Patient = 0,
+    /// Which (patient, study, series) changed — enough to mark the tree where
+    /// it actually moved.
+    Series = 1,
+}
+
+impl FeedLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            FeedLevel::Patient => "patient",
+            FeedLevel::Series => "series",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        if v == FeedLevel::Series as u8 {
+            FeedLevel::Series
+        } else {
+            FeedLevel::Patient
+        }
+    }
+}
+
+/// The finest level this client can use against a server advertising `caps`.
+///
+/// Feature-tested, never version-tested. `levels` enumerates accepted values of
+/// the `level` parameter; a server that omits it (it predates the field) still
+/// gets `patient`, which has been accepted for as long as `level` has existed.
+/// A server that does not advertise `level` at all has no usable feed: polling
+/// the raw instance log is the cost the collapse exists to avoid.
+fn feed_level(caps: &ServiceCapabilities) -> Option<FeedLevel> {
+    if !caps.query_parameters.iter().any(|p| p == "level") {
+        return None;
+    }
+    if caps.levels.iter().any(|l| l == "series") {
+        return Some(FeedLevel::Series);
+    }
+    if caps.levels.is_empty() || caps.levels.iter().any(|l| l == "patient") {
+        return Some(FeedLevel::Patient);
+    }
+    None
 }
 
 impl DicomwebBackend {
@@ -86,6 +170,8 @@ impl DicomwebBackend {
             client,
             auth,
             store_gate: StoreGate::new(),
+            feed_state: AtomicU8::new(feed_state::UNKNOWN),
+            feed_level: AtomicU8::new(FeedLevel::Patient as u8),
         }
     }
 
@@ -330,6 +416,188 @@ pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult,
         body,
         status,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Change feed (plan-41)
+// ---------------------------------------------------------------------------
+
+/// One `(patient, study, series)` the feed reported at `level=series`.
+#[derive(Debug, Deserialize)]
+struct ChangedSeriesEntry {
+    #[serde(default)]
+    patient_id: String,
+    #[serde(default)]
+    study_instance_uid: String,
+    #[serde(default)]
+    series_instance_uid: String,
+}
+
+/// `GET {base}/changes?level=patient|series` — dicom-gateway plan 16 §4.2 and
+/// its `level=series` addendum. One struct for both: the level asked for
+/// decides which of the two arrays the server fills in.
+#[derive(Debug, Deserialize)]
+struct ChangesResponse {
+    #[serde(default)]
+    patients: Vec<String>,
+    #[serde(default)]
+    series: Vec<ChangedSeriesEntry>,
+    #[serde(default)]
+    last: u64,
+    /// Missing means complete. Defaulting to `false` would make a server that
+    /// omits it look permanently backlogged and be polled in a tight loop.
+    #[serde(default = "bool_true")]
+    done: bool,
+    #[serde(default)]
+    truncated: bool,
+}
+
+fn bool_true() -> bool {
+    true
+}
+
+/// The feed reports a coordinate its entry did not name as the empty string
+/// (a study-scoped deletion has no series UID). `None` says the same thing in
+/// the shape the rest of the app expects.
+fn non_empty(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+impl DicomwebBackend {
+    /// Ask the capabilities document whether this server serves a usable change
+    /// feed, and remember the answer for the life of the backend.
+    ///
+    /// Feature-tested, not version-tested: the poller needs `level=patient`
+    /// (polling the raw instance log would mean paginating thousands of entries
+    /// to learn which patients changed), so the advertised `queryParameters`
+    /// must include `level`.
+    fn discover_change_feed(&self) -> bool {
+        let level = match self
+            .client
+            .request(reqwest::Method::OPTIONS, &self.base_url)
+            .header("Accept", "application/dicom+json")
+            .send()
+        {
+            Ok(resp) => resp
+                .json::<CapabilitiesBody>()
+                .ok()
+                .and_then(|b| b.changes)
+                .and_then(|c| c.changes_rs)
+                .and_then(|s| feed_level(&s)),
+            Err(e) => {
+                // No speculative request to /changes as a fallback: a server
+                // whose capabilities cannot be read is exactly the one most
+                // likely to answer a guess confusingly.
+                debug!(
+                    "change feed: capabilities unreadable for {}: {}",
+                    self.base_url,
+                    reqwest_error_chain(&e)
+                );
+                None
+            }
+        };
+
+        match level {
+            Some(level) => {
+                self.feed_level
+                    .store(level as u8, std::sync::atomic::Ordering::Relaxed);
+                self.feed_state
+                    .store(feed_state::ENABLED, Ordering::Relaxed);
+                info!(
+                    "change feed: available at {}/changes at {} level",
+                    self.base_url,
+                    level.as_str()
+                );
+                true
+            }
+            None => {
+                self.feed_state
+                    .store(feed_state::DISABLED, Ordering::Relaxed);
+                debug!("change feed: not advertised by {}", self.base_url);
+                false
+            }
+        }
+    }
+
+    /// Give up on the feed permanently and say why once.
+    fn disable_feed(&self, reason: &str) {
+        if self.feed_state.swap(feed_state::DISABLED, Ordering::Relaxed) != feed_state::DISABLED {
+            warn!("change feed: disabled for {} — {reason}", self.base_url);
+        }
+    }
+}
+
+impl ChangeFeed for DicomwebBackend {
+    fn poll_changes(&self, since: Option<u64>) -> Result<PollOutcome, BackendError> {
+        match self.feed_state.load(Ordering::Relaxed) {
+            feed_state::DISABLED => return Ok(PollOutcome::Unsupported),
+            feed_state::UNKNOWN if !self.discover_change_feed() => {
+                return Ok(PollOutcome::Unsupported);
+            }
+            _ => {}
+        }
+
+        let level = FeedLevel::from_u8(self.feed_level.load(Ordering::Relaxed));
+        let url = self.endpoint("changes");
+        let mut request_url = reqwest::Url::parse(&url)
+            .map_err(|e| BackendError(format!("Invalid change feed URL {url}: {e}")))?;
+        {
+            let mut q = request_url.query_pairs_mut();
+            q.append_pair("level", level.as_str());
+            if let Some(s) = since {
+                q.append_pair("since", &s.to_string());
+            }
+        }
+
+        let resp = self.client.get(request_url).send().map_err(|e| {
+            // Transient: keep the cursor and retry on the next interval.
+            BackendError(format!(
+                "change feed request failed: {}",
+                reqwest_error_chain(&e)
+            ))
+        })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            // The server advertised the feed. These two say it will not serve
+            // it to us, so retrying forever is pointless.
+            if matches!(status.as_u16(), 404 | 501) {
+                self.disable_feed("advertised but not served (server bug)");
+                return Ok(PollOutcome::Unsupported);
+            }
+            if matches!(status.as_u16(), 401 | 403) {
+                self.disable_feed("endpoint is restricted although queries work");
+                return Ok(PollOutcome::Unsupported);
+            }
+            return Err(BackendError(format!("change feed returned HTTP {status}")));
+        }
+
+        let body: ChangesResponse = resp
+            .json()
+            .map_err(|e| BackendError(format!("change feed response not JSON: {e}")))?;
+
+        // At `patient` level the server fills `patients`; at `series` level it
+        // fills `series`. Reading whichever is populated rather than branching
+        // on the requested level means a server that answered at a coarser
+        // level than asked is still understood.
+        let mut scopes: Vec<ChangedScope> = body
+            .series
+            .into_iter()
+            .map(|e| ChangedScope {
+                patient_id: e.patient_id,
+                study_instance_uid: non_empty(e.study_instance_uid),
+                series_instance_uid: non_empty(e.series_instance_uid),
+            })
+            .collect();
+        scopes.extend(body.patients.into_iter().map(ChangedScope::patient));
+
+        Ok(PollOutcome::Batch(ChangeBatch {
+            last: body.last,
+            scopes,
+            done: body.done,
+            truncated: body.truncated,
+        }))
+    }
 }
 
 impl DicomBackend for DicomwebBackend {
@@ -934,7 +1202,10 @@ impl SendRsCapable for DicomwebBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TIMEOUT_ATTEMPTS, STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT};
+    use super::{
+        CapabilitiesBody, ChangesResponse, FeedLevel, MAX_TIMEOUT_ATTEMPTS, STOW_DRAIN_BACKOFF,
+        STOW_RETRY_DELAYS_MS, STOW_TIMEOUT, feed_level, non_empty,
+    };
 
     /// A receiver that never answers must not hold a store worker open-endedly:
     /// the worst case is the capped number of full-budget attempts plus the
@@ -953,5 +1224,149 @@ mod tests {
     fn drain_backoff_outlasts_the_short_ladder() {
         let short_ladder: u64 = STOW_RETRY_DELAYS_MS.iter().sum();
         assert!(STOW_DRAIN_BACKOFF.as_millis() as u64 > short_ladder * 10);
+    }
+
+    // ── Change feed discovery (plan-41 §4) ────────────────────────────────
+
+    /// Does this capabilities document describe a feed this client can use?
+    ///
+    /// Mirrors the predicate in `discover_change_feed` so the decision can be
+    /// tested against fixtures without HTTP.
+    fn chosen_level(json: &str) -> Option<FeedLevel> {
+        serde_json::from_str::<CapabilitiesBody>(json)
+            .ok()
+            .and_then(|b| b.changes)
+            .and_then(|c| c.changes_rs)
+            .and_then(|s| feed_level(&s))
+    }
+
+    fn feed_usable(json: &str) -> bool {
+        chosen_level(json).is_some()
+    }
+
+    const WITH_LEVEL: &str = r#"{
+        "studies": {"QIDO-RS": {"description": "q", "mimeTypes": []}},
+        "changes": {"CHANGES-RS": {
+            "description": "Change log",
+            "mimeTypes": ["application/json"],
+            "queryParameters": ["since", "limit", "patient", "level"]
+        }}
+    }"#;
+
+    #[test]
+    fn a_feed_advertising_level_but_no_values_falls_back_to_patient() {
+        // A gateway from before `levels` existed. `patient` has been accepted
+        // for as long as `level` has, so this is safe to assume — and assuming
+        // `series` instead would earn a 400 on every poll.
+        assert_eq!(chosen_level(WITH_LEVEL), Some(FeedLevel::Patient));
+    }
+
+    #[test]
+    fn the_finest_advertised_level_is_chosen() {
+        let with_series = r#"{"changes": {"CHANGES-RS": {
+            "description": "Change log",
+            "mimeTypes": ["application/json"],
+            "queryParameters": ["since", "limit", "patient", "level"],
+            "levels": ["instance", "patient", "series"]
+        }}}"#;
+        assert_eq!(chosen_level(with_series), Some(FeedLevel::Series));
+    }
+
+    #[test]
+    fn a_server_advertising_only_instance_level_has_no_usable_feed() {
+        // Polling the raw log would mean paging through one row per stored
+        // instance to learn where to put a marker — the cost the collapse
+        // levels exist to avoid.
+        let instance_only = r#"{"changes": {"CHANGES-RS": {
+            "description": "Change log",
+            "mimeTypes": ["application/json"],
+            "queryParameters": ["since", "limit", "level"],
+            "levels": ["instance"]
+        }}}"#;
+        assert_eq!(chosen_level(instance_only), None);
+    }
+
+    #[test]
+    fn no_changes_key_means_no_feed() {
+        // Exactly today's gateway document, before plan 16 landed. This is the
+        // backward-compatibility case: it must parse, and it must not enable
+        // polling.
+        let legacy = r#"{"studies": {
+            "QIDO-RS":  {"description": "q", "mimeTypes": ["application/dicom+json"]},
+            "WADO-RS":  {"description": "r", "mimeTypes": []},
+            "STOW-RS":  {"description": "s", "mimeTypes": []},
+            "SEND-RS":  {"description": "p", "mimeTypes": []}
+        }}"#;
+        assert!(
+            serde_json::from_str::<CapabilitiesBody>(legacy).is_ok(),
+            "a pre-plan-16 capabilities document must still deserialize"
+        );
+        assert!(!feed_usable(legacy));
+    }
+
+    #[test]
+    fn a_feed_without_level_is_not_usable() {
+        // Feature-tested, not version-tested: without server-side collapsing
+        // the client would have to paginate the raw instance log, which is the
+        // cost the feed exists to avoid.
+        let no_level = r#"{"changes": {"CHANGES-RS": {
+            "description": "Change log",
+            "mimeTypes": ["application/json"],
+            "queryParameters": ["since", "limit"]
+        }}}"#;
+        assert!(!feed_usable(no_level));
+    }
+
+    #[test]
+    fn a_changed_series_entry_parses_and_empty_coordinates_become_none() {
+        // The feed reports a coordinate its entry did not name as the empty
+        // string — a study-scoped deletion has no series UID.
+        let r: ChangesResponse = serde_json::from_str(
+            r#"{"series": [
+                 {"patient_id": "P1", "study_instance_uid": "1.2", "series_instance_uid": "1.2.3"},
+                 {"patient_id": "P1", "study_instance_uid": "1.9", "series_instance_uid": ""}
+               ], "last": 12}"#,
+        )
+        .unwrap();
+        assert_eq!(r.series.len(), 2);
+        assert_eq!(non_empty(r.series[0].series_instance_uid.clone()), Some("1.2.3".to_owned()));
+        assert_eq!(non_empty(r.series[1].series_instance_uid.clone()), None);
+        assert!(r.patients.is_empty(), "a series-level answer fills only `series`");
+    }
+
+    #[test]
+    fn unknown_services_and_resources_are_ignored() {
+        // A future gateway advertising more must not break this client.
+        let extended = r#"{
+            "studies": {"QIDO-RS": {"description": "q", "mimeTypes": []},
+                        "FUTURE-RS": {"description": "?", "mimeTypes": []}},
+            "changes": {"CHANGES-RS": {
+                "description": "Change log",
+                "mimeTypes": ["application/json"],
+                "queryParameters": ["since", "limit", "patient", "level", "wait"],
+                "levels": ["instance", "patient", "series", "study"]
+            }},
+            "workitems": {"UPS-RS": {"description": "?", "mimeTypes": []}}
+        }"#;
+        assert!(feed_usable(extended));
+    }
+
+    #[test]
+    fn a_changes_response_parses_with_fields_missing() {
+        // `done` defaults to true: a server that omits it must not be polled in
+        // a tight loop as though it were permanently backlogged.
+        let r: ChangesResponse = serde_json::from_str(r#"{"last": 7}"#).unwrap();
+        assert_eq!(r.last, 7);
+        assert!(r.patients.is_empty());
+        assert!(r.done);
+        assert!(!r.truncated);
+
+        let full: ChangesResponse = serde_json::from_str(
+            r#"{"patients": ["P1", "P2"], "last": 9, "done": false, "truncated": true}"#,
+        )
+        .unwrap();
+        assert_eq!(full.patients, vec!["P1", "P2"]);
+        assert!(!full.done);
+        assert!(full.truncated);
     }
 }

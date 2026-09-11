@@ -47,6 +47,31 @@ pub enum SelectionLevel {
 
 const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
 
+/// Marker for a patient whose server-side data this tree does not show
+/// (plan-41). The same amber as the tab-level badge in `browser_body.rs`, so
+/// the two read as one idea at two scopes; the *glyph* differs from the search
+/// hit's `●` because two near-identical orange dots on one row meaning
+/// unrelated things is exactly what would confuse.
+const CHANGED_COLOR: Color32 = Color32::from_rgb(0xE8, 0xA3, 0x3D);
+const CHANGED_HINT: &str = "New data on the server — press ⟳ to reload.";
+
+/// The change-feed marks for one tab, borrowed for rendering.
+///
+/// Grouped rather than passed as three more arguments: `show_tree`'s list is
+/// already at the `too_many_arguments` threshold, and these three are always
+/// read together.
+///
+/// All three are keyed by **DICOM identity** — patient ID and Instance UIDs —
+/// never by tree position, because they are written by a background poll that
+/// knows nothing about the current tree and must survive it being re-sorted or
+/// rebuilt. A study or series mark also marks its ancestors, so a collapsed
+/// patient still shows that something below it moved.
+pub struct ChangeMarks<'a> {
+    pub patients: &'a HashSet<String>,
+    pub studies: &'a HashSet<String>,
+    pub series: &'a HashSet<String>,
+}
+
 #[derive(Default, Clone)]
 pub struct SearchMarks {
     pub active: bool,
@@ -1067,6 +1092,7 @@ pub fn show_tree(
     selection: &mut TreeSelection,
     open_attribute_files: &[(String, String)],
     search_marks: &SearchMarks,
+    changed: &ChangeMarks<'_>,
     instance_refs: &HashMap<String, InstanceReferences>,
     has_ref_backend: bool,
     has_delete_backend: bool,
@@ -1132,6 +1158,10 @@ pub fn show_tree(
                     if search_marks.active && search_marks.patients.contains(&pi) {
                         ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                     }
+                    if changed.patients.contains(&patient.patient_id) {
+                        ui.label(RichText::new("✚").color(CHANGED_COLOR).small())
+                            .on_hover_text(CHANGED_HINT);
+                    }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
                     if patient_selected && state.scroll_to_selection != PendingScroll::None {
                         resp.scroll_to_me(state.scroll_to_selection.align());
@@ -1189,6 +1219,10 @@ pub fn show_tree(
                                 .clicked();
                             if search_marks.active && search_marks.studies.contains(&(pi, si)) {
                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                            }
+                            if changed.studies.contains(&study.study_instance_uid) {
+                                ui.label(RichText::new("✚").color(CHANGED_COLOR).small())
+                                    .on_hover_text(CHANGED_HINT);
                             }
                             let resp = ui.selectable_label(study_selected, &study_label);
                             if study_selected && state.scroll_to_selection != PendingScroll::None {
@@ -1327,6 +1361,12 @@ pub fn show_tree(
                                         ui.label(
                                             RichText::new("●").color(SEARCH_HIT_COLOR).small(),
                                         );
+                                    }
+                                    if changed.series.contains(&series.series_instance_uid) {
+                                        ui.label(
+                                            RichText::new("✚").color(CHANGED_COLOR).small(),
+                                        )
+                                        .on_hover_text(CHANGED_HINT);
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
                                     if ser_selected
