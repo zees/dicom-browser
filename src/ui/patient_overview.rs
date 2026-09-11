@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use egui::{RichText, Ui};
+use egui::{Color32, RichText, Ui};
 
 use crate::backend::Patient;
 use crate::model::{OverviewSort, OverviewViewOptions, RtBundleState, SeriesOverviewState};
@@ -80,6 +80,10 @@ pub enum PatientOverviewAction {
     /// A series card was selected whose study is not resolvable in the
     /// current tree (address-based navigation is the fallback).
     SelectSeries { study_uid: String, series_uid: String },
+    /// The banner's Reload: the server reported a change this tab could not
+    /// apply incrementally (a new study, or a truncated feed), so the origin
+    /// browser tab is re-queried and both halves re-run over the new scope.
+    ReloadFromServer,
 }
 
 /// Everything the panel needs from outside, assembled by the caller each frame.
@@ -94,6 +98,9 @@ pub struct PatientOverviewCtx<'a> {
     pub has_delete_backend: bool,
     /// Whether the Series Overview thumbnail pool is currently running.
     pub thumbs_running: bool,
+    /// The server reported a change this tab could not apply incrementally
+    /// (plan-43 §6). Drives the reload banner.
+    pub stale: bool,
 }
 
 /// Everything the panel produced, for the caller to apply.
@@ -140,6 +147,31 @@ pub fn show_patient_overview(
             sort_controls(ui, &mut view, "patient_overview");
         });
     });
+
+    // The change feed reported something this tab cannot merge — a study it was
+    // not opened across, or a feed that lost entries. Changes it *could* merge
+    // are already on screen and never raise this.
+    if ctx.stale {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("✚")
+                    .color(Color32::from_rgb(0xE8, 0xA3, 0x3D))
+                    .small(),
+            );
+            ui.label("New data on the server that this view cannot show.");
+            if ui
+                .small_button("Reload")
+                .on_hover_text(
+                    "Re-query the archive and rebuild both halves over the patient's \
+                     current studies.",
+                )
+                .clicked()
+            {
+                out.actions.push(PatientOverviewAction::ReloadFromServer);
+            }
+        });
+    }
+
     ui.separator();
     tab.sort = view.sort;
     tab.sort_descending = view.descending;

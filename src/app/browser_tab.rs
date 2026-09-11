@@ -100,6 +100,10 @@ pub(super) struct BrowserTab {
     /// Only populated for backends that can report server-side changes
     /// (DICOMweb). Drives the change poller (plan-41).
     pub change_backend: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
+    /// A Patient Overview asked to be rebuilt (plan-43 §6): re-run it once the
+    /// refresh this flag was set alongside has landed, because the overview's
+    /// scope comes from `patient.studies` and is only correct afterwards.
+    pub pending_overview_reload: bool,
     /// Set when the watcher found the folder changed but the tree was not
     /// reloaded, or when the server reported a change this tree cannot show
     /// (an unknown patient, or a truncated feed). Cleared by the next refresh.
@@ -182,6 +186,7 @@ impl BrowserTab {
             delete_backend: None,
             watch_backend: None,
             change_backend: None,
+            pending_overview_reload: false,
             folder_changed: false,
             changed_patients: std::collections::HashSet::new(),
             changed_studies: std::collections::HashSet::new(),

@@ -99,7 +99,7 @@ impl DicomBrowserApp {
                     browser_ids,
                     scopes,
                     truncated,
-                } => self.on_changes_polled(&browser_ids, &scopes, truncated),
+                } => self.on_changes_polled(&browser_ids, &scopes, truncated, ui.ctx()),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,
@@ -321,6 +321,31 @@ impl DicomBrowserApp {
                     rows,
                     study_uid,
                     tree_series,
+                ),
+                TaskResult::TreePatientDiscovered {
+                    browser_ids,
+                    touched_studies,
+                    fresh,
+                    missing,
+                } => self.on_tree_patient_discovered(
+                    &browser_ids,
+                    &touched_studies,
+                    fresh,
+                    &missing,
+                ),
+                TaskResult::TreeSeriesRefreshed {
+                    browser_ids,
+                    entries,
+                } => self.on_tree_series_refreshed(&browser_ids, entries),
+                TaskResult::SeriesOverviewRefreshDone {
+                    tab_idx,
+                    generation,
+                    study_uids,
+                } => self.on_series_overview_refresh_done(
+                    tab_idx,
+                    generation,
+                    &study_uids,
+                    ui.ctx(),
                 ),
                 TaskResult::SeriesOverviewQueryDone {
                     tab_idx,

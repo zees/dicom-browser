@@ -13,6 +13,15 @@ use super::super::DicomBrowserApp;
 use super::super::series_overview::StudyScope;
 use super::super::types::{TabContent, ViewerTab};
 
+/// Tab-strip label for a Patient Overview.
+///
+/// The strip paints `ViewerTab::label` verbatim and sizes itself from it, so a
+/// "there is new data here" marker has to live in the label — the tab must
+/// carry the signal while it is not the active one and its banner is unseen
+/// (plan-43 §6).
+pub(in crate::app) const OVERVIEW_LABEL: &str = "Overview";
+pub(in crate::app) const OVERVIEW_LABEL_STALE: &str = "Overview ✚";
+
 impl DicomBrowserApp {
     /// The `PatientOverview` tab for the patient at `pi` in the active browser
     /// tab, if one is already open — anywhere, under any patient tab.
@@ -62,13 +71,16 @@ impl DicomBrowserApp {
         self.instance_tabs.push(ViewerTab {
             origin_address: self.active_origin_address(),
             group,
-            label: "Overview".to_owned(),
+            label: OVERVIEW_LABEL.to_owned(),
             detail: None,
             content: TabContent::PatientOverview {
                 viewer: Box::new(PatientOverviewTab::new(patient_name, patient_id)),
                 backend,
                 browser_id,
                 archive_key: archive_key(&connection),
+                series_scope: Vec::new(),
+                series_refreshing: std::collections::HashSet::new(),
+                stale: false,
                 series_queue: None,
                 series_cancel: None,
                 series_pool_id: 0,
@@ -143,6 +155,33 @@ impl DicomBrowserApp {
                 };
                 let study_uids = rt_bundles.study_uids.clone();
                 self.run_rt_bundles_for_tab(tab_idx, study_uids, true, ui.ctx());
+            }
+            PatientOverviewAction::ReloadFromServer => {
+                // The scope itself changed (a new study, or a feed that lost
+                // entries), so the tree has to be re-queried before the overview
+                // can be rebuilt over it — the overview's scope is built from
+                // `patient.studies`, which is exactly what is out of date.
+                //
+                // `start_patient_overview` runs again once the query lands; the
+                // flag is cleared here so a second report can raise it anew.
+                let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+                    return;
+                };
+                let TabContent::PatientOverview {
+                    browser_id, stale, ..
+                } = &mut tab.content
+                else {
+                    return;
+                };
+                *stale = false;
+                tab.label = OVERVIEW_LABEL.to_owned();
+                let browser_id = *browser_id;
+                let Some(bi) = self.browser_idx_by_id(browser_id) else {
+                    self.status = "The browser tab this overview came from is closed.".to_owned();
+                    return;
+                };
+                self.browser_tabs[bi].pending_overview_reload = true;
+                self.refresh_tab_from_backend(bi);
             }
             PatientOverviewAction::StopSeriesThumbs => {
                 self.handle_series_overview_action(

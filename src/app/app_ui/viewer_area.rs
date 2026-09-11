@@ -63,6 +63,7 @@ impl DicomBrowserApp {
             && let super::super::types::TabContent::PatientOverview {
                 browser_id,
                 series_queue,
+                stale,
                 ..
             } = &tab.content
             && let Some(group_tag) = tab.group.patient()
@@ -83,6 +84,7 @@ impl DicomBrowserApp {
                 pi,
                 has_delete_backend,
                 thumbs_running: series_queue.is_some(),
+                stale: *stale,
             });
         }
 

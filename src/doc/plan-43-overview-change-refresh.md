@@ -1,6 +1,6 @@
-# Plan 42 — Refresh the Patient Overview from the change feed
+# Plan 43 — Refresh the Patient Overview from the change feed
 
-Status: **planned**
+> **Status: implemented** (phases 1–4). See "Implementation notes" at the end.
 
 > *When the change feed reports that a study moved, bring the open Patient
 > Overview tab up to date incrementally — merging the changed studies only,
@@ -244,3 +244,154 @@ Manual (the GUI half, per `.claude/skills/verify`):
 | Thumbnail re-fetch storm on a busy archive | Queue only unresolved rows; in-flight study set prevents stacking (§7) |
 | Generation drift makes merges vanish silently | The partial path never allocates a generation; a stale-generation test pins the filter |
 | A changed study quietly widens the tab's scope | Refresh is restricted to studies already in scope; anything else raises the banner (§6) |
+
+---
+
+## Implementation notes
+
+Where the code departs from the plan above, the plan is wrong and this section
+is right. (This plan was written as 42 and renumbered to 43 when
+`plan-42-download-to-folder.md` took that slot; §-references in the code point
+at 43.)
+
+**`query_study` was extracted first.** The full run's per-study loop and the
+refresh build rows identically — same cached-thumbnail rule, same queue
+decision — so both now call one function (`app/series_overview/worker.rs`).
+Duplicating ~60 lines would have let the two drift on the rule that matters
+most: a cached thumbnail is trusted only while `matches_live_count` holds, which
+is also exactly what makes a refresh re-fetch the series that *grew* and leave
+the rest alone.
+
+**`refresh_studies` reports what it queried and stops.** It sends no
+`SeriesOverviewQueryDone` and starts no thumbnail pool. The plan said the pool
+decision belongs to the caller; in the code that is
+`on_series_overview_refresh_done` → `pick_up_new_thumbnails`, which extends the
+live queue when one is running and falls through to the existing
+`resume_series_overview` only when it has drained. It also returns early when
+`state.paused` — a refresh is not a reason to override a user's Stop.
+
+**The refresh carries its own `QueryCancel`,** not the tab's. Sharing the tab's
+handle would let a Stop on the thumbnail pool kill a metadata refresh, or the
+refresh's completion clear a cancel the pool still needs.
+
+**`series_scope` lives on `TabContent`, not on `SeriesOverviewState`.**
+`StudyScope` is `pub(in crate::app)` and the state is in `src/model/`, which is
+UI- and app-independent. Storing the UIDs next to the other worker plumbing
+(`series_queue`, `series_cancel`, `series_pool_id`) matches where that plumbing
+already lives, and mirrors `RtBundleState::study_uids` in purpose.
+
+**The stale marker is written into `ViewerTab::label`.** The instance strip
+paints the label verbatim and sizes the tab from it, so there is no separate
+hook to decorate; `OVERVIEW_LABEL` / `OVERVIEW_LABEL_STALE` are the two values
+and `flag_overview_stale` swaps them. The tab has to carry the signal while it
+is *not* active, which the in-tab banner cannot do.
+
+**Reload needs the tree first, so it is two steps.**
+`PatientOverviewAction::ReloadFromServer` sets `pending_overview_reload` on the
+origin browser tab and calls `refresh_tab_from_backend`;
+`try_finish_overview_reload` runs from `on_patients_loaded`, which is the first
+moment a scope derived from `patient.studies` can be correct. It sets
+`active_browser` to that tab before calling `start_patient_overview`, because
+that function resolves its patient against the active tab — the same assumption
+every overview card action already makes.
+
+**The RT guard covers both in-progress phases**, not just Phase 1 as the plan
+implied: a Phase 2 sweep is still retrieving, and a second run would re-fetch
+what it is already fetching.
+
+**A patient-granularity feed flags stale rather than refreshing.** If the
+gateway only offers `level=patient`, a report carries no study UID, so there is
+nothing to target and the banner is the honest answer. Fine-grained refresh
+requires `level=series` (plan 41's addendum).
+
+**Tests** (807 passing). `merge_study_rows` was extracted from
+`on_series_overview_rows` so the merge is testable without an app, and carries
+the §7 regression: a partial merge leaves other studies' rows *and their
+resolved thumbnails* intact — the failure that sending `QueryDone` from a
+partial run would cause. Also pinned: a resolved thumbnail survives a `Pending`
+merge, a new series appends, and a `Loading` row does **not** keep its thumbnail
+(the grown-series case, where the cached picture is of the wrong slice). The
+scope-splitting decision is tested directly for the inside / outside / mixed
+cases.
+
+## Manual test checklist
+
+Build, clippy and tests are clean; the GUI half needs a person.
+
+1. Open a Patient Overview, let thumbnails finish. C-STORE a **new series** into
+   a study in scope → within one poll the new card appears, **every existing
+   thumbnail stays rendered**, scroll position and sort unchanged.
+2. Same, while the initial query is still running → no duplicate cards, no
+   interference (the refresh is skipped while `series_cancel` is set).
+3. Add instances to an **existing** series → that card's thumbnail re-fetches
+   (its count moved); no other card does.
+4. C-STORE a **new study** for the patient → banner appears and the tab strip
+   reads "Overview ✚"; no silent partial update. Press Reload → tree re-queries,
+   both halves rebuild over the new scope, marker clears.
+5. Stop thumbnails, then trigger a change → rows merge, no pool starts.
+6. RT: add an RTDOSE to a study in scope → the bundle card updates; other
+   studies' bundles stay on screen throughout.
+7. Against a gateway offering only `level=patient` → banner, never a partial
+   merge.
+
+---
+
+## Post-implementation fixes
+
+Found by manual test: a new series was pushed to a patient; the patient and
+study were marked, but the series never appeared and the Patient Overview did
+not update.
+
+**The refresh guard used the wrong signal.** §5 said to skip a refresh while the
+initial run is in flight and named `series_cancel` as the test. That handle is
+set when a run starts and taken *only* when the next full run starts — nothing
+clears it on completion — so it stays `Some` for the life of the tab and skipped
+every refresh, always. The in-flight signal for the metadata sweep is
+`SeriesOverviewPhase::QueryingSeries`, which `SeriesOverviewQueryDone` moves to
+`Ready`. This was the whole of the "overview does not update" report.
+
+**A mark may now precede its row.** Plan 41's addendum had the escalation ladder
+mark the study and *not* the series when the series had no row yet, on the
+grounds that marking a row that does not exist claims something untrue. That was
+backwards: marks are keyed by UID and rendering just tests membership, so a mark
+with no row is invisible and costs nothing — while refusing it means the series
+that *just arrived*, the one case the feature exists for, can never be marked.
+The series UID is now recorded whenever the feed names it under a study the tree
+has, and the row renders marked as soon as it appears. The two tests pinning the
+old rule were rewritten; the one asserting the series lookup is scoped to the
+named study lost its premise entirely, since there is no longer a lookup.
+
+**A loaded study's series list is now re-queried.** Marking a study whose series
+are already on screen pointed at a node whose children were stale — and
+`fill_tree_series` could not help, because it deliberately bails on a study that
+is not `NotLoaded`. `refresh_loaded_series_for_changes` re-queries the named
+studies that are `Loaded`, on a worker, and `TaskResult::TreeSeriesRefreshed`
+applies them through `tree_update::apply_series_refresh` — the same call the
+folder watcher uses. Unloaded studies are skipped: they fetch on expand, and the
+mark on the study is what says there is something to expand.
+
+Together these three mean a new series now appears under its study, marked, and
+in the overview — without a tree refresh.
+
+**New patients are added to the tree.** Reported after the fixes above: a
+patient the archive gained never appeared, only the tab badge did.
+`discover_new_patients` now queries each unknown patient the feed names through
+the ordinary `query_studies`, and `TaskResult::TreePatientDiscovered` inserts
+the result with `tree_update::apply_study_refresh` — which already inserts a
+patient at its sorted position and shifts every positional side-array, so
+nothing new had to learn that.
+
+Two decisions inside it:
+
+- **The query carries the tab's own filter.** A tree can be a filtered view (the
+  active tab's query takes the address bar's search term), so adding an
+  unmatched patient would show something a reload would not. The patient is
+  fetched *with that filter applied* and the archive decides — testing the name
+  locally would be a second implementation of the archive's matching, free to
+  disagree with it.
+- **The badge decision moved after the query.** `apply_change_report` used to
+  raise `folder_changed` the moment it failed to find a patient. That now flags
+  a patient who is about to appear, so it raises nothing; the discovery result
+  carries a `missing` list — patients the archive would not place in this view,
+  or whose query failed — and only those raise the badge. The test pinning the
+  old timing was rewritten.

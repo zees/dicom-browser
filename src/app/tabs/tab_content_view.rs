@@ -31,6 +31,7 @@ pub(super) fn show_active_tab_content(
                     pi: None,
                     has_delete_backend: false,
                     thumbs_running: false,
+                    stale: false,
                 });
                 let output = crate::ui::patient_overview::show_patient_overview(ui, viewer, ctx);
                 // Tell the thumbnail pool what is on screen, so those cards are

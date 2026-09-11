@@ -24,6 +24,49 @@ impl DicomBrowserApp {
     ///
     /// `ignore_cache` is the Rescan path — it drops this scope's cached rows
     /// first, so every object is read from the archive again.
+    /// Re-run the RT half over **its stored scope** after the change feed
+    /// reported one of its studies (plan-43 §8).
+    ///
+    /// Two things this deliberately does not do:
+    ///
+    /// - **It does not pass the changed subset.** `same_scope` compares the
+    ///   whole list, so a narrowed scope takes the `else` branch and replaces
+    ///   the state — blanking every other study's bundles. The narrowing
+    ///   happens inside the worker's own diff instead.
+    /// - **It does not set `ignore_cache`.** Phase A re-queries the archive and
+    ///   corrects the cache on every run; `ignore_cache` is the user's Rescan
+    ///   hammer, which drops the scope's cached rows and re-extracts
+    ///   everything. A change report is a reason to look, not to distrust what
+    ///   is stored.
+    pub(in crate::app) fn refresh_rt_bundles_for_changes(
+        &mut self,
+        tab_idx: usize,
+        ctx: &egui::Context,
+    ) {
+        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+            return;
+        };
+        let TabContent::PatientOverview { viewer, .. } = &tab.content else {
+            return;
+        };
+        let Some(state) = viewer.rt_bundles.as_ref() else {
+            return; // this half has not been run at all
+        };
+        if matches!(
+            state.phase,
+            RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
+        ) {
+            // A sweep is already running and will see the change; starting a
+            // second would re-retrieve what the first is already fetching.
+            return;
+        }
+        let scope = state.study_uids.clone();
+        if scope.is_empty() {
+            return;
+        }
+        self.run_rt_bundles_for_tab(tab_idx, scope, false, ctx);
+    }
+
     pub(in crate::app) fn run_rt_bundles_for_tab(
         &mut self,
         tab_idx: usize,

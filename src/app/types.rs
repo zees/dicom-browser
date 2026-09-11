@@ -417,6 +417,34 @@ pub(super) enum TaskResult {
         /// Instance the thumbnail came from, once known.
         sop_uid: Option<String>,
     },
+    /// A patient the change feed named that the tree did not have, queried
+    /// through the ordinary study query so the node content matches what a
+    /// reload would produce (plan-43). Empty `fresh` means the archive did not
+    /// return them — they do not belong in this tab's current view.
+    TreePatientDiscovered {
+        browser_ids: Vec<u64>,
+        touched_studies: Vec<String>,
+        fresh: Vec<crate::backend::Patient>,
+        /// Patient IDs the archive did not place in this view — they do not
+        /// match the tab's filter, or the query failed. These raise the tab
+        /// badge, since the tree cannot point at them.
+        missing: Vec<String>,
+    },
+    /// Refreshed series lists for studies the change feed named, as
+    /// `(patient_id, study_uid, series)` (plan-43). Only studies whose series
+    /// were already loaded are re-queried: an unloaded study fetches on expand.
+    TreeSeriesRefreshed {
+        browser_ids: Vec<u64>,
+        entries: Vec<(String, String, Vec<crate::backend::Series>)>,
+    },
+    /// A per-study refresh finished querying (plan-43). Carries no
+    /// `live_uids`: a partial run has not enumerated the scope, so it has no
+    /// authority to drop rows.
+    SeriesOverviewRefreshDone {
+        tab_idx: usize,
+        generation: u64,
+        study_uids: Vec<String>,
+    },
     /// The thumbnail pool drained (or was stopped). `pool_id` distinguishes a
     /// stopped pool finishing from the one a Resume started after it.
     SeriesOverviewThumbsDone {
@@ -713,6 +741,19 @@ pub(super) enum TabContent {
         /// patient rather than whatever tab happens to be active.
         browser_id: u64,
         archive_key: String,
+        /// Study UIDs the Series half was run over. The refresh path (plan-43)
+        /// narrows to this: a study the overview was never opened across is not
+        /// silently added to the tab, because its `StudyScope` description and
+        /// date would have to be invented.
+        series_scope: Vec<String>,
+        /// Studies with a per-study refresh in flight, so two polls naming the
+        /// same study do not stack queries. Cleared by
+        /// `SeriesOverviewRefreshDone`.
+        series_refreshing: std::collections::HashSet<String>,
+        /// The server reported a change this tab cannot apply incrementally —
+        /// a study outside `series_scope`, or a truncated feed. Drives the
+        /// reload banner.
+        stale: bool,
         /// Shared thumbnail work queue for the in-flight Series Overview run.
         /// `None` once the pool has drained or been stopped.
         series_queue: Option<std::sync::Arc<super::series_overview::ThumbQueue>>,

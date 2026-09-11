@@ -66,25 +66,31 @@ impl DicomBrowserApp {
         if replace {
             state.rows = rows;
         } else {
-            // Merge one study's live rows in by UID. Live metadata always wins;
-            // a thumbnail already resolved from the cache is kept, because the
-            // worker only sends `Pending` for rows it has queued for fetching.
-            for row in rows {
-                match state.index_of(&row.series_instance_uid) {
-                    Some(i) => {
-                        let keep_thumb = matches!(row.thumb, ThumbState::Pending)
-                            && !state.rows[i].thumb.is_outstanding();
-                        let existing = std::mem::replace(&mut state.rows[i], row);
-                        if keep_thumb {
-                            state.rows[i].thumb = existing.thumb;
-                            state.rows[i].thumb_sop_uid = existing.thumb_sop_uid;
-                        }
-                    }
-                    None => state.rows.push(row),
-                }
-            }
+            merge_study_rows(state, rows);
         }
         sort_newest_first(&mut state.rows);
+    }
+
+    /// A per-study refresh finished (plan-43). Clear the in-flight entries and
+    /// fetch thumbnails for whatever it merged in.
+    ///
+    /// Deliberately *not* a `SeriesOverviewQueryDone`: a partial run has not
+    /// enumerated the scope, so it has no authority to drop rows the archive
+    /// did not mention.
+    pub(super) fn on_series_overview_refresh_done(
+        &mut self,
+        tab_idx: usize,
+        generation: u64,
+        study_uids: &[String],
+        ctx: &egui::Context,
+    ) {
+        self.clear_series_refreshing(tab_idx, study_uids);
+        // A run this old has been superseded by a full re-open; its rows were
+        // already dropped by the generation filter, so there is nothing to fetch.
+        if self.series_overview_for(tab_idx, generation).is_none() {
+            return;
+        }
+        self.pick_up_new_thumbnails(tab_idx, ctx);
     }
 
     /// Fill a study's series into the browser tree from the overview's own
@@ -216,5 +222,145 @@ impl DicomBrowserApp {
             }
         }
         series.phase = SeriesOverviewPhase::Ready;
+    }
+}
+
+/// Merge one study's live rows into the state, by series UID.
+///
+/// Live metadata always wins; a thumbnail already resolved is kept, because the
+/// worker only sends `Pending` for rows it has actually queued for fetching.
+/// Rows belonging to *other* studies are never touched — that is what makes the
+/// same merge serve both the initial cache-then-live sequence and the per-study
+/// refresh (plan-43 §5).
+fn merge_study_rows(state: &mut SeriesOverviewState, rows: Vec<SeriesPreviewRow>) {
+    for row in rows {
+        match state.index_of(&row.series_instance_uid) {
+            Some(i) => {
+                let keep_thumb = matches!(row.thumb, ThumbState::Pending)
+                    && !state.rows[i].thumb.is_outstanding();
+                let existing = std::mem::replace(&mut state.rows[i], row);
+                if keep_thumb {
+                    state.rows[i].thumb = existing.thumb;
+                    state.rows[i].thumb_sop_uid = existing.thumb_sop_uid;
+                }
+            }
+            None => state.rows.push(row),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ThumbImage;
+    use std::sync::Arc;
+
+    fn ready() -> ThumbState {
+        ThumbState::Ready(Arc::new(ThumbImage {
+            rgba: vec![0, 0, 0, 255],
+            w: 1,
+            h: 1,
+        }))
+    }
+
+    fn row(series: &str, study: &str, thumb: ThumbState) -> SeriesPreviewRow {
+        SeriesPreviewRow {
+            series_instance_uid: series.to_owned(),
+            study_instance_uid: study.to_owned(),
+            study_description: String::new(),
+            modality: "CT".to_owned(),
+            series_number: String::new(),
+            series_description: String::new(),
+            series_date: String::new(),
+            series_time: String::new(),
+            study_date: String::new(),
+            instance_count: Some(10),
+            thumb_sop_uid: if matches!(thumb, ThumbState::Ready(_)) {
+                "sop-1".to_owned()
+            } else {
+                String::new()
+            },
+            thumb,
+        }
+    }
+
+    fn state_with(rows: Vec<SeriesPreviewRow>) -> SeriesOverviewState {
+        let mut state = SeriesOverviewState::new(1);
+        state.rows = rows;
+        state
+    }
+
+    #[test]
+    fn a_partial_merge_leaves_other_studies_untouched() {
+        // The regression test for plan-43 §7: a per-study refresh must not
+        // disturb the studies it did not query. This is what breaks the moment
+        // a partial run is allowed to send `SeriesOverviewQueryDone`, whose
+        // `live_uids` would name only the refreshed study and drop the rest.
+        let mut state = state_with(vec![
+            row("R1", "S1", ready()),
+            row("R2", "S2", ready()),
+            row("R3", "S2", ready()),
+        ]);
+
+        merge_study_rows(&mut state, vec![row("R1", "S1", ThumbState::Pending)]);
+
+        assert_eq!(state.rows.len(), 3, "no row may be dropped by a merge");
+        for uid in ["R2", "R3"] {
+            let i = state.index_of(uid).expect("other study's row survives");
+            assert!(
+                matches!(state.rows[i].thumb, ThumbState::Ready(_)),
+                "{uid} must keep its resolved thumbnail"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_thumbnail_survives_a_pending_merge() {
+        // Live metadata wins, but the picture we already have is not thrown away
+        // just because the worker did not re-queue it.
+        let mut state = state_with(vec![row("R1", "S1", ready())]);
+        let mut incoming = row("R1", "S1", ThumbState::Pending);
+        incoming.series_description = "updated".to_owned();
+
+        merge_study_rows(&mut state, vec![incoming]);
+
+        assert_eq!(state.rows[0].series_description, "updated");
+        assert!(matches!(state.rows[0].thumb, ThumbState::Ready(_)));
+        assert_eq!(state.rows[0].thumb_sop_uid, "sop-1");
+    }
+
+    #[test]
+    fn a_new_series_appends_rather_than_replacing() {
+        // The case the whole plan exists for: a series arrived in a study
+        // already on screen.
+        let mut state = state_with(vec![row("R1", "S1", ready())]);
+        merge_study_rows(
+            &mut state,
+            vec![
+                row("R1", "S1", ThumbState::Pending),
+                row("R_NEW", "S1", ThumbState::Pending),
+            ],
+        );
+
+        assert_eq!(state.rows.len(), 2);
+        assert!(matches!(
+            state.rows[state.index_of("R1").unwrap()].thumb,
+            ThumbState::Ready(_)
+        ));
+        assert!(matches!(
+            state.rows[state.index_of("R_NEW").unwrap()].thumb,
+            ThumbState::Pending
+        ));
+    }
+
+    #[test]
+    fn a_grown_series_gives_up_its_stale_thumbnail() {
+        // The worker only sends `Pending` for rows it queued, and it queues a
+        // series whose instance count moved — "the middle" of the stack has
+        // shifted, so the cached picture is of the wrong slice. A `Loading` row
+        // is outstanding, so the keep-thumb rule must not fire.
+        let mut state = state_with(vec![row("R1", "S1", ThumbState::Loading)]);
+        merge_study_rows(&mut state, vec![row("R1", "S1", ThumbState::Pending)]);
+        assert!(matches!(state.rows[0].thumb, ThumbState::Pending));
     }
 }
