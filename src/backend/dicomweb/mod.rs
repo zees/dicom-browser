@@ -26,7 +26,7 @@ use http::{
     HttpAuth, build_http_client, https_mismatch_hint, is_transient_request_error,
     reqwest_error_chain,
 };
-use json::{collect_attributes, extract_first_multipart_body, get_tag_str};
+use json::{collect_attributes, first_multipart_body, get_tag_str};
 use store_gate::StoreGate;
 
 // ---------------------------------------------------------------------------
@@ -1029,18 +1029,22 @@ impl DicomwebBackend {
     }
 
     /// Fetch raw Part-10 bytes for a single instance, stripping multipart wrapper if present.
+    ///
+    /// The bytes stay in the response's own buffer — a multipart part is a
+    /// slice of it — rather than being copied out: a plan dose is ~100 MB.
     fn fetch_instance_bytes(
         &self,
         study_instance_uid: &str,
         series_instance_uid: &str,
         sop_instance_uid: &str,
-    ) -> Result<Vec<u8>, BackendError> {
+    ) -> Result<impl AsRef<[u8]> + use<>, BackendError> {
         let suffix = format!(
             "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
         );
         let url = self.endpoint(&suffix);
         debug!("WADO-RS GET {url}");
 
+        let started = Instant::now();
         let resp = self
             .client
             .get(url.clone())
@@ -1060,20 +1064,22 @@ impl DicomwebBackend {
             )));
         }
 
-        let bytes = resp
+        let body = resp
             .bytes()
-            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?
-            .to_vec();
+            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?;
 
+        // Request sent → whole body in hand: server time plus transfer.
         debug!(
-            "WADO-RS received {} bytes for sop={sop_instance_uid}",
-            bytes.len()
+            "WADO-RS received {} bytes for sop={sop_instance_uid} in {:.0} ms",
+            body.len(),
+            started.elapsed().as_secs_f64() * 1000.0
         );
-        if bytes.starts_with(b"--") {
-            Ok(extract_first_multipart_body(&bytes).unwrap_or(bytes))
-        } else {
-            Ok(bytes)
+        if body.starts_with(b"--")
+            && let Some(range) = first_multipart_body(&body)
+        {
+            return Ok(body.slice(range));
         }
+        Ok(body)
     }
 }
 

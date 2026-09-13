@@ -41,6 +41,22 @@ pub struct RtStructInfo {
     pub ss_date: String,
     /// Raw DICOM TM string from Structure Set Time (3006,0009).
     pub ss_time: String,
+    /// Every image the structure set references, in the order its Referenced
+    /// Frame of Reference Sequence (3006,0010) lists them. Lets a viewer load
+    /// and show the images without waiting for the structure set itself. The
+    /// list is trusted as is: a SOP Instance UID names one unchanging object, so
+    /// it matches what the structure set would say. Empty when unknown.
+    pub referenced_images: Arc<[RtImageRef]>,
+}
+
+/// One image an RT Structure Set references: (3006,0010) › RT Referenced Study
+/// › RT Referenced Series › Contour Image Sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtImageRef {
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -588,6 +604,7 @@ mod tests {
             num_rois: 7,
             ss_date: String::new(),
             ss_time: String::new(),
+            referenced_images: Default::default(),
         }
     }
 

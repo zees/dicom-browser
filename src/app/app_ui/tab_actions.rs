@@ -461,7 +461,15 @@ impl DicomBrowserApp {
                     let ctx2 = ui.ctx().clone();
                     std::thread::spawn(move || {
                         super::super::dose_worker::load_dose_selection(
-                            backend, selection, cached, as_primary, tab_idx, tx, ctx2,
+                            backend,
+                            selection,
+                            cached,
+                            as_primary,
+                            // The tab's image is already up.
+                            super::super::dose_worker::FirstImageGate::open(),
+                            tab_idx,
+                            tx,
+                            ctx2,
                         );
                     });
                     self.status = "Loading dose selection…".to_owned();

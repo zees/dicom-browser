@@ -97,8 +97,8 @@ pub struct DicomBrowserApp {
     task_rx: Receiver<TaskResult>,
     task_tx: mpsc::Sender<TaskResult>,
 
-    // Frames buffered from the worker; released in small batches per repaint
-    // so the progress bar advances visibly.
+    // Frames buffered from the worker until `release_pending_frames` hands them
+    // all to their viewer, later in the same `process_background_results` pass.
     frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame, String)>,
     // Tab indices for which SeriesViewerDone arrived but frame_inbox still
     // holds frames; finalized once the inbox drains.

@@ -1,4 +1,4 @@
-use log::{error, warn};
+use log::{error, info, warn};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -8,8 +8,8 @@ use egui::Color32;
 
 use crate::backend::{DicomBackend, RetrieveRef, modality_from_sop_class_uid};
 use crate::model::{
-    ContourGeometry, ContourSamplingMetadata, SamplingGeometry, SamplingGeometrySource,
-    Structure3D, StructureGeometry, StructureSource,
+    ContourGeometry, ContourSamplingMetadata, RtImageRef, RtStructInfo, SamplingGeometry,
+    SamplingGeometrySource, Structure3D, StructureGeometry, StructureSource,
 };
 
 use super::series_worker::decode_instance;
@@ -58,12 +58,34 @@ const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
 const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
 const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ReferencedImage {
     pub(super) sop_instance_uid: String,
     pub(super) sop_class_uid: String,
     pub(super) study_instance_uid: String,
     pub(super) series_instance_uid: String,
+}
+
+impl From<ReferencedImage> for RtImageRef {
+    fn from(r: ReferencedImage) -> Self {
+        RtImageRef {
+            study_uid: r.study_instance_uid,
+            series_uid: r.series_instance_uid,
+            sop_uid: r.sop_instance_uid,
+            sop_class_uid: r.sop_class_uid,
+        }
+    }
+}
+
+impl From<&RtImageRef> for ReferencedImage {
+    fn from(r: &RtImageRef) -> Self {
+        ReferencedImage {
+            sop_instance_uid: r.sop_uid.clone(),
+            sop_class_uid: r.sop_class_uid.clone(),
+            study_instance_uid: r.study_uid.clone(),
+            series_instance_uid: r.series_uid.clone(),
+        }
+    }
 }
 
 /// The object whose reference sequence listed a set of images (the RTSTRUCT, the
@@ -254,6 +276,21 @@ pub(super) struct ParsedRtStruct {
     pub(super) sop_uid: String,
 }
 
+/// Where an RT Structure Set lives in the archive.
+struct RtStructAddress<'a> {
+    study_uid: &'a str,
+    series_uid: &'a str,
+    sop_uid: &'a str,
+    sop_class_uid: &'a str,
+}
+
+/// Load an RT Structure Set and the images it references into an MPR tab.
+///
+/// `cached` is what the RT Bundles scan read out of this same structure set,
+/// when the patient's overview has it. With its image references the images
+/// load — and show — without waiting for the structure set; see
+/// [`load_from_cached_references`]. Without them, the structure set is
+/// retrieved first and names the images.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtstruct_into_mpr(
     backend: Arc<dyn DicomBackend>,
@@ -261,47 +298,28 @@ pub(super) fn load_rtstruct_into_mpr(
     rtstruct_series_uid: String,
     rtstruct_sop_uid: String,
     rtstruct_sop_class_uid: String,
+    cached: Option<RtStructInfo>,
     tab_idx: usize,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let rt_obj = match backend.get_instance_object(
-        &rtstruct_study_uid,
-        &rtstruct_series_uid,
-        &rtstruct_sop_uid,
-        &rtstruct_sop_class_uid,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
-                tab_idx,
-                error: format!("Could not retrieve RT Structure Set: {e}"),
-            });
-            ctx.request_repaint();
-            return;
-        }
+    let t_start = std::time::Instant::now();
+    let rt = RtStructAddress {
+        study_uid: &rtstruct_study_uid,
+        series_uid: &rtstruct_series_uid,
+        sop_uid: &rtstruct_sop_uid,
+        sop_class_uid: &rtstruct_sop_class_uid,
     };
-
-    let parsed = parse_rtstruct(&rt_obj);
-    if parsed.referenced_images.is_empty() {
-        let _ = tx.send(TaskResult::SeriesViewerError {
-            tab_idx,
-            error: "RT Structure Set has no referenced images.".to_owned(),
-        });
-        ctx.request_repaint();
+    let cached =
+        cached.filter(|c| c.sop_uid == rtstruct_sop_uid && !c.referenced_images.is_empty());
+    if let Some(info) = cached {
+        load_from_cached_references(&backend, &rt, &info, tab_idx, &tx, &ctx);
         return;
     }
 
-    let origin = ReferenceOrigin::new("RTSTRUCT", &parsed.ss_label, &rtstruct_sop_uid);
-    let Some(decoded) = decode_reference_images(
-        &backend,
-        &parsed.referenced_images,
-        &rtstruct_study_uid,
-        &origin,
-        tab_idx,
-        &tx,
-        &ctx,
-    ) else {
+    let Some((parsed, decoded)) = retrieve_rtstruct(&backend, &rt, tab_idx, &tx, &ctx)
+        .and_then(|parsed| load_images_after_rtstruct(&backend, &rt, parsed, tab_idx, &tx, &ctx))
+    else {
         return;
     };
 
@@ -327,7 +345,181 @@ pub(super) fn load_rtstruct_into_mpr(
         total: decoded.total_frames,
     });
     let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    info!(
+        "[load-timing] tab {tab_idx}: structures materialized, SeriesViewerDone sent {:.0} ms after start",
+        t_start.elapsed().as_secs_f64() * 1000.0
+    );
     ctx.request_repaint();
+}
+
+/// Retrieve and parse the structure set, reporting a failure to the tab.
+fn retrieve_rtstruct(
+    backend: &Arc<dyn DicomBackend>,
+    rt: &RtStructAddress<'_>,
+    tab_idx: usize,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) -> Option<ParsedRtStruct> {
+    let t_start = std::time::Instant::now();
+    let rt_obj = match backend.get_instance_object(
+        rt.study_uid,
+        rt.series_uid,
+        rt.sop_uid,
+        rt.sop_class_uid,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = tx.send(TaskResult::SeriesViewerError {
+                tab_idx,
+                error: format!("Could not retrieve RT Structure Set: {e}"),
+            });
+            ctx.request_repaint();
+            return None;
+        }
+    };
+    let retrieve_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+    let t_parse = std::time::Instant::now();
+    let parsed = parse_rtstruct(&rt_obj);
+    info!(
+        "[load-timing] tab {tab_idx}: RTSTRUCT retrieve+object parse {retrieve_ms:.0} ms, \
+         contour parse {:.0} ms, {} referenced image(s)",
+        t_parse.elapsed().as_secs_f64() * 1000.0,
+        parsed.referenced_images.len()
+    );
+    // Everything needed is in `parsed` now. Freeing the object — a 7.5 MB
+    // structure set is tens of thousands of small allocations — left a ~30 ms
+    // gap in the load timings, and this thread is on the path to the first
+    // image, so it happens elsewhere.
+    std::thread::spawn(move || {
+        let t_free = std::time::Instant::now();
+        drop(rt_obj);
+        info!(
+            "[load-timing] tab {tab_idx}: RTSTRUCT object freed in {:.0} ms",
+            t_free.elapsed().as_secs_f64() * 1000.0
+        );
+    });
+    Some(parsed)
+}
+
+/// The sequential path: retrieve the images the parsed structure set references.
+fn load_images_after_rtstruct(
+    backend: &Arc<dyn DicomBackend>,
+    rt: &RtStructAddress<'_>,
+    parsed: ParsedRtStruct,
+    tab_idx: usize,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) -> Option<(ParsedRtStruct, DecodedRefImages)> {
+    if parsed.referenced_images.is_empty() {
+        let _ = tx.send(TaskResult::SeriesViewerError {
+            tab_idx,
+            error: "RT Structure Set has no referenced images.".to_owned(),
+        });
+        ctx.request_repaint();
+        return None;
+    }
+
+    let origin = ReferenceOrigin::new("RTSTRUCT", &parsed.ss_label, rt.sop_uid);
+    let t_images = std::time::Instant::now();
+    let decoded = decode_reference_images(
+        backend,
+        &parsed.referenced_images,
+        rt.study_uid,
+        &origin,
+        tab_idx,
+        tx,
+        ctx,
+    )?;
+    info!(
+        "[load-timing] tab {tab_idx}: {} image frame(s) retrieved+decoded in {:.0} ms",
+        decoded.total_frames,
+        t_images.elapsed().as_secs_f64() * 1000.0
+    );
+    Some((parsed, decoded))
+}
+
+/// Load the images from the references the RT Bundles scan cached, without
+/// waiting for the structure set.
+///
+/// A second thread retrieves and parses the structure set. Meanwhile this one
+/// streams the images to the tab as they decode and releases the volume as
+/// soon as the last one is in; the structures follow once the structure set is
+/// parsed, the same order the SEG viewer uses. The cached list is used as is —
+/// see `RtStructInfo::referenced_images` — with no comparison against the
+/// parsed structure set.
+fn load_from_cached_references(
+    backend: &Arc<dyn DicomBackend>,
+    rt: &RtStructAddress<'_>,
+    cached: &RtStructInfo,
+    tab_idx: usize,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) {
+    let t_start = std::time::Instant::now();
+    let refs: Vec<ReferencedImage> = cached
+        .referenced_images
+        .iter()
+        .map(ReferencedImage::from)
+        .collect();
+    // The label only names the structure set in failure messages, and the cache
+    // read it from this same object.
+    let origin = ReferenceOrigin::new("RTSTRUCT", &cached.ss_label, rt.sop_uid);
+    info!(
+        "[load-timing] tab {tab_idx}: loading {} image(s) from cached references, not waiting for the RTSTRUCT",
+        refs.len()
+    );
+
+    std::thread::scope(|scope| {
+        let structure_set = scope.spawn(|| retrieve_rtstruct(backend, rt, tab_idx, tx, ctx));
+
+        let decoded =
+            decode_reference_images(backend, &refs, rt.study_uid, &origin, tab_idx, tx, ctx);
+        if let Some(d) = &decoded {
+            let _ = tx.send(TaskResult::SeriesViewerTotal {
+                tab_idx,
+                total: d.total_frames,
+            });
+            let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+            ctx.request_repaint();
+            info!(
+                "[load-timing] tab {tab_idx}: {} image frame(s) retrieved+decoded, SeriesViewerDone sent {:.0} ms after start",
+                d.total_frames,
+                t_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+
+        let parsed = match structure_set.join() {
+            Ok(parsed) => parsed,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        // Without images or without a structure set there is nothing to place
+        // structures on; whichever failed has already reported it.
+        let (Some(parsed), Some(decoded)) = (parsed, decoded) else {
+            return;
+        };
+        let source = StructureSource {
+            modality: "RTSTRUCT".to_owned(),
+            label: parsed.ss_label.clone(),
+            key: rt.sop_uid.to_owned(),
+        };
+        let structures = materialize_structures(
+            parsed.structures,
+            &decoded.ref_image_geometry,
+            decoded.origin_mm,
+            &source,
+        );
+        let _ = tx.send(TaskResult::Structures3DReady {
+            tab_idx,
+            structures,
+            label: parsed.ss_label,
+        });
+        ctx.request_repaint();
+        info!(
+            "[load-timing] tab {tab_idx}: structures materialized, sent {:.0} ms after start",
+            t_start.elapsed().as_secs_f64() * 1000.0
+        );
+    });
 }
 
 /// Per-SOP sampling geometry plus the derived volume origin, produced by
@@ -815,7 +1007,10 @@ fn has_roi_level_source_pixel_planes(obj: &DefaultDicomObject) -> bool {
     })
 }
 
-fn parse_referenced_images(obj: &DefaultDicomObject) -> Vec<ReferencedImage> {
+/// The images the structure set references, in sequence order, each once. Also
+/// what the RT Bundles scan caches as `RtStructInfo::referenced_images`, so the
+/// two lists compare equal for the same object.
+pub(super) fn parse_referenced_images(obj: &DefaultDicomObject) -> Vec<ReferencedImage> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1277,6 +1472,304 @@ fn compute_plane_offset_mm(points: &[[f32; 3]], geometry: &SamplingGeometry) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Loading images alongside the structure set ──────────────────────────
+
+    use crate::backend::BackendError;
+    use dicom_core::{DataElement, PrimitiveValue, VR, value::DataSetSequence};
+    use std::sync::Mutex;
+
+    const CT_CLASS: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const RTSTRUCT_CLASS: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+    const STUDY: &str = "1.2.3.study";
+    const CT_SERIES: &str = "1.2.3.ct";
+    const SS_SERIES: &str = "1.2.3.ss_series";
+    const SS_SOP: &str = "1.2.3.ss";
+
+    fn elem(tag: Tag, vr: VR, value: &str) -> DataElement<InMemDicomObject> {
+        DataElement::new(tag, vr, value)
+    }
+
+    fn us(tag: Tag, value: u16) -> DataElement<InMemDicomObject> {
+        DataElement::new(tag, VR::US, PrimitiveValue::from(value))
+    }
+
+    fn sq(tag: Tag, items: Vec<InMemDicomObject>) -> DataElement<InMemDicomObject> {
+        DataElement::new(
+            tag,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(items)),
+        )
+    }
+
+    fn with_meta(obj: InMemDicomObject, class: &str, sop: &str) -> DefaultDicomObject {
+        let meta = dicom_object::FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid(class)
+            .media_storage_sop_instance_uid(sop)
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        obj.with_exact_meta(meta)
+    }
+
+    /// A decodable 2×2 CT slice.
+    fn ct_slice(sop: &str, instance_number: u16) -> DefaultDicomObject {
+        let obj = InMemDicomObject::from_element_iter([
+            elem(Tag(0x0008, 0x0016), VR::UI, CT_CLASS),
+            elem(TAG_SOP_INSTANCE_UID, VR::UI, sop),
+            elem(Tag(0x0008, 0x0060), VR::CS, "CT"),
+            elem(Tag(0x0020, 0x0013), VR::IS, &instance_number.to_string()),
+            us(Tag(0x0028, 0x0002), 1),
+            elem(Tag(0x0028, 0x0004), VR::CS, "MONOCHROME2"),
+            us(Tag(0x0028, 0x0010), 2),
+            us(Tag(0x0028, 0x0011), 2),
+            us(Tag(0x0028, 0x0100), 16),
+            us(Tag(0x0028, 0x0101), 16),
+            us(Tag(0x0028, 0x0102), 15),
+            us(Tag(0x0028, 0x0103), 0),
+            DataElement::new(
+                Tag(0x7FE0, 0x0010),
+                VR::OW,
+                PrimitiveValue::from(vec![0u8; 8]),
+            ),
+        ]);
+        with_meta(obj, CT_CLASS, sop)
+    }
+
+    /// An RTSTRUCT without ROIs whose reference sequence lists `images`.
+    fn rtstruct(images: &[&str]) -> DefaultDicomObject {
+        let contour_images = images
+            .iter()
+            .map(|sop| {
+                InMemDicomObject::from_element_iter([
+                    elem(TAG_REF_SOP_CLASS_UID, VR::UI, CT_CLASS),
+                    elem(TAG_REF_SOP_INSTANCE_UID, VR::UI, sop),
+                ])
+            })
+            .collect();
+        let series = InMemDicomObject::from_element_iter([
+            elem(TAG_SERIES_INSTANCE_UID, VR::UI, CT_SERIES),
+            sq(TAG_CONTOUR_IMAGE_SEQ, contour_images),
+        ]);
+        let study = InMemDicomObject::from_element_iter([
+            elem(TAG_REF_SOP_INSTANCE_UID, VR::UI, STUDY),
+            sq(TAG_RT_REF_SERIES_SEQ, vec![series]),
+        ]);
+        let frame_of_ref =
+            InMemDicomObject::from_element_iter([sq(TAG_RT_REF_STUDY_SEQ, vec![study])]);
+        let obj = InMemDicomObject::from_element_iter([
+            elem(TAG_SOP_INSTANCE_UID, VR::UI, SS_SOP),
+            elem(TAG_STRUCTURE_SET_LABEL, VR::SH, "SS"),
+            sq(TAG_REF_FRAME_OF_REF_SEQ, vec![frame_of_ref]),
+        ]);
+        with_meta(obj, RTSTRUCT_CLASS, SS_SOP)
+    }
+
+    /// What the RT Bundles scan would have cached, listing `images`.
+    fn cached_info(images: &[&str]) -> RtStructInfo {
+        RtStructInfo {
+            sop_uid: SS_SOP.to_owned(),
+            study_uid: STUDY.to_owned(),
+            series_uid: SS_SERIES.to_owned(),
+            sop_class_uid: RTSTRUCT_CLASS.to_owned(),
+            ss_label: "SS".to_owned(),
+            num_rois: 0,
+            ss_date: String::new(),
+            ss_time: String::new(),
+            referenced_images: images
+                .iter()
+                .map(|sop| RtImageRef {
+                    study_uid: STUDY.to_owned(),
+                    series_uid: CT_SERIES.to_owned(),
+                    sop_uid: (*sop).to_owned(),
+                    sop_class_uid: CT_CLASS.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Serves in-memory objects by SOP Instance UID and records every retrieval.
+    struct FakeArchive {
+        objects: HashMap<String, DefaultDicomObject>,
+        fetched: Mutex<Vec<String>>,
+    }
+
+    impl FakeArchive {
+        fn new(objects: Vec<(&str, DefaultDicomObject)>) -> Arc<Self> {
+            Arc::new(Self {
+                objects: objects
+                    .into_iter()
+                    .map(|(sop, obj)| (sop.to_owned(), obj))
+                    .collect(),
+                fetched: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn fetched(&self) -> Vec<String> {
+            self.fetched.lock().unwrap().clone()
+        }
+    }
+
+    impl DicomBackend for FakeArchive {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn query_studies(
+            &self,
+            _: &crate::backend::StudyQuery,
+        ) -> Result<Vec<crate::backend::Patient>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn query_series(&self, _: &str) -> Result<Vec<crate::backend::Series>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn query_instances(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<crate::backend::Instance>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn get_instance_object(
+            &self,
+            _: &str,
+            _: &str,
+            sop_uid: &str,
+            _: &str,
+        ) -> Result<DefaultDicomObject, BackendError> {
+            self.fetched.lock().unwrap().push(sop_uid.to_owned());
+            self.objects
+                .get(sop_uid)
+                .cloned()
+                .ok_or_else(|| BackendError(format!("no instance {sop_uid}")))
+        }
+        fn store_instance(&self, _: &std::path::Path) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn store_instance_object(&self, _: &DefaultDicomObject) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    /// What a load sent to its tab, reduced to what these tests check.
+    #[derive(Debug, Default)]
+    struct Sent {
+        /// SOP UIDs of the frames, sorted.
+        frames: Vec<String>,
+        structures: bool,
+        done: bool,
+        error: Option<String>,
+        /// "done" and "structures", in the order they were sent.
+        order: Vec<&'static str>,
+    }
+
+    fn run_load(archive: &Arc<FakeArchive>, cached: Option<RtStructInfo>) -> Sent {
+        let (tx, rx) = mpsc::channel();
+        let backend: Arc<dyn DicomBackend> = archive.clone();
+        load_rtstruct_into_mpr(
+            backend,
+            STUDY.to_owned(),
+            SS_SERIES.to_owned(),
+            SS_SOP.to_owned(),
+            RTSTRUCT_CLASS.to_owned(),
+            cached,
+            0,
+            tx,
+            egui::Context::default(),
+        );
+        let mut sent = Sent::default();
+        for msg in rx.try_iter() {
+            match msg {
+                TaskResult::SeriesViewerFrame { sop_uid, .. } => sent.frames.push(sop_uid),
+                TaskResult::Structures3DReady { .. } => {
+                    sent.structures = true;
+                    sent.order.push("structures");
+                }
+                TaskResult::SeriesViewerDone { .. } => {
+                    sent.done = true;
+                    sent.order.push("done");
+                }
+                TaskResult::SeriesViewerError { error, .. } => sent.error = Some(error),
+                _ => {}
+            }
+        }
+        sent.frames.sort();
+        sent
+    }
+
+    fn archive_with_two_slices() -> Arc<FakeArchive> {
+        FakeArchive::new(vec![
+            (SS_SOP, rtstruct(&["CT1", "CT2"])),
+            ("CT1", ct_slice("CT1", 1)),
+            ("CT2", ct_slice("CT2", 2)),
+            ("CT_OLD", ct_slice("CT_OLD", 9)),
+        ])
+    }
+
+    #[test]
+    fn matching_cached_references_deliver_every_image_once() {
+        let archive = archive_with_two_slices();
+        let sent = run_load(&archive, Some(cached_info(&["CT1", "CT2"])));
+
+        assert_eq!(sent.error, None);
+        assert_eq!(sent.frames, ["CT1", "CT2"]);
+        assert!(sent.structures && sent.done, "{sent:?}");
+        let fetched = archive.fetched();
+        for sop in [SS_SOP, "CT1", "CT2"] {
+            let n = fetched.iter().filter(|s| *s == sop).count();
+            assert_eq!(n, 1, "{sop} retrieved {n} times");
+        }
+    }
+
+    /// The cached list is trusted as is (a SOP Instance UID names one
+    /// unchanging object): the tab gets exactly those images, and nothing is
+    /// compared against what the parsed structure set lists.
+    #[test]
+    fn cached_references_are_used_as_they_are() {
+        let archive = archive_with_two_slices();
+        let sent = run_load(&archive, Some(cached_info(&["CT_OLD", "CT1"])));
+
+        assert_eq!(sent.error, None);
+        assert_eq!(sent.frames, ["CT1", "CT_OLD"]);
+        assert!(sent.structures && sent.done, "{sent:?}");
+        assert!(
+            !archive.fetched().iter().any(|s| s == "CT2"),
+            "only the cached references are retrieved"
+        );
+    }
+
+    /// The point of the cached path: the volume can be built from the images
+    /// before the structure set is parsed; its structures follow.
+    #[test]
+    fn the_volume_is_released_before_the_structures() {
+        let archive = archive_with_two_slices();
+        let sent = run_load(&archive, Some(cached_info(&["CT1", "CT2"])));
+
+        assert_eq!(sent.order, ["done", "structures"]);
+    }
+
+    #[test]
+    fn without_a_cache_images_load_after_the_structure_set() {
+        let archive = archive_with_two_slices();
+        let sent = run_load(&archive, None);
+
+        assert_eq!(sent.frames, ["CT1", "CT2"]);
+        assert!(sent.structures && sent.done, "{sent:?}");
+        assert_eq!(archive.fetched()[0], SS_SOP);
+    }
+
+    /// The images have already been released when the structure set turns out
+    /// to be missing: they stay, the error is reported, and no structures come.
+    #[test]
+    fn a_missing_structure_set_is_reported_after_the_images() {
+        let archive = FakeArchive::new(vec![("CT1", ct_slice("CT1", 1))]);
+        let sent = run_load(&archive, Some(cached_info(&["CT1"])));
+
+        assert!(sent.error.is_some(), "{sent:?}");
+        assert_eq!(sent.frames, ["CT1"]);
+        assert!(sent.done && !sent.structures, "{sent:?}");
+    }
 
     fn img_ref(sop_class_uid: &str, series: &str) -> ReferencedImage {
         ReferencedImage {

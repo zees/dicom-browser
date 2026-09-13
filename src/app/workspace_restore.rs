@@ -649,6 +649,7 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
+                None,
                 tab_idx,
                 tx,
                 ctx,

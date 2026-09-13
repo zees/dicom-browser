@@ -328,6 +328,14 @@ pub(super) fn rtstruct_info(item: &RetrieveRef, obj: &DefaultDicomObject) -> RtS
         ss_date: prim_str(obj, TAG_STRUCT_SET_DATE),
         ss_time: prim_str(obj, TAG_STRUCT_SET_TIME),
         num_rois: seq_len(obj, TAG_STRUCT_SET_ROI_SEQ),
+        // The viewer's own parser, so the list is the one the viewer would
+        // derive from the full object — it loads the images from this list
+        // without waiting for that object. (3006,0010) sorts before the stop
+        // tag, so the partial read has it.
+        referenced_images: super::super::rtstruct_worker::parse_referenced_images(obj)
+            .into_iter()
+            .map(Into::into)
+            .collect(),
     }
 }
 

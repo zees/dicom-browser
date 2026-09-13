@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
 use super::{PreviewBlob, RtBundleCache, RtKind};
 
@@ -56,6 +56,16 @@ fn structure(sop: &str) -> RtStructInfo {
         ss_date: "20260114".to_owned(),
         ss_time: "091500".to_owned(),
         num_rois: 23,
+        referenced_images: vec![image_ref("CT1"), image_ref("CT2")].into(),
+    }
+}
+
+fn image_ref(sop: &str) -> RtImageRef {
+    RtImageRef {
+        study_uid: "ST1".to_owned(),
+        series_uid: "SE_CT".to_owned(),
+        sop_uid: sop.to_owned(),
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_owned(),
     }
 }
 
@@ -114,6 +124,63 @@ fn struct_round_trip() {
     assert_eq!(got.ss_label, "Organs at risk");
     assert_eq!(got.num_rois, 23);
     assert_eq!(got.ss_date, "20260114");
+    assert_eq!(
+        &*got.referenced_images,
+        &[image_ref("CT1"), image_ref("CT2")],
+        "image references round-trip in order"
+    );
+}
+
+#[test]
+fn a_struct_without_image_references_reads_back_empty() {
+    let t = tmp_cache("struct_no_refs");
+    let mut s = structure("SS1");
+    s.referenced_images = Default::default();
+    t.cache.put_structs("k", &[s]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert!(scope.structs["SS1"].referenced_images.is_empty());
+}
+
+#[test]
+fn unreadable_image_references_degrade_to_unknown() {
+    assert!(super::read::decode_image_refs("not json").is_empty());
+    assert!(super::read::decode_image_refs("").is_empty());
+}
+
+/// A cache written before `ref_images` existed gains the column on open, and
+/// its old-generation rows stay invisible rather than reading as "no images".
+#[test]
+fn a_cache_from_before_image_references_is_migrated() {
+    let t = tmp_cache("migrate_ref_images");
+    let path = t.dir.join("rt_bundle_cache.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rt_struct (
+                archive_key TEXT NOT NULL, sop_uid TEXT NOT NULL,
+                study_uid TEXT NOT NULL DEFAULT '', series_uid TEXT NOT NULL DEFAULT '',
+                sop_class_uid TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'ok',
+                fetch_error TEXT NOT NULL DEFAULT '', scan_gen INTEGER NOT NULL,
+                built_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                ss_label TEXT NOT NULL DEFAULT '', ss_date TEXT NOT NULL DEFAULT '',
+                ss_time TEXT NOT NULL DEFAULT '', num_rois INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (archive_key, sop_uid)
+            );
+            INSERT INTO rt_struct (archive_key, sop_uid, study_uid, scan_gen, built_at,
+                                   last_used_at, last_seen_at)
+            VALUES ('k', 'OLD', 'ST1', 1, 0, 0, 0);",
+        )
+        .unwrap();
+    }
+
+    assert!(
+        t.cache.scope_rows("k", &studies()).structs.is_empty(),
+        "a generation-1 row must not be served"
+    );
+    t.cache.put_structs("k", &[structure("SS1")]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.structs["SS1"].referenced_images.len(), 2);
 }
 
 #[test]

@@ -7,6 +7,10 @@ mod mpr;
 mod rt;
 mod series_overview;
 
+/// Time `drain_task_results` may spend handling messages in one `ui()` pass —
+/// about half a 60 Hz frame, leaving the rest for painting.
+const TASK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
 impl DicomBrowserApp {
     /// Drain the background task channel, release buffered frames, and finalize
     /// completed series/MPR tabs.  Call once per frame at the start of `ui()`.
@@ -16,8 +20,8 @@ impl DicomBrowserApp {
     /// `MprVolumeReady` worker-completion-contract note): `drain_task_results`
     /// only *marks* a tab done (`pending_done.insert`) when `SeriesViewerDone`
     /// arrives, buffering frames into `frame_inbox` as they stream in;
-    /// `release_pending_frames` drains a bounded batch of that buffer per
-    /// call; only once a "done" tab's inbox is fully empty does
+    /// `release_pending_frames` then hands that whole buffer to the viewers;
+    /// only once a "done" tab's inbox is fully empty does
     /// `finalize_completed_mpr_builds` spawn the volume-build thread. Do not
     /// reorder these calls, and do not move the drain/release/finalize split
     /// point without re-verifying this ordering still holds.
@@ -65,19 +69,28 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Drain up to `MAX_TASK_RESULTS_PER_FRAME` messages from `task_rx`,
-    /// strictly in arrival order via `try_recv()`, dispatching each to its
-    /// family handler in `task_handler::{browser,mpr,rt,misc}`.
+    /// Drain `task_rx` strictly in arrival order via `try_recv()`, dispatching
+    /// each message to its family handler in
+    /// `task_handler::{browser,mpr,rt,misc}`, until the channel is empty or
+    /// [`TASK_DRAIN_BUDGET`] has been spent.
+    ///
+    /// A time budget rather than a message count: most messages cost
+    /// microseconds (a streamed frame is a queue push), and a count sized for
+    /// the rare expensive one held a 112-image load's ~230 messages across
+    /// seven repaints. The budget still bounds a burst of expensive ones.
     fn drain_task_results(&mut self, ui: &mut egui::Ui) {
-        const MAX_TASK_RESULTS_PER_FRAME: usize = 32;
-        let mut processed = 0usize;
-        for _ in 0..MAX_TASK_RESULTS_PER_FRAME {
+        let started = std::time::Instant::now();
+        let mut budget_spent = false;
+        loop {
+            if started.elapsed() >= TASK_DRAIN_BUDGET {
+                budget_spent = true;
+                break;
+            }
             let result = match self.task_rx.try_recv() {
                 Ok(r) => r,
                 Err(std::sync::mpsc::TryRecvError::Empty)
                 | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
-            processed += 1;
             match result {
                 TaskResult::ExternalOpenPaths { paths, focus } => {
                     self.on_external_open_paths(paths, focus, ui)
@@ -388,9 +401,9 @@ impl DicomBrowserApp {
                 } => self.on_anonymize_done(browser_id, written, failed),
             }
         }
-        // Avoid rendering all streamed updates in one frame when producers are
-        // faster than UI paint; keep draining in chunks across repaints.
-        if processed == MAX_TASK_RESULTS_PER_FRAME {
+        // Out of budget with messages possibly still queued: come straight back
+        // for them instead of waiting for the next input or worker repaint.
+        if budget_spent {
             ui.ctx().request_repaint();
         }
     }

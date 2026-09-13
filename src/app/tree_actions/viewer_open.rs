@@ -80,6 +80,9 @@ impl DicomBrowserApp {
                 .as_ref()
                 .unwrap(),
         );
+        // A structure set the patient's RT Bundles have scanned lists its
+        // images, so they can start arriving before the structure set does.
+        let cached = self.rtstruct_info_for_patient(pi, &sop_uid);
         std::thread::spawn(move || {
             load_rtstruct_into_mpr(
                 backend,
@@ -87,6 +90,7 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
+                cached,
                 tab_idx,
                 tx,
                 ctx,

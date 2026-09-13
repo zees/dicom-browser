@@ -46,7 +46,9 @@ pub use maintenance::RtCacheStats;
 /// (a new `RtDoseInfo` column, a changed `dose_extent_mm`, …) — every stored
 /// row of a different generation is ignored on read and swept by
 /// [`RtBundleCache::prune`].
-pub const RT_SCAN_GEN: i64 = 1;
+///
+/// 2: RTSTRUCT rows carry their referenced images (`ref_images`).
+pub const RT_SCAN_GEN: i64 = 2;
 
 /// Generation of the preview renderer. Bump whenever
 /// `app::rt_bundle_worker::preview` changes what it draws — stored previews of

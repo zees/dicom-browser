@@ -63,6 +63,8 @@ impl DicomBrowserApp {
             {
                 viewer.error = Some(error.clone());
                 *loading = false;
+                // No image is coming: let a waiting dose go ahead.
+                viewer.first_image_signal = None;
             }
             tab.label = "!".to_owned();
         }
@@ -87,6 +89,13 @@ impl DicomBrowserApp {
         // Mark as done; finalized in `finalize_completed_mpr_builds` once
         // `frame_inbox` is empty for this tab so we don't clear loading
         // prematurely.
+        log::info!(
+            "[load-timing] tab {tab_idx}: SeriesViewerDone received, {} frame(s) still waiting for handover",
+            self.frame_inbox
+                .iter()
+                .filter(|(i, ..)| *i == tab_idx)
+                .count()
+        );
         self.pending_done.insert(tab_idx);
     }
 
@@ -183,7 +192,15 @@ impl DicomBrowserApp {
             } = &mut tab.content
         {
             let (missing, filled) = (volume.missing_slices(), volume.filled_slices());
+            let t_apply = std::time::Instant::now();
             viewer.apply_volume(volume);
+            if let Some(signal) = viewer.first_image_signal.take() {
+                let _ = signal.send(());
+            }
+            log::info!(
+                "[load-timing] tab {tab_idx}: volume applied in {:.1} ms — first image can render",
+                t_apply.elapsed().as_secs_f64() * 1000.0
+            );
             *loading = false;
             if let Some(notice) = missing_slice_notice(missing, filled) {
                 viewer.warnings.push(notice);
@@ -204,21 +221,22 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Release a small batch of frames per repaint. Keeps the progress bar
-    /// visibly advancing across multiple repaints instead of stalling until
-    /// every buffered frame for a tab is available at once.
+    /// Hand every buffered frame to its viewer.
+    ///
+    /// This used to release four frames per repaint so a progress bar would
+    /// visibly advance, which tied loading to the display rate: a 112-image
+    /// series waited ~330 ms in the inbox after its last image had arrived.
+    /// Handing a frame over is three `Vec` pushes, and nothing on screen needs
+    /// the metering — the loading screen gives way as soon as the first frame
+    /// lands, and its retrieve bar counts instances, not handed-over frames.
     ///
     /// Must run (via `process_background_results`) after `drain_task_results`
     /// and before `finalize_completed_mpr_builds` — see the ordering note on
     /// `process_background_results`.
     pub(super) fn release_pending_frames(&mut self) {
-        const MAX_FRAMES_PER_REPAINT: usize = 4;
-        for _ in 0..MAX_FRAMES_PER_REPAINT {
-            let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) =
-                self.frame_inbox.pop_front()
-            else {
-                break;
-            };
+        while let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) =
+            self.frame_inbox.pop_front()
+        {
             if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
                 && let TabContent::Mpr { viewer, .. } = &mut tab.content
             {
@@ -302,6 +320,7 @@ impl DicomBrowserApp {
             .collect();
         for tab_idx in finalized {
             self.pending_done.remove(&tab_idx);
+            log::info!("[load-timing] tab {tab_idx}: all frames handed over to the viewer");
             // A radial series has no slice axis and no volume, so it must not
             // reach the volume builder at all — see `model::radial_series`.
             // This is the first point where the per-instance orientations are
@@ -326,6 +345,7 @@ impl DicomBrowserApp {
                 let fill_single_slice_gaps =
                     crate::config::AppSettings::load_or_default().fill_single_slice_gaps;
                 std::thread::spawn(move || {
+                    let t_build = std::time::Instant::now();
                     // Compute slice normal from IOP via cross product of
                     // the row and column direction cosines.  Falls back
                     // to (0,0,1) when IOP is absent.
@@ -433,6 +453,10 @@ impl DicomBrowserApp {
                                 .collect(),
                             None => sorted_sop_uids,
                         };
+                        log::info!(
+                            "[load-timing] tab {tab_idx}: volume built from {total} frame(s) in {:.0} ms (sort + build)",
+                            t_build.elapsed().as_secs_f64() * 1000.0
+                        );
                         let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
                         let _ = tx.send(TaskResult::MprSliceSopUids { tab_idx, sop_uids });
                         ctx.request_repaint();

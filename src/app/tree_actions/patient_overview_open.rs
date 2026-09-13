@@ -48,6 +48,22 @@ impl DicomBrowserApp {
         })
     }
 
+    /// The RT Bundles scan's info for the structure set `sop_uid`, if the
+    /// patient's overview has scanned it. Carries the structure set's image
+    /// references, which let its viewer start retrieving the images early.
+    pub(in crate::app) fn rtstruct_info_for_patient(
+        &self,
+        pi: usize,
+        sop_uid: &str,
+    ) -> Option<crate::model::RtStructInfo> {
+        self.rt_bundle_state_for_patient(pi)?
+            .bundles
+            .iter()
+            .filter_map(|b| b.structure_set.as_ref())
+            .find(|s| s.sop_uid == sop_uid)
+            .cloned()
+    }
+
     /// Open-or-focus the combined tab for `pi` (a tree index in the active
     /// browser tab), creating it with empty Series/RT halves if it does not
     /// exist yet. Returns the tab's index, or `None` if there is no active

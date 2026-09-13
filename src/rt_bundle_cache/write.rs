@@ -3,7 +3,7 @@
 use rusqlite::params;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
 use super::schema::{PREVIEW_TABLE, TABLES, now_secs, open_db, placeholders, soft_fail};
 use super::{PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache, RtKind};
@@ -13,6 +13,26 @@ use super::{PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache, RtKind};
 /// listed it, so all three timestamps start equal.
 fn stamps(now: i64) -> [i64; 4] {
     [RT_SCAN_GEN, now, now, now]
+}
+
+/// The `ref_images` column — see `read::decode_image_refs`. An empty list is
+/// stored as the column default, `''`.
+pub(super) fn encode_image_refs(refs: &[RtImageRef]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<[&str; 4]> = refs
+        .iter()
+        .map(|r| {
+            [
+                &*r.study_uid,
+                &*r.series_uid,
+                &*r.sop_uid,
+                &*r.sop_class_uid,
+            ]
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_default()
 }
 
 impl RtBundleCache {
@@ -57,11 +77,12 @@ impl RtBundleCache {
                 "INSERT OR REPLACE INTO rt_struct (
                     archive_key, sop_uid, study_uid, series_uid, sop_class_uid,
                     state, fetch_error, scan_gen, built_at, last_used_at, last_seen_at,
-                    ss_label, ss_date, ss_time, num_rois
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    ss_label, ss_date, ss_time, num_rois, ref_images
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             let s = stamps(now);
             for i in infos {
+                let ref_images = encode_image_refs(&i.referenced_images);
                 stmt.execute(params![
                     archive_key,
                     i.sop_uid,
@@ -76,6 +97,7 @@ impl RtBundleCache {
                     i.ss_date,
                     i.ss_time,
                     i.num_rois as i64,
+                    ref_images,
                 ])?;
             }
             Ok(())

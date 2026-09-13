@@ -1053,6 +1053,7 @@ mod tests {
             num_rois: 3,
             ss_date: String::new(),
             ss_time: String::new(),
+            referenced_images: Default::default(),
         });
         assert_eq!(bundle_plan_line(&b), "Structure set only");
     }

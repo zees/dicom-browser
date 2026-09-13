@@ -64,6 +64,7 @@ fn init_sql() -> String {
             ss_date  TEXT NOT NULL DEFAULT '',
             ss_time  TEXT NOT NULL DEFAULT '',
             num_rois INTEGER NOT NULL DEFAULT 0,
+            ref_images TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (archive_key, sop_uid)
         );
         CREATE TABLE IF NOT EXISTS rt_dose (
@@ -104,7 +105,40 @@ fn init_sql() -> String {
 
 /// Open (creating if needed) the RT bundle cache database.
 pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {
-    open_cache_db(db_path, &init_sql())
+    let conn = open_cache_db(db_path, &init_sql())?;
+    add_missing_columns(&conn);
+    Ok(conn)
+}
+
+/// Columns added to a table after its first release, as `(table, column,
+/// declaration)`. `CREATE TABLE IF NOT EXISTS` leaves a table from an older
+/// build as it was, so each is added here when absent. The rows such a table
+/// already holds are of an older [`super::RT_SCAN_GEN`] and never read.
+const ADDED_COLUMNS: &[(&str, &str, &str)] =
+    &[("rt_struct", "ref_images", "TEXT NOT NULL DEFAULT ''")];
+
+fn add_missing_columns(conn: &Connection) {
+    for (table, column, decl) in ADDED_COLUMNS {
+        let present = conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |r| r.get::<_, i64>(0),
+        );
+        match present {
+            Ok(n) if n > 0 => {}
+            Ok(_) => {
+                // Two connections can race here; the loser's "duplicate column"
+                // is harmless and only logged.
+                if let Err(e) = conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+                    [],
+                ) {
+                    soft_fail(&format!("add column {table}.{column}"), e);
+                }
+            }
+            Err(e) => soft_fail(&format!("inspect {table}"), e),
+        }
+    }
 }
 
 /// The three metadata tables, in the order [`super::read`] pairs them with its

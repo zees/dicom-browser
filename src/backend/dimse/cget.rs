@@ -2,7 +2,7 @@
 
 use super::BackendError;
 use super::DimseBackend;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::assoc::{base_assoc_opts, establish_dimse_assoc_retrying, with_read_timeout};
 use super::attr::{find_pc_ts, get_str, get_u16, log_dataset_elements_until_error};
 use super::pdu::decode_implicit_le;
 use super::pdu::{
@@ -62,7 +62,7 @@ impl DimseBackend {
             };
         }
 
-        let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET")?;
+        let mut assoc = establish_dimse_assoc_retrying(opts, &self.config, "C-GET")?;
         let ms_establish = t_assoc.elapsed().as_secs_f64() * 1000.0;
         // The acceptor's max PDU length caps how much data rides in one PDU. A
         // peer that negotiates far below what we proposed throttles a
@@ -336,7 +336,7 @@ impl DimseBackend {
             };
         }
 
-        let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET series")?;
+        let mut assoc = establish_dimse_assoc_retrying(opts, &self.config, "C-GET series")?;
 
         debug!(
             "C-GET series-get: association established in {:.0}ms",

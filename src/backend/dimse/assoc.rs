@@ -3,7 +3,7 @@ use crate::backend::tls;
 use crate::config::{DimseConfig, resolve_uid_manufacturer};
 use dicom_ul::association::client::{ClientAssociation, ClientAssociationOptions, TlsStream};
 use dicom_ul::pdu::{Pdu, PresentationContextNegotiated};
-use log::{debug, error};
+use log::{debug, error, info};
 use std::time::Duration;
 
 /// UID root of every SOP class defined by the DICOM Standard; anything else is
@@ -123,6 +123,9 @@ pub(super) enum EstablishClass {
 /// plain [`BackendError`] via `?` for callers that don't reschedule.
 pub(super) struct EstablishError {
     pub class: EstablishClass,
+    /// The peer answered with an A-ASSOCIATE-RJ, as opposed to the connection
+    /// itself failing. Lets a retry tell "busy" from "not there".
+    pub peer_rejected: bool,
     pub error: BackendError,
 }
 
@@ -164,12 +167,80 @@ fn classify_connect_io(kind: std::io::ErrorKind) -> EstablishClass {
     }
 }
 
+/// Whether the peer answered with an A-ASSOCIATE-RJ, as opposed to the
+/// connection itself failing.
+fn is_peer_rejection(e: &dicom_ul::association::Error) -> bool {
+    matches!(e, dicom_ul::association::Error::Rejected { .. })
+}
+
 pub(super) fn establish_dimse_assoc(
     opts: ClientAssociationOptions,
     config: &DimseConfig,
     operation: &str,
 ) -> Result<DimseClientAssociation, EstablishError> {
     establish_dimse_assoc_for(opts, config, operation, None)
+}
+
+/// Pauses before re-trying an association the peer rejected as transient. Kept
+/// short: the usual cause is the peer's association limit for this client still
+/// counting an association this client has just released, which clears within
+/// milliseconds.
+const REJECTED_ESTABLISH_RETRY_MS: &[u64] = &[10, 50, 200];
+
+/// [`establish_dimse_assoc`] for an operation whose failure would otherwise be
+/// final — one image of a C-GET batch has nothing that reschedules it. A
+/// transient A-ASSOCIATE-RJ is retried after each pause in
+/// [`REJECTED_ESTABLISH_RETRY_MS`]. The caller keeps its association permit
+/// meanwhile, so the slot is not handed to another operation that would be
+/// rejected the same way.
+///
+/// Only a rejection the peer actually sent is retried. A connect timeout is
+/// classed transient too, but retrying it would multiply the connection timeout
+/// for every image when the archive is simply down.
+pub(super) fn establish_dimse_assoc_retrying(
+    opts: ClientAssociationOptions,
+    config: &DimseConfig,
+    operation: &str,
+) -> Result<DimseClientAssociation, BackendError> {
+    retry_rejected(
+        REJECTED_ESTABLISH_RETRY_MS,
+        operation,
+        || establish_dimse_assoc(opts.clone(), config, operation),
+        std::thread::sleep,
+    )
+}
+
+/// The loop behind [`establish_dimse_assoc_retrying`], with the attempt and the
+/// pause passed in so it can be tested without a peer.
+fn retry_rejected<T>(
+    pauses_ms: &[u64],
+    operation: &str,
+    mut attempt: impl FnMut() -> Result<T, EstablishError>,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, BackendError> {
+    let mut pauses = pauses_ms.iter();
+    let mut retries = 0usize;
+    loop {
+        match attempt() {
+            Ok(value) => {
+                if retries > 0 {
+                    info!("{operation}: association accepted after {retries} retry(ies)");
+                }
+                return Ok(value);
+            }
+            Err(e) if e.peer_rejected && e.class == EstablishClass::Transient => {
+                let Some(&ms) = pauses.next() else {
+                    error!(
+                        "{operation}: association still rejected after {retries} retry(ies), giving up"
+                    );
+                    return Err(e.error);
+                };
+                retries += 1;
+                pause(Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
 }
 
 /// Like [`establish_dimse_assoc`], but told the sole abstract syntax the caller
@@ -184,6 +255,7 @@ pub(super) fn establish_dimse_assoc_for(
         |error: &str| abstract_syntax.map_or_else(String::new, |a| dimse_abstract_syntax_hint(error, a));
     let permanent = |error: BackendError| EstablishError {
         class: EstablishClass::Permanent,
+        peer_rejected: false,
         error,
     };
     let connect_address = normalize_dimse_connect_address(&config.address);
@@ -229,6 +301,7 @@ pub(super) fn establish_dimse_assoc_for(
                 );
                 EstablishError {
                     class: classify_establish_error(&e),
+                    peer_rejected: is_peer_rejection(&e),
                     error: BackendError(format!("{operation} association failed: {e}{hint}")),
                 }
             })?;
@@ -242,6 +315,7 @@ pub(super) fn establish_dimse_assoc_for(
             error!("{operation}: plain association to {connect_address} failed: {e}{hint}");
             EstablishError {
                 class: classify_establish_error(&e),
+                peer_rejected: is_peer_rejection(&e),
                 error: BackendError(format!("{operation} association failed: {e}{hint}")),
             }
         })?;
@@ -370,6 +444,78 @@ mod tests {
         AssociationRJ, AssociationRJResult, AssociationRJServiceProviderPresentationReason,
         AssociationRJServiceUserReason, AssociationRJSource,
     };
+
+    fn establish_err(class: EstablishClass, peer_rejected: bool) -> EstablishError {
+        EstablishError {
+            class,
+            peer_rejected,
+            error: BackendError("association rejected".to_owned()),
+        }
+    }
+
+    /// The observed case: the peer's per-client limit still counts an
+    /// association just released, so the next one is briefly refused.
+    #[test]
+    fn a_transient_rejection_is_retried_until_the_peer_accepts() {
+        let mut outcomes = vec![
+            Err(establish_err(EstablishClass::Transient, true)),
+            Err(establish_err(EstablishClass::Transient, true)),
+            Ok(7),
+        ]
+        .into_iter();
+        let mut pauses = Vec::new();
+        let got = retry_rejected(
+            &[10, 50, 200],
+            "test",
+            || outcomes.next().expect("no more attempts expected"),
+            |d| pauses.push(d),
+        );
+        assert_eq!(got.ok(), Some(7));
+        assert_eq!(
+            pauses,
+            [Duration::from_millis(10), Duration::from_millis(50)]
+        );
+    }
+
+    #[test]
+    fn retrying_gives_up_when_the_pauses_run_out() {
+        let mut attempts = 0;
+        let got: Result<(), _> = retry_rejected(
+            &[10, 50],
+            "test",
+            || {
+                attempts += 1;
+                Err(establish_err(EstablishClass::Transient, true))
+            },
+            |_| {},
+        );
+        assert!(got.is_err());
+        assert_eq!(attempts, 3, "one attempt plus one per pause");
+    }
+
+    /// A permanent rejection will not change, and a connection that failed
+    /// outright (timeout, refusal) says nothing about a busy peer — retrying it
+    /// would only multiply the connect timeout.
+    #[test]
+    fn only_a_transient_rejection_from_the_peer_is_retried() {
+        for (class, peer_rejected) in [
+            (EstablishClass::Permanent, true),
+            (EstablishClass::Transient, false),
+        ] {
+            let mut attempts = 0;
+            let got: Result<(), _> = retry_rejected(
+                &[10, 50, 200],
+                "test",
+                || {
+                    attempts += 1;
+                    Err(establish_err(class, peer_rejected))
+                },
+                |_| {},
+            );
+            assert!(got.is_err());
+            assert_eq!(attempts, 1, "{class:?}, peer_rejected={peer_rejected}");
+        }
+    }
 
     #[test]
     fn transient_rejection_is_retryable() {

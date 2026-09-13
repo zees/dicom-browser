@@ -108,6 +108,11 @@ pub struct MprViewer {
 
     // ── Volume ──────────────────────────────────────────────────────────────
     pub volume: Option<Arc<ImageVolume>>,
+    /// Fired when this tab's first volume lands (`on_mpr_volume_ready`), so a
+    /// dose that loaded alongside can convert its pixels without competing with
+    /// the image load. Dropping it — an error, the tab closing — releases the
+    /// dose as well.
+    pub first_image_signal: Option<std::sync::mpsc::Sender<()>>,
 
     // ── Shared display state ─────────────────────────────────────────────────
     /// 3-D cursor in voxel space — single source of truth for all viewports.
@@ -386,6 +391,7 @@ impl MprViewer {
             frame_order: Vec::new(),
             frame_sop_uids: Vec::new(),
             volume: None,
+            first_image_signal: None,
             cursor: Cursor3D::new(0.0, 0.0, 0.0),
             window_center: 0.0,
             window_width: 1.0,

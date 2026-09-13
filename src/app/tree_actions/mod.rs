@@ -25,7 +25,7 @@ use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
-use super::dose_worker::load_dose_selection;
+use super::dose_worker::{FirstImageGate, load_dose_selection};
 use super::series_worker::decode_series_frames;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
@@ -548,6 +548,8 @@ impl DicomBrowserApp {
                             vec![(0, dose)],
                             std::collections::HashMap::new(),
                             /* as_primary */ true,
+                            // The dose is the image; nothing to wait for.
+                            FirstImageGate::open(),
                             tab_idx,
                             tx,
                             ctx,
@@ -805,12 +807,26 @@ impl DicomBrowserApp {
                                 .unwrap(),
                         );
                         let selection = initial_selection;
+                        // With a structure set its CT loads alongside: hold the
+                        // dose's pixel conversion until the first image is up.
+                        let gate = match self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                        {
+                            Some(TabContent::Mpr { viewer, .. })
+                                if has_rtstruct && viewer.volume.is_none() =>
+                            {
+                                let (gate, signal) = FirstImageGate::closed();
+                                viewer.first_image_signal = Some(signal);
+                                gate
+                            }
+                            _ => FirstImageGate::open(),
+                        };
                         std::thread::spawn(move || {
                             load_dose_selection(
                                 backend,
                                 selection,
                                 std::collections::HashMap::new(),
                                 as_primary,
+                                gate,
                                 tab_idx,
                                 tx,
                                 ctx,

@@ -1,8 +1,10 @@
 //! Reads from the RT bundle cache.
 
+use std::sync::Arc;
+
 use rusqlite::Row;
 
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
 use super::schema::{COMMON_SELECT, PREVIEW_TABLE, TABLES, open_db, placeholders, soft_fail};
 use super::{CachedRtScope, FailedScan, PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
@@ -63,8 +65,35 @@ fn row_to_struct(row: &Row) -> rusqlite::Result<(Common, RtStructInfo)> {
         ss_date: row.get("ss_date")?,
         ss_time: row.get("ss_time")?,
         num_rois: row.get::<_, i64>("num_rois")?.max(0) as usize,
+        referenced_images: decode_image_refs(&row.get::<_, String>("ref_images")?),
     };
     Ok((c, info))
+}
+
+/// The `ref_images` column: a JSON array of `[study, series, sop, class]`.
+/// Empty or unreadable means "unknown", which only costs the viewer its head
+/// start on the images.
+pub(super) fn decode_image_refs(json: &str) -> Arc<[RtImageRef]> {
+    if json.is_empty() {
+        return Arc::default();
+    }
+    match serde_json::from_str::<Vec<[String; 4]>>(json) {
+        Ok(refs) => refs
+            .into_iter()
+            .map(
+                |[study_uid, series_uid, sop_uid, sop_class_uid]| RtImageRef {
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                },
+            )
+            .collect(),
+        Err(e) => {
+            soft_fail("decode ref_images", e);
+            Arc::default()
+        }
+    }
 }
 
 fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
@@ -105,7 +134,7 @@ fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
 }
 
 const PLAN_COLS: &str = "plan_label, plan_name, plan_date, plan_time, num_beams, ref_rtstruct_uid";
-const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois";
+const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois, ref_images";
 const DOSE_COLS: &str = "dose_comment, dose_type, dose_summation_type, ref_plan_uid, \
      ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid, \
      ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z";

@@ -83,6 +83,7 @@ impl DicomBrowserApp {
                 tab.label = label;
             }
         }
+        log::info!("[load-timing] tab {tab_idx}: dose selection applied");
         self.status = "Dose selection applied".to_owned();
     }
 
