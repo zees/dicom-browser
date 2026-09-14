@@ -16,7 +16,7 @@ use crate::workspace::{
 };
 
 use super::MprViewer;
-use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant};
+use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant, MlcBackground};
 
 fn info_pane_to_str(p: InfoPaneKind) -> &'static str {
     match p {
@@ -24,7 +24,6 @@ fn info_pane_to_str(p: InfoPaneKind) -> &'static str {
         InfoPaneKind::DoseWash => "dose",
         InfoPaneKind::Markers => "markers",
         InfoPaneKind::Registration => "registration",
-        InfoPaneKind::Bev => "bev",
         InfoPaneKind::Dvh => "dvh",
         InfoPaneKind::MlcView => "mlc",
         InfoPaneKind::ThreeD => "three_d",
@@ -37,7 +36,6 @@ fn info_pane_from_str(s: &str) -> Option<InfoPaneKind> {
         "dose" => InfoPaneKind::DoseWash,
         "markers" => InfoPaneKind::Markers,
         "registration" => InfoPaneKind::Registration,
-        "bev" => InfoPaneKind::Bev,
         "dvh" => InfoPaneKind::Dvh,
         "mlc" => InfoPaneKind::MlcView,
         "three_d" => InfoPaneKind::ThreeD,
@@ -138,7 +136,10 @@ impl MprViewer {
             show_skin_surface: self.show_skin_surface,
             show_treatment_beams: self.show_treatment_beams,
             show_setup_beams: self.show_setup_beams,
+            show_isodose_surfaces: self.show_isodose_surfaces,
+            isodose_alpha: self.isodose_alpha,
             dvh_sort_alphabetical: self.dvh_sort_alphabetical,
+            dvh_dose_axis_gy: self.dvh_dose_axis_gy,
             selected_base_label,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
             reg_blend: Some(self.reg_blend),
@@ -147,11 +148,11 @@ impl MprViewer {
             bev: Some(BevCamera {
                 active_beam: self.bev_state.active_beam,
                 active_control_point: self.bev_state.active_control_point,
-                extent_mm: self.bev_state.extent_mm,
-                zoom: self.bev_state.zoom,
                 window_center: self.bev_state.window_center,
                 window_width: self.bev_state.window_width,
                 mlc_view_zoom: self.bev_state.mlc_view_zoom,
+                mlc_full_leaves: self.bev_state.mlc_full_leaves,
+                mlc_roi_projection: self.bev_state.mlc_background == MlcBackground::RoiProjection,
             }),
             three_d: Some(ThreeDCamera {
                 azimuth_deg: self.three_d_state.azimuth_deg,
@@ -195,7 +196,15 @@ impl MprViewer {
         self.show_skin_surface = st.show_skin_surface;
         self.show_treatment_beams = st.show_treatment_beams;
         self.show_setup_beams = st.show_setup_beams;
+        self.show_isodose_surfaces = st.show_isodose_surfaces;
+        // Clamp rather than trust the file: a hand-edited 0 would restore
+        // shells that are switched on but invisible.
+        self.isodose_alpha = st.isodose_alpha.clamp(
+            *super::ISODOSE_ALPHA_RANGE.start(),
+            *super::ISODOSE_ALPHA_RANGE.end(),
+        );
         self.dvh_sort_alphabetical = st.dvh_sort_alphabetical;
+        self.dvh_dose_axis_gy = st.dvh_dose_axis_gy;
 
         if let Some(b) = st.reg_blend {
             self.reg_blend = b;
@@ -210,17 +219,18 @@ impl MprViewer {
         if let Some(bev) = &st.bev {
             self.bev_state.active_beam = bev.active_beam;
             self.bev_state.active_control_point = bev.active_control_point;
-            if bev.extent_mm > 0.0 {
-                self.bev_state.extent_mm = bev.extent_mm;
-            }
-            if bev.zoom > 0.0 {
-                self.bev_state.zoom = bev.zoom;
-            }
             self.bev_state.window_center = bev.window_center;
             self.bev_state.window_width = bev.window_width;
             if bev.mlc_view_zoom > 0.0 {
                 self.bev_state.mlc_view_zoom = bev.mlc_view_zoom;
             }
+            self.bev_state.mlc_full_leaves = bev.mlc_full_leaves;
+            self.bev_state.mlc_background = if bev.mlc_roi_projection {
+                MlcBackground::RoiProjection
+            } else {
+                MlcBackground::Image
+            };
+            self.bev_state.mlc_roi_shadows = None;
             self.bev_state.invalidate();
         }
         if let Some(td) = &st.three_d {

@@ -3,16 +3,36 @@
 use rusqlite::params;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
-use super::schema::{TABLES, now_secs, open_db, placeholders, soft_fail};
-use super::{RT_SCAN_GEN, RtBundleCache, RtKind};
+use super::schema::{PREVIEW_TABLE, TABLES, now_secs, open_db, placeholders, soft_fail};
+use super::{PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache, RtKind};
 
 /// Bookkeeping values shared by every insert: `scan_gen`, `built_at`,
 /// `last_used_at`, `last_seen_at`. A row is written at the moment a live query
 /// listed it, so all three timestamps start equal.
 fn stamps(now: i64) -> [i64; 4] {
     [RT_SCAN_GEN, now, now, now]
+}
+
+/// The `ref_images` column — see `read::decode_image_refs`. An empty list is
+/// stored as the column default, `''`.
+pub(super) fn encode_image_refs(refs: &[RtImageRef]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<[&str; 4]> = refs
+        .iter()
+        .map(|r| {
+            [
+                &*r.study_uid,
+                &*r.series_uid,
+                &*r.sop_uid,
+                &*r.sop_class_uid,
+            ]
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_default()
 }
 
 impl RtBundleCache {
@@ -57,11 +77,12 @@ impl RtBundleCache {
                 "INSERT OR REPLACE INTO rt_struct (
                     archive_key, sop_uid, study_uid, series_uid, sop_class_uid,
                     state, fetch_error, scan_gen, built_at, last_used_at, last_seen_at,
-                    ss_label, ss_date, ss_time, num_rois
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    ss_label, ss_date, ss_time, num_rois, ref_images
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             let s = stamps(now);
             for i in infos {
+                let ref_images = encode_image_refs(&i.referenced_images);
                 stmt.execute(params![
                     archive_key,
                     i.sop_uid,
@@ -76,6 +97,7 @@ impl RtBundleCache {
                     i.ss_date,
                     i.ss_time,
                     i.num_rois as i64,
+                    ref_images,
                 ])?;
             }
             Ok(())
@@ -100,8 +122,16 @@ impl RtBundleCache {
             for d in infos {
                 let (min, max) = match d.extent_mm {
                     Some((min, max)) => (
-                        [Some(min[0] as f64), Some(min[1] as f64), Some(min[2] as f64)],
-                        [Some(max[0] as f64), Some(max[1] as f64), Some(max[2] as f64)],
+                        [
+                            Some(min[0] as f64),
+                            Some(min[1] as f64),
+                            Some(min[2] as f64),
+                        ],
+                        [
+                            Some(max[0] as f64),
+                            Some(max[1] as f64),
+                            Some(max[2] as f64),
+                        ],
                     ),
                     None => ([None; 3], [None; 3]),
                 };
@@ -207,10 +237,48 @@ impl RtBundleCache {
                     soft_fail("mark_seen", e);
                 }
             }
+            // Previews have no staleness of their own — they live and die with
+            // the object they were rendered from — but their LRU has to move
+            // with it, or an actively used preview would be evicted first.
+            let sql = format!(
+                "UPDATE {PREVIEW_TABLE} SET last_used_at = ?1
+                 WHERE archive_key = ?2 AND sop_uid IN ({list})"
+            );
+            if let Err(e) = tx.execute(&sql, params.as_slice()) {
+                soft_fail("mark_seen previews", e);
+            }
         }
         if let Err(e) = tx.commit() {
             soft_fail("commit", e);
         }
+    }
+
+    /// Store rendered bundle previews.
+    ///
+    /// Written in the same sweep that rendered them, from objects that had
+    /// already crossed the wire — see `app::rt_bundle_worker::preview`.
+    pub fn put_previews(&self, archive_key: &str, previews: &[PreviewBlob]) {
+        self.write_batch("put_previews", previews, |tx, now| {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO rt_preview (
+                    archive_key, sop_uid, study_uid, png, w, h,
+                    preview_gen, built_at, last_used_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            )?;
+            for p in previews {
+                stmt.execute(params![
+                    archive_key,
+                    p.sop_uid,
+                    p.study_uid,
+                    p.png,
+                    p.w as i64,
+                    p.h as i64,
+                    RT_PREVIEW_GEN,
+                    now,
+                ])?;
+            }
+            Ok(())
+        });
     }
 
     /// Drop every row for these studies in this archive — the Rescan path, and
@@ -229,7 +297,10 @@ impl RtBundleCache {
             for uid in chunk {
                 params.push(uid);
             }
-            for table in TABLES {
+            // The previews go with them: a rescan re-renders from the objects
+            // it re-reads, and a preview outliving its metadata row would be
+            // shown for a bundle that no longer exists.
+            for table in TABLES.iter().copied().chain([PREVIEW_TABLE]) {
                 let sql =
                     format!("DELETE FROM {table} WHERE archive_key = ?1 AND study_uid IN ({list})");
                 if let Err(e) = conn.execute(&sql, params.as_slice()) {

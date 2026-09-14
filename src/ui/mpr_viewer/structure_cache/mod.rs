@@ -17,6 +17,7 @@ mod raw_contour;
 pub(super) use build::build_structure_slice_cache_with_progress;
 pub(in crate::ui::mpr_viewer) use build::resolve_contour_sampling;
 pub(super) use estimate::{
-    beam_plane_boundary_segments, estimate_structure_voxel_volume, structure_z_range_mm,
+    beam_plane_boundary_segments, beam_shadow_segments, estimate_structure_voxel_volume,
+    structure_z_range_mm,
 };
 pub(super) use overlay_draw::{OverlayHover, draw_structure_overlays};

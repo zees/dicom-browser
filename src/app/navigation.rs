@@ -160,7 +160,11 @@ impl DicomBrowserApp {
         tab.reference_backend = None;
         tab.delete_backend = None;
         tab.watch_backend = None;
+        tab.change_backend = None;
         tab.folder_changed = false;
+        tab.changed_patients.clear();
+        tab.changed_studies.clear();
+        tab.changed_series.clear();
         tab.instance_refs.clear();
         // Search marks are positional indices into the patient tree; they are
         // meaningless (and misleading) once the archive changes.
@@ -189,6 +193,7 @@ impl DicomBrowserApp {
         tab.reference_backend = built.reference;
         tab.delete_backend = built.delete;
         tab.watch_backend = built.watch;
+        tab.change_backend = built.changes;
         tab.instance_record = built.record;
         tab.backend = Some(built.backend);
         if record_recent && let Some(store) = self.recent_items.as_mut() {
@@ -450,6 +455,9 @@ impl DicomBrowserApp {
         tab.loading_patients = true;
         tab.patients_load_progress = None;
         tab.folder_changed = false;
+        tab.changed_patients.clear();
+        tab.changed_studies.clear();
+        tab.changed_series.clear();
         tab.browse_hint = BrowseHint::None;
         tab.query_generation += 1;
         let query_gen = tab.query_generation;

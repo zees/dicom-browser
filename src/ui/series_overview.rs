@@ -1,17 +1,21 @@
-//! The Series Overview panel: a reflowing grid of series cards, newest first.
+//! The Series Overview panel: a reflowing grid of series cards, newest first,
+//! or the same series as a detailed list.
 //!
 //! Each card shows a thumbnail (or a modality glyph for series that carry no
 //! pixel data), the modality and series number, the description, and the
 //! date/time and instance count.
 //!
-//! Two things here are load-bearing:
+//! Three things here are load-bearing:
 //!
 //! * **Rows are addressed by series UID, never by index.** The grid filters and
-//!   the model sorts, so a position in `state.rows` is not an identity. The
-//!   texture cache and the visible set both key on the UID.
+//!   sorts, so a position in `state.rows` is not an identity. The texture cache
+//!   and the visible set both key on the UID.
 //! * **The visible set is an output.** The app forwards it to the thumbnail
 //!   queue so the cards on screen are fetched first. The panel itself knows
 //!   nothing about workers.
+//! * **The chrome is shared with the RT Bundles panel.** The header row, the
+//!   control row and the card geometry all come from `ui::overview_common`, so
+//!   the two panels cannot drift apart.
 //!
 //! See `src/doc/plan-31-series-overview.md`.
 
@@ -24,19 +28,15 @@ use egui::{
 use crate::backend::Patient;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage, ThumbState,
+    OverviewViewMode, SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage,
+    ThumbState,
+};
+use crate::ui::overview_common::{
+    CARD_GAP, CARD_H, CARD_W, CardColors, LIST_BOX, TextCursor, allocate_list_row, card_box_rect,
+    card_colors, card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_panel_header,
+    show_view_controls,
 };
 use crate::ui::tree_view::{TreeAction, series_menu, wire_row_menu};
-
-/// Edge of the thumbnail box inside a card.
-const THUMB_BOX: f32 = 128.0;
-/// Card width — the thumbnail box plus a little breathing room each side.
-const CARD_W: f32 = THUMB_BOX + 16.0;
-/// Card height: thumbnail box plus four text lines.
-const CARD_H: f32 = THUMB_BOX + 74.0;
-const CARD_GAP: f32 = 8.0;
-/// Hit area of the ⋮ button in the card's lower-right corner.
-const CARD_MENU_SIZE: f32 = 16.0;
 
 /// What the panel asks the app to do once drawing is finished
 /// (deferred-mutation convention — nothing is mutated inside the closures).
@@ -71,6 +71,11 @@ pub struct SeriesOverviewPanel<'a> {
     pub has_delete_backend: bool,
     /// Whether a thumbnail pool is currently running.
     pub thumbs_running: bool,
+    /// Index of this overview's patient in `patients`, resolved by the caller
+    /// each frame (identity match, since the Patient Overview tab is not tied
+    /// to any one browser tab's tree). `None` when the patient cannot currently
+    /// be found there — card actions that need it degrade gracefully.
+    pub pi: Option<usize>,
 }
 
 /// The card renderers' side of the panel, split off from `state` so the two can
@@ -82,8 +87,9 @@ struct CardSink<'a> {
     patients: &'a [Patient],
     tree_actions: &'a mut Vec<TreeAction>,
     has_delete_backend: bool,
-    /// Patient index the overview is scoped to, for resolving cards.
-    pi: usize,
+    /// Patient index the overview is scoped to, for resolving cards. `None`
+    /// when it cannot currently be resolved — see `SeriesOverviewPanel::pi`.
+    pi: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -112,27 +118,24 @@ impl Default for ThumbTextureCache {
 }
 
 impl ThumbTextureCache {
-    fn get_or_upload(
+    /// Upload (or reuse) the texture for one image, keyed by `key` — a series
+    /// UID here, a SOP UID in the RT bundle panel.
+    pub fn get_or_upload(
         &mut self,
         ctx: &egui::Context,
-        series_uid: &str,
+        key: &str,
         img: &ThumbImage,
     ) -> TextureHandle {
         self.tick += 1;
         let tick = self.tick;
-        if let Some((tex, used)) = self.entries.get_mut(series_uid) {
+        if let Some((tex, used)) = self.entries.get_mut(key) {
             *used = tick;
             return tex.clone();
         }
         let color =
             egui::ColorImage::from_rgba_unmultiplied([img.w as usize, img.h as usize], &img.rgba);
-        let tex = ctx.load_texture(
-            format!("series_thumb_{series_uid}"),
-            color,
-            TextureOptions::LINEAR,
-        );
-        self.entries
-            .insert(series_uid.to_owned(), (tex.clone(), tick));
+        let tex = ctx.load_texture(format!("thumb_{key}"), color, TextureOptions::LINEAR);
+        self.entries.insert(key.to_owned(), (tex.clone(), tick));
         self.evict_if_needed();
         tex
     }
@@ -171,9 +174,10 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
         tree_actions,
         has_delete_backend,
         thumbs_running,
+        pi,
     } = panel;
     let thumbs_running = *thumbs_running;
-    let pi = state.as_deref().map(|s| s.pi).unwrap_or(0);
+    let pi = *pi;
     let mut sink = CardSink {
         textures,
         visible,
@@ -208,19 +212,7 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
         return;
     }
 
-    let needle = state.filter.to_lowercase();
-    // Display-only view of the model: filtering here never touches `state.rows`,
-    // so every side-map stays addressable by UID.
-    let shown: Vec<usize> = state
-        .rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            r.matches_filter(&needle)
-                && (!state.image_only || !matches!(r.thumb, ThumbState::NotApplicable))
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let shown = visible_rows(state);
 
     if shown.is_empty() {
         let msg = if state.phase == SeriesOverviewPhase::QueryingSeries {
@@ -245,9 +237,48 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
             if state.group_by_study {
                 show_grouped(ui, state, &shown, &mut sink);
             } else {
-                show_grid(ui, state, &shown, &mut sink);
+                show_entries(ui, state, &shown, &mut sink);
             }
         });
+}
+
+/// The rows to draw, in display order.
+///
+/// Display-only view of the model: neither the filter nor the sort touches
+/// `state.rows`, so every side-map stays addressable by UID. Ties break on
+/// study UID then series number then UID, so the same patient never shuffles
+/// between frames.
+fn visible_rows(state: &SeriesOverviewState) -> Vec<usize> {
+    let needle = state.view.needle();
+    let mut shown: Vec<usize> = state
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.matches_filter(&needle)
+                && (!state.image_only || !matches!(r.thumb, ThumbState::NotApplicable))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    shown.sort_by(|&a, &b| {
+        let (ra, rb) = (&state.rows[a], &state.rows[b]);
+        state
+            .view
+            .compare(
+                (ra.sort_name(), ra.sort_key()),
+                (rb.sort_name(), rb.sort_key()),
+            )
+            .then_with(|| ra.study_instance_uid.cmp(&rb.study_instance_uid))
+            .then_with(|| {
+                let (na, nb) = (
+                    ra.series_number.parse::<i64>().unwrap_or(i64::MAX),
+                    rb.series_number.parse::<i64>().unwrap_or(i64::MAX),
+                );
+                na.cmp(&nb)
+            })
+            .then_with(|| ra.series_instance_uid.cmp(&rb.series_instance_uid))
+    });
+    shown
 }
 
 fn show_header(
@@ -256,16 +287,17 @@ fn show_header(
     thumbs_running: bool,
     actions: &mut Vec<SeriesOverviewAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&state.scope_label).strong());
-        let (done, total) = state.progress();
+    let (done, total) = state.progress();
+    let querying = state.phase == SeriesOverviewPhase::QueryingSeries;
+    show_panel_header(ui, |ui| {
+        // Right-to-left layout: written in the order they appear from the
+        // right edge inwards.
+        if querying {
+            ui.spinner();
+        }
         if total > 0 {
             if done < total {
-                ui.label(
-                    RichText::new(format!("· {done} / {total} thumbnails")).color(Color32::GRAY),
-                );
                 if thumbs_running {
-                    ui.spinner();
                     if ui
                         .small_button("Stop")
                         .on_hover_text("Stop fetching thumbnails; what is already loaded is kept")
@@ -273,6 +305,7 @@ fn show_header(
                     {
                         actions.push(SeriesOverviewAction::Stop);
                     }
+                    ui.spinner();
                 } else if ui
                     .small_button("Resume")
                     .on_hover_text("Fetch the remaining thumbnails")
@@ -280,20 +313,15 @@ fn show_header(
                 {
                     actions.push(SeriesOverviewAction::Resume);
                 }
+                ui.label(
+                    RichText::new(format!("{done} / {total} thumbnails")).color(Color32::GRAY),
+                );
             } else {
-                ui.label(RichText::new(format!("· {total} thumbnails")).color(Color32::GRAY));
+                ui.label(RichText::new(format!("{total} thumbnails")).color(Color32::GRAY));
             }
         }
-        if state.phase == SeriesOverviewPhase::QueryingSeries {
-            ui.spinner();
-        }
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text("Filter…")
-                .desired_width(120.0),
-        );
+    show_view_controls(ui, &mut state.view, "series_overview", false, |ui| {
         ui.checkbox(&mut state.image_only, "Images only")
             .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
         ui.checkbox(&mut state.group_by_study, "Group by study");
@@ -306,8 +334,8 @@ fn show_grouped(
     shown: &[usize],
     sink: &mut CardSink<'_>,
 ) {
-    // `shown` is already newest-first, so studies appear newest-first too and
-    // each group keeps its internal order.
+    // `shown` is already in display order, so studies appear in that order too
+    // and each group keeps its internal order.
     let mut order: Vec<&str> = Vec::new();
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
     for &i in shown {
@@ -323,7 +351,7 @@ fn show_grouped(
         ui.add_space(4.0);
         ui.label(RichText::new(study_heading(first)).strong())
             .on_hover_text(study_uid);
-        show_grid(ui, state, members, sink);
+        show_entries(ui, state, members, sink);
         ui.add_space(6.0);
     }
 }
@@ -346,10 +374,26 @@ fn study_heading(row: &SeriesPreviewRow) -> String {
     }
 }
 
-fn show_grid(ui: &mut Ui, state: &SeriesOverviewState, shown: &[usize], sink: &mut CardSink<'_>) {
-    let avail = ui.available_width().max(CARD_W);
-    let cols = (((avail + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as usize).max(1);
+/// Draw `shown` in whichever layout the view options ask for.
+fn show_entries(
+    ui: &mut Ui,
+    state: &SeriesOverviewState,
+    shown: &[usize],
+    sink: &mut CardSink<'_>,
+) {
+    match state.view.view {
+        OverviewViewMode::Grid => show_grid(ui, state, shown, sink),
+        OverviewViewMode::List => {
+            for &i in shown {
+                show_list_row(ui, &state.rows[i], sink);
+                ui.add_space(2.0);
+            }
+        }
+    }
+}
 
+fn show_grid(ui: &mut Ui, state: &SeriesOverviewState, shown: &[usize], sink: &mut CardSink<'_>) {
+    let cols = grid_columns(ui);
     for chunk in shown.chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
@@ -367,7 +411,7 @@ fn show_grid(ui: &mut Ui, state: &SeriesOverviewState, shown: &[usize], sink: &m
 /// possible for a row painted from the cache before its study's live query has
 /// come back, since that query is what fills the tree.
 fn resolve(sink: &CardSink<'_>, row: &SeriesPreviewRow) -> Option<(usize, usize)> {
-    let patient = sink.patients.get(sink.pi)?;
+    let patient = sink.patients.get(sink.pi?)?;
     let si = patient
         .studies
         .iter()
@@ -379,56 +423,27 @@ fn resolve(sink: &CardSink<'_>, row: &SeriesPreviewRow) -> Option<(usize, usize)
     Some((si, ri))
 }
 
-fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
-
-    // Everything below is skipped for cards scrolled out of view: no texture
-    // upload, no text layout, and — importantly — no claim on the thumbnail
-    // queue's attention.
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    sink.visible.insert(row.series_instance_uid.clone());
-
-    // Colours are copied out rather than held as a borrow of `ui`: the text
-    // helper below needs `ui` mutably.
-    let hovered = resp.hovered();
-    let (bg, hover_stroke, extreme_bg, weak, strong, normal, warn) = {
-        let v = ui.visuals();
-        (
-            if hovered {
-                v.widgets.hovered.bg_fill
-            } else {
-                v.faint_bg_color
-            },
-            v.widgets.hovered.bg_stroke,
-            v.extreme_bg_color,
-            v.weak_text_color(),
-            v.strong_text_color(),
-            v.text_color(),
-            v.warn_fg_color,
-        )
-    };
-    ui.painter().rect_filled(rect, 4.0, bg);
-    if hovered {
-        ui.painter()
-            .rect_stroke(rect, 4.0, hover_stroke, egui::StrokeKind::Inside);
-    }
-
-    // ── Thumbnail box ───────────────────────────────────────────────────────
-    let box_rect = Rect::from_min_size(
-        rect.min + Vec2::new((CARD_W - THUMB_BOX) / 2.0, 6.0),
-        Vec2::splat(THUMB_BOX),
-    );
-    ui.painter().rect_filled(box_rect, 3.0, extreme_bg);
-
+/// Paint a row's thumbnail (or its stand-in) into `box_rect`.
+///
+/// `glyph` scales the placeholder text so the small list box and the big card
+/// box both look deliberate.
+fn paint_thumb(
+    ui: &Ui,
+    box_rect: Rect,
+    row: &SeriesPreviewRow,
+    sink: &mut CardSink<'_>,
+    c: &CardColors,
+    glyph: f32,
+) {
+    ui.painter().rect_filled(box_rect, 3.0, c.box_bg);
+    let edge = box_rect.width();
     match &row.thumb {
         ThumbState::Ready(img) => {
             let tex = sink
                 .textures
                 .get_or_upload(ui.ctx(), &row.series_instance_uid, img);
             // Fit the image inside the box, preserving its aspect.
-            let scale = (THUMB_BOX / img.w as f32).min(THUMB_BOX / img.h as f32);
+            let scale = (edge / img.w as f32).min(edge / img.h as f32);
             let size = Vec2::new(img.w as f32 * scale, img.h as f32 * scale);
             let img_rect = Rect::from_center_size(box_rect.center(), size);
             ui.painter().image(
@@ -449,8 +464,8 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
                 } else {
                     &row.modality
                 },
-                FontId::proportional(24.0),
-                weak,
+                FontId::proportional(glyph),
+                c.weak,
             );
         }
         ThumbState::Loading => {
@@ -458,8 +473,8 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
                 box_rect.center(),
                 Align2::CENTER_CENTER,
                 "…",
-                FontId::proportional(20.0),
-                weak,
+                FontId::proportional(glyph * 0.85),
+                c.weak,
             );
         }
         ThumbState::Pending => {
@@ -467,8 +482,8 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
                 box_rect.center(),
                 Align2::CENTER_CENTER,
                 "·",
-                FontId::proportional(20.0),
-                weak,
+                FontId::proportional(glyph * 0.85),
+                c.weak,
             );
         }
         ThumbState::Failed(_) => {
@@ -476,101 +491,153 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
                 box_rect.center(),
                 Align2::CENTER_CENTER,
                 "⚠",
-                FontId::proportional(20.0),
-                warn,
+                FontId::proportional(glyph * 0.85),
+                c.warn,
             );
         }
     }
+}
 
-    // ── Text lines ──────────────────────────────────────────────────────────
-    let mut y = box_rect.bottom() + 5.0;
-    let left = rect.left() + 8.0;
-    let text_w = CARD_W - 16.0;
-    let line = |ui: &mut Ui, y: &mut f32, text: String, font: FontId, color: Color32| {
-        let mut job = egui::text::LayoutJob::single_section(
-            text,
-            egui::text::TextFormat::simple(font, color),
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-        let galley = ui.painter().layout_job(job);
-        let h = galley.size().y;
-        ui.painter().galley(egui::pos2(left, *y), galley, color);
-        *y += h + 1.0;
-    };
-
-    let head = if row.series_number.trim().is_empty() {
+/// The head line of a card or row: modality and series number.
+fn head_line(row: &SeriesPreviewRow) -> String {
+    if row.series_number.trim().is_empty() {
         row.modality.clone()
     } else {
         format!("{} · #{}", row.modality, row.series_number.trim())
-    };
-    line(ui, &mut y, head, FontId::proportional(12.0), strong);
-    line(
+    }
+}
+
+fn description_line(row: &SeriesPreviewRow) -> String {
+    if row.series_description.trim().is_empty() {
+        "(no description)".to_owned()
+    } else {
+        row.series_description.trim().to_owned()
+    }
+}
+
+fn count_line(row: &SeriesPreviewRow) -> Option<String> {
+    row.instance_count
+        .map(|n| format!("{n} image{}", if n == 1 { "" } else { "s" }))
+}
+
+fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+
+    // Everything below is skipped for cards scrolled out of view: no texture
+    // upload, no text layout, and — importantly — no claim on the thumbnail
+    // queue's attention.
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    sink.visible.insert(row.series_instance_uid.clone());
+
+    let hovered = resp.hovered();
+    let c = card_colors(ui, hovered);
+    paint_card_bg(ui, rect, hovered, &c);
+
+    let box_rect = card_box_rect(rect);
+    paint_thumb(ui, box_rect, row, sink, &c, 24.0);
+
+    // ── Text lines ──────────────────────────────────────────────────────────
+    let mut text = TextCursor::new(rect.left() + 8.0, box_rect.bottom() + 5.0, CARD_W - 16.0);
+    text.line(ui, head_line(row), FontId::proportional(12.0), c.strong);
+    text.line(
         ui,
-        &mut y,
-        if row.series_description.trim().is_empty() {
-            "(no description)".to_owned()
-        } else {
-            row.series_description.trim().to_owned()
-        },
+        description_line(row),
         FontId::proportional(12.0),
-        normal,
+        c.normal,
     );
-    line(
+    text.line(
         ui,
-        &mut y,
         format_dicom_datetime(&row.series_date, &row.series_time),
         FontId::proportional(11.0),
-        weak,
+        c.weak,
     );
-    if let Some(n) = row.instance_count {
-        line(
-            ui,
-            &mut y,
-            format!("{n} image{}", if n == 1 { "" } else { "s" }),
-            FontId::proportional(11.0),
-            weak,
-        );
+    if let Some(count) = count_line(row) {
+        text.line(ui, count, FontId::proportional(11.0), c.weak);
     }
 
-    // ── ⋮ menu ──────────────────────────────────────────────────────────────
-    //
+    finish_row(ui, rect, resp, row, sink, &c);
+}
+
+/// One detailed list row: the same content as a card, laid out horizontally so
+/// a narrow panel still shows every field.
+fn show_list_row(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
+    let (rect, resp) = allocate_list_row(ui);
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    sink.visible.insert(row.series_instance_uid.clone());
+
+    let hovered = resp.hovered();
+    let c = card_colors(ui, hovered);
+    paint_card_bg(ui, rect, hovered, &c);
+
+    let box_rect = Rect::from_min_size(
+        rect.min + Vec2::splat(6.0),
+        Vec2::splat(LIST_BOX.min(rect.height() - 12.0)),
+    );
+    paint_thumb(ui, box_rect, row, sink, &c, 16.0);
+
+    // Text starts right of the box and stops short of the ⋮ corner.
+    let left = box_rect.right() + 8.0;
+    let width = (rect.right() - 8.0 - left).max(40.0);
+    let mut text = TextCursor::new(left, rect.top() + 6.0, width);
+    let head = match count_line(row) {
+        Some(count) => format!("{}  ·  {count}", head_line(row)),
+        None => head_line(row),
+    };
+    text.line(ui, head, FontId::proportional(12.0), c.strong);
+    text.line(
+        ui,
+        description_line(row),
+        FontId::proportional(12.0),
+        c.normal,
+    );
+    text.line(
+        ui,
+        format_dicom_datetime(&row.series_date, &row.series_time),
+        FontId::proportional(11.0),
+        c.weak,
+    );
+
+    finish_row(ui, rect, resp, row, sink, &c);
+}
+
+/// The ⋮ menu, the click handling and the hover card — identical for a grid
+/// card and a list row, so neither layout can grow its own behaviour.
+fn finish_row(
+    ui: &mut Ui,
+    rect: Rect,
+    resp: egui::Response,
+    row: &SeriesPreviewRow,
+    sink: &mut CardSink<'_>,
+    c: &CardColors,
+) {
     // Same body as the tree's series row menu, wired through the same helper,
     // so the two routes onto it cannot drift apart. Both need the series to be
     // in the tree — which the overview's own query fills in, see
     // `fill_tree_series`.
     let resolved = resolve(sink, row);
-    let menu_rect = Rect::from_min_size(
-        egui::pos2(
-            rect.right() - CARD_MENU_SIZE - 3.0,
-            rect.bottom() - CARD_MENU_SIZE - 3.0,
-        ),
-        Vec2::splat(CARD_MENU_SIZE),
-    );
+    let menu_rect = card_menu_rect(rect);
     let menu_resp = ui.interact(
         menu_rect,
         ui.id().with(("series_card_menu", &row.series_instance_uid)),
         Sense::click(),
     );
-    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu_resp));
-    if hovered || menu_resp.hovered() || menu_open {
-        let hot = menu_resp.hovered() || menu_open;
-        let color = if hot { strong } else { weak };
-        let hover_bg = menu_resp
-            .hovered()
-            .then(|| ui.visuals().widgets.hovered.weak_bg_fill);
-        crate::ui::tab_strip::paint_kebab(ui, menu_rect, color, hover_bg);
-    }
+    paint_card_menu(ui, menu_rect, resp.hovered(), &menu_resp, c);
     let menu_resp = menu_resp.on_hover_text("More actions (or right-click the card)");
 
     {
-        let (pi, patients, has_delete) = (sink.pi, sink.patients, sink.has_delete_backend);
+        // `resolved` is only `Some` when `sink.pi` resolved too — see `resolve`.
+        let (patients, has_delete) = (sink.patients, sink.has_delete_backend);
         let tree_actions = &mut *sink.tree_actions;
-        let body = |ui: &mut Ui| match resolved {
-            Some((si, ri)) => {
+        let body = |ui: &mut Ui| match (sink.pi, resolved) {
+            (Some(pi), Some((si, ri))) => {
                 let series = &patients[pi].studies[si].series[ri];
                 series_menu(ui, tree_actions, pi, si, ri, series, has_delete);
             }
-            None => {
+            _ => {
                 ui.add_enabled(false, egui::Button::new("Series not loaded yet"));
             }
         };
@@ -582,11 +649,11 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
         // The generic "open this series" action: an image stack becomes an MPR
         // volume, and every other modality is routed to its own viewer (or
         // refused) by the same dispatcher the tree uses.
-        match resolved {
-            Some((si, ri)) => sink
-                .tree_actions
-                .push(TreeAction::ViewSeries(sink.pi, si, ri)),
-            None => sink.actions.push(SeriesOverviewAction::Select {
+        match (sink.pi, resolved) {
+            (Some(pi), Some((si, ri))) => {
+                sink.tree_actions.push(TreeAction::ViewSeries(pi, si, ri))
+            }
+            _ => sink.actions.push(SeriesOverviewAction::Select {
                 study_uid: row.study_instance_uid.clone(),
                 series_uid: row.series_instance_uid.clone(),
             }),
@@ -630,6 +697,7 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{OverviewSort, SeriesOverviewState};
 
     fn row(study_description: &str, study_date: &str) -> SeriesPreviewRow {
         SeriesPreviewRow {
@@ -646,6 +714,22 @@ mod tests {
             thumb_sop_uid: String::new(),
             thumb: ThumbState::Pending,
         }
+    }
+
+    fn dated_row(uid: &str, desc: &str, date: &str) -> SeriesPreviewRow {
+        let mut r = row("", "");
+        r.series_instance_uid = uid.to_owned();
+        r.series_description = desc.to_owned();
+        r.series_date = date.to_owned();
+        r
+    }
+
+    fn state_with(rows: Vec<SeriesPreviewRow>) -> SeriesOverviewState {
+        let mut st =
+            SeriesOverviewState::new(1);
+        st.rows = rows;
+        st.image_only = false;
+        st
     }
 
     #[test]
@@ -669,5 +753,44 @@ mod tests {
         let heading = study_heading(&row("", ""));
         assert!(!heading.contains('('), "{heading}");
         assert!(heading.contains("Study"), "{heading}");
+    }
+
+    #[test]
+    fn the_default_view_is_still_newest_first() {
+        let st = state_with(vec![
+            dated_row("a", "old", "20200101"),
+            dated_row("b", "new", "20260312"),
+        ]);
+        assert_eq!(visible_rows(&st), vec![1, 0]);
+    }
+
+    #[test]
+    fn sorting_is_display_only_and_reversible() {
+        let mut st = state_with(vec![
+            dated_row("a", "Zebra", "20200101"),
+            dated_row("b", "Apple", "20260312"),
+        ]);
+        st.view.sort = OverviewSort::Name;
+        st.view.descending = false;
+        assert_eq!(visible_rows(&st), vec![1, 0], "A → Z");
+        st.view.descending = true;
+        assert_eq!(visible_rows(&st), vec![0, 1], "Z → A");
+        st.view.sort = OverviewSort::Date;
+        st.view.descending = false;
+        assert_eq!(visible_rows(&st), vec![0, 1], "oldest first");
+        // The model itself never moved.
+        assert_eq!(st.rows[0].series_instance_uid, "a");
+        assert_eq!(st.rows[1].series_instance_uid, "b");
+    }
+
+    #[test]
+    fn the_filter_narrows_the_display_without_touching_the_rows() {
+        let mut st = state_with(vec![
+            dated_row("a", "Thorax nativ", "20200101"),
+            dated_row("b", "Abdomen", "20260312"),
+        ]);
+        st.view.filter = "thorax".to_owned();
+        assert_eq!(visible_rows(&st), vec![0]);
+        assert_eq!(st.rows.len(), 2);
     }
 }

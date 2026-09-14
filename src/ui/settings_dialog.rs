@@ -6,8 +6,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
     AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors,
-    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition,
-    TextColors, VrColorRule,
+    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout,
+    TabBarPosition, TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -114,6 +114,8 @@ pub struct SettingsDialog {
     mr_bone_surface_changed: bool,
     disable_splash: bool,
     tab_bar_position: TabBarPosition,
+    /// Folder layout used by the tree's "Download…" action (plan-42).
+    download_store_layout: StoreLayout,
     cfind_charset: CFindCharacterSet,
     /// Last valid parsed value; `query_checkin_text` is the editable buffer.
     query_checkin_secs: u64,
@@ -178,6 +180,7 @@ impl Default for SettingsDialog {
             mr_bone_surface_changed: false,
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
+            download_store_layout: StoreLayout::default(),
             cfind_charset: CFindCharacterSet::default(),
             query_checkin_secs: 10,
             query_checkin_text: "10".to_owned(),
@@ -200,6 +203,7 @@ impl SettingsDialog {
     pub fn open_with_settings(&mut self, s: &AppSettings) {
         self.disable_splash = s.disable_splash;
         self.tab_bar_position = s.tab_bar_position;
+        self.download_store_layout = s.download_store_layout;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.orientation_marker = s.orientation_marker;
@@ -355,6 +359,41 @@ impl SettingsDialog {
                     && p != self.webhook_bind_port
                 {
                     self.webhook_bind_port = p;
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Downloads").strong());
+        Grid::new("settings_downloads_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Store layout:");
+                let before = self.download_store_layout;
+                ComboBox::from_id_salt("download_store_layout_combo")
+                    .selected_text(self.download_store_layout.label())
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for layout in StoreLayout::ALL {
+                            ui.selectable_value(
+                                &mut self.download_store_layout,
+                                layout,
+                                layout.label(),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Folder structure used by the tree's \"Download…\" action:\n\
+                         <patient>/<study>/<series>/<sop-uid>.dcm\n\n\
+                         Applies to downloads only. A file system *connection* has \
+                         its own store layout in the connection settings; this \
+                         setting is used even when the folder you download into is \
+                         also a saved connection.",
+                    );
+                if self.download_store_layout != before {
                     self.dirty = true;
                 }
                 ui.end_row();
@@ -548,7 +587,8 @@ impl SettingsDialog {
 
         // The RT scan cache (plan-37) is a separate store with its own file: it
         // holds RT discovery metadata rather than thumbnails, and has no size
-        // slider because its rows carry no blobs.
+        // slider: its metadata rows carry no blobs, and the card previews it
+        // renders alongside them are capped by count.
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let rt_cache = crate::rt_bundle_cache::RtBundleCache::open_default();
@@ -557,8 +597,9 @@ impl SettingsDialog {
             }
             let stats = self.rt_cache_stats.unwrap_or_default();
             ui.label(format!(
-                "RT scan cache: {} object(s), {:.1} MB",
+                "RT scan cache: {} object(s), {} preview(s), {:.1} MB",
                 stats.rows,
+                stats.previews,
                 stats.bytes as f64 / (1024.0 * 1024.0)
             ));
             if ui
@@ -566,7 +607,7 @@ impl SettingsDialog {
                 .on_hover_text(format!(
                     "{}
 
-The next \"View RT Data\" re-reads every RT object.",
+The next \"Patient Overview\" re-reads every RT object.",
                     rt_cache.path().display()
                 ))
                 .clicked()
@@ -1139,6 +1180,10 @@ The next \"View RT Data\" re-reads every RT object.",
 
     pub fn applied_disable_splash(&self) -> bool {
         self.disable_splash
+    }
+
+    pub fn applied_download_store_layout(&self) -> StoreLayout {
+        self.download_store_layout
     }
 
     pub fn applied_tab_bar_position(&self) -> TabBarPosition {

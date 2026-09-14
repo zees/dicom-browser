@@ -1,11 +1,13 @@
 //! Reads from the RT bundle cache.
 
+use std::sync::Arc;
+
 use rusqlite::Row;
 
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
-use super::schema::{COMMON_SELECT, TABLES, open_db, placeholders, soft_fail};
-use super::{CachedRtScope, FailedScan, RT_SCAN_GEN, RtBundleCache};
+use super::schema::{COMMON_SELECT, PREVIEW_TABLE, TABLES, open_db, placeholders, soft_fail};
+use super::{CachedRtScope, FailedScan, PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
 
 /// The identity fields shared by all three row types, plus the failure state.
 struct Common {
@@ -63,8 +65,35 @@ fn row_to_struct(row: &Row) -> rusqlite::Result<(Common, RtStructInfo)> {
         ss_date: row.get("ss_date")?,
         ss_time: row.get("ss_time")?,
         num_rois: row.get::<_, i64>("num_rois")?.max(0) as usize,
+        referenced_images: decode_image_refs(&row.get::<_, String>("ref_images")?),
     };
     Ok((c, info))
+}
+
+/// The `ref_images` column: a JSON array of `[study, series, sop, class]`.
+/// Empty or unreadable means "unknown", which only costs the viewer its head
+/// start on the images.
+pub(super) fn decode_image_refs(json: &str) -> Arc<[RtImageRef]> {
+    if json.is_empty() {
+        return Arc::default();
+    }
+    match serde_json::from_str::<Vec<[String; 4]>>(json) {
+        Ok(refs) => refs
+            .into_iter()
+            .map(
+                |[study_uid, series_uid, sop_uid, sop_class_uid]| RtImageRef {
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                },
+            )
+            .collect(),
+        Err(e) => {
+            soft_fail("decode ref_images", e);
+            Arc::default()
+        }
+    }
 }
 
 fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
@@ -95,7 +124,9 @@ fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
         dose_summation_type: row.get("dose_summation_type")?,
         referenced_plan_uid: opt(row.get("ref_plan_uid")?),
         referenced_rtstruct_uid: opt(row.get("ref_rtstruct_uid")?),
-        referenced_beam_number: row.get::<_, Option<i64>>("ref_beam_number")?.map(|n| n as i32),
+        referenced_beam_number: row
+            .get::<_, Option<i64>>("ref_beam_number")?
+            .map(|n| n as i32),
         frame_of_reference_uid: row.get("frame_of_reference_uid")?,
         extent_mm,
     };
@@ -103,12 +134,82 @@ fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
 }
 
 const PLAN_COLS: &str = "plan_label, plan_name, plan_date, plan_time, num_beams, ref_rtstruct_uid";
-const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois";
+const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois, ref_images";
 const DOSE_COLS: &str = "dose_comment, dose_type, dose_summation_type, ref_plan_uid, \
      ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid, \
      ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z";
 
 impl RtBundleCache {
+    /// The stored previews for these SOP Instance UIDs, keyed by UID.
+    ///
+    /// Previews of an older [`RT_PREVIEW_GEN`] are filtered out here rather than
+    /// deleted, exactly as [`scope_rows`](Self::scope_rows) filters stale
+    /// metadata: a read must never block on a write, and `prune` is what
+    /// removes them.
+    ///
+    /// Missing UIDs are simply absent from the result — a bundle whose preview
+    /// was never rendered, or was evicted, falls back to the card's status box.
+    pub fn previews(
+        &self,
+        archive_key: &str,
+        sop_uids: &[String],
+    ) -> std::collections::HashMap<String, PreviewBlob> {
+        let mut out = std::collections::HashMap::new();
+        if sop_uids.is_empty() {
+            return out;
+        }
+        let conn = match open_db(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                soft_fail("open", e);
+                return out;
+            }
+        };
+        // Chunked so a scope with many doses stays under SQLite's variable
+        // limit, matching `mark_seen`.
+        for chunk in sop_uids.chunks(400) {
+            let list = placeholders(chunk.len(), 2);
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&archive_key, &RT_PREVIEW_GEN];
+            for uid in chunk {
+                params.push(uid);
+            }
+            let sql = format!(
+                "SELECT sop_uid, study_uid, png, w, h FROM {PREVIEW_TABLE}
+                 WHERE archive_key = ?1 AND preview_gen = ?2 AND sop_uid IN ({list})"
+            );
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    soft_fail("prepare previews", e);
+                    continue;
+                }
+            };
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok(PreviewBlob {
+                    sop_uid: row.get("sop_uid")?,
+                    study_uid: row.get("study_uid")?,
+                    png: row.get("png")?,
+                    w: row.get::<_, i64>("w")?.max(0) as u32,
+                    h: row.get::<_, i64>("h")?.max(0) as u32,
+                })
+            });
+            match rows {
+                Ok(rows) => {
+                    for r in rows {
+                        match r {
+                            Ok(p) => {
+                                out.insert(p.sop_uid.clone(), p);
+                            }
+                            Err(e) => soft_fail("decode preview", e),
+                        }
+                    }
+                }
+                Err(e) => soft_fail("query previews", e),
+            }
+        }
+        out
+    }
+
     /// Every cached row for these studies in this archive.
     ///
     /// Rows from an older [`RT_SCAN_GEN`] are filtered out here rather than
@@ -154,15 +255,23 @@ impl RtBundleCache {
             };
             // One arm per table so each decodes into its own typed struct.
             let outcome = match *table {
-                "rt_plan" => stmt
-                    .query_map(params.as_slice(), row_to_plan)
-                    .map(|rows| collect(rows, &mut scope, |s, info| s.plans.insert(info.sop_uid.clone(), info))),
+                "rt_plan" => stmt.query_map(params.as_slice(), row_to_plan).map(|rows| {
+                    collect(rows, &mut scope, |s, info| {
+                        s.plans.insert(info.sop_uid.clone(), info)
+                    })
+                }),
                 "rt_struct" => stmt
                     .query_map(params.as_slice(), row_to_struct)
-                    .map(|rows| collect(rows, &mut scope, |s, info| s.structs.insert(info.sop_uid.clone(), info))),
-                _ => stmt
-                    .query_map(params.as_slice(), row_to_dose)
-                    .map(|rows| collect(rows, &mut scope, |s, info| s.doses.insert(info.sop_uid.clone(), info))),
+                    .map(|rows| {
+                        collect(rows, &mut scope, |s, info| {
+                            s.structs.insert(info.sop_uid.clone(), info)
+                        })
+                    }),
+                _ => stmt.query_map(params.as_slice(), row_to_dose).map(|rows| {
+                    collect(rows, &mut scope, |s, info| {
+                        s.doses.insert(info.sop_uid.clone(), info)
+                    })
+                }),
             };
             if let Err(e) = outcome {
                 soft_fail(&format!("query {table}"), e);

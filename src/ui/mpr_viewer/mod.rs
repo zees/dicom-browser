@@ -54,6 +54,13 @@ pub use types::{
 };
 pub use viewport_render::labels::anatomical_edge_labels;
 
+/// Default opacity of the 3D pane's isodose shells. Low enough that a nested
+/// set stays legible with the hot spot visible through it.
+pub const DEFAULT_ISODOSE_ALPHA: f32 = 0.35;
+/// Opacity bounds for those shells. The floor is above zero so the toggle,
+/// not the slider, is what turns them off.
+pub const ISODOSE_ALPHA_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.0;
+
 // ---------------------------------------------------------------------------
 // MprViewer
 // ---------------------------------------------------------------------------
@@ -101,6 +108,11 @@ pub struct MprViewer {
 
     // ── Volume ──────────────────────────────────────────────────────────────
     pub volume: Option<Arc<ImageVolume>>,
+    /// Fired when this tab's first volume lands (`on_mpr_volume_ready`), so a
+    /// dose that loaded alongside can convert its pixels without competing with
+    /// the image load. Dropping it — an error, the tab closing — releases the
+    /// dose as well.
+    pub first_image_signal: Option<std::sync::mpsc::Sender<()>>,
 
     // ── Shared display state ─────────────────────────────────────────────────
     /// 3-D cursor in voxel space — single source of truth for all viewports.
@@ -200,6 +212,9 @@ pub struct MprViewer {
     /// When `true`, the DVH tooltip sorts entries alphabetically by name.
     /// When `false` (default), sorts by volume fraction at cursor (largest first).
     dvh_sort_alphabetical: bool,
+    /// When `true`, the DVH plot labels its dose axis in absolute Gy.
+    /// When `false` (default), as a percentage of the maximum dose.
+    dvh_dose_axis_gy: bool,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -329,6 +344,16 @@ pub struct MprViewer {
     /// Whether setup beam overlays are drawn in the 3D pane.
     pub show_setup_beams: bool,
 
+    /// Whether translucent isodose shells are drawn in the 3D pane. One shell
+    /// per dose-wash colour stop, so the 3D levels and the 2D wash always
+    /// agree. The meshes are built only while this is on — see
+    /// `three_d::spawn_isodose_build`.
+    pub show_isodose_surfaces: bool,
+    /// Opacity of those shells in `[0.05, 1.0]`, edited from the checkbox's
+    /// hover tooltip. Applied per frame through the 3D camera uniform, so
+    /// dragging it never rebuilds or re-uploads a mesh.
+    pub isodose_alpha: f32,
+
     /// Index into `structures` of the contour currently under the cursor in
     /// any of the three MPR viewports. Drives cross-viewport highlight, the
     /// ROI tooltip, and the matching DVH curve highlight. Updated each frame
@@ -366,6 +391,7 @@ impl MprViewer {
             frame_order: Vec::new(),
             frame_sop_uids: Vec::new(),
             volume: None,
+            first_image_signal: None,
             cursor: Cursor3D::new(0.0, 0.0, 0.0),
             window_center: 0.0,
             window_width: 1.0,
@@ -398,6 +424,7 @@ impl MprViewer {
             dvh_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
+            dvh_dose_axis_gy: false,
             markers: Vec::new(),
             geometry_items: Vec::new(),
             active_geometry_tool: GeometryTool::None,
@@ -413,7 +440,7 @@ impl MprViewer {
             series_date: String::new(),
             series_time: String::new(),
             patient,
-            active_info_pane: InfoPaneKind::Bev,
+            active_info_pane: InfoPaneKind::MlcView,
             active_meta_pane: None,
             rt_plan: None,
             image_patient_position: None,
@@ -445,6 +472,8 @@ impl MprViewer {
             show_skin_surface: true,
             show_treatment_beams: true,
             show_setup_beams: false,
+            show_isodose_surfaces: false,
+            isodose_alpha: DEFAULT_ISODOSE_ALPHA,
             hovered_structure: None,
             hovered_vertex: None,
             maximized_quadrant: None,
@@ -742,13 +771,12 @@ impl MprViewer {
             if !avail.contains(hover_pos) {
                 return 0.0;
             }
-            // Custom-GPU info panes (BEV / MLC / 3D) handle their own
+            // Custom-GPU info panes (MLC / 3D) handle their own
             // Ctrl+scroll zoom; don't also drive the MPR zoom when the cursor
             // is over them. The check covers both normal and maximized layout
             // because `info_content_rect` already expands when maximized.
             if info_visible
-                && (self.active_info_pane == InfoPaneKind::Bev
-                    || self.active_info_pane == InfoPaneKind::MlcView
+                && (self.active_info_pane == InfoPaneKind::MlcView
                     || self.active_info_pane == InfoPaneKind::ThreeD)
                 && info_content_rect.contains(hover_pos)
             {

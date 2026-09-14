@@ -1,11 +1,11 @@
 //! The Series Overview worker: metadata sweep, then a thumbnail pool.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
 use log::{debug, info, warn};
 
-use crate::backend::{DicomBackend, Instance, QueryCancel, is_image_modality};
+use crate::backend::{DicomBackend, Instance, QueryCancel, Series, is_image_modality};
 use crate::model::{SeriesPreviewRow, ThumbImage, ThumbState, sort_newest_first};
 use crate::preview_cache::{CachedPreview, CachedThumb, PreviewCache};
 
@@ -28,7 +28,10 @@ pub(in crate::app) struct StudyScope {
 /// is the only place that knows about the browser tab.
 pub(in crate::app) struct SeriesOverviewRequest {
     pub backend: Arc<dyn DicomBackend>,
-    pub browser_id: u64,
+    /// Index of the `PatientOverview` viewer tab that asked, so a late reply
+    /// lands on the tab that started the run rather than on whichever is
+    /// active when it lands.
+    pub tab_idx: usize,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     /// Identifies this thumbnail pool, so a stopped pool's completion cannot be
@@ -51,7 +54,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             pool_id,
             archive_key,
@@ -83,7 +86,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
                 &tx,
                 &ctx,
                 TaskResult::SeriesOverviewRows {
-                    browser_id,
+                    tab_idx,
                     generation,
                     replace: true,
                     rows: cached_rows,
@@ -103,69 +106,20 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             if cancel.is_cancelled() {
                 return;
             }
-            let study_uid = &study.uid;
-            let series = match backend.query_series(study_uid) {
-                Ok(s) => s,
+            let one = match query_study(backend.as_ref(), study, &cached) {
+                Ok(o) => o,
                 Err(e) => {
-                    warn!("[series_overview] query_series failed for study {study_uid}: {e}");
+                    warn!(
+                        "[series_overview] query_series failed for study {}: {e}",
+                        study.uid
+                    );
                     failures += 1;
                     last_error = e.to_string();
                     continue;
                 }
             };
-
-            let mut rows: Vec<SeriesPreviewRow> = Vec::with_capacity(series.len());
-            for s in &series {
-                let live_count = s.number_of_series_related_instances;
-                let meta = SeriesMeta {
-                    series_number: s.series_number.clone(),
-                    series_description: s.series_description.clone(),
-                    series_date: s.series_date.clone(),
-                    series_time: s.series_time.clone(),
-                    study_date: study.date.clone(),
-                    study_description: study.description.clone(),
-                };
-                let mut row = SeriesPreviewRow {
-                    series_instance_uid: s.series_instance_uid.clone(),
-                    study_instance_uid: study_uid.clone(),
-                    study_description: meta.study_description.clone(),
-                    modality: s.modality.clone(),
-                    series_number: meta.series_number.clone(),
-                    series_description: meta.series_description.clone(),
-                    series_date: meta.series_date.clone(),
-                    series_time: meta.series_time.clone(),
-                    study_date: meta.study_date.clone(),
-                    instance_count: live_count,
-                    thumb_sop_uid: String::new(),
-                    thumb: ThumbState::Pending,
-                };
-
-                if !is_image_modality(&s.modality) {
-                    // No pixel data to show: a glyph, and never a retrieval.
-                    row.thumb = ThumbState::NotApplicable;
-                } else {
-                    match cached.get(&s.series_instance_uid) {
-                        // A cached thumbnail is only good while the series has
-                        // not grown — otherwise "the middle" has moved.
-                        Some(c) if c.matches_live_count(live_count) => {
-                            row.thumb_sop_uid = c.thumb_sop_uid.clone();
-                            row.thumb = thumb_state_from_cached(c);
-                        }
-                        _ => {
-                            queued.push(QueueItem {
-                                series_uid: s.series_instance_uid.clone(),
-                                study_uid: study_uid.clone(),
-                                modality: s.modality.clone(),
-                                reported_count: live_count,
-                                meta,
-                            });
-                        }
-                    }
-                }
-
-                live_uids.push(s.series_instance_uid.clone());
-                rows.push(row);
-            }
+            live_uids.extend(one.live_uids);
+            queued.extend(one.queued);
 
             if cancel.is_cancelled() {
                 return;
@@ -174,15 +128,15 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
                 &tx,
                 &ctx,
                 TaskResult::SeriesOverviewRows {
-                    browser_id,
+                    tab_idx,
                     generation,
                     replace: false,
-                    rows,
-                    study_uid: study_uid.clone(),
+                    rows: one.rows,
+                    study_uid: study.uid.clone(),
                     // Handing the tree the very series we just queried is what
                     // lets a card's menu and its double-click address the
                     // series by tree index without a second query.
-                    tree_series: series,
+                    tree_series: one.tree_series,
                 },
             );
         }
@@ -192,7 +146,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewQueryDone {
-                browser_id,
+                tab_idx,
                 generation,
                 live_uids: live_uids.clone(),
                 error: all_failed
@@ -215,7 +169,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
         queue.extend(queued);
         run_thumb_pool(ThumbPool {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             archive_key,
             patient_id,
@@ -231,9 +185,175 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewThumbsDone {
-                browser_id,
+                tab_idx,
                 generation,
                 pool_id,
+            },
+        );
+    });
+}
+
+/// One study's live series, turned into rows plus the thumbnail work they imply.
+struct StudyQueryResult {
+    rows: Vec<SeriesPreviewRow>,
+    /// The same series in the browser tree's own type.
+    tree_series: Vec<Series>,
+    live_uids: Vec<String>,
+    queued: Vec<QueueItem>,
+}
+
+/// Query one study and build its rows.
+///
+/// Shared by the full run and the per-study refresh (plan-43) so the two cannot
+/// drift on how a row is built, which cached thumbnail is trusted, or what gets
+/// queued for fetching.
+fn query_study(
+    backend: &dyn DicomBackend,
+    study: &StudyScope,
+    cached: &HashMap<String, CachedPreview>,
+) -> Result<StudyQueryResult, crate::backend::BackendError> {
+    let series = backend.query_series(&study.uid)?;
+
+    let mut out = StudyQueryResult {
+        rows: Vec::with_capacity(series.len()),
+        tree_series: Vec::new(),
+        live_uids: Vec::with_capacity(series.len()),
+        queued: Vec::new(),
+    };
+
+    for s in &series {
+        let live_count = s.number_of_series_related_instances;
+        let meta = SeriesMeta {
+            series_number: s.series_number.clone(),
+            series_description: s.series_description.clone(),
+            series_date: s.series_date.clone(),
+            series_time: s.series_time.clone(),
+            study_date: study.date.clone(),
+            study_description: study.description.clone(),
+        };
+        let mut row = SeriesPreviewRow {
+            series_instance_uid: s.series_instance_uid.clone(),
+            study_instance_uid: study.uid.clone(),
+            study_description: meta.study_description.clone(),
+            modality: s.modality.clone(),
+            series_number: meta.series_number.clone(),
+            series_description: meta.series_description.clone(),
+            series_date: meta.series_date.clone(),
+            series_time: meta.series_time.clone(),
+            study_date: meta.study_date.clone(),
+            instance_count: live_count,
+            thumb_sop_uid: String::new(),
+            thumb: ThumbState::Pending,
+        };
+
+        if !is_image_modality(&s.modality) {
+            // No pixel data to show: a glyph, and never a retrieval.
+            row.thumb = ThumbState::NotApplicable;
+        } else {
+            match cached.get(&s.series_instance_uid) {
+                // A cached thumbnail is only good while the series has not
+                // grown — otherwise "the middle" has moved. This is also what
+                // makes a refresh re-fetch exactly the series that gained
+                // instances and leave the rest alone.
+                Some(c) if c.matches_live_count(live_count) => {
+                    row.thumb_sop_uid = c.thumb_sop_uid.clone();
+                    row.thumb = thumb_state_from_cached(c);
+                }
+                _ => {
+                    out.queued.push(QueueItem {
+                        series_uid: s.series_instance_uid.clone(),
+                        study_uid: study.uid.clone(),
+                        modality: s.modality.clone(),
+                        reported_count: live_count,
+                        meta,
+                    });
+                }
+            }
+        }
+
+        out.live_uids.push(s.series_instance_uid.clone());
+        out.rows.push(row);
+    }
+
+    out.tree_series = series;
+    Ok(out)
+}
+
+/// Phase A for a subset of the scope: re-query these studies and merge.
+///
+/// The narrow counterpart to [`run_series_overview_worker`], for when the change
+/// feed named which studies moved (plan-43 §5). Three differences, each
+/// load-bearing:
+///
+/// - **No cache paint.** The rows are already on screen; repainting from the
+///   cache would push stale metadata over live metadata.
+/// - **No `SeriesOverviewQueryDone`.** Its `live_uids` is authoritative and
+///   drops rows the archive no longer reports — over a partial scope that would
+///   delete every row belonging to the studies not refreshed.
+/// - **No thumbnail pool.** Which rows are outstanding is tab state, and
+///   whether a pool is already running is too, so the decision belongs to the
+///   caller; this reports what it queued and stops.
+pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
+    std::thread::spawn(move || {
+        let SeriesOverviewRequest {
+            backend,
+            tab_idx,
+            generation,
+            archive_key,
+            patient_id,
+            studies,
+            cancel,
+            cache,
+            tx,
+            ctx,
+            ..
+        } = req;
+
+        let cached = cache.patient_rows(&archive_key, &patient_id);
+        let refreshed: Vec<String> = studies.iter().map(|s| s.uid.clone()).collect();
+
+        for study in &studies {
+            if cancel.is_cancelled() {
+                return;
+            }
+            match query_study(backend.as_ref(), study, &cached) {
+                Ok(one) => {
+                    debug!(
+                        "[series_overview] refresh: study {} → {} series",
+                        study.uid,
+                        one.rows.len()
+                    );
+                    send(
+                        &tx,
+                        &ctx,
+                        TaskResult::SeriesOverviewRows {
+                            tab_idx,
+                            generation,
+                            replace: false,
+                            rows: one.rows,
+                            study_uid: study.uid.clone(),
+                            tree_series: one.tree_series,
+                        },
+                    );
+                }
+                Err(e) => {
+                    // A failed refresh leaves the study's rows as they were,
+                    // which is the last thing known to be true about it.
+                    warn!(
+                        "[series_overview] refresh: query_series failed for study {}: {e}",
+                        study.uid
+                    );
+                }
+            }
+        }
+
+        send(
+            &tx,
+            &ctx,
+            TaskResult::SeriesOverviewRefreshDone {
+                tab_idx,
+                generation,
+                study_uids: refreshed,
             },
         );
     });
@@ -248,7 +368,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             pool_id,
             archive_key,
@@ -265,7 +385,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
         queue.extend(items);
         run_thumb_pool(ThumbPool {
             backend,
-            browser_id,
+            tab_idx,
             generation,
             archive_key,
             patient_id,
@@ -281,7 +401,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
             &tx,
             &ctx,
             TaskResult::SeriesOverviewThumbsDone {
-                browser_id,
+                tab_idx,
                 generation,
                 pool_id,
             },
@@ -291,7 +411,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
 
 struct ThumbPool {
     backend: Arc<dyn DicomBackend>,
-    browser_id: u64,
+    tab_idx: usize,
     generation: u64,
     archive_key: String,
     patient_id: String,
@@ -312,7 +432,7 @@ struct ThumbPool {
 fn run_thumb_pool(pool: ThumbPool) {
     let ThumbPool {
         backend,
-        browser_id,
+        tab_idx,
         generation,
         archive_key,
         patient_id,
@@ -347,7 +467,7 @@ fn run_thumb_pool(pool: ThumbPool) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewThumb {
-                            browser_id,
+                            tab_idx,
                             generation,
                             series_uid: item.series_uid.clone(),
                             thumb: ThumbState::Loading,
@@ -370,7 +490,7 @@ fn run_thumb_pool(pool: ThumbPool) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewThumb {
-                            browser_id,
+                            tab_idx,
                             generation,
                             series_uid: item.series_uid.clone(),
                             thumb: outcome.0,

@@ -5,6 +5,7 @@ pub mod image_volume;
 pub mod mlc_dynamics;
 pub mod mr_acquisition;
 pub mod overlay;
+pub mod overview_view;
 pub mod patient_position;
 pub mod radial_series;
 pub mod raw_frame;
@@ -28,12 +29,15 @@ pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,
 };
+pub use overview_view::{
+    OverviewSort, OverviewViewMode, OverviewViewOptions, sort_key as overview_sort_key,
+};
 pub use patient_position::PatientPosition;
 pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
 pub use rt_bundle::{
-    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtPlanInfo, RtStructInfo,
-    assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
+    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtImageRef, RtPlanInfo,
+    RtStructInfo, assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{

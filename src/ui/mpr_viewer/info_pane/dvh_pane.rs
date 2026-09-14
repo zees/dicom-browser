@@ -5,7 +5,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec
 use super::super::MprViewer;
 use super::super::dvh;
 use super::super::types::PaneDirtyFlags;
-use super::{TAB_STROKE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
+use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn render_dvh(
     viewer: &mut MprViewer,
@@ -27,8 +27,11 @@ pub(super) fn render_dvh(
         return;
     };
 
-    // Lazily compute DVH for visible structures that have a mesh ready.
-    viewer.ensure_dvh_cache(dose_idx);
+    // Lazily compute DVH for visible structures that have a mesh ready. One
+    // curve per frame, so a dozen ticked ROIs stream in instead of freezing.
+    if viewer.ensure_dvh_cache(dose_idx) {
+        ui.ctx().request_repaint();
+    }
 
     // Collect the (structure_idx, dvh) entries to draw, filtered by the DVH
     // selection set in the ROI table.
@@ -72,7 +75,7 @@ pub(super) fn render_dvh(
         .fold(0.0_f32, f32::max)
         .max(1e-6);
 
-    // Layout: caption row, plot area, legend below.
+    // Layout: caption row, then the plot fills the rest of the pane.
     ui.label(
         RichText::new(format!(
             "Cumulative DVH — 100 % dose = {:.2} Gy",
@@ -83,21 +86,75 @@ pub(super) fn render_dvh(
     );
 
     let avail = ui.available_size();
-    let plot_height = (avail.y - 90.0).max(160.0);
+    let plot_height = (avail.y - 8.0).max(160.0);
     let (rect, _resp) = ui.allocate_exact_size(Vec2::new(avail.x, plot_height), Sense::hover());
-    draw_dvh_plot(ui, rect, &entries, global_max_dose, viewer);
+    let toggle_dose_axis = draw_dvh_plot(ui, rect, &entries, global_max_dose, viewer);
 
-    ui.add_space(6.0);
-    draw_dvh_legend(ui, &entries, viewer);
+    // `entries` borrows the viewer, so the axis-unit switch is applied here,
+    // once the last reader is done with it.
+    drop(entries);
+    if toggle_dose_axis {
+        viewer.dvh_dose_axis_gy = !viewer.dvh_dose_axis_gy;
+    }
 }
 
+/// X-axis gridline positions as (fraction of the axis, optional tick label).
+///
+/// In percent mode the axis is a fixed 0-100 % scale with a label every 20 %.
+/// In Gy mode it still spans 0..`max_dose_gy` — the curves are unchanged — but
+/// the gridlines land on round dose values so the labels read as doses.
+fn x_axis_ticks(max_dose_gy: f32, gy: bool) -> Vec<(f32, Option<String>)> {
+    if !gy {
+        return (0..=10)
+            .map(|t| {
+                let label = (t % 2 == 0).then(|| format!("{}", t * 10));
+                (t as f32 / 10.0, label)
+            })
+            .collect();
+    }
+    let step = nice_step(max_dose_gy / 6.0);
+    let decimals = if step >= 1.0 {
+        0
+    } else if step >= 0.1 {
+        1
+    } else {
+        2
+    };
+    let mut out = Vec::new();
+    let mut dose = 0.0_f32;
+    // The step is bounded below by the max dose, so this terminates; the cap
+    // is belt and braces against a degenerate (denormal/NaN) dose grid.
+    while dose <= max_dose_gy + 1e-4 && out.len() < 64 {
+        out.push((dose / max_dose_gy, Some(format!("{dose:.decimals$}"))));
+        dose += step;
+    }
+    out
+}
+
+/// Round `raw` up to the next 1/2/2.5/5/10 × 10^n, the usual "nice" axis step.
+fn nice_step(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 1.0;
+    }
+    let mag = 10f32.powf(raw.log10().floor());
+    for m in [1.0, 2.0, 2.5, 5.0] {
+        if raw <= m * mag {
+            return m * mag;
+        }
+    }
+    10.0 * mag
+}
+
+/// Draws the DVH plot. Returns `true` when the x-axis title was clicked, i.e.
+/// the caller should flip the dose axis between % of max and absolute Gy (the
+/// plot only holds the viewer immutably).
 pub(super) fn draw_dvh_plot(
     ui: &Ui,
     rect: Rect,
     entries: &[(usize, &dvh::Dvh)],
     global_max_dose: f32,
     viewer: &MprViewer,
-) {
+) -> bool {
     let painter = ui.painter_at(rect);
 
     // Plot area: leave room for axis labels.
@@ -112,19 +169,20 @@ pub(super) fn draw_dvh_plot(
 
     painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 20, 20));
 
-    // Grid + ticks every 10 %.
+    // Grid: horizontal lines (constant volume) every 10 %, vertical lines
+    // (constant dose) wherever the x axis puts its ticks.
     let grid_stroke = Stroke::new(0.5, Color32::from_rgb(48, 48, 48));
     let axis_stroke = Stroke::new(1.0, Color32::from_rgb(140, 140, 140));
-    for t in 0..=10 {
-        let frac = t as f32 / 10.0;
-        // Vertical gridline (constant dose)
+    let x_ticks = x_axis_ticks(global_max_dose, viewer.dvh_dose_axis_gy);
+    for (frac, _) in &x_ticks {
         let x = plot.left() + frac * plot.width();
         painter.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
             grid_stroke,
         );
-        // Horizontal gridline (constant volume)
-        let y = plot.bottom() - frac * plot.height();
+    }
+    for t in 0..=10 {
+        let y = plot.bottom() - (t as f32 / 10.0) * plot.height();
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
             grid_stroke,
@@ -147,19 +205,20 @@ pub(super) fn draw_dvh_plot(
         axis_stroke,
     );
 
-    // Tick labels (0/20/40/60/80/100).
+    // Tick labels: dose along x, volume (0/20/40/60/80/100) along y.
     let tick_font = FontId::proportional(10.0);
-    for t in (0..=10).step_by(2) {
-        let frac = t as f32 / 10.0;
-        let x = plot.left() + frac * plot.width();
+    for (frac, label) in &x_ticks {
+        let Some(label) = label else { continue };
         painter.text(
-            Pos2::new(x, plot.bottom() + 2.0),
+            Pos2::new(plot.left() + frac * plot.width(), plot.bottom() + 2.0),
             Align2::CENTER_TOP,
-            format!("{}", t * 10),
+            label,
             tick_font.clone(),
             TEXT_MUTED,
         );
-        let y = plot.bottom() - frac * plot.height();
+    }
+    for t in (0..=10).step_by(2) {
+        let y = plot.bottom() - (t as f32 / 10.0) * plot.height();
         painter.text(
             Pos2::new(plot.left() - 4.0, y),
             Align2::RIGHT_CENTER,
@@ -169,14 +228,52 @@ pub(super) fn draw_dvh_plot(
         );
     }
 
-    // Axis titles.
-    painter.text(
-        Pos2::new(plot.center().x, rect.bottom() - 2.0),
-        Align2::CENTER_BOTTOM,
-        "Dose (% of max)",
-        FontId::proportional(10.0),
-        TEXT_SECONDARY,
+    // Axis titles. The x title is a click target that switches the dose axis
+    // between relative (% of max) and absolute (Gy) units.
+    let title_font = FontId::proportional(10.0);
+    let x_title = if viewer.dvh_dose_axis_gy {
+        "Dose (Gy)"
+    } else {
+        "Dose (% of max)"
+    };
+    let x_title_anchor = Pos2::new(plot.center().x, rect.bottom() - 2.0);
+    let x_title_size = painter
+        .layout_no_wrap(x_title.to_owned(), title_font.clone(), TEXT_SECONDARY)
+        .size();
+    let x_title_rect = Align2::CENTER_BOTTOM.anchor_size(x_title_anchor, x_title_size);
+    let x_title_resp = ui.interact(
+        x_title_rect.expand2(Vec2::new(6.0, 3.0)),
+        ui.id().with("dvh_x_axis_title"),
+        Sense::click(),
     );
+    let axis_clicked = x_title_resp.clicked();
+    let x_title_color = if x_title_resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    if x_title_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        painter.line_segment(
+            [
+                Pos2::new(x_title_rect.left(), x_title_rect.bottom()),
+                Pos2::new(x_title_rect.right(), x_title_rect.bottom()),
+            ],
+            Stroke::new(1.0, x_title_color),
+        );
+    }
+    painter.text(
+        x_title_anchor,
+        Align2::CENTER_BOTTOM,
+        x_title,
+        title_font,
+        x_title_color,
+    );
+    x_title_resp.on_hover_text(if viewer.dvh_dose_axis_gy {
+        "Click to show dose as % of the maximum"
+    } else {
+        "Click to show dose in Gy"
+    });
     painter.text(
         Pos2::new(rect.left() + 2.0, plot.center().y),
         Align2::LEFT_CENTER,
@@ -189,17 +286,22 @@ pub(super) fn draw_dvh_plot(
     // sits on top of its neighbours — mirrors the same highlight behaviour
     // the MPR viewports apply to contour outlines.
     let hovered = viewer.hovered_structure;
+    // One polyline rather than a segment per point: the adaptive DVH emits up
+    // to ~1025 points per curve, and per-segment shapes tessellate far worse.
     let draw_curve = |painter: &egui::Painter, si: usize, d: &dvh::Dvh, stroke: Stroke| {
-        let mut prev: Option<Pos2> = None;
-        for (dose_gy, frac) in &d.points {
-            let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
-            let x = plot.left() + dose_pct * plot.width();
-            let y = plot.bottom() - frac.clamp(0.0, 1.0) * plot.height();
-            let p = Pos2::new(x, y);
-            if let Some(pp) = prev {
-                painter.line_segment([pp, p], stroke);
-            }
-            prev = Some(p);
+        let pts: Vec<Pos2> = d
+            .points
+            .iter()
+            .map(|(dose_gy, frac)| {
+                let dose_pct = (*dose_gy / global_max_dose).clamp(0.0, 1.0);
+                Pos2::new(
+                    plot.left() + dose_pct * plot.width(),
+                    plot.bottom() - frac.clamp(0.0, 1.0) * plot.height(),
+                )
+            })
+            .collect();
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts, stroke));
         }
         let _ = si;
     };
@@ -269,6 +371,8 @@ pub(super) fn draw_dvh_plot(
             viewer,
         );
     }
+
+    axis_clicked
 }
 
 /// Linearly interpolate the cumulative-volume fraction at `dose_gy` from the
@@ -401,29 +505,44 @@ pub(super) fn draw_dvh_hover_tooltip(
     }
 }
 
-pub(super) fn draw_dvh_legend(ui: &mut Ui, entries: &[(usize, &dvh::Dvh)], viewer: &MprViewer) {
-    ui.horizontal_wrapped(|ui| {
-        for (si, d) in entries {
-            let s = &viewer.structures[*si];
-            let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 10.0), Sense::hover());
-            ui.painter().rect_filled(sw_rect, 1.0, s.color);
-            ui.painter().rect_stroke(
-                sw_rect,
-                1.0,
-                Stroke::new(0.5, TAB_STROKE),
-                egui::StrokeKind::Outside,
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{}  ({:.1} cm³, max {:.2} Gy)",
-                    s.name,
-                    d.total_volume_mm3 / 1000.0,
-                    d.max_dose_gy,
-                ))
-                .small()
-                .color(TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_axis_is_a_fixed_0_to_100_scale() {
+        let ticks = x_axis_ticks(74.3, false);
+        assert_eq!(ticks.len(), 11);
+        assert_eq!(ticks.first().unwrap().1.as_deref(), Some("0"));
+        assert_eq!(ticks.last().unwrap().1.as_deref(), Some("100"));
+        assert_eq!(ticks.iter().filter(|(_, l)| l.is_some()).count(), 6);
+    }
+
+    #[test]
+    fn gy_axis_ticks_are_round_doses_within_the_same_span() {
+        let max = 74.3_f32;
+        let ticks = x_axis_ticks(max, true);
+        assert_eq!(ticks.first().unwrap().1.as_deref(), Some("0"));
+        // Step of 20 Gy for a 74.3 Gy plan: 0, 20, 40, 60 (80 is off-scale).
+        let labels: Vec<&str> = ticks.iter().filter_map(|(_, l)| l.as_deref()).collect();
+        assert_eq!(labels, ["0", "20", "40", "60"]);
+        for (frac, _) in &ticks {
+            assert!((0.0..=1.0).contains(frac), "tick {frac} outside the axis");
         }
-    });
+    }
+
+    #[test]
+    fn gy_axis_gains_decimals_for_low_dose_grids() {
+        let ticks = x_axis_ticks(0.6, true);
+        let labels: Vec<&str> = ticks.iter().filter_map(|(_, l)| l.as_deref()).collect();
+        assert_eq!(labels, ["0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6"]);
+    }
+
+    #[test]
+    fn degenerate_max_dose_still_yields_a_bounded_tick_list() {
+        for max in [1e-6_f32, f32::MIN_POSITIVE] {
+            let ticks = x_axis_ticks(max, true);
+            assert!(!ticks.is_empty() && ticks.len() <= 64);
+        }
+    }
 }

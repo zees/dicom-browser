@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::{
     CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors, ImageInterpolation,
-    IsoSurfaceSmoothing, LogLevel, OrientationMarker, TabBarPosition,
+    IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout, TabBarPosition,
 };
 use super::settings_path;
 
@@ -126,6 +126,16 @@ pub struct AppSettings {
     /// least-recently-used rows at startup.
     #[serde(default = "default_series_preview_cache_mb")]
     pub series_preview_cache_mb: u64,
+    /// Folder layout used by the tree's "Download…" action (plan-42). Kept
+    /// separate from a filesystem *connection*'s `store_layout`: a download
+    /// target is picked ad hoc and is usually not a saved connection at all, so
+    /// this setting always wins for a download (plan-42 §3.3).
+    #[serde(default)]
+    pub download_store_layout: StoreLayout,
+    /// Folder the download picker opens in — the last one downloaded to. Not
+    /// exposed in the settings UI; purely the picker's starting point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<std::path::PathBuf>,
 }
 
 /// One entry in the File → Recent Workspaces list.
@@ -281,6 +291,8 @@ impl Default for AppSettings {
             series_preview_thumb_px: default_series_preview_thumb_px(),
             series_preview_parallel: default_series_preview_parallel(),
             series_preview_cache_mb: default_series_preview_cache_mb(),
+            download_store_layout: StoreLayout::default(),
+            download_dir: None,
         }
     }
 }
@@ -295,6 +307,27 @@ impl AppSettings {
             let _ = self.save();
         }
         self.client_id.clone()
+    }
+
+    /// Persist `dir` as the folder the download picker should open in next
+    /// time. Loads and re-saves the settings file so a download does not have
+    /// to hold an `AppSettings` of its own; every other field is left as it is
+    /// on disk.
+    pub fn remember_download_dir(dir: &std::path::Path) {
+        let mut s = Self::load_or_default();
+        if s.download_dir.as_deref() == Some(dir) {
+            return;
+        }
+        s.download_dir = Some(dir.to_path_buf());
+        if let Err(e) = s.save() {
+            log::warn!("could not remember download folder: {e}");
+        }
+    }
+
+    /// Where the download folder picker should start: the last folder
+    /// downloaded to, if it still exists.
+    pub fn download_start_dir(&self) -> Option<std::path::PathBuf> {
+        self.download_dir.as_ref().filter(|d| d.is_dir()).cloned()
     }
 
     pub fn load_or_default() -> Self {

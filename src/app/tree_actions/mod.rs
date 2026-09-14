@@ -1,13 +1,16 @@
 mod anonymize_actions;
 mod delete_actions;
+mod download_actions;
 mod fhir_actions;
 mod locator_actions;
+mod patient_overview_open;
 mod remote_open;
 mod rt_bundles;
 mod scope_open;
 mod series_overview;
 mod viewer_open;
 
+pub(in crate::app) use patient_overview_open::OVERVIEW_LABEL_STALE;
 pub(in crate::app) use viewer_open::patient_info_from_tag;
 mod zip_actions;
 
@@ -22,7 +25,7 @@ use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
-use super::dose_worker::load_dose_selection;
+use super::dose_worker::{FirstImageGate, load_dose_selection};
 use super::series_worker::decode_series_frames;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
@@ -545,6 +548,8 @@ impl DicomBrowserApp {
                             vec![(0, dose)],
                             std::collections::HashMap::new(),
                             /* as_primary */ true,
+                            // The dose is the image; nothing to wait for.
+                            FirstImageGate::open(),
                             tab_idx,
                             tx,
                             ctx,
@@ -622,7 +627,7 @@ impl DicomBrowserApp {
                         rtstruct_sop_class_uid,
                     ) else {
                         self.status =
-                            "RT Plan BEV requires a linked RT Structure Set with image data."
+                            "RT Plan view requires a linked RT Structure Set with image data."
                                 .to_owned();
                         continue;
                     };
@@ -684,9 +689,8 @@ impl DicomBrowserApp {
                     // dose selection UI and the initial load. When the bundle
                     // is not found (should not happen — the action originates
                     // from the bundle panel), fall back to the anchor dose.
-                    let bundle_doses: Vec<RtDoseInfo> = self.browser_tabs[self.active_browser]
-                        .rt_bundle_state
-                        .as_ref()
+                    let bundle_doses: Vec<RtDoseInfo> = self
+                        .rt_bundle_state_for_patient(pi)
                         .and_then(|st| {
                             st.bundles
                                 .iter()
@@ -803,12 +807,26 @@ impl DicomBrowserApp {
                                 .unwrap(),
                         );
                         let selection = initial_selection;
+                        // With a structure set its CT loads alongside: hold the
+                        // dose's pixel conversion until the first image is up.
+                        let gate = match self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                        {
+                            Some(TabContent::Mpr { viewer, .. })
+                                if has_rtstruct && viewer.volume.is_none() =>
+                            {
+                                let (gate, signal) = FirstImageGate::closed();
+                                viewer.first_image_signal = Some(signal);
+                                gate
+                            }
+                            _ => FirstImageGate::open(),
+                        };
                         std::thread::spawn(move || {
                             load_dose_selection(
                                 backend,
                                 selection,
                                 std::collections::HashMap::new(),
                                 as_primary,
+                                gate,
                                 tab_idx,
                                 tx,
                                 ctx,
@@ -1012,15 +1030,8 @@ impl DicomBrowserApp {
                         ctx.request_repaint();
                     });
                 }
-                TreeAction::ViewSeriesOverview { pi, si } => {
-                    self.start_series_overview(pi, si, ui.ctx());
-                }
-                TreeAction::ViewRtData {
-                    pi,
-                    si,
-                    ignore_cache,
-                } => {
-                    self.start_rt_bundles(pi, si, ignore_cache, ui.ctx());
+                TreeAction::ViewPatientOverview { pi } => {
+                    self.start_patient_overview(pi, ui.ctx());
                 }
                 TreeAction::NavigateToSop {
                     sop_uid,
@@ -1155,6 +1166,9 @@ impl DicomBrowserApp {
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
+                }
+                TreeAction::Download { pi, si, ri, ii } => {
+                    self.handle_download(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::Anonymize { pi, si, ri, ii } => {
                     self.handle_anonymize(pi, si, ri, ii, ui);

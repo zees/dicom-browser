@@ -5,6 +5,8 @@ struct Camera {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     light_dir: vec4<f32>,
+    // .x = global isodose alpha (see Material.params.w); .yzw reserved.
+    extra: vec4<f32>,
 };
 
 struct Material {
@@ -44,7 +46,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let diffuse_k = material.params.y;
     let lit = ambient + diffuse_k * ndotl;
     let color = material.base_color.rgb * lit;
-    return vec4<f32>(color, material.base_color.a);
+    // params.w flags an isodose shell: its transparency is driven live from the
+    // camera uniform, so the slider never triggers a mesh re-upload.
+    var a = material.base_color.a;
+    if (material.params.w > 0.5) {
+        a = a * camera.extra.x;
+    }
+    return vec4<f32>(color, a);
 }
 "#;
 

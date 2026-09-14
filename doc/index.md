@@ -40,7 +40,7 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 - **Query & retrieve** from DIMSE, DICOMweb, FHIR, and the local filesystem, and **Trans-Move / Send** objects between any of them (direct transfer, C-MOVE, or STOW-RS server push).
 - **Inspect attributes** with search, embedded-XML decoding, a DICOM attribute registry lookup, and SOP-class standard lookup.
 - **Compare** two instances side by side in the Diff Viewer.
-- **Visualise** image series in the MPR viewer with RT structure, dose, DVH, registration, 3D, BEV/MLC overlays, and distance/angle measurement tools.
+- **Visualise** image series in the MPR viewer with RT structure, dose, DVH, registration, 3D, MLC overlays, and distance/angle measurement tools.
 - **View RT specifics** — Structure Sets, Dose References, and MLC leaf positions — and read Structured Reports (exportable as Markdown).
 - **Package & share** — create ZIP archives from any tree level, drop a ZIP onto the window to browse it, extract selected attributes to CSV, and generate `dicom://` / `file://` locators.
 - **Subscribe** to Patient / ImagingStudy resources on a FHIR server and retrieve updates.

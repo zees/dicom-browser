@@ -62,6 +62,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_isodose_alpha() -> f32 {
+    crate::ui::mpr_viewer::DEFAULT_ISODOSE_ALPHA
+}
+
 impl Workspace {
     /// Build a header with the current timestamp and app version. Callers fill
     /// in `connections`/`tabs`.
@@ -219,7 +223,7 @@ pub struct MprState {
     #[serde(default)]
     pub maximized_quadrant: Option<String>,
     /// Active info-pane tab: `"roi" | "dose" | "markers" | "registration" |
-    /// "bev" | "dvh" | "mlc" | "three_d"`.
+    /// "dvh" | "mlc" | "three_d"`.
     #[serde(default)]
     pub active_info_pane: Option<String>,
 
@@ -249,7 +253,15 @@ pub struct MprState {
     #[serde(default)]
     pub show_setup_beams: bool,
     #[serde(default)]
+    pub show_isodose_surfaces: bool,
+    /// Needs its own default: a plain `#[serde(default)]` would restore 0.0
+    /// (fully invisible shells) for workspaces written before this existed.
+    #[serde(default = "default_isodose_alpha")]
+    pub isodose_alpha: f32,
+    #[serde(default)]
     pub dvh_sort_alphabetical: bool,
+    #[serde(default)]
+    pub dvh_dose_axis_gy: bool,
 
     /// Label of the selected alternate base image set, if not the native one.
     #[serde(default)]
@@ -280,7 +292,7 @@ pub struct MprState {
     pub geometry: Vec<GeometryDto>,
 }
 
-/// Beam's-eye-view camera/parameters.
+/// Beam selection and MLC-view parameters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BevCamera {
     #[serde(default)]
@@ -288,15 +300,19 @@ pub struct BevCamera {
     #[serde(default)]
     pub active_control_point: usize,
     #[serde(default)]
-    pub extent_mm: f32,
-    #[serde(default)]
-    pub zoom: f32,
-    #[serde(default)]
     pub window_center: f64,
     #[serde(default)]
     pub window_width: f64,
     #[serde(default)]
     pub mlc_view_zoom: f32,
+    /// MLC view: every leaf drawn at full length rather than only the moving
+    /// ones. Additive, so a workspace written before it restores the default.
+    #[serde(default)]
+    pub mlc_full_leaves: bool,
+    /// MLC view: ROI shadows on the isocenter plane instead of the
+    /// reconstructed image behind the aperture.
+    #[serde(default)]
+    pub mlc_roi_projection: bool,
 }
 
 /// 3D-view orbit camera.

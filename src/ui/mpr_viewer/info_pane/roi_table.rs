@@ -34,6 +34,50 @@ fn group_by_source(structures: &[Structure3D]) -> Vec<SourceGroup> {
     groups
 }
 
+/// Display rank of an ROI: PTVs first, then GTVs, then everything else.
+/// `RTROIInterpretedType` is the DICOM answer; the name's first word catches
+/// the structure sets that leave it empty, which is most of them — but a set
+/// that *did* fill the type in is believed over its own naming.
+fn type_rank(name: &str, interpreted_type: &str) -> u8 {
+    const RANKED: [&str; 2] = ["PTV", "GTV"];
+    const REST: u8 = RANKED.len() as u8;
+    let ty = interpreted_type.trim();
+    if let Some(r) = RANKED.iter().position(|k| ty.eq_ignore_ascii_case(k)) {
+        return r as u8;
+    }
+    if !ty.is_empty() {
+        return REST;
+    }
+    let first = name
+        .split(|c: char| !c.is_alphabetic())
+        .find(|t| !t.is_empty())
+        .unwrap_or_default();
+    RANKED
+        .iter()
+        .position(|k| first.eq_ignore_ascii_case(k))
+        .map_or(REST, |r| r as u8)
+}
+
+/// A name folded for case-insensitive ordering. Full Unicode uppercasing, not
+/// `to_ascii_uppercase`, so accented ROI names sort with their plain spelling.
+fn sort_key(name: &str) -> String {
+    name.chars().flat_map(char::to_uppercase).collect()
+}
+
+/// Order a set of *stored* structure indices for display: PTVs, then GTVs,
+/// then the rest, each alphabetically. Purely a display order — the values
+/// stay the stored indices, so every index-parallel side-array is still
+/// addressed correctly.
+fn sort_for_display(indices: &mut [usize], snapshots: &[RowSnapshot]) {
+    indices.sort_by(|&a, &b| {
+        let (sa, sb) = (&snapshots[a], &snapshots[b]);
+        sa.rank
+            .cmp(&sb.rank)
+            .then_with(|| sa.sort_key.cmp(&sb.sort_key))
+            .then(a.cmp(&b))
+    });
+}
+
 fn group_header_text(group: &SourceGroup) -> &str {
     if group.modality.is_empty() {
         "(unknown source)"
@@ -87,6 +131,10 @@ struct RowSnapshot {
     dvh_sel: bool,
     deferred: bool,
     volume_mm3: Option<f32>,
+    /// Display-order rank (see [`type_rank`]) and case-folded name, computed
+    /// once here rather than inside the sort comparator.
+    rank: u8,
+    sort_key: String,
 }
 
 fn snapshot_rows(viewer: &MprViewer) -> Vec<RowSnapshot> {
@@ -110,6 +158,8 @@ fn snapshot_rows(viewer: &MprViewer) -> Vec<RowSnapshot> {
                 .copied()
                 .unwrap_or(false),
             volume_mm3: viewer.structure_volume_mm3.get(i).and_then(|v| *v),
+            rank: type_rank(&roi.name, &roi.interpreted_type),
+            sort_key: sort_key(&roi.name),
         })
         .collect()
 }
@@ -312,7 +362,10 @@ pub(super) fn render_roi_table_compact(
     }
 
     let snapshots = snapshot_rows(viewer);
-    let groups = group_by_source(&viewer.structures);
+    let mut groups = group_by_source(&viewer.structures);
+    for group in &mut groups {
+        sort_for_display(&mut group.indices, &snapshots);
+    }
 
     let n = snapshots.len();
     let mut vis_changes: Vec<Option<bool>> = vec![None; n];
@@ -321,8 +374,17 @@ pub(super) fn render_roi_table_compact(
 
     if groups.len() <= 1 {
         // Single source: flat list, unchanged from the ungrouped behaviour.
-        for (i, snap) in snapshots.iter().enumerate() {
-            compact_roi_row(ui, i, snap, &mut vis_changes, &mut dvh_changes, &mut jump);
+        let mut indices: Vec<usize> = (0..n).collect();
+        sort_for_display(&mut indices, &snapshots);
+        for i in indices {
+            compact_roi_row(
+                ui,
+                i,
+                &snapshots[i],
+                &mut vis_changes,
+                &mut dvh_changes,
+                &mut jump,
+            );
         }
     } else {
         // Multiple sources: one collapsed top-level entry per source, headed by
@@ -453,7 +515,10 @@ pub(super) fn render_roi_table(
     }
 
     let snapshots = snapshot_rows(viewer);
-    let groups = group_by_source(&viewer.structures);
+    let mut groups = group_by_source(&viewer.structures);
+    for group in &mut groups {
+        sort_for_display(&mut group.indices, &snapshots);
+    }
 
     let n = snapshots.len();
     let mut vis_changes: Vec<Option<bool>> = vec![None; n];
@@ -462,7 +527,8 @@ pub(super) fn render_roi_table(
 
     if groups.len() <= 1 {
         // Single source: flat table, unchanged from the ungrouped behaviour.
-        let indices: Vec<usize> = (0..n).collect();
+        let mut indices: Vec<usize> = (0..n).collect();
+        sort_for_display(&mut indices, &snapshots);
         grid_roi_rows(
             ui,
             "roi_rows",
@@ -519,5 +585,61 @@ pub(super) fn render_roi_table(
                 );
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(name: &str, interpreted_type: &str) -> RowSnapshot {
+        RowSnapshot {
+            color: egui::Color32::WHITE,
+            name: name.to_owned(),
+            interpreted_type: interpreted_type.to_owned(),
+            visible: true,
+            dvh_sel: false,
+            deferred: false,
+            volume_mm3: None,
+            rank: type_rank(name, interpreted_type),
+            sort_key: sort_key(name),
+        }
+    }
+
+    #[test]
+    fn interpreted_type_beats_the_name() {
+        assert_eq!(type_rank("Boost", "PTV"), 0);
+        assert_eq!(type_rank("Boost", "gtv"), 1);
+        assert_eq!(type_rank("Parotid_L", "ORGAN"), 2);
+        // A filled-in type wins over a misleading name.
+        assert_eq!(type_rank("PTV_ring", "ORGAN"), 2);
+    }
+
+    #[test]
+    fn empty_type_falls_back_to_the_first_name_word() {
+        assert_eq!(type_rank("PTV_60", ""), 0);
+        assert_eq!(type_rank("gtv 2", "  "), 1);
+        assert_eq!(type_rank("Bladder", ""), 2);
+        // Only the *first* word counts — this is a margin around a PTV.
+        assert_eq!(type_rank("Ring_PTV", ""), 2);
+    }
+
+    #[test]
+    fn display_order_is_ptv_then_gtv_then_rest_alphabetical() {
+        let snapshots = [
+            snap("bladder", ""),
+            snap("PTV_60", ""),
+            snap("GTV_node", ""),
+            snap("Aorta", "ORGAN"),
+            snap("PTV_54", ""),
+            snap("Boost", "GTV"),
+        ];
+        let mut indices: Vec<usize> = (0..snapshots.len()).collect();
+        sort_for_display(&mut indices, &snapshots);
+        let names: Vec<&str> = indices.iter().map(|&i| snapshots[i].name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["PTV_54", "PTV_60", "Boost", "GTV_node", "Aorta", "bladder"]
+        );
     }
 }

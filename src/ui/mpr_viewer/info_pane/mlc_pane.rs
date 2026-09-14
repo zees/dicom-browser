@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
@@ -7,8 +8,8 @@ use super::super::body_region;
 use super::super::linac_room;
 use super::super::orientation_figure::FigureBody;
 use super::super::structure_cache;
-use super::super::types::PaneDirtyFlags;
-use super::{TAB_STROKE, TEXT_SECONDARY};
+use super::super::types::{MlcBackground, PaneDirtyFlags, RoiShadowCache, RoiShadowMsg, ShadowKey};
+use super::{TAB_STROKE, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
     let Some(rt_plan) = viewer.rt_plan.as_ref() else {
@@ -54,6 +55,274 @@ pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
                 }
             }
         });
+
+    ui.add_space(4.0);
+    ui.checkbox(&mut viewer.bev_state.mlc_full_leaves, "Full leaves")
+        .on_hover_text(
+            "Draw every leaf at its full length, as the MLC viewer does.\n\
+             Off: only the leaves that move during the beam are drawn, faded \
+             back from their tips so they do not cover the anatomy.",
+        );
+
+    // Control-point scrubber. The pane itself steps on plain scroll, which is
+    // one control point per notch and says nothing about where in the beam that
+    // is; the slider is the whole beam at once, with the current point read out
+    // above it in the plan's own 1-based numbering.
+    let cp_count = viewer
+        .active_beam()
+        .map_or(0, |beam| beam.control_points.len());
+    if cp_count > 1 {
+        let mut cp = viewer.bev_state.active_control_point.min(cp_count - 1);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("CP {} / {}", cp + 1, cp_count))
+                .small()
+                .color(TEXT_SECONDARY),
+        );
+        // The rail spans the sidebar — the number is on the line above rather
+        // than in a drag box, which at this width would leave no rail worth
+        // dragging — but stops a hair inside it: a widget wider than the region
+        // inflates `available_width()` for everything laid out below it.
+        ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(40.0);
+        if ui
+            .add(
+                egui::Slider::new(&mut cp, 0..=cp_count - 1)
+                    .show_value(false)
+                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 }),
+            )
+            .on_hover_text("Scrub through the beam's control points.")
+            .changed()
+        {
+            viewer.set_bev_control_point(cp);
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for (mode, label, tip) in [
+            (
+                MlcBackground::Image,
+                "Image",
+                "The reconstructed slice in the beam's isocenter plane, with the ROIs cut by that same plane.",
+            ),
+            (
+                MlcBackground::RoiProjection,
+                "ROIs",
+                "No image: every visible ROI drawn as the shadow it casts on the isocenter plane — its whole extent as the beam sees it, not a cross-section.",
+            ),
+        ] {
+            let active = viewer.bev_state.mlc_background == mode;
+            if ui
+                .selectable_label(active, RichText::new(label).small().color(TEXT_PRIMARY))
+                .on_hover_text(tip)
+                .clicked()
+                && !active
+            {
+                viewer.bev_state.mlc_background = mode;
+            }
+        }
+    });
+}
+
+/// Beam-geometry-keyed ROI shadows for [`MlcBackground::RoiProjection`].
+/// Returns `true` once every visible ROI's outline is the current geometry's.
+///
+/// Projecting a reconstructed mesh costs a few milliseconds for an ordinary ROI
+/// and around twenty for a body-sized one, so it happens on a worker, never on
+/// the UI thread, and the outlines already on screen stay there until their
+/// replacements land. A control point that changes the geometry therefore lags
+/// by however long the projection takes, and never blinks.
+/// Move every outline the worker has finished into the cache it was projected
+/// for, and let go of the channel once that worker is done.
+fn take_delivery(cache: &mut RoiShadowCache) {
+    let Some(rx) = cache.pending.as_ref() else {
+        return;
+    };
+    loop {
+        match rx.try_recv() {
+            // Structure index is identity: the outline is stored at the index it
+            // was projected for, never pushed in arrival order.
+            Ok(msg) => {
+                if let Some(slot) = cache.per_structure.get_mut(msg.index) {
+                    *slot = Some(msg.segments);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            // Disconnected: that worker is done, whether or not it covered every
+            // structure the current frame wants.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                cache.pending = None;
+                return;
+            }
+        }
+    }
+}
+
+fn ensure_roi_shadows(
+    viewer: &mut MprViewer,
+    ctx: &egui::Context,
+    iso: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    beam_dir: [f32; 3],
+    sad_mm: Option<f32>,
+) -> bool {
+    let (mask_dims, mask_spacing) = viewer
+        .structure_masks
+        .as_ref()
+        .map_or(((0, 0, 0), (0.0, 0.0, 0.0)), |m| (m.dims, m.spacing));
+    let key = ShadowKey {
+        mask_generation: viewer.structure_build_generation,
+        mask_dims,
+        mask_spacing: [
+            mask_spacing.0.to_bits(),
+            mask_spacing.1.to_bits(),
+            mask_spacing.2.to_bits(),
+        ],
+        structure_count: viewer.structures.len(),
+        iso: iso.map(f32::to_bits),
+        right: right.map(f32::to_bits),
+        up: up.map(f32::to_bits),
+        beam_dir: beam_dir.map(f32::to_bits),
+        sad: sad_mm.map_or(0, f32::to_bits),
+    };
+
+    // Structures whose mesh has not been reconstructed yet are simply not part
+    // of this job; the mask generation is in the key, so they are picked up by
+    // the job the next build triggers.
+    let jobs: Vec<(
+        usize,
+        Arc<crate::ui::mpr_viewer::structure_mesh::StructureMesh>,
+    )> = viewer
+        .structures
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.visible)
+        .filter_map(|(si, _)| {
+            viewer
+                .structure_masks
+                .as_ref()
+                .and_then(|m| m.per_structure.get(si))
+                .and_then(|o| o.as_ref())
+                .map(|mesh| (si, Arc::clone(mesh)))
+        })
+        .collect();
+
+    let count = viewer.structures.len();
+    // Delivery first, before the key is even looked at. An outline that arrived
+    // since the last frame belongs to the geometry the cache is holding, and if
+    // that geometry has just been superseded it becomes the stand-in the new one
+    // is drawn against — dropping the channel unread instead would freeze the
+    // stand-ins at whatever the last settled geometry was, which is exactly what
+    // "the leaves move and the ROIs sit still" looked like.
+    if let Some(cache) = viewer.bev_state.mlc_roi_shadows.as_mut() {
+        take_delivery(cache);
+    }
+
+    let restart = match viewer.bev_state.mlc_roi_shadows.as_mut() {
+        Some(cache) if cache.key == key => {
+            let settled = jobs
+                .iter()
+                .all(|(si, _)| cache.per_structure.get(*si).is_some_and(Option::is_some));
+            if settled {
+                // Nothing left to wait for: release the worker's channel and the
+                // stand-in outlines it was covering for.
+                cache.pending = None;
+                cache.previous = Vec::new();
+                return true;
+            }
+            if cache.pending.is_some() {
+                ctx.request_repaint();
+                return false;
+            }
+            // Something this geometry's worker never saw: a structure switched
+            // on since it started, or a mesh that finished reconstructing after
+            // it did. Only the missing ones are projected — the filter below
+            // drops the rest.
+            true
+        }
+        // The geometry moved but the structures did not: what is on screen is
+        // still a picture of these ROIs, so it stays up as a stand-in.
+        Some(cache) if cache.key.same_structures(&key) => {
+            let mut previous = std::mem::take(&mut cache.previous);
+            previous.resize_with(count, || None);
+            for (si, slot) in cache.per_structure.iter_mut().enumerate() {
+                if let Some(segments) = slot.take() {
+                    previous[si] = Some(segments);
+                }
+            }
+            // Whatever is still being projected is for a geometry nobody is
+            // looking at any more.
+            cache.cancel.store(true, Ordering::Relaxed);
+            cache.pending = None;
+            cache.key = key;
+            cache.per_structure = vec![None; count];
+            cache.previous = previous;
+            true
+        }
+        // A different set of structures: the old outlines describe something
+        // else and are dropped rather than shown.
+        _ => {
+            viewer.bev_state.mlc_roi_shadows = Some(RoiShadowCache {
+                key,
+                per_structure: vec![None; count],
+                previous: Vec::new(),
+                pending: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            true
+        }
+    };
+
+    if restart {
+        // Started at once, on every change, with no settling delay. Waiting for
+        // the geometry to hold still meant a scrolled wheel or a dragged slider
+        // never started a job at all — the leaves moved and the outlines sat
+        // still — whereas a job started now is cancelled within a chunk of
+        // triangles if it turns out to be premature. The ROIs that project in
+        // about a frame therefore keep up with the aperture, and only the ones
+        // too big to finish between frames wait for a pause.
+        let (tx, rx) = mpsc::channel::<RoiShadowMsg>();
+        let mut jobs = jobs;
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(cache) = viewer.bev_state.mlc_roi_shadows.as_mut() {
+            jobs.retain(|(si, _)| cache.per_structure.get(*si).is_none_or(Option::is_none));
+            // Smallest first: most ROIs project in a few milliseconds and appear
+            // at once, leaving only a body contour to arrive late, rather than
+            // every outline waiting behind the largest one.
+            jobs.sort_by_key(|(_, mesh)| mesh.triangles.len());
+            cache.cancel.store(true, Ordering::Relaxed);
+            cache.cancel = Arc::clone(&cancel);
+            cache.pending = Some(rx);
+        }
+        let ctx = ctx.clone();
+        rayon::spawn(move || {
+            // One structure at a time, each rasterized across the whole pool.
+            // Running the structures in parallel *as well* was the wrong shape:
+            // the pool is the bottleneck either way, so it did not finish the
+            // set any sooner, but it interleaved them — every outline then
+            // landed at the end together instead of the small ones appearing
+            // straight away. Smallest first, so the picture fills in from the
+            // ROIs that cost a millisecond and only a body contour arrives late.
+            for (index, mesh) in jobs {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(segments) = structure_cache::beam_shadow_segments(
+                    &mesh, iso, right, up, beam_dir, sad_mm, &cancel,
+                ) else {
+                    return;
+                };
+                // A send that fails means the UI has moved on; the rest of this
+                // job's work is wasted either way.
+                if tx.send(RoiShadowMsg { index, segments }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
+    false
 }
 
 pub(super) fn render_mlc_view(
@@ -107,7 +376,7 @@ pub(super) fn render_mlc_view(
     // statement.
     let patient_position_stated = viewer.stated_patient_position(Some(&beam)).is_some();
     let projection =
-        bev::compute_bev_projection(&vol, iop, &cp, patient_position, Some(iso_center), None);
+        bev::compute_bev_projection(&vol, iop, &cp, patient_position, Some(iso_center));
 
     // Jaws: use current CP, fall back to first CP that has the data.
     let jaws_x = cp
@@ -176,7 +445,18 @@ pub(super) fn render_mlc_view(
     // overlay — they hide the anatomy behind them without saying anything about
     // the delivery — so only the moving ones are drawn. `None` (a static field,
     // or leaf data that cannot be compared) draws them all.
+    //
+    // *Full leaves* overrides that and draws the collimator the way the
+    // standalone MLC viewer does: every leaf, as a hard outline running the
+    // whole length of its travel, which is what a reader comparing this picture
+    // against that one wants. It costs the view-through the gradient buys, so
+    // it is a choice rather than the default.
     let moving_leaves = beam.moving_leaves_per_layer();
+    let full_leaves = viewer.bev_state.mlc_full_leaves;
+    // Drawn back twice the farthest travel, so a leaf that has crossed the
+    // midline still spans the field — the same sizing the MLC viewer uses.
+    let outline_leaf_len = (crate::ui::mlc_view::max_leaf_travel(&beam) * 2.0).max(20.0);
+    let roi_projection = viewer.bev_state.mlc_background == MlcBackground::RoiProjection;
     // Every layer, all in one colour, drawn straight on top of each other — a
     // stacked MLC then reads as a conventional one whose leaves happen to
     // overlap, which is what this pane wants: its job is the aperture against
@@ -198,17 +478,25 @@ pub(super) fn render_mlc_view(
     // Render at max(w,h) with a proportionally larger extent so the image fills
     // the full rect rather than leaving dark strips beside a min-side square.
     // The painter is already clipped to rect, so the oversize square is trimmed.
-    let min_side = rect.width().min(rect.height());
-    let max_side = rect.width().max(rect.height());
-    let tex_view_extent = view_extent * max_side / min_side;
-    let side_px = max_side as usize;
-    viewer.ensure_beam_plane_texture(ui.ctx(), side_px, tex_view_extent);
-
+    //
+    // In ROI-projection mode nothing is reconstructed at all: the request is
+    // skipped rather than rendered and hidden, so switching the image off also
+    // stops the worker that produces it. The slice is invalidated on every beam
+    // and control-point change regardless of which pane asked for it, so the
+    // texture is rebuilt correctly when the image comes back.
     painter.rect_filled(rect, 0.0, Color32::from_gray(8));
-    if let Some(tex) = viewer.bev_state.beam_plane_tex.as_ref().map(|t| t.id()) {
-        let tex_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(max_side));
-        let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        painter.image(tex, tex_rect, uv, Color32::WHITE);
+    if !roi_projection {
+        let min_side = rect.width().min(rect.height());
+        let max_side = rect.width().max(rect.height());
+        let tex_view_extent = view_extent * max_side / min_side;
+        let side_px = max_side as usize;
+        viewer.ensure_beam_plane_texture(ui.ctx(), side_px, tex_view_extent);
+
+        if let Some(tex) = viewer.bev_state.beam_plane_tex.as_ref().map(|t| t.id()) {
+            let tex_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(max_side));
+            let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(tex, tex_rect, uv, Color32::WHITE);
+        }
     }
 
     let scale = rect.width().min(rect.height()) / (2.0 * view_extent);
@@ -225,26 +513,63 @@ pub(super) fn render_mlc_view(
         .input(|i| i.pointer.hover_pos())
         .filter(|p| rect.contains(*p));
 
-    // ── Structure contours: beam-plane cross-section from voxel volume ───────
-    // Sample the 3-D occupancy mask on a 2-D grid in the beam's isocenter
-    // plane.  The masks are built in the background while the user works in
-    // the MPR view, so they are ready by the time the MLC tab is opened.
-    // Nothing is drawn for structures whose mask isn't ready yet.
+    // ── Structures: beam-plane cross-section, or the shadow they cast ───────
+    // Either way the geometry comes from the reconstructed meshes, which are
+    // built in the background while the user works in the MPR view, so they are
+    // ready by the time the MLC tab is opened. Nothing is drawn for a structure
+    // whose mesh isn't ready yet.
+    //
+    // The cross-section belongs with the image: both are the isocenter plane,
+    // and a contour that agrees with the anatomy under it is the point. The
+    // shadow is the whole structure projected onto that plane along the beam —
+    // the extent the aperture actually has to cover, which is what the ROI-only
+    // mode is for, and which would be a second, contradictory outline if drawn
+    // over a cross-sectional image.
+    let shadows_settled = !roi_projection
+        || ensure_roi_shadows(
+            viewer,
+            ui.ctx(),
+            iso,
+            right_beam,
+            up_beam,
+            projection.beam_dir,
+            beam.source_axis_distance_mm,
+        );
     for (si, structure) in viewer.structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
-        let Some(mesh) = viewer
-            .structure_masks
-            .as_ref()
-            .and_then(|m| m.per_structure.get(si))
-            .and_then(|o| o.as_ref())
-        else {
+        let segments = if roi_projection {
+            // The outline for this geometry when it is ready, and the one from
+            // the geometry before it until then.
+            viewer
+                .bev_state
+                .mlc_roi_shadows
+                .as_ref()
+                .and_then(|c| {
+                    c.per_structure
+                        .get(si)
+                        .and_then(|s| s.as_deref())
+                        .or_else(|| c.previous.get(si).and_then(|s| s.as_deref()))
+                })
+                .map(std::borrow::Cow::Borrowed)
+        } else {
+            viewer
+                .structure_masks
+                .as_ref()
+                .and_then(|m| m.per_structure.get(si))
+                .and_then(|o| o.as_ref())
+                .map(|mesh| {
+                    std::borrow::Cow::Owned(structure_cache::beam_plane_boundary_segments(
+                        mesh, iso, right_beam, up_beam,
+                    ))
+                })
+        };
+        let Some(segments) = segments else {
             continue;
         };
         let _ = view_extent;
-        for (a, b) in structure_cache::beam_plane_boundary_segments(mesh, iso, right_beam, up_beam)
-        {
+        for (a, b) in segments.iter() {
             painter.line_segment(
                 [to_screen(a[0], a[1]), to_screen(b[0], b[1])],
                 Stroke::new(1.5, structure.color),
@@ -261,15 +586,20 @@ pub(super) fn render_mlc_view(
         &crate::ui::mlc_view::MlcDraw {
             def: mlc_def.as_ref(),
             positions: &mlc_positions,
-            visible_leaves: &moving_leaves,
+            // An empty slice draws every leaf.
+            visible_leaves: if full_leaves { &[] } else { &moving_leaves },
             layer_shown: &[],
             uniform_layer_color: true,
         },
         cos_c,
         sin_c,
         scale,
-        crate::ui::mlc_view::LeafStyle::Gradient,
-        0.0, // outline_leaf_len: unused by the gradient style
+        if full_leaves {
+            crate::ui::mlc_view::LeafStyle::Outline
+        } else {
+            crate::ui::mlc_view::LeafStyle::Gradient
+        },
+        outline_leaf_len, // unused by the gradient style
     );
 
     // ── Room's-eye linac model (bottom-right) ────────────────────────────────
@@ -324,6 +654,16 @@ pub(super) fn render_mlc_view(
             " (assumed)"
         }
     ));
+    // The picture is of the isocenter plane either way, so it cannot say by
+    // itself whether the outlines are cut from that plane or projected onto it.
+    if roi_projection {
+        overlay.push_str(" | ROI projection");
+        // Said plainly, because the outlines on screen are the previous control
+        // point's until the new ones land.
+        if !shadows_settled {
+            overlay.push_str(" (projecting…)");
+        }
+    }
     // The layers are drawn as one, so the picture alone does not say there are
     // two of them.
     if let Some(def) = mlc_def.as_ref().filter(|d| d.is_layered()) {

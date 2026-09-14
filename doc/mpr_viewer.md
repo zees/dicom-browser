@@ -22,7 +22,7 @@ The Multi-Planar Reconstruction (MPR) viewer renders a 3-D CT (or other volumetr
 
 The names above are the ones a head-first-supine transversal scan produces. Each viewport is in fact labelled from the **patient orientation of the data** — see [Plane labels](#plane-labels).
 
-Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, Overlay, or BEV). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
+Three of the four quadrants show the orthogonal MPR views; the fourth (bottom-right) shows the active **View pane** (3D, MLC, DVH, or Overlay). A separate **Info sidebar** on the far right holds the patient summary, cursor coordinates, and the pane-selector buttons.
 
 The three viewports share a common 3-D cursor. Moving the cursor in any viewport instantly updates the slice position shown in the other two.
 
@@ -158,7 +158,7 @@ Dragging any value moves the cursor to the new position, updating all three view
 
 Below the cursor section, buttons switch between the available panes. Only panes relevant to the currently loaded data are shown; the active pane's button is highlighted. There are two groups:
 
-- **View panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**, **BEV**.
+- **View panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**.
 - **Meta panes** (independent of the View pane) render inside the sidebar: **ROIs**, **Dose**, **Geometry**.
 
 The **3D**, **DVH**, and **MLC** View panes have a **⛶** button (top-right) to maximise the pane over all four viewports; **⊟** restores the four-quadrant layout.
@@ -176,8 +176,9 @@ A 3-D surface rendering built from the loaded image volume:
 - A translucent skin iso-surface (the body envelope) and, where one exists, an opaque bone surface inside it. Toggle either with **Show skin iso-surface** / **Show bone iso-surface**; visible RT structure meshes are rendered so internal structures show through.
 - Patient orientation labels (L/R/A/P/S/I) and coloured axis lines at the viewport edges.
 - RT Plan beams can be overlaid: **Display treatment beams** (red) and **Display setup beams** (blue) draw lines from source to isocenter (arc paths when the gantry rotates). Hover a beam line for a tooltip with beam name, gantry/couch angles, and SAD.
+- **Show isodose surfaces** — translucent dose shells, one per colour stop of the dose wash and in that stop's colour, so the 3D levels and the 2D wash always mean the same thing. The checkbox appears only when a dose wash is displayed. **Hover it** to open a tooltip with a slider and an entry field for the transparency (5–100 %, default 35 %) — move the pointer into the tooltip to use them. Cooler (outer) levels are drawn more transparent than hotter ones so the high-dose region stays visible through them; the slider scales all of them together. Levels below the wash's lower display threshold, and any level above the maximum in the dose grid, have no surface and are skipped. Changing a stop's Gy value re-builds the affected shell; changing only its colour recolours without a rebuild.
 
-**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the image volume…"*.
+**Interaction:** left-drag orbits the camera; **Ctrl + scroll** zooms. While surfaces are being extracted, the pane shows *"Building 3D surfaces from the image volume…"*. Isodose shells are meshed in the background the first time they are switched on, and again whenever the displayed dose or its levels change.
 
 #### How the surfaces are found
 
@@ -211,19 +212,20 @@ The MR path also reads the sequence from the series — weighting (T1, T2, PD, F
 
 ### MLC Pane
 
-**Button:** `MLC` — **when shown:** an RT Plan is loaded.
+**Button:** `MLC` — **when shown:** an RT Plan is loaded; also serves as the default fallback View pane.
 
-A beam's-eye-view (BEV) at the beam isocenter plane:
+A beam's-eye view at the beam isocenter plane:
 
 - An oblique CT slice through the beam plane as background, with visible ROI contours overlaid. The plane is drawn in the machine's frame — cranial up, or, for a beam with a table kick, the couch's long axis up — so the leaves lie over the anatomy at the angle the machine delivers them. A non-coplanar beam therefore shows the patient rotated by the table angle, and its plane sweeps from coronal toward axial as the gantry turns.
-- Jaw boundaries and MLC leaf positions drawn as an aperture, rotated by the collimator angle.
+- Jaw boundaries and MLC leaf positions drawn as an aperture, rotated by the collimator angle. By default only the leaves that *move* during the beam are drawn, faded back from their tips so they do not cover the anatomy; **Full leaves** draws every leaf at its full length as a hard outline, the way the [MLC viewer](viewers.md#mlc-viewer) does.
+- **Background — Image / ROIs**: *Image* is the reconstructed slice described above, with the ROIs cut by the isocenter plane. *ROIs* drops the image and draws each visible ROI as the **shadow it casts on the isocenter plane** — its whole extent as the beam sees it, diverging from the source at the plan's source-axis distance, not a cross-section. That is the outline an aperture actually has to cover, so it is the view for judging conformity; a structure that misses the isocenter plane entirely still shows up. The overlay reads `ROI projection` while it is on. Projecting a reconstructed ROI mesh takes a few milliseconds — around twenty for a body-sized one — so it runs on worker threads: after a change of beam or control point the outlines on screen are briefly the *previous* geometry's — the overlay says `(projecting…)` until the new ones land — rather than disappearing and coming back.
 - A schematic **treatment room** in the bottom-right corner: the gantry at the current angle, the couch at the current table angle, the beam from the source to the isocenter, and — for an arc — a dashed track of the swept range. The camera is fixed in the room, so gantry 0 is always straight up and gantry 90 always to the right. It is a picture of two angles and a distance; the angle read-out stays the authority. Hidden when the pane is under 320 px, and turned off with *Settings → Orientation marker → Letters only*.
 - The couch is positioned so that the **treated region** — head, torso or pelvis — lies at the isocenter; the table top slides while its base stays put, and for a head plan the foot of the table and the patient's legs run out of the frame. That region is *guessed* from the words the plan carries: its Treatment Site, plan label and description, beam names, dose reference descriptions, target ROI names and the series description, in English or German. When nothing recognisable is found the figure is drawn in the neutral pelvis position. The guess only moves a drawing; it changes no number anywhere.
 - The figure — here and in the corner badge of the MPR viewports and the 3D pane — follows **PatientSex** (0010,0040): `M` and `F` draw a male or female figure. When the tag says `O` or nothing at all, one of the two is picked at random rather than assumed; the choice stays fixed for that patient for the rest of the session, so the badge does not change under you, and may come out differently the next time the application starts.
 - The figure's hands are tinted so its left and right read at a glance, and the nose is blue so its front does. Which hand is red is a convention, not a standard, so it is a setting: *Settings → Image → Figure hand colours* offers red on the patient's **right** (default) or the nautical port/starboard reading, red on the patient's **left**. Only the two colours swap; the figure's shape and everything it says about the patient's orientation stay the same.
 - Zoom and pan for close inspection; the pane fills the whole content area.
 
-**Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, plus a read-out of the current **CP** (control point), **Gantry**, **Collimator**, **Table** angles, and **Zoom**.
+**Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, the **Full leaves** checkbox, a **control-point slider** reading `CP n / total` that scrubs the whole beam (the pane itself also steps one control point per scroll notch), and the *Image* / *ROIs* background switch. The leaf and background settings are saved with a workspace. The current **CP**, **Gantry**, **Collimator** and **Table** angles are written into the overlay at the top-left of the pane itself.
 
 > For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the [MLC viewer](viewers.md#mlc-viewer) tab (**View MLC Leaves**).
 
@@ -259,12 +261,6 @@ Controls the blending of two co-registered volumes:
 | Show secondary checkbox | Toggle visibility of the secondary volume |
 
 Adjust the blend slider to smoothly transition between the two images and evaluate registration quality.
-
-### BEV Pane
-
-**Button:** `BEV` — **when shown:** an RT Plan is loaded; also serves as the default fallback View pane.
-
-Displays a beam's-eye-view rendering with jaw and MLC overlays (see the MLC pane). With no image volume or plan attached it shows a short placeholder message.
 
 ---
 

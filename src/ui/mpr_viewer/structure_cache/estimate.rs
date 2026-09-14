@@ -1,6 +1,8 @@
 use crate::model::{Structure3D, StructureGeometry};
 
-use super::super::structure_mesh::{StructureMesh, intersect_mesh_with_oblique_plane};
+use super::super::structure_mesh::{
+    StructureMesh, beam_shadow_outline, intersect_mesh_with_oblique_plane,
+};
 
 // ── Structure geometry estimates ─────────────────────────────────────────────
 
@@ -77,4 +79,25 @@ pub(in crate::ui::mpr_viewer) fn beam_plane_boundary_segments(
     up: [f32; 3],
 ) -> Vec<([f32; 2], [f32; 2])> {
     intersect_mesh_with_oblique_plane(mesh, iso, right, up)
+}
+
+/// Outline of the shadow the structure casts on the beam's isocenter plane, in
+/// the same beam (u, v) mm coordinates as [`beam_plane_boundary_segments`].
+///
+/// Where that function cuts the structure with the plane, this one projects the
+/// whole of it onto the plane along the beam — the extent an aperture has to
+/// cover, which a cross-section through the isocenter does not show.
+///
+/// `None` means the caller set `cancelled` while the work was running: the beam
+/// geometry moved on and the answer is no longer wanted.
+pub(in crate::ui::mpr_viewer) fn beam_shadow_segments(
+    mesh: &StructureMesh,
+    iso: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    beam_dir: [f32; 3],
+    sad_mm: Option<f32>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<Vec<([f32; 2], [f32; 2])>> {
+    beam_shadow_outline(mesh, iso, right, up, beam_dir, sad_mm, cancelled)
 }

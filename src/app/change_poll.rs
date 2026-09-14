@@ -1,0 +1,250 @@
+//! Polling an archive's change feed for outside changes (plan-41).
+//!
+//! Shaped after [`FolderWatchState`](crate::app::folder_watch::FolderWatchState),
+//! the other external-event source that reconciles itself from the tab list:
+//! background machinery owned by the app, drained once per frame by
+//! [`ChangePollState::pump`], stopped on `Drop`.
+//!
+//! What arrives here is a *set of patient IDs*, which is all the tree marker
+//! needs — the feed is asked at `level=patient` so a thousand-instance send
+//! collapses to one name server-side rather than being paginated through here.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use log::{debug, info, warn};
+
+use crate::backend::watch::{ChangeFeed, ChangedScope, PollOutcome};
+
+/// Transport failures tolerated silently before saying something.
+///
+/// A single failed poll is noise — the server restarting, a laptop's wifi
+/// blinking. Three in a row is a fact worth one line in the log.
+const QUIET_FAILURES: u32 = 3;
+
+/// Granularity at which the polling thread notices a stop request.
+const STOP_CHECK: Duration = Duration::from_millis(250);
+
+/// One tab's request to poll a connection's feed.
+pub struct PollRequest {
+    pub browser_id: u64,
+    /// Keys the poller: two tabs on one archive share a thread and a cursor.
+    pub address: String,
+    pub feed: Arc<dyn ChangeFeed>,
+    pub interval: Duration,
+}
+
+/// What one poll reported, addressed to the tabs on that connection.
+pub struct ChangeReport {
+    pub browser_ids: Vec<u64>,
+    pub scopes: Vec<ChangedScope>,
+    pub truncated: bool,
+}
+
+/// The tabs, feed handle and interval collected for one connection in
+/// `sync_pollers`.
+type PollGroup = (Vec<u64>, Arc<dyn ChangeFeed>, Duration);
+
+/// Sent from the polling thread to `pump`.
+struct PollMessage {
+    scopes: Vec<ChangedScope>,
+    truncated: bool,
+}
+
+struct PollEntry {
+    rx: mpsc::Receiver<PollMessage>,
+    /// Dropping this stops the thread at its next check.
+    stop: Arc<AtomicBool>,
+    /// Tabs currently open on this connection; the poller lives while any remain.
+    browser_ids: Vec<u64>,
+}
+
+impl Drop for PollEntry {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub struct ChangePollState {
+    /// Keyed by connection address, so one archive is polled once however many
+    /// tabs are open on it.
+    pollers: HashMap<String, PollEntry>,
+}
+
+impl ChangePollState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start pollers for connections that want one and stop those with no tab
+    /// left.
+    pub fn sync_pollers(&mut self, wanted: &[PollRequest], ctx: &egui::Context) {
+        let mut by_address: HashMap<String, PollGroup> = HashMap::new();
+        for req in wanted {
+            if req.interval.is_zero() {
+                continue; // polling switched off for this connection
+            }
+            by_address
+                .entry(req.address.clone())
+                .and_modify(|(ids, _, _)| ids.push(req.browser_id))
+                .or_insert_with(|| (vec![req.browser_id], Arc::clone(&req.feed), req.interval));
+        }
+
+        self.pollers.retain(|address, _| {
+            let keep = by_address.contains_key(address);
+            if !keep {
+                info!("change feed: stopped polling {address}");
+            }
+            keep
+        });
+
+        for (address, (ids, feed, interval)) in by_address {
+            if let Some(entry) = self.pollers.get_mut(&address) {
+                entry.browser_ids = ids;
+                continue;
+            }
+            let (tx, rx) = mpsc::channel::<PollMessage>();
+            let stop = Arc::new(AtomicBool::new(false));
+            spawn_poller(
+                address.clone(),
+                feed,
+                interval,
+                tx,
+                Arc::clone(&stop),
+                ctx.clone(),
+            );
+            self.pollers.insert(
+                address,
+                PollEntry {
+                    rx,
+                    stop,
+                    browser_ids: ids,
+                },
+            );
+        }
+    }
+
+    /// Drain every poller once per frame, one report per connection.
+    #[must_use]
+    pub fn pump(&mut self) -> Vec<ChangeReport> {
+        let mut out = Vec::new();
+        for entry in self.pollers.values_mut() {
+            let mut scopes: Vec<ChangedScope> = Vec::new();
+            let mut truncated = false;
+            // Several polls can land between two frames when catching up on a
+            // backlog, so collapse them into one report.
+            while let Ok(msg) = entry.rx.try_recv() {
+                scopes.extend(msg.scopes);
+                truncated |= msg.truncated;
+            }
+            if scopes.is_empty() && !truncated {
+                continue;
+            }
+            // Two polls can name the same series; marking is idempotent, but
+            // de-duplicating here keeps the report honest about how much moved.
+            scopes.dedup();
+            out.push(ChangeReport {
+                browser_ids: entry.browser_ids.clone(),
+                scopes,
+                truncated,
+            });
+        }
+        out
+    }
+}
+
+impl Drop for ChangePollState {
+    fn drop(&mut self) {
+        // Each `PollEntry`'s own `Drop` signals its thread.
+        self.pollers.clear();
+    }
+}
+
+/// The polling thread: owns the cursor, never touches the tree.
+///
+/// It repaints after every report because the UI is otherwise idle — `pump` only
+/// runs on a frame, and without a repaint request a marker could sit unshown
+/// until the user moved the mouse.
+fn spawn_poller(
+    address: String,
+    feed: Arc<dyn ChangeFeed>,
+    interval: Duration,
+    tx: mpsc::Sender<PollMessage>,
+    stop: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        // `None` on the first call establishes the cursor without replaying
+        // history, so connecting never lights up the whole tree.
+        let mut cursor: Option<u64> = None;
+        let mut failures: u32 = 0;
+        let mut next_poll = Instant::now();
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if Instant::now() < next_poll {
+                std::thread::sleep(STOP_CHECK);
+                continue;
+            }
+
+            match feed.poll_changes(cursor) {
+                Ok(PollOutcome::Unsupported) => {
+                    debug!("change feed: {address} has none; poller exiting");
+                    return;
+                }
+                Ok(PollOutcome::Batch(batch)) => {
+                    failures = 0;
+                    let first = cursor.is_none();
+                    cursor = Some(batch.last);
+
+                    // The cursor-establishing poll reports nothing by contract;
+                    // guard anyway so a server that ignores `since` cannot make
+                    // every patient look new on connect.
+                    if !first && (!batch.scopes.is_empty() || batch.truncated) {
+                        debug!(
+                            "change feed: {address} reported {} scope(s){}",
+                            batch.scopes.len(),
+                            if batch.truncated { ", truncated" } else { "" }
+                        );
+                        if tx
+                            .send(PollMessage {
+                                scopes: batch.scopes,
+                                truncated: batch.truncated,
+                            })
+                            .is_err()
+                        {
+                            return; // app dropped the poller
+                        }
+                        ctx.request_repaint();
+                    }
+
+                    // More is already waiting: keep going rather than draining
+                    // a backlog one page per interval.
+                    next_poll = if batch.done {
+                        Instant::now() + interval
+                    } else {
+                        Instant::now()
+                    };
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failures == QUIET_FAILURES {
+                        warn!("change feed: {address} unreachable ({e}); still trying quietly");
+                    } else {
+                        debug!("change feed: {address} poll failed: {e}");
+                    }
+                    // Keep the cursor: the changes are still on the server, and
+                    // resetting it would replay or skip. A failed poll is not
+                    // evidence that anything changed, so nothing is reported.
+                    next_poll = Instant::now() + interval;
+                }
+            }
+        }
+    });
+}

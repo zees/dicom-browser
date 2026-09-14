@@ -10,6 +10,7 @@ mod diff;
 mod dose_worker;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
+pub(crate) mod change_poll;
 pub(crate) mod folder_watch;
 pub(crate) mod tree_update;
 mod for_graph;
@@ -96,8 +97,8 @@ pub struct DicomBrowserApp {
     task_rx: Receiver<TaskResult>,
     task_tx: mpsc::Sender<TaskResult>,
 
-    // Frames buffered from the worker; released in small batches per repaint
-    // so the progress bar advances visibly.
+    // Frames buffered from the worker until `release_pending_frames` hands them
+    // all to their viewer, later in the same `process_background_results` pass.
     frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame, String)>,
     // Tab indices for which SeriesViewerDone arrived but frame_inbox still
     // holds frames; finalized once the inbox drains.
@@ -110,6 +111,10 @@ pub struct DicomBrowserApp {
     // Seconds a top-level query may run before the tab asks the user whether to
     // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
     query_checkin_secs: u64,
+
+    // Folder layout used by the tree's "Download…" action (plan-42). Mirrors
+    // AppSettings::download_store_layout; read when a download starts.
+    download_store_layout: crate::config::StoreLayout,
 
     // Series Overview thumbnail settings. Mirror AppSettings; read when a run
     // starts, so changing them in Settings affects the next overview opened.
@@ -178,9 +183,11 @@ pub struct DicomBrowserApp {
     // Watches the folders of open filesystem tabs and reconciles the index when
     // they change underneath us (plan-35).
     pub(super) folder_watch: crate::app::folder_watch::FolderWatchState,
+    pub(super) change_poll: crate::app::change_poll::ChangePollState,
     // Hash of the open tabs' watch-relevant state; the watcher set is only
     // rebuilt when this changes, not every frame.
     pub(super) folder_watch_signature: Option<u64>,
+    pub(super) change_poll_signature: Option<u64>,
 
     // True while an MPR viewer is covering the full window (no panels, no title bar).
     mpr_fullscreen: bool,
@@ -192,7 +199,9 @@ pub struct DicomBrowserApp {
 
 impl DicomBrowserApp {
     pub fn new(cc: &CreationContext, ipc_rx: Option<Receiver<Vec<std::path::PathBuf>>>) -> Self {
-        Self::new_with_options(cc, true, true, ipc_rx, None, None, false)
+        // The Structure View drawer starts hidden; it opens on demand (View menu,
+        // or a tree action that fills it).
+        Self::new_with_options(cc, true, false, ipc_rx, None, None, false)
     }
 
     /// Address of the archive the active browser tab is connected to. Recorded
@@ -326,6 +335,7 @@ impl DicomBrowserApp {
             pending_done: std::collections::HashSet::new(),
             pending_workspace_mpr: std::collections::HashMap::new(),
             query_checkin_secs: app_settings.query_checkin_secs,
+            download_store_layout: app_settings.download_store_layout,
             series_preview_thumb_px: app_settings.series_preview_thumb_px,
             series_preview_parallel: app_settings.series_preview_parallel,
             status: if preload_file.is_some() {
@@ -362,7 +372,9 @@ impl DicomBrowserApp {
             },
             fhir_startup_done: false,
             folder_watch: crate::app::folder_watch::FolderWatchState::new(),
+            change_poll: crate::app::change_poll::ChangePollState::new(),
             folder_watch_signature: None,
+            change_poll_signature: None,
             mpr_fullscreen: false,
             splash_start: if skip_splash || AppSettings::load_or_default().disable_splash {
                 None

@@ -2,14 +2,16 @@
 
 use log::info;
 
-use super::schema::{TABLES, now_secs, open_db, soft_fail};
-use super::{RT_SCAN_GEN, RtBundleCache};
+use super::schema::{PREVIEW_TABLE, TABLES, now_secs, open_db, soft_fail};
+use super::{DEFAULT_MAX_PREVIEWS, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
 
 /// What the Settings dialog reports about the cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RtCacheStats {
-    /// Rows across all three tables.
+    /// Rows across the three metadata tables.
     pub rows: u64,
+    /// Stored preview images.
+    pub previews: u64,
     /// Size of the database file (plus its WAL) on disk.
     pub bytes: u64,
 }
@@ -32,8 +34,21 @@ impl RtBundleCache {
                 0
             }
         };
+        let previews = match open_db(&self.db_path) {
+            Ok(conn) => conn
+                .query_row(&format!("SELECT COUNT(*) FROM {PREVIEW_TABLE}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or(0)
+                .max(0) as u64,
+            Err(e) => {
+                soft_fail("open", e);
+                0
+            }
+        };
         RtCacheStats {
             rows,
+            previews,
             bytes: crate::sqlite_cache::db_disk_bytes(&self.db_path),
         }
     }
@@ -50,6 +65,7 @@ impl RtBundleCache {
     ///
     /// Run once at startup, off the UI thread. Best-effort throughout.
     pub fn prune(&self, max_rows: u64, max_unseen_days: u64) {
+        self.prune_previews(DEFAULT_MAX_PREVIEWS);
         let conn = match open_db(&self.db_path) {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
@@ -105,8 +121,53 @@ impl RtBundleCache {
                 ) {
                     soft_fail("evict lru", e);
                 } else {
-                    info!("[rt_bundle_cache] evicted {over} least-recently-used row(s) from {table}");
+                    info!(
+                        "[rt_bundle_cache] evicted {over} least-recently-used row(s) from {table}"
+                    );
                 }
+            }
+        }
+    }
+
+    /// Sweep previews: first any of an older renderer generation, then — beyond
+    /// `max_previews` — the least recently used.
+    ///
+    /// Kept apart from the metadata sweeps because a preview has no staleness
+    /// of its own (it lives and dies with the object it was rendered from) and
+    /// because it is the only blob in the cache, so its cap is about bytes
+    /// rather than rows.
+    fn prune_previews(&self, max_previews: u64) {
+        let conn = match open_db(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => return soft_fail("open", e),
+        };
+        match conn.execute(
+            &format!("DELETE FROM {PREVIEW_TABLE} WHERE preview_gen <> ?1"),
+            [RT_PREVIEW_GEN],
+        ) {
+            Ok(n) if n > 0 => {
+                info!("[rt_bundle_cache] dropped {n} preview(s) from an older renderer");
+            }
+            Ok(_) => {}
+            Err(e) => soft_fail("sweep stale previews", e),
+        }
+        let count = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {PREVIEW_TABLE}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            .max(0) as u64;
+        if count > max_previews {
+            let over = count - max_previews;
+            match conn.execute(
+                &format!(
+                    "DELETE FROM {PREVIEW_TABLE} WHERE rowid IN (
+                         SELECT rowid FROM {PREVIEW_TABLE} ORDER BY last_used_at ASC LIMIT ?1)"
+                ),
+                [over as i64],
+            ) {
+                Ok(_) => info!("[rt_bundle_cache] evicted {over} least-recently-used preview(s)"),
+                Err(e) => soft_fail("evict lru previews", e),
             }
         }
     }
@@ -124,7 +185,7 @@ impl RtBundleCache {
             Err(e) => return soft_fail("open", e),
         };
         let mut dropped = 0usize;
-        for table in TABLES {
+        for table in TABLES.iter().copied().chain([PREVIEW_TABLE]) {
             match conn.execute(
                 &format!("DELETE FROM {table} WHERE archive_key = ?1"),
                 [archive_key],
@@ -144,7 +205,7 @@ impl RtBundleCache {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
         };
-        for table in TABLES {
+        for table in TABLES.iter().copied().chain([PREVIEW_TABLE]) {
             if let Err(e) = conn.execute(&format!("DELETE FROM {table}"), []) {
                 soft_fail("clear", e);
             }

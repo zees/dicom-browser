@@ -11,6 +11,13 @@ pub(in crate::ui::mpr_viewer) struct StructureMesh {
     pub(in crate::ui::mpr_viewer) voxel_mm3: f32,
 }
 
+impl StructureMesh {
+    /// World-space (MPR-local mm) axis-aligned bounds of the mesh.
+    pub(in crate::ui::mpr_viewer) fn aabb(&self) -> ([f32; 3], [f32; 3]) {
+        (self.aabb_min, self.aabb_max)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct TriangleBvh {
     pub(super) nodes: Vec<BvhNode>,

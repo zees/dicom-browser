@@ -1,88 +1,85 @@
-//! Starting, stopping and acting on the Series Overview.
+//! Running, stopping and acting on the Series Overview half of the combined
+//! Patient Overview tab (plan-39).
 
 use std::sync::Arc;
 
 use log::info;
 
 use crate::backend::QueryCancel;
-use crate::model::SeriesOverviewState;
-use crate::preview_cache::{PreviewCache, archive_key};
+use crate::model::{SeriesOverviewPhase, SeriesOverviewState};
+use crate::preview_cache::PreviewCache;
 use crate::ui::series_overview::SeriesOverviewAction;
-use crate::ui::structure_view::StructureViewContent;
 
 use super::super::DicomBrowserApp;
 use super::super::series_overview::{
-    SeriesMeta, SeriesOverviewRequest, StudyScope, ThumbQueue, resume_thumbnails,
+    SeriesMeta, SeriesOverviewRequest, StudyScope, ThumbQueue, refresh_studies,
+    resume_thumbnails,
     run_series_overview_worker,
 };
-use super::super::types::PendingNavigation;
+use super::super::types::{PendingNavigation, TabContent};
 
 impl DicomBrowserApp {
-    /// "Series Overview" on a Patient or Study node: query every series in
-    /// scope and build the missing thumbnails.
-    pub(in crate::app) fn start_series_overview(
+    /// Run the Series Overview half of `tab_idx`'s combined tab over
+    /// `studies`. Always a fresh run — unlike RT Bundles, Series Overview has
+    /// no cache-preserving "same scope" path: it simply replaces what was
+    /// there, matching its existing behavior before plan-39.
+    pub(in crate::app) fn run_series_overview_for_tab(
         &mut self,
-        pi: usize,
-        si: Option<usize>,
+        tab_idx: usize,
+        studies: Vec<StudyScope>,
         ctx: &egui::Context,
     ) {
-        let bi = self.active_browser;
-        let Some(backend) = self.browser_tabs[bi].backend.as_ref().map(Arc::clone) else {
-            self.status = "No active backend".to_owned();
+        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
             return;
         };
-        let Some(connection) = self.browser_tabs[bi].connection.clone() else {
-            self.status = "No active connection".to_owned();
-            return;
-        };
-        let Some(patient) = self.browser_tabs[bi].patients.get(pi) else {
+        let TabContent::PatientOverview {
+            viewer,
+            backend,
+            archive_key,
+            series_scope,
+            series_refreshing,
+            series_queue,
+            series_cancel,
+            series_pool_id,
+            ..
+        } = &mut tab.content
+        else {
             return;
         };
 
-        let scope_of = |s: &crate::backend::Study| StudyScope {
-            uid: s.study_instance_uid.clone(),
-            description: s.study_description.clone(),
-            date: s.study_date.clone(),
-        };
-        let studies: Vec<StudyScope> = match si {
-            Some(si) => patient.studies.get(si).map(scope_of).into_iter().collect(),
-            None => patient.studies.iter().map(scope_of).collect(),
-        };
-        if studies.is_empty() {
-            self.status = "No studies loaded — expand the patient node first.".to_owned();
-            return;
+        // A fresh run supersedes anything still in flight for this half.
+        if let Some(cancel) = series_cancel.take() {
+            cancel.cancel();
         }
-
-        let scope_label = match si {
-            Some(si) => {
-                let study = &patient.studies[si];
-                let desc = if study.study_description.trim().is_empty() {
-                    "Study".to_owned()
-                } else {
-                    study.study_description.trim().to_owned()
-                };
-                format!("{} — {desc}", patient.patient_name)
-            }
-            None => patient.patient_name.clone(),
-        };
-        let patient_id = patient.patient_id.clone();
-
-        // A fresh run supersedes anything still in flight for this tab.
-        self.browser_tabs[bi].stop_series_overview();
-        self.browser_tabs[bi].series_overview_textures.clear();
-        self.browser_tabs[bi].series_overview_generation += 1;
-        self.browser_tabs[bi].series_overview_pool_id += 1;
-        let generation = self.browser_tabs[bi].series_overview_generation;
-        let pool_id = self.browser_tabs[bi].series_overview_pool_id;
+        if let Some(queue) = series_queue.take() {
+            queue.close();
+        }
+        viewer.series_textures.clear();
+        *series_scope = studies.iter().map(|s| s.uid.clone()).collect();
+        series_refreshing.clear();
+        let generation = viewer.series.as_ref().map_or(0, |s| s.generation) + 1;
+        *series_pool_id += 1;
+        let pool_id = *series_pool_id;
 
         let queue = Arc::new(ThumbQueue::new());
         let cancel = QueryCancel::new();
-        self.browser_tabs[bi].series_overview_state =
-            Some(SeriesOverviewState::new(pi, scope_label, generation));
-        self.browser_tabs[bi].series_overview_queue = Some(Arc::clone(&queue));
-        self.browser_tabs[bi].series_overview_cancel = Some(cancel.clone());
-        self.browser_tabs[bi].structure_view_content = StructureViewContent::SeriesOverview;
-        self.show_structure_view = true;
+        // Whatever filter / sort / layout the user last set carries over to the
+        // new scope: re-opening the overview must not silently throw their
+        // chosen view away.
+        let view = viewer
+            .series
+            .as_ref()
+            .map(|s| s.view.clone())
+            .unwrap_or_default();
+        let patient_id = viewer.patient_id.clone();
+        let mut state = SeriesOverviewState::new(generation);
+        state.view = view;
+        viewer.series = Some(state);
+        *series_queue = Some(Arc::clone(&queue));
+        *series_cancel = Some(cancel.clone());
+
+        let backend = Arc::clone(backend);
+        let archive_key = archive_key.clone();
         self.status = format!("Series overview: querying {} study(ies)…", studies.len());
 
         info!(
@@ -91,10 +88,10 @@ impl DicomBrowserApp {
         );
         run_series_overview_worker(SeriesOverviewRequest {
             backend,
-            browser_id: self.browser_tabs[bi].id,
+            tab_idx,
             generation,
             pool_id,
-            archive_key: archive_key(&connection),
+            archive_key,
             patient_id,
             studies,
             thumb_px: self.series_preview_thumb_px,
@@ -107,20 +104,12 @@ impl DicomBrowserApp {
         });
     }
 
-    /// Close the Series tab: stop the pool, drop the state and free textures.
-    pub(in crate::app) fn close_series_overview(&mut self, bi: usize) {
-        self.browser_tabs[bi].stop_series_overview();
-        self.browser_tabs[bi].series_overview_state = None;
-        self.browser_tabs[bi].series_overview_textures.clear();
-        self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
-    }
-
     pub(in crate::app) fn handle_series_overview_action(
         &mut self,
+        tab_idx: usize,
         action: SeriesOverviewAction,
         ui: &mut egui::Ui,
     ) {
-        let bi = self.active_browser;
         match action {
             SeriesOverviewAction::Select {
                 study_uid,
@@ -128,7 +117,18 @@ impl DicomBrowserApp {
             } => {
                 // Go through the address navigation path rather than tree
                 // indices: this is the route for a card whose study is not in
-                // the tree yet, so there is no `(pi, si, ri)` to use.
+                // the tree yet, so there is no `(pi, si, ri)` to use. Resolved
+                // against the browser tab this overview was opened from, not
+                // necessarily the one currently active.
+                let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                    return;
+                };
+                let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
+                    return;
+                };
+                let Some(bi) = self.browser_idx_by_id(*browser_id) else {
+                    return;
+                };
                 self.browser_tabs[bi].pending_navigation = Some(PendingNavigation::Remote {
                     study_uid: Some(study_uid),
                     series_uid: Some(series_uid),
@@ -139,11 +139,171 @@ impl DicomBrowserApp {
             SeriesOverviewAction::Stop => {
                 // Only the thumbnail pool — the series query, if still running,
                 // is what the user actually came for.
-                self.browser_tabs[bi].pause_series_overview_thumbs();
+                if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                    && let TabContent::PatientOverview { series_queue, .. } = &mut tab.content
+                    && let Some(queue) = series_queue.take()
+                {
+                    queue.close();
+                }
                 self.status = "Series overview: thumbnail fetching stopped".to_owned();
             }
-            SeriesOverviewAction::Resume => self.resume_series_overview(bi, ui.ctx()),
+            SeriesOverviewAction::Resume => self.resume_series_overview(tab_idx, ui.ctx()),
         }
+    }
+
+    /// Re-query just these studies and merge the result (plan-43 §5).
+    ///
+    /// The narrow counterpart to `run_series_overview_for_tab`: no cancel, no
+    /// new generation, and `series_textures` is never cleared — unchanged series
+    /// keep the textures they already have, which is the whole point of acting
+    /// on a diff rather than rebuilding.
+    pub(in crate::app) fn refresh_series_overview_studies(
+        &mut self,
+        tab_idx: usize,
+        changed: &[String],
+        ctx: &egui::Context,
+    ) {
+        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let TabContent::PatientOverview {
+            viewer,
+            backend,
+            browser_id,
+            archive_key,
+            series_scope,
+            series_refreshing,
+            ..
+        } = &mut tab.content
+        else {
+            return;
+        };
+
+        let Some(series) = viewer.series.as_ref() else {
+            return; // this half has not been run at all
+        };
+        // The metadata sweep is still enumerating this scope and will see the
+        // new series itself; a refresh now would duplicate its queries.
+        //
+        // The phase, *not* `series_cancel`: that handle is only ever cleared by
+        // the next full run starting, so it stays `Some` for the life of the tab
+        // and would skip every refresh forever.
+        if series.phase == SeriesOverviewPhase::QueryingSeries {
+            return;
+        }
+        let generation = series.generation;
+
+        let wanted: Vec<String> = changed
+            .iter()
+            .filter(|uid| series_scope.contains(uid))
+            .filter(|uid| !series_refreshing.contains(*uid))
+            .cloned()
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+
+        let browser_id = *browser_id;
+        let patient_id = viewer.patient_id.clone();
+        let backend = Arc::clone(backend);
+        let archive_key = archive_key.clone();
+        series_refreshing.extend(wanted.iter().cloned());
+
+        // The descriptive fields a series query does not return come from the
+        // tree, exactly as `start_patient_overview` collected them.
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return;
+        };
+        let studies: Vec<StudyScope> = self.browser_tabs[bi]
+            .patients
+            .iter()
+            .flat_map(|p| p.studies.iter())
+            .filter(|s| wanted.contains(&s.study_instance_uid))
+            .map(|s| StudyScope {
+                uid: s.study_instance_uid.clone(),
+                description: s.study_description.clone(),
+                date: s.study_date.clone(),
+            })
+            .collect();
+        if studies.is_empty() {
+            self.clear_series_refreshing(tab_idx, &wanted);
+            return;
+        }
+
+        info!(
+            "[series_overview] refreshing {} study(ies) from the change feed",
+            studies.len()
+        );
+        refresh_studies(SeriesOverviewRequest {
+            backend,
+            tab_idx,
+            generation,
+            pool_id: 0,
+            archive_key,
+            patient_id,
+            studies,
+            thumb_px: self.series_preview_thumb_px,
+            parallelism: self.series_preview_parallel,
+            // Its own handle: a refresh must never be cancelled by, or cancel,
+            // the tab's thumbnail pool.
+            cancel: QueryCancel::new(),
+            queue: Arc::new(ThumbQueue::new()),
+            cache: PreviewCache::open_default(),
+            tx: self.task_tx.clone(),
+            ctx: ctx.clone(),
+        });
+    }
+
+    /// Drop these studies from the in-flight set.
+    pub(in crate::app) fn clear_series_refreshing(&mut self, tab_idx: usize, studies: &[String]) {
+        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let TabContent::PatientOverview {
+            series_refreshing, ..
+        } = &mut tab.content
+        else {
+            return;
+        };
+        for uid in studies {
+            series_refreshing.remove(uid);
+        }
+    }
+
+    /// Fetch thumbnails for whatever is outstanding, after a refresh merged new
+    /// rows in (plan-43 §7).
+    ///
+    /// Extends the live queue when a pool is still running, and starts one only
+    /// when it has drained — two pools on one tab would fetch the same series
+    /// twice.
+    pub(in crate::app) fn pick_up_new_thumbnails(&mut self, tab_idx: usize, ctx: &egui::Context) {
+        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+            return;
+        };
+        let TabContent::PatientOverview {
+            viewer,
+            series_queue,
+            ..
+        } = &tab.content
+        else {
+            return;
+        };
+        let Some(series) = viewer.series.as_ref() else {
+            return;
+        };
+        // The user stopped fetching; a refresh is not a reason to override that.
+        if series.paused {
+            return;
+        }
+        let items = outstanding_items(series);
+        if items.is_empty() {
+            return;
+        }
+        if let Some(queue) = series_queue.as_ref() {
+            queue.extend(items);
+            return;
+        }
+        self.resume_series_overview(tab_idx, ctx);
     }
 
     /// Pick the remaining thumbnails back up after a Stop.
@@ -151,60 +311,51 @@ impl DicomBrowserApp {
     /// A stopped run's queue is gone, so this rebuilds one from the rows still
     /// waiting and starts a fresh pool over it — no metadata re-query, and
     /// nothing already fetched is refetched.
-    fn resume_series_overview(&mut self, bi: usize, ctx: &egui::Context) {
-        let Some(backend) = self.browser_tabs[bi].backend.as_ref().map(Arc::clone) else {
+    fn resume_series_overview(&mut self, tab_idx: usize, ctx: &egui::Context) {
+        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
             return;
         };
-        let Some(connection) = self.browser_tabs[bi].connection.clone() else {
+        let TabContent::PatientOverview {
+            viewer,
+            backend,
+            archive_key,
+            series_queue,
+            series_cancel,
+            series_pool_id,
+            ..
+        } = &mut tab.content
+        else {
             return;
         };
-        let Some(state) = self.browser_tabs[bi].series_overview_state.as_ref() else {
+
+        let Some(series) = viewer.series.as_ref() else {
             return;
         };
-        let generation = state.generation;
-        let items: Vec<_> = state
-            .rows
-            .iter()
-            .filter(|r| r.thumb.is_outstanding())
-            .map(|r| super::super::series_overview::QueueItem {
-                series_uid: r.series_instance_uid.clone(),
-                study_uid: r.study_instance_uid.clone(),
-                modality: r.modality.clone(),
-                reported_count: r.instance_count,
-                meta: SeriesMeta {
-                    series_number: r.series_number.clone(),
-                    series_description: r.series_description.clone(),
-                    series_date: r.series_date.clone(),
-                    series_time: r.series_time.clone(),
-                    study_date: r.study_date.clone(),
-                    study_description: r.study_description.clone(),
-                },
-            })
-            .collect();
+        let generation = series.generation;
+        let items = outstanding_items(series);
         if items.is_empty() {
             return;
         }
-        let patient_id = self.browser_tabs[bi]
-            .patients
-            .get(state.pi)
-            .map(|p| p.patient_id.clone())
-            .unwrap_or_default();
+        let patient_id = viewer.patient_id.clone();
 
         let queue = Arc::new(ThumbQueue::new());
         let cancel = QueryCancel::new();
-        self.browser_tabs[bi].series_overview_pool_id += 1;
-        let pool_id = self.browser_tabs[bi].series_overview_pool_id;
-        self.browser_tabs[bi].series_overview_queue = Some(Arc::clone(&queue));
-        self.browser_tabs[bi].series_overview_cancel = Some(cancel.clone());
+        *series_pool_id += 1;
+        let pool_id = *series_pool_id;
+        *series_queue = Some(Arc::clone(&queue));
+        *series_cancel = Some(cancel.clone());
+
+        let backend = Arc::clone(backend);
+        let archive_key = archive_key.clone();
         self.status = format!("Series overview: fetching {} thumbnail(s)", items.len());
 
         resume_thumbnails(
             SeriesOverviewRequest {
                 backend,
-                browser_id: self.browser_tabs[bi].id,
+                tab_idx,
                 generation,
                 pool_id,
-                archive_key: archive_key(&connection),
+                archive_key,
                 patient_id,
                 studies: Vec::new(),
                 thumb_px: self.series_preview_thumb_px,
@@ -218,4 +369,32 @@ impl DicomBrowserApp {
             items,
         );
     }
+}
+
+/// The rows still waiting on a thumbnail, as queue items.
+///
+/// Shared by Resume and the change-feed refresh so neither can re-queue a
+/// series whose thumbnail is already resolved.
+fn outstanding_items(
+    series: &crate::model::SeriesOverviewState,
+) -> Vec<crate::app::series_overview::QueueItem> {
+    series
+        .rows
+        .iter()
+        .filter(|r| r.thumb.is_outstanding())
+        .map(|r| crate::app::series_overview::QueueItem {
+            series_uid: r.series_instance_uid.clone(),
+            study_uid: r.study_instance_uid.clone(),
+            modality: r.modality.clone(),
+            reported_count: r.instance_count,
+            meta: SeriesMeta {
+                series_number: r.series_number.clone(),
+                series_description: r.series_description.clone(),
+                series_date: r.series_date.clone(),
+                series_time: r.series_time.clone(),
+                study_date: r.study_date.clone(),
+                study_description: r.study_description.clone(),
+            },
+        })
+        .collect()
 }

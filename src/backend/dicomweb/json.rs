@@ -83,34 +83,130 @@ pub(super) fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
     attrs
 }
 
-/// Extract the body of the first part from a multipart/related response.
-/// The boundary is read from the first line of the body (e.g. `--DICOMwebBrokerBoundary`).
-/// Returns `None` if parsing fails (caller should fall back to raw bytes).
-pub(super) fn extract_first_multipart_body(bytes: &[u8]) -> Option<Vec<u8>> {
-    // First line is the boundary delimiter, e.g. "--DICOMwebBrokerBoundary\r\n"
-    let first_crlf = bytes.windows(2).position(|w| w == b"\r\n")?;
-    let delim_bytes = &bytes[..first_crlf]; // includes the leading "--"
+/// Where the body of the first part of a multipart/related response lies.
+///
+/// The boundary is read from the first line of the response (e.g.
+/// `--DICOMwebBrokerBoundary`). When the part declares a `Content-Length` and
+/// the next delimiter sits exactly there, that locates the body at once;
+/// otherwise the delimiter is searched for. Before, the body end was always
+/// found by comparing the delimiter at every byte of the body, which cost over
+/// half a second for a 100 MB RT Dose.
+///
+/// Returns a range into `bytes` so the caller can slice without copying, or
+/// `None` if the response does not parse (use the raw bytes instead).
+pub(super) fn first_multipart_body(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
+    // First line is the boundary delimiter, e.g. "--DICOMwebBrokerBoundary\r\n".
+    let first_crlf = find(bytes, b"\r\n")?;
+    let delimiter = &bytes[..first_crlf];
 
-    // Find the first boundary
-    let start = bytes
-        .windows(delim_bytes.len())
-        .position(|w| w == delim_bytes)?;
+    // The part headers run from that CRLF to the blank line. Searching from the
+    // CRLF itself keeps a part without headers ("--b\r\n\r\nbody") parseable.
+    let headers_len = find(&bytes[first_crlf..], b"\r\n\r\n")?;
+    let headers = &bytes[first_crlf..first_crlf + headers_len];
+    let body_start = first_crlf + headers_len + 4;
 
-    // Skip past it and the following \r\n
-    let after_delim = start + delim_bytes.len();
-    let rest = bytes.get(after_delim..)?;
-
-    // Skip the part headers (ends with \r\n\r\n)
-    let header_end = rest.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let body_start = after_delim + header_end + 4;
-
-    // Find the next boundary to determine body end (\r\n + same delimiter)
+    let next_delimiter = [b"\r\n", delimiter].concat();
+    if let Some(len) = content_length(headers) {
+        let end = body_start.checked_add(len)?;
+        // Trust the header only where the delimiter confirms it.
+        if bytes
+            .get(end..)
+            .is_some_and(|tail| tail.starts_with(&next_delimiter))
+        {
+            return Some(body_start..end);
+        }
+    }
     let body = bytes.get(body_start..)?;
-    let next_delim: Vec<u8> = [b"\r\n", delim_bytes].concat();
-    let body_len = body
-        .windows(next_delim.len())
-        .position(|w| w == next_delim.as_slice())
-        .unwrap_or(body.len());
+    let body_len = find(body, &next_delimiter).unwrap_or(body.len());
+    Some(body_start..body_start + body_len)
+}
 
-    Some(bytes[body_start..body_start + body_len].to_vec())
+/// The `Content-Length` of a multipart part's header block, if it has one.
+fn content_length(headers: &[u8]) -> Option<usize> {
+    headers.split(|&b| b == b'\n').find_map(|line| {
+        let line = std::str::from_utf8(line).ok()?;
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())
+            .flatten()
+    })
+}
+
+/// Position of `needle` in `haystack`. Checks the first byte before comparing
+/// the rest, so searching a binary DICOM body does not run a full comparison at
+/// every position.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let last_start = haystack.len().checked_sub(needle.len())?;
+    (0..=last_start).find(|&i| haystack[i] == first && haystack[i + 1..i + needle.len()] == *rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("--B\r\n{headers}\r\n").into_bytes();
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n--B--\r\n");
+        out
+    }
+
+    fn body_of(response: &[u8]) -> Option<&[u8]> {
+        first_multipart_body(response).map(|r| &response[r])
+    }
+
+    /// With a Content-Length the body is located directly — even one that
+    /// happens to contain the delimiter, which a search would cut short.
+    #[test]
+    fn content_length_locates_the_body() {
+        let body = b"DICM\r\n--B\r\nstill the body";
+        let response = part(
+            &format!(
+                "Content-Type: application/dicom\r\nContent-Length: {}\r\n",
+                body.len()
+            ),
+            body,
+        );
+        assert_eq!(body_of(&response), Some(&body[..]));
+    }
+
+    #[test]
+    fn without_content_length_the_delimiter_is_searched() {
+        let response = part("Content-Type: application/dicom\r\n", b"DICM payload");
+        assert_eq!(body_of(&response), Some(&b"DICM payload"[..]));
+    }
+
+    /// A Content-Length the delimiter does not confirm is ignored, never used to
+    /// truncate or overrun the instance.
+    #[test]
+    fn an_unconfirmed_content_length_falls_back_to_the_search() {
+        for declared in [3, 500] {
+            let response = part(&format!("content-length: {declared}\r\n"), b"DICM payload");
+            assert_eq!(
+                body_of(&response),
+                Some(&b"DICM payload"[..]),
+                "declared {declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_without_headers_parses() {
+        let response = part("", b"DICM");
+        assert_eq!(body_of(&response), Some(&b"DICM"[..]));
+    }
+
+    #[test]
+    fn a_response_that_is_not_multipart_yields_none() {
+        assert_eq!(first_multipart_body(b"--no line break at all"), None);
+    }
+
+    #[test]
+    fn find_locates_the_first_occurrence() {
+        assert_eq!(find(b"a\r\nb\r\n", b"\r\n"), Some(1));
+        assert_eq!(find(b"abc", b"abcd"), None);
+        assert_eq!(find(b"abc", b""), None);
+    }
 }

@@ -2,9 +2,7 @@ use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::backend::{DicomAttribute, Patient};
-use crate::model::RtBundleState;
-use crate::ui::series_overview::SeriesOverviewPanel;
-use crate::ui::tree_view::{SelectionLevel, TreeAction, TreeSelection};
+use crate::ui::tree_view::{SelectionLevel, TreeSelection};
 
 const TAG_MAX_CHARS: usize = 28;
 const NAME_MAX_CHARS: usize = 48;
@@ -16,16 +14,16 @@ const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
 /// panel's tab strip; this is the extension point for adding new structural
 /// representations.
 ///
-/// See `src/ui/doc/three-panel-architecture.md` for the full design.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// RT Bundles and Series Overview moved to the Viewer as the combined
+/// `PatientOverview` tab (plan-39), leaving `QueryAttributes` as the only
+/// variant — kept as an enum rather than dropped so this stays the extension
+/// point for a future content type. See
+/// `src/ui/doc/three-panel-architecture.md` for the full design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StructureViewContent {
     /// DICOM Query/Retrieve attributes for the selected tree node, plus C-FIND search.
     #[default]
     QueryAttributes,
-    /// RT treatment bundle overview (RT Plan + RT Struct + RT Dose groupings).
-    RtBundles,
-    /// Thumbnail overview of every series of a patient, newest first.
-    SeriesOverview,
 }
 
 /// Context passed from the app for the Query Attributes content type.
@@ -49,37 +47,17 @@ pub struct QueryAttributesSearch<'a> {
 
 /// Render the body of the active Structure View tab.
 ///
-/// Dispatches to a content-specific renderer based on `content`; the tab strip
-/// above it is drawn by the caller (`app::tabs::show_structure_tab_strip`).
-///
-/// Returns `true` when the `QueryAttributes` tab's Search or Clear was pressed;
-/// always `false` for tabs that have no such control.
-///
-/// The argument list is long because it is a dispatcher: each tab's context is
-/// independent, and bundling them into one struct would only move the same
-/// fields to the call site.
-#[allow(clippy::too_many_arguments)]
+/// Returns `true` when the `QueryAttributes` tab's Search or Clear was pressed.
 pub fn show_structure_view(
     ui: &mut Ui,
     content: &StructureViewContent,
     patients: &[Patient],
     selection: &TreeSelection,
     search: &mut QueryAttributesSearch,
-    rt_bundle_state: Option<&RtBundleState>,
-    rt_bundle_actions: &mut Vec<TreeAction>,
-    series_overview: &mut SeriesOverviewPanel<'_>,
 ) -> bool {
     match content {
         StructureViewContent::QueryAttributes => {
             show_query_attributes(ui, patients, selection, search)
-        }
-        StructureViewContent::RtBundles => {
-            crate::ui::rt_bundle_viewer::show_rt_bundles(ui, rt_bundle_state, rt_bundle_actions);
-            false
-        }
-        StructureViewContent::SeriesOverview => {
-            crate::ui::series_overview::show_series_overview(ui, series_overview);
-            false
         }
     }
 }

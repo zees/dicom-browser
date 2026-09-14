@@ -84,6 +84,77 @@ pub trait WatchableRoot: Send + Sync {
     fn refresh_studies(&self, study_uids: &[String]) -> Result<Vec<Patient>, BackendError>;
 }
 
+// ---------------------------------------------------------------------------
+// Change feed (plan-41)
+// ---------------------------------------------------------------------------
+
+/// One place the server says something changed.
+///
+/// The study and series UIDs are `None` when the server could only collapse to
+/// patient granularity. A client marks the deepest coordinate it actually has a
+/// row for, so a `None` is not a gap — it is the honest limit of what was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedScope {
+    pub patient_id: String,
+    pub study_instance_uid: Option<String>,
+    pub series_instance_uid: Option<String>,
+}
+
+impl ChangedScope {
+    /// A patient-granularity scope, for a feed that cannot collapse finer.
+    pub fn patient(patient_id: impl Into<String>) -> Self {
+        Self {
+            patient_id: patient_id.into(),
+            study_instance_uid: None,
+            series_instance_uid: None,
+        }
+    }
+}
+
+/// What one poll of a server-side change feed returned.
+#[derive(Debug, Clone, Default)]
+pub struct ChangeBatch {
+    /// Cursor for the next poll.
+    pub last: u64,
+    /// Where changes landed since the previous cursor. Empty is the common case.
+    pub scopes: Vec<ChangedScope>,
+    /// More entries are already waiting: poll again at once instead of sleeping
+    /// out the interval, or a backlog drains one page per interval.
+    pub done: bool,
+    /// Entries were lost — server-side retention overtook the cursor, or the
+    /// server dropped events. No per-patient claim can be trusted.
+    pub truncated: bool,
+}
+
+/// Outcome of a poll. `Err` is transient (timeout, transport); these two are
+/// not.
+#[derive(Debug, Clone)]
+pub enum PollOutcome {
+    /// The feed answered.
+    Batch(ChangeBatch),
+    /// This server has no usable feed, now or ever. Stop polling.
+    ///
+    /// Separate from an empty [`ChangeBatch`] on purpose: "nothing changed" and
+    /// "there is nothing to ask" must not look alike, or the poller keeps
+    /// issuing requests that can never succeed.
+    Unsupported,
+}
+
+/// A backend that can report which patients changed on the server since a
+/// cursor.
+///
+/// Unlike [`WatchableRoot`], nothing local is reconciled — the server holds the
+/// log and answers in terms of patient identity, so there is no index to sync
+/// and no paths to walk.
+pub trait ChangeFeed: Send + Sync {
+    /// Changes after `since`.
+    ///
+    /// `None` establishes a cursor **without replaying history**: the first
+    /// poll after connecting must report nothing, or every patient in the tree
+    /// lights up at once.
+    fn poll_changes(&self, since: Option<u64>) -> Result<PollOutcome, BackendError>;
+}
+
 /// Whether `path` lies inside `root` (or is `root` itself).
 ///
 /// Watch events name absolute paths, but nothing guarantees they belong to the

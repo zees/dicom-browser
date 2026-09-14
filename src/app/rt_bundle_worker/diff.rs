@@ -122,6 +122,7 @@ mod tests {
                 num_rois: 0,
                 ss_date: String::new(),
                 ss_time: String::new(),
+                referenced_images: Default::default(),
             },
         );
     }

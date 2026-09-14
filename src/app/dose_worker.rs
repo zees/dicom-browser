@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
 use dicom_core::Tag;
-use log::warn;
+use log::{info, warn};
 use ndarray::Array3;
 
 use crate::backend::DicomBackend;
@@ -43,7 +43,14 @@ pub(super) fn load_dose_overlay(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    match decode_dose(&backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid) {
+    match decode_dose(
+        &backend,
+        &study_uid,
+        &series_uid,
+        &sop_uid,
+        &sop_class_uid,
+        &mut FirstImageGate::open(),
+    ) {
         Ok((decoded, dose_comment)) => {
             let label = if dose_comment.is_empty() {
                 "RT Dose".to_owned()
@@ -82,7 +89,14 @@ pub(super) fn load_dose_as_primary(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    match decode_dose(&backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid) {
+    match decode_dose(
+        &backend,
+        &study_uid,
+        &series_uid,
+        &sop_uid,
+        &sop_class_uid,
+        &mut FirstImageGate::open(),
+    ) {
         Ok((decoded, dose_comment)) => {
             send_dose_as_primary(&tx, tab_idx, &decoded);
             if !dose_comment.is_empty() {
@@ -158,11 +172,16 @@ fn dose_overlay_layer(decoded: &DecodedDose, label: String) -> OverlayLayer {
 /// the tab's cache are passed in via `cached` and are not fetched again.
 /// With `as_primary` the combined grid replaces the primary MPR volume
 /// (dose-only tab); otherwise it is delivered as the dose-wash overlay.
+///
+/// `gate` holds the pixel conversion back until the tab's first image is up;
+/// pass [`FirstImageGate::open`] when there is nothing to wait for.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_selection(
     backend: Arc<dyn DicomBackend>,
     selection: Vec<(usize, RtDoseInfo)>,
     cached: HashMap<String, DecodedDose>,
     as_primary: bool,
+    mut gate: FirstImageGate,
     tab_idx: usize,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
@@ -200,6 +219,7 @@ pub(super) fn load_dose_selection(
                 &info.series_uid,
                 &info.sop_uid,
                 &info.sop_class_uid,
+                &mut gate,
             ) {
                 Ok((decoded, _comment)) => {
                     newly_decoded.push((info.sop_uid.clone(), decoded.clone()));
@@ -514,7 +534,53 @@ fn resample_and_sum(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
 
 // ── Internal decoder ──────────────────────────────────────────────────────────
 
+/// Holds an RT Dose's pixel conversion back until its tab's first image is up.
+///
+/// Only the conversion waits, not the retrieval: over a network the retrieval
+/// is the slow part and belongs alongside the image load. The conversion is
+/// ~100 ms of CPU for a plan dose, and run alongside the RTSTRUCT parse and the
+/// volume build it measurably delayed the first image.
+pub(super) struct FirstImageGate(Option<mpsc::Receiver<()>>);
+
+/// Longest a dose waits for its tab's first image. A safety net only: the tab
+/// fires the signal when its volume lands and drops it on an error or when it
+/// closes, and either releases the wait at once.
+const FIRST_IMAGE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl FirstImageGate {
+    /// A gate that holds nothing back — the image is up already, or the dose is
+    /// the image.
+    pub(super) fn open() -> Self {
+        Self(None)
+    }
+
+    /// A closed gate and the signal that releases it: send on it, or drop it.
+    pub(super) fn closed() -> (Self, mpsc::Sender<()>) {
+        let (signal, rx) = mpsc::channel();
+        (Self(Some(rx)), signal)
+    }
+
+    /// Block until released (at most [`FIRST_IMAGE_WAIT_MAX`]) and return how
+    /// long that took. Only the first call waits.
+    fn wait(&mut self) -> std::time::Duration {
+        let Some(rx) = self.0.take() else {
+            return std::time::Duration::ZERO;
+        };
+        let started = std::time::Instant::now();
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(FIRST_IMAGE_WAIT_MAX) {
+            warn!(
+                "[dose_worker] first image not up after {} s, converting the dose anyway",
+                FIRST_IMAGE_WAIT_MAX.as_secs()
+            );
+        }
+        started.elapsed()
+    }
+}
+
 /// Decode an RT Dose DICOM object into a `DecodedDose` grid.
+///
+/// The object is retrieved at once; the pixel conversion then waits on `gate`
+/// (see [`FirstImageGate`]).
 ///
 /// Returns `(decoded, dose_comment)`.
 fn decode_dose(
@@ -523,10 +589,21 @@ fn decode_dose(
     series_uid: &str,
     sop_uid: &str,
     sop_class_uid: &str,
+    gate: &mut FirstImageGate,
 ) -> Result<(DecodedDose, String), String> {
+    let t_start = std::time::Instant::now();
     let obj = backend
         .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
         .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
+    let retrieve_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+    let held = gate.wait();
+    if !held.is_zero() {
+        info!(
+            "[load-timing] RTDOSE {sop_uid}: conversion held {:.0} ms for the first image",
+            held.as_secs_f64() * 1000.0
+        );
+    }
 
     // ── Geometry tags ─────────────────────────────────────────────────────────
     let rows = obj
@@ -634,65 +711,23 @@ fn decode_dose(
         .unwrap_or_default();
 
     // ── Pixel data ────────────────────────────────────────────────────────────
+    let t_pixels = std::time::Instant::now();
+    // Borrowed when the value is held as bytes, as it normally is; this used to
+    // copy the whole pixel payload (~100 MB for a plan dose) unconditionally.
     let px_bytes = obj
         .element_opt(TAG_PIXEL_DATA)
         .ok()
         .flatten()
         .ok_or("Missing PixelData tag")?
         .to_bytes()
-        .map_err(|e| format!("Could not read pixel data: {e}"))?
-        .to_vec();
+        .map_err(|e| format!("Could not read pixel data: {e}"))?;
+    let (data, max_dose) = dose_grid_from_pixels(&px_bytes, [nframes, rows, cols], bits, scaling)?;
 
-    let frame_len = rows * cols;
-    if px_bytes.len() < nframes * frame_len * (bits as usize / 8) {
-        return Err(format!(
-            "Pixel data too short: got {} bytes, need {} ({}×{}×{}×{}B)",
-            px_bytes.len(),
-            nframes * frame_len * (bits as usize / 8),
-            nframes,
-            rows,
-            cols,
-            bits / 8,
-        ));
-    }
-
-    let mut data = Array3::<f32>::zeros([nframes, rows, cols]);
-    let mut max_dose: f32 = 0.0;
-
-    match bits {
-        32 => {
-            for z in 0..nframes {
-                for pixel_idx in 0..frame_len {
-                    let byte_off = (z * frame_len + pixel_idx) * 4;
-                    let raw = u32::from_le_bytes([
-                        px_bytes[byte_off],
-                        px_bytes[byte_off + 1],
-                        px_bytes[byte_off + 2],
-                        px_bytes[byte_off + 3],
-                    ]);
-                    let val = raw as f32 * scaling;
-                    data[[z, pixel_idx / cols, pixel_idx % cols]] = val;
-                    if val > max_dose {
-                        max_dose = val;
-                    }
-                }
-            }
-        }
-        16 => {
-            for z in 0..nframes {
-                for pixel_idx in 0..frame_len {
-                    let byte_off = (z * frame_len + pixel_idx) * 2;
-                    let raw = u16::from_le_bytes([px_bytes[byte_off], px_bytes[byte_off + 1]]);
-                    let val = raw as f32 * scaling;
-                    data[[z, pixel_idx / cols, pixel_idx % cols]] = val;
-                    if val > max_dose {
-                        max_dose = val;
-                    }
-                }
-            }
-        }
-        _ => return Err(format!("Unsupported BitsAllocated for RT Dose: {bits}")),
-    }
+    info!(
+        "[load-timing] RTDOSE {sop_uid}: retrieve+object parse {retrieve_ms:.0} ms, \
+         pixel conversion {:.0} ms ({nframes}×{rows}×{cols}, {bits}-bit)",
+        t_pixels.elapsed().as_secs_f64() * 1000.0
+    );
 
     let volume = ImageVolume {
         data,
@@ -715,9 +750,146 @@ fn decode_dose(
     ))
 }
 
+/// Convert RT Dose pixel data into a `[frames, rows, columns]` grid in Gy, and
+/// the grid's maximum (never below 0).
+///
+/// Samples are read little-endian and unsigned and scaled by DoseGridScaling
+/// (3004,000E). The grid is laid out in exactly the order the samples are
+/// stored, so it is built in one pass over the byte chunks rather than by
+/// indexing each voxel — a plan dose has tens of millions of them.
+fn dose_grid_from_pixels(
+    px_bytes: &[u8],
+    [nframes, rows, cols]: [usize; 3],
+    bits: u16,
+    scaling: f32,
+) -> Result<(Array3<f32>, f32), String> {
+    let need = nframes * rows * cols * (bits as usize / 8);
+    if px_bytes.len() < need {
+        return Err(format!(
+            "Pixel data too short: got {} bytes, need {need} ({nframes}×{rows}×{cols}×{}B)",
+            px_bytes.len(),
+            bits / 8,
+        ));
+    }
+    let bytes = &px_bytes[..need];
+    let values: Vec<f32> = match bits {
+        32 => bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 * scaling)
+            .collect(),
+        16 => bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32 * scaling)
+            .collect(),
+        _ => return Err(format!("Unsupported BitsAllocated for RT Dose: {bits}")),
+    };
+    let max = values
+        .iter()
+        .fold(0.0f32, |max, &v| if v > max { v } else { max });
+    let grid = Array3::from_shape_vec([nframes, rows, cols], values)
+        .map_err(|e| format!("RT Dose grid shape: {e}"))?;
+    Ok((grid, max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_gate_does_not_wait() {
+        assert!(FirstImageGate::open().wait().is_zero());
+    }
+
+    /// The tab fires the signal when its volume lands, and drops it on an error
+    /// or when it closes — both must let the dose go ahead.
+    #[test]
+    fn a_gate_is_released_by_its_signal_or_by_dropping_it() {
+        let (mut signalled, signal) = FirstImageGate::closed();
+        signal.send(()).unwrap();
+        assert!(signalled.wait() < std::time::Duration::from_secs(1));
+
+        let (mut dropped, signal) = FirstImageGate::closed();
+        drop(signal);
+        assert!(dropped.wait() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_gate_waits_for_a_later_signal_and_only_once() {
+        let (mut gate, signal) = FirstImageGate::closed();
+        let tab = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = signal.send(());
+        });
+        assert!(gate.wait() >= std::time::Duration::from_millis(20));
+        assert!(gate.wait().is_zero(), "a second wait returns at once");
+        tab.join().unwrap();
+    }
+
+    /// The per-voxel conversion `dose_grid_from_pixels` replaced, kept as the
+    /// reference it must agree with.
+    fn per_voxel_grid(
+        px: &[u8],
+        [nz, ny, nx]: [usize; 3],
+        bits: u16,
+        scaling: f32,
+    ) -> (Array3<f32>, f32) {
+        let mut data = Array3::<f32>::zeros([nz, ny, nx]);
+        let mut max = 0.0f32;
+        let frame_len = ny * nx;
+        let step = bits as usize / 8;
+        for z in 0..nz {
+            for p in 0..frame_len {
+                let off = (z * frame_len + p) * step;
+                let raw = match step {
+                    4 => {
+                        u32::from_le_bytes([px[off], px[off + 1], px[off + 2], px[off + 3]]) as f32
+                    }
+                    _ => u16::from_le_bytes([px[off], px[off + 1]]) as f32,
+                };
+                let v = raw * scaling;
+                data[[z, p / nx, p % nx]] = v;
+                if v > max {
+                    max = v;
+                }
+            }
+        }
+        (data, max)
+    }
+
+    #[test]
+    fn pixel_conversion_matches_the_per_voxel_reference() {
+        let dims = [3, 4, 5];
+        for bits in [16u16, 32] {
+            let len = dims.iter().product::<usize>() * bits as usize / 8;
+            let px: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
+            let (got, got_max) = dose_grid_from_pixels(&px, dims, bits, 0.001).unwrap();
+            let (want, want_max) = per_voxel_grid(&px, dims, bits, 0.001);
+            assert_eq!(got, want, "{bits}-bit grid");
+            assert_eq!(got_max, want_max, "{bits}-bit max");
+        }
+    }
+
+    #[test]
+    fn pixel_conversion_lays_out_frames_rows_columns() {
+        // 2 frames × 1 row × 2 columns, 16-bit samples 1, 2, 3, 4.
+        let px = [1u8, 0, 2, 0, 3, 0, 4, 0];
+        let (grid, max) = dose_grid_from_pixels(&px, [2, 1, 2], 16, 0.5).unwrap();
+        assert_eq!(grid[[0, 0, 1]], 1.0);
+        assert_eq!(grid[[1, 0, 0]], 1.5);
+        assert_eq!(max, 2.0);
+    }
+
+    #[test]
+    fn pixel_conversion_ignores_padding_and_rejects_bad_input() {
+        // Two 16-bit samples plus one byte of padding.
+        let px = [1u8, 0, 2, 0, 0xFF];
+        let (grid, _) = dose_grid_from_pixels(&px, [1, 1, 2], 16, 1.0).unwrap();
+        assert_eq!(grid[[0, 0, 1]], 2.0);
+        let short = dose_grid_from_pixels(&px[..3], [1, 1, 2], 16, 1.0).unwrap_err();
+        assert!(short.contains("too short"), "{short}");
+        let bits = dose_grid_from_pixels(&px, [1, 1, 1], 8, 1.0).unwrap_err();
+        assert!(bits.contains("Unsupported"), "{bits}");
+    }
 
     fn grid(
         origin: [f32; 3],

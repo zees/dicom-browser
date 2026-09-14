@@ -1,4 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::model::overview_view::{OverviewViewOptions, sort_key};
 
 /// Shared data types for the RT Bundle viewer.
 ///
@@ -38,6 +41,22 @@ pub struct RtStructInfo {
     pub ss_date: String,
     /// Raw DICOM TM string from Structure Set Time (3006,0009).
     pub ss_time: String,
+    /// Every image the structure set references, in the order its Referenced
+    /// Frame of Reference Sequence (3006,0010) lists them. Lets a viewer load
+    /// and show the images without waiting for the structure set itself. The
+    /// list is trusted as is: a SOP Instance UID names one unchanging object, so
+    /// it matches what the structure set would say. Empty when unknown.
+    pub referenced_images: Arc<[RtImageRef]>,
+}
+
+/// One image an RT Structure Set references: (3006,0010) › RT Referenced Study
+/// › RT Referenced Series › Contour Image Sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtImageRef {
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +201,55 @@ pub struct RtBundle {
 }
 
 impl RtBundle {
+    /// Whether the bundle has all three of plan, structure set and dose — the
+    /// "✓ complete" state the card and the row both mark.
+    pub fn is_complete(&self) -> bool {
+        self.plan.is_some() && self.structure_set.is_some() && !self.doses.is_empty()
+    }
+
+    /// Sortable `(date, time)` for "sort by date".
+    ///
+    /// RT Plan Date/Time is the bundle's own date; a bundle without a plan
+    /// falls back to its structure set's. RTDOSE carries no date of its own, so
+    /// a dose-only bundle is undated — key `(0, 0)`, which the shared comparator
+    /// sorts last in either direction rather than treating as the epoch.
+    pub fn sort_key(&self) -> (u32, u32) {
+        match (&self.plan, &self.structure_set) {
+            (Some(p), _) if !p.plan_date.trim().is_empty() => {
+                sort_key(&p.plan_date, &p.plan_time, "")
+            }
+            (_, Some(s)) => sort_key(&s.ss_date, &s.ss_time, ""),
+            (Some(p), None) => sort_key(&p.plan_date, &p.plan_time, ""),
+            (None, None) => (0, 0),
+        }
+    }
+
+    /// Free-text match over everything the panel prints: the label, the plan's
+    /// label and name, the structure set label, and each dose's comment, type
+    /// and summation type. Case-insensitive substring.
+    pub fn matches_filter(&self, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return true;
+        }
+        let hit = |s: &str| s.to_lowercase().contains(needle_lower);
+        if hit(&self.label) {
+            return true;
+        }
+        if let Some(p) = &self.plan
+            && (hit(&p.plan_label) || hit(&p.plan_name))
+        {
+            return true;
+        }
+        if let Some(s) = &self.structure_set
+            && hit(&s.ss_label)
+        {
+            return true;
+        }
+        self.doses
+            .iter()
+            .any(|d| hit(&d.dose_comment) || hit(&d.dose_type) || hit(&d.dose_summation_type))
+    }
+
     pub fn compute_label(
         plan: Option<&RtPlanInfo>,
         doses: &[RtDoseInfo],
@@ -345,17 +413,19 @@ pub enum RtBundlePhase {
     Error(String),
 }
 
+/// State of the RT Bundles half of one patient's combined overview tab.
+///
+/// The patient's own name/ID are not here: the combined tab prints them once
+/// in its shared header (`ui::patient_overview`), above both halves.
 #[derive(Debug, Clone)]
 pub struct RtBundleState {
     pub bundles: Vec<RtBundle>,
     pub phase: RtBundlePhase,
-    /// Human-readable description of the query scope, shown in the panel header.
-    pub scope_label: String,
-    /// Index into `DicomBrowserApp::patients` for the patient that owns these bundles.
-    pub pi: usize,
-    /// Study index the scope was opened on, or `None` for the whole patient.
-    /// Kept so Rescan can replay the exact same scope.
-    pub si: Option<usize>,
+    /// Study UIDs this run queried — every study the patient has. Used both to
+    /// detect "same scope" (so a Rescan of the same studies keeps what is on
+    /// screen instead of blanking the panel) and to replay a Rescan without
+    /// going back to a browser tree.
+    pub study_uids: Vec<String>,
     /// Bumped per run; results carrying an older generation are dropped. A
     /// cached phase paints instantly, so a slow reply from a superseded run
     /// must not be allowed to overwrite it (plan-37).
@@ -367,20 +437,29 @@ pub struct RtBundleState {
     /// SOP UID → error for objects whose retrieval failed. They are cached as
     /// failures and not retried until the user rescans.
     pub failed_scans: Vec<(String, String)>,
+    /// Card previews rendered by the discovery sweep, keyed by the SOP UID
+    /// they were rendered from — the anchor RTDOSE for a bundle that has one,
+    /// otherwise the RTSTRUCT. Already decoded to RGBA; the panel only uploads
+    /// a texture. A bundle with no entry falls back to its status box.
+    pub previews: HashMap<String, Arc<crate::model::ThumbImage>>,
+    /// Filter / sort / grid-or-list, shared with the Series Overview.
+    /// Display only: `bundles` is never reordered or filtered in place — the
+    /// collapsing rows' persistent ids are keyed by position in it.
+    pub view: OverviewViewOptions,
 }
 
 impl RtBundleState {
     /// A fresh state for a run that has not produced anything yet.
-    pub fn starting(pi: usize, si: Option<usize>, scope_label: String, generation: u64) -> Self {
+    pub fn starting(study_uids: Vec<String>, generation: u64) -> Self {
         Self {
             bundles: Vec::new(),
             phase: RtBundlePhase::Phase1InProgress,
-            scope_label,
-            pi,
-            si,
+            study_uids,
             generation,
             from_cache: false,
             failed_scans: Vec::new(),
+            previews: HashMap::new(),
+            view: OverviewViewOptions::default(),
         }
     }
 }
@@ -525,6 +604,7 @@ mod tests {
             num_rois: 7,
             ss_date: String::new(),
             ss_time: String::new(),
+            referenced_images: Default::default(),
         }
     }
 
@@ -625,7 +705,10 @@ mod tests {
     fn new_dose_joins_existing_plan() {
         let structs = struct_map(&[ss("SS1", "Organs")]);
         let bundles = assemble_bundles(
-            &[plan("P1", "Plan A", Some("SS1")), plan("P2", "Plan B", None)],
+            &[
+                plan("P1", "Plan A", Some("SS1")),
+                plan("P2", "Plan B", None),
+            ],
             &structs,
             &[
                 linked_dose("D1", Some("P1"), None),
@@ -665,7 +748,11 @@ mod tests {
             without_plan[0].structure_set.as_ref().unwrap().sop_uid,
             "SS1"
         );
-        assert_eq!(without_plan[0].doses.len(), 1, "dose re-homes by RTSTRUCT UID");
+        assert_eq!(
+            without_plan[0].doses.len(),
+            1,
+            "dose re-homes by RTSTRUCT UID"
+        );
     }
 
     /// A dose referencing neither a known plan nor a known structure set opens
@@ -704,7 +791,10 @@ mod tests {
     #[test]
     fn assembly_is_deterministic() {
         let structs = struct_map(&[ss("SS1", "Organs"), ss("SS2", "Spare")]);
-        let plans = [plan("P1", "Plan A", Some("SS1")), plan("P2", "Plan B", None)];
+        let plans = [
+            plan("P1", "Plan A", Some("SS1")),
+            plan("P2", "Plan B", None),
+        ];
         let doses = [
             linked_dose("D1", Some("P1"), None),
             linked_dose("D2", None, Some("SS2")),
@@ -720,11 +810,95 @@ mod tests {
                         x.label.clone(),
                         x.plan.as_ref().map(|p| p.sop_uid.clone()),
                         x.structure_set.as_ref().map(|s| s.sop_uid.clone()),
-                        x.doses.iter().map(|d| d.sop_uid.clone()).collect::<Vec<_>>(),
+                        x.doses
+                            .iter()
+                            .map(|d| d.sop_uid.clone())
+                            .collect::<Vec<_>>(),
                     )
                 })
                 .collect::<Vec<_>>()
         };
         assert_eq!(key(&a), key(&b));
+    }
+
+    // -----------------------------------------------------------------------
+    // Display keys — what the panel sorts and filters on
+    // -----------------------------------------------------------------------
+
+    fn bundle_of(p: Option<RtPlanInfo>, s: Option<RtStructInfo>, d: Vec<RtDoseInfo>) -> RtBundle {
+        RtBundle {
+            label: RtBundle::compute_label(p.as_ref(), &d, s.as_ref()),
+            plan: p,
+            structure_set: s,
+            doses: d,
+        }
+    }
+
+    #[test]
+    fn a_bundle_is_complete_only_with_all_three_components() {
+        assert!(
+            bundle_of(
+                Some(plan("P1", "Prostate", Some("SS1"))),
+                Some(ss("SS1", "Struct")),
+                vec![linked_dose("D1", Some("P1"), None)]
+            )
+            .is_complete()
+        );
+        assert!(
+            !bundle_of(
+                Some(plan("P1", "Prostate", None)),
+                Some(ss("SS1", "S")),
+                vec![]
+            )
+            .is_complete()
+        );
+        assert!(!bundle_of(None, Some(ss("SS1", "S")), vec![]).is_complete());
+    }
+
+    #[test]
+    fn the_bundle_date_is_the_plans_and_falls_back_to_the_structure_sets() {
+        let mut p = plan("P1", "Prostate", Some("SS1"));
+        p.plan_date = "20240115".to_owned();
+        p.plan_time = "143022.000".to_owned();
+        let mut s = ss("SS1", "Struct");
+        s.ss_date = "20231201".to_owned();
+
+        let with_plan = bundle_of(Some(p.clone()), Some(s.clone()), vec![]);
+        assert_eq!(with_plan.sort_key(), (20240115, 14 * 3600 + 30 * 60 + 22));
+
+        // A plan without a date of its own defers to the structure set.
+        let mut undated = p.clone();
+        undated.plan_date = String::new();
+        undated.plan_time = String::new();
+        let fallback = bundle_of(Some(undated), Some(s.clone()), vec![]);
+        assert_eq!(fallback.sort_key(), (20231201, 0));
+
+        // Structure-set-only bundles use their own date.
+        assert_eq!(bundle_of(None, Some(s), vec![]).sort_key(), (20231201, 0));
+    }
+
+    #[test]
+    fn a_dose_only_bundle_is_undated_rather_than_dated_to_the_epoch() {
+        // RTDOSE carries no date, so this must come out as the "unknown" key
+        // the shared comparator sorts last — not as (0, 0) meaning 1st Jan 0.
+        let b = bundle_of(None, None, vec![linked_dose("D1", None, None)]);
+        assert_eq!(b.sort_key(), (0, 0));
+    }
+
+    #[test]
+    fn the_filter_reaches_every_component_the_panel_prints() {
+        let mut p = plan("P1", "Prostate IMRT", Some("SS1"));
+        p.plan_name = "PROST_70Gy".to_owned();
+        let mut d = linked_dose("D1", Some("P1"), None);
+        d.dose_comment = "Boost phase".to_owned();
+        let b = bundle_of(Some(p), Some(ss("SS1", "Pelvis ROIs")), vec![d]);
+
+        assert!(b.matches_filter(""), "an empty filter matches everything");
+        assert!(b.matches_filter("prostate"), "label / plan label");
+        assert!(b.matches_filter("70gy"), "plan name");
+        assert!(b.matches_filter("pelvis"), "structure set label");
+        assert!(b.matches_filter("boost"), "dose comment");
+        assert!(b.matches_filter("plan"), "dose summation type");
+        assert!(!b.matches_filter("lung"));
     }
 }

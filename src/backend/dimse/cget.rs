@@ -2,7 +2,7 @@
 
 use super::BackendError;
 use super::DimseBackend;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::assoc::{base_assoc_opts, establish_dimse_assoc_retrying, with_read_timeout};
 use super::attr::{find_pc_ts, get_str, get_u16, log_dataset_elements_until_error};
 use super::pdu::decode_implicit_le;
 use super::pdu::{
@@ -31,7 +31,7 @@ impl DimseBackend {
         // final RSP) from the bytes-on-the-wire cost (transfer) and the CPU
         // cost (parse), so a slow link can be told apart from a slow archive.
         let t_total = std::time::Instant::now();
-        let _permit = self.acquire_assoc_permit();
+        let permit = self.acquire_assoc_permit();
         let t_assoc = std::time::Instant::now();
         let mut ms_transfer = 0.0f64;
         let mut ms_parse = 0.0f64;
@@ -62,7 +62,7 @@ impl DimseBackend {
             };
         }
 
-        let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET")?;
+        let mut assoc = establish_dimse_assoc_retrying(opts, &self.config, "C-GET")?;
         let ms_establish = t_assoc.elapsed().as_secs_f64() * 1000.0;
         // The acceptor's max PDU length caps how much data rides in one PDU. A
         // peer that negotiates far below what we proposed throttles a
@@ -114,7 +114,9 @@ impl DimseBackend {
             .map_err(|e| BackendError(format!("Send C-GET-RQ: {e}")))?;
 
         // Process interleaved C-STORE-RQ sub-ops and C-GET-RSP.
-        let mut result: Option<DefaultDicomObject> = None;
+        // The first instance received, as (dataset bytes, transfer syntax, SOP
+        // class, SOP instance). Parsed only once the association is released.
+        let mut received: Option<(Vec<u8>, String, String, String)> = None;
 
         'recv: loop {
             // Time blocked on the socket = archive think time + one round trip.
@@ -180,49 +182,10 @@ impl DimseBackend {
                                     store_data.get(..store_data.len().min(8)).unwrap_or(&[])
                                 );
 
-                                // Parse only the first received instance into memory.
-                                if result.is_none() {
-                                    let t_parse = std::time::Instant::now();
-                                    let parsed = parse_as_dcm_object(
-                                        &store_data,
-                                        &store_ts,
-                                        &store_sop_class,
-                                        &store_sop_instance,
-                                    );
-                                    ms_parse += t_parse.elapsed().as_secs_f64() * 1000.0;
-                                    match parsed {
-                                        Ok(obj) => result = Some(obj),
-                                        Err(e) => {
-                                            let tail_offset = store_data.len().saturating_sub(32);
-                                            warn!(
-                                                "C-GET parse error: {e}\n  \
-                                                 sop_class={store_sop_class}\n  \
-                                                 sop_instance={store_sop_instance}\n  \
-                                                 ts={store_ts}\n  \
-                                                 total_bytes={}\n  \
-                                                 leading={:02X?}\n  \
-                                                 trailing (last 32)={:02X?}",
-                                                store_data.len(),
-                                                store_data
-                                                    .get(..store_data.len().min(32))
-                                                    .unwrap_or(&[]),
-                                                store_data.get(tail_offset..).unwrap_or(&[]),
-                                            );
-                                            debug!("C-GET parse error — streaming element dump:");
-                                            log_dataset_elements_until_error(
-                                                &store_data,
-                                                &store_ts,
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    debug!(
-                                        "C-GET sub-op: ignoring duplicate C-STORE for \
-                                         sop_instance={store_sop_instance} (result already set)"
-                                    );
-                                }
-
-                                // Respond with C-STORE-RSP success.
+                                // Acknowledge as soon as the data is in. The response
+                                // is success either way, so parsing first only kept
+                                // the archive — and this association — waiting on our
+                                // CPU; the object is parsed after the release below.
                                 let rsp = build_cstore_rsp(
                                     &store_sop_class,
                                     &store_sop_instance,
@@ -237,6 +200,21 @@ impl DimseBackend {
                                         data: rsp,
                                     }],
                                 });
+
+                                // Keep only the first received instance.
+                                if received.is_none() {
+                                    received = Some((
+                                        store_data,
+                                        store_ts,
+                                        store_sop_class,
+                                        store_sop_instance,
+                                    ));
+                                } else {
+                                    debug!(
+                                        "C-GET sub-op: ignoring duplicate C-STORE for \
+                                         sop_instance={store_sop_instance} (instance already received)"
+                                    );
+                                }
                             }
                             _cf_c_get_rsp => {
                                 match status {
@@ -281,6 +259,48 @@ impl DimseBackend {
 
         let _ = assoc.release();
 
+        // Yield before releasing the semaphore permit so the OS network stack
+        // has a chance to flush the TCP teardown. Without this, the server
+        // briefly sees N+1 simultaneous associations (the old one still closing
+        // and the new one already opening) and rejects with "local limit exceeded".
+        std::thread::yield_now();
+        drop(permit);
+
+        // Parse only now: the archive has its acknowledgement, the association
+        // is released and its slot is free for the next retrieval — for a 7.5 MB
+        // structure set the parse is ~170 ms none of them has to wait for.
+        let mut result: Option<DefaultDicomObject> = None;
+        if let Some((store_data, store_ts, store_sop_class, store_sop_instance)) = received {
+            let t_parse = std::time::Instant::now();
+            let parsed = parse_as_dcm_object(
+                &store_data,
+                &store_ts,
+                &store_sop_class,
+                &store_sop_instance,
+            );
+            ms_parse += t_parse.elapsed().as_secs_f64() * 1000.0;
+            match parsed {
+                Ok(obj) => result = Some(obj),
+                Err(e) => {
+                    let tail_offset = store_data.len().saturating_sub(32);
+                    warn!(
+                        "C-GET parse error: {e}\n  \
+                         sop_class={store_sop_class}\n  \
+                         sop_instance={store_sop_instance}\n  \
+                         ts={store_ts}\n  \
+                         total_bytes={}\n  \
+                         leading={:02X?}\n  \
+                         trailing (last 32)={:02X?}",
+                        store_data.len(),
+                        store_data.get(..store_data.len().min(32)).unwrap_or(&[]),
+                        store_data.get(tail_offset..).unwrap_or(&[]),
+                    );
+                    debug!("C-GET parse error — streaming element dump:");
+                    log_dataset_elements_until_error(&store_data, &store_ts);
+                }
+            }
+        }
+
         // Phase breakdown. `wait` is round trips + archive think time, `xfer`
         // is bytes on the wire, `parse` is CPU. On a high-latency link `wait`
         // dominating means parallelism will help; `xfer` dominating means the
@@ -299,11 +319,6 @@ impl DimseBackend {
             },
         );
 
-        // Yield before releasing the semaphore permit so the OS network stack
-        // has a chance to flush the TCP teardown. Without this, the server
-        // briefly sees N+1 simultaneous associations (the old one still closing
-        // and the new one already opening) and rejects with "local limit exceeded".
-        std::thread::yield_now();
         result.ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
     }
 
@@ -336,7 +351,7 @@ impl DimseBackend {
             };
         }
 
-        let mut assoc = establish_dimse_assoc(opts, &self.config, "C-GET series")?;
+        let mut assoc = establish_dimse_assoc_retrying(opts, &self.config, "C-GET series")?;
 
         debug!(
             "C-GET series-get: association established in {:.0}ms",
@@ -417,6 +432,24 @@ impl DimseBackend {
                                 let store_ts = find_pc_ts(assoc.presentation_contexts(), cmd_pc_id)
                                     .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
 
+                                // Acknowledge as soon as the data is in, before parsing:
+                                // the response is success either way, so an archive
+                                // waiting on it would only be waiting on our CPU.
+                                let rsp = build_cstore_rsp(
+                                    &store_sop_class,
+                                    &store_sop_instance,
+                                    msg_id,
+                                    2,
+                                );
+                                let _ = assoc.send(&Pdu::PData {
+                                    data: vec![PDataValue {
+                                        presentation_context_id: cmd_pc_id,
+                                        value_type: PDataValueType::Command,
+                                        is_last: true,
+                                        data: rsp,
+                                    }],
+                                });
+
                                 match parse_as_dcm_object(
                                     &store_data,
                                     &store_ts,
@@ -440,23 +473,6 @@ impl DimseBackend {
                                     }
                                     Err(e) => warn!("C-GET series parse error: {e}"),
                                 }
-
-                                // Always respond with C-STORE-RSP success so the SCP
-                                // continues sending remaining sub-operations.
-                                let rsp = build_cstore_rsp(
-                                    &store_sop_class,
-                                    &store_sop_instance,
-                                    msg_id,
-                                    2,
-                                );
-                                let _ = assoc.send(&Pdu::PData {
-                                    data: vec![PDataValue {
-                                        presentation_context_id: cmd_pc_id,
-                                        value_type: PDataValueType::Command,
-                                        is_last: true,
-                                        data: rsp,
-                                    }],
-                                });
                             }
                             _cf_c_get_rsp => {
                                 match status {
@@ -626,5 +642,195 @@ impl DimseBackend {
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pdu::{
+        CF_C_STORE_RSP, NO_DATASET, build_command, build_cstore_rq, encode_u16, encode_ui,
+    };
+    use super::*;
+    use crate::config::DimseConfig;
+    use dicom_ul::association::server::ServerAssociationOptions;
+    use std::net::TcpListener;
+
+    const CT_IMAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const CF_C_GET_RSP: u16 = 0x8010;
+
+    /// What the fake archive sends as the sub-operation's data.
+    enum Payload {
+        /// Encoded with the transfer syntax negotiated for CT Image Storage.
+        Dataset(InMemDicomObject),
+        /// Sent as is.
+        Raw(Vec<u8>),
+    }
+
+    /// What the fake archive observed from the viewer.
+    #[derive(Debug, Default)]
+    struct ArchiveSaw {
+        /// Status of the C-STORE-RSP the viewer sent for the sub-operation.
+        store_rsp_status: Option<u16>,
+        /// The viewer released the association after the C-GET completed.
+        released: bool,
+    }
+
+    /// A one-shot C-GET archive on a local port: answers the first C-GET-RQ
+    /// with one C-STORE sub-operation, waits for its C-STORE-RSP, completes the
+    /// C-GET and answers the release.
+    fn fake_archive(
+        payload: Payload,
+        sop_uid: &'static str,
+    ) -> (String, std::thread::JoinHandle<ArchiveSaw>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let archive = std::thread::spawn(move || {
+            let mut saw = ArchiveSaw::default();
+            let (stream, _) = listener.accept().unwrap();
+            let mut opts = ServerAssociationOptions::new()
+                .accept_any()
+                .promiscuous(true)
+                .with_abstract_syntax(STUDY_ROOT_GET);
+            for &sc in STORAGE_CLASSES {
+                opts = opts.with_abstract_syntax(sc);
+            }
+            let mut assoc = opts.establish(stream).unwrap();
+            let pcs = assoc.presentation_contexts().to_vec();
+            let get_pc = pcs
+                .iter()
+                .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET)
+                .expect("C-GET presentation context")
+                .id;
+            let ct_pc = pcs
+                .iter()
+                .find(|pc| pc.abstract_syntax == CT_IMAGE)
+                .expect("CT storage presentation context")
+                .clone();
+
+            let request = assoc.receive().unwrap();
+            let Pdu::PData { data } = request else {
+                panic!("expected the C-GET-RQ, got {request:?}");
+            };
+            let (command, _) = split_command_data(data);
+            let get_msg_id = get_u16(
+                &decode_implicit_le(&command.expect("C-GET-RQ command").1).unwrap(),
+                tags::MESSAGE_ID,
+            );
+
+            let dataset = match payload {
+                Payload::Dataset(obj) => encode_dataset(&obj, &ct_pc.transfer_syntax).unwrap(),
+                Payload::Raw(bytes) => bytes,
+            };
+            assoc
+                .send(&Pdu::PData {
+                    data: vec![
+                        PDataValue {
+                            presentation_context_id: ct_pc.id,
+                            value_type: PDataValueType::Command,
+                            is_last: true,
+                            data: build_cstore_rq(CT_IMAGE, sop_uid, 7),
+                        },
+                        PDataValue {
+                            presentation_context_id: ct_pc.id,
+                            value_type: PDataValueType::Data,
+                            is_last: true,
+                            data: dataset,
+                        },
+                    ],
+                })
+                .unwrap();
+
+            if let Pdu::PData { data } = assoc.receive().unwrap()
+                && let (Some((_, bytes)), _) = split_command_data(data)
+            {
+                let (field, status, _) = parse_command_field_status(&bytes).unwrap();
+                if field == CF_C_STORE_RSP {
+                    saw.store_rsp_status = Some(status);
+                }
+            }
+
+            let get_rsp = build_command(&[
+                (
+                    tags::AFFECTED_SOP_CLASS_UID,
+                    VR::UI,
+                    encode_ui(STUDY_ROOT_GET),
+                ),
+                (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_GET_RSP)),
+                (
+                    tags::MESSAGE_ID_BEING_RESPONDED_TO,
+                    VR::US,
+                    encode_u16(get_msg_id),
+                ),
+                (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(NO_DATASET)),
+                (tags::STATUS, VR::US, encode_u16(0x0000)),
+            ]);
+            assoc
+                .send(&Pdu::PData {
+                    data: vec![PDataValue {
+                        presentation_context_id: get_pc,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: get_rsp,
+                    }],
+                })
+                .unwrap();
+
+            if let Ok(Pdu::ReleaseRQ) = assoc.receive() {
+                saw.released = assoc.send(&Pdu::ReleaseRP).is_ok();
+            }
+            saw
+        });
+        (addr, archive)
+    }
+
+    fn backend_for(address: String) -> DimseBackend {
+        DimseBackend::new(DimseConfig {
+            address,
+            // Bounded, so a broken exchange fails the test instead of hanging it.
+            response_timeout_secs: 10,
+            ..DimseConfig::default()
+        })
+    }
+
+    fn ct_dataset(sop_uid: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, CT_IMAGE),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop_uid),
+            DataElement::new(tags::MODALITY, VR::CS, "CT"),
+        ])
+    }
+
+    /// The acknowledgement goes out as soon as the data is in; the object is
+    /// parsed after the release, and still arrives whole.
+    #[test]
+    fn a_retrieved_instance_is_acknowledged_released_and_parsed() {
+        let (addr, archive) = fake_archive(Payload::Dataset(ct_dataset("1.2.3.4")), "1.2.3.4");
+        let obj = backend_for(addr)
+            .do_cget("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE)
+            .expect("the instance");
+        let saw = archive.join().expect("fake archive");
+
+        assert_eq!(saw.store_rsp_status, Some(0x0000), "{saw:?}");
+        assert!(saw.released, "{saw:?}");
+        let sop = obj
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(sop.trim_end_matches(['\0', ' ']), "1.2.3.4");
+    }
+
+    /// The response never depended on the parse: an instance that does not
+    /// parse is still acknowledged and the association still released; only
+    /// the retrieval itself fails.
+    #[test]
+    fn an_unparseable_instance_is_still_acknowledged_and_released() {
+        let (addr, archive) = fake_archive(Payload::Raw(vec![0xFF; 64]), "1.2.3.5");
+        let got = backend_for(addr).do_cget("1.2.3", "1.2.3.1", "1.2.3.5", CT_IMAGE);
+        let saw = archive.join().expect("fake archive");
+
+        assert!(got.is_err());
+        assert_eq!(saw.store_rsp_status, Some(0x0000), "{saw:?}");
+        assert!(saw.released, "{saw:?}");
     }
 }

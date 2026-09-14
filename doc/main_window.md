@@ -118,15 +118,19 @@ Shows the DICOM attribute tree for the selected instance or query result:
 
 ### RT Bundles Tab
 
-Opened by **View RT Data** from a patient or study context menu. Groups RT objects into _bundles_ (one bundle per treatment plan):
+Opened by **View RT Data** from a patient or study context menu. Groups RT objects into _bundles_ (one bundle per treatment plan). The panel is laid out like the [Series tab](#series-tab) and carries the same controls:
 
-- Each bundle shows whether a Plan, Structure Set, and Dose instance were found (✓ / missing).
-- Each component has a **View** button to open it in the appropriate viewer.
+- The header names the **patient and patient ID**, with the scope — *All studies*, or the study the bundles were loaded from — beneath it. **↻** rescans the scope, re-reading every RT object instead of trusting the cache.
+- **Filter** narrows by bundle label, plan label or name, structure set label, or dose comment / type / summation type. **Sort** by *Date* or *Name*, and the **↓ / ↑** button flips the direction. A bundle's date is its RT Plan Date, falling back to its Structure Set Date; a bundle with neither (a dose-only bundle, since RTDOSE carries no date) sorts last either way.
+- **▦ Grid** shows one card per bundle, each with a rendered **preview**: the dose slice through the grid's maximum — not the geometric middle, which is often air — in the same wash palette the MPR viewer uses, with the structure set's ROI outlines drawn over it in their own display colours. A bundle with a structure set but no dose gets the outlines alone. A translucent strip along the bottom carries a ✓ when Plan, Structure Set and Dose are all present, plus a **P / S / D** badge per component (dimmed when missing, `D×3` when the bundle carries several doses). Below the image are the plan label, then the **RT Plan Name** (300A,0003) with the beam count — the planning system's own name for the plan, shown when it differs from the label the card is titled with — then the date and the ROI / dose counts.
+- Previews cost **no extra retrieval**: the discovery sweep already receives the whole dose grid and contour payload — DIMSE and WADO-RS transfer the entire instance whatever attributes are wanted — so they are rendered on the way past and cached with the scan metadata. A bundle whose preview could not be rendered (a compressed dose grid, say) falls back to the status box with the badges in it. **↻ Rescan** re-renders them.
+- **☰ Detailed list** is the stacked view: each bundle is a collapsible row listing its Plan, Structure Set and Dose lines in full, each with an **Open** button for that instance's attributes, and a **View** button on the header to open the bundle in the appropriate viewer.
+- In grid view, **double-click a card** to open the bundle, and **⋮ in the card's lower-right corner** (or right-click the card) for View plus **Open attributes** of each component.
 - Switch to the **Attributes** tab to read attributes without losing the bundles; close the tab with ✕ to discard them.
 
 ### Series Tab
 
-Opened by **Series Overview** from a patient or study context menu. Shows every series in that scope as a card — thumbnail, modality and series number, description, date and time, and instance count — sorted **newest first**.
+Opened by **Series Overview** from a patient or study context menu. Shows every series in that scope as a card — thumbnail, modality and series number, description, date and time, and instance count — sorted **newest first**. The header names the **patient and patient ID**, with the scope — *All studies*, or the study the overview was opened on — beneath it.
 
 - The thumbnail comes from the **middle instance** of the series (and the middle frame of a multi-frame instance), so it shows representative anatomy rather than the first slice.
 - Series that carry no pixel data — RTSTRUCT, RTPLAN, RTDOSE, SR, KOS, REG, SEG, presentation states — are hidden by the **Images only** default. With it switched off they are listed with their **modality as a glyph** instead of an image, and are never retrieved.
@@ -135,6 +139,8 @@ Opened by **Series Overview** from a patient or study context menu. Shows every 
 - Opening the overview loads each study's series into the browser tree as it queries them, so these actions work on studies you never expanded.
 - The header shows progress (`42 / 310 thumbnails`) while thumbnails are being built, with a **Stop** button; **Resume** picks up where it left off. Stopping only halts thumbnail fetching — the series list keeps loading.
 - **Images only** is on by default, so the overview shows imaging; switch it off to list RT objects and documents alongside. **Filter** narrows by modality or description; **Group by study** adds a heading per study — its description and date — instead of one flat list.
+- **Sort** by *Date* (series date and time, falling back to the study's) or *Name* (series description, falling back to the modality); the **↓ / ↑** button flips the direction. Series whose date cannot be read sort last in both directions rather than pretending to be the oldest.
+- **▦ Grid** is the card view above; **☰ Detailed list** puts one series per full-width row — a small preview, then modality, number and instance count, the description, and the date — which stays readable when the panel is narrow. Double-click, single click and the ⋮ menu work the same in both.
 - Hovering a card shows the full description, the instance the preview came from, and the Series Instance UID.
 
 Thumbnails are cached on disk and shared by every connection to the same archive, so opening the same patient again is immediate. The cache is refreshed automatically: the series list is re-queried every time the overview is opened, new series appear with fresh thumbnails, and a series that has grown since its thumbnail was made is rebuilt. Cache size and thumbnail size are configurable under **Settings → Preview**, which also has a **Clear preview cache** button.
@@ -235,7 +241,9 @@ The status bar spans the full width at the bottom of the window.
 
 ### Settings Dialog
 
-Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
+Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port, download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
+
+**Store layout (Downloads).** On the **General** tab, sets the folder structure the tree's [**Download…**](context_menus.md#download) action writes: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)* — the same three choices a file system connection offers, using the same naming. It applies to every download, including one into a folder that is also a saved connection; a connection's own **Store layout** (below) governs data *sent* into that connection, not downloads.
 
 ### Connection Settings Dialog
 

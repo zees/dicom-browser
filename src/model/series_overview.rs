@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+use crate::model::overview_view::{OverviewViewOptions, sort_key};
+
 /// A decoded thumbnail, ready to be uploaded as a texture.
 ///
 /// RGBA rather than PNG: whoever produced this — the renderer, or a decode of
@@ -80,10 +82,18 @@ impl SeriesPreviewRow {
     /// pretending to be the epoch — a malformed date must not float to the top
     /// of a "latest first" list.
     pub fn sort_key(&self) -> (u32, u32) {
-        let date = parse_da(&self.series_date).or_else(|| parse_da(&self.study_date));
-        match date {
-            Some(d) => (d, parse_tm(&self.series_time).unwrap_or(0)),
-            None => (0, 0),
+        sort_key(&self.series_date, &self.series_time, &self.study_date)
+    }
+
+    /// The name this row sorts under alphabetically: its description, falling
+    /// back to the modality so an undescribed series still lands somewhere
+    /// sensible rather than at the very front under the empty string.
+    pub fn sort_name(&self) -> &str {
+        let desc = self.series_description.trim();
+        if desc.is_empty() {
+            self.modality.trim()
+        } else {
+            desc
         }
     }
 
@@ -102,31 +112,6 @@ impl SeriesPreviewRow {
         .iter()
         .any(|f| f.to_lowercase().contains(needle_lower))
     }
-}
-
-/// `YYYYMMDD` → a sortable integer. Rejects anything else.
-fn parse_da(raw: &str) -> Option<u32> {
-    let d = raw.trim();
-    (d.len() == 8 && d.chars().all(|c| c.is_ascii_digit()))
-        .then(|| d.parse::<u32>().ok())
-        .flatten()
-        .filter(|v| *v > 0)
-}
-
-/// `HHMMSS.FFFFFF` → seconds since midnight. Partial values are accepted; the
-/// fractional part is dropped.
-fn parse_tm(raw: &str) -> Option<u32> {
-    let t: String = raw
-        .trim()
-        .chars()
-        .take_while(|c| *c != '.')
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    if t.len() < 2 {
-        return None;
-    }
-    let n = |a: usize, b: usize| t.get(a..b).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    Some(n(0, 2) * 3600 + n(2, 4) * 60 + n(4, 6))
 }
 
 /// Sort rows newest-first, in place.
@@ -160,21 +145,21 @@ pub enum SeriesOverviewPhase {
     Failed,
 }
 
-/// State of one browser tab's Series Overview.
+/// State of the Series Overview half of one patient's combined overview tab.
+///
+/// The patient's own name/ID are not here: the combined tab prints them once
+/// in its shared header (`ui::patient_overview`), above both halves.
 #[derive(Debug, Clone)]
 pub struct SeriesOverviewState {
     /// Sorted newest-first. Display filters never reorder or remove entries
     /// here — they are applied when drawing.
     pub rows: Vec<SeriesPreviewRow>,
     pub phase: SeriesOverviewPhase,
-    /// Human-readable scope, shown in the panel header.
-    pub scope_label: String,
-    /// Index into *this tab's* patients for the patient that owns these rows.
-    pub pi: usize,
     /// Bumped per open; results carrying an older generation are dropped.
     pub generation: u64,
-    /// Free-text filter (display only).
-    pub filter: String,
+    /// Filter / sort / grid-or-list, shared with the RT Bundles panel.
+    /// Display only: it never reorders or removes anything in `rows`.
+    pub view: OverviewViewOptions,
     /// Hide modalities that carry no pixel data (display only). On by default:
     /// the overview answers "what imaging does this patient have?", and the RT
     /// and document objects are what the RT Bundles tab is for.
@@ -188,14 +173,12 @@ pub struct SeriesOverviewState {
 }
 
 impl SeriesOverviewState {
-    pub fn new(pi: usize, scope_label: String, generation: u64) -> Self {
+    pub fn new(generation: u64) -> Self {
         Self {
             rows: Vec::new(),
             phase: SeriesOverviewPhase::QueryingSeries,
-            scope_label,
-            pi,
             generation,
-            filter: String::new(),
+            view: OverviewViewOptions::default(),
             image_only: true,
             group_by_study: false,
             paused: false,
@@ -290,25 +273,17 @@ mod tests {
     }
 
     #[test]
-    fn partial_times_parse_without_panicking() {
-        assert_eq!(parse_tm("08"), Some(8 * 3600));
-        assert_eq!(parse_tm("0814"), Some(8 * 3600 + 14 * 60));
-        assert_eq!(parse_tm("081432.55"), Some(8 * 3600 + 14 * 60 + 32));
-        assert_eq!(parse_tm(""), None);
-        assert_eq!(parse_tm("x"), None);
-    }
-
-    #[test]
-    fn malformed_dates_are_rejected_rather_than_guessed() {
-        assert_eq!(parse_da("2026031"), None);
-        assert_eq!(parse_da("2026-03-12"), None);
-        assert_eq!(parse_da("00000000"), None);
-        assert_eq!(parse_da("20260312"), Some(20260312));
+    fn a_row_without_a_description_sorts_under_its_modality() {
+        let mut r = row("20260312", "", "", "1");
+        assert_eq!(r.sort_name(), "CT");
+        r.series_description = " Thorax nativ ".to_owned();
+        assert_eq!(r.sort_name(), "Thorax nativ");
     }
 
     #[test]
     fn progress_ignores_rows_that_can_never_have_a_thumbnail() {
-        let mut st = SeriesOverviewState::new(0, "P".to_owned(), 1);
+        let mut st =
+            SeriesOverviewState::new(1);
         let mut a = row("20260312", "", "", "1");
         a.thumb = ThumbState::NotApplicable;
         let mut b = row("20260312", "", "", "2");

@@ -18,5 +18,6 @@ mod worker;
 
 pub(super) use queue::{QueueItem, SeriesMeta, ThumbQueue};
 pub(super) use worker::{
-    SeriesOverviewRequest, StudyScope, resume_thumbnails, run_series_overview_worker,
+    SeriesOverviewRequest, StudyScope, refresh_studies, resume_thumbnails,
+    run_series_overview_worker,
 };

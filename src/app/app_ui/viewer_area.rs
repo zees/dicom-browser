@@ -24,9 +24,10 @@ impl DicomBrowserApp {
                 &[],
                 self.tab_bar_position,
                 &mut self.fhir_state,
+                None,
                 ui,
             );
-            self.handle_tab_actions(actions, ui.ctx());
+            self.handle_tab_actions(actions, ui);
             return;
         }
 
@@ -50,17 +51,55 @@ impl DicomBrowserApp {
             .get(active_group)
             .map(|g| g.tabs.clone())
             .unwrap_or_default();
+
+        // Resolved here as plain field accesses (not behind a `&self` method,
+        // and not inside a closure that would need to capture `self` as a
+        // whole) so the borrow of `self.browser_tabs` this needs can coexist
+        // with the `&mut self.instance_tabs` handed to `show_instance_tabs`
+        // right below — they are disjoint fields, but the borrow checker only
+        // sees that when the field paths are written out directly.
+        let mut overview_ctx = None;
+        if let Some(tab) = self.instance_tabs.get(self.active_tab)
+            && let super::super::types::TabContent::PatientOverview {
+                browser_id,
+                series_queue,
+                stale,
+                ..
+            } = &tab.content
+            && let Some(group_tag) = tab.group.patient()
+        {
+            let bi = self.browser_tabs.iter().position(|t| t.id == *browser_id);
+            let (patients, has_delete_backend): (&[crate::backend::Patient], bool) = match bi {
+                Some(bi) => (
+                    self.browser_tabs[bi].patients.as_slice(),
+                    self.browser_tabs[bi].delete_backend.is_some(),
+                ),
+                None => (&[], false),
+            };
+            let pi = patients.iter().position(|p| {
+                super::super::types::PatientTag::from_patient(p).key() == group_tag.key()
+            });
+            overview_ctx = Some(crate::ui::patient_overview::PatientOverviewCtx {
+                patients,
+                pi,
+                has_delete_backend,
+                thumbs_running: series_queue.is_some(),
+                stale: *stale,
+            });
+        }
+
         let actions = show_instance_tabs(
             &mut self.instance_tabs,
             &mut self.active_tab,
             &visible,
             self.tab_bar_position,
             &mut self.fhir_state,
+            overview_ctx,
             ui,
         );
         // After the strip, which is where a tab click lands.
         self.remember_active_group_tab(&groups);
-        self.handle_tab_actions(actions, ui.ctx());
+        self.handle_tab_actions(actions, ui);
     }
 
     /// Which patient tab is showing: the one holding the active viewer tab.

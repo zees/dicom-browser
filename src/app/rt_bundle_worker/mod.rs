@@ -15,6 +15,11 @@
 //! - **Phase 1** retrieves the new RTPLANs and RTSTRUCTs.
 //! - **Phase 2** retrieves the new RTDOSEs.
 //!
+//! Phases 1 and 2 also *render* what they read: the stop tags bound parsing,
+//! not transfer, so a contour payload and a dose grid have already arrived by
+//! the time `extract` takes its scalars from them. `preview` turns them into a
+//! card image on the way past, at no retrieval cost — see that module.
+//!
 //! Each phase re-derives the whole bundle list with
 //! [`assemble_bundles`](crate::model::assemble_bundles) rather than patching
 //! the previous one. Assembly is pure and cheap, and re-deriving is the only
@@ -23,6 +28,7 @@
 
 mod diff;
 mod extract;
+mod preview;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
@@ -30,8 +36,8 @@ use std::sync::{Arc, mpsc};
 use log::{debug, error, info, warn};
 
 use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
-use crate::model::{RtBundle, RtDoseInfo, RtPlanInfo, RtStructInfo, assemble_bundles};
-use crate::rt_bundle_cache::{CachedRtScope, RtBundleCache, RtKind};
+use crate::model::{RtBundle, RtDoseInfo, RtPlanInfo, RtStructInfo, ThumbImage, assemble_bundles};
+use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
 use self::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT};
@@ -42,9 +48,10 @@ use super::types::{RtBundleUpdate, TaskResult};
 /// the only place that knows about the browser tab.
 pub(in crate::app) struct RtBundleRequest {
     pub backend: Arc<dyn DicomBackend>,
-    /// Identifies the browser tab that asked, so a late reply lands on the tab
-    /// that started the query rather than on whichever is active when it lands.
-    pub browser_id: u64,
+    /// Index of the `PatientOverview` viewer tab that asked, so a late reply
+    /// lands on the tab that started the query rather than on whichever is
+    /// active when it lands.
+    pub tab_idx: usize,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     pub archive_key: String,
@@ -68,6 +75,17 @@ struct WorkingSet {
     doses: HashMap<String, RtDoseInfo>,
     /// SOP UID → error for retrievals that failed, live or remembered.
     failed: Vec<(String, String)>,
+    /// Rendered card previews, keyed by the SOP UID they were rendered from —
+    /// the RTDOSE for a bundle that has one, the RTSTRUCT otherwise. Loaded
+    /// from the cache and added to as the sweep renders new ones.
+    previews: HashMap<String, Arc<ThumbImage>>,
+    /// RTSTRUCT SOP UID → its drawable outlines, for the length of this sweep
+    /// only. Phase 1 fills it; Phase 2's doses draw from it. Never cached: the
+    /// rendered PNG is what is worth keeping.
+    outlines: HashMap<String, preview::StructOutlines>,
+    /// Bundle keys that already have a dose preview this sweep — see
+    /// [`WorkingSet::wants_dose_preview`].
+    previewed_bundles: HashSet<String>,
 }
 
 impl WorkingSet {
@@ -101,6 +119,9 @@ impl WorkingSet {
                 .map(|(uid, info)| (uid.clone(), info.clone()))
                 .collect(),
             failed,
+            previews: HashMap::new(),
+            outlines: HashMap::new(),
+            previewed_bundles: HashSet::new(),
         }
     }
 
@@ -121,14 +142,20 @@ impl WorkingSet {
 
         let mut plans: Vec<RtPlanInfo> = self.plans.values().cloned().collect();
         plans.sort_by(|a, b| {
-            key(&a.study_uid, &a.series_uid, &a.sop_uid)
-                .cmp(&key(&b.study_uid, &b.series_uid, &b.sop_uid))
+            key(&a.study_uid, &a.series_uid, &a.sop_uid).cmp(&key(
+                &b.study_uid,
+                &b.series_uid,
+                &b.sop_uid,
+            ))
         });
 
         let mut doses: Vec<RtDoseInfo> = self.doses.values().cloned().collect();
         doses.sort_by(|a, b| {
-            key(&a.study_uid, &a.series_uid, &a.sop_uid)
-                .cmp(&key(&b.study_uid, &b.series_uid, &b.sop_uid))
+            key(&a.study_uid, &a.series_uid, &a.sop_uid).cmp(&key(
+                &b.study_uid,
+                &b.series_uid,
+                &b.sop_uid,
+            ))
         });
 
         // Only structure sets we actually resolved are candidates for a
@@ -136,8 +163,11 @@ impl WorkingSet {
         // an empty "Unknown Bundle" row with nothing in it.
         let mut structs: Vec<&RtStructInfo> = self.structs.values().collect();
         structs.sort_by(|a, b| {
-            key(&a.study_uid, &a.series_uid, &a.sop_uid)
-                .cmp(&key(&b.study_uid, &b.series_uid, &b.sop_uid))
+            key(&a.study_uid, &a.series_uid, &a.sop_uid).cmp(&key(
+                &b.study_uid,
+                &b.series_uid,
+                &b.sop_uid,
+            ))
         });
         let struct_uids: Vec<String> = structs.iter().map(|s| s.sop_uid.clone()).collect();
 
@@ -149,7 +179,78 @@ impl WorkingSet {
             generation,
             bundles: self.bundles(),
             failed: self.failed.clone(),
+            previews: self.previews.clone(),
         }
+    }
+
+    /// Every SOP UID a card could anchor a preview on, in this working set.
+    fn preview_anchors(&self) -> Vec<String> {
+        let mut uids: Vec<String> = self
+            .doses
+            .keys()
+            .chain(self.structs.keys())
+            .cloned()
+            .collect();
+        uids.sort();
+        uids.dedup();
+        uids
+    }
+
+    /// Fill `previews` from the cache for everything already known.
+    ///
+    /// Decoding happens here, on the worker thread: the UI thread must never
+    /// decode an image while laying out a frame.
+    fn load_cached_previews(&mut self, cache: &RtBundleCache, archive_key: &str) {
+        let anchors = self.preview_anchors();
+        let blobs = cache.previews(archive_key, &anchors);
+        for (uid, blob) in blobs {
+            match crate::app::series_overview::thumb::decode_cached_png(&blob.png, blob.w, blob.h) {
+                Ok(img) => {
+                    self.previews.insert(uid, Arc::new(img));
+                }
+                Err(e) => debug!("[rt_bundle_worker] cached preview {uid} unreadable: {e}"),
+            }
+        }
+    }
+
+    /// Whether this dose is worth rendering a preview for.
+    ///
+    /// A plan with 30 beam doses would otherwise render 30 images to show one:
+    /// the card anchors on the PLAN-family dose whenever there is one
+    /// (`initial_dose_selection`), so those always render, and a non-PLAN dose
+    /// renders only when nothing has covered its bundle yet — which is what
+    /// gives a beam-dose-only bundle an image. Ordering within a batch is not
+    /// guaranteed, so at worst one extra render per bundle happens when a beam
+    /// dose is seen before its plan dose.
+    fn wants_dose_preview(&mut self, dose: &RtDoseInfo) -> bool {
+        if dose.is_plan_family() {
+            return true;
+        }
+        let key = dose
+            .referenced_plan_uid
+            .clone()
+            .or_else(|| dose.referenced_rtstruct_uid.clone())
+            .unwrap_or_else(|| dose.sop_uid.clone());
+        self.previewed_bundles.insert(key)
+    }
+
+    /// The outlines a dose should draw, resolved the same way the bundle
+    /// grouping resolves a dose to a structure set: its own reference first,
+    /// then its plan's.
+    fn outlines_for_dose(&self, dose: &RtDoseInfo) -> Option<&preview::StructOutlines> {
+        let via_dose = dose
+            .referenced_rtstruct_uid
+            .as_deref()
+            .and_then(|uid| self.outlines.get(uid));
+        via_dose.or_else(|| {
+            let plan_uid = dose.referenced_plan_uid.as_deref()?;
+            let ss_uid = self
+                .plans
+                .get(plan_uid)?
+                .referenced_rtstruct_uid
+                .as_deref()?;
+            self.outlines.get(ss_uid)
+        })
     }
 }
 
@@ -178,7 +279,7 @@ pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
 fn run(req: RtBundleRequest) {
     let RtBundleRequest {
         backend,
-        browser_id,
+        tab_idx,
         generation,
         archive_key,
         study_uids,
@@ -199,12 +300,18 @@ fn run(req: RtBundleRequest) {
     // ------------------------------------------------------------------
 
     if ignore_cache {
-        info!("[rt_bundle_worker] rescan: dropping cached rows for {} study(ies)", study_uids.len());
+        info!(
+            "[rt_bundle_worker] rescan: dropping cached rows for {} study(ies)",
+            study_uids.len()
+        );
         cache.forget_studies(&archive_key, &study_uids);
     }
     let cached = cache.scope_rows(&archive_key, &study_uids);
     if !cached.is_empty() {
-        let seed = WorkingSet::from_whole_cache(&cached);
+        let mut seed = WorkingSet::from_whole_cache(&cached);
+        // Cached previews paint with the cached bundles, so a re-open shows the
+        // cards complete before any query has run.
+        seed.load_cached_previews(&cache, &archive_key);
         debug!(
             "[rt_bundle_worker] cache hit: {} plan(s), {} struct(s), {} dose(s)",
             seed.plans.len(),
@@ -212,7 +319,7 @@ fn run(req: RtBundleRequest) {
             seed.doses.len()
         );
         send(TaskResult::RtBundlesCached {
-            browser_id,
+            tab_idx,
             update: seed.update(generation),
         });
     }
@@ -237,7 +344,7 @@ fn run(req: RtBundleRequest) {
     if series_by_study.is_empty() {
         // Anything painted from the cache stays on screen behind the banner.
         send(TaskResult::RtBundlesError {
-            browser_id,
+            tab_idx,
             generation,
             message: "No series could be queried for the selected scope.".to_owned(),
         });
@@ -299,6 +406,7 @@ fn run(req: RtBundleRequest) {
     );
 
     let mut work = WorkingSet::from_cache(&cached, &usable);
+    work.load_cached_previews(&cache, &archive_key);
 
     // Partition the retrieval list by modality, keeping the sorted order.
     let by_modality = |pred: fn(&str) -> bool| -> Vec<String> {
@@ -338,7 +446,7 @@ fn run(req: RtBundleRequest) {
     );
 
     send(TaskResult::RtBundlesPhase1 {
-        browser_id,
+        tab_idx,
         update: work.update(generation),
     });
 
@@ -359,7 +467,7 @@ fn run(req: RtBundleRequest) {
     );
 
     send(TaskResult::RtBundlesPhase2 {
-        browser_id,
+        tab_idx,
         update: work.update(generation),
     });
 
@@ -367,6 +475,33 @@ fn run(req: RtBundleRequest) {
     // deliberately left alone — see `RtBundleCache::mark_seen`.
     let live_uids: Vec<String> = live.keys().cloned().collect();
     cache.mark_seen(&archive_key, &live_uids);
+}
+
+/// File a rendered preview twice: as a blob for the cache, and as decoded RGBA
+/// for the UI. Encoding once and decoding the PNG we just made would be wasted
+/// work, so the renderer hands back both forms.
+fn keep_preview(
+    blobs: &mut Vec<PreviewBlob>,
+    live: &mut HashMap<String, Arc<ThumbImage>>,
+    sop_uid: &str,
+    study_uid: &str,
+    rendered: preview::RenderedPreview,
+) {
+    live.insert(
+        sop_uid.to_owned(),
+        Arc::new(ThumbImage {
+            rgba: rendered.rgba,
+            w: rendered.w,
+            h: rendered.h,
+        }),
+    );
+    blobs.push(PreviewBlob {
+        sop_uid: sop_uid.to_owned(),
+        study_uid: study_uid.to_owned(),
+        png: rendered.png,
+        w: rendered.w,
+        h: rendered.h,
+    });
 }
 
 /// Retrieve one modality's new instances, extract their metadata, write it to
@@ -406,6 +541,7 @@ fn retrieve(
     let mut plans: Vec<RtPlanInfo> = Vec::new();
     let mut structs: Vec<RtStructInfo> = Vec::new();
     let mut doses: Vec<RtDoseInfo> = Vec::new();
+    let mut previews: Vec<PreviewBlob> = Vec::new();
 
     let batch = backend.get_instance_objects(&items, Some(stop_tag), &mut |out| {
         let sop_uid = out.item.sop_uid.clone();
@@ -418,11 +554,39 @@ fn retrieve(
                 }
                 RtKind::Struct => {
                     let info = extract::rtstruct_info(out.item, &obj);
+                    // The contours are in hand exactly here and nowhere else:
+                    // render the fallback preview and keep the outlines for
+                    // Phase 2's doses to draw over.
+                    let outlines = preview::outlines_from_rtstruct(&obj);
+                    if let Some(rendered) = preview::render_outline_preview(&outlines) {
+                        keep_preview(
+                            &mut previews,
+                            &mut work.previews,
+                            &info.sop_uid,
+                            &info.study_uid,
+                            rendered,
+                        );
+                    }
+                    work.outlines.insert(sop_uid.clone(), outlines);
                     work.structs.insert(sop_uid, info.clone());
                     structs.push(info);
                 }
                 RtKind::Dose => {
                     let info = extract::dose_info(out.item, &obj);
+                    if work.wants_dose_preview(&info) {
+                        match preview::render_dose_preview(&obj, work.outlines_for_dose(&info)) {
+                            Ok(rendered) => keep_preview(
+                                &mut previews,
+                                &mut work.previews,
+                                &info.sop_uid,
+                                &info.study_uid,
+                                rendered,
+                            ),
+                            // A preview is a nicety: the card falls back to its
+                            // status box and the bundle is unaffected.
+                            Err(e) => debug!("[rt_bundle_worker] no preview for {sop_uid}: {e}"),
+                        }
+                    }
                     work.doses.insert(sop_uid, info.clone());
                     doses.push(info);
                 }
@@ -438,6 +602,7 @@ fn retrieve(
     if let Err(e) = batch {
         error!("[rt_bundle_worker] {kind:?} batch failed: {e}");
     }
+    cache.put_previews(archive_key, &previews);
 
     // One transaction per modality rather than one per object.
     match kind {

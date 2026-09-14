@@ -306,7 +306,7 @@ fn beam_display_name(beam: &RtPlanBeam) -> String {
 /// the drawn leaf-body length in the standalone viewer, so a leaf that has
 /// crossed past the midline still frames and renders as a full leaf. Independent
 /// of the jaws, so it works for partial-jaw plans (e.g. ASYMY with an X MLC).
-fn max_leaf_travel(beam: &RtPlanBeam) -> f32 {
+pub(crate) fn max_leaf_travel(beam: &RtPlanBeam) -> f32 {
     beam.control_points
         .iter()
         .flat_map(|cp| cp.mlc_leaf_positions_mm.iter().flatten())

@@ -173,6 +173,9 @@ impl FhirBackend {
             tls_client_cert: self.auth.client_cert.clone(),
             tls_client_key: self.auth.client_key.clone(),
             query_on_connect: true,
+            // Retrieval-only backend for WADO fetches through an
+            // ImagingStudy.endpoint; nothing polls it for changes.
+            change_poll_secs: 0,
         }));
         cache.insert(url, Arc::clone(&backend));
         Ok(backend)

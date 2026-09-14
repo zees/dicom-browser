@@ -47,6 +47,31 @@ pub enum SelectionLevel {
 
 const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
 
+/// Marker for a patient whose server-side data this tree does not show
+/// (plan-41). The same amber as the tab-level badge in `browser_body.rs`, so
+/// the two read as one idea at two scopes; the *glyph* differs from the search
+/// hit's `●` because two near-identical orange dots on one row meaning
+/// unrelated things is exactly what would confuse.
+const CHANGED_COLOR: Color32 = Color32::from_rgb(0xE8, 0xA3, 0x3D);
+const CHANGED_HINT: &str = "New data on the server — press ⟳ to reload.";
+
+/// The change-feed marks for one tab, borrowed for rendering.
+///
+/// Grouped rather than passed as three more arguments: `show_tree`'s list is
+/// already at the `too_many_arguments` threshold, and these three are always
+/// read together.
+///
+/// All three are keyed by **DICOM identity** — patient ID and Instance UIDs —
+/// never by tree position, because they are written by a background poll that
+/// knows nothing about the current tree and must survive it being re-sorted or
+/// rebuilt. A study or series mark also marks its ancestors, so a collapsed
+/// patient still shows that something below it moved.
+pub struct ChangeMarks<'a> {
+    pub patients: &'a HashSet<String>,
+    pub studies: &'a HashSet<String>,
+    pub series: &'a HashSet<String>,
+}
+
 #[derive(Default, Clone)]
 pub struct SearchMarks {
     pub active: bool,
@@ -210,19 +235,16 @@ pub enum TreeAction {
         /// Modality string used to label the new tab (e.g. "RTPLAN").
         modality: String,
     },
-    /// User selected "View RT Data" on a Patient or Study node.
-    /// `si` is `None` for patient scope, `Some(si)` for a single study.
-    /// Discover the RT objects in a patient/study scope and group them into
-    /// bundles. `ignore_cache` is the Rescan path: drop the scope's cached
-    /// metadata first and read every object from the archive again.
-    ViewRtData {
-        pi: usize,
-        si: Option<usize>,
-        ignore_cache: bool,
-    },
-    /// User selected "Series Overview" on a Patient or Study node.
-    /// `si` is `None` for patient scope, `Some(si)` for a single study.
-    ViewSeriesOverview { pi: usize, si: Option<usize> },
+    /// User selected "Patient Overview" on a Patient node: open-or-focus that
+    /// patient's combined Viewer tab and run *both* halves — every series in
+    /// the patient, and the RT objects grouped into bundles.
+    ///
+    /// The two used to be separate entries (`Series Overview` / `View RT
+    /// Data`), also offered at study level. Once plan-39 merged both panels
+    /// into one always-both-visible tab, triggering only one half left the
+    /// other empty for no reason the user could see, so there is now a single
+    /// patient-level trigger.
+    ViewPatientOverview { pi: usize },
     /// User chose "Create DicomLocator" – generate a shareable UID-based URI for this scope.
     CreateDicomLocator {
         pi: usize,
@@ -256,6 +278,15 @@ pub enum TreeAction {
     /// User chose "Create Zip file…" on any hierarchy level.
     /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
     CreateZip {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
+    /// User chose "Download…" on any hierarchy level: copy the scope's files
+    /// into a folder the user picks (plan-42). `si`/`ri`/`ii` are `None` for
+    /// levels above the chosen scope, exactly as for `CreateZip`.
+    Download {
         pi: usize,
         si: Option<usize>,
         ri: Option<usize>,
@@ -600,16 +631,8 @@ pub fn patient_menu(
         });
         ui.close();
     }
-    if ui.button("View RT Data").clicked() {
-        actions.push(TreeAction::ViewRtData {
-            pi,
-            si: None,
-            ignore_cache: false,
-        });
-        ui.close();
-    }
-    if ui.button("Series Overview").clicked() {
-        actions.push(TreeAction::ViewSeriesOverview { pi, si: None });
+    if ui.button("Patient Overview").clicked() {
+        actions.push(TreeAction::ViewPatientOverview { pi });
         ui.close();
     }
     if has_fhir_backend && ui.button("Create Notification").clicked() {
@@ -619,6 +642,22 @@ pub fn patient_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: None,
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: None,
             ri: None,
@@ -675,18 +714,6 @@ pub fn study_menu(
         });
         ui.close();
     }
-    if ui.button("View RT Data").clicked() {
-        actions.push(TreeAction::ViewRtData {
-            pi,
-            si: Some(si),
-            ignore_cache: false,
-        });
-        ui.close();
-    }
-    if ui.button("Series Overview").clicked() {
-        actions.push(TreeAction::ViewSeriesOverview { pi, si: Some(si) });
-        ui.close();
-    }
     if has_fhir_backend {
         if ui.button("View ImagingStudy").clicked() {
             actions.push(TreeAction::ViewImagingStudy { pi, si });
@@ -700,6 +727,22 @@ pub fn study_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: None,
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: Some(si),
             ri: None,
@@ -775,6 +818,22 @@ pub fn series_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: None,
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: Some(si),
             ri: Some(ri),
@@ -912,6 +971,22 @@ pub fn instance_menu(
     ui.separator();
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
+            ii: Some(ii),
+        });
+        ui.close();
+    }
+    if ui
+        .button("Download…")
+        .on_hover_text(
+            "Copy these files into a folder on disk. The folder structure is \
+             set in Settings \u{2192} General \u{2192} Downloads.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::Download {
             pi,
             si: Some(si),
             ri: Some(ri),
@@ -1090,6 +1165,7 @@ pub fn show_tree(
     selection: &mut TreeSelection,
     open_attribute_files: &[(String, String)],
     search_marks: &SearchMarks,
+    changed: &ChangeMarks<'_>,
     instance_refs: &HashMap<String, InstanceReferences>,
     has_ref_backend: bool,
     has_delete_backend: bool,
@@ -1155,6 +1231,10 @@ pub fn show_tree(
                     if search_marks.active && search_marks.patients.contains(&pi) {
                         ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                     }
+                    if changed.patients.contains(&patient.patient_id) {
+                        ui.label(RichText::new("✚").color(CHANGED_COLOR).small())
+                            .on_hover_text(CHANGED_HINT);
+                    }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
                     if patient_selected && state.scroll_to_selection != PendingScroll::None {
                         resp.scroll_to_me(state.scroll_to_selection.align());
@@ -1172,6 +1252,13 @@ pub fn show_tree(
                     }
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
+                    }
+                    if ui
+                        .small_button("👁")
+                        .on_hover_text("Patient Overview")
+                        .clicked()
+                    {
+                        actions.push(TreeAction::ViewPatientOverview { pi });
                     }
                     let menu_resp = row_menu_button(ui, ("pat_menu", pi), &resp, patient_selected);
                     wire_row_menu(&resp, &menu_resp, |ui| {
@@ -1205,6 +1292,10 @@ pub fn show_tree(
                                 .clicked();
                             if search_marks.active && search_marks.studies.contains(&(pi, si)) {
                                 ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
+                            }
+                            if changed.studies.contains(&study.study_instance_uid) {
+                                ui.label(RichText::new("✚").color(CHANGED_COLOR).small())
+                                    .on_hover_text(CHANGED_HINT);
                             }
                             let resp = ui.selectable_label(study_selected, &study_label);
                             if study_selected && state.scroll_to_selection != PendingScroll::None {
@@ -1343,6 +1434,12 @@ pub fn show_tree(
                                         ui.label(
                                             RichText::new("●").color(SEARCH_HIT_COLOR).small(),
                                         );
+                                    }
+                                    if changed.series.contains(&series.series_instance_uid) {
+                                        ui.label(
+                                            RichText::new("✚").color(CHANGED_COLOR).small(),
+                                        )
+                                        .on_hover_text(CHANGED_HINT);
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
                                     if ser_selected

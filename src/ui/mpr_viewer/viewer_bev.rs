@@ -51,7 +51,6 @@ impl MprViewer {
         if self.bev_state.active_beam != beam_index {
             self.bev_state.active_beam = beam_index;
             self.bev_state.active_control_point = 0;
-            self.bev_state.base_extent_mm = 150.0;
             self.bev_state.invalidate();
         }
     }
@@ -63,90 +62,21 @@ impl MprViewer {
         let max_index = beam.control_points.len().saturating_sub(1) as i32;
         let next =
             (self.bev_state.active_control_point as i32 + delta).clamp(0, max_index) as usize;
+        self.set_bev_control_point(next);
+    }
+
+    /// Jump to one control point of the active beam, clamped to what the beam
+    /// has. Everything derived from the beam geometry is invalidated, exactly as
+    /// for a single step.
+    pub(super) fn set_bev_control_point(&mut self, index: usize) {
+        let Some(beam) = self.active_beam() else {
+            return;
+        };
+        let next = index.min(beam.control_points.len().saturating_sub(1));
         if self.bev_state.active_control_point != next {
             self.bev_state.active_control_point = next;
             self.bev_state.invalidate();
         }
-    }
-
-    pub(super) fn zoom_bev(&mut self, scroll_delta: f32) {
-        if scroll_delta == 0.0 {
-            return;
-        }
-        self.bev_state.zoom = crate::ui::zoom::zoom_by_scroll(self.bev_state.zoom, scroll_delta);
-        self.bev_state.invalidate();
-    }
-
-    pub(super) fn adjust_bev_windowing(&mut self, delta_x: f32, delta_y: f32) {
-        if delta_x == 0.0 && delta_y == 0.0 {
-            return;
-        }
-        self.bev_state.window_width = (self.bev_state.window_width + delta_x as f64 * 2.0).max(1.0);
-        self.bev_state.window_center -= delta_y as f64 * 2.0;
-        self.bev_state.invalidate();
-    }
-
-    pub(super) fn ensure_bev_texture(&mut self, ctx: &egui::Context, size_px: usize) {
-        if let Some(rx) = &self.bev_state.pending
-            && let Ok(BevRenderMsg { image, extent_mm }) = rx.try_recv()
-        {
-            self.bev_state.tex =
-                Some(ctx.load_texture("mpr_bev", image, self.slice_texture_options()));
-            self.bev_state.extent_mm = extent_mm;
-            self.bev_state.pending = None;
-        }
-
-        let Some(vol) = self.volume.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let Some(beam) = self.active_beam().cloned() else {
-            return;
-        };
-        let Some(control_point) = self.active_control_point().cloned() else {
-            return;
-        };
-
-        let size_px = size_px.max(128);
-        if self.bev_state.requested_size_px != size_px {
-            self.bev_state.requested_size_px = size_px;
-            self.bev_state.invalidate();
-        }
-        if !self.bev_state.dirty || self.bev_state.pending.is_some() {
-            if self.bev_state.pending.is_some() {
-                ctx.request_repaint();
-            }
-            return;
-        }
-
-        let iop = self.iop_or_identity();
-        let patient_position = self.patient_position(Some(&beam));
-        let base_extent_mm = bev::beam_extent_mm(&beam, &vol, iop, patient_position);
-        self.bev_state.base_extent_mm = base_extent_mm;
-        let render_extent_mm = (base_extent_mm / self.bev_state.zoom.max(0.1)).max(1.0);
-        let wc = self.bev_state.window_center;
-        let ww = self.bev_state.window_width;
-        let (tx, rx) = mpsc::channel();
-        let ctx2 = ctx.clone();
-        self.bev_state.pending = Some(rx);
-        self.bev_state.dirty = false;
-        rayon::spawn(move || {
-            let result = bev::render_bev_image(
-                &vol,
-                iop,
-                &beam,
-                &control_point,
-                patient_position,
-                wc,
-                ww,
-                size_px,
-                render_extent_mm,
-            );
-            let _ = tx.send(BevRenderMsg {
-                image: result.image,
-                extent_mm: result.extent_mm,
-            });
-            ctx2.request_repaint();
-        });
     }
 
     pub(super) fn ensure_beam_plane_texture(

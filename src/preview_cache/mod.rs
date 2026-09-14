@@ -24,8 +24,6 @@ use std::path::PathBuf;
 
 use crate::config::config_dir;
 
-pub use crate::sqlite_cache::archive_key;
-
 pub use maintenance::CacheStats;
 
 /// Generation of the thumbnail renderer. Bump this whenever

@@ -1,7 +1,6 @@
 use egui::{Color32, RichText};
 
-use crate::ui::series_overview::SeriesOverviewPanel;
-use crate::ui::structure_view::{self, QueryAttributesSearch, StructureViewContent};
+use crate::ui::structure_view::{self, QueryAttributesSearch};
 use crate::ui::tree_view;
 
 use super::super::DicomBrowserApp;
@@ -339,52 +338,18 @@ impl DicomBrowserApp {
         ui.ctx().data_mut(|d| d.insert_persisted(width_id, width));
     }
 
-    /// Render the Structure View pane: its tab strip, then the active tab's
-    /// content plus that tab's search / RT bundle actions.
+    /// Render the Structure View pane: its tab strip, then the Attributes tab's
+    /// content plus its search actions. RT Bundles and Series Overview moved to
+    /// the Viewer as the combined `PatientOverview` tab (plan-39).
     fn show_structure_view_body(&mut self, ui: &mut egui::Ui) {
-        // ── Tab strip ───────────────────────────────────────────────────────
         // The panel has no title tab of its own: "Structure View" named the
-        // container and nothing else, so the content tabs are the top level
+        // container and nothing else, so the content tab is the top level
         // here, level with the browser and patient strips. The strip's trailing
         // ✕ carries what the title tab's did — hide the panel.
-        //
-        // The RT Bundles tab exists exactly while this browser tab has bundle
-        // state; closing it discards that state (the query can be re-run from
-        // the tree's "View RT Data").
-        let bi = self.active_browser;
-        let strip_actions = show_structure_tab_strip(
-            ui,
-            &self.browser_tabs[bi].structure_view_content,
-            self.browser_tabs[bi].rt_bundle_state.is_some(),
-            self.browser_tabs[bi].series_overview_state.is_some(),
-        );
-        for action in strip_actions {
+        for action in show_structure_tab_strip(ui) {
             match action {
-                StructureTabAction::Select(content) => {
-                    self.browser_tabs[bi].structure_view_content = content;
-                }
-                StructureTabAction::CloseRtBundles => {
-                    self.browser_tabs[bi].rt_bundle_state = None;
-                    self.browser_tabs[bi].structure_view_content =
-                        StructureViewContent::QueryAttributes;
-                }
-                StructureTabAction::CloseSeriesOverview => {
-                    self.close_series_overview(bi);
-                }
                 StructureTabAction::HidePanel => self.show_structure_view = false,
             }
-        }
-        // A tab whose state vanished (bundles closed above, or a stale
-        // selection) falls back to the always-present Attributes tab.
-        if self.browser_tabs[bi].structure_view_content == StructureViewContent::RtBundles
-            && self.browser_tabs[bi].rt_bundle_state.is_none()
-        {
-            self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
-        }
-        if self.browser_tabs[bi].structure_view_content == StructureViewContent::SeriesOverview
-            && self.browser_tabs[bi].series_overview_state.is_none()
-        {
-            self.browser_tabs[bi].structure_view_content = StructureViewContent::QueryAttributes;
         }
 
         // ── Active tab body ─────────────────────────────────────────────────
@@ -399,40 +364,13 @@ impl DicomBrowserApp {
             pending: tab.search.pending,
             total: tab.search.total,
         };
-        let mut rt_bundle_actions = Vec::new();
-        let mut overview_actions = Vec::new();
-        // The Series cards raise the same `TreeAction`s the tree's series menu
-        // does; kept separate from `rt_bundle_actions` only because both are
-        // borrowed at once, and drained into the same handler below.
-        let mut overview_tree_actions = Vec::new();
-        let mut visible_series = std::collections::HashSet::new();
-        let mut overview_panel = SeriesOverviewPanel {
-            state: tab.series_overview_state.as_mut(),
-            textures: &mut tab.series_overview_textures,
-            visible: &mut visible_series,
-            actions: &mut overview_actions,
-            patients: &tab.patients,
-            tree_actions: &mut overview_tree_actions,
-            has_delete_backend: tab.delete_backend.is_some(),
-            thumbs_running: tab.series_overview_queue.is_some(),
-        };
         let search_triggered = structure_view::show_structure_view(
             ui,
             &tab.structure_view_content,
             &tab.patients,
             &tab.selection,
             &mut search_ctx,
-            tab.rt_bundle_state.as_ref(),
-            &mut rt_bundle_actions,
-            &mut overview_panel,
         );
-        // Tell the thumbnail pool what is on screen, so those cards are fetched
-        // first. Only worth doing while the tab is actually showing.
-        if tab.structure_view_content == StructureViewContent::SeriesOverview
-            && let Some(queue) = tab.series_overview_queue.as_ref()
-        {
-            queue.set_visible(visible_series);
-        }
         if close_request {
             // Esc in an empty search field: close the panel and drop highlights.
             self.browser_tabs[self.active_browser].search.active = false;
@@ -454,13 +392,6 @@ impl DicomBrowserApp {
                 self.start_search_queries(self.active_browser, ui.ctx());
             }
         }
-        rt_bundle_actions.append(&mut overview_tree_actions);
-        if !rt_bundle_actions.is_empty() {
-            self.handle_tree_actions(rt_bundle_actions, ui);
-        }
-        for action in overview_actions {
-            self.handle_series_overview_action(action, ui);
-        }
     }
     /// Browser panel body for a connected tab: header, load progress,
     /// empty-state hints and the patient/study tree.
@@ -474,10 +405,14 @@ impl DicomBrowserApp {
                 // The folder changed underneath us and the index has already
                 // been reconciled; only the tree is behind (plan-35 4.4).
                 if self.browser_tabs[self.active_browser].folder_changed {
-                    ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(0xE8, 0xA3, 0x3D)))
-                        .on_hover_text(
-                            "This folder changed on disk. Press ⟳ to show the new contents.",
-                        );
+                    ui.label(
+                        egui::RichText::new("●").color(egui::Color32::from_rgb(0xE8, 0xA3, 0x3D)),
+                    )
+                    .on_hover_text(
+                        "There is data this tree does not show — a folder changed on \
+                         disk, or the server reported a change that cannot be pointed \
+                         at here. Press ⟳ to reload.",
+                    );
                 }
                 if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
                     for v in &mut self.browser_tabs[self.active_browser]
@@ -588,6 +523,11 @@ impl DicomBrowserApp {
                     &mut tab.selection,
                     &open_attribute_files,
                     &tab.search_marks,
+                    &tree_view::ChangeMarks {
+                        patients: &tab.changed_patients,
+                        studies: &tab.changed_studies,
+                        series: &tab.changed_series,
+                    },
                     &tab.instance_refs,
                     has_ref_backend,
                     has_delete_backend,

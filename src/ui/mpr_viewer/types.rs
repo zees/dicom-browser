@@ -2,7 +2,8 @@
 // Internal data types — shared across all mpr_viewer sub-modules.
 // ---------------------------------------------------------------------------
 
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 
 use egui::{ColorImage, TextureHandle};
 
@@ -57,7 +58,6 @@ pub(super) enum InfoPaneKind {
     DoseWash,
     Markers,
     Registration,
-    Bev,
     Dvh,
     MlcView,
     ThreeD,
@@ -85,19 +85,103 @@ pub(super) struct BevRenderMsg {
     pub(super) extent_mm: f32,
 }
 
+/// What the MLC view draws behind the aperture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MlcBackground {
+    /// The reconstructed oblique image in the beam's isocenter plane (plus the
+    /// dose wash), with the structures cut by that same plane.
+    Image,
+    /// No image at all: every visible ROI drawn as the shadow it casts on the
+    /// isocenter plane, which is the outline the aperture is judged against.
+    RoiProjection,
+}
+
+/// Line segments in a 2D plane's own mm coordinates — what slicing or
+/// projecting a structure mesh against a plane produces.
+pub(super) type PlaneSegments = Vec<([f32; 2], [f32; 2])>;
+
+/// Per-structure beam's-eye shadows, cached for one beam geometry.
+///
+/// Keyed by [`ShadowKey`] and indexed by **structure index**, which is identity
+/// — the entries are grown and addressed by that index, never reordered or
+/// filtered. `None` means "not computed yet"; a structure whose shadow is
+/// genuinely empty stores `Some(vec![])`, so it is not recomputed.
+pub(super) struct RoiShadowCache {
+    pub(super) key: ShadowKey,
+    /// Outlines for `key`, filled in by the worker as each one lands.
+    pub(super) per_structure: Vec<Option<PlaneSegments>>,
+    /// Outlines from the geometry this cache replaced, kept as a stand-in for
+    /// the entries not yet recomputed. Projecting a structure takes long enough
+    /// to see, and dropping the old outline meanwhile made the ROIs blink out of
+    /// the picture on every control point. Same indexing; emptied whenever the
+    /// structures themselves change, since then the old outlines belong to
+    /// something else.
+    pub(super) previous: Vec<Option<PlaneSegments>>,
+    /// The worker projecting `key`. Dropping it closes the channel the worker
+    /// sends on, but a worker only notices that between structures — see
+    /// [`Self::cancel`] for how one is actually stopped.
+    pub(super) pending: Option<mpsc::Receiver<RoiShadowMsg>>,
+    /// Set when the job for a superseded geometry should give up. The worker
+    /// polls it every few milliseconds' worth of triangles, so the pool is free
+    /// for the replacement job almost at once rather than after the old one has
+    /// ground through a body contour nobody is waiting for any more.
+    pub(super) cancel: Arc<AtomicBool>,
+}
+
+/// One structure's finished shadow, on its way back from the worker.
+pub(super) struct RoiShadowMsg {
+    /// Structure index — identity, see [`RoiShadowCache`].
+    pub(super) index: usize,
+    pub(super) segments: PlaneSegments,
+}
+
+/// The beam geometry a [`RoiShadowCache`] was built for. Compared by the raw
+/// float bits: the projection is recomputed deterministically each frame, so
+/// exact equality is the right test — anything else would recompute forever.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ShadowKey {
+    pub(super) mask_generation: u64,
+    /// The lattice the meshes were reconstructed on. A new volume replaces every
+    /// mesh without necessarily bumping the generation, and the shadows must go
+    /// with them.
+    pub(super) mask_dims: (usize, usize, usize),
+    pub(super) mask_spacing: [u32; 3],
+    pub(super) structure_count: usize,
+    pub(super) iso: [u32; 3],
+    pub(super) right: [u32; 3],
+    pub(super) up: [u32; 3],
+    pub(super) beam_dir: [u32; 3],
+    /// Source-axis distance bits, or `0` when the plan states none (parallel
+    /// projection).
+    pub(super) sad: u32,
+}
+
+impl ShadowKey {
+    /// Whether both keys describe the same set of reconstructed structures, and
+    /// so differ only in where the beam is pointing. Outlines may stand in for
+    /// each other across such a change, and only such a change.
+    pub(super) fn same_structures(&self, other: &Self) -> bool {
+        self.mask_generation == other.mask_generation
+            && self.mask_dims == other.mask_dims
+            && self.mask_spacing == other.mask_spacing
+            && self.structure_count == other.structure_count
+    }
+}
+
 pub(super) struct BevState {
     pub(super) active_beam: usize,
     pub(super) active_control_point: usize,
-    pub(super) requested_size_px: usize,
-    pub(super) base_extent_mm: f32,
-    pub(super) extent_mm: f32,
-    pub(super) zoom: f32,
     pub(super) window_center: f64,
     pub(super) window_width: f64,
-    pub(super) tex: Option<TextureHandle>,
-    pub(super) dirty: bool,
-    pub(super) pending: Option<mpsc::Receiver<BevRenderMsg>>,
     pub(super) mlc_view_zoom: f32,
+    /// Draw every leaf at its full length, the way the standalone MLC viewer
+    /// does, instead of fading out only the leaves that move during the beam.
+    pub(super) mlc_full_leaves: bool,
+    /// What the MLC view draws behind the aperture.
+    pub(super) mlc_background: MlcBackground,
+    /// Shadows for [`MlcBackground::RoiProjection`]; `None` until that mode is
+    /// switched on, and dropped whenever the beam geometry changes.
+    pub(super) mlc_roi_shadows: Option<RoiShadowCache>,
     /// Oblique CT slice at the beam isocenter plane (background for MLC view).
     pub(super) beam_plane_tex: Option<TextureHandle>,
     pub(super) beam_plane_pending: Option<mpsc::Receiver<BevRenderMsg>>,
@@ -115,16 +199,12 @@ impl BevState {
         Self {
             active_beam: 0,
             active_control_point: 0,
-            requested_size_px: 0,
-            base_extent_mm: 150.0,
-            extent_mm: 150.0,
-            zoom: 1.5,
             window_center: 40.0,
             window_width: 400.0,
-            tex: None,
-            dirty: true,
-            pending: None,
             mlc_view_zoom: 1.0,
+            mlc_full_leaves: false,
+            mlc_background: MlcBackground::Image,
+            mlc_roi_shadows: None,
             beam_plane_tex: None,
             beam_plane_pending: None,
             beam_plane_dirty: true,
@@ -135,23 +215,18 @@ impl BevState {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.dirty = true;
         self.beam_plane_dirty = true;
     }
 
     pub(super) fn reset(&mut self) {
         self.active_beam = 0;
         self.active_control_point = 0;
-        self.requested_size_px = 0;
-        self.base_extent_mm = 150.0;
-        self.extent_mm = 150.0;
-        self.zoom = 1.5;
         self.window_center = 40.0;
         self.window_width = 400.0;
-        self.tex = None;
-        self.dirty = true;
-        self.pending = None;
         self.mlc_view_zoom = 1.0;
+        self.mlc_full_leaves = false;
+        self.mlc_background = MlcBackground::Image;
+        self.mlc_roi_shadows = None;
         self.beam_plane_tex = None;
         self.beam_plane_pending = None;
         self.beam_plane_dirty = true;
@@ -218,7 +293,7 @@ use super::structure_mesh::StructureMesh;
 pub(super) struct StructureMaskCache {
     pub(super) dims: (usize, usize, usize), // (nz, ny, nx)
     pub(super) spacing: (f32, f32, f32),    // (dz, dy, dx)
-    pub(super) per_structure: Vec<Option<StructureMesh>>,
+    pub(super) per_structure: Vec<Option<Arc<StructureMesh>>>,
 }
 
 #[derive(Clone)]

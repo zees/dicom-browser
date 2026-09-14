@@ -80,6 +80,9 @@ impl DicomBrowserApp {
                 .as_ref()
                 .unwrap(),
         );
+        // A structure set the patient's RT Bundles have scanned lists its
+        // images, so they can start arriving before the structure set does.
+        let cached = self.rtstruct_info_for_patient(pi, &sop_uid);
         std::thread::spawn(move || {
             load_rtstruct_into_mpr(
                 backend,
@@ -87,6 +90,7 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
+                cached,
                 tab_idx,
                 tx,
                 ctx,
@@ -454,10 +458,19 @@ impl DicomBrowserApp {
         dose_sop_uid: Option<&str>,
         ss_sop_uid: Option<&str>,
     ) {
-        let Some(state) = self.browser_tabs[self.active_browser]
-            .rt_bundle_state
-            .as_ref()
-        else {
+        // The RT Bundles state now lives on the patient's own `PatientOverview`
+        // tab rather than a per-connection singleton — find that tab by the
+        // same patient group the newly-opened tab (`tab_idx`) was just filed
+        // under.
+        let Some(group) = self.instance_tabs.get(tab_idx).map(|t| t.group.clone()) else {
+            return;
+        };
+        let Some(state) = self.instance_tabs.iter().find_map(|t| match &t.content {
+            TabContent::PatientOverview { viewer, .. } if t.group.same_tab(&group) => {
+                viewer.rt_bundles.as_ref()
+            }
+            _ => None,
+        }) else {
             return;
         };
 
