@@ -30,7 +30,13 @@ impl AttributeRenderer for ImageOrientationPatientRenderer {
         keyword == "ImageOrientationPatient"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         // Parse the six decimal strings
         let parts: Vec<f64> = value
             .split('\\')
@@ -124,7 +130,13 @@ impl AttributeRenderer for FrameOfReferenceTransformationMatrixRenderer {
         keyword == "FrameOfReferenceTransformationMatrix"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         let parts: Vec<f64> = value
             .split('\\')
             .filter_map(|s| s.trim().parse().ok())

@@ -23,7 +23,13 @@ impl AttributeRenderer for PixelDataRenderer {
     fn matches(&self, _tag: &Tag, keyword: &str, _vr: &str) -> bool {
         keyword == "PixelData"
     }
-    fn render(&self, ui: &mut egui::Ui, _value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        _value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         // Should not normally be reached — show_detail_dialog intercepts first.
         ui.label(egui::RichText::new("Image rendered in adapted view.").italics());
     }
@@ -46,7 +52,13 @@ impl AttributeRenderer for RawRenderer {
         true
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         let mut v = value.to_owned();
         ui.add(
             egui::TextEdit::multiline(&mut v)
