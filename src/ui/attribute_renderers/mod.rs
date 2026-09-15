@@ -47,7 +47,29 @@ pub trait AttributeRenderer: Send + Sync {
     ///
     /// `value` is the full, untruncated raw DICOM string.
     /// `multiplicity` is the VM (value multiplicity) count.
-    fn render(&self, ui: &mut egui::Ui, value: &str, multiplicity: u32);
+    /// `ctx` describes where the attribute sits in the dataset.
+    fn render(&self, ui: &mut egui::Ui, value: &str, multiplicity: u32, ctx: &RenderContext);
+}
+
+/// Where a rendered attribute sits in the dataset, for renderers whose view
+/// depends on sibling attributes of an enclosing sequence item (e.g. a
+/// contour's ROIDisplayColor).
+#[derive(Debug, Clone, Default)]
+pub struct RenderContext {
+    /// Primitive `(tag, display value)` pairs of each enclosing sequence item,
+    /// innermost item first.  Empty for a top-level attribute.
+    pub enclosing_items: Vec<Vec<(Tag, String)>>,
+}
+
+impl RenderContext {
+    /// Value of `tag` in the nearest enclosing item that defines it.
+    pub fn enclosing_value(&self, tag: Tag) -> Option<&str> {
+        self.enclosing_items.iter().find_map(|item| {
+            item.iter()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, v)| v.as_str())
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

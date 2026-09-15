@@ -27,6 +27,42 @@ pub(super) fn collect_visible_rows(nodes: &[AttrNode], depth: usize) -> Vec<(&At
     rows
 }
 
+/// Primitive attributes of every sequence item enclosing visible row
+/// `row_idx`, innermost item first (the shape of `RenderContext`).  Ancestors
+/// are found by walking back to rows of smaller depth; an item's collapsed
+/// children are still in `children`.  The row's own node is left out.
+pub(super) fn enclosing_item_attrs(
+    rows: &[(&AttrNode, usize)],
+    row_idx: usize,
+) -> Vec<Vec<(Tag, String)>> {
+    let Some(&(target, mut depth)) = rows.get(row_idx) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for &(node, d) in rows[..row_idx].iter().rev() {
+        if depth == 0 {
+            break;
+        }
+        if d >= depth {
+            continue;
+        }
+        depth = d;
+        if matches!(node.value, NodeValue::SequenceItem { .. }) {
+            items.push(
+                node.children
+                    .iter()
+                    .filter(|c| !std::ptr::eq(*c, target))
+                    .filter_map(|c| match &c.value {
+                        NodeValue::Primitive { display, .. } => Some((c.tag, display.clone())),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    items
+}
+
 pub(super) fn collect_all_rows(nodes: &[AttrNode], depth: usize) -> Vec<(&AttrNode, usize)> {
     let mut rows = Vec::new();
     for node in nodes {
@@ -447,4 +483,79 @@ pub(super) fn copy_attr_selection(
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prim(tag: Tag, display: &str) -> AttrNode {
+        AttrNode {
+            tag,
+            keyword: String::new(),
+            value: NodeValue::Primitive {
+                vr: "DS".to_owned(),
+                multiplicity: 1,
+                display: display.to_owned(),
+            },
+            children: Vec::new(),
+            expanded: false,
+        }
+    }
+
+    fn seq(tag: Tag, items: Vec<Vec<AttrNode>>) -> AttrNode {
+        AttrNode {
+            tag,
+            keyword: String::new(),
+            value: NodeValue::Sequence {
+                item_count: items.len(),
+                display: String::new(),
+            },
+            children: items
+                .into_iter()
+                .enumerate()
+                .map(|(index, children)| AttrNode {
+                    tag,
+                    keyword: String::new(),
+                    value: NodeValue::SequenceItem { index },
+                    children,
+                    expanded: true,
+                })
+                .collect(),
+            expanded: true,
+        }
+    }
+
+    #[test]
+    fn enclosing_item_attrs_reaches_roi_contour_item() {
+        let color = Tag(0x3006, 0x002A);
+        let geom_type = Tag(0x3006, 0x0042);
+        let data = Tag(0x3006, 0x0050);
+        let tree = vec![
+            prim(Tag(0x0008, 0x0016), "1.2.840.10008.5.1.4.1.1.481.3"),
+            seq(
+                Tag(0x3006, 0x0039),
+                vec![vec![
+                    prim(color, "255\\0\\0"),
+                    seq(
+                        Tag(0x3006, 0x0040),
+                        vec![vec![
+                            prim(geom_type, "CLOSED_PLANAR"),
+                            prim(data, "1\\2\\3"),
+                        ]],
+                    ),
+                ]],
+            ),
+        ];
+        let rows = collect_visible_rows(&tree, 0);
+        let row_idx = rows.iter().position(|(n, _)| n.tag == data).unwrap();
+
+        let items = enclosing_item_attrs(&rows, row_idx);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], vec![(geom_type, "CLOSED_PLANAR".to_owned())]);
+        assert_eq!(items[1], vec![(color, "255\\0\\0".to_owned())]);
+
+        // A top-level attribute has no enclosing item.
+        assert!(enclosing_item_attrs(&rows, 0).is_empty());
+    }
 }

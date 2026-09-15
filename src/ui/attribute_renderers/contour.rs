@@ -1,7 +1,7 @@
 use dicom_core::Tag;
 use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 
-use super::AttributeRenderer;
+use super::{AttributeRenderer, RenderContext};
 
 // ---------------------------------------------------------------------------
 // ContourData  (3006,0050)
@@ -11,9 +11,14 @@ use super::AttributeRenderer;
 // the two patient axes with the largest extent and draws them as a closed
 // outline plus one dot per vertex.  Hovering a dot shows its exact x/y/z (mm),
 // mirroring the raw-mode contour dots in the MPR viewer.  Ctrl+scroll / pinch
-// zooms about the pointer, dragging pans, double-click refits.
+// zooms about the pointer, dragging pans, double-click refits.  The outline
+// uses the ROIDisplayColor of the enclosing ROI Contour item when present.
 
 const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
+const TAG_ROI_DISPLAY_COLOR: Tag = Tag(0x3006, 0x002A);
+
+/// Outline colour when no enclosing item defines a usable ROIDisplayColor.
+const DEFAULT_LINE_COLOR: Color32 = Color32::from_rgb(90, 170, 250);
 
 /// Axis labels indexed by patient-axis (0 = X, 1 = Y, 2 = Z).
 const AXIS_LABELS: [&str; 3] = ["X", "Y", "Z"];
@@ -57,6 +62,17 @@ impl ViewState {
     }
 }
 
+/// Parses an ROIDisplayColor value (`R\G\B`, IS, 0–255) leniently, clamping
+/// each component like the RTSTRUCT loader does.
+fn parse_display_color(value: &str) -> Option<Color32> {
+    let vals: Vec<u8> = value
+        .split('\\')
+        .filter_map(|s| s.trim().parse::<i32>().ok())
+        .map(|v| v.clamp(0, 255) as u8)
+        .collect();
+    (vals.len() >= 3).then(|| Color32::from_rgb(vals[0], vals[1], vals[2]))
+}
+
 pub(super) struct ContourDataRenderer;
 
 impl AttributeRenderer for ContourDataRenderer {
@@ -70,7 +86,7 @@ impl AttributeRenderer for ContourDataRenderer {
         *tag == TAG_CONTOUR_DATA || keyword == "ContourData"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32, ctx: &RenderContext) {
         // Parse the flat float list into x/y/z triples.
         let flat: Vec<f64> = value
             .split('\\')
@@ -113,20 +129,37 @@ impl AttributeRenderer for ContourDataRenderer {
             (order[1], order[0])
         };
 
-        // Header: point count, projection plane, and the flat-axis midpoint.
+        let roi_color = ctx
+            .enclosing_value(TAG_ROI_DISPLAY_COLOR)
+            .and_then(parse_display_color);
+        let line_color = roi_color.unwrap_or(DEFAULT_LINE_COLOR);
+
+        // Header: point count, projection plane, the flat-axis midpoint, and
+        // the ROI colour swatch when one was found.
         let flat_mid = (min[flat_axis] + max[flat_axis]) / 2.0;
-        ui.label(
-            egui::RichText::new(format!(
-                "{} points · plane {}–{} · {} ≈ {:.1} mm",
-                points.len(),
-                AXIS_LABELS[hor],
-                AXIS_LABELS[ver],
-                AXIS_LABELS[flat_axis],
-                flat_mid,
-            ))
-            .small()
-            .color(Color32::GRAY),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} points · plane {}–{} · {} ≈ {:.1} mm",
+                    points.len(),
+                    AXIS_LABELS[hor],
+                    AXIS_LABELS[ver],
+                    AXIS_LABELS[flat_axis],
+                    flat_mid,
+                ))
+                .small()
+                .color(Color32::GRAY),
+            );
+            if let Some(c) = roi_color {
+                let (swatch, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().rect_filled(swatch, 2.0, c);
+                ui.label(
+                    egui::RichText::new(format!("ROI color {}\\{}\\{}", c.r(), c.g(), c.b()))
+                        .small()
+                        .color(Color32::GRAY),
+                );
+            }
+        });
         ui.add_space(4.0);
 
         // Pan/zoom state persists across frames in egui memory, keyed by the
@@ -201,7 +234,6 @@ impl AttributeRenderer for ContourDataRenderer {
         let screen: Vec<Pos2> = points.iter().map(map).collect();
 
         // Closed outline, then a dot per vertex.
-        let line_color = Color32::from_rgb(90, 170, 250);
         painter.add(egui::Shape::closed_line(
             screen.clone(),
             Stroke::new(1.0, line_color.gamma_multiply(0.6)),

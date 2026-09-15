@@ -21,7 +21,13 @@ impl AttributeRenderer for DtRenderer {
         vr == "DT"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         let values: Vec<&str> = value.split('\\').collect();
         for (i, v) in values.iter().enumerate() {
             if values.len() > 1 {
@@ -85,7 +91,13 @@ impl AttributeRenderer for DaRenderer {
         vr == "DA"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         let values: Vec<&str> = value.split('\\').collect();
         for (i, v) in values.iter().enumerate() {
             if values.len() > 1 {
@@ -125,7 +137,13 @@ impl AttributeRenderer for TmRenderer {
         vr == "TM"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         let values: Vec<&str> = value.split('\\').collect();
         for (i, v) in values.iter().enumerate() {
             if values.len() > 1 {

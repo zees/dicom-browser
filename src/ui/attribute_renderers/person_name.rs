@@ -31,7 +31,13 @@ impl AttributeRenderer for PnRenderer {
         vr == "PN"
     }
 
-    fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32) {
+    fn render(
+        &self,
+        ui: &mut egui::Ui,
+        value: &str,
+        _multiplicity: u32,
+        _ctx: &super::RenderContext,
+    ) {
         let persons: Vec<&str> = value.split('\\').collect();
         for (person_idx, person_raw) in persons.iter().enumerate() {
             if persons.len() > 1 {

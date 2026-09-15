@@ -2,10 +2,11 @@ use super::AttributeEditorDialog;
 use super::detail_dialog::{AttributeDetailState, ViewMode};
 use super::helpers::{
     SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS, collect_visible_rows, copy_attr_selection,
-    highlighted_label, prim_val, row_context_menu, toggle_expanded_by_visible_row,
-    truncate_preview,
+    enclosing_item_attrs, highlighted_label, prim_val, row_context_menu,
+    toggle_expanded_by_visible_row, truncate_preview,
 };
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use crate::ui::attribute_renderers::RenderContext;
 use crate::ui::table_selection::{SELECTION_BG, handle_cell, in_selection};
 use dicom_core::Tag;
 use egui_extras::{Column, TableBuilder};
@@ -31,7 +32,8 @@ impl AttributeEditorDialog {
         {
             let mut toggle_row_idx: Option<usize> = None;
             let mut select_and_edit: Option<usize> = None;
-            let mut detail_request: Option<(Tag, String, String, u32, String)> = None;
+            let mut detail_request: Option<(Tag, String, String, u32, String, RenderContext)> =
+                None;
 
             let instance_sop_class_uid = prim_val(tree_ref, 0x0008, 0x0016);
             let rows = collect_visible_rows(tree_ref, 0);
@@ -483,6 +485,11 @@ impl AttributeEditorDialog {
                                                 vr.clone(),
                                                 *multiplicity,
                                                 display.clone(),
+                                                RenderContext {
+                                                    enclosing_items: enclosing_item_attrs(
+                                                        &rows, row_idx,
+                                                    ),
+                                                },
                                             ));
                                         }
                                         NodeValue::Other { vr } => {
@@ -492,6 +499,7 @@ impl AttributeEditorDialog {
                                                 vr.clone(),
                                                 0,
                                                 String::new(),
+                                                RenderContext::default(),
                                             ));
                                         }
                                         _ => {}
@@ -530,7 +538,9 @@ impl AttributeEditorDialog {
                 }
             }
 
-            if let Some((tag, keyword, vr, multiplicity, raw_value)) = detail_request {
+            if let Some((tag, keyword, vr, multiplicity, raw_value, render_context)) =
+                detail_request
+            {
                 let has_adapted = self
                     .renderer_registry
                     .has_adapted_renderer(&tag, &keyword, &vr);
@@ -540,6 +550,7 @@ impl AttributeEditorDialog {
                     vr,
                     multiplicity,
                     raw_value,
+                    render_context,
                     view_mode: if has_adapted {
                         ViewMode::Adapted
                     } else {

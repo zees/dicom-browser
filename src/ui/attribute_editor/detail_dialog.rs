@@ -1,5 +1,6 @@
 use super::AttributeEditorDialog;
 use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
+use crate::ui::attribute_renderers::RenderContext;
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 use egui::{Color32, RichText, Window};
@@ -16,6 +17,7 @@ pub(super) struct AttributeDetailState {
     pub(super) vr: String,
     pub(super) multiplicity: u32,
     pub(super) raw_value: String,
+    pub(super) render_context: RenderContext,
     pub(super) view_mode: ViewMode,
     pub(super) pixel_texture: Option<egui::TextureHandle>,
     pub(super) pixel_frame_count: u32,
@@ -219,7 +221,12 @@ impl AttributeEditorDialog {
                                 if let Some(renderer) =
                                     self.renderer_registry.find(&tag, &keyword, &vr)
                                 {
-                                    renderer.render(ui, &raw_value, multiplicity);
+                                    renderer.render(
+                                        ui,
+                                        &raw_value,
+                                        multiplicity,
+                                        &state.render_context,
+                                    );
                                 }
                             }
                         }
