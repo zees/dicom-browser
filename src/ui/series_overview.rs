@@ -38,9 +38,20 @@ use crate::ui::overview_common::{
 };
 use crate::ui::tree_view::{TreeAction, series_menu, wire_row_menu};
 
+mod registrations;
+
 /// What the panel asks the app to do once drawing is finished
 /// (deferred-mutation convention — nothing is mutated inside the closures).
 pub enum SeriesOverviewAction {
+    /// Open the REG instance behind a registration link (plan-44). `pi`
+    /// indexes the origin browser tab's patients, like a card's tree actions.
+    OpenRegistration {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
     /// Select this series in the browser tree, loading its study if needed.
     /// Emitted on a single click, and as the fallback for a double click on a
     /// card whose study is not in the tree yet.
@@ -234,7 +245,9 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
         .auto_shrink([false, false])
         .id_salt("series_overview_scroll")
         .show(ui, |ui| {
-            if state.group_by_study {
+            if state.view.view == OverviewViewMode::Registrations {
+                registrations::show_registration_view(ui, state, &shown, &mut sink);
+            } else if state.group_by_study {
                 show_grouped(ui, state, &shown, &mut sink);
             } else {
                 show_entries(ui, state, &shown, &mut sink);
@@ -289,6 +302,19 @@ fn show_header(
 ) {
     let (done, total) = state.progress();
     let querying = state.phase == SeriesOverviewPhase::QueryingSeries;
+    // The registration scan only matters to the view that shows its result.
+    let registration_view = state.view.view == OverviewViewMode::Registrations;
+    let reg = &state.registrations;
+    let reg_scanning = registration_view && reg.scanning;
+    let reg_problems: Vec<String> = if registration_view {
+        reg.unusable
+            .iter()
+            .map(|(sop, why)| format!("{sop}: {why}"))
+            .chain(reg.failures.iter().cloned())
+            .collect()
+    } else {
+        Vec::new()
+    };
     show_panel_header(ui, |ui| {
         // Right-to-left layout: written in the order they appear from the
         // right edge inwards.
@@ -320,11 +346,29 @@ fn show_header(
                 ui.label(RichText::new(format!("{total} thumbnails")).color(Color32::GRAY));
             }
         }
+        if !reg_problems.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ {} registration problem(s)",
+                    reg_problems.len()
+                ))
+                .color(ui.visuals().warn_fg_color),
+            )
+            .on_hover_text(reg_problems.join("\n"));
+        }
+        if reg_scanning {
+            ui.spinner();
+            ui.label(RichText::new("reading registrations").color(Color32::GRAY));
+        }
     });
-    show_view_controls(ui, &mut state.view, "series_overview", false, |ui| {
+    show_view_controls(ui, &mut state.view, "series_overview", false, true, |ui| {
         ui.checkbox(&mut state.image_only, "Images only")
             .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
-        ui.checkbox(&mut state.group_by_study, "Group by study");
+        ui.add_enabled(
+            !registration_view,
+            egui::Checkbox::new(&mut state.group_by_study, "Group by study"),
+        )
+        .on_disabled_hover_text("Registration trees can span studies, so they are not grouped");
     });
 }
 
@@ -382,7 +426,11 @@ fn show_entries(
     sink: &mut CardSink<'_>,
 ) {
     match state.view.view {
-        OverviewViewMode::Grid => show_grid(ui, state, shown, sink),
+        // The registration view draws its own layout and calls `show_grid`
+        // for the series outside every tree.
+        OverviewViewMode::Grid | OverviewViewMode::Registrations => {
+            show_grid(ui, state, shown, sink)
+        }
         OverviewViewMode::List => {
             for &i in shown {
                 show_list_row(ui, &state.rows[i], sink);
@@ -562,10 +610,13 @@ fn show_card(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
 
 /// One detailed list row: the same content as a card, laid out horizontally so
 /// a narrow panel still shows every field.
-fn show_list_row(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
+///
+/// Returns the row's rect — allocated even when scrolled out of view — which
+/// the registration view draws its connectors from.
+fn show_list_row(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) -> Rect {
     let (rect, resp) = allocate_list_row(ui);
     if !ui.is_rect_visible(rect) {
-        return;
+        return rect;
     }
     sink.visible.insert(row.series_instance_uid.clone());
 
@@ -602,6 +653,7 @@ fn show_list_row(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) {
     );
 
     finish_row(ui, rect, resp, row, sink, &c);
+    rect
 }
 
 /// The ⋮ menu, the click handling and the hover card — identical for a grid

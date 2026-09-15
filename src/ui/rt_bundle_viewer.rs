@@ -104,7 +104,7 @@ pub fn show_rt_bundles(
         }
     });
 
-    show_view_controls(ui, &mut state.view, "rt_bundles", false, |_ui| {});
+    show_view_controls(ui, &mut state.view, "rt_bundles", false, false, |_ui| {});
     ui.separator();
 
     // Everything below only reads the state.
@@ -210,7 +210,8 @@ pub fn show_rt_bundles(
         .id_salt("rt_bundle_scroll")
         .show(ui, |ui| {
             match state.view.view {
-                OverviewViewMode::Grid => {
+                // This panel never offers the registration view.
+                OverviewViewMode::Grid | OverviewViewMode::Registrations => {
                     let cols = grid_columns(ui);
                     for chunk in shown.chunks(cols) {
                         ui.horizontal(|ui| {

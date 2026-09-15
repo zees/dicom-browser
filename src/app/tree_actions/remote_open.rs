@@ -239,10 +239,6 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
-            self.status = "No active backend".to_owned();
-            return;
-        };
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let study = &patient.studies[si];
         let series = &study.series[ri];
@@ -252,6 +248,29 @@ impl DicomBrowserApp {
         let sop_class_uid = inst.sop_class_uid.clone();
         let study_uid = study.study_instance_uid.clone();
         let series_uid = series.series_instance_uid.clone();
+        self.open_registration_view_by_uid(pi, study_uid, series_uid, sop_uid, sop_class_uid, ctx);
+    }
+
+    /// Open a Spatial Registration addressed by UIDs rather than tree indices —
+    /// the Series Overview's registration view links REG instances whose series
+    /// the tree has never listed instances for (plan-44). `pi` indexes the
+    /// active browser tab's patients.
+    pub(in crate::app) fn open_registration_view_by_uid(
+        &mut self,
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+        ctx: &egui::Context,
+    ) {
+        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let Some(patient) = self.browser_tabs[self.active_browser].patients.get(pi) else {
+            return;
+        };
 
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid),

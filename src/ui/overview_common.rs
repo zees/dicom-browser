@@ -181,11 +181,15 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
 /// `show_sort` is `false` in the combined Patient Overview tab, where one sort
 /// control above the split drives both panels' `opts.sort`/`opts.descending`
 /// directly — a second one here would let the two disagree.
+///
+/// `show_registrations` adds the registration view's button, which only the
+/// Series Overview has (plan-44).
 pub fn show_view_controls(
     ui: &mut Ui,
     opts: &mut OverviewViewOptions,
     id_salt: &str,
     show_sort: bool,
+    show_registrations: bool,
     extras: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -202,6 +206,16 @@ pub fn show_view_controls(
         ui.separator();
         view_mode_button(ui, opts, OverviewViewMode::Grid, "▦", "Grid of cards");
         view_mode_button(ui, opts, OverviewViewMode::List, "☰", "Detailed list");
+        if show_registrations {
+            view_mode_button(
+                ui,
+                opts,
+                OverviewViewMode::Registrations,
+                "🔗",
+                "Registrations — series linked by Spatial Registration, one tree per group with \
+                 the newest series at the root",
+            );
+        }
 
         extras(ui);
     });

@@ -365,7 +365,18 @@ impl DicomBrowserApp {
                     generation,
                     live_uids,
                     error,
-                } => self.on_series_overview_query_done(tab_idx, generation, live_uids, error),
+                } => self.on_series_overview_query_done(
+                    tab_idx,
+                    generation,
+                    live_uids,
+                    error,
+                    ui.ctx(),
+                ),
+                TaskResult::SeriesOverviewRegistrations {
+                    tab_idx,
+                    generation,
+                    batch,
+                } => self.on_series_overview_registrations(tab_idx, generation, batch, ui.ctx()),
                 TaskResult::SeriesOverviewThumb {
                     tab_idx,
                     generation,

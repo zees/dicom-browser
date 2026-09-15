@@ -10,7 +10,8 @@
 use std::collections::HashSet;
 
 use crate::model::{
-    SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbState, sort_newest_first,
+    RegistrationBatch, SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbState,
+    sort_newest_first,
 };
 
 use crate::backend::{LoadState, Series};
@@ -91,6 +92,31 @@ impl DicomBrowserApp {
             return;
         }
         self.pick_up_new_thumbnails(tab_idx, ctx);
+        // A new REG series, or one that gained an instance, is scanned here.
+        self.pick_up_registrations(tab_idx, ctx);
+    }
+
+    /// A registration scan finished (plan-44): merge it, then start whatever
+    /// scan it made necessary — reading frames of reference, once a REG turned
+    /// out to name one without images.
+    pub(super) fn on_series_overview_registrations(
+        &mut self,
+        tab_idx: usize,
+        generation: u64,
+        batch: RegistrationBatch,
+        ctx: &egui::Context,
+    ) {
+        let Some(state) = self.series_overview_for(tab_idx, generation) else {
+            return;
+        };
+        let failures = batch.failures.len();
+        state.registrations.scanning = false;
+        state.registrations.apply(batch);
+        if failures > 0 {
+            self.status =
+                format!("Series overview: {failures} registration read(s) failed — see the log");
+        }
+        self.pick_up_registrations(tab_idx, ctx);
     }
 
     /// Fill a study's series into the browser tree from the overview's own
@@ -133,6 +159,7 @@ impl DicomBrowserApp {
         generation: u64,
         live_uids: Vec<String>,
         error: Option<String>,
+        ctx: &egui::Context,
     ) {
         let Some(state) = self.series_overview_for(tab_idx, generation) else {
             return;
@@ -158,6 +185,8 @@ impl DicomBrowserApp {
                 total - done
             )
         };
+        // Only now is every REG series of the scope known.
+        self.pick_up_registrations(tab_idx, ctx);
     }
 
     pub(super) fn on_series_overview_thumb(

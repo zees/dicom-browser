@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use log::info;
 
-use crate::backend::QueryCancel;
+use crate::backend::{QueryCancel, is_image_modality, is_spatial_reg};
 use crate::model::{SeriesOverviewPhase, SeriesOverviewState};
 use crate::preview_cache::PreviewCache;
 use crate::ui::series_overview::SeriesOverviewAction;
 
 use super::super::DicomBrowserApp;
 use super::super::series_overview::{
-    SeriesMeta, SeriesOverviewRequest, StudyScope, ThumbQueue, refresh_studies,
-    resume_thumbnails,
+    RegistrationScanRequest, SeriesMeta, SeriesOverviewRequest, SeriesRef, StudyScope, ThumbQueue,
+    refresh_studies, resume_thumbnails, run_registration_scan,
     run_series_overview_worker,
 };
 use super::super::types::{PendingNavigation, TabContent};
@@ -41,6 +41,7 @@ impl DicomBrowserApp {
             series_queue,
             series_cancel,
             series_pool_id,
+            series_reg_cancel,
             ..
         } = &mut tab.content
         else {
@@ -49,6 +50,9 @@ impl DicomBrowserApp {
 
         // A fresh run supersedes anything still in flight for this half.
         if let Some(cancel) = series_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = series_reg_cancel.take() {
             cancel.cancel();
         }
         if let Some(queue) = series_queue.take() {
@@ -148,7 +152,127 @@ impl DicomBrowserApp {
                 self.status = "Series overview: thumbnail fetching stopped".to_owned();
             }
             SeriesOverviewAction::Resume => self.resume_series_overview(tab_idx, ui.ctx()),
+            SeriesOverviewAction::OpenRegistration {
+                pi,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            } => {
+                // `pi` indexes the browser tab this overview was opened from,
+                // so make that tab active first — as card tree actions do.
+                let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                    return;
+                };
+                let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
+                    return;
+                };
+                let Some(bi) = self.browser_idx_by_id(*browser_id) else {
+                    self.status = "The browser tab this overview came from is closed.".to_owned();
+                    return;
+                };
+                self.activate_browser_tab(bi);
+                self.open_registration_view_by_uid(
+                    pi,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    sop_class_uid,
+                    ui.ctx(),
+                );
+            }
         }
+    }
+
+    /// Start a registration scan over whatever this tab has not scanned yet
+    /// (plan-44).
+    ///
+    /// One scan runs per tab at a time, and each result calls this again: first
+    /// the REG series, then — only once some REG turns out to name a bare frame
+    /// of reference — the frames of the image series. Both sets only grow, so
+    /// the loop ends. Waits for the series list to be complete, since until then
+    /// "every REG series" is not known.
+    pub(in crate::app) fn pick_up_registrations(&mut self, tab_idx: usize, ctx: &egui::Context) {
+        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let TabContent::PatientOverview {
+            viewer,
+            backend,
+            archive_key,
+            series_reg_cancel,
+            ..
+        } = &mut tab.content
+        else {
+            return;
+        };
+        let patient_id = viewer.patient_id.clone();
+        let Some(series) = viewer.series.as_mut() else {
+            return;
+        };
+        if series.phase != SeriesOverviewPhase::Ready {
+            return;
+        }
+        let generation = series.generation;
+        let reg = &mut series.registrations;
+        if reg.scanning {
+            return;
+        }
+
+        let series_ref = |r: &crate::model::SeriesPreviewRow| SeriesRef {
+            study_uid: r.study_instance_uid.clone(),
+            series_uid: r.series_instance_uid.clone(),
+            modality: r.modality.clone(),
+        };
+        // A REG series is scanned again when its instance count moves: a new
+        // registration was added to it.
+        let mut reg_series = Vec::new();
+        for row in &series.rows {
+            if is_spatial_reg(&row.modality)
+                && reg.scanned_reg_series.get(&row.series_instance_uid) != Some(&row.instance_count)
+            {
+                reg.scanned_reg_series
+                    .insert(row.series_instance_uid.clone(), row.instance_count);
+                reg_series.push(series_ref(row));
+            }
+        }
+        let mut frame_series = Vec::new();
+        if reg_series.is_empty() && reg.needs_frames() {
+            for row in &series.rows {
+                if is_image_modality(&row.modality)
+                    && !reg.series_frames.contains_key(&row.series_instance_uid)
+                    && reg.frames_requested.insert(row.series_instance_uid.clone())
+                {
+                    frame_series.push(series_ref(row));
+                }
+            }
+        }
+        if reg_series.is_empty() && frame_series.is_empty() {
+            return;
+        }
+        reg.scanning = true;
+
+        let cancel = series_reg_cancel.get_or_insert_with(QueryCancel::new).clone();
+        let backend = Arc::clone(backend);
+        let archive_key = archive_key.clone();
+        info!(
+            "[series_overview] registration scan: {} REG series, {} frame(s) of reference",
+            reg_series.len(),
+            frame_series.len()
+        );
+        run_registration_scan(RegistrationScanRequest {
+            backend,
+            tab_idx,
+            generation,
+            archive_key,
+            patient_id,
+            reg_series,
+            frame_series,
+            cancel,
+            cache: PreviewCache::open_default(),
+            tx: self.task_tx.clone(),
+            ctx: ctx.clone(),
+        });
     }
 
     /// Re-query just these studies and merge the result (plan-43 §5).

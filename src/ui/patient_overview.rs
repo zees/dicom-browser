@@ -80,6 +80,16 @@ pub enum PatientOverviewAction {
     /// A series card was selected whose study is not resolvable in the
     /// current tree (address-based navigation is the fallback).
     SelectSeries { study_uid: String, series_uid: String },
+    /// A registration link in the Series Overview's registration view was
+    /// asked to open its REG instance (plan-44). `pi` indexes the origin
+    /// browser tab's patients.
+    OpenRegistration {
+        pi: usize,
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+        sop_class_uid: String,
+    },
     /// The banner's Reload: the server reported a change this tab could not
     /// apply incrementally (a new study, or a truncated feed), so the origin
     /// browser tab is re-queried and both halves re-run over the new scope.
@@ -267,6 +277,19 @@ pub fn show_patient_overview(
             } => PatientOverviewAction::SelectSeries {
                 study_uid,
                 series_uid,
+            },
+            SeriesOverviewAction::OpenRegistration {
+                pi,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            } => PatientOverviewAction::OpenRegistration {
+                pi,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
             },
             SeriesOverviewAction::Stop => PatientOverviewAction::StopSeriesThumbs,
             SeriesOverviewAction::Resume => PatientOverviewAction::ResumeSeriesThumbs,

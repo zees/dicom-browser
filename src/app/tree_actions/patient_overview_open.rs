@@ -100,6 +100,7 @@ impl DicomBrowserApp {
                 series_queue: None,
                 series_cancel: None,
                 series_pool_id: 0,
+                series_reg_cancel: None,
             },
         });
         self.active_tab = tab_idx;
@@ -222,6 +223,25 @@ impl DicomBrowserApp {
                     crate::ui::series_overview::SeriesOverviewAction::Select {
                         study_uid,
                         series_uid,
+                    },
+                    ui,
+                );
+            }
+            PatientOverviewAction::OpenRegistration {
+                pi,
+                study_uid,
+                series_uid,
+                sop_uid,
+                sop_class_uid,
+            } => {
+                self.handle_series_overview_action(
+                    tab_idx,
+                    crate::ui::series_overview::SeriesOverviewAction::OpenRegistration {
+                        pi,
+                        study_uid,
+                        series_uid,
+                        sop_uid,
+                        sop_class_uid,
                     },
                     ui,
                 );

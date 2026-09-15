@@ -45,6 +45,9 @@ pub enum OverviewViewMode {
     Grid,
     /// Full-width rows with the details spelled out.
     List,
+    /// Series joined by Spatial Registrations, as a tree per connected group
+    /// (plan-44). Only the Series Overview offers it.
+    Registrations,
 }
 
 /// The display state both overview panels carry.

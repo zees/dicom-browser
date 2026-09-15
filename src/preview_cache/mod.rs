@@ -13,10 +13,14 @@
 //! cheap); the metadata columns below exist so cached rows can be painted
 //! *before* that query returns, and are overwritten by it the moment it lands.
 //!
+//! It also holds the registration view's parsed REG objects and series frames
+//! of reference (`registrations`, plan-44), which are keyed the same way.
+//!
 //! See `src/doc/plan-31-series-overview.md`.
 
 mod maintenance;
 mod read;
+mod registrations;
 mod schema;
 mod write;
 
@@ -25,6 +29,7 @@ use std::path::PathBuf;
 use crate::config::config_dir;
 
 pub use maintenance::CacheStats;
+pub use registrations::CachedRegistration;
 
 /// Generation of the thumbnail renderer. Bump this whenever
 /// `app::series_overview::thumb` changes how pixels are turned into a PNG —
