@@ -10,7 +10,8 @@ use super::AttributeRenderer;
 // (a single ContourSequence item).  The adapted view projects the points onto
 // the two patient axes with the largest extent and draws them as a closed
 // outline plus one dot per vertex.  Hovering a dot shows its exact x/y/z (mm),
-// mirroring the raw-mode contour dots in the MPR viewer.
+// mirroring the raw-mode contour dots in the MPR viewer.  Ctrl+scroll / pinch
+// zooms about the pointer, dragging pans, double-click refits.
 
 const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
 
@@ -21,6 +22,40 @@ const AXIS_LABELS: [&str; 3] = ["X", "Y", "Z"];
 const DOT_RADIUS: f32 = 2.5;
 /// Squared screen-pixel radius for hover hit-testing (matches the MPR overlay).
 const HIT_RADIUS_SQ: f32 = 8.0 * 8.0;
+
+/// Zoom limits, relative to the fit-to-canvas scale.
+const MIN_ZOOM: f32 = 0.25;
+const MAX_ZOOM: f32 = 500.0;
+/// Zoom factor applied per −/+ button press.
+const ZOOM_STEP: f32 = 1.5;
+
+/// Per-contour view transform on top of the fit-to-canvas mapping.
+#[derive(Clone, Copy)]
+struct ViewState {
+    zoom: f32,
+    /// Screen-pixel offset of the contour centre from the canvas centre.
+    pan: Vec2,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        }
+    }
+}
+
+impl ViewState {
+    /// Zooms by `factor` (clamped to the limits), keeping the point at
+    /// `anchor` — relative to the canvas centre — fixed on screen.
+    fn zoom_about(&mut self, factor: f32, anchor: Vec2) {
+        let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let applied = new_zoom / self.zoom;
+        self.pan = anchor - (anchor - self.pan) * applied;
+        self.zoom = new_zoom;
+    }
+}
 
 pub(super) struct ContourDataRenderer;
 
@@ -94,26 +129,73 @@ impl AttributeRenderer for ContourDataRenderer {
         );
         ui.add_space(4.0);
 
+        // Pan/zoom state persists across frames in egui memory, keyed by the
+        // value so a different contour opens fitted.
+        let view_id = ui.id().with(("contour_data_view", value));
+        let mut view: ViewState = ui.data(|d| d.get_temp(view_id)).unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                view.zoom_about(1.0 / ZOOM_STEP, Vec2::ZERO);
+            }
+            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                view.zoom_about(ZOOM_STEP, Vec2::ZERO);
+            }
+            if ui
+                .small_button("Fit")
+                .on_hover_text("Reset zoom and pan")
+                .clicked()
+            {
+                view = ViewState::default();
+            }
+            ui.label(
+                egui::RichText::new("Ctrl+scroll / pinch: zoom · drag: pan · double-click: fit")
+                    .small()
+                    .color(Color32::GRAY),
+            );
+        });
+
         // Drawing area (scrolls/clips inside the dialog's ScrollArea).
         let size = Vec2::new(ui.available_width().max(220.0), 360.0);
-        let (resp, painter) = ui.allocate_painter(size, Sense::hover());
+        let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let rect = resp.rect;
+        let center = rect.center();
         painter.rect_filled(rect, 2.0, Color32::from_black_alpha(24));
 
-        // Aspect-preserving map from patient mm (hor/ver axes) to screen.
+        // Ctrl+scroll arrives as `zoom_delta`, not as scroll, so the dialog's
+        // ScrollArea keeps plain wheel scrolling.
+        if let Some(pos) = resp.hover_pos() {
+            let factor = ui.input(|i| i.zoom_delta());
+            if factor != 1.0 {
+                view.zoom_about(factor, pos - center);
+            }
+        }
+        if resp.dragged() {
+            view.pan += resp.drag_delta();
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.double_clicked() {
+            view = ViewState::default();
+        }
+        ui.data_mut(|d| d.insert_temp(view_id, view));
+
+        // Aspect-preserving map from patient mm (hor/ver axes) to screen; at
+        // zoom 1 / no pan the contour fits the canvas inset.
         let inner = rect.shrink(28.0);
         let rng_h = (range[hor] as f32).max(1e-3);
         let rng_v = (range[ver] as f32).max(1e-3);
-        let scale = (inner.width() / rng_h).min(inner.height() / rng_v);
+        let scale = (inner.width() / rng_h).min(inner.height() / rng_v) * view.zoom;
         let c_h = ((min[hor] + max[hor]) / 2.0) as f32;
         let c_v = ((min[ver] + max[ver]) / 2.0) as f32;
-        let center = inner.center();
+        let origin = center + view.pan;
         // Increasing horizontal → right, increasing vertical → down (radiology
         // convention: e.g. patient Y grows downward on screen).
         let map = |p: &[f64; 3]| {
             Pos2::new(
-                center.x + (p[hor] as f32 - c_h) * scale,
-                center.y + (p[ver] as f32 - c_v) * scale,
+                origin.x + (p[hor] as f32 - c_h) * scale,
+                origin.y + (p[ver] as f32 - c_v) * scale,
             )
         };
         let screen: Vec<Pos2> = points.iter().map(map).collect();
@@ -141,17 +223,25 @@ impl AttributeRenderer for ContourDataRenderer {
             Pos2::new(rect.left() + 6.0, rect.bottom() - 6.0),
             Align2::LEFT_BOTTOM,
             format!("↓ {}", AXIS_LABELS[ver]),
+            lbl.clone(),
+            Color32::GRAY,
+        );
+        painter.text(
+            Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0),
+            Align2::RIGHT_BOTTOM,
+            format!("{:.0} %", view.zoom * 100.0),
             lbl,
             Color32::GRAY,
         );
 
-        // Hover: nearest dot within HIT_RADIUS → highlight ring + x/y/z tooltip.
+        // Hover: nearest visible dot within HIT_RADIUS → highlight ring + x/y/z
+        // tooltip (suppressed while panning).
         let mut hovered: Option<usize> = None;
-        if let Some(pos) = resp.hover_pos() {
+        if let Some(pos) = resp.hover_pos().filter(|_| !resp.dragged()) {
             let mut best = HIT_RADIUS_SQ;
             for (i, sp) in screen.iter().enumerate() {
                 let d2 = sp.distance_sq(pos);
-                if d2 <= best {
+                if d2 <= best && rect.contains(*sp) {
                     best = d2;
                     hovered = Some(i);
                 }
