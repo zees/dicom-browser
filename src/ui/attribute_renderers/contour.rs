@@ -254,6 +254,8 @@ impl AttributeRenderer for ContourDataRenderer {
                 DOT_RADIUS + 2.0,
                 Stroke::new(1.5, Color32::from_rgb(255, 210, 80)),
             );
+            // Overrides the pan hand set above: signals the tooltip below.
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
             let p = points[i];
             resp.on_hover_ui_at_pointer(|ui| {
                 ui.monospace(format!("x = {:>10.3} mm", p[0]));
