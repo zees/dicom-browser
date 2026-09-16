@@ -9,6 +9,7 @@ pub mod overview_view;
 pub mod patient_position;
 pub mod radial_series;
 pub mod raw_frame;
+pub mod registration_graph;
 pub mod rt_bundle;
 pub mod rt_dose_ref;
 pub mod rt_plan;
@@ -35,6 +36,10 @@ pub use overview_view::{
 pub use patient_position::PatientPosition;
 pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
+pub use registration_graph::{
+    ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch, RegistrationState,
+    build_forest,
+};
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtImageRef, RtPlanInfo,
     RtStructInfo, assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,

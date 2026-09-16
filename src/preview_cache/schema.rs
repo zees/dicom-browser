@@ -36,7 +36,28 @@ const INIT_SQL: &str = "CREATE TABLE IF NOT EXISTS series_preview (
         CREATE INDEX IF NOT EXISTS idx_preview_patient
             ON series_preview(archive_key, patient_id);
         CREATE INDEX IF NOT EXISTS idx_preview_lru
-            ON series_preview(last_used_at);";
+            ON series_preview(last_used_at);
+        CREATE TABLE IF NOT EXISTS registration_links (
+            archive_key          TEXT NOT NULL,
+            sop_instance_uid     TEXT NOT NULL,
+            patient_id           TEXT NOT NULL DEFAULT '',
+            parse_gen            INTEGER NOT NULL,
+            payload              TEXT NOT NULL,
+            built_at             INTEGER NOT NULL,
+            PRIMARY KEY (archive_key, sop_instance_uid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_reglinks_patient
+            ON registration_links(archive_key, patient_id);
+        CREATE TABLE IF NOT EXISTS series_frame (
+            archive_key            TEXT NOT NULL,
+            series_instance_uid    TEXT NOT NULL,
+            patient_id             TEXT NOT NULL DEFAULT '',
+            frame_of_reference_uid TEXT NOT NULL DEFAULT '',
+            built_at               INTEGER NOT NULL,
+            PRIMARY KEY (archive_key, series_instance_uid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_frame_patient
+            ON series_frame(archive_key, patient_id);";
 
 /// Open (creating if needed) the preview cache database.
 pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {

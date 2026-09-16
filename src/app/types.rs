@@ -4,8 +4,8 @@ use crate::backend::delete::DeleteTarget;
 use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
 use crate::model::{
-    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RtBundle, RtPlan,
-    SeriesPreviewRow, Structure3D, ThumbState,
+    DecodedDose, DoseReferenceOverview, ImageVolume, OverlayLayer, RawFrame, RegistrationBatch,
+    RtBundle, RtPlan, SeriesPreviewRow, Structure3D, ThumbState,
 };
 use crate::ui::{
     anonymize_tab::AnonymizeTab,
@@ -452,6 +452,13 @@ pub(super) enum TaskResult {
         generation: u64,
         pool_id: u64,
     },
+    /// One registration scan's results for the Series Overview's registration
+    /// view (plan-44), merged by REG SOP UID.
+    SeriesOverviewRegistrations {
+        tab_idx: usize,
+        generation: u64,
+        batch: RegistrationBatch,
+    },
     /// A ZIP file was successfully extracted to a temp directory; ready to open
     /// as a filesystem backend.
     ZipExtracted {
@@ -765,6 +772,10 @@ pub(super) enum TabContent {
         /// generation alone — otherwise the old pool's "done" would clear the
         /// new one's queue.
         series_pool_id: u64,
+        /// Cancellation handle for the registration scans (plan-44). Its own,
+        /// because Resume replaces `series_cancel`: a fresh run must still be
+        /// able to stop a scan started before that.
+        series_reg_cancel: Option<crate::backend::QueryCancel>,
     },
 }
 

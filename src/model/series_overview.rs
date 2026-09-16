@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use crate::model::overview_view::{OverviewViewOptions, sort_key};
+use crate::model::registration_graph::RegistrationState;
 
 /// A decoded thumbnail, ready to be uploaded as a texture.
 ///
@@ -170,6 +171,8 @@ pub struct SeriesOverviewState {
     pub paused: bool,
     /// Set when every query failed, for the empty-state message.
     pub error: Option<String>,
+    /// REG objects linking the rows, for the registration view (plan-44).
+    pub registrations: RegistrationState,
 }
 
 impl SeriesOverviewState {
@@ -183,6 +186,7 @@ impl SeriesOverviewState {
             group_by_study: false,
             paused: false,
             error: None,
+            registrations: RegistrationState::default(),
         }
     }
 

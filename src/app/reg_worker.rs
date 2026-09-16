@@ -576,8 +576,11 @@ fn scan_ref_series_seq(
     }
 }
 
-fn build_reference_maps(
-    obj: &DefaultDicomObject,
+/// SOP → series and series → study maps from a REG's top-level Referenced
+/// Series Sequence and Studies Containing Other Referenced Instances Sequence.
+/// Also used by the Series Overview's registration scan (plan-44).
+pub(in crate::app) fn build_reference_maps(
+    obj: &dicom_object::mem::InMemDicomObject,
     reg_study_uid: &str,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut sop_to_series: HashMap<String, String> = HashMap::new();
@@ -756,7 +759,7 @@ fn parse_reg_seq_item(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::needless_range_loop)]
-fn is_identity(m: &[[f32; 4]; 4]) -> bool {
+pub(in crate::app) fn is_identity(m: &[[f32; 4]; 4]) -> bool {
     let eps = 1e-4f32;
     for i in 0..4 {
         for j in 0..4 {

@@ -2,8 +2,12 @@
 
 use log::info;
 
+use super::registrations::REG_GEN;
 use super::schema::{open_db, soft_fail};
 use super::{PreviewCache, THUMB_GEN};
+
+/// The registration view's tables, which go wherever an archive's thumbnails go.
+const REGISTRATION_TABLES: [&str; 2] = ["registration_links", "series_frame"];
 
 /// What the Settings dialog reports about the cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +66,12 @@ impl PreviewCache {
         if deleted > 0 {
             info!("[preview_cache] dropped {deleted} row(s) from an older thumbnail generation");
         }
+        if let Err(e) = conn.execute(
+            "DELETE FROM registration_links WHERE parse_gen <> ?1",
+            [REG_GEN],
+        ) {
+            soft_fail("sweep stale registrations", e);
+        }
 
         // Evict oldest-used rows in batches until the file fits the cap. The
         // file only shrinks after VACUUM, so estimate from the average row size
@@ -117,6 +127,14 @@ impl PreviewCache {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
         };
+        for table in REGISTRATION_TABLES {
+            if let Err(e) = conn.execute(
+                &format!("DELETE FROM {table} WHERE archive_key = ?1"),
+                [archive_key],
+            ) {
+                soft_fail("forget_archive", e);
+            }
+        }
         match conn.execute(
             "DELETE FROM series_preview WHERE archive_key = ?1",
             [archive_key],
@@ -132,12 +150,18 @@ impl PreviewCache {
         }
     }
 
-    /// Drop every cached thumbnail (Settings → Clear preview cache).
+    /// Drop every cached thumbnail, parsed registration and series frame
+    /// (Settings → Clear preview cache).
     pub fn clear(&self) {
         let conn = match open_db(&self.db_path) {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
         };
+        for table in REGISTRATION_TABLES {
+            if let Err(e) = conn.execute(&format!("DELETE FROM {table}"), []) {
+                soft_fail("clear", e);
+            }
+        }
         if let Err(e) = conn.execute("DELETE FROM series_preview", []) {
             return soft_fail("clear", e);
         }

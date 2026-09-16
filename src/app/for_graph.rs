@@ -66,7 +66,7 @@ pub(super) fn parse_registration_items(obj: &DefaultDicomObject) -> Vec<RegItem>
 /// Read the first rigid matrix of a Registration item's
 /// MatrixRegistrationSequence → MatrixSequence → FrameOfReferenceTransformationMatrix.
 /// Returns `None` for non-`RIGID` matrix types or malformed data.
-fn read_item_matrix(item: &InMemDicomObject) -> Option<[[f32; 4]; 4]> {
+pub(in crate::app) fn read_item_matrix(item: &InMemDicomObject) -> Option<[[f32; 4]; 4]> {
     let mat_reg = seq_items(item, TAG_MATRIX_REGISTRATION_SEQ)?.first()?;
 
     // Only rigid transforms are supported; a missing type is assumed rigid.
