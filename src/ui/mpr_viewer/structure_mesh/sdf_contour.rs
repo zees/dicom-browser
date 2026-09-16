@@ -321,10 +321,17 @@ fn signed_distance_to_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> f32 {
         let [ax, ay] = poly[i];
         let [bx, by] = poly[j];
 
-        // Even-odd ray test for inside.
+        // Even-odd ray test for inside. The denominator must keep its sign:
+        // `(py - ay) / (by - ay)` is the edge parameter of the crossing and lies
+        // in [0, 1) exactly because `py` sits between `ay` and `by`. Taking
+        // `.abs()` mirrors the crossing about `ax` on every *descending* edge,
+        // which flips the parity in a band up to the edge's full horizontal
+        // extent wide — the source of artificial notches and slice-wise spurs
+        // on contours with long, near-horizontal edges. The surrounding
+        // condition already excludes horizontal edges (`ay == by`), so the
+        // difference is never zero and needs no epsilon guard.
         if (ay > py) != (by > py) {
-            let denom = (by - ay).abs().max(1e-6);
-            let x_int = (bx - ax) * (py - ay) / denom + ax;
+            let x_int = (bx - ax) * (py - ay) / (by - ay) + ax;
             if px < x_int {
                 inside = !inside;
             }
@@ -440,4 +447,58 @@ pub(super) fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
             }
         });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signed_distance_to_polygon;
+
+    /// A right triangle whose hypotenuse is the only slanted edge. Wound
+    /// clockwise, that hypotenuse is *descending* for a ray at y = 5, which is
+    /// exactly the case an absolute-valued denominator got wrong: the crossing
+    /// was mirrored from x = 5 to x = 15, so points in the band 5 < x < 15 were
+    /// reported as outside.
+    #[test]
+    fn inside_test_is_winding_independent() {
+        let cw = [[10.0, 10.0], [10.0, 0.0], [0.0, 0.0]];
+        let ccw = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+
+        for (name, poly) in [("cw", &cw), ("ccw", &ccw)] {
+            // (8, 5) is inside (y < x, y > 0, x < 10); nearest edge is the
+            // vertical one at x = 10, so the signed distance is -2.
+            let d = signed_distance_to_polygon(8.0, 5.0, poly);
+            assert!(d < 0.0, "{name}: (8,5) must be inside, got {d}");
+            assert!((d + 2.0).abs() < 1e-4, "{name}: expected -2, got {d}");
+
+            // (2, 5) is outside (above the hypotenuse), 3/sqrt(2) mm from it.
+            let d = signed_distance_to_polygon(2.0, 5.0, poly);
+            assert!(d > 0.0, "{name}: (2,5) must be outside, got {d}");
+            assert!(
+                (d - 3.0 / 2.0_f32.sqrt()).abs() < 1e-4,
+                "{name}: expected 2.121, got {d}",
+            );
+        }
+    }
+
+    /// A long, near-horizontal edge is where the mirrored crossing produced the
+    /// widest band of wrong sign — the "spurs" seen on clinical contours. Every
+    /// sample along the interior of this quad must come back negative.
+    #[test]
+    fn near_horizontal_edge_keeps_interior_inside() {
+        // Quad with a top edge sloping gently from (0, 20) to (40, 22).
+        let poly = [[0.0, 0.0], [40.0, 0.0], [40.0, 22.0], [0.0, 20.0]];
+        let reversed: Vec<[f32; 2]> = poly.iter().rev().copied().collect();
+
+        for (name, p) in [("fwd", &poly[..]), ("rev", &reversed[..])] {
+            for i in 1..40 {
+                let x = i as f32;
+                // Stay a millimetre below the sloping top edge.
+                let y_top = 20.0 + x * (2.0 / 40.0);
+                for y in [1.0, y_top * 0.5, y_top - 1.0] {
+                    let d = signed_distance_to_polygon(x, y, p);
+                    assert!(d < 0.0, "{name}: ({x},{y}) must be inside, got {d}");
+                }
+            }
+        }
+    }
 }
