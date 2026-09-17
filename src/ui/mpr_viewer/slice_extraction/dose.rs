@@ -7,21 +7,6 @@ use super::params::DoseOverlayParams;
 
 // ── Dose-wash compositing ─────────────────────────────────────────────────────
 
-/// Nearest-neighbor sample of the dose volume at a continuous voxel position.
-#[inline]
-pub(super) fn dose_sample_nearest(vol: &ImageVolume, zf: f32, rf: f32, cf: f32) -> f32 {
-    let z = zf.round() as isize;
-    let r = rf.round() as isize;
-    let c = cf.round() as isize;
-    let nz = vol.n_slices() as isize;
-    let nr = vol.rows() as isize;
-    let nc = vol.cols() as isize;
-    if z < 0 || z >= nz || r < 0 || r >= nr || c < 0 || c >= nc {
-        return 0.0;
-    }
-    vol.axial_slice(z as usize)[[r as usize, c as usize]]
-}
-
 /// Trilinear sample of the dose volume at a continuous voxel position.
 pub(in crate::ui::mpr_viewer) fn dose_sample_trilinear(
     vol: &ImageVolume,
@@ -130,11 +115,17 @@ impl DoseGridMap {
         (0..3).all(|k| v[k] >= -0.5 && v[k] < self.n[k] as f32 - 0.5)
     }
 
-    /// `v` clamped onto the outermost voxel centres, for trilinear sampling at
-    /// the footprint's edge (and of a single-plane dose, `n = 1`).
+    /// Trilinear dose at voxel coordinates `v` inside the footprint. `v` is
+    /// clamped onto the outermost voxel centres, which covers the footprint's
+    /// edge (and a single-plane dose, `n = 1`).
     #[inline]
-    fn clamp_to_centres(&self, v: [f32; 3]) -> [f32; 3] {
-        std::array::from_fn(|k| v[k].clamp(0.0, self.n[k].saturating_sub(1) as f32))
+    fn sample(&self, vol: &ImageVolume, v: [f32; 3]) -> f32 {
+        let v: [f32; 3] =
+            std::array::from_fn(|k| v[k].clamp(0.0, self.n[k].saturating_sub(1) as f32));
+        match vol.data.as_slice() {
+            Some(data) => ContiguousSampler { data, n: self.n }.trilinear(v),
+            None => dose_sample_trilinear(vol, v[2], v[1], v[0]),
+        }
     }
 
     /// The eight patient-space corners of the footprint; corner `c` sits at the
@@ -232,11 +223,6 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
 ) -> egui::ColorImage {
     let [w, h] = size;
     let grid = DoseGridMap::new(dose);
-    let sampler = dose
-        .volume
-        .data
-        .as_slice()
-        .map(|data| ContiguousSampler { data, n: grid.n });
     let v00 = grid.voxel(p00);
     let vx = grid.voxel_step(step_x);
     let vy = grid.voxel_step(step_y);
@@ -253,12 +239,8 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
             };
             for (i, px) in row.iter_mut().enumerate().take(end).skip(start) {
                 let fi = i as f32;
-                let v = grid.clamp_to_centres(std::array::from_fn(|k| a[k] + fi * vx[k]));
-                let val = match &sampler {
-                    Some(s) => s.trilinear(v),
-                    None => dose_sample_trilinear(&dose.volume, v[2], v[1], v[0]),
-                };
-                if let Some(c) = dose_value_color(dose, val) {
+                let v = std::array::from_fn(|k| a[k] + fi * vx[k]);
+                if let Some(c) = dose_value_color(dose, grid.sample(&dose.volume, v)) {
                     *px = c;
                 }
             }
@@ -271,10 +253,11 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
 }
 
 /// Composite a single dose-wash pixel over `base` for the patient-space point
-/// `patient_mm`, sampling the dose nearest-neighbour. Used by views that bake
-/// the wash into their image — e.g. the MLC beam-plane view. Returns `base`
-/// unchanged when the point falls outside the dose grid's footprint or below
-/// the display threshold.
+/// `patient_mm`, sampling the dose trilinearly (like the MPR dose layer, so the
+/// wash is smooth rather than blocky at the dose grid's voxel size). Used by
+/// views that bake the wash into their image — e.g. the MLC beam-plane view.
+/// Returns `base` unchanged when the point falls outside the dose grid's
+/// footprint or below the display threshold.
 pub(in crate::ui::mpr_viewer) fn composite_dose_wash_pixel(
     base: egui::Color32,
     dose: &DoseOverlayParams,
@@ -285,7 +268,7 @@ pub(in crate::ui::mpr_viewer) fn composite_dose_wash_pixel(
     if !grid.inside(v) {
         return base;
     }
-    match dose_value_color(dose, dose_sample_nearest(&dose.volume, v[2], v[1], v[0])) {
+    match dose_value_color(dose, grid.sample(&dose.volume, v)) {
         Some(c) => blend_dose_pixel(base, c),
         None => base,
     }

@@ -362,16 +362,8 @@ fn content_key(
     ppp: f32,
 ) -> u64 {
     let mut h = DefaultHasher::new();
+    dose.signature().hash(&mut h);
     let mut f = |x: f32| x.to_bits().hash(&mut h);
-    for x in dose.iop {
-        f(x);
-    }
-    f(dose.alpha);
-    f(dose.display_range.0);
-    f(dose.display_range.1);
-    for s in dose.dose_stops.iter() {
-        f(s.dose_gy);
-    }
     for x in iop {
         f(x);
     }
@@ -382,13 +374,34 @@ fn content_key(
     f(frame.phys_h);
     f(scale);
     f(ppp);
-    (Arc::as_ptr(&dose.volume) as usize).hash(&mut h);
-    (dose.colormap as u8).hash(&mut h);
-    for s in dose.dose_stops.iter() {
-        s.color.to_array().hash(&mut h);
-    }
     (Arc::as_ptr(volume) as usize).hash(&mut h);
     (frame.plane as u8).hash(&mut h);
     frame.v_flip.hash(&mut h);
     h.finish()
+}
+
+impl DoseOverlayParams {
+    /// Everything that changes how the wash looks: the dose grid (identity and
+    /// orientation), opacity, display range, colormap and every colour stop's
+    /// dose and colour. Views that cache a rendered wash re-render when it
+    /// changes.
+    pub(super) fn signature(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let mut f = |x: f32| x.to_bits().hash(&mut h);
+        for x in self.iop {
+            f(x);
+        }
+        f(self.alpha);
+        f(self.display_range.0);
+        f(self.display_range.1);
+        for s in self.dose_stops.iter() {
+            f(s.dose_gy);
+        }
+        (Arc::as_ptr(&self.volume) as usize).hash(&mut h);
+        (self.colormap as u8).hash(&mut h);
+        for s in self.dose_stops.iter() {
+            s.color.to_array().hash(&mut h);
+        }
+        h.finish()
+    }
 }
