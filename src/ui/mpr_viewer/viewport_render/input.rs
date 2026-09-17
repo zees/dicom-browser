@@ -15,6 +15,10 @@ use super::ViewportTransform;
 
 /// Scroll-wheel slice navigation (skipped when Ctrl is held, which is
 /// reserved for zoom).
+///
+/// Reads the raw `MouseWheel` events rather than `smooth_scroll_delta`: egui
+/// spreads one wheel notch over several frames of smoothed delta, so stepping
+/// once per non-zero frame would skip several slices per notch.
 pub(super) fn handle_slice_scroll(
     ui: &egui::Ui,
     viewer: &mut MprViewer,
@@ -23,8 +27,18 @@ pub(super) fn handle_slice_scroll(
     vol_dims: Option<(usize, usize, usize)>,
     dirty: &mut PaneDirtyFlags,
 ) {
-    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-    if ui.rect_contains_pointer(rect) && scroll != 0.0 && !ui.input(|i| i.modifiers.ctrl) {
+    let scroll: f32 = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if !modifiers.ctrl => Some(delta.y),
+                _ => None,
+            })
+            .sum()
+    });
+    if ui.rect_contains_pointer(rect) && scroll != 0.0 {
         let step = if scroll > 0.0 { -1.0_f32 } else { 1.0_f32 };
         if let Some((nz, ny, nx)) = vol_dims {
             match plane {
