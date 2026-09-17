@@ -5,8 +5,16 @@
 // grid and blur it with the image's texture filter. Instead each viewport
 // renders it as its own transparent texture at screen resolution — sampling the
 // dose trilinearly per physical pixel — and draws it over the slice, below the
-// contours. The texture is placed by its plane-mm rectangle, so a stale layer
-// keeps lining up with the image while a newer one is computed during pan/zoom.
+// contours.
+//
+// Re-rendering is kept to what actually changed:
+// - The texture is placed by its plane-mm rectangle, so panning moves it for
+//   free. It is rendered with a margin around the viewport and only re-rendered
+//   once the view leaves that margin.
+// - It only covers where the dose grid crosses the plane (inside the image),
+//   so the dose-free rest of the viewport costs nothing.
+// - Slice, zoom, DPI and dose-setting changes do re-render (the `content_key`);
+//   until then the previous texture stays on screen.
 // ---------------------------------------------------------------------------
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,14 +23,18 @@ use std::sync::{Arc, mpsc};
 use egui::{Color32, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 
 use super::MprViewer;
-use super::geometry::cross3;
-use super::slice_extraction::{DoseOverlayParams, render_dose_layer};
+use super::geometry::{cross3, dot3};
+use super::slice_extraction::{DoseGridMap, DoseOverlayParams, render_dose_layer};
 use super::types::Plane;
 use super::viewport_render::ViewportTransform;
 
-/// Largest layer texture side, in texels. Beyond it the layer is rendered at a
-/// coarser-than-screen resolution rather than exceeding GPU texture limits.
+/// Largest layer texture side, in texels. The pan margin shrinks to stay within
+/// it; only a viewport larger than this renders coarser than screen resolution.
 const MAX_LAYER_SIDE: usize = 4096;
+
+/// Margin rendered around the viewport on each side, as a fraction of the
+/// viewport's extent along that axis.
+const PAN_MARGIN: f32 = 0.5;
 
 const TEXTURE_NAMES: [&str; 3] = ["mpr_dose_axial", "mpr_dose_coronal", "mpr_dose_sagittal"];
 
@@ -40,13 +52,14 @@ struct LayerTexture {
     /// Plane-mm rectangle the texture covers, in display orientation
     /// (u to the right, v down — before the coronal/sagittal flip).
     rect_mm: Rect,
-    signature: u64,
+    /// [`content_key`] the texture was rendered for.
+    key: u64,
 }
 
 struct PendingLayer {
     rx: mpsc::Receiver<egui::ColorImage>,
     rect_mm: Rect,
-    signature: u64,
+    key: u64,
 }
 
 impl MprViewer {
@@ -64,6 +77,91 @@ impl MprViewer {
                 colormap: o.colormap,
                 dose_stops: Arc::new(o.dose_stops.clone()),
             })
+    }
+}
+
+/// How display-mm on one viewport relates to patient space: the in-plane
+/// axes, the fixed slice and the flip, per the slice image's transform.
+#[derive(Clone, Copy)]
+struct PlaneFrame {
+    plane: Plane,
+    origin: [f32; 3],
+    /// Unit column, row and normal directions of the primary volume.
+    dirs: [[f32; 3]; 3],
+    fixed_mm: f32,
+    v_flip: bool,
+    phys_h: f32,
+}
+
+impl PlaneFrame {
+    /// Display-mm `(u, v down)` → patient mm.
+    fn display_to_patient(&self, u: f32, v_raw: f32) -> [f32; 3] {
+        let v = if self.v_flip {
+            self.phys_h - v_raw
+        } else {
+            v_raw
+        };
+        let a = match self.plane {
+            Plane::Axial => [u, v, self.fixed_mm],
+            Plane::Coronal => [u, self.fixed_mm, v],
+            Plane::Sagittal => [self.fixed_mm, u, v],
+        };
+        std::array::from_fn(|i| {
+            self.origin[i]
+                + a[0] * self.dirs[0][i]
+                + a[1] * self.dirs[1][i]
+                + a[2] * self.dirs[2][i]
+        })
+    }
+
+    /// Patient mm → `(u, v_raw, offset from the displayed plane)`.
+    fn patient_to_display(&self, p: [f32; 3]) -> (f32, f32, f32) {
+        let rel = [
+            p[0] - self.origin[0],
+            p[1] - self.origin[1],
+            p[2] - self.origin[2],
+        ];
+        let a: [f32; 3] = std::array::from_fn(|k| dot3(rel, self.dirs[k]));
+        let (u, v, s) = match self.plane {
+            Plane::Axial => (a[0], a[1], a[2]),
+            Plane::Coronal => (a[0], a[2], a[1]),
+            Plane::Sagittal => (a[1], a[2], a[0]),
+        };
+        let v_raw = if self.v_flip { self.phys_h - v } else { v };
+        (u, v_raw, s - self.fixed_mm)
+    }
+
+    /// Display-mm bounding rectangle of the dose grid's footprint cut by this
+    /// plane, or `None` when the plane misses the grid.
+    fn dose_footprint(&self, grid: &DoseGridMap) -> Option<Rect> {
+        let corners = grid.footprint_corners().map(|p| self.patient_to_display(p));
+        let mut bounds: Option<Rect> = None;
+        let mut add = |u: f32, v: f32| {
+            let p = Pos2::new(u, v);
+            bounds = Some(bounds.map_or(Rect::from_min_max(p, p), |r| {
+                r.union(Rect::from_min_max(p, p))
+            }));
+        };
+        for (u, v, s) in corners {
+            if s == 0.0 {
+                add(u, v);
+            }
+        }
+        // The 12 box edges join corners differing in exactly one bit.
+        for c in 0..8 {
+            for k in 0..3 {
+                if c & (1 << k) != 0 {
+                    continue;
+                }
+                let (ua, va, sa) = corners[c];
+                let (ub, vb, sb) = corners[c | (1 << k)];
+                if (sa < 0.0 && sb > 0.0) || (sa > 0.0 && sb < 0.0) {
+                    let t = sa / (sa - sb);
+                    add(ua + (ub - ua) * t, va + (vb - va) * t);
+                }
+            }
+        }
+        bounds
     }
 }
 
@@ -96,28 +194,40 @@ pub(super) fn update_and_draw_dose_layer(
         Plane::Coronal => viewer.cursor.coronal_index() as f32 * dy,
         Plane::Sagittal => viewer.cursor.sagittal_index() as f32 * dx,
     };
+    let col = [iop[0], iop[1], iop[2]];
+    let row = [iop[3], iop[4], iop[5]];
+    let frame = PlaneFrame {
+        plane,
+        origin: volume.origin,
+        dirs: [col, row, cross3(col, row)],
+        fixed_mm,
+        v_flip: t.v_flip,
+        phys_h: t.phys_h,
+    };
+    let ppp = ctx.pixels_per_point();
+    let key = content_key(dose, &volume, iop, &frame, t.scale, ppp);
     let state = &mut viewer.viewports[vp_idx].dose_layer;
 
     // ── Upload a finished render ─────────────────────────────────────────────
     if let Some(p) = &state.pending {
         match p.rx.try_recv() {
             Ok(img) => {
-                let (rect_mm, signature) = (p.rect_mm, p.signature);
+                let (rect_mm, layer_key) = (p.rect_mm, p.key);
                 match &mut state.shown {
                     Some(layer) => {
-                        layer.tex.set(img, TextureOptions::LINEAR);
+                        layer.tex.set(img, TextureOptions::NEAREST);
                         layer.rect_mm = rect_mm;
-                        layer.signature = signature;
+                        layer.key = layer_key;
                     }
                     None => {
                         state.shown = Some(LayerTexture {
                             tex: ctx.load_texture(
                                 TEXTURE_NAMES[vp_idx],
                                 img,
-                                TextureOptions::LINEAR,
+                                TextureOptions::NEAREST,
                             ),
                             rect_mm,
-                            signature,
+                            key: layer_key,
                         });
                     }
                 }
@@ -128,74 +238,38 @@ pub(super) fn update_and_draw_dose_layer(
         }
     }
 
-    // ── Lay out the texel grid over the visible part of the image ────────────
-    // Snapped outward to physical pixels so one texel is one screen pixel.
-    let ppp = ctx.pixels_per_point();
-    let img_rect = Rect::from_min_size(t.origin, Vec2::new(t.phys_w, t.phys_h) * t.scale);
-    let vis = rect.intersect(img_rect);
-    if vis.is_positive() {
-        let vis = Rect::from_min_max(
-            Pos2::new((vis.min.x * ppp).floor(), (vis.min.y * ppp).floor()) / ppp,
-            Pos2::new((vis.max.x * ppp).ceil(), (vis.max.y * ppp).ceil()) / ppp,
-        );
-        let mut w = (vis.width() * ppp).round().max(1.0) as usize;
-        let mut h = (vis.height() * ppp).round().max(1.0) as usize;
-        let side = w.max(h);
-        if side > MAX_LAYER_SIDE {
-            w = (w * MAX_LAYER_SIDE).div_ceil(side);
-            h = (h * MAX_LAYER_SIDE).div_ceil(side);
+    // ── What must be covered ─────────────────────────────────────────────────
+    // Screen ↔ display-mm: screen = origin + mm · scale.
+    let to_mm = |p: Pos2| ((p - t.origin) / t.scale).to_pos2();
+    let image_mm = Rect::from_min_size(Pos2::ZERO, Vec2::new(t.phys_w, t.phys_h));
+    let limit = frame
+        .dose_footprint(&DoseGridMap::new(dose))
+        .map(|f| f.intersect(image_mm))
+        .filter(|r| r.is_positive());
+    let view_mm = Rect::from_min_max(to_mm(rect.min), to_mm(rect.max));
+    let needed = limit
+        .map(|l| l.intersect(view_mm))
+        .filter(|r| r.is_positive());
+
+    match needed {
+        None => {
+            // Nothing of the dose is on screen. A layer for other content (e.g.
+            // the previous slice) must not linger, as no render will replace it.
+            if state.shown.as_ref().is_some_and(|l| l.key != key) {
+                state.shown = None;
+            }
         }
-        let rect_mm = Rect::from_min_max(
-            ((vis.min - t.origin) / t.scale).to_pos2(),
-            ((vis.max - t.origin) / t.scale).to_pos2(),
-        );
-
-        let signature = layer_signature(dose, &volume, iop, plane, fixed_mm, rect_mm, [w, h], t);
-        let up_to_date = state
-            .shown
-            .as_ref()
-            .is_some_and(|l| l.signature == signature);
-
-        // ── Schedule a render ────────────────────────────────────────────────
-        if !up_to_date && state.pending.is_none() {
-            let col = [iop[0], iop[1], iop[2]];
-            let row = [iop[3], iop[4], iop[5]];
-            let normal = cross3(col, row);
-            let origin = volume.origin;
-            // Display-mm (u, v down) → patient mm on this viewport's plane.
-            let to_patient = |u: f32, v_raw: f32| -> [f32; 3] {
-                let v = if t.v_flip { t.phys_h - v_raw } else { v_raw };
-                let (a_col, a_row, a_nrm) = match plane {
-                    Plane::Axial => (u, v, fixed_mm),
-                    Plane::Coronal => (u, fixed_mm, v),
-                    Plane::Sagittal => (fixed_mm, u, v),
-                };
-                std::array::from_fn(|k| {
-                    origin[k] + a_col * col[k] + a_row * row[k] + a_nrm * normal[k]
-                })
-            };
-            let du = rect_mm.width() / w as f32;
-            let dv = rect_mm.height() / h as f32;
-            let (u0, v0) = (rect_mm.min.x + 0.5 * du, rect_mm.min.y + 0.5 * dv);
-            let p00 = to_patient(u0, v0);
-            let px = to_patient(u0 + du, v0);
-            let py = to_patient(u0, v0 + dv);
-            let step_x: [f32; 3] = std::array::from_fn(|k| px[k] - p00[k]);
-            let step_y: [f32; 3] = std::array::from_fn(|k| py[k] - p00[k]);
-
-            let (tx, rx) = mpsc::channel();
-            state.pending = Some(PendingLayer {
-                rx,
-                rect_mm,
-                signature,
-            });
-            let dose = dose.clone();
-            let ctx = ctx.clone();
-            rayon::spawn(move || {
-                let img = render_dose_layer(&dose, [w, h], p00, step_x, step_y);
-                let _ = tx.send(img);
-                ctx.request_repaint();
-            });
+        Some(needed) => {
+            let covered = state
+                .shown
+                .as_ref()
+                .is_some_and(|l| l.key == key && l.rect_mm.contains_rect(needed));
+            if !covered && state.pending.is_none() {
+                let limit = limit.unwrap_or(needed);
+                state.pending = Some(schedule_render(
+                    ctx, dose, &frame, t, ppp, needed, view_mm, limit, key,
+                ));
+            }
         }
     }
 
@@ -214,19 +288,78 @@ pub(super) fn update_and_draw_dose_layer(
     }
 }
 
-/// Everything a rendered layer depends on. A layer whose signature matches the
-/// current one is up to date; any change (dose settings, slice, pan, zoom,
-/// viewport size, DPI) schedules a re-render.
+/// Lay out a texel grid over `needed` plus the pan margin (within `limit`) and
+/// start rendering it on the rayon pool.
 #[allow(clippy::too_many_arguments)]
-fn layer_signature(
+fn schedule_render(
+    ctx: &egui::Context,
+    dose: &DoseOverlayParams,
+    frame: &PlaneFrame,
+    t: ViewportTransform,
+    ppp: f32,
+    needed: Rect,
+    view_mm: Rect,
+    limit: Rect,
+    key: u64,
+) -> PendingLayer {
+    // Physical pixels per mm, reduced only if even `needed` exceeds the cap.
+    let px_per_mm = t.scale * ppp;
+    let needed_px = needed.size().max_elem() * px_per_mm;
+    let texels_per_mm = px_per_mm / (needed_px / MAX_LAYER_SIDE as f32).max(1.0);
+
+    // Margin per axis: a fraction of the view, shrunk to keep within the cap.
+    let budget_mm = MAX_LAYER_SIDE as f32 / texels_per_mm;
+    let margin = Vec2::new(
+        (view_mm.width() * PAN_MARGIN).min(((budget_mm - needed.width()) * 0.5).max(0.0)),
+        (view_mm.height() * PAN_MARGIN).min(((budget_mm - needed.height()) * 0.5).max(0.0)),
+    );
+    let target = needed.expand2(margin).intersect(limit);
+
+    // Snap outward to physical pixels at the current placement: one texel per
+    // screen pixel. The texture is filtered NEAREST, so after a pan leaves it
+    // off by a fraction of a pixel it stays crisp instead of being resampled.
+    let screen_min = (t.origin + target.min.to_vec2() * t.scale) * ppp;
+    let screen_max = (t.origin + target.max.to_vec2() * t.scale) * ppp;
+    let snapped_min = Pos2::new(screen_min.x.floor(), screen_min.y.floor()) / ppp;
+    let snapped_max = Pos2::new(screen_max.x.ceil(), screen_max.y.ceil()) / ppp;
+    let rect_mm = Rect::from_min_max(
+        ((snapped_min - t.origin) / t.scale).to_pos2(),
+        ((snapped_max - t.origin) / t.scale).to_pos2(),
+    );
+    let w = ((rect_mm.width() * texels_per_mm).round() as usize).clamp(1, MAX_LAYER_SIDE);
+    let h = ((rect_mm.height() * texels_per_mm).round() as usize).clamp(1, MAX_LAYER_SIDE);
+
+    // Patient position of texel (0, 0)'s centre and the per-texel steps.
+    let du = rect_mm.width() / w as f32;
+    let dv = rect_mm.height() / h as f32;
+    let (u0, v0) = (rect_mm.min.x + 0.5 * du, rect_mm.min.y + 0.5 * dv);
+    let p00 = frame.display_to_patient(u0, v0);
+    let px = frame.display_to_patient(u0 + du, v0);
+    let py = frame.display_to_patient(u0, v0 + dv);
+    let step_x: [f32; 3] = std::array::from_fn(|k| px[k] - p00[k]);
+    let step_y: [f32; 3] = std::array::from_fn(|k| py[k] - p00[k]);
+
+    let (tx, rx) = mpsc::channel();
+    let dose = dose.clone();
+    let ctx = ctx.clone();
+    rayon::spawn(move || {
+        let img = render_dose_layer(&dose, [w, h], p00, step_x, step_y);
+        let _ = tx.send(img);
+        ctx.request_repaint();
+    });
+    PendingLayer { rx, rect_mm, key }
+}
+
+/// Everything a rendered layer's *pixels* depend on — dose settings, the plane
+/// (slice), zoom and DPI — but not where the view is panned to: a layer with a
+/// matching key stays valid wherever it still covers the view.
+fn content_key(
     dose: &DoseOverlayParams,
     volume: &Arc<crate::model::ImageVolume>,
     iop: [f32; 6],
-    plane: Plane,
-    fixed_mm: f32,
-    rect_mm: Rect,
-    size: [usize; 2],
-    t: ViewportTransform,
+    frame: &PlaneFrame,
+    scale: f32,
+    ppp: f32,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     let mut f = |x: f32| x.to_bits().hash(&mut h);
@@ -245,20 +378,17 @@ fn layer_signature(
     for x in volume.origin {
         f(x);
     }
-    f(fixed_mm);
-    f(rect_mm.min.x);
-    f(rect_mm.min.y);
-    f(rect_mm.max.x);
-    f(rect_mm.max.y);
-    f(t.phys_h);
+    f(frame.fixed_mm);
+    f(frame.phys_h);
+    f(scale);
+    f(ppp);
     (Arc::as_ptr(&dose.volume) as usize).hash(&mut h);
     (dose.colormap as u8).hash(&mut h);
     for s in dose.dose_stops.iter() {
         s.color.to_array().hash(&mut h);
     }
     (Arc::as_ptr(volume) as usize).hash(&mut h);
-    (plane as u8).hash(&mut h);
-    t.v_flip.hash(&mut h);
-    size.hash(&mut h);
+    (frame.plane as u8).hash(&mut h);
+    frame.v_flip.hash(&mut h);
     h.finish()
 }

@@ -82,7 +82,7 @@ pub(super) fn render_beam_plane_slice(
     extent_mm: f32,
     dose: Option<&super::slice_extraction::DoseOverlayParams>,
 ) -> egui::ColorImage {
-    use super::slice_extraction::{DoseSamplingMode, composite_dose_wash_pixel};
+    use super::slice_extraction::composite_dose_wash_pixel;
 
     let iso_center_mm = beam_reference_isocenter(beam, vol, primary_iop);
     let projection = compute_bev_projection(
@@ -117,12 +117,7 @@ pub(super) fn render_beam_plane_slice(
             };
             // Dose wash reconstructed in the same plane, blended over the CT.
             match dose {
-                Some(d) => composite_dose_wash_pixel(
-                    base,
-                    d,
-                    patient_mm,
-                    DoseSamplingMode::NearestNeighbor,
-                ),
+                Some(d) => composite_dose_wash_pixel(base, d, patient_mm),
                 None => base,
             }
         })

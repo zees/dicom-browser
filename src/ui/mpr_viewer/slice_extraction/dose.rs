@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use crate::model::{DoseColorStop, ImageVolume};
 
 use super::super::geometry::{cross3, dot3};
-use super::params::{DoseOverlayParams, DoseSamplingMode};
+use super::params::DoseOverlayParams;
 
 // ── Dose-wash compositing ─────────────────────────────────────────────────────
 
@@ -77,12 +77,152 @@ fn blend_dose_pixel(primary: egui::Color32, dose_color: egui::Color32) -> egui::
     )
 }
 
+/// Mapping from patient mm to continuous dose voxel coordinates
+/// `[col, row, slice]`. Voxel `k` covers `[k − 0.5, k + 0.5)` along each axis;
+/// that box is the grid's footprint, outside which nothing is drawn.
+pub(in crate::ui::mpr_viewer) struct DoseGridMap {
+    origin: [f32; 3],
+    /// Unit column, row and slice directions in patient space.
+    dirs: [[f32; 3]; 3],
+    /// Spacing along `dirs`: `(dx, dy, dz)`.
+    spacing: [f32; 3],
+    /// Voxel counts along `dirs`: `(cols, rows, slices)`.
+    n: [usize; 3],
+}
+
+impl DoseGridMap {
+    pub(in crate::ui::mpr_viewer) fn new(dose: &DoseOverlayParams) -> Self {
+        let col = [dose.iop[0], dose.iop[1], dose.iop[2]];
+        let row = [dose.iop[3], dose.iop[4], dose.iop[5]];
+        let (dz, dy, dx) = dose.volume.spacing;
+        Self {
+            origin: dose.volume.origin,
+            dirs: [col, row, cross3(col, row)],
+            spacing: [dx, dy, dz],
+            n: [
+                dose.volume.cols(),
+                dose.volume.rows(),
+                dose.volume.n_slices(),
+            ],
+        }
+    }
+
+    /// Continuous voxel coordinates of the patient point `p`.
+    #[inline]
+    fn voxel(&self, p: [f32; 3]) -> [f32; 3] {
+        let off = [
+            p[0] - self.origin[0],
+            p[1] - self.origin[1],
+            p[2] - self.origin[2],
+        ];
+        self.voxel_step(off)
+    }
+
+    /// Voxel-coordinate change for the patient-space displacement `d`.
+    #[inline]
+    fn voxel_step(&self, d: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|k| dot3(d, self.dirs[k]) / self.spacing[k])
+    }
+
+    /// Whether voxel coordinates `v` lie inside the footprint.
+    #[inline]
+    fn inside(&self, v: [f32; 3]) -> bool {
+        (0..3).all(|k| v[k] >= -0.5 && v[k] < self.n[k] as f32 - 0.5)
+    }
+
+    /// `v` clamped onto the outermost voxel centres, for trilinear sampling at
+    /// the footprint's edge (and of a single-plane dose, `n = 1`).
+    #[inline]
+    fn clamp_to_centres(&self, v: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|k| v[k].clamp(0.0, self.n[k].saturating_sub(1) as f32))
+    }
+
+    /// The eight patient-space corners of the footprint; corner `c` sits at the
+    /// high end of axis `k` when bit `k` of `c` is set.
+    pub(in crate::ui::mpr_viewer) fn footprint_corners(&self) -> [[f32; 3]; 8] {
+        std::array::from_fn(|c| {
+            let at: [f32; 3] = std::array::from_fn(|k| {
+                let idx = if c & (1 << k) != 0 {
+                    self.n[k] as f32 - 0.5
+                } else {
+                    -0.5
+                };
+                idx * self.spacing[k]
+            });
+            std::array::from_fn(|i| {
+                self.origin[i]
+                    + at[0] * self.dirs[0][i]
+                    + at[1] * self.dirs[1][i]
+                    + at[2] * self.dirs[2][i]
+            })
+        })
+    }
+
+    /// Texel range `[start, end)` of a row whose voxel coordinates run
+    /// `a + i·b` that lies inside the footprint, limited to `[0, w)`.
+    fn row_span(&self, a: [f32; 3], b: [f32; 3], w: usize) -> Option<(usize, usize)> {
+        let (mut lo, mut hi) = (0.0_f32, w as f32);
+        for k in 0..3 {
+            let (min, max) = (-0.5, self.n[k] as f32 - 0.5);
+            if b[k].abs() < 1e-9 {
+                if a[k] < min || a[k] >= max {
+                    return None;
+                }
+                continue;
+            }
+            let (t1, t2) = ((min - a[k]) / b[k], (max - a[k]) / b[k]);
+            lo = lo.max(t1.min(t2));
+            hi = hi.min(t1.max(t2));
+        }
+        let (start, end) = (
+            lo.ceil().max(0.0) as usize,
+            (hi.ceil().max(0.0) as usize).min(w),
+        );
+        (start < end).then_some((start, end))
+    }
+}
+
+/// Trilinear sampler reading the dose grid's contiguous voxel buffer directly.
+struct ContiguousSampler<'a> {
+    data: &'a [f32],
+    n: [usize; 3],
+}
+
+impl ContiguousSampler<'_> {
+    /// Sample at voxel coordinates `v` already clamped onto the voxel centres.
+    #[inline]
+    fn trilinear(&self, v: [f32; 3]) -> f32 {
+        let [nc, nr, nz] = self.n;
+        let (c0, r0, z0) = (v[0] as usize, v[1] as usize, v[2] as usize);
+        let (c1, r1, z1) = (
+            (c0 + 1).min(nc - 1),
+            (r0 + 1).min(nr - 1),
+            (z0 + 1).min(nz - 1),
+        );
+        let (tc, tr, tz) = (v[0] - c0 as f32, v[1] - r0 as f32, v[2] - z0 as f32);
+        let at = |z: usize, r: usize, c: usize| self.data[(z * nr + r) * nc + c];
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let plane = |z: usize| {
+            lerp(
+                lerp(at(z, r0, c0), at(z, r0, c1), tc),
+                lerp(at(z, r1, c0), at(z, r1, c1), tc),
+                tr,
+            )
+        };
+        lerp(plane(z0), plane(z1), tz)
+    }
+}
+
 /// Render the dose wash as a transparent RGBA layer of `size = [w, h]` texels.
 ///
 /// The sample point of texel `(i, j)` (at its centre) is the affine
 /// `p00 + i·step_x + j·step_y` in patient mm, so the layer can be laid out at
 /// screen resolution independently of the image grid underneath. Texels outside
 /// the dose grid or below the display threshold stay fully transparent.
+///
+/// Sampling is trilinear. Each row only visits the texels inside the grid's
+/// footprint, computed up front, so the parts of the layer without dose cost
+/// nothing.
 pub(in crate::ui::mpr_viewer) fn render_dose_layer(
     dose: &DoseOverlayParams,
     size: [usize; 2],
@@ -91,25 +231,34 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
     step_y: [f32; 3],
 ) -> egui::ColorImage {
     let [w, h] = size;
+    let grid = DoseGridMap::new(dose);
+    let sampler = dose
+        .volume
+        .data
+        .as_slice()
+        .map(|data| ContiguousSampler { data, n: grid.n });
+    let v00 = grid.voxel(p00);
+    let vx = grid.voxel_step(step_x);
+    let vy = grid.voxel_step(step_y);
+
     let mut pixels = vec![egui::Color32::TRANSPARENT; w * h];
     pixels
         .par_chunks_mut(w.max(1))
         .enumerate()
         .for_each(|(j, row)| {
             let jf = j as f32;
-            let row0 = [
-                p00[0] + jf * step_y[0],
-                p00[1] + jf * step_y[1],
-                p00[2] + jf * step_y[2],
-            ];
-            for (i, px) in row.iter_mut().enumerate() {
-                let i = i as f32;
-                let p = [
-                    row0[0] + i * step_x[0],
-                    row0[1] + i * step_x[1],
-                    row0[2] + i * step_x[2],
-                ];
-                if let Some(c) = dose_wash_color(dose, p, DoseSamplingMode::Trilinear) {
+            let a: [f32; 3] = std::array::from_fn(|k| v00[k] + jf * vy[k]);
+            let Some((start, end)) = grid.row_span(a, vx, w) else {
+                return;
+            };
+            for (i, px) in row.iter_mut().enumerate().take(end).skip(start) {
+                let fi = i as f32;
+                let v = grid.clamp_to_centres(std::array::from_fn(|k| a[k] + fi * vx[k]));
+                let val = match &sampler {
+                    Some(s) => s.trilinear(v),
+                    None => dose_sample_trilinear(&dose.volume, v[2], v[1], v[0]),
+                };
+                if let Some(c) = dose_value_color(dose, val) {
                     *px = c;
                 }
             }
@@ -122,68 +271,30 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
 }
 
 /// Composite a single dose-wash pixel over `base` for the patient-space point
-/// `patient_mm`. Used by views that bake the wash into their image — e.g. the
-/// MLC beam-plane view. Returns `base` unchanged when the point falls outside
-/// the dose grid or below the display threshold.
+/// `patient_mm`, sampling the dose nearest-neighbour. Used by views that bake
+/// the wash into their image — e.g. the MLC beam-plane view. Returns `base`
+/// unchanged when the point falls outside the dose grid's footprint or below
+/// the display threshold.
 pub(in crate::ui::mpr_viewer) fn composite_dose_wash_pixel(
     base: egui::Color32,
     dose: &DoseOverlayParams,
     patient_mm: [f32; 3],
-    mode: DoseSamplingMode,
 ) -> egui::Color32 {
-    match dose_wash_color(dose, patient_mm, mode) {
+    let grid = DoseGridMap::new(dose);
+    let v = grid.voxel(patient_mm);
+    if !grid.inside(v) {
+        return base;
+    }
+    match dose_value_color(dose, dose_sample_nearest(&dose.volume, v[2], v[1], v[0])) {
         Some(c) => blend_dose_pixel(base, c),
         None => base,
     }
 }
 
-/// The dose-wash colour (premultiplied, carrying the wash alpha) at the
-/// patient-space point `patient_mm`, or `None` where nothing is drawn: outside
-/// the dose grid, below the display threshold, or at zero opacity.
-fn dose_wash_color(
-    dose: &DoseOverlayParams,
-    patient_mm: [f32; 3],
-    mode: DoseSamplingMode,
-) -> Option<egui::Color32> {
-    // Dose geometry.
-    let d_iop = dose.iop;
-    let d_col_dir = [d_iop[0], d_iop[1], d_iop[2]];
-    let d_row_dir = [d_iop[3], d_iop[4], d_iop[5]];
-    let d_normal = cross3(d_col_dir, d_row_dir);
-    let (d_dz, d_dy, d_dx) = dose.volume.spacing;
-    let d_origin = dose.volume.origin;
-
-    // Patient coordinates → dose voxel indices.
-    let off = [
-        patient_mm[0] - d_origin[0],
-        patient_mm[1] - d_origin[1],
-        patient_mm[2] - d_origin[2],
-    ];
-    let dc = dot3(off, d_col_dir) / d_dx;
-    let dr = dot3(off, d_row_dir) / d_dy;
-    let dz_f = dot3(off, d_normal) / d_dz;
-
-    // Sample only inside the grid's footprint: each voxel covers half a voxel
-    // either side of its centre. Trilinear clamps into the outermost centres
-    // there, which also keeps a single-plane dose (nz = 1) visible.
-    let nz = dose.volume.n_slices() as f32;
-    let nr = dose.volume.rows() as f32;
-    let nc = dose.volume.cols() as f32;
-    let inside = |f: f32, n: f32| f >= -0.5 && f < n - 0.5;
-    if !(inside(dz_f, nz) && inside(dr, nr) && inside(dc, nc)) {
-        return None;
-    }
-
-    let val = match mode {
-        DoseSamplingMode::NearestNeighbor => dose_sample_nearest(&dose.volume, dz_f, dr, dc),
-        DoseSamplingMode::Trilinear => dose_sample_trilinear(
-            &dose.volume,
-            dz_f.clamp(0.0, nz - 1.0),
-            dr.clamp(0.0, nr - 1.0),
-            dc.clamp(0.0, nc - 1.0),
-        ),
-    };
-
+/// The dose-wash colour for the dose value `val` (Gy), or `None` below the
+/// display threshold or at zero opacity.
+#[inline]
+fn dose_value_color(dose: &DoseOverlayParams, val: f32) -> Option<egui::Color32> {
     // Pixels below the minimum display threshold are transparent.
     let (d_min, d_max) = dose.display_range;
     if val < d_min {

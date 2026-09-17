@@ -48,15 +48,3 @@ pub(in crate::ui::mpr_viewer) struct BaseOverrideParams {
     /// Reference-patient → base-patient transform (row-major, per-pixel lookup).
     pub(in crate::ui::mpr_viewer) matrix_inv: [[f32; 4]; 4],
 }
-
-// ── Dose sampling mode ────────────────────────────────────────────────────────
-
-/// Sampling quality used when mapping a patient point to a dose-wash colour.
-///
-/// `NearestNeighbor` is one lookup per pixel (the beam-plane view).
-/// `Trilinear` is used by the MPR screen-resolution dose layer.
-#[derive(Clone, Copy)]
-pub(in crate::ui::mpr_viewer) enum DoseSamplingMode {
-    NearestNeighbor,
-    Trilinear,
-}
