@@ -333,7 +333,9 @@ pub(super) enum StructureBuildMsg {
 /// COORDINATES dose reference points). Only `UserDefined` markers are deletable.
 #[derive(Clone)]
 pub enum MarkerKind {
-    UserDefined,
+    /// A point placed by double-click; `label` is user-editable in the
+    /// Geometry pane (empty falls back to a generic description).
+    UserDefined { label: String },
     /// 1-based isocenter index (plan may have more than one unique isocenter).
     Isocenter(usize),
     /// A plan dose reference of structure type COORDINATES, identified by its
@@ -351,7 +353,10 @@ impl MarkerKind {
     /// Label shown in the Geometry pane's Description column.
     pub fn description(&self) -> String {
         match self {
-            MarkerKind::UserDefined => "user-defined".to_owned(),
+            MarkerKind::UserDefined { label } if label.trim().is_empty() => {
+                "user-defined".to_owned()
+            }
+            MarkerKind::UserDefined { label } => label.clone(),
             MarkerKind::Isocenter(n) => format!("Isocenter {n}"),
             MarkerKind::DoseReference {
                 number,
@@ -379,7 +384,66 @@ impl MarkerKind {
 
     /// Plan-derived markers are immutable; only user-placed points can be removed.
     pub fn is_deletable(&self) -> bool {
-        matches!(self, MarkerKind::UserDefined)
+        matches!(self, MarkerKind::UserDefined { .. })
+    }
+
+    /// The editable label of a user-placed point; `None` for plan-derived markers.
+    pub fn user_label_mut(&mut self) -> Option<&mut String> {
+        match self {
+            MarkerKind::UserDefined { label } => Some(label),
+            _ => None,
+        }
+    }
+}
+
+/// First `"Point N"` label (N ≥ 1) not already used by a marker, so a freshly
+/// placed point gets a readable, unique default name.
+pub(super) fn next_point_label(markers: &[PointMarker]) -> String {
+    let taken = |name: &str| {
+        markers
+            .iter()
+            .any(|m| matches!(&m.kind, MarkerKind::UserDefined { label } if label == name))
+    };
+    (1..)
+        .map(|n| format!("Point {n}"))
+        .find(|name| !taken(name))
+        .expect("unbounded range always yields a free label")
+}
+
+#[cfg(test)]
+mod marker_label_tests {
+    use super::*;
+
+    fn user(label: &str) -> PointMarker {
+        PointMarker {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            z_mm: 0.0,
+            hu: 0.0,
+            dose_gy: None,
+            kind: MarkerKind::UserDefined {
+                label: label.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn next_point_label_fills_first_gap() {
+        assert_eq!(next_point_label(&[]), "Point 1");
+        assert_eq!(
+            next_point_label(&[user("Point 1"), user("Point 3")]),
+            "Point 2"
+        );
+        assert_eq!(
+            next_point_label(&[user("Apex"), user("Point 1")]),
+            "Point 2"
+        );
+    }
+
+    #[test]
+    fn empty_label_falls_back_to_generic_description() {
+        assert_eq!(user("  ").kind.description(), "user-defined");
+        assert_eq!(user("Apex").kind.description(), "Apex");
     }
 }
 

@@ -355,6 +355,9 @@ pub struct StructureSetting {
 pub struct MarkerDto {
     /// Position in patient mm `[x, y, z]`.
     pub pos_mm: [f32; 3],
+    /// User-editable label; absent in workspaces saved before labels existed.
+    #[serde(default)]
+    pub label: String,
 }
 
 /// A measurement item: a distance (2 points) or an angle (3 points).

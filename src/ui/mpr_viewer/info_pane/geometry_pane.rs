@@ -2,7 +2,9 @@ use egui::{Color32, RichText, Sense, Ui};
 
 use super::super::MprViewer;
 use super::super::geometry::{dot3, normalize3, patient_to_voxel_unclamped};
-use super::super::types::{AnglePhase, DistancePhase, GeometryItem, GeometryTool, PaneDirtyFlags};
+use super::super::types::{
+    AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags,
+};
 use super::{TAB_ACTIVE_FILL, TAB_IDLE_FILL, TAB_STROKE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 /// Renders the [Point] / [Distance] / [Angle] tool-selector buttons and an
@@ -69,6 +71,17 @@ pub(super) fn render_geometry_tool_buttons(viewer: &mut MprViewer, ui: &mut Ui) 
     }
 }
 
+/// Writes an edited label back to a user-placed marker (no-op for plan markers).
+fn set_user_label(viewer: &mut MprViewer, i: usize, text: String) {
+    if let Some(label) = viewer
+        .markers
+        .get_mut(i)
+        .and_then(|m| m.kind.user_label_mut())
+    {
+        *label = text;
+    }
+}
+
 pub(super) fn render_geometry_compact(
     viewer: &mut MprViewer,
     ui: &mut Ui,
@@ -100,6 +113,8 @@ pub(super) fn render_geometry_compact(
         /// other marker kind) — shown next to the sampled `dose_gy`.
         calc_dose_gy: Option<f32>,
         desc: String,
+        /// Editable label — `Some` only for user-placed points.
+        label: Option<String>,
         deletable: bool,
     }
     let snaps: Vec<MarkerSnap> = viewer
@@ -113,12 +128,17 @@ pub(super) fn render_geometry_compact(
             dose_gy: m.dose_gy,
             calc_dose_gy: m.kind.calculated_dose_gy(),
             desc: m.kind.description(),
+            label: match &m.kind {
+                MarkerKind::UserDefined { label } => Some(label.clone()),
+                _ => None,
+            },
             deletable: m.kind.is_deletable(),
         })
         .collect();
 
     let mut to_jump: Option<usize> = None;
     let mut to_delete_marker: Option<usize> = None;
+    let mut label_edit: Option<(usize, String)> = None;
 
     for (i, snap) in snaps.iter().enumerate() {
         let id = ui.make_persistent_id(("marker_compact", i));
@@ -126,21 +146,41 @@ pub(super) fn render_geometry_compact(
             .show_header(ui, |ui| {
                 // Only the description here: plan-derived ones ("Dose ref 3:
                 // Metastases2") are long enough to push the button out of a
-                // narrow sidebar if the coordinates share the line. Lay the row
-                // out right-to-left and truncate so the button keeps its room
-                // and the description never widens the sidebar region.
+                // narrow sidebar if the coordinates share the line. The button
+                // is placed right-to-left first so it keeps its room; the
+                // description then fills the rest left-aligned and truncates,
+                // so it never widens the sidebar region.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("View").clicked() {
                         to_jump = Some(i);
                     }
-                    ui.add(
-                        egui::Label::new(RichText::new(&snap.desc).small().color(TEXT_PRIMARY))
-                            .truncate(),
-                    )
-                    .on_hover_text(&snap.desc);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&snap.desc).small().color(TEXT_PRIMARY))
+                                .truncate(),
+                        )
+                        .on_hover_text(&snap.desc);
+                    });
                 });
             })
             .body(|ui| {
+                if let Some(label) = &snap.label {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Label:").small().color(TEXT_MUTED));
+                        let mut text = label.clone();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut text)
+                                    .id_salt(("marker_label_compact", i))
+                                    .font(egui::TextStyle::Small)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            label_edit = Some((i, text));
+                        }
+                    });
+                }
                 ui.label(
                     RichText::new(format!("({:.1}, {:.1}, {:.1})", snap.x, snap.y, snap.z))
                         .small()
@@ -175,6 +215,11 @@ pub(super) fn render_geometry_compact(
             });
     }
 
+    // Apply the label edit before a delete so the index still addresses the
+    // same marker (only one of the two can happen in a frame anyway).
+    if let Some((i, text)) = label_edit {
+        set_user_label(viewer, i, text);
+    }
     if let Some(i) = to_delete_marker {
         viewer.markers.remove(i);
         dirty.mark_all();
@@ -268,31 +313,50 @@ pub(super) fn render_geometry(
                 if show_dose_col {
                     ui.label(RichText::new("Gy").color(TEXT_SECONDARY).small());
                 }
-                ui.label(RichText::new("Description").color(TEXT_SECONDARY).small());
+                ui.label(RichText::new("Label").color(TEXT_SECONDARY).small());
                 ui.label(RichText::new("").small());
                 ui.label(RichText::new("").small());
                 ui.end_row();
             });
 
-        type MarkerRow = (f32, f32, f32, f32, Option<f32>, String, bool);
+        /// `label` is `Some` (editable) only for user-placed points.
+        type MarkerRow = (
+            f32,
+            f32,
+            f32,
+            f32,
+            Option<f32>,
+            String,
+            Option<String>,
+            bool,
+        );
         let marker_data: Vec<MarkerRow> = viewer
             .markers
             .iter()
             .map(|m| {
                 let desc = m.kind.description();
+                let label = match &m.kind {
+                    MarkerKind::UserDefined { label } => Some(label.clone()),
+                    _ => None,
+                };
                 let deletable = m.kind.is_deletable();
-                (m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, deletable)
+                (
+                    m.x_mm, m.y_mm, m.z_mm, m.hu, m.dose_gy, desc, label, deletable,
+                )
             })
             .collect();
 
         let mut to_delete: Option<usize> = None;
         let mut to_jump: Option<usize> = None;
+        let mut label_edit: Option<(usize, String)> = None;
         egui::Grid::new("marker_rows")
             .num_columns(ncols)
             .spacing([4.0, 2.0])
             .striped(true)
             .show(ui, |ui| {
-                for (i, (x, y, z, hu, dose, desc, deletable)) in marker_data.iter().enumerate() {
+                for (i, (x, y, z, hu, dose, desc, label, deletable)) in
+                    marker_data.iter().enumerate()
+                {
                     let responses = [
                         ui.add(
                             egui::Label::new(RichText::new(format!("{x:.1}")).small())
@@ -318,7 +382,23 @@ pub(super) fn render_geometry(
                         };
                         ui.label(RichText::new(dose_text).small());
                     }
-                    ui.label(RichText::new(desc.as_str()).small().color(TEXT_MUTED));
+                    if let Some(label) = label {
+                        let mut text = label.clone();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut text)
+                                    .id_salt(("marker_label_full", i))
+                                    .font(egui::TextStyle::Small)
+                                    .hint_text("user-defined")
+                                    .desired_width(120.0),
+                            )
+                            .changed()
+                        {
+                            label_edit = Some((i, text));
+                        }
+                    } else {
+                        ui.label(RichText::new(desc.as_str()).small().color(TEXT_MUTED));
+                    }
                     if ui.small_button("View").clicked() {
                         to_jump = Some(i);
                     }
@@ -336,6 +416,9 @@ pub(super) fn render_geometry(
                 }
             });
 
+        if let Some((i, text)) = label_edit {
+            set_user_label(viewer, i, text);
+        }
         if let Some(i) = to_delete {
             viewer.markers.remove(i);
             dirty.mark_all();
@@ -343,7 +426,7 @@ pub(super) fn render_geometry(
         if let Some(i) = to_jump
             && let Some((nz, ny, nx)) = vol_dims
         {
-            let (x, y, z, _, _, _, _) = marker_data[i];
+            let (x, y, z, ..) = marker_data[i];
             let iop = viewer.iop_or_identity();
             let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
             if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x, y, z])

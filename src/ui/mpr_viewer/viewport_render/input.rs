@@ -5,7 +5,7 @@ use super::super::geometry;
 use super::super::slice_extraction::{dose_sample_trilinear, fit_scale_phys, plane_phys_size};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags, Plane,
-    PointMarker,
+    PointMarker, next_point_label,
 };
 use super::ViewportTransform;
 
@@ -338,13 +338,14 @@ pub(super) fn handle_double_click_marker(
         && let Some(pos) = response.interact_pointer_pos()
         && let Some(probe) = probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, transform)
     {
+        let label = next_point_label(&viewer.markers);
         viewer.markers.push(PointMarker {
             x_mm: probe.patient_mm[0],
             y_mm: probe.patient_mm[1],
             z_mm: probe.patient_mm[2],
             hu: probe.value,
             dose_gy: probe.dose_gy,
-            kind: MarkerKind::UserDefined,
+            kind: MarkerKind::UserDefined { label },
         });
     }
 }

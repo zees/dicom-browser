@@ -279,7 +279,15 @@ pub(super) fn render_viewport_cells(
         input::handle_slice_scroll(ui, viewer, rect, plane, vol_dims, &mut dirty);
 
         // ── Marker dots ────────────────────────────────────────────────────────
-        cells::draw_markers(&painter, viewer, plane, spacing, plane_transform);
+        let marker_hover = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p));
+        cells::draw_markers(
+            &painter,
+            viewer,
+            plane,
+            spacing,
+            plane_transform,
+            marker_hover,
+        );
 
         // ── Geometry items (distance, angle) and rubber-band preview ──────────
         // Populated during rendering so drag-start can reuse it without a
