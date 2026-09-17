@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::{
-    MprViewer,
+    MprViewer, dose_layer,
     types::{GeometryTool, HoveredVertex, PaneDirtyFlags, Plane},
 };
 use crate::model::frame_to_color_image;
@@ -176,10 +176,6 @@ impl MprViewer {
 /// of a loose tuple.
 #[derive(Clone, Copy)]
 pub(super) struct ViewportTransform {
-    // Computed but never read downstream — this mirrors the original
-    // `plane_transform` tuple, whose first slot was likewise discarded
-    // (`_`) at every destructuring site before this struct existed.
-    #[allow(dead_code)]
     pub(super) phys_w: f32,
     pub(super) phys_h: f32,
     pub(super) scale: f32,
@@ -212,6 +208,8 @@ pub(super) fn render_viewport_cells(
         viewer.active_geometry_tool = GeometryTool::None;
     }
 
+    let dose = viewer.dose_overlay_params();
+
     for vp_idx in 0..3usize {
         if !vp_visible[vp_idx] {
             continue;
@@ -225,6 +223,17 @@ pub(super) fn render_viewport_cells(
 
         let plane_transform =
             cells::draw_viewport_image(&painter, rect, tex_id, vol_dims, spacing, plane, viewer);
+
+        // Dose wash, as its own screen-resolution layer over the slice.
+        dose_layer::update_and_draw_dose_layer(
+            viewer,
+            ui.ctx(),
+            &painter,
+            rect,
+            vp_idx,
+            plane_transform,
+            dose.as_ref(),
+        );
 
         // RT structures (contours) projected onto the current plane.
         let hover_result = cells::draw_structure_hover_overlay(

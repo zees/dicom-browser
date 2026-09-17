@@ -7,6 +7,7 @@ use std::sync::{Arc, mpsc};
 
 use egui::{ColorImage, TextureHandle};
 
+use super::dose_layer::DoseLayerState;
 use crate::config::{ContourCapture, ContourDisplay};
 use crate::model::SamplingGeometry;
 
@@ -255,6 +256,8 @@ pub(super) struct ViewportState {
     /// Receives the `ColorImage` produced by the background extraction task.
     /// The stale `tex` is kept visible until the new image arrives.
     pub(super) pending: Option<mpsc::Receiver<egui::ColorImage>>,
+    /// The dose wash, drawn over `tex` as its own screen-resolution layer.
+    pub(super) dose_layer: DoseLayerState,
 }
 
 impl ViewportState {
@@ -264,6 +267,7 @@ impl ViewportState {
             tex: None,
             dirty: true,
             pending: None,
+            dose_layer: DoseLayerState::default(),
         }
     }
 
@@ -283,6 +287,7 @@ impl ViewportState {
         self.tex = None;
         self.dirty = true;
         self.pending = None;
+        self.dose_layer = DoseLayerState::default();
     }
 }
 
