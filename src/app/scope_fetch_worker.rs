@@ -11,24 +11,38 @@
 //!     `retrieve_parallelism()`, so a DIMSE peer sees at most its configured
 //!     `max_associations`; retrieval runs in parallel with querying.
 //!
+//! Work is queued as jobs. Normally a job is one instance; when the backend
+//! [prefers series batches](DicomBackend::prefers_series_batches) (DIMSE
+//! C-MOVE), a job is everything wanted from one series, so the backend can
+//! move it with a single SERIES-level request.
+//!
 //! The message and seed types are egui-free and live in
 //! [`crate::backend::scope_fetch`]; this module is the egui-aware driver.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::app::TempDirGuard;
-use crate::backend::DicomBackend;
 use crate::backend::scope_fetch::{InstanceSeed, ScopeFetchMsg, ScopeSpec, SeriesSeed};
+use crate::backend::{DicomBackend, RetrieveRef, is_scratch_retrieval};
 
-/// One instance to retrieve into the temp folder.
-struct RetrieveItem {
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+/// Instances retrieved together — one instance, or one series' worth.
+type RetrieveJob = Vec<RetrieveRef>;
+
+/// Queue `refs` (all from one series) as one job, or one job per instance.
+fn queue_series(ret_tx: &Sender<RetrieveJob>, per_series: bool, refs: Vec<RetrieveRef>) {
+    if refs.is_empty() {
+        return;
+    }
+    if per_series {
+        let _ = ret_tx.send(refs);
+    } else {
+        for r in refs {
+            let _ = ret_tx.send(vec![r]);
+        }
+    }
 }
 
 pub fn run_scope_fetch(
@@ -39,7 +53,8 @@ pub fn run_scope_fetch(
     ui_tx: Sender<ScopeFetchMsg>,
     ctx: egui::Context,
 ) {
-    let (ret_tx, ret_rx) = std::sync::mpsc::channel::<RetrieveItem>();
+    let (ret_tx, ret_rx) = std::sync::mpsc::channel::<RetrieveJob>();
+    let per_series = backend.prefers_series_batches();
 
     // ── Retrieval thread ──────────────────────────────────────────────────
     let r_backend = Arc::clone(&backend);
@@ -67,32 +82,37 @@ pub fn run_scope_fetch(
             );
             handles.push(std::thread::spawn(move || {
                 loop {
-                    // Hold the queue lock only to take one item, never across
+                    // Hold the queue lock only to take one job, never across
                     // the retrieval itself.
-                    let item = {
+                    let job = {
                         let queue = rx.lock().unwrap();
                         queue.recv()
                     };
-                    let Ok(item) = item else { return };
+                    let Ok(job) = job else { return };
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    match retrieve_one(&backend, &item, &guard.path) {
-                        Ok(path) => {
-                            let _ = tx.send(ScopeFetchMsg::Retrieved {
-                                sop_uid: item.sop_uid,
-                                path,
-                            });
+                    backend.get_instance_files(&job, &mut |_, item, result| {
+                        let placed = result
+                            .map_err(|e| e.to_string())
+                            .and_then(|src| place_in_temp(&src, &item.sop_uid, &guard.path));
+                        match placed {
+                            Ok(path) => {
+                                let _ = tx.send(ScopeFetchMsg::Retrieved {
+                                    sop_uid: item.sop_uid.clone(),
+                                    path,
+                                });
+                            }
+                            Err(e) => {
+                                log::warn!("scope fetch retrieve {}: {e}", item.sop_uid);
+                                let _ = tx.send(ScopeFetchMsg::RetrieveError {
+                                    sop_uid: item.sop_uid.clone(),
+                                    error: e,
+                                });
+                            }
                         }
-                        Err(e) => {
-                            log::warn!("scope fetch retrieve {}: {e}", item.sop_uid);
-                            let _ = tx.send(ScopeFetchMsg::RetrieveError {
-                                sop_uid: item.sop_uid,
-                                error: e,
-                            });
-                        }
-                    }
-                    ctx.request_repaint();
+                        ctx.request_repaint();
+                    });
                 }
             }));
         }
@@ -107,16 +127,30 @@ pub fn run_scope_fetch(
     // ── Query (on this thread) ────────────────────────────────────────────
     match scope {
         ScopeSpec::Instances(items) => {
+            // Group by series (first-seen order) so a series-batching backend
+            // can decide per series; otherwise each instance is its own job.
+            let mut series: Vec<Vec<RetrieveRef>> = Vec::new();
+            let mut index_of: std::collections::HashMap<(String, String), usize> =
+                std::collections::HashMap::new();
             for (study_uid, series_uid, sop_uid, sop_class_uid) in items {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let _ = ret_tx.send(RetrieveItem {
+                let i = *index_of
+                    .entry((study_uid.clone(), series_uid.clone()))
+                    .or_insert_with(|| {
+                        series.push(Vec::new());
+                        series.len() - 1
+                    });
+                series[i].push(RetrieveRef::new(
                     study_uid,
                     series_uid,
                     sop_uid,
                     sop_class_uid,
-                });
+                ));
+            }
+            for refs in series {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                queue_series(&ret_tx, per_series, refs);
             }
         }
         ScopeSpec::Series(targets) => {
@@ -131,6 +165,7 @@ pub fn run_scope_fetch(
                     &modality,
                     &ui_tx,
                     &ret_tx,
+                    per_series,
                     &ctx,
                 );
             }
@@ -166,6 +201,7 @@ pub fn run_scope_fetch(
                                 &s.modality,
                                 &ui_tx,
                                 &ret_tx,
+                                per_series,
                                 &ctx,
                             );
                         }
@@ -189,13 +225,15 @@ pub fn run_scope_fetch(
     let _ = r_handle.join();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_instances(
     backend: &Arc<dyn DicomBackend>,
     study_uid: &str,
     series_uid: &str,
     modality: &str,
     ui_tx: &Sender<ScopeFetchMsg>,
-    ret_tx: &Sender<RetrieveItem>,
+    ret_tx: &Sender<RetrieveJob>,
+    per_series: bool,
     ctx: &egui::Context,
 ) {
     match backend.query_instances(study_uid, series_uid, modality) {
@@ -214,14 +252,11 @@ fn query_instances(
                 instances: seeds,
             });
             ctx.request_repaint();
-            for i in instances {
-                let _ = ret_tx.send(RetrieveItem {
-                    study_uid: study_uid.to_owned(),
-                    series_uid: series_uid.to_owned(),
-                    sop_uid: i.sop_instance_uid,
-                    sop_class_uid: i.sop_class_uid,
-                });
-            }
+            let refs = instances
+                .into_iter()
+                .map(|i| RetrieveRef::new(study_uid, series_uid, i.sop_instance_uid, i.sop_class_uid))
+                .collect();
+            queue_series(ret_tx, per_series, refs);
         }
         Err(e) => {
             let _ = ui_tx.send(ScopeFetchMsg::QueryError(format!(
@@ -232,23 +267,11 @@ fn query_instances(
     }
 }
 
-/// Retrieve one instance and copy it into the temp folder as `<sop>.dcm`.
-fn retrieve_one(
-    backend: &Arc<dyn DicomBackend>,
-    item: &RetrieveItem,
-    temp_dir: &std::path::Path,
-) -> Result<PathBuf, String> {
-    let src = backend
-        .get_instance(
-            &item.study_uid,
-            &item.series_uid,
-            &item.sop_uid,
-            &item.sop_class_uid,
-        )
-        .map_err(|e| e.to_string())?;
-
-    let safe_name: String = item
-        .sop_uid
+/// Put a retrieved file into the temp folder as `<sop>.dcm`. A scratch copy
+/// the backend made for us is moved there; a backend's own file (filesystem
+/// backend) is copied and left in place.
+fn place_in_temp(src: &Path, sop_uid: &str, temp_dir: &Path) -> Result<PathBuf, String> {
+    let safe_name: String = sop_uid
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
@@ -259,6 +282,44 @@ fn retrieve_one(
         })
         .collect();
     let dest = temp_dir.join(format!("{safe_name}.dcm"));
-    std::fs::copy(&src, &dest).map_err(|e| format!("copy to temp folder: {e}"))?;
+    if is_scratch_retrieval(src) {
+        // Both live under the OS temp directory, so this is normally a rename;
+        // fall back to copy + delete across volumes.
+        if std::fs::rename(src, &dest).is_err() {
+            std::fs::copy(src, &dest).map_err(|e| format!("copy to temp folder: {e}"))?;
+            let _ = std::fs::remove_file(src);
+        }
+    } else {
+        std::fs::copy(src, &dest).map_err(|e| format!("copy to temp folder: {e}"))?;
+    }
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch copy is the caller's to consume and must not pile up in the
+    /// OS temp directory; a backend's own file must survive untouched.
+    #[test]
+    fn scratch_files_are_moved_and_archive_files_copied() {
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("dicom-browser-scope-test-{}", uuid::Uuid::new_v4()));
+        let temp_folder = dir.join("tab");
+        std::fs::create_dir_all(&temp_folder).unwrap();
+
+        let scratch = base.join(format!("{}.dcm", uuid::Uuid::new_v4()));
+        std::fs::write(&scratch, b"scratch").unwrap();
+        let placed = place_in_temp(&scratch, "1.2.3", &temp_folder).unwrap();
+        assert_eq!(std::fs::read(&placed).unwrap(), b"scratch");
+        assert!(!scratch.exists(), "scratch copy left behind");
+
+        let archive_file = dir.join("CT001.dcm");
+        std::fs::write(&archive_file, b"archive").unwrap();
+        let placed = place_in_temp(&archive_file, "1.2.4", &temp_folder).unwrap();
+        assert_eq!(std::fs::read(&placed).unwrap(), b"archive");
+        assert!(archive_file.exists(), "archive file removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

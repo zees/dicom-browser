@@ -13,15 +13,15 @@ use dicom_core::value::PrimitiveValue;
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
-use log::error;
+use log::{debug, error, info};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
-    RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery, StudyQueryObserver, is_image_modality,
-    is_rtdose, is_rtplan, is_rtstruct,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, OnBatchResult, Patient,
+    QueryCancel, RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery, StudyQueryObserver,
+    is_image_modality, is_rtdose, is_rtplan, is_rtstruct, run_batch_with, write_scratch_file,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
 use assoc::aet_implied_port;
@@ -106,6 +106,9 @@ pub struct DimseBackend {
     assoc_sem: Arc<(Mutex<usize>, Condvar)>,
     /// Monotonic counter for unique C-MOVE-RQ MessageIDs.
     move_msg_counter: AtomicU16,
+    /// Set once an IMAGE-level C-MOVE delivered nothing but the SERIES-level
+    /// retry did: the archive does not serve IMAGE level, so stop asking.
+    image_level_move_unsupported: AtomicBool,
     /// Shared SCP state; `None` if the port could not be bound at startup.
     cmove_scp: Option<Arc<SharedCmoveScp>>,
     /// Dropping this signals the persistent SCP thread to exit.
@@ -150,6 +153,7 @@ impl DimseBackend {
         Self {
             assoc_sem: Arc::new((Mutex::new(slots), Condvar::new())),
             move_msg_counter: AtomicU16::new(1),
+            image_level_move_unsupported: AtomicBool::new(false),
             cmove_scp,
             _cmove_stop_tx: cmove_stop_tx,
             move_aet,
@@ -192,6 +196,140 @@ impl DimseBackend {
                 .ok()
                 .filter(|n| *n > 0)
         })
+    }
+
+    /// Name of the configured retrieve operation, for log lines.
+    fn retrieve_op(&self) -> &'static str {
+        match self.config.retrieve_method {
+            RetrieveMethod::CGet => "C-GET",
+            RetrieveMethod::CMove => "C-MOVE",
+        }
+    }
+
+    /// Retrieve an arbitrary set of instances over a bounded pool of parallel
+    /// IMAGE-level retrievals (plan-32 §3.4), each one through
+    /// `get_instance_object` — i.e. with the configured `retrieve_method`.
+    ///
+    /// The pool is sized by `retrieve_parallelism()` and workers drain a
+    /// shared index queue, so a 500-instance batch spawns `parallelism`
+    /// threads rather than 500. The association semaphore inside
+    /// `do_cget`/`do_cmove` remains the single authority on concurrent
+    /// associations; the pool never exceeds it.
+    ///
+    /// `label` only tags the log lines with the calling path.
+    fn do_retrieve_batch(
+        &self,
+        items: &[RetrieveRef],
+        label: &str,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let op = self.retrieve_op();
+        let t_total = std::time::Instant::now();
+        let total = items.len();
+        let workers = self.retrieve_parallelism().clamp(1, total);
+        debug!("{op} {label}: {total} instance(s), {workers} parallel association(s)");
+
+        let mut received = 0usize;
+        let mut failed = 0usize;
+        let mut t_first: Option<std::time::Duration> = None;
+
+        crate::backend::run_batch(
+            items,
+            workers,
+            |item| {
+                self.get_instance_object(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                )
+            },
+            &mut |out| {
+                let elapsed = t_total.elapsed();
+                t_first.get_or_insert(elapsed);
+                match &out.object {
+                    Ok(_) => received += 1,
+                    Err(_) => failed += 1,
+                }
+                debug!(
+                    "{op} {label}: {:>3}/{total} (idx {}) at {:.0}ms{}",
+                    received + failed,
+                    out.index,
+                    elapsed.as_secs_f64() * 1000.0,
+                    if out.object.is_err() { " FAILED" } else { "" },
+                );
+                on_instance(out);
+            },
+        );
+
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let first_ms = t_first
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(f64::NAN);
+        info!(
+            "{op} {label} DONE: {received}/{total} instances ({failed} failed), \
+             {workers} parallel, first={first_ms:.0}ms, total={total_ms:.0}ms, avg={:.0}ms/instance",
+            if received > 0 {
+                total_ms / received as f64
+            } else {
+                f64::NAN
+            },
+        );
+        Ok(())
+    }
+
+    /// Retrieve a whole series as parallel IMAGE-level retrievals (up to
+    /// `retrieve_parallelism()` concurrent), with the configured method.
+    /// `on_total` reports the instance count once the C-FIND has resolved it,
+    /// before the first instance arrives.
+    fn do_parallel_instance_series(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        on_total: &mut dyn FnMut(usize),
+        on_instance: &mut dyn FnMut(DefaultDicomObject),
+    ) -> Result<(), BackendError> {
+        let op = self.retrieve_op();
+        let t_total = std::time::Instant::now();
+
+        // C-FIND to discover all instance UIDs first.
+        let instances = self.query_instances(study_uid, series_uid, "")?;
+        debug!(
+            "{op} parallel-instance C-FIND: {} instances in {:.0}ms",
+            instances.len(),
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        if instances.is_empty() {
+            return Ok(());
+        }
+
+        let items: Vec<RetrieveRef> = instances
+            .into_iter()
+            .map(|inst| {
+                RetrieveRef::new(
+                    study_uid,
+                    series_uid,
+                    inst.sop_instance_uid,
+                    inst.sop_class_uid,
+                )
+            })
+            .collect();
+        on_total(items.len());
+
+        self.do_retrieve_batch(&items, "parallel-instance", &mut |out| match out.object {
+            Ok(obj) => on_instance(obj),
+            Err(e) => error!("{op} parallel-instance error: {e}"),
+        })?;
+
+        debug!(
+            "{op} parallel-instance: {} instances in {:.0}ms (incl. C-FIND)",
+            items.len(),
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
     }
 
     /// Shared Study-Root C-FIND body for both the plain and cancellable
@@ -426,53 +564,114 @@ impl DicomBackend for DimseBackend {
         on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
-        match self.config.retrieve_method {
-            RetrieveMethod::CGet => match self.config.retrieve_mode {
-                RetrieveMode::SeriesGet => {
-                    // A series-level C-GET streams without knowing the count up
-                    // front. NumberOfSeriesRelatedInstances is the only count
-                    // available before the first instance arrives; when the
-                    // archive omits it, report nothing and the UI keeps its
-                    // indeterminate spinner (plan-32 §3.6).
-                    if let Some(n) =
-                        self.series_instance_count(study_instance_uid, series_instance_uid)
-                    {
-                        on_total(n);
-                    }
-                    self.do_cget_series(study_instance_uid, series_instance_uid, on_instance)
+        match (&self.config.retrieve_method, &self.config.retrieve_mode) {
+            (RetrieveMethod::CGet, RetrieveMode::SeriesGet) => {
+                // A series-level C-GET streams without knowing the count up
+                // front. NumberOfSeriesRelatedInstances is the only count
+                // available before the first instance arrives; when the
+                // archive omits it, report nothing and the UI keeps its
+                // indeterminate spinner (plan-32 §3.6).
+                if let Some(n) = self.series_instance_count(study_instance_uid, series_instance_uid)
+                {
+                    on_total(n);
                 }
-                RetrieveMode::ParallelInstanceGet => self.do_cget_parallel_instances(
+                self.do_cget_series(study_instance_uid, series_instance_uid, on_instance)
+            }
+            (RetrieveMethod::CGet, RetrieveMode::ParallelInstanceGet) => self
+                .do_parallel_instance_series(
                     study_instance_uid,
                     series_instance_uid,
                     on_total,
                     on_instance,
                 ),
-            },
-            RetrieveMethod::CMove => {
-                self.do_cmove_series(study_instance_uid, series_instance_uid, on_instance)
+            // Instance by instance only while the archive serves IMAGE level;
+            // otherwise that would be one SERIES-level move per instance.
+            (RetrieveMethod::CMove, RetrieveMode::ParallelInstanceGet)
+                if !self.skips_image_level_move() =>
+            {
+                self.do_parallel_instance_series(
+                    study_instance_uid,
+                    series_instance_uid,
+                    on_total,
+                    on_instance,
+                )
             }
+            // The count comes from the archive's Pending C-MOVE-RSPs.
+            (RetrieveMethod::CMove, _) => self.do_cmove_series(
+                study_instance_uid,
+                series_instance_uid,
+                on_total,
+                on_instance,
+            ),
         }
     }
 
     fn get_instance_objects(
         &self,
         items: &[RetrieveRef],
-        // C-GET always transfers the whole instance — there is no way to bound
-        // the read on the wire, so `stop_tag` is accepted and ignored, exactly
-        // as `get_instance_object_until` documents for this backend.
+        // C-GET and C-MOVE always transfer the whole instance — there is no way
+        // to bound the read on the wire, so `stop_tag` is accepted and ignored,
+        // exactly as `get_instance_object_until` documents for this backend.
         _stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        self.do_cget_batch(items, "batch", on_instance)
+        match self.config.retrieve_method {
+            RetrieveMethod::CGet => self.do_retrieve_batch(items, "batch", on_instance),
+            RetrieveMethod::CMove => self.do_cmove_batch(items, on_instance),
+        }
+    }
+
+    /// C-MOVE goes through the planned batch, so a series the batch covers
+    /// completely is one SERIES-level move; each object is then written to a
+    /// scratch file. C-GET keeps the trait's per-instance pool.
+    fn get_instance_files(
+        &self,
+        items: &[RetrieveRef],
+        on_file: &mut OnBatchResult<'_, std::path::PathBuf>,
+    ) {
+        match self.config.retrieve_method {
+            RetrieveMethod::CGet => run_batch_with(
+                items,
+                self.retrieve_parallelism(),
+                |item| {
+                    self.get_instance(
+                        &item.study_uid,
+                        &item.series_uid,
+                        &item.sop_uid,
+                        &item.sop_class_uid,
+                    )
+                },
+                on_file,
+            ),
+            RetrieveMethod::CMove => {
+                let batch = self.do_cmove_batch(items, &mut |out| {
+                    let path = out.object.and_then(|obj| write_scratch_file(&obj));
+                    on_file(out.index, out.item, path);
+                });
+                if let Err(e) = batch {
+                    error!("C-MOVE file batch: {e}");
+                }
+            }
+        }
+    }
+
+    fn prefers_series_batches(&self) -> bool {
+        matches!(self.config.retrieve_method, RetrieveMethod::CMove)
+            && (matches!(self.config.retrieve_mode, RetrieveMode::SeriesGet)
+                || self.skips_image_level_move())
     }
 
     /// The association budget is the single limit shared by the retrieval pool
-    /// and the association semaphore (plan-32 §3.3). `SeriesGet` is the user
-    /// asking for single-association behaviour, so batches honour that too.
+    /// and the association semaphore (plan-32 §3.3). Under C-GET, `SeriesGet`
+    /// is the user asking for single-association behaviour, so batches honour
+    /// that too. Under C-MOVE, `retrieve_mode` picks the retrieval *level*,
+    /// not the width: series moves and instance moves alike run up to
+    /// `max_associations` at once.
     fn retrieve_parallelism(&self) -> usize {
-        match self.config.retrieve_mode {
-            RetrieveMode::SeriesGet => 1,
-            RetrieveMode::ParallelInstanceGet => self.config.max_associations.max(1),
+        match (&self.config.retrieve_method, &self.config.retrieve_mode) {
+            (RetrieveMethod::CGet, RetrieveMode::SeriesGet) => 1,
+            (RetrieveMethod::CGet, RetrieveMode::ParallelInstanceGet)
+            | (RetrieveMethod::CMove, _) => self.config.max_associations.max(1),
         }
     }
 

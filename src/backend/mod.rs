@@ -32,7 +32,6 @@ pub use store::*;
 use dicom_object::DefaultDicomObject;
 use std::path::PathBuf;
 use std::sync::Arc;
-use uuid::Uuid;
 
 use crate::backend::delete::DeleteCapable;
 use crate::backend::references::ReferenceQueryable;
@@ -243,10 +242,7 @@ pub trait DicomBackend: Send + Sync {
             sop_instance_uid,
             sop_class_uid,
         )?;
-        let path = std::env::temp_dir().join(format!("{}.dcm", Uuid::new_v4()));
-        obj.write_to_file(&path)
-            .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
-        Ok(path)
+        write_scratch_file(&obj)
     }
 
     /// Retrieve a single SOP instance as a parsed DICOM object (including meta).
@@ -342,6 +338,42 @@ pub trait DicomBackend: Send + Sync {
             });
         }
         Ok(())
+    }
+
+    /// Retrieve a set of instances as Part-10 files, delivering each path as
+    /// it completes (completion order, as for
+    /// [`get_instance_objects`](Self::get_instance_objects)).
+    ///
+    /// A path [`is_scratch_retrieval`] recognises is a throwaway copy the
+    /// caller owns and should delete; any other path is the backend's own file
+    /// (filesystem backend) and must be left alone.
+    ///
+    /// The default runs [`get_instance`](Self::get_instance) over a pool of
+    /// [`retrieve_parallelism`](Self::retrieve_parallelism) workers. The DIMSE
+    /// backend overrides it so a C-MOVE connection can move a whole series in
+    /// one request.
+    fn get_instance_files(&self, items: &[RetrieveRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
+        run_batch_with(
+            items,
+            self.retrieve_parallelism(),
+            |item| {
+                self.get_instance(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                )
+            },
+            on_file,
+        );
+    }
+
+    /// Whether a caller that discovers instances series by series should hand
+    /// each series to [`get_instance_files`](Self::get_instance_files) as one
+    /// batch instead of instance by instance — true when the backend can move
+    /// a whole series in a single request (DIMSE C-MOVE in series mode).
+    fn prefers_series_batches(&self) -> bool {
+        false
     }
 
     /// How many retrievals may usefully run in parallel against this backend.

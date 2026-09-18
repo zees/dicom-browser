@@ -363,8 +363,9 @@ impl DicomBackend for RecordingBackend {
         )
     }
 
-    // Both of the following MUST forward. The trait defaults are serial and
-    // would silently strip the wrapped backend's parallelism — and this wrapper
+    // All of the following MUST forward. The trait defaults are serial or
+    // per-instance and would silently strip the wrapped backend's parallelism
+    // and its series-level C-MOVE — and this wrapper
     // sits in front of every browser tab's backend, so falling through to them
     // would make `retrieve_mode` ineffective for exactly the paths plan-32 set
     // out to fix.
@@ -387,6 +388,30 @@ impl DicomBackend for RecordingBackend {
                 }
                 on_instance(out);
             })
+    }
+
+    fn get_instance_files(
+        &self,
+        items: &[RetrieveRef],
+        on_file: &mut crate::backend::OnBatchResult<'_, PathBuf>,
+    ) {
+        self.inner
+            .get_instance_files(items, &mut |index, item, result| {
+                if let Ok(path) = &result {
+                    self.record_path(
+                        &item.study_uid,
+                        &item.series_uid,
+                        &item.sop_uid,
+                        &item.sop_class_uid,
+                        path,
+                    );
+                }
+                on_file(index, item, result);
+            });
+    }
+
+    fn prefers_series_batches(&self) -> bool {
+        self.inner.prefers_series_batches()
     }
 
     fn retrieve_parallelism(&self) -> usize {

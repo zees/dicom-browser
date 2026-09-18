@@ -15,21 +15,30 @@ pub enum RetrieveMethod {
     CMove,
 }
 
-/// How instances are retrieved via DIMSE.
+/// How instances are retrieved via DIMSE — series-level or parallel
+/// instance-level, for whichever [`RetrieveMethod`] is configured. The
+/// variant names (and stored values) predate C-MOVE support and say "Get";
+/// they apply to C-MOVE too.
 ///
-/// This selects the protocol operation for a *series* retrieval, and — since
-/// plan-32 — also the association budget for **every** multi-instance
-/// retrieval (RTSTRUCT reference images, KOS references, the RT bundle scan,
-/// ZIP/workspace export), via `DicomBackend::retrieve_parallelism`.
+/// Under C-GET this selects the protocol operation for a *series* retrieval,
+/// and — since plan-32 — also the association budget for **every**
+/// multi-instance retrieval (RTSTRUCT reference images, KOS references, the RT
+/// bundle scan, ZIP/workspace export), via `DicomBackend::retrieve_parallelism`.
+///
+/// Under C-MOVE the level is chosen by need (see `backend::dimse::cmove`), and
+/// every C-MOVE retrieval runs up to `max_associations` in parallel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum RetrieveMode {
-    /// Single SERIES-level C-GET association. Batches elsewhere also run one
+    /// C-GET: single SERIES-level association; batches elsewhere also run one
     /// instance at a time, honouring the same "one association" intent.
+    /// C-MOVE: a whole series — opened, exported, or completely covered by a
+    /// batch — is one SERIES-level move; single objects and partial series
+    /// are moved instance by instance.
     #[default]
     SeriesGet,
-    /// One IMAGE-level C-GET association per instance, run in parallel up to
+    /// One IMAGE-level retrieval per instance, run in parallel up to
     /// `max_associations`. Applies to every batch, not just series retrieval.
     ParallelInstanceGet,
 }

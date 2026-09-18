@@ -76,6 +76,30 @@ pub fn run_batch<F>(
     });
 }
 
+/// Write a retrieved object to a throwaway Part-10 file, `<temp>/<uuid>.dcm`.
+/// This is how remote backends answer `get_instance` / `get_instance_files`;
+/// [`is_scratch_retrieval`] recognises the result so the caller can delete it.
+pub fn write_scratch_file(obj: &DefaultDicomObject) -> Result<std::path::PathBuf, BackendError> {
+    let path = std::env::temp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
+    obj.write_to_file(&path)
+        .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
+    Ok(path)
+}
+
+/// Whether `path` is a throwaway copy made by [`write_scratch_file`] — owned by
+/// the caller, safe to move or delete — rather than a backend's own file (the
+/// filesystem backend hands back the real file, which must be left alone).
+pub fn is_scratch_retrieval(path: &std::path::Path) -> bool {
+    path.parent() == Some(std::env::temp_dir().as_path())
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dcm"))
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+}
+
 /// Sink for [`run_batch_with`] results: `(index in the batch, the request, its
 /// outcome)`.
 pub type OnBatchResult<'f, T> = dyn FnMut(usize, &RetrieveRef, Result<T, BackendError>) + 'f;
@@ -244,6 +268,23 @@ mod tests {
             &mut |index, _, _: Result<(), BackendError>| order.push(index),
         );
         assert_eq!(order, (0..8).collect::<Vec<_>>());
+    }
+
+    /// A file-backed backend returns a real archive path, which must never be
+    /// deleted — hence checking both the parent directory and the UUID stem.
+    #[test]
+    fn only_uuid_named_temp_files_count_as_scratch() {
+        let temp = std::env::temp_dir();
+        assert!(is_scratch_retrieval(
+            &temp.join(format!("{}.dcm", uuid::Uuid::new_v4()))
+        ));
+        // A filesystem archive that happens to live under /tmp must survive.
+        assert!(!is_scratch_retrieval(&temp.join("CT001.dcm")));
+        assert!(!is_scratch_retrieval(
+            &temp
+                .join("archive")
+                .join(format!("{}.dcm", uuid::Uuid::new_v4()))
+        ));
     }
 
     #[test]

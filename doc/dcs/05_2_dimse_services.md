@@ -89,6 +89,18 @@ Not implemented.
 
 Used when `retrieve_method = "c_move"`. The browser sends a C-MOVE-RQ to the remote SCP with the local C-MOVE AE title as the move destination. A transient local SCP listener (see 5.2.5.2) receives the resulting C-STORE sub-operations.
 
+The retrieval level is chosen by what is needed, so a whole series is never pulled for one object:
+
+- **Whole series** (opening a series, SEG/registration loads, ZIP/anonymizer export): one C-MOVE-RQ with `QueryRetrieveLevel = SERIES`.
+- **Single objects** (RT Plan, RT Dose, RT Structure Set, …): one C-MOVE-RQ at `QueryRetrieveLevel = IMAGE`.
+- **Instance sets** (the images referenced by an RT Structure Set or a Key Object Selection, the RT bundle scan, workspace export): planned per series. A series the set covers completely — the number of distinct instances requested reaches the series' `NumberOfSeriesRelatedInstances` from a SERIES-level C-FIND — is moved at SERIES level; a partially requested series, or one whose size the SCP does not report, is moved instance by instance at IMAGE level.
+
+With `retrieve_mode = "parallel_instance_get"` every retrieval, series included, is done instance by instance at IMAGE level.
+
+C-MOVE retrievals run in parallel up to `max_associations`. Instances are handed on as the C-STORE sub-operations arrive, not after the final C-MOVE-RSP. The sub-operation counters of the first Pending C-MOVE-RSP give the progress total.
+
+**IMAGE-level fallback:** if an IMAGE-level C-MOVE completes without delivering the instance, it is retried once at SERIES level and only the wanted instance is kept. Once such a retry succeeds, the connection uses SERIES level for the rest of the session.
+
 QueryRetrieveLevel may be STUDY, SERIES, or IMAGE.
 
 ### 5.2.7.6 SCU of the Patient Root Q/R Information Model – MOVE SOP Class

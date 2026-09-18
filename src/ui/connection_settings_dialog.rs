@@ -893,20 +893,30 @@ impl ConnectionSettingsDialog {
                             }
                         }
 
+                        // One setting for both methods; only the operation
+                        // named in the labels differs.
+                        let (series_label, parallel_label) = match self.buffer.retrieve_method {
+                            RetrieveMethod::CGet => {
+                                ("Series C-GET (default)", "Parallel instance C-GET")
+                            }
+                            RetrieveMethod::CMove => {
+                                ("Series C-MOVE (default)", "Parallel instance C-MOVE")
+                            }
+                        };
                         ui.label("Retrieve mode:");
                         ComboBox::from_id_salt("retrieve_mode_combo")
                             .selected_text(match self.buffer.retrieve_mode {
-                                RetrieveMode::SeriesGet => "Series C-GET (default)",
-                                RetrieveMode::ParallelInstanceGet => "Parallel instance C-GET",
+                                RetrieveMode::SeriesGet => series_label,
+                                RetrieveMode::ParallelInstanceGet => parallel_label,
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.buffer.retrieve_mode,
-                                    RetrieveMode::SeriesGet, "Series C-GET (default)",
+                                    RetrieveMode::SeriesGet, series_label,
                                 );
                                 ui.selectable_value(
                                     &mut self.buffer.retrieve_mode,
-                                    RetrieveMode::ParallelInstanceGet, "Parallel instance C-GET",
+                                    RetrieveMode::ParallelInstanceGet, parallel_label,
                                 );
                             });
                         ui.end_row();
