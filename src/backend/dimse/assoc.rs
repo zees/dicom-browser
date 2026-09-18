@@ -251,8 +251,9 @@ pub(super) fn establish_dimse_assoc_for(
     operation: &str,
     abstract_syntax: Option<&str>,
 ) -> Result<DimseClientAssociation, EstablishError> {
-    let syntax_hint =
-        |error: &str| abstract_syntax.map_or_else(String::new, |a| dimse_abstract_syntax_hint(error, a));
+    let syntax_hint = |error: &str| {
+        abstract_syntax.map_or_else(String::new, |a| dimse_abstract_syntax_hint(error, a))
+    };
     let permanent = |error: BackendError| EstablishError {
         class: EstablishClass::Permanent,
         peer_rejected: false,
@@ -628,9 +629,7 @@ mod tests {
             .is_empty()
         );
         // Not a rejection: the SOP class is irrelevant to a connect failure.
-        assert!(
-            dimse_abstract_syntax_hint("connection refused", "1.2.246.352.70.1.70").is_empty()
-        );
+        assert!(dimse_abstract_syntax_hint("connection refused", "1.2.246.352.70.1.70").is_empty());
     }
 
     #[test]

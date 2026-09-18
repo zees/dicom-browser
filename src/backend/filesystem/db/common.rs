@@ -132,9 +132,12 @@ mod tests {
         // Guards the column mapping after `attributes_json` was removed: every
         // field must survive insert → load unshifted. Each field carries a
         // distinct value so an off-by-one in `instance_from_row` is visible.
+        // Paths use the native separator: `root_scope_params` builds its LIKE
+        // prefix with `MAIN_SEPARATOR`, so a hardcoded `/` fails on Windows.
+        let sep = std::path::MAIN_SEPARATOR;
         let conn = mem_db_full_schema();
         let rec = InstanceRecord {
-            file_path: "/root/img.dcm".to_owned(),
+            file_path: format!("{sep}root{sep}img.dcm"),
             patient_id: "pid".to_owned(),
             patient_name: "pname".to_owned(),
             patient_birth_date: "1990".to_owned(),
@@ -172,7 +175,7 @@ mod tests {
         };
         insert_instance(&conn, &rec, 42);
 
-        let loaded = load_all_for_root(&conn, "/root").unwrap();
+        let loaded = load_all_for_root(&conn, &format!("{sep}root")).unwrap();
         assert_eq!(loaded.len(), 1);
         let got = &loaded[0];
         // Boundary fields around the removed column and the tail.

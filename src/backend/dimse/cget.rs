@@ -10,7 +10,7 @@ use super::pdu::{
     build_cget_rq, build_cstore_rsp, collect_data_pdus, encode_dataset, parse_as_dcm_object,
     parse_command_field_status, split_command_data,
 };
-use crate::backend::{DicomBackend, RetrieveRef, RetrieveOutcome};
+use crate::backend::{DicomBackend, RetrieveOutcome, RetrieveRef};
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};

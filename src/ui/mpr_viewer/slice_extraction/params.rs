@@ -7,6 +7,7 @@ use crate::model::{DoseColorStop, ImageVolume};
 
 /// Parameters for per-pixel dose-wash compositing.
 /// Built from an `OverlayLayer` each render frame; all fields must be `Send`.
+#[derive(Clone)]
 pub(in crate::ui::mpr_viewer) struct DoseOverlayParams {
     pub(in crate::ui::mpr_viewer) volume: Arc<ImageVolume>,
     pub(in crate::ui::mpr_viewer) iop: [f32; 6],
@@ -46,16 +47,4 @@ pub(in crate::ui::mpr_viewer) struct BaseOverrideParams {
     pub(in crate::ui::mpr_viewer) iop: [f32; 6],
     /// Reference-patient → base-patient transform (row-major, per-pixel lookup).
     pub(in crate::ui::mpr_viewer) matrix_inv: [[f32; 4]; 4],
-}
-
-// ── Dose sampling mode ────────────────────────────────────────────────────────
-
-/// Sampling quality used when compositing the dose overlay onto a slice image.
-///
-/// `NearestNeighbor` is used for interactive display (1 lookup per pixel).
-/// `Trilinear` is reserved for point measurements where accuracy matters.
-#[derive(Clone, Copy)]
-pub(in crate::ui::mpr_viewer) enum DoseSamplingMode {
-    NearestNeighbor,
-    Trilinear,
 }

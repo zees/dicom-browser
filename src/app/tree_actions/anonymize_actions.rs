@@ -31,8 +31,7 @@ impl DicomBrowserApp {
         let backend = Arc::clone(backend);
         let browser_id = self.browser_tabs[self.active_browser].id;
 
-        let Some(open) =
-            self.prepare_scope_fetch(pi, si, ri, ii, "Anonymize", SCOPE_TREE_SALT, ui)
+        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Anonymize", SCOPE_TREE_SALT, ui)
         else {
             return;
         };

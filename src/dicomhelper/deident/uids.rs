@@ -258,10 +258,7 @@ mod tests {
         let export = mapper.mappings();
         assert_eq!(
             export,
-            vec![
-                ("1.2.3.1".to_owned(), b),
-                ("1.2.3.2".to_owned(), a),
-            ]
+            vec![("1.2.3.1".to_owned(), b), ("1.2.3.2".to_owned(), a),]
         );
     }
 }

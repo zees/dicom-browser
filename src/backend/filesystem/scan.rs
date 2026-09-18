@@ -9,12 +9,12 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, info, trace, warn};
 
+use super::db::records_for_scope;
 use super::db::{
     ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance, load_all_for_root,
     load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
     stamp_root, store_references,
 };
-use super::db::records_for_scope;
 use super::parser::{
     InstanceRecord, ParsedInstance, file_mtime, group_into_patients, now_unix, parse_dicom_file,
 };
@@ -73,6 +73,32 @@ pub(super) struct FsScanProgress {
     pub(super) parsed: usize,
 }
 
+/// What a scan reports while it runs.
+pub(super) trait ScanSink {
+    fn progress(&mut self, _p: FsScanProgress) {}
+
+    /// Whether [`records`](Self::records) is wanted at all. The warm snapshot
+    /// costs a full read of the root's index rows, which only a caller that
+    /// shows partial results should pay for.
+    fn wants_records(&self) -> bool {
+        false
+    }
+
+    /// Index rows known so far (plan-45 §3.5): first the root's rows from the
+    /// previous scan (the warm snapshot, possibly stale), then each chunk of
+    /// newly indexed rows once it is committed — so a study shown in the tree
+    /// is already visible to the `query_series` its expansion triggers.
+    fn records(&mut self, _records: Vec<InstanceRecord>) {}
+}
+
+/// A sink that wants nothing.
+impl ScanSink for () {}
+
+/// While a scan feeds partial results, commit (and report) at least this often
+/// even when a chunk has not filled — a slow share can take many seconds per
+/// `SCAN_TXN_CHUNK` files.
+const PARTIAL_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl FilesystemBackend {
     pub fn new(config: FileSystemConfig, db_path: impl Into<PathBuf>) -> Self {
         let db_path = db_path.into();
@@ -117,7 +143,7 @@ impl FilesystemBackend {
         &self,
         conn: &rusqlite::Connection,
         cancel: &QueryCancel,
-        on_progress: &mut dyn FnMut(FsScanProgress),
+        sink: &mut dyn ScanSink,
     ) -> Result<Vec<InstanceRecord>, BackendError> {
         info!("FS scan_and_sync: root={:?}", self.root_path);
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
@@ -128,6 +154,21 @@ impl FilesystemBackend {
         let now = now_unix();
         stamp_root(conn, &root_path_str, now);
         evict_stale_roots(conn, now, ROOT_MAX_AGE_SECS);
+
+        // Reopening a folder: the index already describes it as of the last
+        // scan. Show that at once rather than after enumeration, which on a
+        // network share takes minutes; the final result reconciles whatever
+        // changed since (plan-45 §3.5).
+        if sink.wants_records() {
+            let snapshot = load_all_for_root(conn, &root_path_str)?;
+            if !snapshot.is_empty() {
+                debug!(
+                    "FS scan_and_sync: warm snapshot of {} records",
+                    snapshot.len()
+                );
+                sink.records(snapshot);
+            }
+        }
 
         // Collect all files on disk: normalized path → mtime
         let mut disk_files: HashMap<String, i64> = HashMap::new();
@@ -144,7 +185,7 @@ impl FilesystemBackend {
                 // is not known until it finishes, so report the running count
                 // with `total = 0` — the UI reads that as "still enumerating"
                 // and shows a live file count instead of a bare spinner.
-                on_progress(FsScanProgress {
+                sink.progress(FsScanProgress {
                     processed: i,
                     total: 0,
                     parsed: 0,
@@ -160,8 +201,8 @@ impl FilesystemBackend {
         // Load DB state: normalized path → mtime (DICOM files only)
         let db_files = load_file_mtimes_for_root(conn, &root_path_str)?;
 
-        if !apply_sync(conn, &disk_files, &db_files, total, cancel, on_progress, None)? {
-            on_progress(FsScanProgress {
+        if !apply_sync(conn, &disk_files, &db_files, total, cancel, sink, None)? {
+            sink.progress(FsScanProgress {
                 processed: total,
                 total,
                 parsed: 0,
@@ -255,7 +296,7 @@ impl FilesystemBackend {
             &db_files,
             total,
             &QueryCancel::none(),
-            &mut |_| {},
+            &mut (),
             Some(&mut touched),
         )?;
         let delta = IndexDelta::from_touches(touched);
@@ -304,7 +345,7 @@ fn apply_sync(
     db_files: &HashMap<String, i64>,
     total: usize,
     cancel: &QueryCancel,
-    on_progress: &mut dyn FnMut(FsScanProgress),
+    sink: &mut dyn ScanSink,
     // `Some` only on the incremental path: collecting coordinates costs one
     // extra SELECT per removed file, which a full scan has no use for.
     mut touched: Option<&mut Vec<TouchedSeries>>,
@@ -395,6 +436,10 @@ fn apply_sync(
     let mut parsed = 0usize;
     let mut processed = 0usize;
     let mut cancelled: Option<BackendError> = None;
+    // Rows inserted since the last commit, handed to the sink once committed.
+    let wants_records = sink.wants_records();
+    let mut uncommitted: Vec<InstanceRecord> = Vec::new();
+    let mut last_commit = std::time::Instant::now();
     txn("BEGIN");
     while let Ok((path_str, result)) = res_rx.recv() {
         processed += 1;
@@ -422,17 +467,27 @@ fn apply_sync(
                     p.record.sop_instance_uid
                 );
                 parsed += 1;
+                if wants_records {
+                    uncommitted.push(p.record);
+                }
             }
             None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),
         }
-        on_progress(FsScanProgress {
+        sink.progress(FsScanProgress {
             processed,
             total,
             parsed,
         });
-        if processed.is_multiple_of(SCAN_TXN_CHUNK) {
+        let flush_due = wants_records
+            && !uncommitted.is_empty()
+            && last_commit.elapsed() >= PARTIAL_FLUSH_INTERVAL;
+        if processed.is_multiple_of(SCAN_TXN_CHUNK) || flush_due {
             txn("COMMIT");
             txn("BEGIN");
+            last_commit = std::time::Instant::now();
+            if !uncommitted.is_empty() {
+                sink.records(std::mem::take(&mut uncommitted));
+            }
         }
     }
     // Unblock the workers before committing, then persist what was parsed so
@@ -442,6 +497,8 @@ fn apply_sync(
     if let Some(e) = cancelled {
         return Err(e);
     }
+    // No final `records` call: the caller's result is built from the index
+    // right after this and supersedes every partial.
 
     info!(
         "FS apply_sync done: parsed={parsed}, removed={}",
@@ -449,7 +506,6 @@ fn apply_sync(
     );
     Ok(true)
 }
-
 
 /// Number of parallel reader threads used by `get_series_objects`. Bounded so a
 /// large series does not oversubscribe the machine, while still overlapping disk
@@ -499,12 +555,7 @@ impl WatchableRoot for FilesystemBackend {
         self.with_db_connection(|conn| {
             let mut records: Vec<InstanceRecord> = Vec::new();
             for uid in study_uids {
-                records.extend(records_for_scope(
-                    conn,
-                    "study_instance_uid",
-                    uid,
-                    &root,
-                )?);
+                records.extend(records_for_scope(conn, "study_instance_uid", uid, &root)?);
             }
             let mut patients = group_into_patients(records);
             // Series load lazily, exactly as they do after `query_studies`.

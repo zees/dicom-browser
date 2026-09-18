@@ -29,6 +29,7 @@ use super::references::ReferenceQueryable;
 use super::{
     BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, RetrieveOutcome,
     RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
+    StudyQueryObserver,
 };
 
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
@@ -242,10 +243,10 @@ impl DicomBackend for RecordingBackend {
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
-        on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
         self.inner
-            .query_studies_cancellable(query, cancel, on_progress)
+            .query_studies_cancellable(query, cancel, observer)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
@@ -257,7 +258,8 @@ impl DicomBackend for RecordingBackend {
         study_instance_uid: &str,
         on_series: &mut dyn FnMut(Series),
     ) -> Result<(), BackendError> {
-        self.inner.query_series_stream(study_instance_uid, on_series)
+        self.inner
+            .query_series_stream(study_instance_uid, on_series)
     }
 
     fn query_instances(
@@ -372,18 +374,19 @@ impl DicomBackend for RecordingBackend {
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        self.inner.get_instance_objects(items, stop_tag, &mut |out| {
-            if let Ok(obj) = &out.object {
-                self.record_object(
-                    &out.item.study_uid,
-                    &out.item.series_uid,
-                    &out.item.sop_uid,
-                    &out.item.sop_class_uid,
-                    obj,
-                );
-            }
-            on_instance(out);
-        })
+        self.inner
+            .get_instance_objects(items, stop_tag, &mut |out| {
+                if let Ok(obj) = &out.object {
+                    self.record_object(
+                        &out.item.study_uid,
+                        &out.item.series_uid,
+                        &out.item.sop_uid,
+                        &out.item.sop_class_uid,
+                        obj,
+                    );
+                }
+                on_instance(out);
+            })
     }
 
     fn retrieve_parallelism(&self) -> usize {

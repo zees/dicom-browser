@@ -286,8 +286,7 @@ mod tests {
 
     #[test]
     fn progress_ignores_rows_that_can_never_have_a_thumbnail() {
-        let mut st =
-            SeriesOverviewState::new(1);
+        let mut st = SeriesOverviewState::new(1);
         let mut a = row("20260312", "", "", "1");
         a.thumb = ThumbState::NotApplicable;
         let mut b = row("20260312", "", "", "2");

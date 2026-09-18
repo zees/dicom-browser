@@ -13,8 +13,7 @@ use crate::ui::series_overview::SeriesOverviewAction;
 use super::super::DicomBrowserApp;
 use super::super::series_overview::{
     RegistrationScanRequest, SeriesMeta, SeriesOverviewRequest, SeriesRef, StudyScope, ThumbQueue,
-    refresh_studies, resume_thumbnails, run_registration_scan,
-    run_series_overview_worker,
+    refresh_studies, resume_thumbnails, run_registration_scan, run_series_overview_worker,
 };
 use super::super::types::{PendingNavigation, TabContent};
 
@@ -252,7 +251,9 @@ impl DicomBrowserApp {
         }
         reg.scanning = true;
 
-        let cancel = series_reg_cancel.get_or_insert_with(QueryCancel::new).clone();
+        let cancel = series_reg_cancel
+            .get_or_insert_with(QueryCancel::new)
+            .clone();
         let backend = Arc::clone(backend);
         let archive_key = archive_key.clone();
         info!(

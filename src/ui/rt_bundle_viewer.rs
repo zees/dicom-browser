@@ -236,14 +236,7 @@ pub fn show_rt_bundles(
                 }
                 OverviewViewMode::List => {
                     for &idx in &shown {
-                        show_bundle_row(
-                            ui,
-                            &state.bundles[idx],
-                            idx,
-                            phase2_pending,
-                            pi,
-                            actions,
-                        );
+                        show_bundle_row(ui, &state.bundles[idx], idx, phase2_pending, pi, actions);
                         ui.add_space(4.0);
                     }
                 }

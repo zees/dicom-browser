@@ -411,8 +411,11 @@ mod tests {
 
         // A settings file predating the key leaves gaps blank, which is the
         // reconstruction that does not invent slices.
-        let old: AppSettings = toml::from_str("log_level = \"info\"
-").expect("deserialize");
+        let old: AppSettings = toml::from_str(
+            "log_level = \"info\"
+",
+        )
+        .expect("deserialize");
         assert!(!old.fill_single_slice_gaps);
     }
 

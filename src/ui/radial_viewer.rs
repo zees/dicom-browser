@@ -284,9 +284,19 @@ impl RadialViewer {
 
         // Scroll rotates — the same gesture that changes slice in the MPR
         // viewer, since rotation is this viewer's out-of-plane axis.
+        // Raw wheel events, not `smooth_scroll_delta`: the smoothed delta
+        // spreads one notch over several frames and would step several times.
         if response.hovered() {
-            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.5 {
+            let scroll: f32 = ui.ctx().input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum()
+            });
+            if scroll != 0.0 {
                 self.advance(if scroll > 0.0 { 1 } else { -1 });
                 self.playing = false;
             }

@@ -280,11 +280,7 @@ fn write_atomic(obj: &DefaultDicomObject, dest: &Path) -> Result<(), String> {
 /// `Patient/Study/Series/<new-sop-uid>.dcm`, with every folder name built from
 /// the **anonymized** values — a folder tree named after the original patient
 /// would defeat the tool.
-fn output_relative_path(
-    item: &AnonymizeItem,
-    engine: &Deidentifier,
-    new_sop_uid: &str,
-) -> String {
+fn output_relative_path(item: &AnonymizeItem, engine: &Deidentifier, new_sop_uid: &str) -> String {
     let (patient_id, patient_name) = engine.replacement_identity();
     // Study and series descriptions are descriptors the profile removes, so the
     // folder names fall back to the (already replaced) UIDs rather than leaking
@@ -341,11 +337,7 @@ fn resolve_originals(
 /// A folder beside the chosen archive to stage the anonymized files in.
 fn staging_dir(zip_path: &Path) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("dicom-browser-anon-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        format!(
-            "creating a staging folder for {}: {e}",
-            zip_path.display()
-        )
-    })?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("creating a staging folder for {}: {e}", zip_path.display()))?;
     Ok(dir)
 }

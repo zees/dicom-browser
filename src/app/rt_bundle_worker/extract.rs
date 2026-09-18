@@ -21,6 +21,7 @@ const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
 const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
 const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
+const TAG_ION_BEAM_SEQ: Tag = Tag(0x300A, 0x03A2); // RT Ion Plan's BeamSequence
 const TAG_REF_STRUCT_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
 const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002); // RTDOSE → RTPLAN
 const TAG_STRUCT_SET_LABEL: Tag = Tag(0x3006, 0x0002);
@@ -69,7 +70,8 @@ const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0080);
 
 /// RTPLAN: read through Referenced Structure Set Sequence (300C,0060). This also
-/// covers Beam Sequence (300A,00B0), needed for the beam count. RT Plans carry no
+/// covers Beam Sequence (300A,00B0) and an RT Ion Plan's Ion Beam Sequence
+/// (300A,03A2), needed for the beam count. RT Plans carry no
 /// bulk pixel payload, so the modest extra depth is acceptable.
 pub(super) const TAG_STOP_RTPLAN: Tag = Tag(0x300C, 0x0061);
 
@@ -312,7 +314,8 @@ pub(super) fn plan_info(item: &RetrieveRef, obj: &DefaultDicomObject) -> RtPlanI
         plan_name: prim_str(obj, TAG_RT_PLAN_NAME),
         plan_date: prim_str(obj, TAG_RT_PLAN_DATE),
         plan_time: prim_str(obj, TAG_RT_PLAN_TIME),
-        num_beams: seq_len(obj, TAG_BEAM_SEQ),
+        // A plan carries one or the other, never both.
+        num_beams: seq_len(obj, TAG_BEAM_SEQ).max(seq_len(obj, TAG_ION_BEAM_SEQ)),
         referenced_rtstruct_uid: first_ref_sop_uid(obj, TAG_REF_STRUCT_SET_SEQ),
     }
 }

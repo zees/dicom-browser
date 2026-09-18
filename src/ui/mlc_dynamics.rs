@@ -175,8 +175,12 @@ fn body(
     let galleys: Vec<_> = notes
         .iter()
         .map(|n| {
-            ui.painter()
-                .layout(format!("⚠ {n}"), note_font.clone(), WARN, rest.width() - 4.0)
+            ui.painter().layout(
+                format!("⚠ {n}"),
+                note_font.clone(),
+                WARN,
+                rest.width() - 4.0,
+            )
         })
         .collect();
     let notes_h: f32 = galleys.iter().map(|g| g.size().y + 2.0).sum();
@@ -206,11 +210,15 @@ fn body(
 // ── Controls ─────────────────────────────────────────────────────────────────
 
 fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
-    let has_mu = d.unit == MetersetUnit::Mu;
+    let has_mu = d.unit == MetersetUnit::MU;
+    let per_deg_label = match d.unit {
+        MetersetUnit::Absolute(_) => format!("{}/°", d.unit.label()),
+        MetersetUnit::FractionOfBeam => "MU/°".to_owned(),
+    };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Panels").small().color(TEXT_SECONDARY));
         ui.checkbox(&mut s.show_meterset, RichText::new("Meterset").small());
-        ui.checkbox(&mut s.show_mu_per_deg, RichText::new("MU/°").small());
+        ui.checkbox(&mut s.show_mu_per_deg, RichText::new(per_deg_label).small());
         ui.checkbox(&mut s.show_leaf_speed, RichText::new("Leaf speed").small());
         ui.checkbox(&mut s.show_gantry, RichText::new("Gantry").small());
 
@@ -224,7 +232,9 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
             GantryUnit::PerSegment,
             RichText::new("°/seg").small(),
         )
-        .on_hover_text("Degrees of rotation between the two control points — what the plan states.");
+        .on_hover_text(
+            "Degrees of rotation between the two control points — what the plan states.",
+        );
         let per_s = ui
             .add_enabled_ui(has_mu, |ui| {
                 ui.selectable_value(
@@ -239,11 +249,17 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
                 "Derived from the assumed dose rate: the fastest the gantry would \
                  have to turn if the segment ran at that rate.",
             );
-        } else {
+        } else if d.unit == MetersetUnit::FractionOfBeam {
             per_s.on_hover_text(
                 "The plan carries no BeamMeterset, so its meterset is a fraction of \
                  the beam and converts to no time at all.",
             );
+        } else {
+            per_s.on_hover_text(format!(
+                "This beam's meterset is in {}, not MU, so an assumed MU/min dose \
+                 rate does not convert it to time.",
+                d.unit.label()
+            ));
         }
 
         ui.add_space(8.0);
@@ -284,11 +300,14 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
 /// The one-line beam summary under the controls.
 fn summary(s: &DynamicsSettings, d: &BeamDynamics) -> String {
     let (dec, unit) = meterset_unit(d);
-    let mut parts = vec![format!("{:.dec$} {unit}", d.total_meterset)];
+    let mut parts = vec![format!("{} {unit}", d.unit.format(d.total_meterset, dec))];
     if d.rotates {
         let span: f32 = d.segments.iter().map(|g| g.sweep_deg.abs()).sum();
         parts.push(format!("{span:.0}° travelled"));
-        parts.push(format!("peak {:.dec$} {unit}/°", d.max_mu_per_deg));
+        parts.push(format!(
+            "peak {} {unit}/°",
+            d.unit.format(d.max_mu_per_deg, dec)
+        ));
     }
     if let Some((l, v)) = d
         .max_speed_per_layer
@@ -311,13 +330,9 @@ fn summary(s: &DynamicsSettings, d: &BeamDynamics) -> String {
     parts.join("  ·  ")
 }
 
-/// Decimals and label for the meterset unit. MU are read in tenths; a fraction
-/// of the beam needs three decimals to separate neighbouring control points.
+/// Decimals and label for the meterset unit — see [`MetersetUnit::decimals`].
 fn meterset_unit(d: &BeamDynamics) -> (usize, &'static str) {
-    match d.unit {
-        MetersetUnit::Mu => (1, "MU"),
-        MetersetUnit::FractionOfBeam => (3, "× beam"),
-    }
+    (d.unit.decimals(), d.unit.label())
 }
 
 /// Anything that makes a number mean something other than what its axis says.
@@ -368,7 +383,7 @@ fn notes(s: &DynamicsSettings, d: &BeamDynamics) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::Mu {
+    if s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::MU {
         v.push(format!(
             "every per-second figure assumes {:.0} MU/min throughout: it is the \
              fastest the axis would have to move, not a delivery time the plan states",
@@ -448,8 +463,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
             max: d.max_mu_per_deg,
             filled: false,
             unavailable: (!d.rotates).then(|| {
-                "The gantry does not move: the whole beam is delivered at one angle."
-                    .to_owned()
+                "The gantry does not move: the whole beam is delivered at one angle.".to_owned()
             }),
             limit: None,
         });
@@ -478,10 +492,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
         out.push(Panel {
             title: format!("Fastest leaf · {per}"),
             series,
-            max: d
-                .max_speed_per_layer
-                .iter()
-                .fold(0.0_f32, |a, &b| a.max(b)),
+            max: d.max_speed_per_layer.iter().fold(0.0_f32, |a, &b| a.max(b)),
             filled: false,
             unavailable: (d.layers == 0).then(|| "This beam has no MLC.".to_owned()),
             limit: None,
@@ -489,7 +500,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
     }
 
     if s.show_gantry {
-        let per_second = s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::Mu;
+        let per_second = s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::MU;
         let vals: Vec<Option<f32>> = if per_second {
             (0..d.segments.len())
                 .map(|i| d.gantry_deg_per_s(i, s.dose_rate))
@@ -497,15 +508,13 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
         } else {
             d.segments.iter().map(|g| Some(g.sweep_deg.abs())).collect()
         };
-        let max = vals
-            .iter()
-            .flatten()
-            .fold(0.0_f32, |a, &b| a.max(b))
-            .max(if per_second && s.gantry_limit_line {
+        let max = vals.iter().flatten().fold(0.0_f32, |a, &b| a.max(b)).max(
+            if per_second && s.gantry_limit_line {
                 NOMINAL_GANTRY_DEG_S
             } else {
                 0.0
-            });
+            },
+        );
         out.push(Panel {
             title: format!(
                 "Gantry speed · {}",
@@ -799,7 +808,11 @@ fn draw_panel(
     }
 
     // ── Axes ─────────────────────────────────────────────────────────────────
-    let top = if panel.max > 0.0 { panel.max * 1.1 } else { 1.0 };
+    let top = if panel.max > 0.0 {
+        panel.max * 1.1
+    } else {
+        1.0
+    };
     let y = |v: f32| plot.bottom() - (v / top).clamp(0.0, 1.0) * plot.height();
     let grid = Stroke::new(0.5, GRID);
 
@@ -808,11 +821,20 @@ fn draw_panel(
     let mut v = 0.0;
     while v <= top {
         let yy = y(v);
-        painter.line_segment([Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)], grid);
+        painter.line_segment(
+            [Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)],
+            grid,
+        );
         painter.text(
             Pos2::new(plot.left() - 4.0, yy),
             Align2::RIGHT_CENTER,
-            format!("{v:.dec$}"),
+            // A particle-count meterset (NP) runs to 1e11, far wider than the
+            // axis margin.
+            if top >= 1e5 {
+                format!("{v:.1e}")
+            } else {
+                format!("{v:.dec$}")
+            },
             small.clone(),
             TEXT_SECONDARY,
         );
@@ -821,7 +843,10 @@ fn draw_panel(
     for t in x_ticks {
         let xx = px.x(*t);
         if xx >= plot.left() - 0.5 && xx <= plot.right() + 0.5 {
-            painter.line_segment([Pos2::new(xx, plot.top()), Pos2::new(xx, plot.bottom())], grid);
+            painter.line_segment(
+                [Pos2::new(xx, plot.top()), Pos2::new(xx, plot.bottom())],
+                grid,
+            );
         }
     }
     let axis = Stroke::new(1.0, AXIS);
@@ -896,7 +921,8 @@ fn draw_panel(
             let g = painter.layout_no_wrap(s.label.clone(), small.clone(), s.color);
             let w = g.size().x;
             painter.galley(Pos2::new(x - w, plot.top() + 2.0), g, s.color);
-            let sw = Rect::from_min_size(Pos2::new(x - w - 12.0, plot.top() + 5.0), Vec2::splat(7.0));
+            let sw =
+                Rect::from_min_size(Pos2::new(x - w - 12.0, plot.top() + 5.0), Vec2::splat(7.0));
             painter.rect_filled(sw, 1.0, s.color);
             x -= w + 20.0;
         }
@@ -958,12 +984,7 @@ fn draw_panel(
 }
 
 fn frame(painter: &egui::Painter, rect: Rect) {
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(0.5, FRAME),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_stroke(rect, 0.0, Stroke::new(0.5, FRAME), egui::StrokeKind::Inside);
 }
 
 /// The readout for the hovered segment — one box for every panel, since all of
@@ -988,9 +1009,9 @@ fn tooltip(
         g.deg_to.rem_euclid(360.0),
         g.sweep_deg,
     )];
-    let mut second = format!("+{:.dec$} {unit}", g.meterset);
+    let mut second = format!("+{} {unit}", d.unit.format(g.meterset, dec));
     if let Some(m) = g.mu_per_deg {
-        second.push_str(&format!("   {m:.dec$} {unit}/°"));
+        second.push_str(&format!("   {} {unit}/°", d.unit.format(m, dec)));
     }
     lines.push(second);
 
@@ -1038,7 +1059,8 @@ fn tooltip(
         }
     }
 
-    let galley = painter.layout_no_wrap(lines.join("\n"), FontId::proportional(11.0), Color32::WHITE);
+    let galley =
+        painter.layout_no_wrap(lines.join("\n"), FontId::proportional(11.0), Color32::WHITE);
     let tl = Pos2::new(
         (pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
         (pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
@@ -1076,7 +1098,10 @@ mod tests {
         let cw = axis(181.0, 539.0, false);
         assert!(cw.x(181.0) < cw.x(539.0));
         let cc = axis(-177.0, 181.0, true);
-        assert!(cc.x(181.0) < cc.x(-177.0), "the beam's first angle is leftmost");
+        assert!(
+            cc.x(181.0) < cc.x(-177.0),
+            "the beam's first angle is leftmost"
+        );
     }
 
     #[test]

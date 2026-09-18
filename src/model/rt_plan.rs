@@ -128,9 +128,14 @@ pub struct RtPlanBeam {
     /// FinalCumulativeMetersetWeight (300A,010E) — the denominator that turns the
     /// per-control-point cumulative weights into fractions of the beam.
     pub final_cumulative_meterset_weight: Option<f32>,
-    /// BeamMeterset (300A,0086) in MU, from the fraction group's Referenced Beam
-    /// Sequence. Absent for plans that carry no fraction scheme.
+    /// BeamMeterset (300A,0086) in [`Self::primary_dosimeter_unit`], from the
+    /// fraction group's Referenced Beam Sequence. Absent for plans that carry no
+    /// fraction scheme.
     pub beam_meterset: Option<f32>,
+    /// PrimaryDosimeterUnit (300A,00B3). MU when the beam does not say — the
+    /// attribute is optional in an RT Plan — and `None` when it names a unit
+    /// this viewer does not know, which leaves the meterset relative.
+    pub primary_dosimeter_unit: Option<DosimeterUnit>,
     /// BeamDose (300A,0084) per fraction, in Gy.
     pub beam_dose_gy: Option<f32>,
     /// NumberOfFractionsPlanned (300A,0078) of the fraction group this beam is
@@ -441,13 +446,70 @@ impl RtMlcLayer {
 
 // ── Per-segment meterset ─────────────────────────────────────────────────────
 
+/// PrimaryDosimeterUnit (300A,00B3): what a beam's BeamMeterset counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DosimeterUnit {
+    /// Monitor units — `MU`, the photon default and common for ion beams too.
+    Mu,
+    /// Number of particles — `NP`, RT Ion Plan only.
+    Particles,
+    /// Beam-on time — `MINUTE`.
+    Minutes,
+}
+
+impl DosimeterUnit {
+    /// The DICOM defined term, or `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "MU" => Some(Self::Mu),
+            "NP" => Some(Self::Particles),
+            "MINUTE" => Some(Self::Minutes),
+            _ => None,
+        }
+    }
+}
+
 /// What the numbers in [`SegmentMeterset::per_segment`] mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetersetUnit {
-    /// Monitor units — BeamMeterset was available.
-    Mu,
+    /// BeamMeterset was available, in the beam's primary dosimeter unit.
+    Absolute(DosimeterUnit),
     /// Fraction of the beam's total meterset; the values sum to 1.
     FractionOfBeam,
+}
+
+impl MetersetUnit {
+    pub const MU: Self = Self::Absolute(DosimeterUnit::Mu);
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Absolute(DosimeterUnit::Mu) => "MU",
+            Self::Absolute(DosimeterUnit::Particles) => "NP",
+            Self::Absolute(DosimeterUnit::Minutes) => "min",
+            Self::FractionOfBeam => "× beam",
+        }
+    }
+
+    /// Decimals a readout needs: MU in tenths, minutes in hundredths, and a
+    /// fraction of the beam in thousandths, to separate neighbouring control
+    /// points of a long arc.
+    pub fn decimals(self) -> usize {
+        match self {
+            Self::Absolute(DosimeterUnit::Mu | DosimeterUnit::Particles) => 1,
+            Self::Absolute(DosimeterUnit::Minutes) => 2,
+            Self::FractionOfBeam => 3,
+        }
+    }
+
+    /// `v` to `decimals` places — except a particle count, which runs to 1e11
+    /// and is written in scientific notation once it is large.
+    pub fn format(self, v: f32, decimals: usize) -> String {
+        if self == Self::Absolute(DosimeterUnit::Particles) && v.abs() >= 1e4 {
+            format!("{v:.3e}")
+        } else {
+            format!("{v:.decimals$}")
+        }
+    }
 }
 
 /// Which attribute the weights came from. The UI surfaces anything but
@@ -549,14 +611,19 @@ impl RtPlanBeam {
             (vec![1.0 / n_seg as f32; n_seg], MetersetSource::Uniform)
         });
 
-        let unit = match self.beam_meterset.filter(|m| *m > 0.0) {
-            Some(mu) => {
+        // A meterset in a unit the plan does not name intelligibly cannot be
+        // labelled, so it stays a fraction of the beam rather than pass as MU.
+        let unit = match (
+            self.beam_meterset.filter(|m| *m > 0.0),
+            self.primary_dosimeter_unit,
+        ) {
+            (Some(meterset), Some(dosimeter_unit)) => {
                 for v in &mut per_segment {
-                    *v *= mu;
+                    *v *= meterset;
                 }
-                MetersetUnit::Mu
+                MetersetUnit::Absolute(dosimeter_unit)
             }
-            None => MetersetUnit::FractionOfBeam,
+            _ => MetersetUnit::FractionOfBeam,
         };
 
         SegmentMeterset {
@@ -918,6 +985,7 @@ pub(crate) mod tests {
                 .collect(),
             final_cumulative_meterset_weight: None,
             beam_meterset: None,
+            primary_dosimeter_unit: Some(DosimeterUnit::Mu),
             beam_dose_gy: None,
             fractions: None,
             patient_position: None,
@@ -1104,7 +1172,7 @@ pub(crate) mod tests {
         );
         let m = b.segment_meterset();
         assert_eq!(m.source, MetersetSource::MetersetWeight);
-        assert_eq!(m.unit, MetersetUnit::Mu);
+        assert_eq!(m.unit, MetersetUnit::MU);
         assert_eq!(m.per_segment.len(), 2);
         assert!((m.per_segment[0] - 100.0).abs() < 0.01, "{m:?}");
         assert!((m.per_segment[1] - 300.0).abs() < 0.01);
@@ -1134,6 +1202,45 @@ pub(crate) mod tests {
         let m = b.segment_meterset();
         assert_eq!(m.unit, MetersetUnit::FractionOfBeam);
         assert!((m.total() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_ion_beam_in_particles_is_scaled_but_not_labelled_mu() {
+        let mut b = with_weights(
+            beam("np", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[0.0, 1.0],
+            Some(2.5e10),
+        );
+        b.primary_dosimeter_unit = DosimeterUnit::parse("NP");
+        let m = b.segment_meterset();
+        assert_eq!(m.unit, MetersetUnit::Absolute(DosimeterUnit::Particles));
+        assert_eq!(m.unit.label(), "NP");
+        assert!((m.total() / 2.5e10 - 1.0).abs() < 1e-4);
+        // Ten-plus digits are written compactly; small counts are not.
+        assert_eq!(m.unit.format(2.5e10, 1), "2.500e10");
+        assert_eq!(m.unit.format(12.0, 1), "12.0");
+    }
+
+    #[test]
+    fn an_unknown_dosimeter_unit_leaves_the_meterset_relative() {
+        let mut b = with_weights(
+            beam("unknown", &[(0.0, "NONE"), (0.0, "NONE")]),
+            &[0.0, 1.0],
+            Some(100.0),
+        );
+        b.primary_dosimeter_unit = DosimeterUnit::parse("GY");
+        assert_eq!(b.primary_dosimeter_unit, None);
+        let m = b.segment_meterset();
+        assert_eq!(m.unit, MetersetUnit::FractionOfBeam);
+        assert!((m.total() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dosimeter_units_parse_from_their_defined_terms() {
+        assert_eq!(DosimeterUnit::parse("MU"), Some(DosimeterUnit::Mu));
+        assert_eq!(DosimeterUnit::parse(" np "), Some(DosimeterUnit::Particles));
+        assert_eq!(DosimeterUnit::parse("MINUTE"), Some(DosimeterUnit::Minutes));
+        assert_eq!(DosimeterUnit::parse(""), None);
     }
 
     #[test]

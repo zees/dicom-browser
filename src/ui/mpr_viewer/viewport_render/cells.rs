@@ -323,14 +323,18 @@ pub(super) fn draw_viewport_border(painter: &egui::Painter, rect: Rect) {
 }
 
 /// Draws isocenter / user-defined point markers that fall on the current
-/// slice of this viewport.
+/// slice of this viewport. The marker nearest `hover_pos` (within a few
+/// pixels) gets its label drawn beside it.
 pub(super) fn draw_markers(
     painter: &egui::Painter,
     viewer: &MprViewer,
     plane: Plane,
     spacing: (f32, f32, f32),
     transform: Option<ViewportTransform>,
+    hover_pos: Option<Pos2>,
 ) {
+    const HOVER_RADIUS_PX: f32 = 8.0;
+    let mut hovered: Option<(f32, Pos2, String)> = None;
     let Some(t) = transform else { return };
     let (dz, dy, dx) = spacing;
     let iop = viewer.iop_or_identity();
@@ -374,6 +378,12 @@ pub(super) fn draw_markers(
         if on_slice {
             let sx = t.origin.x + mu_mm * t.scale;
             let sy = t.origin.y + mv_mm * t.scale;
+            if let Some(hp) = hover_pos {
+                let d = hp.distance(Pos2::new(sx, sy));
+                if d <= HOVER_RADIUS_PX && hovered.as_ref().is_none_or(|(best, ..)| d < *best) {
+                    hovered = Some((d, Pos2::new(sx, sy), marker.kind.description()));
+                }
+            }
             match &marker.kind {
                 MarkerKind::Isocenter(_) => {
                     let arm = 5.0_f32;
@@ -401,7 +411,7 @@ pub(super) fn draw_markers(
                     );
                     painter.circle_stroke(Pos2::new(sx, sy), arm * 0.6, Stroke::new(1.0, color));
                 }
-                MarkerKind::UserDefined => {
+                MarkerKind::UserDefined { .. } => {
                     painter.circle_stroke(
                         Pos2::new(sx, sy),
                         5.0,
@@ -410,6 +420,15 @@ pub(super) fn draw_markers(
                 }
             }
         }
+    }
+
+    if let Some((_, at, text)) = hovered {
+        let galley =
+            painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::from_gray(235));
+        let text_pos = Pos2::new(at.x + 9.0, at.y - galley.size().y - 4.0);
+        let bg = Rect::from_min_size(text_pos, galley.size()).expand(3.0);
+        painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
+        painter.galley(text_pos, galley, Color32::from_gray(235));
     }
 }
 

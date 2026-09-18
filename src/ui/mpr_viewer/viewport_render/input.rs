@@ -5,7 +5,7 @@ use super::super::geometry;
 use super::super::slice_extraction::{dose_sample_trilinear, fit_scale_phys, plane_phys_size};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags, Plane,
-    PointMarker,
+    PointMarker, next_point_label,
 };
 use super::ViewportTransform;
 
@@ -15,6 +15,10 @@ use super::ViewportTransform;
 
 /// Scroll-wheel slice navigation (skipped when Ctrl is held, which is
 /// reserved for zoom).
+///
+/// Reads the raw `MouseWheel` events rather than `smooth_scroll_delta`: egui
+/// spreads one wheel notch over several frames of smoothed delta, so stepping
+/// once per non-zero frame would skip several slices per notch.
 pub(super) fn handle_slice_scroll(
     ui: &egui::Ui,
     viewer: &mut MprViewer,
@@ -23,8 +27,18 @@ pub(super) fn handle_slice_scroll(
     vol_dims: Option<(usize, usize, usize)>,
     dirty: &mut PaneDirtyFlags,
 ) {
-    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-    if ui.rect_contains_pointer(rect) && scroll != 0.0 && !ui.input(|i| i.modifiers.ctrl) {
+    let scroll: f32 = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if !modifiers.ctrl => Some(delta.y),
+                _ => None,
+            })
+            .sum()
+    });
+    if ui.rect_contains_pointer(rect) && scroll != 0.0 {
         let step = if scroll > 0.0 { -1.0_f32 } else { 1.0_f32 };
         if let Some((nz, ny, nx)) = vol_dims {
             match plane {
@@ -324,13 +338,14 @@ pub(super) fn handle_double_click_marker(
         && let Some(pos) = response.interact_pointer_pos()
         && let Some(probe) = probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, transform)
     {
+        let label = next_point_label(&viewer.markers);
         viewer.markers.push(PointMarker {
             x_mm: probe.patient_mm[0],
             y_mm: probe.patient_mm[1],
             z_mm: probe.patient_mm[2],
             hu: probe.value,
             dose_gy: probe.dose_gy,
-            kind: MarkerKind::UserDefined,
+            kind: MarkerKind::UserDefined { label },
         });
     }
 }

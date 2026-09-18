@@ -4,6 +4,7 @@ use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
 use super::super::instance_title::instance_title;
+use super::super::tree_update::StudyKey;
 use super::super::types::{BrowseHint, FolderUpdate, PatientTag, TabContent, TabGroup, TaskResult};
 
 fn patient_sort_key(value: &str) -> String {
@@ -520,9 +521,7 @@ impl DicomBrowserApp {
             .iter()
             .enumerate()
             .filter_map(|(i, tab)| match &tab.content {
-                TabContent::PatientOverview { viewer, .. } => {
-                    Some((i, viewer.patient_id.clone()))
-                }
+                TabContent::PatientOverview { viewer, .. } => Some((i, viewer.patient_id.clone())),
                 _ => None,
             })
             .collect();
@@ -617,6 +616,209 @@ impl DicomBrowserApp {
         self.status = "Folder changed on disk — press ⟳ to reload.".to_owned();
     }
 
+    /// Partial results of a running top-level query (plan-45 §3.3). Only
+    /// queued here; [`apply_partial_patients`](Self::apply_partial_patients)
+    /// merges them at a bounded rate.
+    pub(super) fn on_patients_partial(
+        &mut self,
+        browser_id: u64,
+        query_gen: u64,
+        patients: Vec<Patient>,
+    ) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        let tab = &mut self.browser_tabs[bi];
+        if query_gen != tab.query_generation || !tab.loading_patients {
+            return; // superseded or stopped
+        }
+        tab.partial_inbox.extend(patients);
+    }
+
+    /// Merge queued partial results into every loading tab whose last merge is
+    /// at least [`PARTIAL_APPLY_INTERVAL`] ago. The first batch of a query is
+    /// merged at once, so a warm filesystem index shows up immediately.
+    pub(super) fn apply_partial_patients(&mut self, ctx: &egui::Context) {
+        use crate::app::browser_tab::PARTIAL_APPLY_INTERVAL;
+        for bi in 0..self.browser_tabs.len() {
+            let tab = &self.browser_tabs[bi];
+            if tab.partial_inbox.is_empty() || !tab.loading_patients {
+                continue;
+            }
+            if tab
+                .partial_applied_at
+                .is_some_and(|at| at.elapsed() < PARTIAL_APPLY_INTERVAL)
+            {
+                // Not due yet; make sure a frame comes when it is, even with
+                // no other activity.
+                ctx.request_repaint_after(PARTIAL_APPLY_INTERVAL);
+                continue;
+            }
+            self.flush_partial_patients(bi);
+            let n = self.browser_tabs[bi].patients.len();
+            self.status = format!(
+                "{}Loading… {n} patient(s) so far",
+                self.tab_status_prefix(bi)
+            );
+            // A deep link can jump as soon as its study is in the tree.
+            self.try_progress_pending_navigation(bi, ctx);
+        }
+    }
+
+    /// Merge everything in the tab's partial inbox into its tree now.
+    pub(in crate::app) fn flush_partial_patients(&mut self, bi: usize) {
+        let tab = &mut self.browser_tabs[bi];
+        let incoming = std::mem::take(&mut tab.partial_inbox);
+        if incoming.is_empty() {
+            return;
+        }
+        let mut cursor = crate::app::tree_update::TreeCursor {
+            patients: &mut tab.patients,
+            state: &mut tab.tree_state,
+            selection: &mut tab.selection,
+        };
+        let outcome = crate::app::tree_update::merge_patients(&mut cursor, incoming);
+        if outcome.structural {
+            // Positional; nothing to re-key them by (search is blocked while
+            // loading, so these can only be left over).
+            tab.search_marks.clear();
+        }
+        tab.partial_applied_at = Some(std::time::Instant::now());
+    }
+
+    /// Re-read the filesystem studies whose series or instances were read from
+    /// the index while the scan was still filling it (plan-45 §3.5).
+    ///
+    /// A study with a load still in flight is left in the set; its load
+    /// finishing calls this again. Everything else is re-read off the UI thread
+    /// and applied by [`on_study_reloaded`](Self::on_study_reloaded), keeping
+    /// the user's expansion.
+    fn reread_studies_read_during_scan(&mut self, bi: usize, ctx: &egui::Context) {
+        let tab = &mut self.browser_tabs[bi];
+        if tab.loading_patients || tab.read_during_scan.is_empty() {
+            return;
+        }
+        let Some(backend) = tab.backend.clone() else {
+            return;
+        };
+        let mut jobs: Vec<(StudyKey, Vec<String>)> = Vec::new();
+        let uids: Vec<String> = tab.read_during_scan.iter().cloned().collect();
+        for uid in uids {
+            let found = tab.patients.iter().enumerate().find_map(|(pi, p)| {
+                p.studies
+                    .iter()
+                    .position(|s| s.study_instance_uid == uid)
+                    .map(|si| (pi, si))
+            });
+            let Some((pi, si)) = found else {
+                tab.read_during_scan.remove(&uid); // no longer in the tree
+                continue;
+            };
+            let study = &tab.patients[pi].studies[si];
+            let busy = study.load_state == crate::backend::LoadState::Loading
+                || study
+                    .series
+                    .iter()
+                    .any(|s| s.load_state == crate::backend::LoadState::Loading);
+            if busy {
+                continue;
+            }
+            tab.read_during_scan.remove(&uid);
+            if study.load_state != crate::backend::LoadState::Loaded {
+                continue; // nothing on screen was read from the partial index
+            }
+            let loaded_series: Vec<String> = study
+                .series
+                .iter()
+                .filter(|s| s.load_state == crate::backend::LoadState::Loaded)
+                .map(|s| s.series_instance_uid.clone())
+                .collect();
+            jobs.push((StudyKey::of(&tab.patients, pi, si), loaded_series));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+
+        let browser_id = tab.id;
+        let query_gen = tab.query_generation;
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for (study, loaded_series) in jobs {
+                let series = match backend.query_series(&study.study_uid) {
+                    Ok(series) => series,
+                    Err(e) => {
+                        log::warn!("re-read of study {} failed: {e}", study.study_uid);
+                        continue;
+                    }
+                };
+                let instances: Vec<(String, Vec<Instance>)> = loaded_series
+                    .into_iter()
+                    .filter_map(|series_uid| {
+                        let modality = series
+                            .iter()
+                            .find(|s| s.series_instance_uid == series_uid)?
+                            .modality
+                            .clone();
+                        backend
+                            .query_instances(&study.study_uid, &series_uid, &modality)
+                            .map_err(|e| log::warn!("re-read of series {series_uid} failed: {e}"))
+                            .ok()
+                            .map(|list| (series_uid, list))
+                    })
+                    .collect();
+                let _ = tx.send(TaskResult::StudyReloaded {
+                    browser_id,
+                    query_gen,
+                    study,
+                    series,
+                    instances,
+                });
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Record that a filesystem study's series or instances were just read,
+    /// and — once the scan is over — re-read the ones that were read during it.
+    fn note_study_read(&mut self, bi: usize, study_uid: &str, ctx: &egui::Context) {
+        let tab = &mut self.browser_tabs[bi];
+        if !tab.is_filesystem() {
+            return;
+        }
+        if tab.loading_patients {
+            tab.read_during_scan.insert(study_uid.to_owned());
+        } else if tab.read_during_scan.contains(study_uid) {
+            // A load that started during the scan and finished after it.
+            self.reread_studies_read_during_scan(bi, ctx);
+        }
+    }
+
+    pub(super) fn on_study_reloaded(
+        &mut self,
+        browser_id: u64,
+        query_gen: u64,
+        study: &StudyKey,
+        series: Vec<Series>,
+        instances: Vec<(String, Vec<Instance>)>,
+    ) {
+        let Some(bi) = self.browser_idx_by_id(browser_id) else {
+            return; // tab closed
+        };
+        let tab = &mut self.browser_tabs[bi];
+        if query_gen != tab.query_generation {
+            return; // tree was rebuilt since
+        }
+        let mut cursor = crate::app::tree_update::TreeCursor {
+            patients: &mut tab.patients,
+            state: &mut tab.tree_state,
+            selection: &mut tab.selection,
+        };
+        if crate::app::tree_update::apply_study_reload(&mut cursor, study, series, instances) {
+            tab.search_marks.clear();
+        }
+    }
+
     pub(super) fn on_patients_loaded(
         &mut self,
         browser_id: u64,
@@ -627,8 +829,10 @@ impl DicomBrowserApp {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
             return; // tab closed
         };
-        if query_gen != self.browser_tabs[bi].query_generation {
-            // Superseded or already timed out — discard.
+        if query_gen != self.browser_tabs[bi].query_generation
+            || !self.browser_tabs[bi].loading_patients
+        {
+            // Superseded or stopped — discard.
             return;
         }
         self.browser_tabs[bi].loading_patients = false;
@@ -636,7 +840,36 @@ impl DicomBrowserApp {
         self.browser_tabs[bi].query_checkin = None;
         self.browser_tabs[bi].query_cancel = None;
         self.browser_tabs[bi].browse_hint = BrowseHint::None;
+        let showed_partials = self.browser_tabs[bi].partial_applied_at.take().is_some();
+        if result.is_ok() {
+            // The final result supersedes whatever partials are still queued.
+            self.browser_tabs[bi].partial_inbox.clear();
+        }
         match result {
+            Ok(patients) if showed_partials => {
+                // The user may have been browsing the partial tree; reconcile
+                // it with the result instead of rebuilding it (plan-45 §3.4).
+                // New patients land at their sorted position, as in a rebuild.
+                let tab = &mut self.browser_tabs[bi];
+                let mut cursor = crate::app::tree_update::TreeCursor {
+                    patients: &mut tab.patients,
+                    state: &mut tab.tree_state,
+                    selection: &mut tab.selection,
+                };
+                let outcome = crate::app::tree_update::reconcile_patients(&mut cursor, patients);
+                if outcome.structural {
+                    tab.search_marks.clear();
+                }
+                self.status = format!(
+                    "Connected: {}  ({} patients)",
+                    self.browser_tabs[bi].address,
+                    self.browser_tabs[bi].patients.len()
+                );
+                self.reread_studies_read_during_scan(bi, ui.ctx());
+                self.try_progress_pending_navigation(bi, ui.ctx());
+                self.try_finish_bundle_restore(browser_id, ui.ctx());
+                self.try_finish_overview_reload(bi, ui.ctx());
+            }
             Ok(mut patients) => {
                 patients.sort_by(|left, right| {
                     patient_sort_key(&left.patient_name)
@@ -665,8 +898,17 @@ impl DicomBrowserApp {
             }
             Err(e) => {
                 let msg = e.to_string();
+                // Whatever the query found before failing stays browsable.
+                self.flush_partial_patients(bi);
+                self.browser_tabs[bi].partial_applied_at = None;
+                self.browser_tabs[bi].read_during_scan.clear();
+                let shown = self.browser_tabs[bi].patients.len();
                 if bi != self.active_browser || !self.try_open_tls_prompt_for_current_error(&msg) {
-                    self.status = format!("Error: {e}");
+                    self.status = if shown > 0 {
+                        format!("Error: {e} — showing the {shown} patient(s) found before it")
+                    } else {
+                        format!("Error: {e}")
+                    };
                 }
                 self.browser_tabs[bi].pending_navigation = None;
                 // A `.dwz` waiting on this scan will never get its index, so
@@ -708,8 +950,7 @@ impl DicomBrowserApp {
         &mut self,
         browser_id: u64,
         query_gen: u64,
-        pi: usize,
-        si: usize,
+        study: &StudyKey,
         series: Series,
     ) {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
@@ -718,6 +959,10 @@ impl DicomBrowserApp {
         if query_gen != self.browser_tabs[bi].query_generation {
             return; // tree was rebuilt since this stream started
         }
+        let Some((pi, si)) = study.resolve(&self.browser_tabs[bi].patients) else {
+            log::debug!("series stream: study {} left the tree", study.study_uid);
+            return;
+        };
         let tab = &mut self.browser_tabs[bi];
         tab.patients[pi].studies[si].series.push(series);
         tab.tree_state.series_open[pi][si].push(false);
@@ -729,8 +974,7 @@ impl DicomBrowserApp {
         &mut self,
         browser_id: u64,
         query_gen: u64,
-        pi: usize,
-        si: usize,
+        study: &StudyKey,
         result: Result<(), BackendError>,
         ui: &mut egui::Ui,
     ) {
@@ -740,6 +984,16 @@ impl DicomBrowserApp {
         if query_gen != self.browser_tabs[bi].query_generation {
             return; // tree was rebuilt since this stream started
         }
+        let Some((pi, si)) = study.resolve(&self.browser_tabs[bi].patients) else {
+            log::debug!(
+                "series stream done: study {} left the tree",
+                study.study_uid
+            );
+            // A search may have been waiting for this list; it can no longer
+            // complete over the scope it was started on.
+            self.abandon_search(bi);
+            return;
+        };
         match result {
             Ok(()) => {
                 let n = self.browser_tabs[bi].patients[pi].studies[si].series.len();
@@ -763,6 +1017,7 @@ impl DicomBrowserApp {
         // (study was unexpanded when the search started); let it
         // continue with the study's instance queries.
         self.on_search_series_loaded(bi, pi, si, ui.ctx());
+        self.note_study_read(bi, &study.study_uid, ui.ctx());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -770,9 +1025,8 @@ impl DicomBrowserApp {
         &mut self,
         browser_id: u64,
         query_gen: u64,
-        pi: usize,
-        si: usize,
-        ri: usize,
+        study: &StudyKey,
+        series_uid: &str,
         search_gen: Option<u64>,
         result: Result<Vec<Instance>, BackendError>,
         ui: &mut egui::Ui,
@@ -783,6 +1037,14 @@ impl DicomBrowserApp {
         if query_gen != self.browser_tabs[bi].query_generation {
             return; // tree was rebuilt since this query started
         }
+        let Some((pi, si, ri)) = study.resolve_series(&self.browser_tabs[bi].patients, series_uid)
+        else {
+            log::debug!("instances loaded: series {series_uid} left the tree");
+            if search_gen.is_some_and(|g| g == self.browser_tabs[bi].search.generation) {
+                self.abandon_search(bi);
+            }
+            return;
+        };
         match result {
             Ok(mut instances) => {
                 let n = instances.len();
@@ -841,6 +1103,7 @@ impl DicomBrowserApp {
                 }
             }
         }
+        self.note_study_read(bi, &study.study_uid, ui.ctx());
     }
 
     pub(super) fn on_instance_file_ready(
@@ -1148,7 +1411,8 @@ mod tests {
         // first would mean the series this whole feature exists for could never
         // be marked.
         let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
-        let marked = apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R_NEW"))], false);
+        let marked =
+            apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R_NEW"))], false);
         assert_eq!(marked, 1);
         assert!(tab.changed_series.contains("R_NEW"));
         assert!(tab.changed_studies.contains("S1"));
@@ -1163,8 +1427,7 @@ mod tests {
         let series_uids: Vec<&str> = vec!["R1", "R_NEW"];
         tab.patients[0].studies[0].series = series_uids.iter().map(|u| series(u)).collect();
         assert!(
-            tab.patients[0]
-                .studies[0]
+            tab.patients[0].studies[0]
                 .series
                 .iter()
                 .any(|se| tab.changed_series.contains(&se.series_instance_uid)),
@@ -1224,7 +1487,10 @@ mod tests {
     fn a_change_inside_the_scope_refreshes_and_does_not_flag_stale() {
         let (inside, outside) = split(&["S1", "S2"], &["S2"]);
         assert_eq!(inside, vec!["S2"]);
-        assert!(!outside, "a study the tab holds is merged, not banner-flagged");
+        assert!(
+            !outside,
+            "a study the tab holds is merged, not banner-flagged"
+        );
     }
 
     #[test]

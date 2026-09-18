@@ -15,9 +15,9 @@
 //! [`crate::backend::scope_fetch`]; this module is the egui-aware driver.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use crate::app::TempDirGuard;
 use crate::backend::DicomBackend;
@@ -171,8 +171,9 @@ pub fn run_scope_fetch(
                         }
                     }
                     Err(e) => {
-                        let _ =
-                            ui_tx.send(ScopeFetchMsg::QueryError(format!("Series for {study_uid}: {e}")));
+                        let _ = ui_tx.send(ScopeFetchMsg::QueryError(format!(
+                            "Series for {study_uid}: {e}"
+                        )));
                         ctx.request_repaint();
                     }
                 }

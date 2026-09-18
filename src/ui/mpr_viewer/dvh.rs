@@ -261,7 +261,10 @@ fn choose_subdivision(
         .cbrt()
         .max(p.min_sub_spacing_mm);
     let factor = |sp: f32| -> u32 {
-        (sp.abs() / s_target).ceil().max(1.0).min(p.max_factor as f32) as u32
+        (sp.abs() / s_target)
+            .ceil()
+            .max(1.0)
+            .min(p.max_factor as f32) as u32
     };
     let mut f = [factor(dx), factor(dy), factor(dz)];
 
@@ -345,11 +348,7 @@ pub(super) fn compute_dvh_with_params(
     let box_max_gy = box_max_gy.max(1e-6);
 
     let [fx, fy, fz] = choose_subdivision(mesh.voxel_mm3, dose.spacing, bbox.voxels(), p);
-    let (inv_fx, inv_fy, inv_fz) = (
-        1.0 / fx as f32,
-        1.0 / fy as f32,
-        1.0 / fz as f32,
-    );
+    let (inv_fx, inv_fy, inv_fz) = (1.0 / fx as f32, 1.0 / fy as f32, 1.0 / fz as f32);
 
     let bins = p.bins;
     let bin_scale = bins as f32 / box_max_gy;
@@ -514,13 +513,7 @@ mod tests {
             center[2] - radius - pad as f32 * dz,
         ];
         let span = |sp: f32| (2.0 * radius / sp).ceil() as usize + 2 * pad + 3;
-        linear_dose(
-            origin,
-            spacing,
-            (span(dz), span(dy), span(dx)),
-            grad,
-            base,
-        )
+        linear_dose(origin, spacing, (span(dz), span(dy), span(dx)), grad, base)
     }
 
     /// Pure-x gradient, the field the analytic spherical-cap DVH assumes.
@@ -612,7 +605,11 @@ mod tests {
             d.points[0].1
         );
 
-        let mut distinct: Vec<u32> = d.points.iter().map(|&(_, f)| (f * 10_000.0) as u32).collect();
+        let mut distinct: Vec<u32> = d
+            .points
+            .iter()
+            .map(|&(_, f)| (f * 10_000.0) as u32)
+            .collect();
         distinct.sort_unstable();
         distinct.dedup();
         assert!(

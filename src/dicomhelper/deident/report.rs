@@ -39,7 +39,6 @@ pub struct DeidReport {
     pub notes: Vec<String>,
 }
 
-
 // ---------------------------------------------------------------------------
 // Run report
 // ---------------------------------------------------------------------------
@@ -348,7 +347,11 @@ mod tests {
     fn one_tag_two_actions_are_two_rows() {
         let mut run = RunReport::new("now".into(), "Full".into(), vec![]);
         run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
-        run.add(&instance("1.2.4", &[(PATIENT_NAME, 0, Action::Remove)], &[]));
+        run.add(&instance(
+            "1.2.4",
+            &[(PATIENT_NAME, 0, Action::Remove)],
+            &[],
+        ));
         assert_eq!(run.rows().len(), 2);
     }
 
@@ -364,14 +367,21 @@ mod tests {
             ));
         }
         let rows = run.rows();
-        assert_eq!(rows[0].0, PATIENT_NAME, "the widest-reaching row comes first");
+        assert_eq!(
+            rows[0].0, PATIENT_NAME,
+            "the widest-reaching row comes first"
+        );
     }
 
     #[test]
     fn notes_are_deduplicated_with_counts() {
         let mut run = RunReport::new("now".into(), "Full".into(), vec![]);
         for i in 0..4 {
-            run.add(&instance(&format!("1.2.{i}"), &[], &["rule line 3 did not resolve"]));
+            run.add(&instance(
+                &format!("1.2.{i}"),
+                &[],
+                &["rule line 3 did not resolve"],
+            ));
         }
         run.add(&instance("1.2.9", &[], &["one-off"]));
         let notes = run.note_rows();
@@ -398,7 +408,10 @@ mod tests {
         let mut run = RunReport::new(
             "2026-09-02 17:00:00".into(),
             "Research".into(),
-            vec![("113100".into(), "Basic Application Confidentiality Profile".into())],
+            vec![(
+                "113100".into(),
+                "Basic Application Confidentiality Profile".into(),
+            )],
         );
         run.add(&instance(
             "1.2.3",
@@ -418,7 +431,10 @@ mod tests {
         assert!(md.contains("rule line 2: no such sequence"));
         assert!(md.contains("## Failures"));
         assert!(md.contains("1.2.4"));
-        assert!(md.contains("never"), "the closing caveat is part of the report");
+        assert!(
+            md.contains("never"),
+            "the closing caveat is part of the report"
+        );
     }
 
     /// A clean run has nothing to say under Notes or Failures, and saying

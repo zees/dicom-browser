@@ -9,6 +9,7 @@ use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Struct
 
 mod bev;
 mod body_region;
+mod dose_layer;
 mod dvh;
 mod geometry;
 mod info_pane;
@@ -35,9 +36,7 @@ pub fn three_d_ensure_renderer(render_state: &eframe::egui_wgpu::RenderState) {
 }
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
-use slice_extraction::{
-    BaseOverrideParams, DoseOverlayParams, RegOverlayParams, extract_slice_image,
-};
+use slice_extraction::{BaseOverrideParams, RegOverlayParams, extract_slice_image};
 use types::{
     BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
     StructureMaskCache, ViewportState,
@@ -665,22 +664,6 @@ impl MprViewer {
             };
             let overlay_arc: Arc<Option<RegOverlayParams>> = Arc::new(overlay_snapshot);
 
-            // Dose-wash: snapshot the first visible overlay (if any).
-            // Arc::clone is cheap — no voxel data copied per frame.
-            let dose_snapshot: Option<DoseOverlayParams> = self
-                .overlays
-                .iter()
-                .find(|o| o.visible)
-                .map(|o| DoseOverlayParams {
-                    volume: Arc::clone(&o.volume),
-                    iop: o.iop,
-                    alpha: o.alpha,
-                    display_range: o.display_range,
-                    colormap: o.colormap,
-                    dose_stops: Arc::new(o.dose_stops.clone()),
-                });
-            let dose_arc: Arc<Option<DoseOverlayParams>> = Arc::new(dose_snapshot);
-
             // Base-image override: when an alternate set is selected, its pixels
             // fill the background (resampled onto the reference grid).
             let base_snapshot: Option<BaseOverrideParams> = (self.selected_base > 0)
@@ -693,7 +676,6 @@ impl MprViewer {
                     matrix_inv: b.to_ref_inv,
                 });
             let base_arc: Arc<Option<BaseOverrideParams>> = Arc::new(base_snapshot);
-            let zoom = self.zoom;
 
             let mut any_pending = false;
             let slice_tex_opts = self.slice_texture_options();
@@ -717,7 +699,6 @@ impl MprViewer {
                     let plane = vp.plane;
                     let ctx2 = ctx.clone();
                     let ov_arc = Arc::clone(&overlay_arc);
-                    let dose_arc = Arc::clone(&dose_arc);
                     let base_arc = Arc::clone(&base_arc);
                     rayon::spawn(move || {
                         let img = extract_slice_image(
@@ -727,9 +708,7 @@ impl MprViewer {
                             plane,
                             wc,
                             ww,
-                            zoom,
                             ov_arc.as_ref().as_ref(),
-                            dose_arc.as_ref().as_ref(),
                             base_arc.as_ref().as_ref(),
                         );
                         let _ = tx.send(img);

@@ -75,12 +75,7 @@ mod tests {
     use crate::model::{RtPlanInfo, RtStructInfo};
     use crate::rt_bundle_cache::FailedScan;
 
-    fn live_entry(
-        lookup: &mut RtInstanceLookup,
-        sop: &str,
-        series: &str,
-        modality: &str,
-    ) {
+    fn live_entry(lookup: &mut RtInstanceLookup, sop: &str, series: &str, modality: &str) {
         lookup.insert(
             sop.to_owned(),
             (

@@ -41,6 +41,7 @@ pub(super) const STORAGE_CLASSES: &[&str] = &[
 /// Many clinical RT systems do not support Explicit VR for these objects.
 pub(super) const RT_IMPLICIT_ONLY: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
+    "1.2.840.10008.5.1.4.1.1.481.8", // RT Ion Plan Storage
     "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose Storage
     "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
 ];

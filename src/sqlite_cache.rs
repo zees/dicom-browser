@@ -68,7 +68,8 @@ pub fn archive_key(connection: &Connection) -> String {
 /// writer rather than fail with `SQLITE_BUSY`.
 pub(crate) fn open_cache_db(db_path: &Path, init_sql: &str) -> Result<SqliteConnection, String> {
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create cache directory: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create cache directory: {e}"))?;
     }
     let conn = SqliteConnection::open(db_path).map_err(|e| format!("cannot open cache DB: {e}"))?;
     conn.execute_batch(

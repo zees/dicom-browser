@@ -257,7 +257,7 @@ impl MprViewer {
         let user_markers: Vec<PointMarker> = self
             .markers
             .drain(..)
-            .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
+            .filter(|m| matches!(m.kind, MarkerKind::UserDefined { .. }))
             .collect();
         let mut plan_markers = self.compute_plan_markers();
         plan_markers.extend(user_markers);

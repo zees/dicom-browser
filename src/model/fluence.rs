@@ -1124,6 +1124,7 @@ mod tests {
             control_points: cps,
             final_cumulative_meterset_weight: final_w,
             beam_meterset: Some(100.0),
+            primary_dosimeter_unit: Some(crate::model::DosimeterUnit::Mu),
             beam_dose_gy: Some(2.0),
             fractions: Some(25),
             patient_position: None,
@@ -1169,7 +1170,7 @@ mod tests {
         );
         let m = full(&b, &FluenceOptions::default());
 
-        assert_eq!(m.unit, MetersetUnit::Mu);
+        assert_eq!(m.unit, MetersetUnit::MU);
         // Inside the aperture every point sees the whole beam.
         assert!((m.sample_mm(0.0, 0.0).unwrap() - 100.0).abs() < 0.01);
         assert!((m.sample_mm(-30.0, -20.0).unwrap() - 100.0).abs() < 0.01);

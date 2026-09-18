@@ -474,7 +474,10 @@ mod tests {
             volume.slice_source.as_ref().expect("layout")[2],
             SliceOrigin::Copied(1)
         );
-        assert_eq!(volume.slice_source.as_ref().expect("layout")[2].instance(), None);
+        assert_eq!(
+            volume.slice_source.as_ref().expect("layout")[2].instance(),
+            None
+        );
 
         // Idempotent: a second pass finds nothing left to fill.
         assert_eq!(volume.fill_single_slice_gaps(), 0);

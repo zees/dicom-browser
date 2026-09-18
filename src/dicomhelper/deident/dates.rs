@@ -125,10 +125,7 @@ pub fn shift_da(value: &str, days: i64) -> Option<String> {
 /// month or a year, where "shift by n days" has no defined meaning.
 pub fn shift_dt(value: &str, days: i64) -> Option<String> {
     let text = value.trim();
-    let digits = text
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .count();
+    let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits < 8 {
         return None;
     }
@@ -310,7 +307,10 @@ mod tests {
         let r = |m| DatePolicy::resolve(m, Some("20240115"), "seed", "PAT1");
         assert_eq!(r(DateMode::Remove), DatePolicy::Profile);
         assert_eq!(r(DateMode::Keep), DatePolicy::Keep);
-        assert_eq!(r(DateMode::ShiftFixed { days: -30 }), DatePolicy::Shift(-30));
+        assert_eq!(
+            r(DateMode::ShiftFixed { days: -30 }),
+            DatePolicy::Shift(-30)
+        );
         assert!(r(DateMode::ShiftRandom { max_days: 10 }).retains_dates());
         assert!(!DatePolicy::Profile.retains_dates());
     }

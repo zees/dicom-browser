@@ -1,6 +1,6 @@
 use log::{debug, error};
-use std::sync::mpsc::{self};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self};
 use std::sync::{Arc, Mutex};
 
 use dicom_core::Tag;

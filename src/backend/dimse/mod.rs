@@ -14,13 +14,14 @@ use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::error;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
-    RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery, is_image_modality, is_rtdose,
-    is_rtplan, is_rtstruct,
+    RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery, StudyQueryObserver, is_image_modality,
+    is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
 use assoc::aet_implied_port;
@@ -42,6 +43,36 @@ fn cfind_charset_element() -> Option<DataElement<InMemDicomObject>> {
         .cfind_charset
         .dicom_code()
         .map(|code| DataElement::new(tags::SPECIFIC_CHARACTER_SET, VR::CS, code))
+}
+
+/// One STUDY-level C-FIND response as a patient holding that one study.
+fn patient_with_study(ds: &InMemDicomObject) -> Patient {
+    let patient_name = get_str(ds, tags::PATIENT_NAME);
+    let patient_id = get_str(ds, tags::PATIENT_ID);
+    let birth_date = get_str(ds, tags::PATIENT_BIRTH_DATE);
+    let sex = get_str(ds, tags::PATIENT_SEX);
+    let study = Study {
+        study_instance_uid: get_str(ds, tags::STUDY_INSTANCE_UID),
+        study_date: get_str(ds, tags::STUDY_DATE),
+        study_description: get_str(ds, tags::STUDY_DESCRIPTION),
+        accession_number: get_str(ds, tags::ACCESSION_NUMBER),
+        series: Vec::new(),
+        attributes: collect_attributes(ds),
+        load_state: LoadState::NotLoaded,
+    };
+    Patient {
+        attributes: vec![
+            DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
+            DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
+            DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
+            DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
+        ],
+        patient_id,
+        patient_name,
+        birth_date,
+        sex,
+        studies: vec![study],
+    }
 }
 
 // ── RAII semaphore permit ────────────────────────────────────────────────────
@@ -169,6 +200,7 @@ impl DimseBackend {
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
         let mut elements = vec![
             DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"),
@@ -212,47 +244,23 @@ impl DimseBackend {
         elements.extend(cfind_charset_element());
 
         let id_obj = InMemDicomObject::from_element_iter(elements);
-        let datasets = self.do_cfind_cancellable(STUDY_ROOT_FIND, id_obj, cancel)?;
 
+        // Every Pending response is a complete study, so each one goes to the
+        // observer as it arrives (plan-45 §3.6); the UI batches them. The
+        // grouped `patients` below stay the authoritative result.
         let mut patients: Vec<Patient> = Vec::new();
-        for ds in datasets {
-            let study_uid = get_str(&ds, tags::STUDY_INSTANCE_UID);
-            let study_date = get_str(&ds, tags::STUDY_DATE);
-            let study_desc = get_str(&ds, tags::STUDY_DESCRIPTION);
-            let accession = get_str(&ds, tags::ACCESSION_NUMBER);
-            let patient_name = get_str(&ds, tags::PATIENT_NAME);
-            let patient_id = get_str(&ds, tags::PATIENT_ID);
-            let birth_date = get_str(&ds, tags::PATIENT_BIRTH_DATE);
-            let sex = get_str(&ds, tags::PATIENT_SEX);
-
-            let study = Study {
-                study_instance_uid: study_uid,
-                study_date,
-                study_description: study_desc,
-                accession_number: accession,
-                series: Vec::new(),
-                attributes: collect_attributes(&ds),
-                load_state: LoadState::NotLoaded,
-            };
-
-            if let Some(pat) = patients.iter_mut().find(|p| p.patient_id == patient_id) {
-                pat.studies.push(study);
-            } else {
-                patients.push(Patient {
-                    patient_id: patient_id.clone(),
-                    patient_name: patient_name.clone(),
-                    birth_date: birth_date.clone(),
-                    sex: sex.clone(),
-                    studies: vec![study],
-                    attributes: vec![
-                        DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
-                        DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
-                        DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
-                        DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
-                    ],
-                });
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        self.do_cfind_stream_cancellable(STUDY_ROOT_FIND, id_obj, cancel, &mut |ds| {
+            let patient = patient_with_study(&ds);
+            observer.partial(vec![patient.clone()]);
+            match by_id.get(&patient.patient_id) {
+                Some(&i) => patients[i].studies.extend(patient.studies),
+                None => {
+                    by_id.insert(patient.patient_id.clone(), patients.len());
+                    patients.push(patient);
+                }
             }
-        }
+        })?;
         Ok(patients)
     }
 }
@@ -265,16 +273,16 @@ impl DicomBackend for DimseBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_impl(query, &QueryCancel::none())
+        self.query_studies_impl(query, &QueryCancel::none(), &mut ())
     }
 
     fn query_studies_cancellable(
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
-        _on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_impl(query, cancel)
+        self.query_studies_impl(query, cancel, observer)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
@@ -426,7 +434,8 @@ impl DicomBackend for DimseBackend {
                     // available before the first instance arrives; when the
                     // archive omits it, report nothing and the UI keeps its
                     // indeterminate spinner (plan-32 §3.6).
-                    if let Some(n) = self.series_instance_count(study_instance_uid, series_instance_uid)
+                    if let Some(n) =
+                        self.series_instance_count(study_instance_uid, series_instance_uid)
                     {
                         on_total(n);
                     }
@@ -536,5 +545,28 @@ mod tests {
     fn none_variant_omits_charset() {
         assert_eq!(CFindCharacterSet::None.dicom_code(), None);
         assert_eq!(CFindCharacterSet::IsoIr192.dicom_code(), Some("ISO_IR 192"));
+    }
+
+    /// Each C-FIND response is streamed to the tree on its own (plan-45), so
+    /// it must already be a complete patient-with-study node.
+    #[test]
+    fn a_study_response_is_a_patient_with_one_unloaded_study() {
+        let ds = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::PATIENT_ID, VR::LO, "PAT1"),
+            DataElement::new(tags::PATIENT_NAME, VR::PN, "Doe^Jane"),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, "1.2.3"),
+            DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, "CT Head"),
+        ]);
+
+        let patient = patient_with_study(&ds);
+
+        assert_eq!(patient.patient_id, "PAT1");
+        assert_eq!(patient.patient_name, "Doe^Jane");
+        assert_eq!(patient.studies.len(), 1);
+        let study = &patient.studies[0];
+        assert_eq!(study.study_instance_uid, "1.2.3");
+        assert_eq!(study.study_description, "CT Head");
+        assert!(study.series.is_empty());
+        assert_eq!(study.load_state, LoadState::NotLoaded);
     }
 }

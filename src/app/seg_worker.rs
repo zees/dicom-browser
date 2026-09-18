@@ -601,9 +601,10 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
 /// True for standard image storage SOP classes (CT/MR/PT/…), false for RT
 /// objects (RTSTRUCT/RTPLAN/RTDOSE), SEG, SR, etc.
 pub(super) fn is_image_sop_class(uid: &str) -> bool {
-    const NON_IMAGE: [&str; 6] = [
+    const NON_IMAGE: [&str; 7] = [
         "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set
         "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan
+        "1.2.840.10008.5.1.4.1.1.481.8", // RT Ion Plan
         "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose
         "1.2.840.10008.5.1.4.1.1.481.1", // RT Image
         "1.2.840.10008.5.1.4.1.1.66.4",  // Segmentation

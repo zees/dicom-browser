@@ -28,8 +28,8 @@ use std::sync::{Arc, mpsc};
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
-use crate::backend::{DicomBackend, RetrieveRef};
 use crate::backend::references::ReferenceQueryable;
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::model::{Structure3D, StructureSource};
 
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
@@ -180,18 +180,17 @@ pub(super) fn load_kos_into_mpr(
     // ── 3. Fetch & parse the SEG / RTSTRUCT objects up-front ───────────────
     // (needed both to decode structures and, in the fallback, to resolve a
     // background volume from their own referenced images.)
-    let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> = fetch_objects(
-        &backend, &seg_refs, &study_uid,
-    )
-    .into_iter()
-        .filter_map(|obj| match parse_seg_instance(&obj) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                warn!("KOS: skipping SEG: {e}");
-                None
-            }
-        })
-        .collect();
+    let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> =
+        fetch_objects(&backend, &seg_refs, &study_uid)
+            .into_iter()
+            .filter_map(|obj| match parse_seg_instance(&obj) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warn!("KOS: skipping SEG: {e}");
+                    None
+                }
+            })
+            .collect();
 
     let struct_parsed: Vec<super::rtstruct_worker::ParsedRtStruct> =
         fetch_objects(&backend, &struct_refs, &study_uid)
@@ -640,9 +639,8 @@ fn fetch_objects(
             RetrieveRef::new(study, series, sop, class)
         })
         .collect();
-    let mut slots: Vec<Option<DefaultDicomObject>> = std::iter::repeat_with(|| None)
-        .take(items.len())
-        .collect();
+    let mut slots: Vec<Option<DefaultDicomObject>> =
+        std::iter::repeat_with(|| None).take(items.len()).collect();
     if let Err(e) = backend.get_instance_objects(&items, None, &mut |out| match out.object {
         Ok(obj) => slots[out.index] = Some(obj),
         Err(e) => warn!(

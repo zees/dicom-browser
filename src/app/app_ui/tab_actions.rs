@@ -576,14 +576,7 @@ impl DicomBrowserApp {
                     let task_tx = self.task_tx.clone();
                     let ctx_clone = ui.ctx().clone();
                     std::thread::spawn(move || {
-                        run_anonymize_worker(
-                            backend,
-                            browser_id,
-                            *request,
-                            tx,
-                            task_tx,
-                            ctx_clone,
-                        );
+                        run_anonymize_worker(backend, browser_id, *request, tx, task_tx, ctx_clone);
                     });
                 }
                 TabAction::PatientOverview { tab_idx, action } => {

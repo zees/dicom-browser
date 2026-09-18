@@ -4,7 +4,7 @@ use eframe::egui_wgpu::{self, CallbackTrait};
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
 use egui::Color32;
-use log::{debug, info};
+use log::{debug, info, warn};
 
 use super::SurfaceMesh;
 use super::shaders::{BLIT_WGSL, MESH_WGSL};
@@ -110,6 +110,10 @@ pub(in crate::ui::mpr_viewer) fn ensure_renderer(render_state: &egui_wgpu::Rende
     }
     let device = &render_state.device;
     let target_format = render_state.target_format;
+    info!(
+        "[3D] renderer init: max_buffer_size={} B",
+        device.limits().max_buffer_size
+    );
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("three_d.mesh.wgsl"),
@@ -353,6 +357,20 @@ fn build_gpu_mesh(
     label: &str,
 ) -> Option<GpuMesh> {
     if mesh.indices.is_empty() {
+        return None;
+    }
+    // A buffer over the device limit is a wgpu validation error, which wgpu
+    // treats as fatal (panic). A dense iso-surface can get there — the MR
+    // envelope of a 256×256×73 series produced 8.6M vertices ≈ 262 MiB
+    // against the 256 MiB default — so drop the mesh instead of the app.
+    let max = device.limits().max_buffer_size;
+    let vbuf_bytes = (mesh.vertices.len() * std::mem::size_of::<Vertex>()) as u64;
+    let ibuf_bytes = std::mem::size_of_val(mesh.indices.as_slice()) as u64;
+    if vbuf_bytes > max || ibuf_bytes > max {
+        warn!(
+            "[3D] {label} mesh not uploaded: vertex buffer {vbuf_bytes} B / index buffer \
+             {ibuf_bytes} B exceeds the device's max_buffer_size of {max} B"
+        );
         return None;
     }
     let verts: Vec<Vertex> = mesh

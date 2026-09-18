@@ -20,6 +20,10 @@
 //! `TreeViewState` and `TreeSelection` are keyed by *position* into `patients`,
 //! so every insertion and removal has to shift them in step. That is the whole
 //! reason this lives in one module: there is a single place to get it right.
+//!
+//! The same machinery merges a streaming top-level query's partial results
+//! into the tree while it runs, and reconciles the tree with the final result
+//! when it completes (plan-45).
 
 use std::collections::HashMap;
 
@@ -50,6 +54,60 @@ fn patient_order(p: &Patient) -> (String, String) {
     )
 }
 
+/// Identity of a study node, carried by async results in place of `(pi, si)`
+/// (plan-45 §3.1).
+///
+/// A worker can run for seconds while the tree gains or loses patients above
+/// its node, so a position captured when it started names a different study —
+/// or none — by the time its result lands. The handler resolves the key against
+/// the tree as it is *then*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudyKey {
+    pub patient_id: String,
+    pub study_uid: String,
+}
+
+impl StudyKey {
+    pub fn of(patients: &[Patient], pi: usize, si: usize) -> Self {
+        Self {
+            patient_id: patients[pi].patient_id.clone(),
+            study_uid: patients[pi].studies[si].study_instance_uid.clone(),
+        }
+    }
+
+    /// Current position of the study, if it is still in the tree.
+    ///
+    /// Scans every patient with a matching ID rather than stopping at the first:
+    /// IDs are not unique in the wild (empty IDs, archives that group by name),
+    /// and the study UID is what disambiguates.
+    pub fn resolve(&self, patients: &[Patient]) -> Option<(usize, usize)> {
+        patients
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.patient_id == self.patient_id)
+            .find_map(|(pi, p)| {
+                p.studies
+                    .iter()
+                    .position(|s| s.study_instance_uid == self.study_uid)
+                    .map(|si| (pi, si))
+            })
+    }
+
+    /// Current position of one of this study's series.
+    pub fn resolve_series(
+        &self,
+        patients: &[Patient],
+        series_uid: &str,
+    ) -> Option<(usize, usize, usize)> {
+        let (pi, si) = self.resolve(patients)?;
+        let ri = patients[pi].studies[si]
+            .series
+            .iter()
+            .position(|s| s.series_instance_uid == series_uid)?;
+        Some((pi, si, ri))
+    }
+}
+
 /// The tree and its positional side-arrays, mutated together.
 pub struct TreeCursor<'a> {
     pub patients: &'a mut Vec<Patient>,
@@ -59,7 +117,9 @@ pub struct TreeCursor<'a> {
 
 impl TreeCursor<'_> {
     fn patient_idx(&self, patient_id: &str) -> Option<usize> {
-        self.patients.iter().position(|p| p.patient_id == patient_id)
+        self.patients
+            .iter()
+            .position(|p| p.patient_id == patient_id)
     }
 
     fn study_idx(&self, pi: usize, study_uid: &str) -> Option<usize> {
@@ -67,25 +127,6 @@ impl TreeCursor<'_> {
             .studies
             .iter()
             .position(|s| s.study_instance_uid == study_uid)
-    }
-
-    /// Insert `patient` at the position the query's sort would have given it,
-    /// shifting every positional side-array at or after that index.
-    fn insert_patient(&mut self, patient: Patient) -> usize {
-        let key = patient_order(&patient);
-        let k = self
-            .patients
-            .iter()
-            .position(|p| patient_order(p) > key)
-            .unwrap_or(self.patients.len());
-
-        self.patients.insert(k, patient);
-        self.state.patients_open.insert(k, false);
-        self.state.studies_open.insert(k, Vec::new());
-        self.state.series_open.insert(k, Vec::new());
-        shift_refs_open(self.state, k, 1);
-        shift_selection_patient(self.selection, k, 1);
-        k
     }
 
     fn remove_patient(&mut self, k: usize) {
@@ -105,7 +146,11 @@ impl TreeCursor<'_> {
     /// Append a study to a patient. Studies are not sorted by the query either
     /// (`group_into_patients` yields them in first-seen order), so appending is
     /// as defined as anything else.
-    fn push_study(&mut self, pi: usize, study: Study) {
+    fn push_study(&mut self, pi: usize, mut study: Study) {
+        // `series_open` gets an empty row below, so the study must arrive
+        // without series or the side-arrays fall out of shape.
+        study.series.clear();
+        study.load_state = LoadState::NotLoaded;
         self.patients[pi].studies.push(study);
         self.state.studies_open[pi].push(false);
         self.state.series_open[pi].push(Vec::new());
@@ -225,6 +270,184 @@ fn shift_selection_patient(selection: &mut TreeSelection, from: usize, delta: is
     }
 }
 
+/// Merge patients and studies into the tree by identity (plan-45 §3.4).
+///
+/// Unknown patients are inserted where the query's sort would put them, unknown
+/// studies are appended to their patient, and known studies have their
+/// study-level fields refreshed in place — never their series, load state or
+/// expansion, which belong to the user's browsing, not to the query.
+///
+/// `incoming` may repeat patients and studies, within itself and against the
+/// tree; merging the same batch twice is a no-op. That is the contract a
+/// streaming query's partial results are delivered under.
+///
+/// New patients are merged in as one sorted pass rather than one insert each:
+/// a C-FIND can return ten thousand studies, and per-insert shifting of every
+/// side-array would make a streamed query quadratic.
+pub fn merge_patients(cursor: &mut TreeCursor<'_>, incoming: Vec<Patient>) -> UpdateOutcome {
+    let mut outcome = UpdateOutcome::default();
+
+    // First patient per ID, matching `TreeCursor::patient_idx`.
+    let mut existing: HashMap<String, usize> = HashMap::new();
+    for (pi, p) in cursor.patients.iter().enumerate() {
+        existing.entry(p.patient_id.clone()).or_insert(pi);
+    }
+
+    let mut fresh: Vec<Patient> = Vec::new();
+    let mut fresh_idx: HashMap<String, usize> = HashMap::new();
+    for mut patient in incoming {
+        let studies = std::mem::take(&mut patient.studies);
+        if let Some(&pi) = existing.get(&patient.patient_id) {
+            for study in studies {
+                match cursor.study_idx(pi, &study.study_instance_uid) {
+                    Some(si) => refresh_study_fields(&mut cursor.patients[pi].studies[si], study),
+                    None => {
+                        cursor.push_study(pi, study);
+                        outcome.structural = true;
+                    }
+                }
+            }
+            continue;
+        }
+        let fi = *fresh_idx
+            .entry(patient.patient_id.clone())
+            .or_insert_with(|| {
+                fresh.push(patient);
+                fresh.len() - 1
+            });
+        for mut study in studies {
+            let target = &mut fresh[fi].studies;
+            match target
+                .iter_mut()
+                .find(|s| s.study_instance_uid == study.study_instance_uid)
+            {
+                Some(known) => refresh_study_fields(known, study),
+                None => {
+                    study.series.clear();
+                    study.load_state = LoadState::NotLoaded;
+                    target.push(study);
+                }
+            }
+        }
+    }
+
+    if !fresh.is_empty() {
+        outcome.structural = true;
+        insert_patients_sorted(cursor, fresh);
+    }
+    outcome
+}
+
+/// Make the tree match `result` — the complete answer of the query whose
+/// partials were merged while it ran (plan-45 §3.4).
+///
+/// Merges `result` in, then removes every study it does not contain and every
+/// patient left without studies. Expansion, selection and loaded series of
+/// everything that survives are kept, which is the point: the user may have
+/// been browsing the partial tree for minutes.
+pub fn reconcile_patients(cursor: &mut TreeCursor<'_>, result: Vec<Patient>) -> UpdateOutcome {
+    let keep: std::collections::HashSet<(String, String)> = result
+        .iter()
+        .flat_map(|p| {
+            p.studies
+                .iter()
+                .map(|s| (p.patient_id.clone(), s.study_instance_uid.clone()))
+        })
+        .collect();
+    let mut outcome = merge_patients(cursor, result);
+
+    // Back to front, so removals do not shift indices still to be visited.
+    for pi in (0..cursor.patients.len()).rev() {
+        for si in (0..cursor.patients[pi].studies.len()).rev() {
+            let key = (
+                cursor.patients[pi].patient_id.clone(),
+                cursor.patients[pi].studies[si].study_instance_uid.clone(),
+            );
+            if !keep.contains(&key) {
+                cursor.remove_study(pi, si);
+                outcome.structural = true;
+            }
+        }
+        if cursor.patients[pi].studies.is_empty() {
+            cursor.remove_patient(pi);
+            outcome.structural = true;
+        }
+    }
+    outcome
+}
+
+/// Take a study's query-level fields from `fresh`, leaving what the user's
+/// browsing produced (series, load state) alone.
+fn refresh_study_fields(study: &mut Study, fresh: Study) {
+    study.study_date = fresh.study_date;
+    study.study_description = fresh.study_description;
+    study.accession_number = fresh.accession_number;
+    study.attributes = fresh.attributes;
+}
+
+/// Merge `fresh` (patients the tree does not have) into the sorted tree in one
+/// pass, re-keying every positional side-array through the old → new index map.
+fn insert_patients_sorted(cursor: &mut TreeCursor<'_>, mut fresh: Vec<Patient>) {
+    fresh.sort_by_cached_key(patient_order);
+    let fresh_keys: Vec<(String, String)> = fresh.iter().map(patient_order).collect();
+
+    let old = std::mem::take(cursor.patients);
+    let old_keys: Vec<(String, String)> = old.iter().map(patient_order).collect();
+    let mut old_open = std::mem::take(&mut cursor.state.patients_open).into_iter();
+    let mut old_studies_open = std::mem::take(&mut cursor.state.studies_open).into_iter();
+    let mut old_series_open = std::mem::take(&mut cursor.state.series_open).into_iter();
+
+    let total = old.len() + fresh.len();
+    let mut patients = Vec::with_capacity(total);
+    let mut patients_open = Vec::with_capacity(total);
+    let mut studies_open = Vec::with_capacity(total);
+    let mut series_open = Vec::with_capacity(total);
+    let mut new_index_of_old = Vec::with_capacity(old.len());
+
+    let mut old_iter = old.into_iter().zip(old_keys).peekable();
+    let mut fresh_iter = fresh.into_iter().zip(fresh_keys).peekable();
+    loop {
+        // An existing patient goes first on a tie, as `insert_patient` places a
+        // new one after every equal key.
+        let take_fresh = match (old_iter.peek(), fresh_iter.peek()) {
+            (None, None) => break,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some((_, ok)), Some((_, fk))) => fk < ok,
+        };
+        if take_fresh {
+            let (p, _) = fresh_iter.next().expect("peeked");
+            studies_open.push(vec![false; p.studies.len()]);
+            series_open.push(vec![Vec::new(); p.studies.len()]);
+            patients_open.push(false);
+            patients.push(p);
+        } else {
+            let (p, _) = old_iter.next().expect("peeked");
+            new_index_of_old.push(patients.len());
+            patients_open.push(old_open.next().unwrap_or(false));
+            studies_open.push(old_studies_open.next().unwrap_or_default());
+            series_open.push(old_series_open.next().unwrap_or_default());
+            patients.push(p);
+        }
+    }
+
+    *cursor.patients = patients;
+    cursor.state.patients_open = patients_open;
+    cursor.state.studies_open = studies_open;
+    cursor.state.series_open = series_open;
+    if !cursor.state.refs_open.is_empty() {
+        cursor.state.refs_open = cursor
+            .state
+            .refs_open
+            .drain()
+            .map(|((pi, si, ri, ii), v)| ((new_index_of_old[pi], si, ri, ii), v))
+            .collect();
+    }
+    if let Some(pi) = cursor.selection.patient_idx {
+        cursor.selection.patient_idx = Some(new_index_of_old[pi]);
+    }
+}
+
 /// Fold `fresh` — the patients `refresh_studies` returned for the touched
 /// studies — into the tree.
 ///
@@ -233,64 +456,77 @@ fn shift_selection_patient(selection: &mut TreeSelection, from: usize, delta: is
 pub fn apply_study_refresh(
     cursor: &mut TreeCursor<'_>,
     touched_studies: &[String],
-    fresh: Vec<Patient>,
+    mut fresh: Vec<Patient>,
 ) -> UpdateOutcome {
-    let mut outcome = UpdateOutcome::default();
-
-    // Index the fresh data by study UID, remembering which patient it belongs to.
-    let mut fresh_studies: HashMap<String, (Patient, Study)> = HashMap::new();
-    for patient in fresh {
-        for study in &patient.studies {
-            fresh_studies.insert(
-                study.study_instance_uid.clone(),
-                (patient.clone(), study.clone()),
-            );
-        }
+    // Only the touched studies take part; anything else `fresh` carries is not
+    // this delta's to add.
+    let touched: std::collections::HashSet<&str> =
+        touched_studies.iter().map(String::as_str).collect();
+    for patient in &mut fresh {
+        patient
+            .studies
+            .retain(|s| touched.contains(s.study_instance_uid.as_str()));
     }
+    fresh.retain(|p| !p.studies.is_empty());
+    let still_present: std::collections::HashSet<String> = fresh
+        .iter()
+        .flat_map(|p| p.studies.iter().map(|s| s.study_instance_uid.clone()))
+        .collect();
 
+    let mut outcome = merge_patients(cursor, fresh);
+
+    // A touched study absent from `fresh` has no instances left.
     for study_uid in touched_studies {
-        match fresh_studies.get(study_uid) {
-            // The study still has instances.
-            Some((patient, study)) => {
-                let pi = match cursor.patient_idx(&patient.patient_id) {
-                    Some(pi) => pi,
-                    None => {
-                        // A patient the tree has never seen: insert it empty and
-                        // let the study below fill it in.
-                        let mut fresh_patient = patient.clone();
-                        fresh_patient.studies.clear();
-                        outcome.structural = true;
-                        cursor.insert_patient(fresh_patient)
-                    }
-                };
-                if cursor.study_idx(pi, study_uid).is_none() {
-                    cursor.push_study(pi, study.clone());
-                    outcome.structural = true;
-                }
-                // An existing study needs nothing here: if it is `NotLoaded` its
-                // series are fetched on expand, and if it is loaded the caller
-                // refreshes its series separately.
-            }
-            // No instances left under this study.
-            None => {
-                let Some(pi) = cursor
-                    .patients
-                    .iter()
-                    .position(|p| p.studies.iter().any(|s| &s.study_instance_uid == study_uid))
-                else {
-                    continue; // not in the tree; nothing to remove
-                };
-                let si = cursor.study_idx(pi, study_uid).expect("just found");
-                cursor.remove_study(pi, si);
-                outcome.structural = true;
-                if cursor.patients[pi].studies.is_empty() {
-                    cursor.remove_patient(pi);
-                }
-            }
+        if still_present.contains(study_uid) {
+            continue;
+        }
+        let Some(pi) = cursor
+            .patients
+            .iter()
+            .position(|p| p.studies.iter().any(|s| &s.study_instance_uid == study_uid))
+        else {
+            continue; // not in the tree; nothing to remove
+        };
+        let si = cursor.study_idx(pi, study_uid).expect("just found");
+        cursor.remove_study(pi, si);
+        outcome.structural = true;
+        if cursor.patients[pi].studies.is_empty() {
+            cursor.remove_patient(pi);
         }
     }
 
     outcome
+}
+
+/// Apply a re-read of a loaded study (plan-45 §3.5): its series list, and the
+/// instance lists of series that had them. Expansion of surviving series is
+/// kept. No-op when the study is gone or not `Loaded`.
+pub fn apply_study_reload(
+    cursor: &mut TreeCursor<'_>,
+    study: &StudyKey,
+    series: Vec<Series>,
+    instances: Vec<(String, Vec<crate::backend::Instance>)>,
+) -> bool {
+    let Some((pi, si)) = study.resolve(cursor.patients) else {
+        return false;
+    };
+    if cursor.patients[pi].studies[si].load_state != LoadState::Loaded {
+        return false;
+    }
+    cursor.replace_series(pi, si, series);
+    for (series_uid, mut list) in instances {
+        let Some(s) = cursor.patients[pi].studies[si]
+            .series
+            .iter_mut()
+            .find(|s| s.series_instance_uid == series_uid)
+        else {
+            continue; // the series itself is gone
+        };
+        crate::backend::sort_instances(&mut list, &s.modality);
+        s.instances = list;
+        s.load_state = LoadState::Loaded;
+    }
+    true
 }
 
 /// Apply refreshed series to a study that is currently `Loaded`. No-op for a
@@ -389,8 +625,16 @@ mod tests {
             assert_eq!(self.state.studies_open.len(), self.patients.len());
             assert_eq!(self.state.series_open.len(), self.patients.len());
             for (pi, p) in self.patients.iter().enumerate() {
-                assert_eq!(self.state.studies_open[pi].len(), p.studies.len(), "studies_open[{pi}]");
-                assert_eq!(self.state.series_open[pi].len(), p.studies.len(), "series_open[{pi}]");
+                assert_eq!(
+                    self.state.studies_open[pi].len(),
+                    p.studies.len(),
+                    "studies_open[{pi}]"
+                );
+                assert_eq!(
+                    self.state.series_open[pi].len(),
+                    p.studies.len(),
+                    "series_open[{pi}]"
+                );
                 for (si, st) in p.studies.iter().enumerate() {
                     assert_eq!(
                         self.state.series_open[pi][si].len(),
@@ -417,7 +661,10 @@ mod tests {
 
     #[test]
     fn a_new_patient_is_inserted_where_the_query_would_have_sorted_it() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P3", "Gamma", &["S3"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3"]),
+        ]);
         let fresh = vec![patient("P2", "Beta", &["S2"])];
 
         let outcome = apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], fresh.clone());
@@ -432,16 +679,25 @@ mod tests {
             patient("P2", "Beta", &["S2"]),
             patient("P3", "Gamma", &["S3"]),
         ]);
-        assert_eq!(tree.ids(), expected.iter().map(|p| p.patient_id.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            tree.ids(),
+            expected
+                .iter()
+                .map(|p| p.patient_id.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn a_new_study_joins_an_existing_patient() {
         let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"])]);
         let mut fresh_patient = patient("P1", "Alpha", &["S1", "S2"]);
-        fresh_patient.studies.retain(|s| s.study_instance_uid == "S2");
+        fresh_patient
+            .studies
+            .retain(|s| s.study_instance_uid == "S2");
 
-        let outcome = apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![fresh_patient]);
+        let outcome =
+            apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![fresh_patient]);
 
         assert!(outcome.structural);
         assert_eq!(tree.patients.len(), 1);
@@ -451,7 +707,10 @@ mod tests {
 
     #[test]
     fn an_emptied_study_is_removed_and_takes_its_last_patient_with_it() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P2", "Beta", &["S2"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P2", "Beta", &["S2"]),
+        ]);
 
         // S1 is absent from `fresh` — it has no instances left.
         let outcome = apply_study_refresh(&mut tree.cursor(), &["S1".to_owned()], Vec::new());
@@ -490,10 +749,17 @@ mod tests {
 
     #[test]
     fn expansion_follows_its_patient_across_an_insert() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P3", "Gamma", &["S3"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3"]),
+        ]);
         tree.state.patients_open[1] = true; // Gamma is open
 
-        apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![patient("P2", "Beta", &["S2"])]);
+        apply_study_refresh(
+            &mut tree.cursor(),
+            &["S2".to_owned()],
+            vec![patient("P2", "Beta", &["S2"])],
+        );
 
         // Gamma moved from index 1 to 2 and must still be the open one.
         assert_eq!(tree.ids(), vec!["P1", "P2", "P3"]);
@@ -521,22 +787,36 @@ mod tests {
 
     #[test]
     fn selection_follows_its_patient_across_an_insert() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P3", "Gamma", &["S3"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3"]),
+        ]);
         tree.selection = TreeSelection {
             patient_idx: Some(1),
             study_idx: Some(0),
             ..TreeSelection::default()
         };
 
-        apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![patient("P2", "Beta", &["S2"])]);
+        apply_study_refresh(
+            &mut tree.cursor(),
+            &["S2".to_owned()],
+            vec![patient("P2", "Beta", &["S2"])],
+        );
 
-        assert_eq!(tree.selection.patient_idx, Some(2), "selection must track Gamma");
+        assert_eq!(
+            tree.selection.patient_idx,
+            Some(2),
+            "selection must track Gamma"
+        );
         assert_eq!(tree.patients[2].patient_id, "P3");
     }
 
     #[test]
     fn selection_clears_when_its_patient_is_removed() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P2", "Beta", &["S2"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P2", "Beta", &["S2"]),
+        ]);
         tree.selection = TreeSelection {
             patient_idx: Some(1),
             study_idx: Some(0),
@@ -545,7 +825,11 @@ mod tests {
 
         apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], Vec::new());
 
-        assert_eq!(tree.selection, TreeSelection::default(), "must not select a different patient");
+        assert_eq!(
+            tree.selection,
+            TreeSelection::default(),
+            "must not select a different patient"
+        );
     }
 
     #[test]
@@ -562,7 +846,10 @@ mod tests {
         apply_study_refresh(&mut tree.cursor(), &["S1".to_owned()], Vec::new());
 
         let pi = tree.selection.patient_idx.expect("selection kept");
-        assert_eq!(tree.patients[pi].patient_id, "P2", "selection drifted to another patient");
+        assert_eq!(
+            tree.patients[pi].patient_id, "P2",
+            "selection drifted to another patient"
+        );
     }
 
     // ── Series ───────────────────────────────────────────────────────────
@@ -595,9 +882,17 @@ mod tests {
         assert!(applied);
         assert_eq!(tree.patients[0].studies[0].series.len(), 2);
         let kept = &tree.patients[0].studies[0].series[0];
-        assert_eq!(kept.load_state, LoadState::Loaded, "load state must survive");
+        assert_eq!(
+            kept.load_state,
+            LoadState::Loaded,
+            "load state must survive"
+        );
         assert_eq!(kept.instances.len(), 1, "fetched instances must survive");
-        assert_eq!(tree.state.series_open[0][0], vec![true, false], "expansion must survive");
+        assert_eq!(
+            tree.state.series_open[0][0],
+            vec![true, false],
+            "expansion must survive"
+        );
         tree.assert_shape();
     }
 
@@ -609,6 +904,298 @@ mod tests {
 
         assert!(!applied, "series load lazily on expand; nothing to do here");
         assert!(tree.patients[0].studies[0].series.is_empty());
+        tree.assert_shape();
+    }
+
+    // ── Streaming merge (plan-45) ────────────────────────────────────────
+
+    fn study_uids(tree: &Tree) -> Vec<(String, Vec<String>)> {
+        tree.patients
+            .iter()
+            .map(|p| {
+                (
+                    p.patient_id.clone(),
+                    p.studies
+                        .iter()
+                        .map(|s| s.study_instance_uid.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merge_inserts_patients_sorted_into_an_empty_tree() {
+        let mut tree = Tree::new(Vec::new());
+        let outcome = merge_patients(
+            &mut tree.cursor(),
+            vec![
+                patient("P3", "Gamma", &["S3"]),
+                patient("P1", "Alpha", &["S1"]),
+                patient("P2", "Beta", &["S2"]),
+            ],
+        );
+        assert!(outcome.structural);
+        assert_eq!(tree.ids(), vec!["P1", "P2", "P3"]);
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn merge_is_idempotent() {
+        let batch = vec![
+            patient("P1", "Alpha", &["S1", "S2"]),
+            patient("P2", "Beta", &["S3"]),
+        ];
+        let mut tree = Tree::new(Vec::new());
+        merge_patients(&mut tree.cursor(), batch.clone());
+        let before = study_uids(&tree);
+
+        let outcome = merge_patients(&mut tree.cursor(), batch);
+
+        assert!(
+            !outcome.structural,
+            "the same batch twice must change nothing"
+        );
+        assert_eq!(study_uids(&tree), before);
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn merge_adds_a_study_to_a_known_patient_and_dedupes_within_a_batch() {
+        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"])]);
+        // P1 twice in one batch (C-FIND responses are not grouped), plus a
+        // repeat of a study the tree already has.
+        merge_patients(
+            &mut tree.cursor(),
+            vec![
+                patient("P1", "Alpha", &["S2"]),
+                patient("P1", "Alpha", &["S1", "S3"]),
+            ],
+        );
+        assert_eq!(
+            study_uids(&tree),
+            vec![(
+                "P1".to_owned(),
+                vec!["S1".to_owned(), "S2".to_owned(), "S3".to_owned()]
+            )]
+        );
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn merge_keeps_expansion_selection_and_loaded_series_across_inserts() {
+        let mut gamma = patient("P3", "Gamma", &["S3"]);
+        gamma.studies[0].load_state = LoadState::Loaded;
+        gamma.studies[0].series = vec![series("SE1")];
+        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), gamma]);
+        tree.state.patients_open[1] = true;
+        tree.state.studies_open[1][0] = true;
+        tree.state.series_open[1][0] = vec![true];
+        tree.state.refs_open.insert((1, 0, 0, 0), true);
+        tree.selection = TreeSelection {
+            patient_idx: Some(1),
+            study_idx: Some(0),
+            series_idx: Some(0),
+            instance_idx: None,
+        };
+
+        // Beta and Aardvark sort before Gamma, Zeta after it.
+        merge_patients(
+            &mut tree.cursor(),
+            vec![
+                patient("P2", "Beta", &["S2"]),
+                patient("P0", "Aardvark", &["S0"]),
+                patient("P9", "Zeta", &["S9"]),
+            ],
+        );
+
+        assert_eq!(tree.ids(), vec!["P0", "P1", "P2", "P3", "P9"]);
+        assert_eq!(
+            tree.state.patients_open,
+            vec![false, false, false, true, false]
+        );
+        assert_eq!(tree.state.studies_open[3], vec![true]);
+        assert_eq!(tree.state.series_open[3][0], vec![true]);
+        assert!(tree.state.refs_open.contains_key(&(3, 0, 0, 0)));
+        assert_eq!(
+            tree.selection.patient_idx,
+            Some(3),
+            "selection must follow Gamma"
+        );
+        let study = &tree.patients[3].studies[0];
+        assert_eq!(
+            study.load_state,
+            LoadState::Loaded,
+            "a merge must not reset a loaded study"
+        );
+        assert_eq!(study.series.len(), 1);
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn merge_refreshes_study_fields_but_not_series() {
+        let mut p = patient("P1", "Alpha", &["S1"]);
+        p.studies[0].load_state = LoadState::Loaded;
+        p.studies[0].series = vec![series("SE1")];
+        let mut tree = Tree::new(vec![p]);
+
+        let mut fresh = patient("P1", "Alpha", &["S1"]);
+        fresh.studies[0].study_description = "CT Thorax".to_owned();
+        merge_patients(&mut tree.cursor(), vec![fresh]);
+
+        let study = &tree.patients[0].studies[0];
+        assert_eq!(study.study_description, "CT Thorax");
+        assert_eq!(study.series.len(), 1);
+        assert_eq!(study.load_state, LoadState::Loaded);
+    }
+
+    #[test]
+    fn reconcile_removes_what_the_final_result_lacks() {
+        // The warm filesystem snapshot showed S2, but the scan found it gone.
+        let mut tree = Tree::new(Vec::new());
+        merge_patients(
+            &mut tree.cursor(),
+            vec![
+                patient("P1", "Alpha", &["S1", "S2"]),
+                patient("P2", "Beta", &["S3"]),
+            ],
+        );
+        tree.state.patients_open[1] = true;
+
+        let outcome = reconcile_patients(
+            &mut tree.cursor(),
+            vec![
+                patient("P1", "Alpha", &["S1"]),
+                patient("P3", "Gamma", &["S4"]),
+            ],
+        );
+
+        assert!(outcome.structural);
+        assert_eq!(
+            study_uids(&tree),
+            vec![
+                ("P1".to_owned(), vec!["S1".to_owned()]),
+                ("P3".to_owned(), vec!["S4".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            tree.state.patients_open,
+            vec![false, false],
+            "Beta's open state leaves with it"
+        );
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn partial_batches_then_reconcile_equal_a_fresh_query() {
+        let result = vec![
+            patient("P4", "delta", &["S7"]),
+            patient("P1", "Alpha", &["S1", "S2"]),
+            patient("P3", "Gamma", &["S5", "S6"]),
+            patient("P2", "beta", &["S3", "S4"]),
+            patient("P5", "", &["S8"]),
+        ];
+        // Every study as its own single-study patient, as C-FIND delivers them,
+        // split into batches of every size.
+        let singles: Vec<Patient> = result
+            .iter()
+            .flat_map(|p| {
+                p.studies.iter().map(|s| {
+                    let mut one = p.clone();
+                    one.studies = vec![s.clone()];
+                    one
+                })
+            })
+            .collect();
+        let expected = study_uids(&Tree::new(requery(result.clone())));
+
+        for size in 1..=singles.len() {
+            let mut tree = Tree::new(Vec::new());
+            for chunk in singles.chunks(size) {
+                merge_patients(&mut tree.cursor(), chunk.to_vec());
+                tree.assert_shape();
+            }
+            reconcile_patients(&mut tree.cursor(), result.clone());
+            tree.assert_shape();
+            assert_eq!(study_uids(&tree), expected, "batch size {size}");
+        }
+    }
+
+    #[test]
+    fn study_key_follows_its_study_across_an_insert() {
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3", "S4"]),
+        ]);
+        let key = StudyKey::of(&tree.patients, 1, 1);
+        assert_eq!(key.resolve(&tree.patients), Some((1, 1)));
+
+        merge_patients(&mut tree.cursor(), vec![patient("P2", "Beta", &["S2"])]);
+
+        assert_eq!(
+            key.resolve(&tree.patients),
+            Some((2, 1)),
+            "S4 moved with Gamma"
+        );
+    }
+
+    #[test]
+    fn study_key_resolves_to_nothing_once_its_study_is_gone() {
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P2", "Beta", &["S2"]),
+        ]);
+        let key = StudyKey::of(&tree.patients, 1, 0);
+
+        apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], Vec::new());
+
+        assert_eq!(key.resolve(&tree.patients), None);
+    }
+
+    #[test]
+    fn study_key_disambiguates_patients_sharing_an_id() {
+        // Two patients with an empty ID (grouped by name upstream).
+        let tree = Tree::new(vec![
+            patient("", "Alpha", &["S1"]),
+            patient("", "Beta", &["S2"]),
+        ]);
+        let key = StudyKey {
+            patient_id: String::new(),
+            study_uid: "S2".to_owned(),
+        };
+        assert_eq!(key.resolve(&tree.patients), Some((1, 0)));
+    }
+
+    #[test]
+    fn study_reload_replaces_series_and_instances_but_keeps_expansion() {
+        let mut p = patient("P1", "Alpha", &["S1"]);
+        p.studies[0].load_state = LoadState::Loaded;
+        let mut se1 = series("SE1");
+        se1.load_state = LoadState::Loaded;
+        p.studies[0].series = vec![se1];
+        let mut tree = Tree::new(vec![p]);
+        tree.state.series_open[0][0] = vec![true];
+        let key = StudyKey::of(&tree.patients, 0, 0);
+
+        let instance = |uid: &str| crate::backend::Instance {
+            sop_instance_uid: uid.to_owned(),
+            sop_class_uid: String::new(),
+            instance_number: String::new(),
+            attributes: Vec::new(),
+        };
+        let applied = apply_study_reload(
+            &mut tree.cursor(),
+            &key,
+            vec![series("SE1"), series("SE2")],
+            vec![("SE1".to_owned(), vec![instance("I1"), instance("I2")])],
+        );
+
+        assert!(applied);
+        let study = &tree.patients[0].studies[0];
+        assert_eq!(study.series.len(), 2);
+        assert_eq!(study.series[0].instances.len(), 2);
+        assert_eq!(study.series[0].load_state, LoadState::Loaded);
+        assert_eq!(tree.state.series_open[0][0], vec![true, false]);
         tree.assert_shape();
     }
 }

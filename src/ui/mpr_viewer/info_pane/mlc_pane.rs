@@ -489,7 +489,9 @@ pub(super) fn render_mlc_view(
         let min_side = rect.width().min(rect.height());
         let max_side = rect.width().max(rect.height());
         let tex_view_extent = view_extent * max_side / min_side;
-        let side_px = max_side as usize;
+        // In physical pixels, so a scaled (HiDPI) display isn't shown an
+        // upscaled image. Capped to bound the per-render cost.
+        let side_px = ((max_side * ui.ctx().pixels_per_point()) as usize).min(4096);
         viewer.ensure_beam_plane_texture(ui.ctx(), side_px, tex_view_extent);
 
         if let Some(tex) = viewer.bev_state.beam_plane_tex.as_ref().map(|t| t.id()) {

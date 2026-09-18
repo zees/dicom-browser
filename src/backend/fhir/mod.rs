@@ -34,7 +34,7 @@ use json::{
 use super::dicomweb::DicomwebBackend;
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel, Series,
-    Study, StudyQuery,
+    Study, StudyQuery, StudyQueryObserver,
 };
 
 pub struct FhirBackend {
@@ -57,6 +57,169 @@ pub struct FhirBackend {
     include_supported: Mutex<Option<bool>>,
 }
 
+/// Upper bound on `next` links followed per search — a guard against a server
+/// that pages forever, not a limit anyone should reach.
+const FHIR_MAX_PAGES: usize = 1000;
+
+/// What the pages of an `ImagingStudy` search have produced so far.
+#[derive(Default)]
+struct SearchPages {
+    /// Unique by StudyInstanceUID, in arrival order.
+    studies: Vec<Value>,
+    patients: HashMap<String, Value>,
+    endpoints: HashMap<String, Value>,
+    seen: HashSet<String>,
+}
+
+impl SearchPages {
+    /// Add one search-result bundle; new studies are appended to `studies`.
+    fn absorb(&mut self, bundle: &Value) {
+        let parts = FhirBackend::split_bundle(bundle);
+        self.patients.extend(parts.patients);
+        self.endpoints.extend(parts.endpoints);
+        for study in parts.imaging_studies {
+            let Some(uid) = imaging_study_uid(&study) else {
+                continue;
+            };
+            if self.seen.insert(uid) {
+                self.studies.push(study);
+            }
+        }
+    }
+}
+
+/// `Bundle.link[relation = "next"].url`, if the server has another page.
+fn bundle_next_link(bundle: &Value) -> Option<String> {
+    bundle
+        .get("link")?
+        .as_array()?
+        .iter()
+        .find(|l| l.get("relation").and_then(Value::as_str) == Some("next"))?
+        .get("url")?
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+}
+
+/// Group `ImagingStudy` resources into patients, taking demographics from the
+/// subject resources in `patients` — by Patient ID, or by name when the ID is
+/// empty.
+fn group_imaging_studies(studies: &[Value], patients: &HashMap<String, Value>) -> Vec<Patient> {
+    let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
+    for imaging_study in studies {
+        let subject_ref = imaging_study
+            .get("subject")
+            .and_then(|s| s.get("reference"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let patient_resource = if subject_ref.is_empty() {
+            None
+        } else {
+            patients.get(subject_ref)
+        };
+        let (patient_id, patient_name, birth_date, sex) = patient_demographics(patient_resource);
+
+        let study = Study {
+            study_instance_uid: imaging_study_uid(imaging_study).unwrap_or_default(),
+            study_date: imaging_study_date(imaging_study),
+            study_description: imaging_study
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            accession_number: imaging_study_accession(imaging_study),
+            series: Vec::new(),
+            attributes: imaging_study_attributes(imaging_study),
+            load_state: LoadState::NotLoaded,
+        };
+
+        let key = if patient_id.is_empty() {
+            patient_name.clone()
+        } else {
+            patient_id.clone()
+        };
+
+        grouped
+            .entry(key)
+            .and_modify(|p| p.studies.push(study.clone()))
+            .or_insert_with(|| Patient {
+                patient_id: patient_id.clone(),
+                patient_name: patient_name.clone(),
+                birth_date: birth_date.clone(),
+                sex: sex.clone(),
+                studies: vec![study],
+                attributes: vec![
+                    DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
+                    DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
+                    DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
+                    DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
+                ],
+            });
+    }
+    grouped.into_values().collect()
+}
+
+impl FhirBackend {
+    /// Without `_include` support, fetch the subject Patient of each study
+    /// directly — only those not already known, so paging does not refetch.
+    fn fetch_subjects(
+        &self,
+        studies: &[Value],
+        patients: &mut HashMap<String, Value>,
+        cancel: &QueryCancel,
+    ) -> Result<(), BackendError> {
+        let unique_refs: HashSet<String> = studies
+            .iter()
+            .filter_map(|s| {
+                s.get("subject")
+                    .and_then(|sub| sub.get("reference"))
+                    .and_then(Value::as_str)
+                    .filter(|r| !r.is_empty() && !patients.contains_key(*r))
+                    .map(str::to_owned)
+            })
+            .collect();
+        for reference in unique_refs {
+            cancel.check()?;
+            let url = if reference.starts_with("http://") || reference.starts_with("https://") {
+                reference.clone()
+            } else {
+                self.endpoint(&reference)
+            };
+            match self.get_json_url(&url) {
+                Ok(patient) => {
+                    let id = patient
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !id.is_empty() {
+                        patients.insert(format!("Patient/{id}"), patient.clone());
+                    }
+                    patients.insert(reference, patient);
+                }
+                Err(e) => warn!("FHIR: could not fetch patient {url}: {e}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Cache studies and their resolved DICOMweb endpoints for later retrieval
+    /// requests.
+    fn cache_studies(&self, studies: &[Value], endpoints: &HashMap<String, Value>) {
+        let mut studies_cache = self.studies_cache.lock().expect("studies cache poisoned");
+        let mut endpoint_cache = self.endpoint_cache.lock().expect("endpoint cache poisoned");
+        for study in studies {
+            let Some(uid) = imaging_study_uid(study) else {
+                continue;
+            };
+            studies_cache.insert(uid.clone(), study.clone());
+            if let Some(endpoint_url) = Self::resolve_dicomweb_endpoint(study, endpoints) {
+                endpoint_cache.insert(uid, endpoint_url);
+            }
+        }
+    }
+}
+
 impl DicomBackend for FhirBackend {
     fn name(&self) -> &str {
         &self.base_url
@@ -67,14 +230,14 @@ impl DicomBackend for FhirBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_cancellable(query, &QueryCancel::none(), &mut |_, _, _| {})
+        self.query_studies_cancellable(query, &QueryCancel::none(), &mut ())
     }
 
     fn query_studies_cancellable(
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
-        _on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
         debug!("FHIR query_studies: {}", self.base_url);
         if query.study_description.is_some() {
@@ -134,165 +297,54 @@ impl DicomBackend for FhirBackend {
             (None, None) => Vec::new(),
         };
 
-        let mut studies_collected: Vec<Value> = Vec::new();
-        let mut patients_collected: HashMap<String, Value> = HashMap::new();
-        let mut endpoints_collected: HashMap<String, Value> = HashMap::new();
-        let mut seen_study_uids: HashSet<String> = HashSet::new();
-
-        let process_bundle = |bundle: Value,
-                              studies_collected: &mut Vec<Value>,
-                              patients_collected: &mut HashMap<String, Value>,
-                              endpoints_collected: &mut HashMap<String, Value>,
-                              seen_study_uids: &mut HashSet<String>| {
-            let parts = Self::split_bundle(&bundle);
-            patients_collected.extend(parts.patients);
-            endpoints_collected.extend(parts.endpoints);
-            for study in parts.imaging_studies {
-                let Some(uid) = imaging_study_uid(&study) else {
-                    continue;
-                };
-                if seen_study_uids.insert(uid) {
-                    studies_collected.push(study);
-                }
-            }
+        let mut pages = SearchPages::default();
+        let searches: Vec<Vec<(String, String)>> = if query_terms.is_empty() {
+            vec![common_params]
+        } else {
+            query_terms
+                .into_iter()
+                .map(|term| {
+                    let mut params = common_params.clone();
+                    params.push(term);
+                    params
+                })
+                .collect()
         };
 
-        if query_terms.is_empty() {
+        for params in searches {
             cancel.check()?;
-            let bundle = self.get_json("ImagingStudy", &common_params)?;
-            process_bundle(
-                bundle,
-                &mut studies_collected,
-                &mut patients_collected,
-                &mut endpoints_collected,
-                &mut seen_study_uids,
-            );
-        } else {
-            for (k, v) in query_terms {
-                cancel.check()?;
-                let mut params = common_params.clone();
-                params.push((k, v));
-                let bundle = self.get_json("ImagingStudy", &params)?;
-                process_bundle(
-                    bundle,
-                    &mut studies_collected,
-                    &mut patients_collected,
-                    &mut endpoints_collected,
-                    &mut seen_study_uids,
-                );
-            }
-        }
-
-        // When _include is not supported, fetch each unique Patient reference directly.
-        if !use_include {
-            let unique_refs: Vec<String> = studies_collected
-                .iter()
-                .filter_map(|s| {
-                    s.get("subject")
-                        .and_then(|sub| sub.get("reference"))
-                        .and_then(Value::as_str)
-                        .filter(|r| !r.is_empty())
-                        .map(str::to_owned)
-                })
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            for reference in unique_refs {
-                cancel.check()?;
-                let url = if reference.starts_with("http://") || reference.starts_with("https://") {
-                    reference.clone()
-                } else {
-                    self.endpoint(&reference)
-                };
-                match self.get_json_url(&url) {
-                    Ok(patient) => {
-                        let id = patient
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        if !id.is_empty() {
-                            patients_collected.insert(format!("Patient/{id}"), patient.clone());
-                        }
-                        patients_collected.insert(reference, patient);
-                    }
-                    Err(e) => warn!("FHIR: could not fetch patient {url}: {e}"),
+            let mut bundle = self.get_json("ImagingStudy", &params)?;
+            let mut followed: HashSet<String> = HashSet::new();
+            loop {
+                let next = bundle_next_link(&bundle);
+                let first_new = pages.studies.len();
+                pages.absorb(&bundle);
+                let new_studies = &pages.studies[first_new..];
+                if !use_include {
+                    self.fetch_subjects(new_studies, &mut pages.patients, cancel)?;
                 }
-            }
-        }
+                self.cache_studies(new_studies, &pages.endpoints);
+                // Each page is shown as it lands (plan-45 §3.7).
+                observer.partial(group_imaging_studies(new_studies, &pages.patients));
 
-        // Cache included resources for later retrieval requests.
-        {
-            let mut studies_cache = self.studies_cache.lock().expect("studies cache poisoned");
-            let mut endpoint_cache = self.endpoint_cache.lock().expect("endpoint cache poisoned");
-            for study in &studies_collected {
-                let Some(uid) = imaging_study_uid(study) else {
-                    continue;
-                };
-                studies_cache.insert(uid.clone(), study.clone());
-                if let Some(endpoint_url) =
-                    Self::resolve_dicomweb_endpoint(study, &endpoints_collected)
-                {
-                    endpoint_cache.insert(uid, endpoint_url);
+                // A server that pages must be followed, or everything past its
+                // default page size is silently missing. Guard against a
+                // `next` link that loops back and against runaway paging.
+                let Some(url) = next else { break };
+                if !followed.insert(url.clone()) {
+                    warn!("FHIR query_studies: paging loops back to {url}; stopping");
+                    break;
                 }
+                if followed.len() > FHIR_MAX_PAGES {
+                    warn!("FHIR query_studies: more than {FHIR_MAX_PAGES} pages; stopping");
+                    break;
+                }
+                cancel.check()?;
+                bundle = self.get_json_url(&url)?;
             }
         }
 
-        let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
-        for imaging_study in studies_collected {
-            let subject_ref = imaging_study
-                .get("subject")
-                .and_then(|s| s.get("reference"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_default();
-            let patient_resource = if subject_ref.is_empty() {
-                None
-            } else {
-                patients_collected.get(&subject_ref).cloned()
-            };
-            let (patient_id, patient_name, birth_date, sex) =
-                patient_demographics(patient_resource.as_ref());
-
-            let study = Study {
-                study_instance_uid: imaging_study_uid(&imaging_study).unwrap_or_default(),
-                study_date: imaging_study_date(&imaging_study),
-                study_description: imaging_study
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                accession_number: imaging_study_accession(&imaging_study),
-                series: Vec::new(),
-                attributes: imaging_study_attributes(&imaging_study),
-                load_state: LoadState::NotLoaded,
-            };
-
-            let key = if patient_id.is_empty() {
-                patient_name.clone()
-            } else {
-                patient_id.clone()
-            };
-
-            grouped
-                .entry(key)
-                .and_modify(|p| p.studies.push(study.clone()))
-                .or_insert_with(|| Patient {
-                    patient_id: patient_id.clone(),
-                    patient_name: patient_name.clone(),
-                    birth_date: birth_date.clone(),
-                    sex: sex.clone(),
-                    studies: vec![study],
-                    attributes: vec![
-                        DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
-                        DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
-                        DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
-                        DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
-                    ],
-                });
-        }
-
-        let patients: Vec<Patient> = grouped.into_values().collect();
+        let patients = group_imaging_studies(&pages.studies, &pages.patients);
         info!("FHIR query_studies: {} patient(s) found", patients.len());
         Ok(patients)
     }
@@ -495,8 +547,10 @@ impl DicomBackend for FhirBackend {
         // DICOMweb endpoint; group by study so a mixed batch still works.
         // Grouping renumbers the items, so each outcome is re-pointed at the
         // caller's original slice — `item` and `index` stay meaningful there.
-        let mut by_study: std::collections::BTreeMap<&str, Vec<(usize, crate::backend::RetrieveRef)>> =
-            std::collections::BTreeMap::new();
+        let mut by_study: std::collections::BTreeMap<
+            &str,
+            Vec<(usize, crate::backend::RetrieveRef)>,
+        > = std::collections::BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             by_study
                 .entry(item.study_uid.as_str())
@@ -571,5 +625,130 @@ mod tests {
             !Arc::ptr_eq(&a1, &c),
             "distinct endpoints must get distinct backends"
         );
+    }
+
+    // ── Paging (plan-45 §3.7) ────────────────────────────────────────────
+
+    #[test]
+    fn next_link_is_read_from_the_bundle() {
+        let bundle = serde_json::json!({
+            "resourceType": "Bundle",
+            "link": [
+                { "relation": "self", "url": "http://x/fhir/ImagingStudy" },
+                { "relation": "next", "url": "http://x/fhir/page2" }
+            ]
+        });
+        assert_eq!(
+            bundle_next_link(&bundle).as_deref(),
+            Some("http://x/fhir/page2")
+        );
+        assert_eq!(bundle_next_link(&serde_json::json!({ "link": [] })), None);
+    }
+
+    fn study_page(study_uid: &str, patient: &str, next: Option<String>) -> String {
+        let mut links = vec![serde_json::json!({ "relation": "self", "url": "http://x" })];
+        if let Some(url) = next {
+            links.push(serde_json::json!({ "relation": "next", "url": url }));
+        }
+        serde_json::json!({
+            "resourceType": "Bundle",
+            "link": links,
+            "entry": [
+                { "resource": {
+                    "resourceType": "ImagingStudy",
+                    "id": study_uid,
+                    "identifier": [{ "system": "urn:dicom:uid", "value": format!("urn:oid:{study_uid}") }],
+                    "subject": { "reference": format!("Patient/{patient}") }
+                }},
+                { "resource": {
+                    "resourceType": "Patient",
+                    "id": patient,
+                    "identifier": [{ "value": patient }],
+                    "name": [{ "family": patient }]
+                }}
+            ]
+        })
+        .to_string()
+    }
+
+    /// Serve `metadata` (advertising `_include`) and answer every other GET
+    /// with `route(base_url, path)`. Returns the base URL.
+    fn serve_pages(route: impl Fn(&str, &str) -> String + Send + 'static) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/fhir", server.server_addr());
+        let base_for_pages = base.clone();
+        std::thread::spawn(move || {
+            let capability = serde_json::json!({
+                "resourceType": "CapabilityStatement",
+                "rest": [{ "resource": [{
+                    "type": "ImagingStudy",
+                    "searchInclude": ["ImagingStudy:subject"]
+                }]}]
+            })
+            .to_string();
+            while let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_secs(5)) {
+                let path = req.url().split('?').next().unwrap_or("").to_owned();
+                let body = if path.ends_with("/metadata") {
+                    capability.clone()
+                } else {
+                    route(&base_for_pages, &path)
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        base
+    }
+
+    #[derive(Default)]
+    struct Pages(Vec<usize>);
+
+    impl StudyQueryObserver for Pages {
+        fn partial(&mut self, patients: Vec<Patient>) {
+            self.0.push(patients.iter().map(|p| p.studies.len()).sum());
+        }
+    }
+
+    #[test]
+    fn every_page_is_followed_and_shown_as_it_lands() {
+        let base = serve_pages(|base, path| {
+            if path.ends_with("/page2") {
+                study_page("1.2.2", "p2", None)
+            } else {
+                study_page("1.2.1", "p1", Some(format!("{base}/page2")))
+            }
+        });
+        let backend = FhirBackend::new(FhirConfig::new(&base));
+
+        let mut pages = Pages::default();
+        let patients = backend
+            .query_studies_cancellable(&StudyQuery::default(), &QueryCancel::none(), &mut pages)
+            .unwrap();
+
+        let mut uids: Vec<String> = patients
+            .iter()
+            .flat_map(|p| p.studies.iter().map(|s| s.study_instance_uid.clone()))
+            .collect();
+        uids.sort();
+        assert_eq!(uids, vec!["1.2.1", "1.2.2"], "page 2 must not be dropped");
+        assert_eq!(pages.0, vec![1, 1], "one partial per page");
+    }
+
+    #[test]
+    fn a_next_link_that_loops_back_stops_paging() {
+        // Page 2 names itself as the next page.
+        let base = serve_pages(|base, path| {
+            if path.ends_with("/page2") {
+                study_page("1.2.2", "p2", Some(format!("{base}/page2")))
+            } else {
+                study_page("1.2.1", "p1", Some(format!("{base}/page2")))
+            }
+        });
+        let backend = FhirBackend::new(FhirConfig::new(&base));
+
+        let patients = backend
+            .query_studies_cancellable(&StudyQuery::default(), &QueryCancel::none(), &mut ())
+            .unwrap();
+
+        assert_eq!(patients.iter().map(|p| p.studies.len()).sum::<usize>(), 2);
     }
 }

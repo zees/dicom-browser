@@ -88,9 +88,12 @@ impl MprViewer {
         let markers = self
             .markers
             .iter()
-            .filter(|m| matches!(m.kind, MarkerKind::UserDefined))
-            .map(|m| MarkerDto {
-                pos_mm: [m.x_mm, m.y_mm, m.z_mm],
+            .filter_map(|m| match &m.kind {
+                MarkerKind::UserDefined { label } => Some(MarkerDto {
+                    pos_mm: [m.x_mm, m.y_mm, m.z_mm],
+                    label: label.clone(),
+                }),
+                _ => None,
             })
             .collect();
 
@@ -278,7 +281,9 @@ impl MprViewer {
                 z_mm: m.pos_mm[2],
                 hu: 0.0,
                 dose_gy: None,
-                kind: MarkerKind::UserDefined,
+                kind: MarkerKind::UserDefined {
+                    label: m.label.clone(),
+                },
             })
             .collect();
         self.geometry_items = st

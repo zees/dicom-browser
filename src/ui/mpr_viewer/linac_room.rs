@@ -710,6 +710,7 @@ mod tests {
                 .collect(),
             final_cumulative_meterset_weight: None,
             beam_meterset: None,
+            primary_dosimeter_unit: Some(crate::model::DosimeterUnit::Mu),
             beam_dose_gy: None,
             fractions: None,
             patient_position: None,

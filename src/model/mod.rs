@@ -46,8 +46,8 @@ pub use rt_bundle::{
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{
-    BeamTrajectory, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding, MlcStrip,
-    PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,
+    BeamTrajectory, DosimeterUnit, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding,
+    MlcStrip, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,
     RtMlcLayer, RtPlan, RtPlanBeam, Run, SegmentMeterset,
 };
 pub use series_overview::{

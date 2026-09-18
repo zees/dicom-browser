@@ -63,11 +63,8 @@ impl DicomBrowserApp {
         // Per-tab temporary folder for retrieved instances. Wrapped in a shared
         // guard so it is removed only once both the tab and the worker have
         // released it. `cancel` lets the tab stop the worker on close.
-        let temp_dir = std::env::temp_dir().join(format!(
-            "dicom-browser-{}-{}",
-            salt,
-            uuid::Uuid::new_v4()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("dicom-browser-{}-{}", salt, uuid::Uuid::new_v4()));
         if let Err(e) = std::fs::create_dir_all(&temp_dir) {
             self.status = format!("Failed to create temp folder: {e}");
             return None;

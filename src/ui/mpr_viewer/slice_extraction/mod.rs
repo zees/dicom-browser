@@ -15,18 +15,19 @@ mod dose;
 mod params;
 mod registration;
 
-pub(super) use dose::{composite_dose_wash_pixel, dose_sample_trilinear};
-pub(super) use params::{
-    BaseOverrideParams, DoseOverlayParams, DoseSamplingMode, RegOverlayParams,
+pub(super) use dose::{
+    DoseGridMap, composite_dose_wash_pixel, dose_sample_trilinear, render_dose_layer,
 };
+pub(super) use params::{BaseOverrideParams, DoseOverlayParams, RegOverlayParams};
 
 // ── Public slice extraction API ──────────────────────────────────────────────
 
 /// Extract the appropriate 2-D slice from the volume and apply W/L windowing.
 ///
 /// If `reg_overlay` is present the slice is composited blue+amber (registration).
-/// If `dose_overlay` is present the dose-wash is alpha-blended on top afterwards.
-/// Both overlays may be active simultaneously.
+/// The dose wash is not part of this image: it is drawn on top as its own
+/// screen-resolution layer (see `dose_layer`), so it stays sharp regardless of
+/// the image grid and texture filter.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract_slice_image(
     vol: &ImageVolume,
@@ -35,12 +36,10 @@ pub(super) fn extract_slice_image(
     plane: Plane,
     wc: f64,
     ww: f64,
-    zoom: f32,
     reg_overlay: Option<&RegOverlayParams>,
-    dose_overlay: Option<&DoseOverlayParams>,
     base_override: Option<&BaseOverrideParams>,
 ) -> egui::ColorImage {
-    let mut img = if let Some(base) = base_override {
+    if let Some(base) = base_override {
         // An alternate image set is selected: fill the base from it, resampled
         // onto the reference grid. (Mutually exclusive with the fusion overlay.)
         base_swap::extract_slice_image_base_transformed(
@@ -75,21 +74,7 @@ pub(super) fn extract_slice_image(
                 hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
             }
         }
-    };
-
-    // Dose-wash: alpha-blend over the already-composited image in parallel.
-    // Use nearest-neighbor when zoomed out (≤1×) or at normal zoom for interactive speed;
-    // switch to trilinear when zoomed in so the wash stays smooth at large magnifications.
-    if let Some(dose) = dose_overlay {
-        let mode = if zoom > 1.0 {
-            DoseSamplingMode::Trilinear
-        } else {
-            DoseSamplingMode::NearestNeighbor
-        };
-        dose::composite_dose_overlay(&mut img, vol, primary_iop, cursor, plane, dose, mode);
     }
-
-    img
 }
 
 /// Physical size of a plane's image in mm: `(width_mm, height_mm)`.

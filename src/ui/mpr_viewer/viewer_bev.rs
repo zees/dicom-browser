@@ -115,27 +115,12 @@ impl MprViewer {
 
         // Dose wash: snapshot the first visible overlay so it can be reconstructed
         // in the beam plane alongside the CT. Re-render the slice when the dose
-        // changes (show/hide, alpha, display range, or the dose volume itself).
-        let dose_snapshot: Option<DoseOverlayParams> = self
-            .overlays
-            .iter()
-            .find(|o| o.visible)
-            .map(|o| DoseOverlayParams {
-                volume: Arc::clone(&o.volume),
-                iop: o.iop,
-                alpha: o.alpha,
-                display_range: o.display_range,
-                colormap: o.colormap,
-                dose_stops: Arc::new(o.dose_stops.clone()),
-            });
-        let dose_sig = dose_snapshot.as_ref().map_or(0u64, |d| {
-            let mut h = Arc::as_ptr(&d.volume) as u64;
-            h ^= (d.alpha.to_bits() as u64).rotate_left(1);
-            h ^= (d.display_range.0.to_bits() as u64).rotate_left(17);
-            h ^= (d.display_range.1.to_bits() as u64).rotate_left(31);
-            h ^= (d.dose_stops.len() as u64).rotate_left(43);
-            h
-        });
+        // changes (show/hide, the dose volume, or any display setting including
+        // the colour stops).
+        let dose_snapshot: Option<DoseOverlayParams> = self.dose_overlay_params();
+        let dose_sig = dose_snapshot
+            .as_ref()
+            .map_or(0u64, DoseOverlayParams::signature);
         if self.bev_state.beam_plane_dose_sig != dose_sig {
             self.bev_state.beam_plane_dose_sig = dose_sig;
             self.bev_state.beam_plane_dirty = true;
