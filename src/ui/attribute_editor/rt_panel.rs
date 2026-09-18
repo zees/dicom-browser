@@ -73,10 +73,14 @@ impl AttributeEditorDialog {
         };
         let sop_class = prim_val(tree, 0x0008, 0x0016).unwrap_or_default();
         let modality = prim_val(tree, 0x0008, 0x0060).unwrap_or_default();
-        let is_rtstruct = sop_class.starts_with("1.2.840.10008.5.1.2.3.2")
+        let sop_class = sop_class.trim_end_matches('\0').trim();
+        let is_rtstruct = sop_class == "1.2.840.10008.5.1.4.1.1.481.3"
             || modality.eq_ignore_ascii_case("RTSTRUCT");
-        let is_rtplan = sop_class.starts_with("1.2.840.10008.5.1.2.5")
-            || modality.eq_ignore_ascii_case("RTPLAN");
+        let is_rtplan = matches!(
+            sop_class,
+            "1.2.840.10008.5.1.4.1.1.481.5" // RT Plan
+            | "1.2.840.10008.5.1.4.1.1.481.8" // RT Ion Plan
+        ) || modality.eq_ignore_ascii_case("RTPLAN");
         if is_rtstruct {
             RtCache::RtStruct(build_rtstruct_rows(tree))
         } else if is_rtplan {
@@ -541,7 +545,13 @@ fn build_rtstruct_rows(tree: &[AttrNode]) -> Vec<RoiRow> {
 #[allow(clippy::field_reassign_with_default)]
 fn build_rtplan_rows(tree: &[AttrNode]) -> Vec<BeamRow> {
     let mut beams: Vec<BeamRow> = Vec::new();
-    for item_node in seq_item_refs(tree, 0x300a, 0x00b0) {
+    // An RT Ion Plan has IonBeamSequence (300A,03A2) and IonControlPointSequence
+    // (300A,03A8) in place of the photon sequences, with the same attributes.
+    let mut beam_nodes = seq_item_refs(tree, 0x300a, 0x00b0);
+    if beam_nodes.is_empty() {
+        beam_nodes = seq_item_refs(tree, 0x300a, 0x03a2);
+    }
+    for item_node in beam_nodes {
         let attrs = &item_node.children;
         let mut b = BeamRow::default();
         b.beam_number = prim_val(attrs, 0x300a, 0x00c0).unwrap_or_default();
@@ -549,7 +559,10 @@ fn build_rtplan_rows(tree: &[AttrNode]) -> Vec<BeamRow> {
         b.treatment_delivery_type = prim_val(attrs, 0x300a, 0x00ce).unwrap_or_default();
         b.machine_name = prim_val(attrs, 0x300a, 0x00b2).unwrap_or_default();
         b.beam_type = prim_val(attrs, 0x300a, 0x00c4).unwrap_or_default();
-        let cp_nodes = seq_item_refs(attrs, 0x300a, 0x0111);
+        let mut cp_nodes = seq_item_refs(attrs, 0x300a, 0x0111);
+        if cp_nodes.is_empty() {
+            cp_nodes = seq_item_refs(attrs, 0x300a, 0x03a8);
+        }
         if let Some(first_cp) = cp_nodes.first() {
             let cp = &first_cp.children;
             b.gantry_start = prim_val(cp, 0x300a, 0x011e).unwrap_or_default();

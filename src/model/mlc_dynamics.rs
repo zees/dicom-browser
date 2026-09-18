@@ -106,7 +106,7 @@ impl BeamDynamics {
     /// `None` unless the meterset is in MU — a fraction of the beam converts to
     /// no time at all — and both it and the rate are positive.
     pub fn seconds_at(&self, i: usize, mu_per_min: f32) -> Option<f32> {
-        if self.unit != MetersetUnit::Mu || !mu_per_min.is_finite() || mu_per_min <= 0.0 {
+        if self.unit != MetersetUnit::MU || !mu_per_min.is_finite() || mu_per_min <= 0.0 {
             return None;
         }
         let mu = self.segments.get(i)?.meterset;
@@ -125,7 +125,7 @@ impl BeamDynamics {
     /// Σ of [`Self::seconds_at`] — the beam's minimum on-time. `None` on the
     /// same terms.
     pub fn min_beam_seconds(&self, mu_per_min: f32) -> Option<f32> {
-        if self.unit != MetersetUnit::Mu || !mu_per_min.is_finite() || mu_per_min <= 0.0 {
+        if self.unit != MetersetUnit::MU || !mu_per_min.is_finite() || mu_per_min <= 0.0 {
             return None;
         }
         Some(self.total_meterset / (mu_per_min / 60.0))
@@ -437,7 +437,7 @@ mod tests {
         );
         let ms = b.segment_meterset();
         let d = beam_dynamics(&b, &ms).expect("segments");
-        assert_eq!(d.unit, MetersetUnit::Mu);
+        assert_eq!(d.unit, MetersetUnit::MU);
         assert_eq!(d.source, MetersetSource::MetersetWeight);
         for (seg, want) in d.segments.iter().zip(&ms.per_segment) {
             assert!((seg.meterset - want).abs() < 1e-4);
@@ -486,6 +486,19 @@ mod tests {
         assert_eq!(d.min_beam_seconds(600.0), None);
         // The rate is meaningless without MU, and a zero rate never divides.
         assert_eq!(d.seconds_at(0, 0.0), None);
+    }
+
+    #[test]
+    fn a_particle_meterset_does_not_convert_at_an_mu_dose_rate() {
+        let mut b = arc_with(4.0, &[&[0.0, 10.0], &[8.0, 10.0]], &[0.0, 1.0], Some(1e10));
+        b.primary_dosimeter_unit = Some(crate::model::DosimeterUnit::Particles);
+        let d = dynamics(&b);
+        assert_eq!(
+            d.unit,
+            MetersetUnit::Absolute(crate::model::DosimeterUnit::Particles)
+        );
+        assert_eq!(d.seconds_at(0, 600.0), None);
+        assert_eq!(d.min_beam_seconds(600.0), None);
     }
 
     #[test]

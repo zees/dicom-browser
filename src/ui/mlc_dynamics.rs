@@ -210,11 +210,15 @@ fn body(
 // ── Controls ─────────────────────────────────────────────────────────────────
 
 fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
-    let has_mu = d.unit == MetersetUnit::Mu;
+    let has_mu = d.unit == MetersetUnit::MU;
+    let per_deg_label = match d.unit {
+        MetersetUnit::Absolute(_) => format!("{}/°", d.unit.label()),
+        MetersetUnit::FractionOfBeam => "MU/°".to_owned(),
+    };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Panels").small().color(TEXT_SECONDARY));
         ui.checkbox(&mut s.show_meterset, RichText::new("Meterset").small());
-        ui.checkbox(&mut s.show_mu_per_deg, RichText::new("MU/°").small());
+        ui.checkbox(&mut s.show_mu_per_deg, RichText::new(per_deg_label).small());
         ui.checkbox(&mut s.show_leaf_speed, RichText::new("Leaf speed").small());
         ui.checkbox(&mut s.show_gantry, RichText::new("Gantry").small());
 
@@ -245,11 +249,17 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
                 "Derived from the assumed dose rate: the fastest the gantry would \
                  have to turn if the segment ran at that rate.",
             );
-        } else {
+        } else if d.unit == MetersetUnit::FractionOfBeam {
             per_s.on_hover_text(
                 "The plan carries no BeamMeterset, so its meterset is a fraction of \
                  the beam and converts to no time at all.",
             );
+        } else {
+            per_s.on_hover_text(format!(
+                "This beam's meterset is in {}, not MU, so an assumed MU/min dose \
+                 rate does not convert it to time.",
+                d.unit.label()
+            ));
         }
 
         ui.add_space(8.0);
@@ -290,11 +300,14 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
 /// The one-line beam summary under the controls.
 fn summary(s: &DynamicsSettings, d: &BeamDynamics) -> String {
     let (dec, unit) = meterset_unit(d);
-    let mut parts = vec![format!("{:.dec$} {unit}", d.total_meterset)];
+    let mut parts = vec![format!("{} {unit}", d.unit.format(d.total_meterset, dec))];
     if d.rotates {
         let span: f32 = d.segments.iter().map(|g| g.sweep_deg.abs()).sum();
         parts.push(format!("{span:.0}° travelled"));
-        parts.push(format!("peak {:.dec$} {unit}/°", d.max_mu_per_deg));
+        parts.push(format!(
+            "peak {} {unit}/°",
+            d.unit.format(d.max_mu_per_deg, dec)
+        ));
     }
     if let Some((l, v)) = d
         .max_speed_per_layer
@@ -317,13 +330,9 @@ fn summary(s: &DynamicsSettings, d: &BeamDynamics) -> String {
     parts.join("  ·  ")
 }
 
-/// Decimals and label for the meterset unit. MU are read in tenths; a fraction
-/// of the beam needs three decimals to separate neighbouring control points.
+/// Decimals and label for the meterset unit — see [`MetersetUnit::decimals`].
 fn meterset_unit(d: &BeamDynamics) -> (usize, &'static str) {
-    match d.unit {
-        MetersetUnit::Mu => (1, "MU"),
-        MetersetUnit::FractionOfBeam => (3, "× beam"),
-    }
+    (d.unit.decimals(), d.unit.label())
 }
 
 /// Anything that makes a number mean something other than what its axis says.
@@ -374,7 +383,7 @@ fn notes(s: &DynamicsSettings, d: &BeamDynamics) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::Mu {
+    if s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::MU {
         v.push(format!(
             "every per-second figure assumes {:.0} MU/min throughout: it is the \
              fastest the axis would have to move, not a delivery time the plan states",
@@ -491,7 +500,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
     }
 
     if s.show_gantry {
-        let per_second = s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::Mu;
+        let per_second = s.gantry_unit == GantryUnit::PerSecond && d.unit == MetersetUnit::MU;
         let vals: Vec<Option<f32>> = if per_second {
             (0..d.segments.len())
                 .map(|i| d.gantry_deg_per_s(i, s.dose_rate))
@@ -819,7 +828,13 @@ fn draw_panel(
         painter.text(
             Pos2::new(plot.left() - 4.0, yy),
             Align2::RIGHT_CENTER,
-            format!("{v:.dec$}"),
+            // A particle-count meterset (NP) runs to 1e11, far wider than the
+            // axis margin.
+            if top >= 1e5 {
+                format!("{v:.1e}")
+            } else {
+                format!("{v:.dec$}")
+            },
             small.clone(),
             TEXT_SECONDARY,
         );
@@ -994,9 +1009,9 @@ fn tooltip(
         g.deg_to.rem_euclid(360.0),
         g.sweep_deg,
     )];
-    let mut second = format!("+{:.dec$} {unit}", g.meterset);
+    let mut second = format!("+{} {unit}", d.unit.format(g.meterset, dec));
     if let Some(m) = g.mu_per_deg {
-        second.push_str(&format!("   {m:.dec$} {unit}/°"));
+        second.push_str(&format!("   {} {unit}/°", d.unit.format(m, dec)));
     }
     lines.push(second);
 

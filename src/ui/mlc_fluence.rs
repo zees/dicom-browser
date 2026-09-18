@@ -138,10 +138,12 @@ impl FluenceCache {
     }
 
     pub fn unit_label(&self) -> &'static str {
-        match self.displayed().unit {
-            MetersetUnit::Mu => "MU",
-            MetersetUnit::FractionOfBeam => "× beam",
-        }
+        self.displayed().unit.label()
+    }
+
+    /// A fluence value in the displayed unit, to three decimals.
+    pub fn format_value(&self, v: f32) -> String {
+        self.displayed().unit.format(v, 3)
     }
 }
 
@@ -393,7 +395,7 @@ pub fn paint_color_bar(painter: &egui::Painter, rect: Rect, cache: &FluenceCache
     painter.text(
         Pos2::new(origin.x + W, origin.y + H + 1.0),
         egui::Align2::RIGHT_TOP,
-        format!("{:.3} {}", norm, cache.unit_label()),
+        format!("{} {}", cache.format_value(norm), cache.unit_label()),
         font,
         fg,
     );
@@ -449,8 +451,8 @@ pub fn row(ui: &mut Ui, s: &mut FluenceSettings, cache: Option<&FluenceCache>) {
             ui,
             "Peak",
             &format!(
-                "{:.3} {} · {:.0} mm²",
-                st.max,
+                "{} {} · {:.0} mm²",
+                c.format_value(st.max),
                 c.unit_label(),
                 st.equivalent_area_mm2
             ),
@@ -671,8 +673,8 @@ fn colormap_name(c: Colormap) -> &'static str {
 pub fn hover_readout(cache: &FluenceCache, u: f32, v: f32) -> Option<String> {
     let value = cache.displayed().sample_mm(u, v)?;
     Some(format!(
-        "{:.3} {}  ({:.1}, {:.1}) mm",
-        value,
+        "{} {}  ({:.1}, {:.1}) mm",
+        cache.format_value(value),
         cache.unit_label(),
         u,
         v

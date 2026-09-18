@@ -32,8 +32,10 @@ const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115); // ReferencedSeriesSequence
 const TAG_REF_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A); // ReferencedInstanceSequence
 const TAG_STUDY_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000D); // StudyInstanceUID (within sequence items)
 const TAG_SERIES_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000E); // SeriesInstanceUID (within sequence items)
-// RTPLAN → RTIMAGE references (nested inside BeamSequence)
+// RTPLAN → RTIMAGE references (nested inside BeamSequence, or IonBeamSequence
+// in an RT Ion Plan)
 const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0); // BeamSequence
+const TAG_ION_BEAM_SEQ: Tag = Tag(0x300A, 0x03A2); // IonBeamSequence
 /// Reachable from `parser::mod` (`parse_dicom_file` passes these to
 /// `extract_rtplan_image_refs`).
 pub(super) const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
@@ -310,7 +312,8 @@ pub(super) fn extract_plan_overview_refs(obj: &dicom_object::DefaultDicomObject)
     result
 }
 
-/// Extract RTIMAGE references from an RTPLAN via BeamSequence (300A,00B0).
+/// Extract RTIMAGE references from an RTPLAN via BeamSequence (300A,00B0), or
+/// an RT Ion Plan via IonBeamSequence (300A,03A2).
 /// Study/series UIDs are not available in these sequences and are left empty.
 pub(super) fn extract_rtplan_image_refs(
     obj: &dicom_object::DefaultDicomObject,
@@ -320,7 +323,10 @@ pub(super) fn extract_rtplan_image_refs(
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    let Ok(beam_elem) = obj.element(TAG_BEAM_SEQ) else {
+    let Ok(beam_elem) = obj
+        .element(TAG_BEAM_SEQ)
+        .or_else(|_| obj.element(TAG_ION_BEAM_SEQ))
+    else {
         return result;
     };
     let DicomValue::Sequence(beam_seq) = beam_elem.value() else {

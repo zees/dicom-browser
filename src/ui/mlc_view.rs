@@ -470,26 +470,23 @@ fn meterset_readout(ms: Option<&SegmentMeterset>, cp_idx: usize) -> (String, Str
                 .to_owned(),
         );
     };
-    // MU are read in tenths; a fraction of the beam needs three decimals to
-    // separate neighbouring control points of a long arc.
-    let (dec, unit) = match ms.unit {
-        MetersetUnit::Mu => (1_usize, "MU"),
-        MetersetUnit::FractionOfBeam => (3, "× beam"),
-    };
+    let (dec, unit) = (ms.unit.decimals(), ms.unit.label());
+    let fmt = |v: f32| ms.unit.format(v, dec);
     let total = ms.total();
     let delivered: f32 = ms.per_segment[..cp_idx.min(ms.per_segment.len())]
         .iter()
         .sum();
-    let mut txt = format!("{delivered:.dec$} / {total:.dec$} {unit}");
+    let mut txt = format!("{} / {} {unit}", fmt(delivered), fmt(total));
     // The increment is the segment *arriving* at this control point, so the
     // first one has none.
     if let Some(&inc) = cp_idx.checked_sub(1).and_then(|i| ms.per_segment.get(i)) {
-        txt.push_str(&format!(" (+{inc:.dec$})"));
+        txt.push_str(&format!(" (+{})", fmt(inc)));
     }
 
     let mut hover = format!(
         "Meterset delivered by the selected control point, out of the beam's \
-         {total:.dec$} {unit}; in brackets the segment arriving at it."
+         {} {unit}; in brackets the segment arriving at it.",
+        fmt(total)
     );
     match ms.source {
         MetersetSource::MetersetWeight => {}
@@ -503,7 +500,10 @@ fn meterset_readout(ms: Option<&SegmentMeterset>, cp_idx: usize) -> (String, Str
         ),
     }
     if ms.unit == MetersetUnit::FractionOfBeam {
-        hover.push_str("\nNo BeamMeterset in the plan: these are fractions of the beam, not MU.");
+        hover.push_str(
+            "\nNo BeamMeterset in a known PrimaryDosimeterUnit: these are fractions of \
+             the beam, not MU.",
+        );
     }
     (txt, hover)
 }

@@ -48,7 +48,8 @@ pub use maintenance::RtCacheStats;
 /// [`RtBundleCache::prune`].
 ///
 /// 2: RTSTRUCT rows carry their referenced images (`ref_images`).
-pub const RT_SCAN_GEN: i64 = 2;
+/// 3: RT Ion Plans count their Ion Beam Sequence in `num_beams`.
+pub const RT_SCAN_GEN: i64 = 3;
 
 /// Generation of the preview renderer. Bump whenever
 /// `app::rt_bundle_worker::preview` changes what it draws — stored previews of

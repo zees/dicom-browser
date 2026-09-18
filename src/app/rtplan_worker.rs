@@ -10,9 +10,9 @@ use log::debug;
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, MlcEncoding, PatientPosition,
-    PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,
-    RtMlcLayer, RtPlan, RtPlanBeam,
+    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, DosimeterUnit, MlcEncoding,
+    PatientPosition, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint,
+    RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam,
 };
 
 use super::types::TaskResult;
@@ -58,6 +58,24 @@ const TAG_ISOCENTER_POSITION: Tag = Tag(0x300A, 0x012C);
 const TAG_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x0134);
 const TAG_FINAL_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x010E);
 const TAG_BEAM_METERSET: Tag = Tag(0x300A, 0x0086);
+const TAG_PRIMARY_DOSIMETER_UNIT: Tag = Tag(0x300A, 0x00B3);
+
+// ── RT Ion Plan (C.8.8.25) ───────────────────────────────────────────────────
+// An RT Ion Plan renames the beam-level sequences but fills them with the same
+// attributes, so every reader below asks for the photon tag and then this one.
+const TAG_ION_BEAM_SEQ: Tag = Tag(0x300A, 0x03A2);
+const TAG_ION_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x03A4);
+const TAG_ION_CONTROL_POINT_SEQ: Tag = Tag(0x300A, 0x03A8);
+/// VirtualSourceAxisDistances — FL, VM 2 (X, Y). Ion beams carry this instead
+/// of SourceAxisDistance: the scanning magnets give each axis its own source.
+const TAG_VIRTUAL_SOURCE_AXIS_DISTANCES: Tag = Tag(0x300A, 0x030A);
+
+const BEAM_SEQS: [Tag; 2] = [TAG_BEAM_SEQ, TAG_ION_BEAM_SEQ];
+const CONTROL_POINT_SEQS: [Tag; 2] = [TAG_CONTROL_POINT_SEQ, TAG_ION_CONTROL_POINT_SEQ];
+const BEAM_LIMITING_DEVICE_SEQS: [Tag; 2] = [
+    TAG_BEAM_LIMITING_DEVICE_SEQ,
+    TAG_ION_BEAM_LIMITING_DEVICE_SEQ,
+];
 
 // ── Enhanced RT Beam Limiting Device module (plan 28) ────────────────────────
 /// EnhancedRTBeamLimitingDeviceSequence — beam-level geometry.
@@ -299,49 +317,39 @@ fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferen
         return None;
     }
 
-    // 2. Beam Sequence → beam name + per-dose-reference final CDRC (mechanism b).
+    // 2. (Ion) Beam Sequence → beam name + per-dose-reference final CDRC
+    //    (mechanism b).
     let mut beam_names: HashMap<i32, String> = HashMap::new();
     let mut beam_coeffs: HashMap<i32, HashMap<i32, f32>> = HashMap::new();
 
-    if let Ok(elem) = obj.element(TAG_BEAM_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value()
-    {
-        for beam in seq.items() {
-            let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else {
+    for beam in first_sequence(obj, &BEAM_SEQS).unwrap_or_default() {
+        let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else {
+            continue;
+        };
+        beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
+
+        let mut coeffs: HashMap<i32, f32> = HashMap::new();
+        for cp in first_sequence(beam, &CONTROL_POINT_SEQS).unwrap_or_default() {
+            let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else {
                 continue;
             };
-            beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
-
-            let mut coeffs: HashMap<i32, f32> = HashMap::new();
-            if let Ok(cp_elem) = beam.element(TAG_CONTROL_POINT_SEQ)
-                && let DicomValue::Sequence(cp_seq) = cp_elem.value()
-            {
-                for cp in cp_seq.items() {
-                    let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else {
-                        continue;
-                    };
-                    let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else {
-                        continue;
-                    };
-                    for rdr in rdr_seq.items() {
-                        let Some(dr_num) = item_i32(rdr, TAG_REFERENCED_DOSE_REFERENCE_NUMBER)
-                        else {
-                            continue;
-                        };
-                        if let Some(coeff) =
-                            item_f32(rdr, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT)
-                        {
-                            // Keep the largest (i.e. final) coefficient per reference.
-                            let slot = coeffs.entry(dr_num).or_insert(coeff);
-                            if coeff > *slot {
-                                *slot = coeff;
-                            }
-                        }
+            let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else {
+                continue;
+            };
+            for rdr in rdr_seq.items() {
+                let Some(dr_num) = item_i32(rdr, TAG_REFERENCED_DOSE_REFERENCE_NUMBER) else {
+                    continue;
+                };
+                if let Some(coeff) = item_f32(rdr, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT) {
+                    // Keep the largest (i.e. final) coefficient per reference.
+                    let slot = coeffs.entry(dr_num).or_insert(coeff);
+                    if coeff > *slot {
+                        *slot = coeff;
                     }
                 }
             }
-            beam_coeffs.insert(beam_number, coeffs);
         }
+        beam_coeffs.insert(beam_number, coeffs);
     }
 
     // 3 + 4. Fraction Group Sequence → resolve coeff(b, d) and push contributions.
@@ -499,12 +507,8 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
         "RT Plan".to_owned()
     };
 
-    let beam_elem = obj.element(TAG_BEAM_SEQ).ok()?;
-    let DicomValue::Sequence(beam_seq) = beam_elem.value() else {
-        return None;
-    };
-
-    let mut beams: Vec<RtPlanBeam> = beam_seq.items().iter().filter_map(parse_beam).collect();
+    let beam_items = first_sequence(obj, &BEAM_SEQS)?;
+    let mut beams: Vec<RtPlanBeam> = beam_items.iter().filter_map(parse_beam).collect();
     attach_fraction_group_data(obj, &mut beams);
     attach_patient_positions(obj, &mut beams);
 
@@ -694,10 +698,11 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
 
     Some(RtPlanBeam {
         number: item_i32(obj, TAG_BEAM_NUMBER).unwrap_or_default(),
+        source_axis_distance_mm: source_axis_distance(obj, &beam_name),
+        primary_dosimeter_unit: primary_dosimeter_unit(obj, &beam_name),
         name: beam_name,
         description: item_str(obj, TAG_BEAM_DESCRIPTION),
         treatment_machine_name: item_str(obj, TAG_TREATMENT_MACHINE_NAME),
-        source_axis_distance_mm: item_f32(obj, TAG_SOURCE_AXIS_DISTANCE),
         treatment_delivery_type: item_str(obj, TAG_TREATMENT_DELIVERY_TYPE),
         mlc: mlc_definition,
         control_points,
@@ -731,14 +736,7 @@ fn parse_control_points(
     let mut control_points = Vec::new();
     let mut dropped_devices = 0usize;
 
-    let Ok(elem) = obj.element(TAG_CONTROL_POINT_SEQ) else {
-        return control_points;
-    };
-    let DicomValue::Sequence(seq) = elem.value() else {
-        return control_points;
-    };
-
-    for item in seq.items() {
+    for item in first_sequence(obj, &CONTROL_POINT_SEQS).unwrap_or_default() {
         if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
             state.gantry_angle_deg = value;
         }
@@ -879,14 +877,11 @@ fn parse_classic_mlc(
     obj: &InMemDicomObject,
     beam_name: &str,
 ) -> Option<(RtMlcDefinition, HashMap<String, usize>)> {
-    let elem = obj.element(TAG_BEAM_LIMITING_DEVICE_SEQ).ok()?;
-    let DicomValue::Sequence(seq) = elem.value() else {
-        return None;
-    };
+    let items = first_sequence(obj, &BEAM_LIMITING_DEVICE_SEQS)?;
 
     // (axis, suffix, device type, boundaries)
     let mut found: Vec<(char, Option<u32>, String, Vec<f32>)> = Vec::new();
-    for item in seq.items() {
+    for item in items {
         let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
         let Some((axis, suffix)) = split_mlc_type(&device_type) else {
             continue;
@@ -1135,6 +1130,58 @@ fn device_type_code(item: &InMemDicomObject) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+/// Items of the first of `tags` that is present as a sequence — how the photon
+/// and ion spellings of a beam-level sequence are read alike (see
+/// [`BEAM_SEQS`]). `None` when none of them is present.
+fn first_sequence<'a>(obj: &'a InMemDicomObject, tags: &[Tag]) -> Option<&'a [InMemDicomObject]> {
+    tags.iter()
+        .find_map(|&tag| match obj.element_opt(tag).ok().flatten()?.value() {
+            DicomValue::Sequence(seq) => Some(seq.items()),
+            _ => None,
+        })
+}
+
+/// SourceAxisDistance (300A,00B4) of a photon beam, or the mean of an ion
+/// beam's VirtualSourceAxisDistances (300A,030A).
+///
+/// The viewer projects every beam from a single point source; an ion beam's
+/// two virtual sources (one per scanning magnet) are typically within a few
+/// percent of each other, so their mean is the honest single-point reading.
+fn source_axis_distance(obj: &InMemDicomObject, beam_name: &str) -> Option<f32> {
+    if let Some(sad) = item_f32(obj, TAG_SOURCE_AXIS_DISTANCE) {
+        return Some(sad);
+    }
+    let virtual_sads = item_float_values(obj, TAG_VIRTUAL_SOURCE_AXIS_DISTANCES);
+    if virtual_sads.is_empty() {
+        return None;
+    }
+    let mean = virtual_sads.iter().sum::<f32>() / virtual_sads.len() as f32;
+    debug!(
+        "[rtplan] beam '{beam_name}': VirtualSourceAxisDistances {virtual_sads:?} mm; \
+         projecting from their mean, {mean} mm"
+    );
+    Some(mean)
+}
+
+/// PrimaryDosimeterUnit (300A,00B3). Optional in an RT Plan, where MU is what
+/// every consumer assumed before it was read; required in an RT Ion Plan, where
+/// it may be `NP`. An unknown value is `None`, so the meterset stays relative
+/// instead of being labelled with a unit it is not in.
+fn primary_dosimeter_unit(obj: &InMemDicomObject, beam_name: &str) -> Option<DosimeterUnit> {
+    let raw = item_str(obj, TAG_PRIMARY_DOSIMETER_UNIT);
+    if raw.is_empty() {
+        return Some(DosimeterUnit::Mu);
+    }
+    let unit = DosimeterUnit::parse(&raw);
+    if unit.is_none() {
+        log::warn!(
+            "[rtplan] beam '{beam_name}': PrimaryDosimeterUnit (300A,00B3) is '{raw}', \
+             not MU, NP or MINUTE; its meterset is shown as a fraction of the beam"
+        );
+    }
+    unit
+}
+
 fn first_sequence_item(obj: &InMemDicomObject, tag: Tag) -> Option<InMemDicomObject> {
     let elem = obj.element_opt(tag).ok().flatten()?;
     let DicomValue::Sequence(seq) = elem.value() else {
@@ -1251,7 +1298,8 @@ fn attach_fraction_group_data(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]
         return;
     };
 
-    /// BeamMeterset (MU), BeamDose (Gy per fraction), NumberOfFractionsPlanned.
+    /// BeamMeterset (in the beam's PrimaryDosimeterUnit), BeamDose (Gy per
+    /// fraction), NumberOfFractionsPlanned.
     struct FractionUse {
         meterset: Option<f32>,
         dose_gy: Option<f32>,
@@ -1337,16 +1385,12 @@ fn attach_patient_positions(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) 
     // cross-reference. Paired by BeamNumber, not by position: `parse_beam`
     // drops beams with no control points, so the indices do not line up.
     let mut referenced: HashMap<i32, i32> = HashMap::new();
-    if let Ok(elem) = obj.element(TAG_BEAM_SEQ)
-        && let DicomValue::Sequence(seq) = elem.value()
-    {
-        for item in seq.items() {
-            if let (Some(beam_number), Some(setup_number)) = (
-                item_i32(item, TAG_BEAM_NUMBER),
-                item_i32(item, TAG_REFERENCED_PATIENT_SETUP_NUMBER),
-            ) {
-                referenced.insert(beam_number, setup_number);
-            }
+    for item in first_sequence(obj, &BEAM_SEQS).unwrap_or_default() {
+        if let (Some(beam_number), Some(setup_number)) = (
+            item_i32(item, TAG_BEAM_NUMBER),
+            item_i32(item, TAG_REFERENCED_PATIENT_SETUP_NUMBER),
+        ) {
+            referenced.insert(beam_number, setup_number);
         }
     }
 
@@ -1828,6 +1872,117 @@ mod tests {
         );
         // An absent attribute is empty, not an error.
         assert!(item_float_values(&obj, TAG_LEAF_JAW_POSITIONS).is_empty());
+    }
+
+    // ── RT Ion Plan ──────────────────────────────────────────────────────────
+
+    /// A one-beam RT Ion Plan: Ion Beam / Ion Control Point / Ion Beam Limiting
+    /// Device sequences where a photon plan has the classic ones, a pair of
+    /// virtual source distances instead of one SAD, and a dose reference the
+    /// control points accumulate towards.
+    fn ion_plan() -> DefaultDicomObject {
+        let ion_cp = |index: i32, weight: &str, coeff: &str| {
+            InMemDicomObject::from_element_iter(vec![
+                DataElement::new(TAG_CONTROL_POINT_INDEX, VR::IS, index.to_string()),
+                ds(TAG_CUMULATIVE_METERSET_WEIGHT, &[weight]),
+                ds(TAG_GANTRY_ANGLE, &["90"]),
+                seq(
+                    TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ,
+                    vec![bld_pos("MLCX", &BANK1)],
+                ),
+                seq(
+                    TAG_REFERENCED_DOSE_REFERENCE_SEQ,
+                    vec![InMemDicomObject::from_element_iter(vec![
+                        DataElement::new(TAG_REFERENCED_DOSE_REFERENCE_NUMBER, VR::IS, "1"),
+                        ds(TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT, &[coeff]),
+                    ])],
+                ),
+            ])
+        };
+        let beam = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_BEAM_NAME, VR::LO, "G90"),
+            DataElement::new(TAG_REFERENCED_PATIENT_SETUP_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_PRIMARY_DOSIMETER_UNIT, VR::CS, "NP"),
+            fd(TAG_VIRTUAL_SOURCE_AXIS_DISTANCES, &[2000.0, 2400.0]),
+            seq(
+                TAG_ION_BEAM_LIMITING_DEVICE_SEQ,
+                vec![bld_mlc("MLCX", &["-10", "0", "10"])],
+            ),
+            seq(
+                TAG_ION_CONTROL_POINT_SEQ,
+                vec![ion_cp(0, "0", "0"), ion_cp(1, "1", "0.4")],
+            ),
+        ]);
+        let fg = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_FRACTION_GROUP_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "10"),
+            seq(
+                TAG_REFERENCED_BEAM_SEQ,
+                vec![InMemDicomObject::from_element_iter(vec![
+                    DataElement::new(TAG_REFERENCED_BEAM_NUMBER, VR::IS, "1"),
+                    ds(TAG_BEAM_DOSE, &["2"]),
+                    ds(TAG_BEAM_METERSET, &["150"]),
+                ])],
+            ),
+        ]);
+        let setup = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_PATIENT_SETUP_NUMBER, VR::IS, "1"),
+            DataElement::new(TAG_PATIENT_POSITION, VR::CS, "FFS"),
+        ]);
+        with_plan_meta(InMemDicomObject::from_element_iter(vec![
+            DataElement::new(TAG_RT_PLAN_LABEL, VR::SH, "Proton"),
+            seq(
+                TAG_DOSE_REFERENCE_SEQ,
+                vec![dose_ref("1", "COORDINATES", "Ref", Some(&["0", "0", "0"]))],
+            ),
+            seq(TAG_FRACTION_GROUP_SEQ, vec![fg]),
+            seq(TAG_PATIENT_SETUP_SEQ, vec![setup]),
+            seq(TAG_ION_BEAM_SEQ, vec![beam]),
+        ]))
+    }
+
+    #[test]
+    fn an_ion_plan_reads_its_beams_from_the_ion_sequences() {
+        let plan = parse_rtplan(&ion_plan()).expect("ion plan");
+        assert_eq!(plan.beams.len(), 1);
+        let beam = &plan.beams[0];
+        assert_eq!(beam.name, "G90");
+        assert_eq!(beam.control_points.len(), 2);
+        assert_eq!(beam.control_points[1].gantry_angle_deg, 90.0);
+        assert_eq!(
+            beam.control_points[1].mlc_positions(0),
+            Some(&[-30.0, -20.0, 30.0, 20.0][..])
+        );
+        let mlc = beam
+            .mlc
+            .as_ref()
+            .expect("mlc from IonBeamLimitingDeviceSequence");
+        assert_eq!(mlc.layers[0].leaf_boundaries_mm, vec![-10.0, 0.0, 10.0]);
+        // The two virtual sources collapse onto their mean.
+        assert_eq!(beam.source_axis_distance_mm, Some(2200.0));
+        // Fraction scheme and patient setup are shared with the photon IOD.
+        assert_eq!(beam.beam_meterset, Some(150.0));
+        assert_eq!(beam.primary_dosimeter_unit, Some(DosimeterUnit::Particles));
+        assert_eq!(
+            beam.segment_meterset().unit,
+            crate::model::MetersetUnit::Absolute(DosimeterUnit::Particles)
+        );
+        assert_eq!(beam.fractions, Some(10));
+        assert_eq!(beam.patient_position, PatientPosition::parse("FFS"));
+    }
+
+    /// 10 fractions × 2 Gy × the final coefficient 0.4, found on the ion
+    /// control points, attributed to the named beam.
+    #[test]
+    fn an_ion_plan_attributes_dose_through_its_ion_control_points() {
+        let overview = parse_dose_reference_overview(&ion_plan()).expect("overview");
+        let contributions = &overview.references[0].contributions;
+        assert_eq!(contributions.len(), 1);
+        assert_eq!(contributions[0].beam_name, "G90");
+        assert!((contributions[0].coefficient - 0.4).abs() < 1e-6);
+        let dose = overview.references[0].calculated_dose.expect("dose");
+        assert!((dose - 8.0).abs() < 1e-4, "expected 8 Gy, got {dose}");
     }
 
     /// Parses a real dual-layer plan, in either encoding.
