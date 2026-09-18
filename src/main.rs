@@ -112,6 +112,26 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// egui-wgpu's device setup, except that `max_buffer_size` is raised from the
+/// 256 MiB WebGPU default to whatever the adapter supports: a 3D iso-surface
+/// of a full-resolution series can need a bigger vertex buffer than that.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
+
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    let base_descriptor = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+        let mut descriptor = base_descriptor(adapter);
+        let limits = &mut descriptor.required_limits;
+        limits.max_buffer_size = limits.max_buffer_size.max(adapter.limits().max_buffer_size);
+        descriptor
+    });
+    WgpuConfiguration {
+        wgpu_setup: setup.into(),
+        ..Default::default()
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -182,6 +202,7 @@ fn main() -> eframe::Result<()> {
         // The 3D info pane uses wgpu directly via egui_wgpu paint callbacks
         // (depth-tested mesh rendering); the rest of the app is renderer-agnostic.
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
 

@@ -40,8 +40,22 @@ pub fn init(level: LogLevel) -> Option<std::path::PathBuf> {
         .set_time_format_rfc3339()
         .add_filter_allow_str("dicom_browser")
         .build();
+    // Errors from dependencies (wgpu, eframe, …) go to the same file. The
+    // allow-filter above would drop them, and some are the only trace a
+    // crash leaves: wgpu logs its validation error right before panicking.
+    let deps_file = file.try_clone();
     let mut loggers: Vec<Box<dyn SharedLogger>> =
         vec![WriteLogger::new(level.to_level_filter(), file_cfg, file)];
+    match deps_file {
+        Ok(deps_file) => {
+            let deps_cfg = ConfigBuilder::new()
+                .set_time_format_rfc3339()
+                .add_filter_ignore_str("dicom_browser")
+                .build();
+            loggers.push(WriteLogger::new(LevelFilter::Error, deps_cfg, deps_file));
+        }
+        Err(e) => eprintln!("[LOG] cannot share log file for dependency errors: {e}"),
+    }
 
     // In debug builds also echo Warn+ to stderr so issues are visible in the
     // terminal without having to tail the log file.
@@ -60,6 +74,7 @@ pub fn init(level: LogLevel) -> Option<std::path::PathBuf> {
     if CombinedLogger::init(loggers).is_err() {
         return None;
     }
+    install_panic_hook();
 
     log::info!(
         "DICOM Browser {} started — log: {}",
@@ -68,6 +83,31 @@ pub fn init(level: LogLevel) -> Option<std::path::PathBuf> {
     );
 
     Some(log_path)
+}
+
+/// Route panics into the log file. Release builds use the Windows GUI
+/// subsystem, so the default hook's stderr output goes nowhere and a crash
+/// would otherwise leave no trace. The previous hook still runs afterwards.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("<unnamed>");
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown location>".to_owned());
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        log::error!("[PANIC] thread '{thread}' panicked at {location}: {message}\n{backtrace}");
+        log::logger().flush();
+        previous(info);
+    }));
 }
 
 fn init_stderr_fallback(level: LogLevel) {
