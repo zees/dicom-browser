@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use log::debug;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use super::diagnostics::parse_cert_info;
@@ -22,7 +23,7 @@ const ENCRYPTED_KEY_HINT: &str = " — encrypted private keys are not supported;
 ///
 /// `key_path` may be omitted when the key sits in the certificate file
 /// (combined PEM). Only unencrypted keys are supported — PKCS#8, PKCS#1 and
-/// SEC1, i.e. whatever `rustls_pemfile` understands.
+/// SEC1, i.e. whatever `PrivateKeyDer::from_pem_slice` understands.
 pub fn load_client_identity(
     cert_path: &str,
     key_path: Option<&str>,
@@ -77,8 +78,7 @@ fn read_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
 /// Parse every PEM certificate in `data`, keeping file order — rustls expects
 /// the leaf first, followed by any intermediates.
 fn parse_cert_chain(data: &[u8], path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let mut cursor = std::io::Cursor::new(data);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cursor)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(data)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Parse client certificate {}: {e}", path.display()))?;
 
@@ -93,17 +93,16 @@ fn parse_cert_chain(data: &[u8], path: &Path) -> Result<Vec<CertificateDer<'stat
 }
 
 fn parse_private_key(data: &[u8], path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    let mut cursor = std::io::Cursor::new(data);
-    let key = rustls_pemfile::private_key(&mut cursor)
-        .map_err(|e| format!("Parse client key {}: {e}", path.display()))?;
-
-    key.ok_or_else(|| {
-        let hint = if is_encrypted_key(data) {
-            ENCRYPTED_KEY_HINT
-        } else {
-            binary_format_hint(data).unwrap_or("")
-        };
-        format!("No PEM private key found in {}{hint}", path.display())
+    PrivateKeyDer::from_pem_slice(data).map_err(|e| match e {
+        pem::Error::NoItemsFound => {
+            let hint = if is_encrypted_key(data) {
+                ENCRYPTED_KEY_HINT
+            } else {
+                binary_format_hint(data).unwrap_or("")
+            };
+            format!("No PEM private key found in {}{hint}", path.display())
+        }
+        e => format!("Parse client key {}: {e}", path.display()),
     })
 }
 
