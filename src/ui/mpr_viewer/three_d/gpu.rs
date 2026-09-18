@@ -179,7 +179,7 @@ pub(in crate::ui::mpr_viewer) fn ensure_renderer(render_state: &egui_wgpu::Rende
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
-            buffers: std::slice::from_ref(&vertex_layout),
+            buffers: &[Some(vertex_layout.clone())],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -215,7 +215,7 @@ pub(in crate::ui::mpr_viewer) fn ensure_renderer(render_state: &egui_wgpu::Rende
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
-            buffers: &[vertex_layout],
+            buffers: &[Some(vertex_layout)],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
