@@ -337,7 +337,8 @@ impl DicomBrowserApp {
 
         let dropped_paths: Vec<std::path::PathBuf> = dropped_files
             .into_iter()
-            .filter_map(|file| file.path)
+            .map(|file| file.path().to_path_buf())
+            .filter(|path| !path.as_os_str().is_empty())
             .collect();
         if dropped_paths.is_empty() {
             self.status =

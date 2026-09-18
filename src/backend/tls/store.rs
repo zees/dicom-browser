@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use sha2::{Digest, Sha256};
 
 use crate::config;
@@ -30,8 +31,7 @@ pub fn import_pem_file(path: &Path) -> Result<usize, String> {
 }
 
 pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
-    let mut cursor = std::io::Cursor::new(data);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cursor)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(data)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Parse PEM certificates: {e}"))?;
 
@@ -117,8 +117,7 @@ fn load_custom_certs() -> std::io::Result<Vec<CertificateDer<'static>>> {
     }
 
     let data = std::fs::read(path)?;
-    let mut cursor = std::io::Cursor::new(data);
-    let certs = rustls_pemfile::certs(&mut cursor)
+    let certs = CertificateDer::pem_slice_iter(&data)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(certs)
