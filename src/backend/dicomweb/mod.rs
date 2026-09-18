@@ -533,7 +533,11 @@ impl DicomwebBackend {
 
     /// Give up on the feed permanently and say why once.
     fn disable_feed(&self, reason: &str) {
-        if self.feed_state.swap(feed_state::DISABLED, Ordering::Relaxed) != feed_state::DISABLED {
+        if self
+            .feed_state
+            .swap(feed_state::DISABLED, Ordering::Relaxed)
+            != feed_state::DISABLED
+        {
             warn!("change feed: disabled for {} — {reason}", self.base_url);
         }
     }
@@ -1347,9 +1351,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.series.len(), 2);
-        assert_eq!(non_empty(r.series[0].series_instance_uid.clone()), Some("1.2.3".to_owned()));
+        assert_eq!(
+            non_empty(r.series[0].series_instance_uid.clone()),
+            Some("1.2.3".to_owned())
+        );
         assert_eq!(non_empty(r.series[1].series_instance_uid.clone()), None);
-        assert!(r.patients.is_empty(), "a series-level answer fills only `series`");
+        assert!(
+            r.patients.is_empty(),
+            "a series-level answer fills only `series`"
+        );
     }
 
     #[test]

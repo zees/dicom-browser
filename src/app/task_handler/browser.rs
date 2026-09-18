@@ -521,9 +521,7 @@ impl DicomBrowserApp {
             .iter()
             .enumerate()
             .filter_map(|(i, tab)| match &tab.content {
-                TabContent::PatientOverview { viewer, .. } => {
-                    Some((i, viewer.patient_id.clone()))
-                }
+                TabContent::PatientOverview { viewer, .. } => Some((i, viewer.patient_id.clone())),
                 _ => None,
             })
             .collect();
@@ -1413,7 +1411,8 @@ mod tests {
         // first would mean the series this whole feature exists for could never
         // be marked.
         let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
-        let marked = apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R_NEW"))], false);
+        let marked =
+            apply_change_report(&mut tab, &[scope("P1", Some("S1"), Some("R_NEW"))], false);
         assert_eq!(marked, 1);
         assert!(tab.changed_series.contains("R_NEW"));
         assert!(tab.changed_studies.contains("S1"));
@@ -1428,8 +1427,7 @@ mod tests {
         let series_uids: Vec<&str> = vec!["R1", "R_NEW"];
         tab.patients[0].studies[0].series = series_uids.iter().map(|u| series(u)).collect();
         assert!(
-            tab.patients[0]
-                .studies[0]
+            tab.patients[0].studies[0]
                 .series
                 .iter()
                 .any(|se| tab.changed_series.contains(&se.series_instance_uid)),
@@ -1489,7 +1487,10 @@ mod tests {
     fn a_change_inside_the_scope_refreshes_and_does_not_flag_stale() {
         let (inside, outside) = split(&["S1", "S2"], &["S2"]);
         assert_eq!(inside, vec!["S2"]);
-        assert!(!outside, "a study the tab holds is merged, not banner-flagged");
+        assert!(
+            !outside,
+            "a study the tab holds is merged, not banner-flagged"
+        );
     }
 
     #[test]

@@ -33,9 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use crate::backend::{DicomBackend, RetrieveRef};
 use crate::backend::recording_backend::RecordedInstance;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::workspace::{DiffSideRecipe, Workspace};
 
 use super::DicomBrowserApp;
@@ -158,12 +158,16 @@ impl DicomBrowserApp {
                     who
                 };
                 if who.is_empty() {
-                    chrono::Local::now().format("Workspace %Y-%m-%d").to_string()
+                    chrono::Local::now()
+                        .format("Workspace %Y-%m-%d")
+                        .to_string()
                 } else {
                     format!("{who} {}", chrono::Local::now().format("%Y-%m-%d"))
                 }
             }
-            None => chrono::Local::now().format("Workspace %Y-%m-%d").to_string(),
+            None => chrono::Local::now()
+                .format("Workspace %Y-%m-%d")
+                .to_string(),
         };
         self.workspace_export = Some(ExportDialog {
             scope,
@@ -291,7 +295,10 @@ impl DicomBrowserApp {
     ///
     /// Each entry keeps the backend it was fetched through, so the export
     /// re-retrieves it from the archive that actually has it.
-    fn export_manifest(&self, group: Option<&TabGroup>) -> Vec<(Arc<dyn DicomBackend>, RecordedInstance)> {
+    fn export_manifest(
+        &self,
+        group: Option<&TabGroup>,
+    ) -> Vec<(Arc<dyn DicomBackend>, RecordedInstance)> {
         let want = group.and_then(|g| g.patient());
         let mut seen: HashSet<String> = HashSet::new();
         let mut manifest = Vec::new();
@@ -306,10 +313,7 @@ impl DicomBrowserApp {
                 // `PatientTag::key` groups the Viewer's patient tabs by, so a
                 // scope can never disagree with the tab it was started from.
                 if let Some(want) = want
-                    && entry
-                        .patient
-                        .as_ref()
-                        .is_none_or(|p| p.key() != want.key())
+                    && entry.patient.as_ref().is_none_or(|p| p.key() != want.key())
                 {
                     continue;
                 }
@@ -606,7 +610,9 @@ mod tests {
         // A filesystem archive that happens to live under /tmp must survive.
         assert!(!is_scratch_retrieval(&temp.join("CT001.dcm")));
         assert!(!is_scratch_retrieval(
-            &temp.join("archive").join(format!("{}.dcm", uuid::Uuid::new_v4()))
+            &temp
+                .join("archive")
+                .join(format!("{}.dcm", uuid::Uuid::new_v4()))
         ));
     }
 

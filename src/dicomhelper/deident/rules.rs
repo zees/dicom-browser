@@ -412,7 +412,8 @@ mod tests {
         let e = error("(0008,1115)->(0008,1140):2=x");
         assert_eq!(e.line, 1);
         assert!(
-            e.message.contains("only appear on a step that is descended into"),
+            e.message
+                .contains("only appear on a step that is descended into"),
             "unhelpful message: {}",
             e.message
         );

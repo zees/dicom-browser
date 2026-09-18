@@ -258,7 +258,8 @@ impl DicomBackend for RecordingBackend {
         study_instance_uid: &str,
         on_series: &mut dyn FnMut(Series),
     ) -> Result<(), BackendError> {
-        self.inner.query_series_stream(study_instance_uid, on_series)
+        self.inner
+            .query_series_stream(study_instance_uid, on_series)
     }
 
     fn query_instances(
@@ -373,18 +374,19 @@ impl DicomBackend for RecordingBackend {
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        self.inner.get_instance_objects(items, stop_tag, &mut |out| {
-            if let Ok(obj) = &out.object {
-                self.record_object(
-                    &out.item.study_uid,
-                    &out.item.series_uid,
-                    &out.item.sop_uid,
-                    &out.item.sop_class_uid,
-                    obj,
-                );
-            }
-            on_instance(out);
-        })
+        self.inner
+            .get_instance_objects(items, stop_tag, &mut |out| {
+                if let Ok(obj) = &out.object {
+                    self.record_object(
+                        &out.item.study_uid,
+                        &out.item.series_uid,
+                        &out.item.sop_uid,
+                        &out.item.sop_class_uid,
+                        obj,
+                    );
+                }
+                on_instance(out);
+            })
     }
 
     fn retrieve_parallelism(&self) -> usize {

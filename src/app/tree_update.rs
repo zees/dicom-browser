@@ -117,7 +117,9 @@ pub struct TreeCursor<'a> {
 
 impl TreeCursor<'_> {
     fn patient_idx(&self, patient_id: &str) -> Option<usize> {
-        self.patients.iter().position(|p| p.patient_id == patient_id)
+        self.patients
+            .iter()
+            .position(|p| p.patient_id == patient_id)
     }
 
     fn study_idx(&self, pi: usize, study_uid: &str) -> Option<usize> {
@@ -623,8 +625,16 @@ mod tests {
             assert_eq!(self.state.studies_open.len(), self.patients.len());
             assert_eq!(self.state.series_open.len(), self.patients.len());
             for (pi, p) in self.patients.iter().enumerate() {
-                assert_eq!(self.state.studies_open[pi].len(), p.studies.len(), "studies_open[{pi}]");
-                assert_eq!(self.state.series_open[pi].len(), p.studies.len(), "series_open[{pi}]");
+                assert_eq!(
+                    self.state.studies_open[pi].len(),
+                    p.studies.len(),
+                    "studies_open[{pi}]"
+                );
+                assert_eq!(
+                    self.state.series_open[pi].len(),
+                    p.studies.len(),
+                    "series_open[{pi}]"
+                );
                 for (si, st) in p.studies.iter().enumerate() {
                     assert_eq!(
                         self.state.series_open[pi][si].len(),
@@ -651,7 +661,10 @@ mod tests {
 
     #[test]
     fn a_new_patient_is_inserted_where_the_query_would_have_sorted_it() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P3", "Gamma", &["S3"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3"]),
+        ]);
         let fresh = vec![patient("P2", "Beta", &["S2"])];
 
         let outcome = apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], fresh.clone());
@@ -666,16 +679,25 @@ mod tests {
             patient("P2", "Beta", &["S2"]),
             patient("P3", "Gamma", &["S3"]),
         ]);
-        assert_eq!(tree.ids(), expected.iter().map(|p| p.patient_id.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            tree.ids(),
+            expected
+                .iter()
+                .map(|p| p.patient_id.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn a_new_study_joins_an_existing_patient() {
         let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"])]);
         let mut fresh_patient = patient("P1", "Alpha", &["S1", "S2"]);
-        fresh_patient.studies.retain(|s| s.study_instance_uid == "S2");
+        fresh_patient
+            .studies
+            .retain(|s| s.study_instance_uid == "S2");
 
-        let outcome = apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![fresh_patient]);
+        let outcome =
+            apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![fresh_patient]);
 
         assert!(outcome.structural);
         assert_eq!(tree.patients.len(), 1);
@@ -685,7 +707,10 @@ mod tests {
 
     #[test]
     fn an_emptied_study_is_removed_and_takes_its_last_patient_with_it() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P2", "Beta", &["S2"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P2", "Beta", &["S2"]),
+        ]);
 
         // S1 is absent from `fresh` — it has no instances left.
         let outcome = apply_study_refresh(&mut tree.cursor(), &["S1".to_owned()], Vec::new());
@@ -724,10 +749,17 @@ mod tests {
 
     #[test]
     fn expansion_follows_its_patient_across_an_insert() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P3", "Gamma", &["S3"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3"]),
+        ]);
         tree.state.patients_open[1] = true; // Gamma is open
 
-        apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![patient("P2", "Beta", &["S2"])]);
+        apply_study_refresh(
+            &mut tree.cursor(),
+            &["S2".to_owned()],
+            vec![patient("P2", "Beta", &["S2"])],
+        );
 
         // Gamma moved from index 1 to 2 and must still be the open one.
         assert_eq!(tree.ids(), vec!["P1", "P2", "P3"]);
@@ -755,22 +787,36 @@ mod tests {
 
     #[test]
     fn selection_follows_its_patient_across_an_insert() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P3", "Gamma", &["S3"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P3", "Gamma", &["S3"]),
+        ]);
         tree.selection = TreeSelection {
             patient_idx: Some(1),
             study_idx: Some(0),
             ..TreeSelection::default()
         };
 
-        apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], vec![patient("P2", "Beta", &["S2"])]);
+        apply_study_refresh(
+            &mut tree.cursor(),
+            &["S2".to_owned()],
+            vec![patient("P2", "Beta", &["S2"])],
+        );
 
-        assert_eq!(tree.selection.patient_idx, Some(2), "selection must track Gamma");
+        assert_eq!(
+            tree.selection.patient_idx,
+            Some(2),
+            "selection must track Gamma"
+        );
         assert_eq!(tree.patients[2].patient_id, "P3");
     }
 
     #[test]
     fn selection_clears_when_its_patient_is_removed() {
-        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"]), patient("P2", "Beta", &["S2"])]);
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P2", "Beta", &["S2"]),
+        ]);
         tree.selection = TreeSelection {
             patient_idx: Some(1),
             study_idx: Some(0),
@@ -779,7 +825,11 @@ mod tests {
 
         apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], Vec::new());
 
-        assert_eq!(tree.selection, TreeSelection::default(), "must not select a different patient");
+        assert_eq!(
+            tree.selection,
+            TreeSelection::default(),
+            "must not select a different patient"
+        );
     }
 
     #[test]
@@ -796,7 +846,10 @@ mod tests {
         apply_study_refresh(&mut tree.cursor(), &["S1".to_owned()], Vec::new());
 
         let pi = tree.selection.patient_idx.expect("selection kept");
-        assert_eq!(tree.patients[pi].patient_id, "P2", "selection drifted to another patient");
+        assert_eq!(
+            tree.patients[pi].patient_id, "P2",
+            "selection drifted to another patient"
+        );
     }
 
     // ── Series ───────────────────────────────────────────────────────────
@@ -829,9 +882,17 @@ mod tests {
         assert!(applied);
         assert_eq!(tree.patients[0].studies[0].series.len(), 2);
         let kept = &tree.patients[0].studies[0].series[0];
-        assert_eq!(kept.load_state, LoadState::Loaded, "load state must survive");
+        assert_eq!(
+            kept.load_state,
+            LoadState::Loaded,
+            "load state must survive"
+        );
         assert_eq!(kept.instances.len(), 1, "fetched instances must survive");
-        assert_eq!(tree.state.series_open[0][0], vec![true, false], "expansion must survive");
+        assert_eq!(
+            tree.state.series_open[0][0],
+            vec![true, false],
+            "expansion must survive"
+        );
         tree.assert_shape();
     }
 

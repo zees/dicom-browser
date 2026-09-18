@@ -348,11 +348,8 @@ fn show_header(
         }
         if !reg_problems.is_empty() {
             ui.label(
-                RichText::new(format!(
-                    "⚠ {} registration problem(s)",
-                    reg_problems.len()
-                ))
-                .color(ui.visuals().warn_fg_color),
+                RichText::new(format!("⚠ {} registration problem(s)", reg_problems.len()))
+                    .color(ui.visuals().warn_fg_color),
             )
             .on_hover_text(reg_problems.join("\n"));
         }
@@ -777,8 +774,7 @@ mod tests {
     }
 
     fn state_with(rows: Vec<SeriesPreviewRow>) -> SeriesOverviewState {
-        let mut st =
-            SeriesOverviewState::new(1);
+        let mut st = SeriesOverviewState::new(1);
         st.rows = rows;
         st.image_only = false;
         st

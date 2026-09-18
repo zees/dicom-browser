@@ -173,7 +173,12 @@ impl Drop for FolderWatchState {
 }
 
 /// The tabs, mode and handles collected for one root in `sync_watches`.
-type WatchGroup = (Vec<u64>, WatchMode, Arc<dyn WatchableRoot>, Arc<dyn DicomBackend>);
+type WatchGroup = (
+    Vec<u64>,
+    WatchMode,
+    Arc<dyn WatchableRoot>,
+    Arc<dyn DicomBackend>,
+);
 
 type StartedWatcher = (Debouncer<RecommendedWatcher>, mpsc::Receiver<Vec<PathBuf>>);
 
@@ -198,19 +203,22 @@ fn start_watcher(
         WatchMode::Native | WatchMode::Off => notify::Config::default(),
     };
 
-    let mut debouncer = new_debouncer(DEBOUNCE, move |res: notify_debouncer_mini::DebounceEventResult| {
-        match res {
-            Ok(events) => {
-                let paths: Vec<PathBuf> =
-                    events.into_iter().map(|e: DebouncedEvent| e.path).collect();
-                if !paths.is_empty() {
-                    // Receiver gone means the app dropped the watch; nothing to do.
-                    let _ = tx.send(paths);
+    let mut debouncer = new_debouncer(
+        DEBOUNCE,
+        move |res: notify_debouncer_mini::DebounceEventResult| {
+            match res {
+                Ok(events) => {
+                    let paths: Vec<PathBuf> =
+                        events.into_iter().map(|e: DebouncedEvent| e.path).collect();
+                    if !paths.is_empty() {
+                        // Receiver gone means the app dropped the watch; nothing to do.
+                        let _ = tx.send(paths);
+                    }
                 }
+                Err(e) => warn!("folder watch: {e}"),
             }
-            Err(e) => warn!("folder watch: {e}"),
-        }
-    })?;
+        },
+    )?;
 
     debouncer
         .watcher()

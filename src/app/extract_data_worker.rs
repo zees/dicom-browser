@@ -95,7 +95,10 @@ pub fn run_extraction(
                 let values = extract_tags_from_object(&obj, &tags);
                 series_rows.push((out.index, ExtractRow { filename, values }));
             }
-            Err(e) => log::warn!("extract_data: retrieve failed for {}: {e}", out.item.sop_uid),
+            Err(e) => log::warn!(
+                "extract_data: retrieve failed for {}: {e}",
+                out.item.sop_uid
+            ),
         }) {
             log::warn!("extract_data: batch retrieval failed for series {series_uid}: {e}");
         }

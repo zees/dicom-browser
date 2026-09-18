@@ -22,9 +22,7 @@
 //! an arc crossing it would fold back over itself and segments past 360° would
 //! land on top of earlier ones.
 
-use super::rt_plan::{
-    LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtPlanBeam, SegmentMeterset,
-};
+use super::rt_plan::{LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, RtPlanBeam, SegmentMeterset};
 
 /// Below this the gantry counts as stationary across a segment, and every
 /// per-degree quantity is undefined rather than divided by ~0. Matches the
@@ -148,7 +146,11 @@ impl BeamDynamics {
 ///
 /// `None` for a beam with fewer than two control points: there is no segment.
 pub fn beam_dynamics(beam: &RtPlanBeam, ms: &SegmentMeterset) -> Option<BeamDynamics> {
-    let n_seg = beam.control_points.len().checked_sub(1).filter(|n| *n > 0)?;
+    let n_seg = beam
+        .control_points
+        .len()
+        .checked_sub(1)
+        .filter(|n| *n > 0)?;
     let traj = beam.gantry_trajectory();
     let rotates = traj.is_arc();
     let layers = beam.mlc.as_ref().map_or(0, |m| m.layers.len());

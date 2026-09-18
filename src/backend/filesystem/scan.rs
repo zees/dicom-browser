@@ -9,12 +9,12 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, info, trace, warn};
 
+use super::db::records_for_scope;
 use super::db::{
     ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance, load_all_for_root,
     load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
     stamp_root, store_references,
 };
-use super::db::records_for_scope;
 use super::parser::{
     InstanceRecord, ParsedInstance, file_mtime, group_into_patients, now_unix, parse_dicom_file,
 };
@@ -507,7 +507,6 @@ fn apply_sync(
     Ok(true)
 }
 
-
 /// Number of parallel reader threads used by `get_series_objects`. Bounded so a
 /// large series does not oversubscribe the machine, while still overlapping disk
 /// reads and DICOM parsing across cores.
@@ -556,12 +555,7 @@ impl WatchableRoot for FilesystemBackend {
         self.with_db_connection(|conn| {
             let mut records: Vec<InstanceRecord> = Vec::new();
             for uid in study_uids {
-                records.extend(records_for_scope(
-                    conn,
-                    "study_instance_uid",
-                    uid,
-                    &root,
-                )?);
+                records.extend(records_for_scope(conn, "study_instance_uid", uid, &root)?);
             }
             let mut patients = group_into_patients(records);
             // Series load lazily, exactly as they do after `query_studies`.

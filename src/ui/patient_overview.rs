@@ -79,7 +79,10 @@ pub enum PatientOverviewAction {
     ResumeSeriesThumbs,
     /// A series card was selected whose study is not resolvable in the
     /// current tree (address-based navigation is the fallback).
-    SelectSeries { study_uid: String, series_uid: String },
+    SelectSeries {
+        study_uid: String,
+        series_uid: String,
+    },
     /// A registration link in the Series Overview's registration view was
     /// asked to open its REG instance (plan-44). `pi` indexes the origin
     /// browser tab's patients.
@@ -245,8 +248,7 @@ pub fn show_patient_overview(
         } else {
             ui.style().visuals.widgets.noninteractive.bg_stroke
         };
-        ui.painter()
-            .vline(rect.center().x, rect.y_range(), stroke);
+        ui.painter().vline(rect.center().x, rect.y_range(), stroke);
 
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), avail.y),

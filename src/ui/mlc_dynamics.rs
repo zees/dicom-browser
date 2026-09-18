@@ -175,8 +175,12 @@ fn body(
     let galleys: Vec<_> = notes
         .iter()
         .map(|n| {
-            ui.painter()
-                .layout(format!("⚠ {n}"), note_font.clone(), WARN, rest.width() - 4.0)
+            ui.painter().layout(
+                format!("⚠ {n}"),
+                note_font.clone(),
+                WARN,
+                rest.width() - 4.0,
+            )
         })
         .collect();
     let notes_h: f32 = galleys.iter().map(|g| g.size().y + 2.0).sum();
@@ -224,7 +228,9 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
             GantryUnit::PerSegment,
             RichText::new("°/seg").small(),
         )
-        .on_hover_text("Degrees of rotation between the two control points — what the plan states.");
+        .on_hover_text(
+            "Degrees of rotation between the two control points — what the plan states.",
+        );
         let per_s = ui
             .add_enabled_ui(has_mu, |ui| {
                 ui.selectable_value(
@@ -448,8 +454,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
             max: d.max_mu_per_deg,
             filled: false,
             unavailable: (!d.rotates).then(|| {
-                "The gantry does not move: the whole beam is delivered at one angle."
-                    .to_owned()
+                "The gantry does not move: the whole beam is delivered at one angle.".to_owned()
             }),
             limit: None,
         });
@@ -478,10 +483,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
         out.push(Panel {
             title: format!("Fastest leaf · {per}"),
             series,
-            max: d
-                .max_speed_per_layer
-                .iter()
-                .fold(0.0_f32, |a, &b| a.max(b)),
+            max: d.max_speed_per_layer.iter().fold(0.0_f32, |a, &b| a.max(b)),
             filled: false,
             unavailable: (d.layers == 0).then(|| "This beam has no MLC.".to_owned()),
             limit: None,
@@ -497,15 +499,13 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
         } else {
             d.segments.iter().map(|g| Some(g.sweep_deg.abs())).collect()
         };
-        let max = vals
-            .iter()
-            .flatten()
-            .fold(0.0_f32, |a, &b| a.max(b))
-            .max(if per_second && s.gantry_limit_line {
+        let max = vals.iter().flatten().fold(0.0_f32, |a, &b| a.max(b)).max(
+            if per_second && s.gantry_limit_line {
                 NOMINAL_GANTRY_DEG_S
             } else {
                 0.0
-            });
+            },
+        );
         out.push(Panel {
             title: format!(
                 "Gantry speed · {}",
@@ -799,7 +799,11 @@ fn draw_panel(
     }
 
     // ── Axes ─────────────────────────────────────────────────────────────────
-    let top = if panel.max > 0.0 { panel.max * 1.1 } else { 1.0 };
+    let top = if panel.max > 0.0 {
+        panel.max * 1.1
+    } else {
+        1.0
+    };
     let y = |v: f32| plot.bottom() - (v / top).clamp(0.0, 1.0) * plot.height();
     let grid = Stroke::new(0.5, GRID);
 
@@ -808,7 +812,10 @@ fn draw_panel(
     let mut v = 0.0;
     while v <= top {
         let yy = y(v);
-        painter.line_segment([Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)], grid);
+        painter.line_segment(
+            [Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)],
+            grid,
+        );
         painter.text(
             Pos2::new(plot.left() - 4.0, yy),
             Align2::RIGHT_CENTER,
@@ -821,7 +828,10 @@ fn draw_panel(
     for t in x_ticks {
         let xx = px.x(*t);
         if xx >= plot.left() - 0.5 && xx <= plot.right() + 0.5 {
-            painter.line_segment([Pos2::new(xx, plot.top()), Pos2::new(xx, plot.bottom())], grid);
+            painter.line_segment(
+                [Pos2::new(xx, plot.top()), Pos2::new(xx, plot.bottom())],
+                grid,
+            );
         }
     }
     let axis = Stroke::new(1.0, AXIS);
@@ -896,7 +906,8 @@ fn draw_panel(
             let g = painter.layout_no_wrap(s.label.clone(), small.clone(), s.color);
             let w = g.size().x;
             painter.galley(Pos2::new(x - w, plot.top() + 2.0), g, s.color);
-            let sw = Rect::from_min_size(Pos2::new(x - w - 12.0, plot.top() + 5.0), Vec2::splat(7.0));
+            let sw =
+                Rect::from_min_size(Pos2::new(x - w - 12.0, plot.top() + 5.0), Vec2::splat(7.0));
             painter.rect_filled(sw, 1.0, s.color);
             x -= w + 20.0;
         }
@@ -958,12 +969,7 @@ fn draw_panel(
 }
 
 fn frame(painter: &egui::Painter, rect: Rect) {
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(0.5, FRAME),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_stroke(rect, 0.0, Stroke::new(0.5, FRAME), egui::StrokeKind::Inside);
 }
 
 /// The readout for the hovered segment — one box for every panel, since all of
@@ -1038,7 +1044,8 @@ fn tooltip(
         }
     }
 
-    let galley = painter.layout_no_wrap(lines.join("\n"), FontId::proportional(11.0), Color32::WHITE);
+    let galley =
+        painter.layout_no_wrap(lines.join("\n"), FontId::proportional(11.0), Color32::WHITE);
     let tl = Pos2::new(
         (pos.x + 14.0).min(rect.max.x - galley.size().x - 10.0),
         (pos.y - galley.size().y - 8.0).max(rect.min.y + 4.0),
@@ -1076,7 +1083,10 @@ mod tests {
         let cw = axis(181.0, 539.0, false);
         assert!(cw.x(181.0) < cw.x(539.0));
         let cc = axis(-177.0, 181.0, true);
-        assert!(cc.x(181.0) < cc.x(-177.0), "the beam's first angle is leftmost");
+        assert!(
+            cc.x(181.0) < cc.x(-177.0),
+            "the beam's first angle is leftmost"
+        );
     }
 
     #[test]

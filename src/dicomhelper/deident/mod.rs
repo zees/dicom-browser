@@ -559,7 +559,13 @@ impl Deidentifier {
         snapshot: &Snapshot,
         report: &mut DeidReport,
     ) {
-        self.replace_identity_value(obj, TAG_PATIENT_NAME, VR::PN, &self.config.patient_name, report);
+        self.replace_identity_value(
+            obj,
+            TAG_PATIENT_NAME,
+            VR::PN,
+            &self.config.patient_name,
+            report,
+        );
         self.replace_identity_value(obj, TAG_PATIENT_ID, VR::LO, &self.config.patient_id, report);
 
         // The birth date participates in the job's shift like every other date,
@@ -688,9 +694,9 @@ impl Deidentifier {
                 ds.put(DataElement::new(
                     step.tag,
                     VR::SQ,
-                    DicomValue::Sequence(DataSetSequence::from(vec![
-                        InMemDicomObject::new_empty(),
-                    ])),
+                    DicomValue::Sequence(DataSetSequence::from(
+                        vec![InMemDicomObject::new_empty()],
+                    )),
                 ));
             } else if creating {
                 report.note(format!(
@@ -728,9 +734,7 @@ impl Deidentifier {
                 return;
             }
             rules::Index::All if item_count == 0 => {
-                report.note(format!(
-                    "rule on line {line}: {name} has no items to walk"
-                ));
+                report.note(format!("rule on line {line}: {name} has no items to walk"));
                 return;
             }
             _ => {}
@@ -783,7 +787,9 @@ impl Deidentifier {
                 // An attribute already in the data set knows its own VR better
                 // than the dictionary does; the dictionary is only needed when
                 // the rule is creating the attribute.
-                let vr = existing.map(|e| e.header().vr()).or_else(|| dictionary_vr(tag));
+                let vr = existing
+                    .map(|e| e.header().vr())
+                    .or_else(|| dictionary_vr(tag));
                 let Some(vr) = vr else {
                     report.note(format!(
                         "rule on line {}: no VR is known for {}, so it cannot be \
@@ -794,12 +800,9 @@ impl Deidentifier {
                     return;
                 };
 
-                let expanded = rules::expand(
-                    value,
-                    &current,
-                    &self.macro_context(),
-                    &|uid| self.uids.map_uid(uid),
-                );
+                let expanded = rules::expand(value, &current, &self.macro_context(), &|uid| {
+                    self.uids.map_uid(uid)
+                });
                 let encoded = match encode_value(vr, &expanded) {
                     Ok(encoded) => encoded,
                     Err(why) => {
@@ -1019,10 +1022,7 @@ fn dictionary_vr(tag: Tag) -> Option<VR> {
 ///
 /// DICOM separates the components of a multi-valued attribute with `\`, and so
 /// does the rule language, so numeric VRs are parsed component by component.
-fn encode_value(
-    vr: VR,
-    text: &str,
-) -> Result<DicomValue<InMemDicomObject, InMemFragment>, String> {
+fn encode_value(vr: VR, text: &str) -> Result<DicomValue<InMemDicomObject, InMemFragment>, String> {
     use dicom_core::value::C;
 
     if text.is_empty() {

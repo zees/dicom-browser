@@ -434,7 +434,8 @@ impl DicomBackend for DimseBackend {
                     // available before the first instance arrives; when the
                     // archive omits it, report nothing and the UI keeps its
                     // indeterminate spinner (plan-32 §3.6).
-                    if let Some(n) = self.series_instance_count(study_instance_uid, series_instance_uid)
+                    if let Some(n) =
+                        self.series_instance_count(study_instance_uid, series_instance_uid)
                     {
                         on_total(n);
                     }

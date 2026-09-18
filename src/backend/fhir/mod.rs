@@ -547,8 +547,10 @@ impl DicomBackend for FhirBackend {
         // DICOMweb endpoint; group by study so a mixed batch still works.
         // Grouping renumbers the items, so each outcome is re-pointed at the
         // caller's original slice — `item` and `index` stay meaningful there.
-        let mut by_study: std::collections::BTreeMap<&str, Vec<(usize, crate::backend::RetrieveRef)>> =
-            std::collections::BTreeMap::new();
+        let mut by_study: std::collections::BTreeMap<
+            &str,
+            Vec<(usize, crate::backend::RetrieveRef)>,
+        > = std::collections::BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             by_study
                 .entry(item.study_uid.as_str())

@@ -256,9 +256,7 @@ impl ProfileRow {
             }
             match cell {
                 OptionCell::Keep => return Action::Keep,
-                OptionCell::Clean
-                    if *column == OptionColumn::RetainLongitudinalModifiedDates =>
-                {
+                OptionCell::Clean if *column == OptionColumn::RetainLongitudinalModifiedDates => {
                     return Action::Keep;
                 }
                 OptionCell::Clean | OptionCell::Unset => {}
@@ -362,14 +360,13 @@ fn parse_row(line: &str) -> Result<ProfileRow, String> {
     if fields.len() != 10 {
         return Err(format!("expected 10 fields, found {}", fields.len()));
     }
-    let pattern = TagPattern::parse(fields[0])
-        .ok_or_else(|| format!("unparsable tag {:?}", fields[0]))?;
+    let pattern =
+        TagPattern::parse(fields[0]).ok_or_else(|| format!("unparsable tag {:?}", fields[0]))?;
     let basic = Action::parse_basic(fields[2])
         .ok_or_else(|| format!("unknown action code {:?}", fields[2]))?;
     let mut options = [OptionCell::Unset; 7];
     for (slot, text) in options.iter_mut().zip(&fields[3..10]) {
-        *slot = OptionCell::parse(text)
-            .ok_or_else(|| format!("unknown option value {text:?}"))?;
+        *slot = OptionCell::parse(text).ok_or_else(|| format!("unknown option value {text:?}"))?;
     }
     Ok(ProfileRow {
         pattern,
@@ -402,7 +399,11 @@ mod tests {
         );
         // Every row carries a keyword and a tag pattern that matches itself.
         for row in table.rows() {
-            assert!(!row.keyword.is_empty(), "empty keyword for {:?}", row.pattern);
+            assert!(
+                !row.keyword.is_empty(),
+                "empty keyword for {:?}",
+                row.pattern
+            );
             if let Some(tag) = tag_of(row) {
                 assert!(row.pattern.matches(tag));
             }

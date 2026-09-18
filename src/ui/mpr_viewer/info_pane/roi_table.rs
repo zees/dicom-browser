@@ -636,7 +636,10 @@ mod tests {
         ];
         let mut indices: Vec<usize> = (0..snapshots.len()).collect();
         sort_for_display(&mut indices, &snapshots);
-        let names: Vec<&str> = indices.iter().map(|&i| snapshots[i].name.as_str()).collect();
+        let names: Vec<&str> = indices
+            .iter()
+            .map(|&i| snapshots[i].name.as_str())
+            .collect();
         assert_eq!(
             names,
             ["PTV_54", "PTV_60", "Boost", "GTV_node", "Aorta", "bladder"]

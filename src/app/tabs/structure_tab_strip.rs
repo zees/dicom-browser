@@ -84,7 +84,13 @@ fn draw_hide_button(ui: &mut egui::Ui, pal: &TabPalette, actions: &mut Vec<Struc
 }
 
 /// Draw the single, permanent, non-closable "Attributes" tab.
-fn draw_one_tab(ui: &mut egui::Ui, label: &str, hover: &str, pal: &TabPalette, font: &FontId) -> Rect {
+fn draw_one_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    hover: &str,
+    pal: &TabPalette,
+    font: &FontId,
+) -> Rect {
     let natural = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), pal.text_active)
@@ -94,7 +100,14 @@ fn draw_one_tab(ui: &mut egui::Ui, label: &str, hover: &str, pal: &TabPalette, f
     let size = Vec2::new(w.clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH), TAB_HEIGHT);
     let (rect, body_resp) = ui.allocate_exact_size(size, Sense::click());
 
-    paint_tab_shape(ui, rect, Orientation::Horizontal, true, body_resp.hovered(), pal);
+    paint_tab_shape(
+        ui,
+        rect,
+        Orientation::Horizontal,
+        true,
+        body_resp.hovered(),
+        pal,
+    );
 
     let content_left = rect.left() + PAD_LEFT;
     let text_w = (rect.right() - PAD_RIGHT - content_left).max(0.0);

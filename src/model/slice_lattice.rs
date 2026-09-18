@@ -247,7 +247,10 @@ mod tests {
     fn one_missing_slice_leaves_its_slot_empty() {
         // 6.0 is absent.
         let lattice = plan_slice_lattice(&stack(&[0.0, 3.0, 9.0, 12.0]), Some(AXIAL)).expect("fit");
-        assert_eq!(lattice.slots, vec![Some(0), Some(1), None, Some(2), Some(3)]);
+        assert_eq!(
+            lattice.slots,
+            vec![Some(0), Some(1), None, Some(2), Some(3)]
+        );
         assert_eq!(lattice.missing(), 1);
         assert!((lattice.spacing_mm - 3.0).abs() < 1e-4);
     }

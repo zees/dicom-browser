@@ -127,20 +127,31 @@ pub enum AnonMsg {
     /// One instance finished; `changed` is how many attributes were acted on.
     /// The instance is not named: progress is counted, and the failures that
     /// need identifying carry their UID in [`AnonMsg::InstanceError`].
-    InstanceDone { changed: usize },
+    InstanceDone {
+        changed: usize,
+    },
     InstanceError {
         sop_uid: String,
         error: String,
     },
     /// The whole job finished; the report is what the job did, aggregated.
-    Done { report: Box<RunReport> },
+    Done {
+        report: Box<RunReport>,
+    },
     Error(String),
 }
 
 enum RunStatus {
     Idle,
-    Running { done: usize, total: usize },
-    Done { written: usize, failed: usize, destination: String },
+    Running {
+        done: usize,
+        total: usize,
+    },
+    Done {
+        written: usize,
+        failed: usize,
+        destination: String,
+    },
     Error(String),
 }
 
@@ -501,8 +512,7 @@ impl AnonymizeTab {
             );
         } else if available == total {
             ui.label(
-                RichText::new(format!("All {total} instances available locally."))
-                    .color(OK_COLOR),
+                RichText::new(format!("All {total} instances available locally.")).color(OK_COLOR),
             );
         } else {
             ui.label(
@@ -792,7 +802,9 @@ impl AnonymizeTab {
                 changed |= ui
                     .radio_value(&mut mode, BirthDateMode::YearOnly, "Year only")
                     .changed();
-                changed |= ui.radio_value(&mut mode, BirthDateMode::Keep, "Keep").changed();
+                changed |= ui
+                    .radio_value(&mut mode, BirthDateMode::Keep, "Keep")
+                    .changed();
                 if changed {
                     self.config.birth_date = mode;
                     self.touched();
@@ -857,8 +869,12 @@ impl AnonymizeTab {
             let mut mode = self.config.dates;
             let mut changed = false;
             ui.horizontal(|ui| {
-                changed |= ui.radio_value(&mut mode, DateMode::Remove, "Remove").changed();
-                changed |= ui.radio_value(&mut mode, DateMode::Keep, "Keep (full dates)").changed();
+                changed |= ui
+                    .radio_value(&mut mode, DateMode::Remove, "Remove")
+                    .changed();
+                changed |= ui
+                    .radio_value(&mut mode, DateMode::Keep, "Keep (full dates)")
+                    .changed();
             });
             ui.horizontal(|ui| {
                 let mut days = match mode {
@@ -1015,8 +1031,7 @@ impl AnonymizeTab {
                     .hint_text("(0008,1030)=Anonymized Study"),
             );
             if resp.changed() {
-                let lines: Vec<String> =
-                    self.rules_text.lines().map(|l| l.to_owned()).collect();
+                let lines: Vec<String> = self.rules_text.lines().map(|l| l.to_owned()).collect();
                 let (_, errors) = rules::parse_all(&lines);
                 self.rule_errors = errors;
                 self.config.rules = lines;
@@ -1042,10 +1057,7 @@ impl AnonymizeTab {
         }
 
         if self.source == SourceKind::Folder {
-            let selected = self
-                .destination
-                .as_ref()
-                .is_some_and(|d| d.is_replace());
+            let selected = self.destination.as_ref().is_some_and(|d| d.is_replace());
             if ui
                 .radio(selected, "Replace the originals in this folder")
                 .on_hover_text(
@@ -1296,11 +1308,14 @@ impl AnonymizeTab {
             }
         }
         if !self.notes.is_empty() {
-            ui.collapsing(format!("{} note(s) from the engine", self.notes.len()), |ui| {
-                for note in &self.notes {
-                    ui.label(RichText::new(note).weak());
-                }
-            });
+            ui.collapsing(
+                format!("{} note(s) from the engine", self.notes.len()),
+                |ui| {
+                    for note in &self.notes {
+                        ui.label(RichText::new(note).weak());
+                    }
+                },
+            );
         }
         if !self.errors.is_empty() {
             ui.collapsing(format!("{} error(s)", self.errors.len()), |ui| {

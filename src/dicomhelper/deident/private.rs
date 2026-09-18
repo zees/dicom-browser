@@ -239,7 +239,12 @@ mod tests {
             assert!(keep_private(tag, PrivateMode::Retain, &creators, safe));
             assert!(!keep_private(tag, PrivateMode::RemoveAll, &creators, safe));
         }
-        assert!(keep_private(listed, PrivateMode::RetainSafe, &creators, safe));
+        assert!(keep_private(
+            listed,
+            PrivateMode::RetainSafe,
+            &creators,
+            safe
+        ));
         assert!(!keep_private(
             unlisted,
             PrivateMode::RetainSafe,

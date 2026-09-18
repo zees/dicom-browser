@@ -727,7 +727,11 @@ mod store_layout_tests {
         (dir, db)
     }
 
-    pub(super) fn backend(root: &std::path::Path, db: &std::path::Path, layout: StoreLayout) -> FilesystemBackend {
+    pub(super) fn backend(
+        root: &std::path::Path,
+        db: &std::path::Path,
+        layout: StoreLayout,
+    ) -> FilesystemBackend {
         FilesystemBackend::new(
             FileSystemConfig {
                 name: None,
@@ -749,18 +753,30 @@ mod store_layout_tests {
     fn object_with(sop_uid: &str, study_uid: &str, series_uid: &str) -> DefaultDicomObject {
         let obj = InMemDicomObject::from_element_iter(vec![
             DataElement::new(dicom_dictionary_std::tags::SOP_CLASS_UID, VR::UI, CT),
-            DataElement::new(dicom_dictionary_std::tags::SOP_INSTANCE_UID, VR::UI, sop_uid),
+            DataElement::new(
+                dicom_dictionary_std::tags::SOP_INSTANCE_UID,
+                VR::UI,
+                sop_uid,
+            ),
             DataElement::new(dicom_dictionary_std::tags::PATIENT_ID, VR::LO, "PAT001"),
             DataElement::new(dicom_dictionary_std::tags::PATIENT_NAME, VR::PN, "Doe^John"),
             DataElement::new(dicom_dictionary_std::tags::STUDY_DATE, VR::DA, "20260902"),
-            DataElement::new(dicom_dictionary_std::tags::STUDY_DESCRIPTION, VR::LO, "Head"),
+            DataElement::new(
+                dicom_dictionary_std::tags::STUDY_DESCRIPTION,
+                VR::LO,
+                "Head",
+            ),
             DataElement::new(
                 dicom_dictionary_std::tags::STUDY_INSTANCE_UID,
                 VR::UI,
                 study_uid,
             ),
             DataElement::new(dicom_dictionary_std::tags::MODALITY, VR::CS, "CT"),
-            DataElement::new(dicom_dictionary_std::tags::SERIES_DESCRIPTION, VR::LO, "Axial"),
+            DataElement::new(
+                dicom_dictionary_std::tags::SERIES_DESCRIPTION,
+                VR::LO,
+                "Axial",
+            ),
             DataElement::new(
                 dicom_dictionary_std::tags::SERIES_INSTANCE_UID,
                 VR::UI,
@@ -838,7 +854,10 @@ mod store_layout_tests {
         let sop = "1.2.826.0.1.3680043.9.7777.1";
         be.store_instance_object(&object(sop)).unwrap();
 
-        assert!(nested(&dir, sop).is_file(), "not written to the nested path");
+        assert!(
+            nested(&dir, sop).is_file(),
+            "not written to the nested path"
+        );
 
         let patients = be.query_studies(&StudyQuery::default()).unwrap();
         assert_eq!(patients.len(), 1);
@@ -905,10 +924,18 @@ mod store_layout_tests {
     fn same_labelled_studies_and_series_do_not_share_a_folder() {
         let (dir, db) = temp_env();
         let be = backend(&dir, &db, StoreLayout::PatientStudySeries);
-        be.store_instance_object(&object_with("1.2.826.0.1.3680043.9.7777.7", "1.2.3.4", "1.2.3.4.5"))
-            .unwrap();
-        be.store_instance_object(&object_with("1.2.826.0.1.3680043.9.7777.8", "1.2.3.9", "1.2.3.9.5"))
-            .unwrap();
+        be.store_instance_object(&object_with(
+            "1.2.826.0.1.3680043.9.7777.7",
+            "1.2.3.4",
+            "1.2.3.4.5",
+        ))
+        .unwrap();
+        be.store_instance_object(&object_with(
+            "1.2.826.0.1.3680043.9.7777.8",
+            "1.2.3.9",
+            "1.2.3.9.5",
+        ))
+        .unwrap();
 
         let paths = indexed_paths(&be);
         assert_eq!(paths.len(), 2, "{paths:?}");
@@ -916,7 +943,11 @@ mod store_layout_tests {
             .iter()
             .map(|p| std::path::Path::new(p).parent().unwrap().to_path_buf())
             .collect();
-        assert_eq!(parents.len(), 2, "distinct studies shared a folder: {paths:?}");
+        assert_eq!(
+            parents.len(),
+            2,
+            "distinct studies shared a folder: {paths:?}"
+        );
 
         // Both studies still sit under the one patient folder.
         let patient_dirs: std::collections::HashSet<PathBuf> = parents
@@ -968,7 +999,12 @@ mod watch_sync_tests {
         object(sop).write_to_file(&path).unwrap();
 
         assert!(db_rows(&be).is_empty(), "nothing should be indexed yet");
-        assert!(!be.sync_paths(std::slice::from_ref(&path)).unwrap().is_empty(), "expected a change");
+        assert!(
+            !be.sync_paths(std::slice::from_ref(&path))
+                .unwrap()
+                .is_empty(),
+            "expected a change"
+        );
 
         let rows = db_rows(&be);
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -985,10 +1021,17 @@ mod watch_sync_tests {
         let path = dir.join(format!("{sop}.dcm"));
         object(sop).write_to_file(&path).unwrap();
 
-        assert!(!be.sync_paths(std::slice::from_ref(&path)).unwrap().is_empty());
+        assert!(
+            !be.sync_paths(std::slice::from_ref(&path))
+                .unwrap()
+                .is_empty()
+        );
         // Second call sees the same mtime: no work, and the caller is told so
         // it can skip a pointless UI refresh.
-        assert!(be.sync_paths(&[path]).unwrap().is_empty(), "expected no change");
+        assert!(
+            be.sync_paths(&[path]).unwrap().is_empty(),
+            "expected no change"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1004,7 +1047,10 @@ mod watch_sync_tests {
         assert_eq!(db_rows(&be).len(), 1);
 
         std::fs::remove_file(&path).unwrap();
-        assert!(!be.sync_paths(&[path]).unwrap().is_empty(), "expected a change");
+        assert!(
+            !be.sync_paths(&[path]).unwrap().is_empty(),
+            "expected a change"
+        );
         assert!(db_rows(&be).is_empty(), "row survived the file");
 
         let _ = std::fs::remove_dir_all(dir);
@@ -1022,7 +1068,9 @@ mod watch_sync_tests {
         std::fs::create_dir_all(&sub).unwrap();
         for n in 0..3 {
             let sop = format!("1.2.826.0.1.3680043.9.6666.4{n}");
-            object(&sop).write_to_file(sub.join(format!("{sop}.dcm"))).unwrap();
+            object(&sop)
+                .write_to_file(sub.join(format!("{sop}.dcm")))
+                .unwrap();
         }
 
         // Only the top folder is named, as a recursive create event would.
@@ -1040,7 +1088,9 @@ mod watch_sync_tests {
         std::fs::create_dir_all(&sub).unwrap();
         for n in 0..3 {
             let sop = format!("1.2.826.0.1.3680043.9.6666.5{n}");
-            object(&sop).write_to_file(sub.join(format!("{sop}.dcm"))).unwrap();
+            object(&sop)
+                .write_to_file(sub.join(format!("{sop}.dcm")))
+                .unwrap();
         }
         be.sync_paths(std::slice::from_ref(&sub)).unwrap();
         assert_eq!(db_rows(&be).len(), 3);
@@ -1067,7 +1117,10 @@ mod watch_sync_tests {
         object(sop).write_to_file(&stray).unwrap();
 
         let be = backend(&root, &db, StoreLayout::Flat);
-        assert!(be.sync_paths(&[stray]).unwrap().is_empty(), "outside path was accepted");
+        assert!(
+            be.sync_paths(&[stray]).unwrap().is_empty(),
+            "outside path was accepted"
+        );
         assert!(db_rows(&be).is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
@@ -1090,8 +1143,17 @@ mod watch_sync_tests {
 
         // The whole root disappears, and the watcher reports it.
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(be.sync_paths(std::slice::from_ref(&root)).unwrap().is_empty(), "expected no change");
-        assert_eq!(db_rows(&be).len(), 1, "index was wiped by an unreachable root");
+        assert!(
+            be.sync_paths(std::slice::from_ref(&root))
+                .unwrap()
+                .is_empty(),
+            "expected no change"
+        );
+        assert_eq!(
+            db_rows(&be).len(),
+            1,
+            "index was wiped by an unreachable root"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

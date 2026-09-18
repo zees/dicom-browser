@@ -357,12 +357,9 @@ impl DicomBrowserApp {
                     touched_studies,
                     fresh,
                     missing,
-                } => self.on_tree_patient_discovered(
-                    &browser_ids,
-                    &touched_studies,
-                    fresh,
-                    &missing,
-                ),
+                } => {
+                    self.on_tree_patient_discovered(&browser_ids, &touched_studies, fresh, &missing)
+                }
                 TaskResult::TreeSeriesRefreshed {
                     browser_ids,
                     entries,
@@ -371,12 +368,9 @@ impl DicomBrowserApp {
                     tab_idx,
                     generation,
                     study_uids,
-                } => self.on_series_overview_refresh_done(
-                    tab_idx,
-                    generation,
-                    &study_uids,
-                    ui.ctx(),
-                ),
+                } => {
+                    self.on_series_overview_refresh_done(tab_idx, generation, &study_uids, ui.ctx())
+                }
                 TaskResult::SeriesOverviewQueryDone {
                     tab_idx,
                     generation,

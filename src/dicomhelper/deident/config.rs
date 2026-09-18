@@ -407,8 +407,15 @@ mod tests {
         let mut profiles = DeidProfiles::default();
         profiles.insert("trial".to_owned(), DeidConfig::preset(Preset::Full));
         profiles.insert("trial".to_owned(), DeidConfig::preset(Preset::Research));
-        assert_eq!(profiles.profiles.len(), 1, "same name must replace, not duplicate");
-        assert_eq!(profiles.get("trial").unwrap().config.preset, Preset::Research);
+        assert_eq!(
+            profiles.profiles.len(),
+            1,
+            "same name must replace, not duplicate"
+        );
+        assert_eq!(
+            profiles.get("trial").unwrap().config.preset,
+            Preset::Research
+        );
     }
 
     #[test]

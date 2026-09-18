@@ -186,7 +186,10 @@ impl MlcView {
                 .plan
                 .as_ref()
                 .and_then(|p| p.beams.get(self.selected_beam))
-            && let Some((i, ms)) = self.meterset.as_ref().filter(|(i, _)| *i == self.selected_beam)
+            && let Some((i, ms)) = self
+                .meterset
+                .as_ref()
+                .filter(|(i, _)| *i == self.selected_beam)
         {
             mlc_dynamics::ensure(&mut self.dynamics_cache, *i, beam, ms);
         }

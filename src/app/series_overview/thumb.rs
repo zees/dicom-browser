@@ -120,7 +120,12 @@ pub fn decode_cached_png(png: &[u8], w: u32, h: u32) -> Result<ThumbImage, Strin
 ///
 /// Shared with the RT bundle preview renderer so a dose slice and a series
 /// thumbnail are fitted to the card by the same rule.
-pub(in crate::app) fn target_size(src_w: u32, src_h: u32, pixel_aspect: f32, max_px: u32) -> (u32, u32) {
+pub(in crate::app) fn target_size(
+    src_w: u32,
+    src_h: u32,
+    pixel_aspect: f32,
+    max_px: u32,
+) -> (u32, u32) {
     // `pixel_aspect` is row spacing / column spacing: >1 means each row covers
     // more millimetres than each column, so the image is physically taller.
     let phys_w = src_w as f32;

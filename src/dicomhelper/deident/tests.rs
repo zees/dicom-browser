@@ -236,7 +236,10 @@ fn top_level_actions() {
     ] {
         let value = text_at(&obj, tag)
             .unwrap_or_else(|| panic!("{tag} should still be present, zero length"));
-        assert!(value.is_empty(), "{tag} should be zero length, got {value:?}");
+        assert!(
+            value.is_empty(),
+            "{tag} should be zero length, got {value:?}"
+        );
     }
 
     // D — present and non-empty.
@@ -255,7 +258,10 @@ fn top_level_actions() {
         text_at(&obj, Tag(0x0010, 0x0010)).as_deref(),
         Some("ANONYMOUS")
     );
-    assert_eq!(text_at(&obj, Tag(0x0010, 0x0020)).as_deref(), Some("ANON001"));
+    assert_eq!(
+        text_at(&obj, Tag(0x0010, 0x0020)).as_deref(),
+        Some("ANON001")
+    );
 
     // Attributes the table does not list are untouched.
     assert_eq!(text_at(&obj, Tag(0x0028, 0x0010)).as_deref(), Some("64"));
@@ -314,7 +320,10 @@ fn provenance_stamp() {
     // Original Attributes Sequence would carry the original values straight
     // back in — it must never be present.
     assert!(
-        obj.element_opt(Tag(0x0400, 0x0561)).ok().flatten().is_none(),
+        obj.element_opt(Tag(0x0400, 0x0561))
+            .ok()
+            .flatten()
+            .is_none(),
         "Original Attributes Sequence must be removed"
     );
 
@@ -392,7 +401,10 @@ fn stale_claim_is_removed_not_left_standing() {
     // Stamp a full Basic-Profile claim first, then run settings that cannot
     // claim it, over the same object.
     engine(DeidConfig::default()).apply(&mut obj);
-    assert!(!method_codes(&obj).is_empty(), "precondition: a claim exists");
+    assert!(
+        !method_codes(&obj).is_empty(),
+        "precondition: a claim exists"
+    );
 
     engine(DeidConfig::preset(Preset::Pseudonymize)).apply(&mut obj);
     assert!(
@@ -414,7 +426,10 @@ fn covered_options_still_claim_the_profile() {
     assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("YES"));
     let codes = method_codes(&obj);
     assert!(codes.contains(&"113100".to_owned()));
-    assert!(codes.contains(&"113108".to_owned()), "patient characteristics");
+    assert!(
+        codes.contains(&"113108".to_owned()),
+        "patient characteristics"
+    );
 
     // Safe-private is a real option; retaining *everything* is not.
     let mut obj = phi_object();
@@ -462,7 +477,9 @@ fn provenance_codes_follow_the_options() {
     engine(config).apply(&mut obj);
     let codes = method_codes(&obj);
 
-    for expected in ["113100", "113107", "113108", "113109", "113110", "113111", "113112"] {
+    for expected in [
+        "113100", "113107", "113108", "113109", "113110", "113111", "113112",
+    ] {
         assert!(codes.contains(&expected.to_owned()), "missing {expected}");
     }
     // Modified dates and full dates are mutually exclusive.
@@ -542,7 +559,9 @@ fn meta_follows_sop_uid() {
     assert_eq!(report.new_sop_uid, new_sop);
 
     assert_eq!(
-        obj.meta().media_storage_sop_instance_uid.trim_end_matches('\0'),
+        obj.meta()
+            .media_storage_sop_instance_uid
+            .trim_end_matches('\0'),
         new_sop,
         "file meta must follow the data set"
     );
@@ -551,7 +570,9 @@ fn meta_follows_sop_uid() {
     assert_eq!(obj.meta().private_information_creator_uid, None);
     // The SOP *Class* is not an instance identifier and must not be remapped.
     assert_eq!(
-        obj.meta().media_storage_sop_class_uid.trim_end_matches('\0'),
+        obj.meta()
+            .media_storage_sop_class_uid
+            .trim_end_matches('\0'),
         SOP_CT
     );
 }
@@ -599,7 +620,10 @@ fn roundtrip() {
     }
 
     // The stamp survives too, and the image is still an image.
-    assert_eq!(text_at(&reread, Tag(0x0012, 0x0062)).as_deref(), Some("YES"));
+    assert_eq!(
+        text_at(&reread, Tag(0x0012, 0x0062)).as_deref(),
+        Some("YES")
+    );
     assert_eq!(text_at(&reread, Tag(0x0028, 0x0010)).as_deref(), Some("64"));
     assert!(
         reread
@@ -916,7 +940,10 @@ fn birth_date_modes() {
     };
     let mut obj = phi_object();
     engine(config).apply(&mut obj);
-    assert_eq!(text_at(&obj, Tag(0x0010, 0x0030)).as_deref(), Some(PHI_BIRTH));
+    assert_eq!(
+        text_at(&obj, Tag(0x0010, 0x0030)).as_deref(),
+        Some(PHI_BIRTH)
+    );
 }
 
 /// A kept birth date follows the job's shift, so an age computed from it and a
@@ -934,9 +961,8 @@ fn kept_birth_date_follows_the_shift() {
     let birth = text_at(&obj, Tag(0x0010, 0x0030)).expect("PatientBirthDate");
     let study = text_at(&obj, Tag(0x0008, 0x0020)).expect("StudyDate");
 
-    let age_before = (dates::parse_da("20240115").unwrap()
-        - dates::parse_da(PHI_BIRTH).unwrap())
-    .num_days();
+    let age_before =
+        (dates::parse_da("20240115").unwrap() - dates::parse_da(PHI_BIRTH).unwrap()).num_days();
     let age_after =
         (dates::parse_da(&study).unwrap() - dates::parse_da(&birth).unwrap()).num_days();
     assert_eq!(age_before, age_after, "the age must survive the shift");
@@ -1059,7 +1085,12 @@ fn uid_mapping_is_path_independent() {
 
     // …and exactly one mapping was recorded for it, so the exported map does
     // not describe a chain of replacements.
-    assert_eq!(mapper.len(), 1, "expected one mapping, got {:?}", mapper.mappings());
+    assert_eq!(
+        mapper.len(),
+        1,
+        "expected one mapping, got {:?}",
+        mapper.mappings()
+    );
     assert_eq!(mapper.mappings()[0].0, ORIGINAL_SOP);
 }
 
@@ -1170,18 +1201,12 @@ fn two_level_values(obj: &DefaultDicomObject) -> Vec<String> {
 fn rule_index_binds_to_its_own_step() {
     // Every item of 1115, item 2 of 1140.
     let mut obj = two_level_object();
-    engine(with_rules(&[
-        "(0008,1115)->(0008,1140):2->(0020,0013)=X",
-    ]))
-    .apply(&mut obj);
+    engine(with_rules(&["(0008,1115)->(0008,1140):2->(0020,0013)=X"])).apply(&mut obj);
     assert_eq!(two_level_values(&obj), ["A1", "X", "B1", "X"]);
 
     // Item 2 of 1115, every item of 1140.
     let mut obj = two_level_object();
-    engine(with_rules(&[
-        "(0008,1115):2->(0008,1140)->(0020,0013)=X",
-    ]))
-    .apply(&mut obj);
+    engine(with_rules(&["(0008,1115):2->(0008,1140)->(0020,0013)=X"])).apply(&mut obj);
     assert_eq!(two_level_values(&obj), ["A1", "A2", "X", "X"]);
 
     // No index anywhere is the full cartesian walk.
@@ -1210,7 +1235,10 @@ fn rule_out_of_range_index_is_reported() {
     let report = engine(with_rules(&["(0008,1115):5->(0020,0013)=X"])).apply(&mut obj);
     assert_eq!(two_level_values(&obj), ["A1", "A2", "B1", "B2"]);
     assert!(
-        report.notes.iter().any(|n| n.contains("item 5 does not exist")),
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("item 5 does not exist")),
         "expected a note, got {:?}",
         report.notes
     );
@@ -1230,7 +1258,11 @@ fn rule_precedence() {
         text_at(&obj, Tag(0x0010, 0x0010)).as_deref(),
         Some("SMITH^JANE")
     );
-    assert!(report.notes.is_empty(), "unexpected notes: {:?}", report.notes);
+    assert!(
+        report.notes.is_empty(),
+        "unexpected notes: {:?}",
+        report.notes
+    );
 
     // A delete rule beats the profile too: PatientID is `Z/D` → dummied, and
     // the identity stage sets ANON001, but the rule removes it outright.
@@ -1241,7 +1273,10 @@ fn rule_precedence() {
     // Rules run in file order, so the last one to touch a tag wins.
     let mut obj = phi_object();
     engine(with_rules(&["(0010,0010)=FIRST", "(0010,0010)=SECOND"])).apply(&mut obj);
-    assert_eq!(text_at(&obj, Tag(0x0010, 0x0010)).as_deref(), Some("SECOND"));
+    assert_eq!(
+        text_at(&obj, Tag(0x0010, 0x0010)).as_deref(),
+        Some("SECOND")
+    );
 }
 
 /// An empty value sets a zero-length value; `-path` removes the attribute.
@@ -1395,10 +1430,7 @@ fn rule_through_a_non_sequence_is_reported() {
     let mut obj = phi_object();
     let report = engine(with_rules(&["(0010,0010):1->(0020,0013)=7"])).apply(&mut obj);
     assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.contains("is not a sequence")),
+        report.notes.iter().any(|n| n.contains("is not a sequence")),
         "expected a note, got {:?}",
         report.notes
     );

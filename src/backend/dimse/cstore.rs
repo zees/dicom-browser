@@ -371,13 +371,8 @@ impl DimseBackend {
                     continue;
                 }
             };
-            match send_cstore_on_assoc(
-                &mut assoc,
-                &negotiated,
-                &obj,
-                msg_id,
-                &self.config.address,
-            ) {
+            match send_cstore_on_assoc(&mut assoc, &negotiated, &obj, msg_id, &self.config.address)
+            {
                 Ok(instance_error) => {
                     if instance_error.is_none() {
                         stored += 1;

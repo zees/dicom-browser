@@ -1436,10 +1436,8 @@ pub fn show_tree(
                                         );
                                     }
                                     if changed.series.contains(&series.series_instance_uid) {
-                                        ui.label(
-                                            RichText::new("✚").color(CHANGED_COLOR).small(),
-                                        )
-                                        .on_hover_text(CHANGED_HINT);
+                                        ui.label(RichText::new("✚").color(CHANGED_COLOR).small())
+                                            .on_hover_text(CHANGED_HINT);
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
                                     if ser_selected

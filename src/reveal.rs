@@ -185,7 +185,10 @@ mod tests {
     #[test]
     fn file_uri_encodes_non_ascii_bytewise() {
         // 'ü' is two UTF-8 bytes and must come out as two escapes.
-        assert_eq!(file_uri(Path::new("/data/Müller")), "file:///data/M%C3%BCller");
+        assert_eq!(
+            file_uri(Path::new("/data/Müller")),
+            "file:///data/M%C3%BCller"
+        );
     }
 
     #[test]

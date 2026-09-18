@@ -298,7 +298,10 @@ mod delete_tests {
     #[test]
     fn prune_removes_empty_ancestors_but_not_the_root() {
         let (dir, db, root) = temp_env();
-        let series_dir = dir.join("PAT001_Doe").join("20260902_Head").join("CT_Axial");
+        let series_dir = dir
+            .join("PAT001_Doe")
+            .join("20260902_Head")
+            .join("CT_Axial");
         std::fs::create_dir_all(&series_dir).unwrap();
         let file = series_dir.join("img.dcm");
         std::fs::write(&file, b"x").unwrap();
@@ -342,7 +345,10 @@ mod delete_tests {
         assert_eq!(report.deleted, vec!["s1".to_owned()]);
 
         assert!(!series_dir.exists(), "series folder not pruned");
-        assert!(!dir.join("PAT001_Doe").exists(), "patient folder not pruned");
+        assert!(
+            !dir.join("PAT001_Doe").exists(),
+            "patient folder not pruned"
+        );
         assert!(dir.exists(), "archive root must survive");
 
         let _ = std::fs::remove_dir_all(dir);

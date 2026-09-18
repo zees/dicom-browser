@@ -491,9 +491,9 @@ fn missing_slice_notice(missing: usize, filled: usize) -> Option<String> {
         (0, _) => format!(
             "{head} — the gaps are left blank so the images that are present keep their true              spatial position."
         ),
-        (_, 0) => format!(
-            "{head} — each gap is one slice wide and holds a copy of the slice below it."
-        ),
+        (_, 0) => {
+            format!("{head} — each gap is one slice wide and holds a copy of the slice below it.")
+        }
         _ => format!(
             "{head} — {} filled with a copy of the slice below, {} left blank (those gaps are              wider than one slice).",
             slices(filled),

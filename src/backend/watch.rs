@@ -173,7 +173,10 @@ mod tests {
     fn containment_accepts_root_and_descendants() {
         let root = PathBuf::from("/data/archive");
         assert!(is_within_root(&PathBuf::from("/data/archive"), &root));
-        assert!(is_within_root(&PathBuf::from("/data/archive/p/s/i.dcm"), &root));
+        assert!(is_within_root(
+            &PathBuf::from("/data/archive/p/s/i.dcm"),
+            &root
+        ));
     }
 
     #[test]
@@ -182,6 +185,9 @@ mod tests {
         assert!(!is_within_root(&PathBuf::from("/data/other/i.dcm"), &root));
         // `starts_with` compares whole components, so this is not a descendant
         // even though the string starts with the root's characters.
-        assert!(!is_within_root(&PathBuf::from("/data/archive2/i.dcm"), &root));
+        assert!(!is_within_root(
+            &PathBuf::from("/data/archive2/i.dcm"),
+            &root
+        ));
     }
 }
