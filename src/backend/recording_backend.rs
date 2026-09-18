@@ -29,6 +29,7 @@ use super::references::ReferenceQueryable;
 use super::{
     BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, RetrieveOutcome,
     RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
+    StudyQueryObserver,
 };
 
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
@@ -242,10 +243,10 @@ impl DicomBackend for RecordingBackend {
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
-        on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
         self.inner
-            .query_studies_cancellable(query, cancel, on_progress)
+            .query_studies_cancellable(query, cancel, observer)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {

@@ -4,6 +4,7 @@ use crate::backend::LoadState;
 use crate::ui::tree_view::TreeSelection;
 
 use super::DicomBrowserApp;
+use super::tree_update::StudyKey;
 use super::types::TaskResult;
 
 #[derive(Default)]
@@ -42,6 +43,13 @@ impl DicomBrowserApp {
         let Some(_backend) = self.browser_tabs[tab_idx].backend.as_ref() else {
             return;
         };
+        // The scope below is positional and held for the length of the search,
+        // while a streaming top-level query keeps inserting patients above it
+        // (plan-45 §2.4).
+        if self.browser_tabs[tab_idx].loading_patients {
+            self.status = "Search is available once the patient list has loaded.".to_owned();
+            return;
+        }
 
         // Re-derive the search scope from the current tree selection so a search
         // always matches what the panel displays, not the (possibly stale) scope
@@ -159,6 +167,7 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx_clone = ctx.clone();
         let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
+        let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
         std::thread::spawn(move || {
             let tx_item = tx.clone();
             let ctx_item = ctx_clone.clone();
@@ -166,8 +175,7 @@ impl DicomBrowserApp {
                 let _ = tx_item.send(TaskResult::SeriesStreamItem {
                     browser_id,
                     query_gen,
-                    pi,
-                    si,
+                    study: study.clone(),
                     series,
                 });
                 ctx_item.request_repaint();
@@ -175,8 +183,7 @@ impl DicomBrowserApp {
             let _ = tx.send(TaskResult::SeriesStreamDone {
                 browser_id,
                 query_gen,
-                pi,
-                si,
+                study,
                 result,
             });
             ctx_clone.request_repaint();
@@ -208,14 +215,14 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx_clone = ctx.clone();
         let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
+        let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
         std::thread::spawn(move || {
             let result = backend.query_instances(&study_uid, &series_uid, &modality);
             let _ = tx.send(TaskResult::InstancesLoaded {
                 browser_id,
                 query_gen,
-                pi,
-                si,
-                ri,
+                study,
+                series_uid,
                 search_gen: Some(generation),
                 result,
             });
@@ -278,12 +285,44 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Stop a running search whose scope no longer exists — a node it was
+    /// waiting on left the tree. Its positional scope cannot be trusted, so it
+    /// is dropped rather than finalized over whatever now sits at those indices.
+    pub(super) fn abandon_search(&mut self, tab_idx: usize) {
+        let tab = &mut self.browser_tabs[tab_idx];
+        if !tab.search.running {
+            return;
+        }
+        tab.search.running = false;
+        tab.search.pending = 0;
+        tab.search.pending_series = 0;
+        tab.search.queued = None;
+        tab.search_marks.clear();
+        self.status = "Search stopped: the tree changed while it ran.".to_owned();
+    }
+
     /// Scan all loaded attributes in the search scope and populate `search_marks`.
     pub(super) fn finalize_search(&mut self, tab_idx: usize) {
         let tab = &mut self.browser_tabs[tab_idx];
         let needle = tab.search.text.to_lowercase();
         tab.search_marks.clear();
         if needle.is_empty() {
+            return;
+        }
+        // The scope is positional; if the tree shrank under it, there is
+        // nothing trustworthy to mark.
+        let scope_valid = tab.patients.get(tab.search.scope_pi).is_some_and(|p| {
+            tab.search.scope_si.is_none_or(|si| {
+                p.studies.get(si).is_some_and(|st| {
+                    tab.search.scope_ri.is_none_or(|ri| {
+                        st.series.get(ri).is_some_and(|se| {
+                            tab.search.scope_ii.is_none_or(|ii| ii < se.instances.len())
+                        })
+                    })
+                })
+            })
+        });
+        if !scope_valid {
             return;
         }
 

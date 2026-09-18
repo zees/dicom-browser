@@ -18,7 +18,8 @@ use serde_json::Value;
 use super::{
     BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
     RetrieveOutcome, RetrieveRef, SendRsCapable, SendRsResult, SendRsScope, Series, Study,
-    StudyQuery, is_image_modality, is_rtdose, is_rtplan, is_rtstruct, parse_send_result,
+    StudyQuery, StudyQueryObserver, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
+    parse_send_result,
 };
 use crate::backend::watch::{ChangeBatch, ChangeFeed, ChangedScope, PollOutcome};
 use crate::config::DicomWebConfig;
@@ -234,6 +235,7 @@ impl DicomwebBackend {
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
         debug!("QIDO-RS query_studies: {}", self.base_url);
         let mut common_params: Vec<(String, String)> = Vec::new();
@@ -290,61 +292,71 @@ impl DicomwebBackend {
                 let mut params = common_params.clone();
                 params.push((key, value));
 
+                let first_new = datasets.len();
                 for ds in self.send_json_query("studies", &params)? {
                     let study_uid = get_tag_str(&ds, "0020000D");
                     if study_uid.is_empty() || seen_study_uids.insert(study_uid) {
                         datasets.push(ds);
                     }
                 }
+                // A name+ID search is two requests; show the first one's
+                // answer while the second runs (plan-45 §3.7).
+                observer.partial(group_study_datasets(&datasets[first_new..]));
             }
         }
 
-        let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
-
-        for ds in datasets {
-            let patient_id = get_tag_str(&ds, "00100020");
-            let patient_name = get_tag_str(&ds, "00100010");
-            let birth_date = get_tag_str(&ds, "00100030");
-            let sex = get_tag_str(&ds, "00100040");
-
-            let study = Study {
-                study_instance_uid: get_tag_str(&ds, "0020000D"),
-                study_date: get_tag_str(&ds, "00080020"),
-                study_description: get_tag_str(&ds, "00081030"),
-                accession_number: get_tag_str(&ds, "00080050"),
-                series: Vec::new(),
-                attributes: collect_attributes(&ds),
-                load_state: LoadState::NotLoaded,
-            };
-
-            let key = if patient_id.is_empty() {
-                patient_name.clone()
-            } else {
-                patient_id.clone()
-            };
-
-            grouped
-                .entry(key)
-                .and_modify(|p| p.studies.push(study.clone()))
-                .or_insert_with(|| Patient {
-                    patient_id: patient_id.clone(),
-                    patient_name: patient_name.clone(),
-                    birth_date: birth_date.clone(),
-                    sex: sex.clone(),
-                    studies: vec![study],
-                    attributes: vec![
-                        DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
-                        DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
-                        DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
-                        DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
-                    ],
-                });
-        }
-
-        let patients: Vec<Patient> = grouped.into_values().collect();
+        let patients = group_study_datasets(&datasets);
         info!("QIDO-RS query_studies: {} patient(s) found", patients.len());
         Ok(patients)
     }
+}
+
+/// Group STUDY-level QIDO-RS results into patients — by Patient ID, or by name
+/// when the ID is empty.
+fn group_study_datasets(datasets: &[Value]) -> Vec<Patient> {
+    let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
+
+    for ds in datasets {
+        let patient_id = get_tag_str(ds, "00100020");
+        let patient_name = get_tag_str(ds, "00100010");
+        let birth_date = get_tag_str(ds, "00100030");
+        let sex = get_tag_str(ds, "00100040");
+
+        let study = Study {
+            study_instance_uid: get_tag_str(ds, "0020000D"),
+            study_date: get_tag_str(ds, "00080020"),
+            study_description: get_tag_str(ds, "00081030"),
+            accession_number: get_tag_str(ds, "00080050"),
+            series: Vec::new(),
+            attributes: collect_attributes(ds),
+            load_state: LoadState::NotLoaded,
+        };
+
+        let key = if patient_id.is_empty() {
+            patient_name.clone()
+        } else {
+            patient_id.clone()
+        };
+
+        grouped
+            .entry(key)
+            .and_modify(|p| p.studies.push(study.clone()))
+            .or_insert_with(|| Patient {
+                patient_id: patient_id.clone(),
+                patient_name: patient_name.clone(),
+                birth_date: birth_date.clone(),
+                sex: sex.clone(),
+                studies: vec![study],
+                attributes: vec![
+                    DicomAttribute::new("(0010,0010)", "Patient Name", &patient_name),
+                    DicomAttribute::new("(0010,0020)", "Patient ID", &patient_id),
+                    DicomAttribute::new("(0010,0030)", "Patient Birth Date", &birth_date),
+                    DicomAttribute::new("(0010,0040)", "Patient Sex", &sex),
+                ],
+            });
+    }
+
+    grouped.into_values().collect()
 }
 
 /// Test reachability of a DICOMWeb endpoint.
@@ -606,16 +618,16 @@ impl DicomBackend for DicomwebBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_impl(query, &QueryCancel::none())
+        self.query_studies_impl(query, &QueryCancel::none(), &mut ())
     }
 
     fn query_studies_cancellable(
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
-        _on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_impl(query, cancel)
+        self.query_studies_impl(query, cancel, observer)
     }
 
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {

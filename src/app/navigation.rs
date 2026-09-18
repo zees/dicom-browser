@@ -3,7 +3,8 @@ use std::sync::Arc;
 use log::info;
 
 use crate::backend::{
-    LoadState, NavigationTarget, QueryCancel, StudyQuery, looks_like_address_input, resolve_address,
+    LoadState, NavigationTarget, QueryCancel, StudyQuery, StudyQueryObserver,
+    looks_like_address_input, resolve_address,
 };
 use crate::config::{Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
@@ -12,10 +13,46 @@ use crate::ui::tree_view::{PendingScroll, TreeSelection, TreeViewState};
 use super::DicomBrowserApp;
 use super::browser_tab::QueryCheckin;
 use super::recent_items::RecentItemKind;
+use super::tree_update::StudyKey;
 use super::types::{
     BrowseHint, DiffSelection, DiffSource, PatientTag, PendingNavigation, SpecializedViewAction,
     TabContent, TabGroup, TaskResult, ViewerTab,
 };
+
+/// Forwards what a running top-level query learns to the UI thread, where the
+/// tab batches partials into the tree (plan-45 §3.3).
+struct QueryForwarder {
+    tx: std::sync::mpsc::Sender<TaskResult>,
+    browser_id: u64,
+    query_gen: u64,
+}
+
+impl StudyQueryObserver for QueryForwarder {
+    fn progress(&mut self, processed: usize, total: usize, parsed: usize) {
+        let _ = self.tx.send(TaskResult::PatientsLoadProgress {
+            browser_id: self.browser_id,
+            query_gen: self.query_gen,
+            processed,
+            total,
+            parsed,
+        });
+    }
+
+    fn partial(&mut self, patients: Vec<crate::backend::Patient>) {
+        if patients.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(TaskResult::PatientsPartial {
+            browser_id: self.browser_id,
+            query_gen: self.query_gen,
+            patients,
+        });
+    }
+
+    fn wants_partials(&self) -> bool {
+        true
+    }
+}
 
 /// Direction of a keyboard arrow-key move over the patient tree.
 #[derive(Clone, Copy)]
@@ -282,6 +319,9 @@ impl DicomBrowserApp {
         tab.tree_state = TreeViewState::from_patients(&tab.patients);
         tab.selection = TreeSelection::default();
         tab.patients_load_progress = None;
+        tab.partial_inbox.clear();
+        tab.partial_applied_at = None;
+        tab.read_during_scan.clear();
         tab.query_checkin = None;
         tab.query_cancel = None;
         tab.browse_hint = BrowseHint::None;
@@ -452,8 +492,12 @@ impl DicomBrowserApp {
         tab.patients = Vec::new();
         tab.tree_state = TreeViewState::from_patients(&tab.patients);
         tab.selection = TreeSelection::default();
+        tab.search_marks.clear();
         tab.loading_patients = true;
         tab.patients_load_progress = None;
+        tab.partial_inbox.clear();
+        tab.partial_applied_at = None;
+        tab.read_during_scan.clear();
         tab.folder_changed = false;
         tab.changed_patients.clear();
         tab.changed_studies.clear();
@@ -481,20 +525,12 @@ impl DicomBrowserApp {
                 patient_name: search_value,
                 ..StudyQuery::default()
             };
-            let tx_progress = tx.clone();
-            let result = backend.query_studies_cancellable(
-                &query,
-                &cancel,
-                &mut |processed, total, parsed| {
-                    let _ = tx_progress.send(TaskResult::PatientsLoadProgress {
-                        browser_id,
-                        query_gen,
-                        processed,
-                        total,
-                        parsed,
-                    });
-                },
-            );
+            let mut forwarder = QueryForwarder {
+                tx: tx.clone(),
+                browser_id,
+                query_gen,
+            };
+            let result = backend.query_studies_cancellable(&query, &cancel, &mut forwarder);
             let _ = tx.send(TaskResult::PatientsLoaded {
                 browser_id,
                 query_gen,
@@ -505,10 +541,13 @@ impl DicomBrowserApp {
 
     /// Stop the in-flight top-level query in `tab_idx` at the user's request.
     ///
-    /// Signals the backend to unwind, frees the tab immediately and bumps the
-    /// generation so a result already in flight is discarded. Backends that
-    /// persist partial work (the filesystem scan commits in chunks) keep it, so
-    /// a re-query resumes rather than restarts.
+    /// Signals the backend to unwind and frees the tab immediately. Clearing
+    /// `loading_patients` is what discards the query's late results — the
+    /// generation is deliberately *not* bumped, because it also guards the
+    /// series/instance loads the user started in the partial tree, which stays
+    /// on screen and browsable (plan-45 §3.4). Backends that persist partial
+    /// work (the filesystem scan commits in chunks) keep it, so a re-query
+    /// resumes rather than restarts.
     pub(super) fn stop_patient_query(&mut self, tab_idx: usize) {
         let tab = &mut self.browser_tabs[tab_idx];
         if !tab.loading_patients {
@@ -524,11 +563,24 @@ impl DicomBrowserApp {
         tab.loading_patients = false;
         tab.patients_load_progress = None;
         tab.query_checkin = None;
-        tab.query_generation += 1;
+        // Whatever arrived but was not merged yet is as good as what was; show it.
+        self.flush_partial_patients(tab_idx);
+        let tab = &mut self.browser_tabs[tab_idx];
+        tab.partial_applied_at = None;
+        // The index is as partial as what was read from it; re-reading would
+        // return the same.
+        tab.read_during_scan.clear();
         tab.browse_hint = BrowseHint::Stopped(elapsed_secs);
-        self.status = format!(
-            "Query stopped after {elapsed_secs}s — search for a specific patient name or ID"
-        );
+        let shown = tab.patients.len();
+        self.status = if shown > 0 {
+            format!(
+                "Query stopped after {elapsed_secs}s — showing the {shown} patient(s) found so far"
+            )
+        } else {
+            format!(
+                "Query stopped after {elapsed_secs}s — search for a specific patient name or ID"
+            )
+        };
     }
 
     /// Answer the check-in prompt in `tab_idx` with "keep waiting". The worker
@@ -571,6 +623,12 @@ impl DicomBrowserApp {
                 })
             })
         else {
+            // The query is still streaming patients in; the study may simply not
+            // have arrived yet. This runs again after every merge and on
+            // completion (plan-45).
+            if self.browser_tabs[tab_idx].loading_patients {
+                return;
+            }
             self.status = format!("Study not found: {target_study_uid}");
             self.browser_tabs[tab_idx].pending_navigation = None;
             return;
@@ -600,6 +658,7 @@ impl DicomBrowserApp {
                     .expect("backend should exist"),
             );
             let ctx = ctx.clone();
+            let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
             std::thread::spawn(move || {
                 let tx_item = tx.clone();
                 let ctx_item = ctx.clone();
@@ -607,8 +666,7 @@ impl DicomBrowserApp {
                     let _ = tx_item.send(TaskResult::SeriesStreamItem {
                         browser_id,
                         query_gen,
-                        pi,
-                        si,
+                        study: study.clone(),
                         series,
                     });
                     ctx_item.request_repaint();
@@ -616,8 +674,7 @@ impl DicomBrowserApp {
                 let _ = tx.send(TaskResult::SeriesStreamDone {
                     browser_id,
                     query_gen,
-                    pi,
-                    si,
+                    study,
                     result,
                 });
                 ctx.request_repaint();
@@ -672,14 +729,14 @@ impl DicomBrowserApp {
                     .expect("backend should exist"),
             );
             let ctx = ctx.clone();
+            let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
             std::thread::spawn(move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
                 let _ = tx.send(TaskResult::InstancesLoaded {
                     browser_id,
                     query_gen,
-                    pi,
-                    si,
-                    ri,
+                    study,
+                    series_uid,
                     search_gen: None,
                     result,
                 });

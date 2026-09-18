@@ -18,13 +18,55 @@ use super::parser::{
     InstanceRecord, group_into_patients, instance_attributes_from_record, record_matches_query,
 };
 use super::scan::{
-    FilesystemBackend, fs_series_read_workers, normalize_path_sep, open_series_object,
+    FilesystemBackend, FsScanProgress, ScanSink, fs_series_read_workers, normalize_path_sep,
+    open_series_object,
 };
 use crate::backend::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, QueryCancel,
-    RetrieveOutcome, RetrieveRef, Series, StudyQuery,
+    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, ProgressObserver,
+    QueryCancel, RetrieveOutcome, RetrieveRef, Series, StudyQuery, StudyQueryObserver,
 };
 use crate::dicomhelper::store_layout::{MAX_STORE_PATH_LEN, PathParts, relative_dirs};
+
+/// The records matching `query`, grouped into patients carrying study-level
+/// data only — what `query_studies` returns, and what each partial carries.
+fn studies_from_records(records: Vec<InstanceRecord>, query: &StudyQuery) -> Vec<Patient> {
+    let filtered: Vec<InstanceRecord> = records
+        .into_iter()
+        .filter(|r| record_matches_query(r, query))
+        .collect();
+    let mut patients = group_into_patients(filtered);
+    // Strip instances — only study-level data is requested here.
+    for patient in &mut patients {
+        for study in &mut patient.studies {
+            study.series.clear();
+            study.load_state = LoadState::NotLoaded;
+        }
+    }
+    patients
+}
+
+/// Forwards a scan's progress and index rows to a top-level query observer.
+struct ObserverSink<'a> {
+    observer: &'a mut dyn StudyQueryObserver,
+    query: &'a StudyQuery,
+}
+
+impl ScanSink for ObserverSink<'_> {
+    fn progress(&mut self, p: FsScanProgress) {
+        self.observer.progress(p.processed, p.total, p.parsed);
+    }
+
+    fn wants_records(&self) -> bool {
+        self.observer.wants_partials()
+    }
+
+    fn records(&mut self, records: Vec<InstanceRecord>) {
+        let patients = studies_from_records(records, self.query);
+        if !patients.is_empty() {
+            self.observer.partial(patients);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // DicomBackend implementation
@@ -44,30 +86,7 @@ impl DicomBackend for FilesystemBackend {
     }
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
-        debug!("FS query_studies: root={:?}", self.root_path);
-        self.with_db_connection(|conn| {
-            let records = self.scan_and_sync(conn, &QueryCancel::none(), &mut |_| {})?;
-            debug!("FS query_studies: {} records after scan", records.len());
-
-            let filtered: Vec<InstanceRecord> = records
-                .into_iter()
-                .filter(|r| record_matches_query(r, query))
-                .collect();
-            debug!("FS query_studies: {} records after filter", filtered.len());
-
-            let mut patients = group_into_patients(filtered);
-            info!("FS query_studies: {} patient(s) found", patients.len());
-
-            // Strip instances — only study-level data is requested here.
-            for patient in &mut patients {
-                for study in &mut patient.studies {
-                    study.series.clear();
-                    study.load_state = LoadState::NotLoaded;
-                }
-            }
-
-            Ok(patients)
-        })
+        self.query_studies_cancellable(query, &QueryCancel::none(), &mut ())
     }
 
     fn query_studies_with_progress(
@@ -75,47 +94,29 @@ impl DicomBackend for FilesystemBackend {
         query: &StudyQuery,
         on_progress: &mut dyn FnMut(usize, usize, usize),
     ) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_cancellable(query, &QueryCancel::none(), on_progress)
+        self.query_studies_cancellable(
+            query,
+            &QueryCancel::none(),
+            &mut ProgressObserver(on_progress),
+        )
     }
 
     fn query_studies_cancellable(
         &self,
         query: &StudyQuery,
         cancel: &QueryCancel,
-        on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
-        debug!("FS query_studies_with_progress: root={:?}", self.root_path);
+        debug!("FS query_studies: root={:?}", self.root_path);
         self.with_db_connection(|conn| {
-            let records = self.scan_and_sync(conn, cancel, &mut |p| {
-                on_progress(p.processed, p.total, p.parsed);
-            })?;
-            debug!(
-                "FS query_studies_with_progress: {} records after scan",
-                records.len()
-            );
-
-            let filtered: Vec<InstanceRecord> = records
-                .into_iter()
-                .filter(|r| record_matches_query(r, query))
-                .collect();
-            debug!(
-                "FS query_studies_with_progress: {} records after filter",
-                filtered.len()
-            );
-
-            let mut patients = group_into_patients(filtered);
-            info!(
-                "FS query_studies_with_progress: {} patient(s) found",
-                patients.len()
-            );
-
-            for patient in &mut patients {
-                for study in &mut patient.studies {
-                    study.series.clear();
-                    study.load_state = LoadState::NotLoaded;
-                }
-            }
-
+            let mut sink = ObserverSink {
+                observer: &mut *observer,
+                query,
+            };
+            let records = self.scan_and_sync(conn, cancel, &mut sink)?;
+            debug!("FS query_studies: {} records after scan", records.len());
+            let patients = studies_from_records(records, query);
+            info!("FS query_studies: {} patient(s) found", patients.len());
             Ok(patients)
         })
     }
@@ -579,6 +580,132 @@ impl FilesystemBackend {
             return self.root_path.clone();
         }
         dest_dir
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    //! Partial results while the scan runs (plan-45 §3.5).
+    use super::store_layout_tests::{backend, object, temp_env};
+    use super::*;
+    use crate::config::StoreLayout;
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Progress { total: usize },
+        Partial { studies: usize },
+    }
+
+    #[derive(Default)]
+    struct Recorder(Vec<Event>);
+
+    impl StudyQueryObserver for Recorder {
+        fn progress(&mut self, _processed: usize, total: usize, _parsed: usize) {
+            self.0.push(Event::Progress { total });
+        }
+        fn partial(&mut self, patients: Vec<Patient>) {
+            let studies = patients.iter().map(|p| p.studies.len()).sum();
+            self.0.push(Event::Partial { studies });
+        }
+        fn wants_partials(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_warm_index_is_shown_before_the_folder_is_listed() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        be.store_instance_object(&object("1.2.826.0.1.3680043.9.7777.100"))
+            .unwrap();
+        // First query indexes the folder.
+        be.query_studies(&StudyQuery::default()).unwrap();
+
+        let mut rec = Recorder::default();
+        let patients = be
+            .query_studies_cancellable(&StudyQuery::default(), &QueryCancel::none(), &mut rec)
+            .unwrap();
+
+        assert_eq!(patients.len(), 1);
+        assert_eq!(
+            rec.0.first(),
+            Some(&Event::Partial { studies: 1 }),
+            "the snapshot must come before any scan progress: {:?}",
+            rec.0
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cold_scan_reports_committed_chunks_as_it_goes() {
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        // More than one `SCAN_TXN_CHUNK` (512) of files, written straight to
+        // disk so the index has never seen them.
+        for i in 0..600 {
+            let sop = format!("1.2.826.0.1.3680043.9.7777.2.{i}");
+            object(&sop)
+                .write_to_file(dir.join(format!("{sop}.dcm")))
+                .unwrap();
+        }
+
+        let mut rec = Recorder::default();
+        let patients = be
+            .query_studies_cancellable(&StudyQuery::default(), &QueryCancel::none(), &mut rec)
+            .unwrap();
+
+        assert_eq!(patients.len(), 1);
+        let partials = rec
+            .0
+            .iter()
+            .filter(|e| matches!(e, Event::Partial { .. }))
+            .count();
+        assert!(
+            partials >= 1,
+            "no partial before the scan finished: {:?}",
+            rec.0.len()
+        );
+        // Each partial follows the progress report of the file that completed
+        // its chunk, i.e. it arrives while the scan is still running.
+        let first_partial = rec
+            .0
+            .iter()
+            .position(|e| matches!(e, Event::Partial { .. }));
+        let last_progress = rec
+            .0
+            .iter()
+            .rposition(|e| matches!(e, Event::Progress { .. }));
+        assert!(
+            first_partial < last_progress,
+            "partials only arrived at the end"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_query_without_a_partial_consumer_emits_none() {
+        struct ProgressOnly(usize);
+        impl StudyQueryObserver for ProgressOnly {
+            fn partial(&mut self, _patients: Vec<Patient>) {
+                self.0 += 1;
+            }
+        }
+
+        let (dir, db) = temp_env();
+        let be = backend(&dir, &db, StoreLayout::Flat);
+        be.store_instance_object(&object("1.2.826.0.1.3680043.9.7777.300"))
+            .unwrap();
+        be.query_studies(&StudyQuery::default()).unwrap();
+
+        let mut obs = ProgressOnly(0);
+        be.query_studies_cancellable(&StudyQuery::default(), &QueryCancel::none(), &mut obs)
+            .unwrap();
+
+        assert_eq!(
+            obs.0, 0,
+            "no snapshot read for a caller that does not want partials"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

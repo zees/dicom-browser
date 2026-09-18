@@ -17,6 +17,11 @@ use super::TempDirGuard;
 use super::search::SearchUiState;
 use super::types::{BrowseHint, PendingNavigation};
 
+/// Minimum time between merges of partial query results into the tree
+/// (plan-45 §3.3): often enough to look live, rarely enough that the list the
+/// user is reading does not reflow every frame.
+pub const PARTIAL_APPLY_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Check-in schedule for an in-flight top-level query.
 ///
 /// A slow query is never cancelled on a timer — once `due` passes, the tab asks
@@ -156,6 +161,18 @@ pub(super) struct BrowserTab {
     pub query_cancel: Option<QueryCancel>,
     // Message shown in the empty browser tree (stopped / connect-without-query).
     pub browse_hint: BrowseHint,
+    /// Partial query results received but not merged into the tree yet
+    /// (plan-45 §3.3). Merged at most every [`PARTIAL_APPLY_INTERVAL`] so a
+    /// fast-streaming query does not reflow the list every frame.
+    pub partial_inbox: Vec<Patient>,
+    /// When partials were last merged into the tree. `Some` means this query
+    /// has shown partial results, so its final result must be reconciled into
+    /// the tree rather than replace it.
+    pub partial_applied_at: Option<std::time::Instant>,
+    /// Filesystem only: studies whose series or instances were read while the
+    /// scan was still filling the index, and so may be incomplete. Re-read once
+    /// the scan is done (plan-45 §3.5). Keyed by Study Instance UID.
+    pub read_during_scan: std::collections::HashSet<String>,
 
     // Deferred navigation extracted from an address with /study.../series.../instance...
     pub pending_navigation: Option<PendingNavigation>,
@@ -203,6 +220,9 @@ impl BrowserTab {
             query_checkin: None,
             query_cancel: None,
             browse_hint: BrowseHint::None,
+            partial_inbox: Vec::new(),
+            partial_applied_at: None,
+            read_during_scan: std::collections::HashSet::new(),
             pending_navigation: None,
             search: SearchUiState::default(),
             search_marks: SearchMarks::default(),
@@ -248,5 +268,11 @@ impl BrowserTab {
 
     pub fn is_loading(&self) -> bool {
         self.loading_patients
+    }
+
+    /// Whether this tab browses a local folder, whose series and instance
+    /// queries read the same index a running scan is still filling.
+    pub fn is_filesystem(&self) -> bool {
+        matches!(self.connection, Some(Connection::FileSystem(_)))
     }
 }

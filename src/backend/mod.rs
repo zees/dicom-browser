@@ -102,6 +102,45 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
 }
 
 // ---------------------------------------------------------------------------
+// Top-level query observer
+// ---------------------------------------------------------------------------
+
+/// Receives what a running top-level query learns before it returns
+/// (plan-45 §3.2).
+pub trait StudyQueryObserver {
+    /// `(processed, total, parsed)`; `total == 0` means the total is not known
+    /// yet (a filesystem scan still enumerating).
+    fn progress(&mut self, _processed: usize, _total: usize, _parsed: usize) {}
+
+    /// Patients and studies known so far. Additive and allowed to repeat: a
+    /// patient already delivered may come again with more studies, and a study
+    /// may come again. The receiver merges by `(patient_id, study_uid)`, so a
+    /// backend never needs to remember what it sent. Studies carry
+    /// `load_state = NotLoaded` and no series.
+    fn partial(&mut self, _patients: Vec<Patient>) {}
+
+    /// Whether [`partial`](Self::partial) is consumed. A backend may skip
+    /// work that only exists to produce partials (the filesystem backend's
+    /// warm-index snapshot) when it is not.
+    fn wants_partials(&self) -> bool {
+        false
+    }
+}
+
+/// An observer that wants nothing.
+impl StudyQueryObserver for () {}
+
+/// An observer that only forwards progress, for callers of the older
+/// closure-based entry points.
+pub struct ProgressObserver<F: FnMut(usize, usize, usize)>(pub F);
+
+impl<F: FnMut(usize, usize, usize)> StudyQueryObserver for ProgressObserver<F> {
+    fn progress(&mut self, processed: usize, total: usize, parsed: usize) {
+        (self.0)(processed, total, parsed)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Backend trait
 // ---------------------------------------------------------------------------
 
@@ -132,22 +171,28 @@ pub trait DicomBackend: Send + Sync {
         self.query_studies(query)
     }
 
-    /// Cancellable, progress-aware variant of the top-level query.
+    /// Cancellable, progress-aware, streaming variant of the top-level query.
     ///
     /// The `cancel` handle carries an explicit stop, set only when the user
     /// stops the query — nothing cancels it on a timer, so a slow-but-healthy
     /// query (indexing a large folder on a network share) runs to completion.
     /// Backends override this to abort promptly once
-    /// [`QueryCancel::is_cancelled`] becomes true and to report progress, which
-    /// is what the UI shows the user when it checks back. The default
-    /// implementation ignores cancellation and simply runs to completion.
+    /// [`QueryCancel::is_cancelled`] becomes true, to report progress, and to
+    /// hand over patients as they become known through
+    /// [`StudyQueryObserver::partial`] so the tree fills in while the query
+    /// runs (plan-45). The **returned value stays authoritative**: it is the
+    /// complete result, and partials are only a preview of it. The default
+    /// implementation ignores cancellation, emits no partials and simply runs
+    /// to completion.
     fn query_studies_cancellable(
         &self,
         query: &StudyQuery,
         _cancel: &QueryCancel,
-        on_progress: &mut dyn FnMut(usize, usize, usize),
+        observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
-        self.query_studies_with_progress(query, on_progress)
+        self.query_studies_with_progress(query, &mut |processed, total, parsed| {
+            observer.progress(processed, total, parsed)
+        })
     }
 
     /// Study Root C-FIND at SERIES level for a given Study Instance UID.

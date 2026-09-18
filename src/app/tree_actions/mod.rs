@@ -27,6 +27,7 @@ use crate::ui::tree_view::{TreeAction, TreeSelection};
 use super::DicomBrowserApp;
 use super::dose_worker::{FirstImageGate, load_dose_selection};
 use super::series_worker::decode_series_frames;
+use super::tree_update::StudyKey;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
 };
@@ -244,6 +245,8 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
+                    let study =
+                        StudyKey::of(&self.browser_tabs[self.active_browser].patients, pi, si);
                     std::thread::spawn(move || {
                         let tx_item = tx.clone();
                         let ctx_item = ctx.clone();
@@ -251,8 +254,7 @@ impl DicomBrowserApp {
                             let _ = tx_item.send(TaskResult::SeriesStreamItem {
                                 browser_id,
                                 query_gen,
-                                pi,
-                                si,
+                                study: study.clone(),
                                 series,
                             });
                             ctx_item.request_repaint();
@@ -260,8 +262,7 @@ impl DicomBrowserApp {
                         let _ = tx.send(TaskResult::SeriesStreamDone {
                             browser_id,
                             query_gen,
-                            pi,
-                            si,
+                            study,
                             result,
                         });
                         ctx.request_repaint();
@@ -302,14 +303,15 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
+                    let study =
+                        StudyKey::of(&self.browser_tabs[self.active_browser].patients, pi, si);
                     std::thread::spawn(move || {
                         let result = backend.query_instances(&study_uid, &series_uid, &modality);
                         let _ = tx.send(TaskResult::InstancesLoaded {
                             browser_id,
                             query_gen,
-                            pi,
-                            si,
-                            ri,
+                            study,
+                            series_uid,
                             search_gen: None,
                             result,
                         });

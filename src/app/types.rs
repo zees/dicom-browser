@@ -1,5 +1,6 @@
 use dicom_object::DefaultDicomObject;
 
+use super::tree_update::StudyKey;
 use crate::backend::delete::DeleteTarget;
 use crate::backend::references::InstanceReference;
 use crate::backend::{BackendError, Instance, Patient, Series};
@@ -93,6 +94,25 @@ pub(super) enum TaskResult {
         /// Entries were lost, so no per-scope claim can be trusted.
         truncated: bool,
     },
+    /// Patients/studies the running top-level query has found so far
+    /// (plan-45). Merged into the tree by identity; may repeat.
+    PatientsPartial {
+        browser_id: u64,
+        query_gen: u64,
+        patients: Vec<Patient>,
+    },
+    /// A study's series (and the instances of series that were loaded) read
+    /// again after a filesystem scan finished, because they were first read
+    /// from a half-built index (plan-45 §3.5).
+    StudyReloaded {
+        browser_id: u64,
+        query_gen: u64,
+        study: StudyKey,
+        series: Vec<Series>,
+        /// `(series_uid, instances)` for the series whose instance list was
+        /// loaded before.
+        instances: Vec<(String, Vec<Instance>)>,
+    },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         browser_id: u64,
@@ -107,26 +127,25 @@ pub(super) enum TaskResult {
         query_gen: u64,
         result: Result<String, String>,
     },
+    /// Tree results below are addressed by identity, not position: the tree
+    /// can gain or lose patients while the worker runs (plan-45 §3.1).
     SeriesStreamItem {
         browser_id: u64,
         query_gen: u64,
-        pi: usize,
-        si: usize,
+        study: StudyKey,
         series: Series,
     },
     SeriesStreamDone {
         browser_id: u64,
         query_gen: u64,
-        pi: usize,
-        si: usize,
+        study: StudyKey,
         result: Result<(), BackendError>,
     },
     InstancesLoaded {
         browser_id: u64,
         query_gen: u64,
-        pi: usize,
-        si: usize,
-        ri: usize,
+        study: StudyKey,
+        series_uid: String,
         /// Set to the active search generation when triggered by a search query;
         /// `None` for normal tree-expand loads.
         search_gen: Option<u64>,

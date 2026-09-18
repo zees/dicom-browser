@@ -61,6 +61,7 @@ impl DicomBrowserApp {
         }
 
         self.drain_task_results(ui);
+        self.apply_partial_patients(ui.ctx());
         self.release_pending_frames();
         self.finalize_completed_mpr_builds(ui);
 
@@ -113,6 +114,18 @@ impl DicomBrowserApp {
                     scopes,
                     truncated,
                 } => self.on_changes_polled(&browser_ids, &scopes, truncated, ui.ctx()),
+                TaskResult::PatientsPartial {
+                    browser_id,
+                    query_gen,
+                    patients,
+                } => self.on_patients_partial(browser_id, query_gen, patients),
+                TaskResult::StudyReloaded {
+                    browser_id,
+                    query_gen,
+                    study,
+                    series,
+                    instances,
+                } => self.on_study_reloaded(browser_id, query_gen, &study, series, instances),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,
@@ -126,27 +139,31 @@ impl DicomBrowserApp {
                 TaskResult::SeriesStreamItem {
                     browser_id,
                     query_gen,
-                    pi,
-                    si,
+                    study,
                     series,
-                } => self.on_series_stream_item(browser_id, query_gen, pi, si, series),
+                } => self.on_series_stream_item(browser_id, query_gen, &study, series),
                 TaskResult::SeriesStreamDone {
                     browser_id,
                     query_gen,
-                    pi,
-                    si,
+                    study,
                     result,
-                } => self.on_series_stream_done(browser_id, query_gen, pi, si, result, ui),
+                } => self.on_series_stream_done(browser_id, query_gen, &study, result, ui),
                 TaskResult::InstancesLoaded {
                     browser_id,
                     query_gen,
-                    pi,
-                    si,
-                    ri,
+                    study,
+                    series_uid,
                     search_gen,
                     result,
-                } => self
-                    .on_instances_loaded(browser_id, query_gen, pi, si, ri, search_gen, result, ui),
+                } => self.on_instances_loaded(
+                    browser_id,
+                    query_gen,
+                    &study,
+                    &series_uid,
+                    search_gen,
+                    result,
+                    ui,
+                ),
                 TaskResult::InstanceFileReady {
                     tab_idx,
                     series_desc,

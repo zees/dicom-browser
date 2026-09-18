@@ -470,6 +470,22 @@ impl DicomBrowserApp {
             ui.ctx().request_repaint();
         }
 
+        // A stopped query keeps the patients it had found (plan-45), so say
+        // the list is partial above them.
+        if !self.browser_tabs[self.active_browser].loading_patients
+            && !self.browser_tabs[self.active_browser].patients.is_empty()
+            && let crate::app::types::BrowseHint::Stopped(secs) =
+                &self.browser_tabs[self.active_browser].browse_hint
+        {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ You stopped the query after {secs} s — this list may be incomplete. \
+                     Press Connect to run it again."
+                ))
+                .color(Color32::from_rgb(0xb0, 0x60, 0x00)),
+            );
+        }
+
         // Empty-state hint: connected without querying, or the last
         // query timed out. Both ask the user to search.
         if !self.browser_tabs[self.active_browser].loading_patients
