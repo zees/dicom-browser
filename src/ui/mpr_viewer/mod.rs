@@ -138,7 +138,7 @@ pub struct MprViewer {
     // ── Patient demographics (displayed in the info pane) ────────────────────
     pub patient: PatientInfo,
     active_info_pane: InfoPaneKind,
-    /// Active pane in the sidebar Meta Information section. `None` means the
+    /// Active pane in the sidebar Info Panes section. `None` means the
     /// section is collapsed. Only one meta pane can be open at a time.
     active_meta_pane: Option<InfoPaneKind>,
     rt_plan: Option<RtPlan>,

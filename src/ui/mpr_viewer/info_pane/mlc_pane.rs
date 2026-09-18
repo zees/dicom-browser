@@ -57,12 +57,37 @@ pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
         });
 
     ui.add_space(4.0);
-    ui.checkbox(&mut viewer.bev_state.mlc_full_leaves, "Full leaves")
-        .on_hover_text(
-            "Draw every leaf at its full length, as the MLC viewer does.\n\
-             Off: only the leaves that move during the beam are drawn, faded \
-             back from their tips so they do not cover the anatomy.",
-        );
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut viewer.bev_state.mlc_full_leaves, "Full leaves")
+            .on_hover_text(
+                "Draw every leaf at its full length, as the MLC viewer does.\n\
+                 Off: only the leaves that move during the beam are drawn, faded \
+                 back from their tips so they do not cover the anatomy.",
+            );
+        ui.separator();
+        for (mode, label, tip) in [
+            (
+                MlcBackground::Image,
+                "Image",
+                "The reconstructed slice in the beam's isocenter plane, with the ROIs cut by that same plane.",
+            ),
+            (
+                MlcBackground::RoiProjection,
+                "ROIs",
+                "No image: every visible ROI drawn as the shadow it casts on the isocenter plane — its whole extent as the beam sees it, not a cross-section.",
+            ),
+        ] {
+            let active = viewer.bev_state.mlc_background == mode;
+            if ui
+                .selectable_label(active, RichText::new(label).small().color(TEXT_PRIMARY))
+                .on_hover_text(tip)
+                .clicked()
+                && !active
+            {
+                viewer.bev_state.mlc_background = mode;
+            }
+        }
+    });
 
     // Control-point scrubber. The pane itself steps on plain scroll, which is
     // one control point per notch and says nothing about where in the beam that
@@ -96,32 +121,6 @@ pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
             viewer.set_bev_control_point(cp);
         }
     }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        for (mode, label, tip) in [
-            (
-                MlcBackground::Image,
-                "Image",
-                "The reconstructed slice in the beam's isocenter plane, with the ROIs cut by that same plane.",
-            ),
-            (
-                MlcBackground::RoiProjection,
-                "ROIs",
-                "No image: every visible ROI drawn as the shadow it casts on the isocenter plane — its whole extent as the beam sees it, not a cross-section.",
-            ),
-        ] {
-            let active = viewer.bev_state.mlc_background == mode;
-            if ui
-                .selectable_label(active, RichText::new(label).small().color(TEXT_PRIMARY))
-                .on_hover_text(tip)
-                .clicked()
-                && !active
-            {
-                viewer.bev_state.mlc_background = mode;
-            }
-        }
-    });
 }
 
 /// Beam-geometry-keyed ROI shadows for [`MlcBackground::RoiProjection`].

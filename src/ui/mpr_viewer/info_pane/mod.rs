@@ -30,6 +30,9 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(170, 170, 170);
 const TAB_ACTIVE_FILL: Color32 = Color32::from_rgb(54, 92, 138);
 const TAB_IDLE_FILL: Color32 = Color32::from_rgb(36, 36, 36);
 const TAB_STROKE: Color32 = Color32::from_rgb(96, 96, 96);
+const SECTION_DIVIDER: Color32 = Color32::from_rgb(120, 120, 120);
+const SUBMENU_FILL: Color32 = Color32::from_rgb(24, 34, 48);
+const SUBMENU_TITLE: Color32 = Color32::from_rgb(150, 190, 235);
 
 type RenderFn = fn(
     &mut MprViewer,
@@ -43,7 +46,7 @@ type RenderFn = fn(
 enum PaneCategory {
     /// Renders in the 4th quadrant; mutually exclusive with other View panes.
     View,
-    /// Renders in the sidebar Meta Information section; mutually exclusive
+    /// Renders in the sidebar Info Panes section; mutually exclusive
     /// with other Meta panes but independent of the active View pane.
     Meta,
 }
@@ -155,13 +158,11 @@ pub(super) fn show_info_sidebar(
 
         if !viewer.loaded_instances.is_empty() {
             ui.separator();
-            ui.label(
-                RichText::new("Loaded Instances")
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(4.0);
-            show_loaded_instances(viewer, ui);
+            let title = format!("Loaded Instances ({})", viewer.loaded_instances.len());
+            egui::CollapsingHeader::new(RichText::new(title).strong().color(TEXT_PRIMARY))
+                .id_salt("mpr_sidebar_loaded_instances")
+                .default_open(false)
+                .show(ui, |ui| show_loaded_instances(viewer, ui));
         }
 
         if !viewer.alt_bases.is_empty() {
@@ -172,23 +173,23 @@ pub(super) fn show_info_sidebar(
         }
 
         ui.separator();
-        ui.label(RichText::new("Center").strong().color(TEXT_PRIMARY));
-        ui.add_space(4.0);
-        show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
+        egui::CollapsingHeader::new(RichText::new("Center").strong().color(TEXT_PRIMARY))
+            .id_salt("mpr_sidebar_center")
+            .default_open(false)
+            .show(ui, |ui| {
+                show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
+            });
 
-        ui.separator();
+        section_divider(ui);
         ui.label(RichText::new("View Panes").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
         show_view_pane_buttons(viewer, ui);
+        show_view_pane_options(viewer, ui);
 
-        ui.separator();
-        ui.label(
-            RichText::new("Meta Information")
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+        section_divider(ui);
+        ui.label(RichText::new("Info Panes").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
-        show_meta_info_section(viewer, ui, vol_dims, spacing, dirty);
+        show_info_pane_section(viewer, ui, vol_dims, spacing, dirty);
 
         ui.style_mut().visuals.override_text_color = None;
     });
@@ -252,102 +253,146 @@ fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui) {
     }
 }
 
-fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
-    let visible_view_plugins: Vec<&'static InfoPanePlugin> = INFO_PANES
-        .iter()
-        .filter(|p| p.category == PaneCategory::View && (p.is_visible)(viewer))
-        .collect();
+/// Heavier rule between the sidebar's major groups (View Panes, Info Panes),
+/// so they don't read as siblings of the thin-separated sections above.
+fn section_divider(ui: &mut Ui) {
+    ui.add_space(8.0);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 1.0, SECTION_DIVIDER);
+    ui.add_space(6.0);
+}
 
+/// Two-column grid of equally sized pane buttons, shared by the View and Info
+/// pane selectors. Returns the kind whose button was clicked; the caller
+/// applies it, so `viewer` is only read while the grid is being laid out.
+fn pane_button_grid(
+    ui: &mut Ui,
+    id_salt: &str,
+    viewer: &MprViewer,
+    plugins: &[&'static InfoPanePlugin],
+    is_active: impl Fn(InfoPaneKind) -> bool,
+) -> Option<InfoPaneKind> {
     let btn_w = ((ui.available_width() - 4.0) / 2.0).max(1.0);
+    let mut clicked = None;
 
-    egui::Grid::new("view_pane_buttons")
+    egui::Grid::new(id_salt)
         .num_columns(2)
         .spacing([4.0, 4.0])
         .show(ui, |ui| {
-            for (i, plugin) in visible_view_plugins.iter().enumerate() {
-                let selected = viewer.active_info_pane == plugin.kind;
+            for (i, plugin) in plugins.iter().enumerate() {
                 let label = RichText::new(pane_button_label(plugin, viewer))
                     .size(12.0)
                     .color(TEXT_PRIMARY);
                 let button = egui::Button::new(label)
-                    .fill(if selected {
+                    .fill(if is_active(plugin.kind) {
                         TAB_ACTIVE_FILL
                     } else {
                         TAB_IDLE_FILL
                     })
                     .stroke(egui::Stroke::new(1.0, TAB_STROKE));
                 if ui.add_sized([btn_w, 22.0], button).clicked() {
-                    viewer.active_info_pane = plugin.kind;
-                    if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
-                        && !pane_supports_maximize(plugin.kind)
-                    {
-                        viewer.maximized_quadrant = None;
-                    }
+                    clicked = Some(plugin.kind);
                 }
                 if (i + 1) % 2 == 0 {
                     ui.end_row();
                 }
             }
-            if !visible_view_plugins.len().is_multiple_of(2) {
+            if !plugins.len().is_multiple_of(2) {
                 ui.label("");
                 ui.end_row();
             }
         });
+    clicked
 }
 
-fn show_meta_info_section(
+fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
+    let visible_view_plugins: Vec<&'static InfoPanePlugin> = INFO_PANES
+        .iter()
+        .filter(|p| p.category == PaneCategory::View && (p.is_visible)(viewer))
+        .collect();
+
+    let active = viewer.active_info_pane;
+    if let Some(kind) = pane_button_grid(
+        ui,
+        "view_pane_buttons",
+        viewer,
+        &visible_view_plugins,
+        |k| k == active,
+    ) {
+        viewer.active_info_pane = kind;
+        if viewer.maximized_quadrant == Some(MaximizedQuadrant::InfoPane)
+            && !pane_supports_maximize(kind)
+        {
+            viewer.maximized_quadrant = None;
+        }
+    }
+}
+
+/// Sidebar controls that belong to the active View pane (3D display toggles,
+/// MLC beam/control point). Drawn in a tinted box, outlined in the selected
+/// button's colour, directly under the View pane buttons so it reads as a
+/// sub-menu of that pane rather than a section of its own.
+fn show_view_pane_options(viewer: &mut MprViewer, ui: &mut Ui) {
+    let (title, show): (&str, fn(&mut MprViewer, &mut Ui)) = match viewer.active_info_pane {
+        InfoPaneKind::ThreeD => ("Display Options", show_threed_meta_controls),
+        InfoPaneKind::MlcView => ("Beam Details", show_mlc_beam_selector),
+        _ => return,
+    };
+
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(SUBMENU_FILL)
+        .stroke(Stroke::new(1.0, TAB_ACTIVE_FILL))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .strong()
+                    .size(12.0)
+                    .color(SUBMENU_TITLE),
+            );
+            ui.add_space(2.0);
+            show(viewer, ui);
+        });
+}
+
+fn show_info_pane_section(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
     spacing: (f32, f32, f32),
     dirty: &mut PaneDirtyFlags,
 ) {
-    // Context-sensitive controls for the active View pane.
-    if viewer.active_info_pane == InfoPaneKind::ThreeD {
-        show_threed_meta_controls(viewer, ui);
-        ui.add_space(6.0);
-    }
-    if viewer.active_info_pane == InfoPaneKind::MlcView {
-        show_mlc_beam_selector(viewer, ui);
-        ui.add_space(6.0);
-    }
-
-    // Toggle buttons for visible Meta panes — mutually exclusive.
+    // Toggle buttons for visible Info panes — mutually exclusive, and a click
+    // on the open one closes it.
     let visible_meta: Vec<&'static InfoPanePlugin> = INFO_PANES
         .iter()
         .filter(|p| p.category == PaneCategory::Meta && (p.is_visible)(viewer))
         .collect();
 
     if visible_meta.is_empty() {
-        if viewer.active_info_pane != InfoPaneKind::ThreeD {
-            ui.label(
-                RichText::new("No meta data available.")
-                    .small()
-                    .italics()
-                    .color(TEXT_MUTED),
-            );
-        }
+        ui.label(
+            RichText::new("No info panes available.")
+                .small()
+                .italics()
+                .color(TEXT_MUTED),
+        );
         return;
     }
 
-    ui.horizontal_wrapped(|ui| {
-        for plugin in &visible_meta {
-            let active = viewer.active_meta_pane == Some(plugin.kind);
-            let label = RichText::new(pane_button_label(plugin, viewer))
-                .size(12.0)
-                .color(TEXT_PRIMARY);
-            let btn = egui::Button::new(label)
-                .fill(if active {
-                    TAB_ACTIVE_FILL
-                } else {
-                    TAB_IDLE_FILL
-                })
-                .stroke(egui::Stroke::new(1.0, TAB_STROKE));
-            if ui.add(btn).clicked() {
-                viewer.active_meta_pane = if active { None } else { Some(plugin.kind) };
-            }
-        }
-    });
+    let active = viewer.active_meta_pane;
+    if let Some(kind) = pane_button_grid(ui, "info_pane_buttons", viewer, &visible_meta, |k| {
+        active == Some(k)
+    }) {
+        viewer.active_meta_pane = if active == Some(kind) {
+            None
+        } else {
+            Some(kind)
+        };
+    }
 
     // Content for the active meta pane.
     let Some(meta_kind) = viewer.active_meta_pane else {
@@ -360,7 +405,7 @@ fn show_meta_info_section(
     ui.add_space(4.0);
     ui.separator();
 
-    // The meta section is the last thing in the sidebar, so it may use all the
+    // The Info Panes section is the last thing in the sidebar, so it may use all the
     // room left below it: a fixed cap would scroll the pane while empty space
     // sits underneath. `auto_shrink` is off on the x-axis so the content (and
     // the scrollbar) spans the full sidebar width instead of hugging the

@@ -122,9 +122,11 @@ A filled slice carries a neighbour's pixels but is not an instance, so the eye b
 The far-right sidebar is always visible and contains:
 
 - **Patient** summary (top).
-- **Loaded Instances** (when RT/registration objects are attached).
-- **Center** (cursor coordinates).
-- **Pane selector** buttons.
+- **Loaded Instances** (when RT/registration objects are attached) — collapsed by default.
+- **Center** (cursor coordinates) — collapsed by default.
+- **View Panes** and **Info Panes** selector buttons.
+
+Click the header of **Loaded Instances** or **Center** to unfold it; each remembers its state for the rest of the session.
 
 ### Patient Summary
 
@@ -158,8 +160,8 @@ Dragging any value moves the cursor to the new position, updating all three view
 
 Below the cursor section, buttons switch between the available panes. Only panes relevant to the currently loaded data are shown; the active pane's button is highlighted. There are two groups:
 
-- **View panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**.
-- **Meta panes** (independent of the View pane) render inside the sidebar: **ROIs**, **Dose**, **Geometry**.
+- **View Panes** (mutually exclusive) render in the bottom-right quadrant: **3D**, **MLC**, **DVH**, **Overlay**. When **3D** or **MLC** is selected, a tinted box outlined in blue opens directly under the buttons with that pane's own sidebar controls — **Display Options** for 3D, **Beam Details** for MLC.
+- **Info Panes** (independent of the View pane, below a heavier divider) render inside the sidebar: **ROIs**, **Dose**, **Geometry**. At most one is open; clicking the open one's button closes it again.
 
 The **3D**, **DVH**, and **MLC** View panes have a **⛶** button (top-right) to maximise the pane over all four viewports; **⊟** restores the four-quadrant layout.
 
@@ -225,7 +227,7 @@ A beam's-eye view at the beam isocenter plane:
 - The figure's hands are tinted so its left and right read at a glance, and the nose is blue so its front does. Which hand is red is a convention, not a standard, so it is a setting: *Settings → Image → Figure hand colours* offers red on the patient's **right** (default) or the nautical port/starboard reading, red on the patient's **left**. Only the two colours swap; the figure's shape and everything it says about the patient's orientation stay the same.
 - Zoom and pan for close inspection; the pane fills the whole content area.
 
-**Controls** (in the sidebar Meta section while MLC is active): a **Beam** dropdown, the **Full leaves** checkbox, a **control-point slider** reading `CP n / total` that scrubs the whole beam (the pane itself also steps one control point per scroll notch), and the *Image* / *ROIs* background switch. The leaf and background settings are saved with a workspace. The current **CP**, **Gantry**, **Collimator** and **Table** angles are written into the overlay at the top-left of the pane itself.
+**Controls** (in the sidebar's **Beam Details** box while MLC is active): a **Beam** dropdown, the **Full leaves** checkbox, a **control-point slider** reading `CP n / total` that scrubs the whole beam (the pane itself also steps one control point per scroll notch), and the *Image* / *ROIs* background switch. The leaf and background settings are saved with a workspace. The current **CP**, **Gantry**, **Collimator** and **Table** angles are written into the overlay at the top-left of the pane itself.
 
 > For a larger, dedicated multi-leaf-collimator inspector with beam and leaf-position tables, use the [MLC viewer](viewers.md#mlc-viewer) tab (**View MLC Leaves**).
 
@@ -264,7 +266,7 @@ Adjust the blend slider to smoothly transition between the two images and evalua
 
 ---
 
-## Meta Panes
+## Info Panes
 
 ### ROIs Pane
 
