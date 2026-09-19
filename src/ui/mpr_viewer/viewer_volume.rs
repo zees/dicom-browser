@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame};
 
-use super::{BaseImageSet, MprViewer};
+use super::{BaseImageSet, InfoPaneKind, MaximizedQuadrant, MprViewer};
 
 type PrepareForBuildResult = (
     Vec<RawFrame>,
@@ -203,6 +203,21 @@ impl MprViewer {
         let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
+        // A registration tab has nothing for the 3D pane to show, so bring up
+        // the Overlay pane in place of the automatic defaults (3D, or the
+        // initial MLC view that has no plan here). Any other pane was chosen
+        // on purpose — by the user while the secondary loaded, or by a
+        // workspace restore — and is kept.
+        if matches!(
+            self.active_info_pane,
+            InfoPaneKind::ThreeD | InfoPaneKind::MlcView
+        ) {
+            self.active_info_pane = InfoPaneKind::Registration;
+            // The Overlay pane cannot be maximized.
+            if self.maximized_quadrant == Some(MaximizedQuadrant::InfoPane) {
+                self.maximized_quadrant = None;
+            }
+        }
         for vp in &mut self.viewports {
             vp.invalidate();
         }

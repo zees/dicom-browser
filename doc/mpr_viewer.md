@@ -247,7 +247,7 @@ Select which structures appear by ticking their **DVH** column in the **ROIs** p
 
 ### Overlay Pane
 
-**Button:** `Overlay` — **when shown:** a Spatial Registration has been loaded and the secondary image set is overlaid on the primary image set.
+**Button:** `Overlay` — **when shown:** a Spatial Registration has been loaded and the secondary image set is overlaid on the primary image set. It becomes the active pane as soon as the secondary image set has loaded, unless you have already picked a pane other than 3D.
 
 The data sets are named as in the IHE-RO **MMRO-III** profile (Multimodality Image Registration for Radiation Oncology):
 
