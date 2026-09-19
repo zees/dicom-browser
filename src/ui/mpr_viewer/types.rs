@@ -74,6 +74,16 @@ pub(super) enum MaximizedQuadrant {
     InfoPane,
 }
 
+/// What an edit-mode left-drag does to the secondary image set of a
+/// registration, decided by where in the viewport the drag starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RegEditGesture {
+    /// Shift it within the viewport plane.
+    Translate,
+    /// Rotate it about the viewport's normal through the crosshair.
+    Rotate,
+}
+
 #[derive(Default)]
 pub(super) struct PaneDirtyFlags {
     pub(super) axial: bool,

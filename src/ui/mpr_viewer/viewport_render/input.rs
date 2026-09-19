@@ -5,7 +5,7 @@ use super::super::geometry;
 use super::super::slice_extraction::{dose_sample_trilinear, fit_scale_phys, plane_phys_size};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags, Plane,
-    PointMarker, next_point_label,
+    PointMarker, RegEditGesture, next_point_label,
 };
 use super::ViewportTransform;
 
@@ -182,6 +182,130 @@ pub(super) fn handle_left_drag(
         // (Keep geometry_drag while the button is held but below drag threshold.)
         viewer.geometry_drag = None;
     }
+}
+
+/// Radius of the registration edit guide circle around the viewport centre:
+/// an edit-mode drag that starts inside it shifts the secondary image set,
+/// one that starts outside rotates it.
+pub(super) fn reg_edit_radius(rect: Rect) -> f32 {
+    0.3 * rect.width().min(rect.height())
+}
+
+/// Patient-space directions (LPS, unit length) of screen +x and screen +y
+/// (down) in a viewport, read off the primary volume's axes the way the
+/// slice is laid out: coronal and sagittal draw increasing Z upwards.
+fn screen_axes_patient(plane: Plane, iop: [f32; 6]) -> ([f32; 3], [f32; 3]) {
+    let col = [iop[0], iop[1], iop[2]];
+    let row = [iop[3], iop[4], iop[5]];
+    let down_z = geometry::scale3(geometry::cross3(col, row), -1.0);
+    match plane {
+        Plane::Axial => (col, row),
+        Plane::Coronal => (col, down_z),
+        Plane::Sagittal => (row, down_z),
+    }
+}
+
+/// Registration edit mode: left-drag moves the secondary image set while the
+/// primary stays fixed. A drag starting inside the guide circle
+/// ([`reg_edit_radius`]) shifts it along with the pointer; one starting
+/// outside rotates it about the axis perpendicular to the viewport through
+/// the crosshair, following the pointer's angle around the centre (in the
+/// transversal viewport that is the superior–inferior axis).
+///
+/// Returns `true` when edit mode owns the left button, so the caller skips
+/// the ordinary pan.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_reg_edit_drag(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    viewer: &mut MprViewer,
+    rect: Rect,
+    plane: Plane,
+    spacing: (f32, f32, f32),
+    transform: Option<ViewportTransform>,
+    dirty: &mut PaneDirtyFlags,
+) -> bool {
+    if !viewer.reg_edit_active() {
+        viewer.reg_edit_drag = None;
+        return false;
+    }
+    let center = rect.center();
+    let gesture_at = |p: egui::Pos2| {
+        if (p - center).length() <= reg_edit_radius(rect) {
+            RegEditGesture::Translate
+        } else {
+            RegEditGesture::Rotate
+        }
+    };
+
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        viewer.reg_edit_drag = ui.input(|i| i.pointer.press_origin()).map(gesture_at);
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        viewer.reg_edit_drag = None;
+    }
+
+    if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
+        let gesture = viewer
+            .reg_edit_drag
+            .or_else(|| response.hover_pos().map(gesture_at));
+        ui.ctx().set_cursor_icon(match gesture {
+            Some(RegEditGesture::Rotate) if viewer.reg_edit_drag.is_some() => {
+                egui::CursorIcon::Grabbing
+            }
+            Some(RegEditGesture::Rotate) => egui::CursorIcon::Grab,
+            _ => egui::CursorIcon::Move,
+        });
+    }
+
+    let (Some(gesture), Some(t), Some(pos)) = (
+        viewer.reg_edit_drag,
+        transform,
+        response.interact_pointer_pos(),
+    ) else {
+        return true;
+    };
+    let delta = response.drag_delta();
+    if !response.dragged_by(egui::PointerButton::Primary) || delta == egui::Vec2::ZERO {
+        return true;
+    }
+    let (right, down) = screen_axes_patient(plane, viewer.iop_or_identity());
+    let to64 = |v: [f32; 3]| v.map(f64::from);
+    match gesture {
+        RegEditGesture::Translate => {
+            let shift = geometry::add3(
+                geometry::scale3(right, delta.x / t.scale),
+                geometry::scale3(down, delta.y / t.scale),
+            );
+            viewer.adjust_registration(|a| a.translate(to64(shift)));
+        }
+        RegEditGesture::Rotate => {
+            // Signed angle the pointer swept around the centre this frame.
+            // Screen y points down, so a positive angle turns +x towards +y,
+            // which is the right-hand rotation about right × down.
+            let a = (pos - delta) - center;
+            let b = pos - center;
+            let angle = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
+            let Some(vol) = viewer.volume.as_ref() else {
+                return true;
+            };
+            let c = viewer.cursor;
+            let pivot = geometry::voxel_to_patient(
+                viewer.iop_or_identity(),
+                vol.origin,
+                spacing,
+                c.x,
+                c.y,
+                c.z,
+            );
+            let axis = geometry::cross3(right, down);
+            viewer.adjust_registration(|a| {
+                a.rotate_about(to64(axis), to64(pivot), f64::from(angle));
+            });
+        }
+    }
+    dirty.mark_all();
+    true
 }
 
 /// Right-drag: adjusts window center/width (all viewports, since the

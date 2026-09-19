@@ -49,6 +49,117 @@ pub fn decompose_rigid(m: &[[f32; 4]; 4]) -> RigidComponents {
     }
 }
 
+/// A user adjustment of a registration: a rigid motion `D` of the secondary
+/// image set inside the Registered Frame of Reference, applied on top of the
+/// stored matrix, `M' = D·M`.
+///
+/// It is kept apart from `M` and in f64 so that the many small per-frame
+/// increments of an interactive drag neither drift from a rigid motion nor
+/// ever alter the matrix the REG object carried — resetting is dropping `D`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigidAdjustment {
+    /// Row-major 4×4 acting on column vectors in patient LPS mm.
+    delta: [[f64; 4]; 4],
+}
+
+impl Default for RigidAdjustment {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl RigidAdjustment {
+    pub const IDENTITY: Self = Self {
+        delta: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+
+    /// `true` when the adjustment moves nothing (to display precision).
+    pub fn is_identity(&self) -> bool {
+        (0..3).all(|i| {
+            (0..4).all(|j| {
+                let want = if i == j { 1.0 } else { 0.0 };
+                (self.delta[i][j] - want).abs() < 1e-9
+            })
+        })
+    }
+
+    /// Shift the secondary image set by `t_mm` (patient LPS mm).
+    pub fn translate(&mut self, t_mm: [f64; 3]) {
+        for (row, t) in self.delta.iter_mut().zip(t_mm) {
+            row[3] += t;
+        }
+    }
+
+    /// Rotate the secondary image set by `angle_rad` about the line through
+    /// `center_mm` along `axis` (right-hand rule; `axis` need not be unit
+    /// length). A degenerate axis leaves the adjustment unchanged.
+    pub fn rotate_about(&mut self, axis: [f64; 3], center_mm: [f64; 3], angle_rad: f64) {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if len < 1e-12 || angle_rad == 0.0 {
+            return;
+        }
+        let [x, y, z] = axis.map(|a| a / len);
+        let (s, c) = angle_rad.sin_cos();
+        let k = 1.0 - c;
+        // Rodrigues' rotation matrix.
+        let r = [
+            [c + x * x * k, x * y * k - z * s, x * z * k + y * s],
+            [y * x * k + z * s, c + y * y * k, y * z * k - x * s],
+            [z * x * k - y * s, z * y * k + x * s, c + z * z * k],
+        ];
+        // T(center) · R · T(−center): the translation is center − R·center.
+        let mut step = Self::IDENTITY.delta;
+        for i in 0..3 {
+            step[i][..3].copy_from_slice(&r[i]);
+            step[i][3] = center_mm[i] - (0..3).map(|j| r[i][j] * center_mm[j]).sum::<f64>();
+        }
+        self.delta = mul4(&step, &self.delta);
+    }
+
+    /// The adjusted secondary → registered matrix and its inverse, from the
+    /// stored forward matrix `fwd` and its inverse `inv`:
+    /// `(D·fwd, inv·D⁻¹)`.
+    pub fn apply(
+        &self,
+        fwd: &[[f32; 4]; 4],
+        inv: &[[f32; 4]; 4],
+    ) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+        let to64 = |m: &[[f32; 4]; 4]| m.map(|row| row.map(f64::from));
+        let to32 = |m: [[f64; 4]; 4]| m.map(|row| row.map(|v| v as f32));
+        (
+            to32(mul4(&self.delta, &to64(fwd))),
+            to32(mul4(&to64(inv), &rigid_inverse(&self.delta))),
+        )
+    }
+}
+
+fn mul4(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    out
+}
+
+/// Inverse of a rigid transform `[R | t]`: `[Rᵀ | −Rᵀ·t]`.
+fn rigid_inverse(m: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = RigidAdjustment::IDENTITY.delta;
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = m[j][i];
+        }
+        out[i][3] = -(0..3).map(|k| m[k][i] * m[k][3]).sum::<f64>();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +251,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn apply_point(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            out[i] = m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3];
+        }
+        out
+    }
+
+    #[test]
+    fn adjustment_rotates_about_its_center() {
+        let mut adj = RigidAdjustment::IDENTITY;
+        // 90° about +z through (10, 20, 0): the centre stays put, and a point
+        // 5 mm along +x from it swings to 5 mm along +y.
+        adj.rotate_about([0.0, 0.0, 2.0], [10.0, 20.0, 0.0], 90f64.to_radians());
+        let id = compose([0.0; 3], [0.0; 3]);
+        let (fwd, inv) = adj.apply(&id, &id);
+        assert_close(apply_point(&fwd, [10.0, 20.0, 7.0]), [10.0, 20.0, 7.0]);
+        assert_close(apply_point(&fwd, [15.0, 20.0, 7.0]), [10.0, 25.0, 7.0]);
+        assert_close(apply_point(&inv, [10.0, 25.0, 7.0]), [15.0, 20.0, 7.0]);
+        assert!(!adj.is_identity());
+    }
+
+    #[test]
+    fn adjustment_composes_after_the_stored_matrix() {
+        let m = compose([5.0, -3.0, 20.0], [4.0, -7.0, 12.0]);
+        let m_inv = {
+            // The test matrix is rigid, so its inverse is [Rᵀ | −Rᵀ·t].
+            let d = rigid_inverse(&m.map(|r| r.map(f64::from)));
+            d.map(|r| r.map(|v| v as f32))
+        };
+        let mut adj = RigidAdjustment::IDENTITY;
+        adj.translate([1.0, 2.0, 3.0]);
+        adj.rotate_about([1.0, 0.0, 0.0], [0.0, 50.0, 0.0], 0.3);
+        adj.translate([-4.0, 0.5, 0.0]);
+        let (fwd, inv) = adj.apply(&m, &m_inv);
+        for p in [[0.0, 0.0, 0.0], [30.0, -40.0, 12.5], [-100.0, 5.0, 60.0]] {
+            let there = apply_point(&fwd, p);
+            assert_close(apply_point(&inv, there), p);
+        }
+        // Undoing each step in reverse brings the stored matrix back.
+        adj.translate([4.0, -0.5, 0.0]);
+        adj.rotate_about([1.0, 0.0, 0.0], [0.0, 50.0, 0.0], -0.3);
+        adj.translate([-1.0, -2.0, -3.0]);
+        assert!(adj.is_identity());
     }
 }

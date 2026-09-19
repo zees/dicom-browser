@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::config::{
     ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
 };
-use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame};
+use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame, RigidAdjustment};
 
 use super::{BaseImageSet, InfoPaneKind, MaximizedQuadrant, MprViewer};
 
@@ -200,6 +200,8 @@ impl MprViewer {
         self.reg_secondary_iop = Some(iop);
         self.reg_matrix_fwd = Some(reg_matrix_fwd);
         self.reg_matrix_inv = Some(reg_matrix_inv);
+        self.reg_matrix_loaded = Some((reg_matrix_fwd, reg_matrix_inv));
+        self.reg_adjustment = RigidAdjustment::IDENTITY;
         let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
@@ -220,6 +222,38 @@ impl MprViewer {
         }
         for vp in &mut self.viewports {
             vp.invalidate();
+        }
+    }
+
+    /// Registration edit mode is on and there is a registration to edit.
+    pub(super) fn reg_edit_active(&self) -> bool {
+        self.reg_edit_mode && self.reg_secondary.is_some() && self.reg_matrix_loaded.is_some()
+    }
+
+    /// Whether the registration differs from the one loaded from the REG.
+    pub(super) fn reg_adjusted(&self) -> bool {
+        !self.reg_adjustment.is_identity()
+    }
+
+    /// Apply a further rigid step to the secondary image set. The caller
+    /// marks the viewports dirty.
+    pub(super) fn adjust_registration(&mut self, step: impl FnOnce(&mut RigidAdjustment)) {
+        step(&mut self.reg_adjustment);
+        self.refresh_reg_matrices();
+    }
+
+    /// Drop every edit, back to the registration as loaded. The caller marks
+    /// the viewports dirty.
+    pub(super) fn reset_registration_adjustment(&mut self) {
+        self.reg_adjustment = RigidAdjustment::IDENTITY;
+        self.refresh_reg_matrices();
+    }
+
+    fn refresh_reg_matrices(&mut self) {
+        if let Some((fwd, inv)) = &self.reg_matrix_loaded {
+            let (fwd, inv) = self.reg_adjustment.apply(fwd, inv);
+            self.reg_matrix_fwd = Some(fwd);
+            self.reg_matrix_inv = Some(inv);
         }
     }
 

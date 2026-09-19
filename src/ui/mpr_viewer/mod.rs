@@ -38,9 +38,12 @@ pub fn three_d_ensure_renderer(render_state: &eframe::egui_wgpu::RenderState) {
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use slice_extraction::{BaseOverrideParams, RegOverlayParams, extract_slice_image};
 use types::{
-    BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
-    StructureMaskCache, ViewportState,
+    BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, RegEditGesture,
+    StructureBuildMsg, StructureMaskCache, ViewportState,
 };
+
+/// A registration matrix (row-major 4×4) and its inverse.
+type RegMatrixPair = ([[f32; 4]; 4], [[f32; 4]; 4]);
 
 // ---------------------------------------------------------------------------
 // Public types (defined in types.rs, re-exported here)
@@ -275,6 +278,17 @@ pub struct MprViewer {
     /// Right-drag windowing adjusts the secondary (amber) window instead of the
     /// primary one. Only honoured while a secondary volume is loaded.
     pub reg_drag_secondary: bool,
+    /// The secondary→primary matrix and its inverse as loaded from the REG
+    /// object. `reg_matrix_fwd`/`reg_matrix_inv` are these with
+    /// `reg_adjustment` applied; the loaded pair itself is never modified.
+    reg_matrix_loaded: Option<RegMatrixPair>,
+    /// The user's rigid adjustment of the secondary image set (edit mode).
+    reg_adjustment: crate::model::RigidAdjustment,
+    /// Edit mode (Overlay pane): left-drag in the viewports moves the
+    /// secondary image set while the primary stays fixed.
+    reg_edit_mode: bool,
+    /// Gesture of the edit-mode left-drag in progress, fixed at press time.
+    reg_edit_drag: Option<RegEditGesture>,
     /// Workspace-restored secondary window, held until the secondary volume
     /// arrives so its DICOM default does not overwrite it.
     pending_reg_secondary_wl: Option<(f64, f64)>,
@@ -461,6 +475,10 @@ impl MprViewer {
             reg_secondary_wc: 128.0,
             reg_secondary_ww: 256.0,
             reg_drag_secondary: false,
+            reg_matrix_loaded: None,
+            reg_adjustment: crate::model::RigidAdjustment::IDENTITY,
+            reg_edit_mode: false,
+            reg_edit_drag: None,
             pending_reg_secondary_wl: None,
             alt_bases: Vec::new(),
             selected_base: 0,

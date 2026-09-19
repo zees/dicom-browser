@@ -256,6 +256,12 @@ pub(super) fn render_viewport_cells(
         // to leave room for the anatomical-orientation labels.
         cells::draw_crosshair(&painter, rect);
 
+        // Registration edit mode: the circle splits shifting (inside) from
+        // rotating about the crosshair (outside).
+        if viewer.reg_edit_active() {
+            cells::draw_reg_edit_guide(&painter, rect, input::reg_edit_radius(rect));
+        }
+
         // Viewport label + patient-orientation labels (R/L/A/P/S/I). The name
         // is read off the same basis as the letters and the mannequin, so a
         // sagittal acquisition or a tilted gantry cannot make the three
@@ -304,7 +310,10 @@ pub(super) fn render_viewport_cells(
         if let Some(transform) = plane_transform {
             let hover_endpoint =
                 cells::draw_geometry_overlay(&painter, ui, rect, viewer, plane, transform);
-            input::handle_geometry_drag_claim(ui, viewer, rect, hover_endpoint);
+            // Edit mode owns the left button: no endpoint grabs.
+            if !viewer.reg_edit_active() {
+                input::handle_geometry_drag_claim(ui, viewer, rect, hover_endpoint);
+            }
         }
 
         // ── Input: drag ────────────────────────────────────────────────────────
@@ -327,18 +336,29 @@ pub(super) fn render_viewport_cells(
         )
         .on_hover_text(&title.detail);
 
-        // ── Left-drag: endpoint move OR pan ───────────────────────────────────
-        input::handle_left_drag(
+        // ── Left-drag: registration edit, endpoint move OR pan ────────────────
+        if !input::handle_reg_edit_drag(
             ui,
             &response,
             viewer,
             rect,
             plane,
-            vol_dims,
             spacing,
             plane_transform,
             &mut dirty,
-        );
+        ) {
+            input::handle_left_drag(
+                ui,
+                &response,
+                viewer,
+                rect,
+                plane,
+                vol_dims,
+                spacing,
+                plane_transform,
+                &mut dirty,
+            );
+        }
 
         // ── Right-drag: windowing ──────────────────────────────────────────────
         input::handle_right_drag(&response, viewer, &mut dirty);

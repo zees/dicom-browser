@@ -41,7 +41,7 @@ pub use registration_graph::{
     ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch, RegistrationState,
     build_forest,
 };
-pub use rigid_transform::{RigidComponents, decompose_rigid};
+pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtImageRef, RtPlanInfo,
     RtStructInfo, assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,

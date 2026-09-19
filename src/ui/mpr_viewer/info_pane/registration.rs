@@ -102,12 +102,38 @@ pub(super) fn render_registration_overlay(
         }
     });
 
+    ui.separator();
+    if viewer.reg_matrix_loaded.is_some() {
+        ui.horizontal(|ui| {
+            ui.toggle_value(&mut viewer.reg_edit_mode, "✏ Edit")
+                .on_hover_text(
+                    "Edit the registration: left-drag in the viewports moves the \
+                     secondary image set while the primary stays fixed. A drag \
+                     starting inside the dashed circle shifts it; one starting \
+                     outside rotates it about the axis through the crosshair, \
+                     perpendicular to the viewport. The Spatial Registration \
+                     object itself is not changed.",
+                );
+            if ui
+                .add_enabled(viewer.reg_adjusted(), egui::Button::new("↺ Reset"))
+                .on_hover_text("Discard the edits: back to the registration as loaded")
+                .clicked()
+            {
+                viewer.reset_registration_adjustment();
+                changed = true;
+            }
+            if viewer.reg_adjusted() {
+                ui.label(RichText::new("edited").small().color(AMBER_COL))
+                    .on_hover_text("The values below include your edits");
+            }
+        });
+    }
+
     if changed {
         dirty.mark_all();
     }
 
     if let Some(m) = viewer.reg_matrix_fwd.as_ref() {
-        ui.separator();
         render_rigid_components(ui, &decompose_rigid(m));
     }
 }
