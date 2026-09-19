@@ -1,5 +1,7 @@
 use egui::{Color32, RichText, Ui};
 
+use crate::model::{RigidComponents, decompose_rigid};
+
 use super::super::MprViewer;
 use super::super::types::PaneDirtyFlags;
 use super::TEXT_SECONDARY;
@@ -99,4 +101,49 @@ pub(super) fn render_registration_overlay(
     if changed {
         dirty.mark_all();
     }
+
+    if let Some(m) = viewer.reg_matrix_fwd.as_ref() {
+        ui.separator();
+        render_rigid_components(ui, &decompose_rigid(m));
+    }
+}
+
+/// Read-only translations and rotations of the secondary→primary matrix.
+fn render_rigid_components(ui: &mut Ui, c: &RigidComponents) {
+    ui.label(RichText::new("Registration (secondary → primary)").small())
+        .on_hover_text(
+            "Rigid transform from the REG matrix, in patient coordinates (LPS: \
+             +x left, +y posterior, +z superior). Rotations are about the patient \
+             axes through the patient origin, applied x, then y, then z \
+             (R = Rz·Ry·Rx).",
+        );
+    egui::Grid::new("reg_rigid_components")
+        .num_columns(4)
+        .spacing([10.0, 2.0])
+        .show(ui, |ui| {
+            ui.label("");
+            for axis in ["x", "y", "z"] {
+                ui.label(RichText::new(axis).small().color(TEXT_SECONDARY));
+            }
+            ui.end_row();
+
+            ui.label(RichText::new("Shift mm").small());
+            for v in c.translation_mm {
+                ui.label(RichText::new(fmt_component(v)).small().monospace());
+            }
+            ui.end_row();
+
+            ui.label(RichText::new("Rot °").small());
+            for v in c.rotation_deg {
+                ui.label(RichText::new(fmt_component(v)).small().monospace());
+            }
+            ui.end_row();
+        });
+}
+
+/// Two decimals with an explicit sign; float noise below the display
+/// resolution shows as `+0.00` rather than `-0.00`.
+fn fmt_component(v: f32) -> String {
+    let v = if v.abs() < 0.005 { 0.0 } else { v };
+    format!("{v:+.2}")
 }

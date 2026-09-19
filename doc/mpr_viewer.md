@@ -266,6 +266,15 @@ The radio button at the start of each row selects which image the viewport **rig
 
 Adjust the blend slider to smoothly transition between the two images and evaluate registration quality.
 
+**Registration (secondary → primary):** read-only values from the REG matrix that maps the secondary image onto the primary:
+
+| Row | Description |
+|---|---|
+| Shift mm | Translation along patient x, y, z (LPS: +x left, +y posterior, +z superior) |
+| Rot ° | Rotation about the patient x, y, z axes, applied in the order x, then y, then z (`R = Rz·Ry·Rx`) |
+
+The rotations are about axes through the patient-coordinate origin, not the image centre, so a pure rotation of the image can still show a non-zero shift. At a rotation of ±90° about y, the x and z rotations cannot be separated; the z rotation then shows 0 and the x value holds the rest.
+
 ---
 
 ## Info Panes

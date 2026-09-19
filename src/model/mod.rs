@@ -10,6 +10,7 @@ pub mod patient_position;
 pub mod radial_series;
 pub mod raw_frame;
 pub mod registration_graph;
+pub mod rigid_transform;
 pub mod rt_bundle;
 pub mod rt_dose_ref;
 pub mod rt_plan;
@@ -40,6 +41,7 @@ pub use registration_graph::{
     ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch, RegistrationState,
     build_forest,
 };
+pub use rigid_transform::{RigidComponents, decompose_rigid};
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtImageRef, RtPlanInfo,
     RtStructInfo, assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
