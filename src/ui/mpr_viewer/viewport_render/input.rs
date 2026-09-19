@@ -185,7 +185,8 @@ pub(super) fn handle_left_drag(
 }
 
 /// Right-drag: adjusts window center/width (all viewports, since the
-/// underlying volume is shared).
+/// underlying volume is shared). With a registration overlay loaded, the
+/// Overlay pane selects whether the primary or the secondary window is driven.
 pub(super) fn handle_right_drag(
     response: &egui::Response,
     viewer: &mut MprViewer,
@@ -193,10 +194,16 @@ pub(super) fn handle_right_drag(
 ) {
     if response.dragged_by(egui::PointerButton::Secondary) {
         let delta = response.drag_delta();
-        viewer.window_width = (viewer.window_width + delta.x as f64 * 2.0).max(1.0);
-        viewer.window_center -= delta.y as f64 * 2.0;
-        dirty.mark_all();
-        viewer.invalidate_bev();
+        if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
+            viewer.reg_secondary_ww = (viewer.reg_secondary_ww + delta.x as f64 * 2.0).max(1.0);
+            viewer.reg_secondary_wc -= delta.y as f64 * 2.0;
+            dirty.mark_all();
+        } else {
+            viewer.window_width = (viewer.window_width + delta.x as f64 * 2.0).max(1.0);
+            viewer.window_center -= delta.y as f64 * 2.0;
+            dirty.mark_all();
+            viewer.invalidate_bev();
+        }
     }
 }
 

@@ -148,6 +148,9 @@ impl MprViewer {
             reg_blend: Some(self.reg_blend),
             reg_show_primary: Some(self.reg_show_primary),
             reg_show_secondary: Some(self.reg_show_secondary),
+            reg_secondary_wc: self.reg_secondary.as_ref().map(|_| self.reg_secondary_wc),
+            reg_secondary_ww: self.reg_secondary.as_ref().map(|_| self.reg_secondary_ww),
+            reg_drag_secondary: Some(self.reg_drag_secondary),
             bev: Some(BevCamera {
                 active_beam: self.bev_state.active_beam,
                 active_control_point: self.bev_state.active_control_point,
@@ -217,6 +220,19 @@ impl MprViewer {
         }
         if let Some(v) = st.reg_show_secondary {
             self.reg_show_secondary = v;
+        }
+        if let Some(v) = st.reg_drag_secondary {
+            self.reg_drag_secondary = v;
+        }
+        if let (Some(wc), Some(ww)) = (st.reg_secondary_wc, st.reg_secondary_ww) {
+            // The secondary volume loads in parallel with the primary and may
+            // arrive after this call; `apply_reg_overlay` then picks it up.
+            if self.reg_secondary.is_some() {
+                self.reg_secondary_wc = wc;
+                self.reg_secondary_ww = ww.max(1.0);
+            } else {
+                self.pending_reg_secondary_wl = Some((wc, ww.max(1.0)));
+            }
         }
 
         if let Some(bev) = &st.bev {

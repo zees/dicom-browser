@@ -95,7 +95,7 @@ A crosshair is drawn at the centre of each viewport. It is purely a display elem
 
 ## Window / Level
 
-Window/level is adjusted interactively by right-button drag in any viewport (horizontal = Window Width, vertical = Window Center), applied to all three views. When a registration overlay is loaded, separate **WC** / **WW** drag controls for the primary and secondary volumes appear in the **Overlay** pane.
+Window/level is adjusted interactively by right-button drag in any viewport (horizontal = Window Width, vertical = Window Center), applied to all three views. When a registration overlay is loaded, separate **WC** / **WW** drag controls for the primary and secondary volumes appear in the **Overlay** pane, where a radio button per row selects which of the two the right-button drag adjusts.
 
 ---
 
@@ -253,6 +253,8 @@ Controls the blending of two co-registered volumes:
 
 **Primary image** (blue ■): **WC** (brightness) and **WW** (contrast, min 1.0) drag controls.
 **Secondary image** (amber ■): **WC** and **WW** drag controls.
+
+The radio button at the start of each row selects which image the viewport **right-button drag** windows — the primary (default) or the secondary. The choice and the secondary window are saved with a workspace.
 
 **Blend controls:**
 

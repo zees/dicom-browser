@@ -272,6 +272,12 @@ pub struct MprViewer {
     pub reg_show_secondary: bool,
     pub reg_secondary_wc: f64,
     pub reg_secondary_ww: f64,
+    /// Right-drag windowing adjusts the secondary (amber) window instead of the
+    /// primary one. Only honoured while a secondary volume is loaded.
+    pub reg_drag_secondary: bool,
+    /// Workspace-restored secondary window, held until the secondary volume
+    /// arrives so its DICOM default does not overwrite it.
+    pending_reg_secondary_wl: Option<(f64, f64)>,
 
     // ── Alternate background image sets (registration base swap) ──────────────
     /// Other referenced image sets that can be swapped into the background. The
@@ -454,6 +460,8 @@ impl MprViewer {
             reg_show_secondary: true,
             reg_secondary_wc: 128.0,
             reg_secondary_ww: 256.0,
+            reg_drag_secondary: false,
+            pending_reg_secondary_wl: None,
             alt_bases: Vec::new(),
             selected_base: 0,
             native_wl: None,

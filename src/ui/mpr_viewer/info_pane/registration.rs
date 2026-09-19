@@ -25,7 +25,11 @@ pub(super) fn render_registration_overlay(
     const BLUE_COL: Color32 = Color32::from_rgb(0, 90, 255);
     const AMBER_COL: Color32 = Color32::from_rgb(255, 191, 0);
 
+    const DRAG_TIP: &str = "Right-drag in the viewports adjusts this window";
+
     ui.horizontal(|ui| {
+        ui.radio_value(&mut viewer.reg_drag_secondary, false, "")
+            .on_hover_text(DRAG_TIP);
         ui.label(RichText::new("■").color(BLUE_COL).small());
         ui.label(RichText::new("WC").small());
         if ui
@@ -48,6 +52,8 @@ pub(super) fn render_registration_overlay(
     });
 
     ui.horizontal(|ui| {
+        ui.radio_value(&mut viewer.reg_drag_secondary, true, "")
+            .on_hover_text(DRAG_TIP);
         ui.label(RichText::new("■").color(AMBER_COL).small());
         ui.label(RichText::new("WC").small());
         if ui

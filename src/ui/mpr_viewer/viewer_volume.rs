@@ -200,6 +200,7 @@ impl MprViewer {
         self.reg_secondary_iop = Some(iop);
         self.reg_matrix_fwd = Some(reg_matrix_fwd);
         self.reg_matrix_inv = Some(reg_matrix_inv);
+        let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
         for vp in &mut self.viewports {

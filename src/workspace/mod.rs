@@ -277,6 +277,14 @@ pub struct MprState {
     pub reg_show_primary: Option<bool>,
     #[serde(default)]
     pub reg_show_secondary: Option<bool>,
+    /// Secondary (overlay) window center/width; `None` when no overlay was loaded.
+    #[serde(default)]
+    pub reg_secondary_wc: Option<f64>,
+    #[serde(default)]
+    pub reg_secondary_ww: Option<f64>,
+    /// Right-drag windowing drives the secondary window instead of the primary.
+    #[serde(default)]
+    pub reg_drag_secondary: Option<bool>,
 
     #[serde(default)]
     pub bev: Option<BevCamera>,
@@ -489,6 +497,9 @@ mod tests {
                 cursor: [10.0, 20.0, 30.0],
                 zoom: 1.5,
                 maximized_quadrant: Some("axial".to_owned()),
+                reg_secondary_wc: Some(35.0),
+                reg_secondary_ww: Some(350.0),
+                reg_drag_secondary: Some(true),
                 structures: vec![StructureSetting {
                     source_key: "1.2.3.4.5".to_owned(),
                     name: "PTV".to_owned(),
@@ -561,6 +572,9 @@ mod tests {
         assert_eq!(tab.series_uid.as_deref(), Some("1.2.3.4"));
         let mpr = tab.mpr.as_ref().expect("mpr");
         assert_eq!(mpr.window_width, 400.0);
+        assert_eq!(mpr.reg_secondary_wc, Some(35.0));
+        assert_eq!(mpr.reg_secondary_ww, Some(350.0));
+        assert_eq!(mpr.reg_drag_secondary, Some(true));
         assert_eq!(mpr.structures.len(), 1);
         assert_eq!(mpr.structures[0].name, "PTV");
         assert!(matches!(mpr.geometry[0], GeometryDto::Distance { .. }));
