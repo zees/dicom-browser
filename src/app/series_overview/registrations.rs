@@ -262,7 +262,13 @@ pub(in crate::app) fn parse_registration(
         )
     };
 
-    for (name, s) in [("fixed", &fixed), ("moving", &moving)] {
+    // User-facing side names follow IHE-RO: MMRO-III (rigid) says primary /
+    // secondary image set, DRRO (deformable) registered / source image.
+    let (fixed_name, moving_name) = match kind {
+        RegKind::Rigid => ("primary", "secondary"),
+        RegKind::Deformable => ("registered", "source"),
+    };
+    for (name, s) in [(fixed_name, &fixed), (moving_name, &moving)] {
         if s.series_uids.is_empty() && s.for_uid.is_empty() {
             return Err(format!(
                 "the {name} side names neither images nor a frame of reference"
@@ -325,7 +331,7 @@ fn rigid_sides(
         _ if !own_frame.is_empty() && side_b.for_uid == own_frame => false,
         _ => {
             return Err(
-                "cannot tell the fixed image set from the moving one: no single identity \
+                "cannot tell the primary image set from the secondary one: no single identity \
                  matrix, and neither item is in the registration's own frame of reference"
                     .to_owned(),
             );
@@ -357,7 +363,7 @@ fn deformable_sides(
         Ok([m]) => m,
         Err(v) => {
             return Err(format!(
-                "{} moving item(s) in the Deformable Registration Sequence; only a \
+                "{} source item(s) in the Deformable Registration Sequence; only a \
                  two-sided registration is linked",
                 v.len()
             ));

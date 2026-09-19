@@ -23,77 +23,81 @@ pub(super) fn render_registration_overlay(
         return;
     }
 
+    // Data-set names follow IHE-RO MMRO-III: the *primary* image set shares the
+    // REG's Frame of Reference (identity matrix) and so establishes the
+    // Registered Frame of Reference; the *secondary* image set is transformed
+    // into it.
     let mut changed = false;
     const BLUE_COL: Color32 = Color32::from_rgb(0, 90, 255);
     const AMBER_COL: Color32 = Color32::from_rgb(255, 191, 0);
-
+    const PRIMARY_TIP: &str =
+        "Primary image set: establishes the Registered Frame of Reference (identity matrix)";
+    const SECONDARY_TIP: &str =
+        "Secondary image set: transformed into the Registered Frame of Reference";
     const DRAG_TIP: &str = "Right-drag in the viewports adjusts this window";
 
-    ui.horizontal(|ui| {
-        ui.radio_value(&mut viewer.reg_drag_secondary, false, "")
-            .on_hover_text(DRAG_TIP);
-        ui.label(RichText::new("■").color(BLUE_COL).small());
-        ui.label(RichText::new("WC").small());
-        if ui
-            .add(egui::DragValue::new(&mut viewer.window_center).speed(1.0))
-            .changed()
-        {
-            changed = true;
-        }
-        ui.label(RichText::new("WW").small());
-        if ui
-            .add(
-                egui::DragValue::new(&mut viewer.window_width)
-                    .speed(1.0)
-                    .range(1.0..=f64::MAX),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-    });
+    egui::Grid::new("reg_window_rows")
+        .num_columns(7)
+        .spacing([4.0, 2.0])
+        .show(ui, |ui| {
+            let rows = [
+                (false, BLUE_COL, "Primary", PRIMARY_TIP),
+                (true, AMBER_COL, "Secondary", SECONDARY_TIP),
+            ];
+            for (secondary, col, name, tip) in rows {
+                ui.radio_value(&mut viewer.reg_drag_secondary, secondary, "")
+                    .on_hover_text(DRAG_TIP);
+                ui.label(RichText::new("■").color(col).small())
+                    .on_hover_text(tip);
+                ui.label(RichText::new(name).small()).on_hover_text(tip);
+                let (wc, ww) = if secondary {
+                    (&mut viewer.reg_secondary_wc, &mut viewer.reg_secondary_ww)
+                } else {
+                    (&mut viewer.window_center, &mut viewer.window_width)
+                };
+                ui.label(RichText::new("WC").small());
+                if ui.add(egui::DragValue::new(wc).speed(1.0)).changed() {
+                    changed = true;
+                }
+                ui.label(RichText::new("WW").small());
+                if ui
+                    .add(egui::DragValue::new(ww).speed(1.0).range(1.0..=f64::MAX))
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+            }
+        });
 
     ui.horizontal(|ui| {
-        ui.radio_value(&mut viewer.reg_drag_secondary, true, "")
-            .on_hover_text(DRAG_TIP);
-        ui.label(RichText::new("■").color(AMBER_COL).small());
-        ui.label(RichText::new("WC").small());
         if ui
-            .add(egui::DragValue::new(&mut viewer.reg_secondary_wc).speed(1.0))
+            .checkbox(&mut viewer.reg_show_primary, "")
+            .on_hover_text("Show the primary image set")
             .changed()
         {
             changed = true;
         }
-        ui.label(RichText::new("WW").small());
-        if ui
-            .add(
-                egui::DragValue::new(&mut viewer.reg_secondary_ww)
-                    .speed(1.0)
-                    .range(1.0..=f64::MAX),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-    });
-
-    ui.horizontal(|ui| {
-        if ui.checkbox(&mut viewer.reg_show_primary, "").changed() {
-            changed = true;
-        }
-        ui.label(RichText::new("■").color(BLUE_COL).small());
+        ui.label(RichText::new("■").color(BLUE_COL).small())
+            .on_hover_text(PRIMARY_TIP);
         if ui
             .add(
                 egui::Slider::new(&mut viewer.reg_blend, 0.0..=1.0)
                     .show_value(false)
                     .clamping(egui::SliderClamping::Always),
             )
+            .on_hover_text("Blend: 0 = primary only, 1 = secondary only")
             .changed()
         {
             changed = true;
         }
-        ui.label(RichText::new("■").color(AMBER_COL).small());
-        if ui.checkbox(&mut viewer.reg_show_secondary, "").changed() {
+        ui.label(RichText::new("■").color(AMBER_COL).small())
+            .on_hover_text(SECONDARY_TIP);
+        if ui
+            .checkbox(&mut viewer.reg_show_secondary, "")
+            .on_hover_text("Show the secondary image set")
+            .changed()
+        {
             changed = true;
         }
     });
@@ -108,14 +112,16 @@ pub(super) fn render_registration_overlay(
     }
 }
 
-/// Read-only translations and rotations of the secondary→primary matrix.
+/// Read-only translations and rotations of the secondary image set's matrix
+/// into the Registered Frame of Reference.
 fn render_rigid_components(ui: &mut Ui, c: &RigidComponents) {
-    ui.label(RichText::new("Registration (secondary → primary)").small())
+    ui.label(RichText::new("Secondary → Registered Frame of Reference").small())
         .on_hover_text(
-            "Rigid transform from the REG matrix, in patient coordinates (LPS: \
-             +x left, +y posterior, +z superior). Rotations are about the patient \
-             axes through the patient origin, applied x, then y, then z \
-             (R = Rz·Ry·Rx).",
+            "Rigid transformation of the secondary image set into the Registered \
+             Frame of Reference (that of the primary image set), from the Spatial \
+             Registration object. Patient coordinates (LPS: +x left, +y posterior, \
+             +z superior). Rotations are about the patient axes through the patient \
+             origin, applied x, then y, then z (R = Rz·Ry·Rx).",
         );
     egui::Grid::new("reg_rigid_components")
         .num_columns(4)

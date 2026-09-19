@@ -7,6 +7,10 @@
 //! exactly a list row's. Each link carries a chip naming the kind of
 //! registration and which way it runs — the arrow points from the moving
 //! series to the fixed one — and clicking the chip opens the REG itself.
+//!
+//! User-facing text names the sides as IHE-RO does: MMRO-III (rigid) says
+//! *secondary → primary* image set, DRRO (deformable) *source → registered*
+//! image. The code keeps the neutral `moving`/`fixed`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -244,9 +248,10 @@ fn reg_chip(
             }
             ui.label(RichText::new(reg_title(reg)).strong());
             let mine = || links.iter().filter(|l| l.reg.sop_uid == reg.sop_uid);
+            let (moving_name, fixed_name) = side_names(reg.kind);
             for l in mine() {
                 ui.label(format!(
-                    "{}  →  {}",
+                    "{moving_name}: {}  →  {fixed_name}: {}",
                     series_title(rows, &l.moving),
                     series_title(rows, &l.fixed)
                 ));
@@ -262,8 +267,21 @@ fn reg_chip(
                 );
             }
         }
+        let mut kinds: Vec<RegKind> = Vec::new();
+        for reg in &regs {
+            if !kinds.contains(&reg.kind) {
+                kinds.push(reg.kind);
+            }
+        }
+        let arrows: Vec<String> = kinds
+            .into_iter()
+            .map(|k| {
+                let (moving_name, fixed_name) = side_names(k);
+                format!("{moving_name} → {fixed_name}")
+            })
+            .collect();
         ui.label(
-            RichText::new("Arrow: moving → fixed · click to open")
+            RichText::new(format!("Arrow: {} · click to open", arrows.join(" / ")))
                 .small()
                 .weak(),
         );
@@ -312,6 +330,15 @@ fn flow(links: &[RegLink], this: &str) -> Flow {
         (true, false) => Flow::Toward,
         (false, true) => Flow::Away,
         _ => Flow::Both,
+    }
+}
+
+/// `(moving, fixed)` side names as IHE-RO words them: MMRO-III for rigid
+/// registrations, DRRO for deformable ones.
+fn side_names(kind: RegKind) -> (&'static str, &'static str) {
+    match kind {
+        RegKind::Rigid => ("Secondary", "Primary"),
+        RegKind::Deformable => ("Source", "Registered"),
     }
 }
 
