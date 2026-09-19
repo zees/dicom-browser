@@ -122,7 +122,26 @@ pub(super) fn render_registration_overlay(
                 viewer.reset_registration_adjustment();
                 changed = true;
             }
-            if viewer.reg_adjusted() {
+            let mut original = viewer.reg_showing_original();
+            let toggled = ui
+                .add_enabled_ui(viewer.reg_adjusted(), |ui| {
+                    ui.toggle_value(&mut original, "⇄ Original")
+                        .on_hover_text(
+                            "Switch between the registration as loaded and the \
+                             edited one. The edits are kept; dragging in edit mode \
+                             switches back to them.",
+                        )
+                        .changed()
+                })
+                .inner;
+            if toggled {
+                viewer.set_reg_show_original(original);
+                changed = true;
+            }
+            if viewer.reg_showing_original() {
+                ui.label(RichText::new("original").small().color(TEXT_SECONDARY))
+                    .on_hover_text("The values below are the registration as loaded");
+            } else if viewer.reg_adjusted() {
                 ui.label(RichText::new("edited").small().color(AMBER_COL))
                     .on_hover_text("The values below include your edits");
             }

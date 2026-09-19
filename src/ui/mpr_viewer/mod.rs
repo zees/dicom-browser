@@ -287,6 +287,9 @@ pub struct MprViewer {
     /// Edit mode (Overlay pane): left-drag in the viewports moves the
     /// secondary image set while the primary stays fixed.
     reg_edit_mode: bool,
+    /// Display the registration as loaded while keeping `reg_adjustment`, to
+    /// compare the original against the edited one.
+    reg_show_original: bool,
     /// Gesture of the edit-mode left-drag in progress, fixed at press time.
     reg_edit_drag: Option<RegEditGesture>,
     /// Workspace-restored secondary window, held until the secondary volume
@@ -478,6 +481,7 @@ impl MprViewer {
             reg_matrix_loaded: None,
             reg_adjustment: crate::model::RigidAdjustment::IDENTITY,
             reg_edit_mode: false,
+            reg_show_original: false,
             reg_edit_drag: None,
             pending_reg_secondary_wl: None,
             alt_bases: Vec::new(),

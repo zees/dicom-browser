@@ -202,6 +202,7 @@ impl MprViewer {
         self.reg_matrix_inv = Some(reg_matrix_inv);
         self.reg_matrix_loaded = Some((reg_matrix_fwd, reg_matrix_inv));
         self.reg_adjustment = RigidAdjustment::IDENTITY;
+        self.reg_show_original = false;
         let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
@@ -235,9 +236,25 @@ impl MprViewer {
         !self.reg_adjustment.is_identity()
     }
 
-    /// Apply a further rigid step to the secondary image set. The caller
-    /// marks the viewports dirty.
+    /// Whether the registration as loaded is displayed in place of the
+    /// edited one.
+    pub(super) fn reg_showing_original(&self) -> bool {
+        self.reg_show_original && self.reg_adjusted()
+    }
+
+    /// Switch the display between the registration as loaded and the edited
+    /// one; the edits are kept either way. The caller marks the viewports
+    /// dirty.
+    pub(super) fn set_reg_show_original(&mut self, original: bool) {
+        self.reg_show_original = original;
+        self.refresh_reg_matrices();
+    }
+
+    /// Apply a further rigid step to the secondary image set. Editing always
+    /// acts on the edited registration, so the display switches back to it.
+    /// The caller marks the viewports dirty.
     pub(super) fn adjust_registration(&mut self, step: impl FnOnce(&mut RigidAdjustment)) {
+        self.reg_show_original = false;
         step(&mut self.reg_adjustment);
         self.refresh_reg_matrices();
     }
@@ -246,12 +263,18 @@ impl MprViewer {
     /// the viewports dirty.
     pub(super) fn reset_registration_adjustment(&mut self) {
         self.reg_adjustment = RigidAdjustment::IDENTITY;
+        self.reg_show_original = false;
         self.refresh_reg_matrices();
     }
 
     fn refresh_reg_matrices(&mut self) {
         if let Some((fwd, inv)) = &self.reg_matrix_loaded {
-            let (fwd, inv) = self.reg_adjustment.apply(fwd, inv);
+            let adjustment = if self.reg_show_original {
+                RigidAdjustment::IDENTITY
+            } else {
+                self.reg_adjustment
+            };
+            let (fwd, inv) = adjustment.apply(fwd, inv);
             self.reg_matrix_fwd = Some(fwd);
             self.reg_matrix_inv = Some(inv);
         }
