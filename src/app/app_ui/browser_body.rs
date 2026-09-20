@@ -91,6 +91,10 @@ impl DicomBrowserApp {
                         &tab.patients,
                         &tab.selection,
                         &open_attribute_files,
+                        tree_view::ReloadState {
+                            loading_patients: tab.loading_patients,
+                            reloading: &tab.reloading_patients,
+                        },
                         has_ref_backend,
                         has_delete_backend,
                         has_fhir_backend,
@@ -154,6 +158,40 @@ impl DicomBrowserApp {
                         }],
                         ui,
                     );
+                }
+            }
+
+            // F5 reloads the smallest scope enclosing the selection; Ctrl+F5 is
+            // the whole-tab refresh the toolbar button runs (plan-47 §4.7).
+            // Scoped to the hovered Tree View area, like the other tree
+            // shortcuts, and suppressed while a text field has the keyboard.
+            if ui.rect_contains_pointer(area_rect) && !ui.ctx().egui_wants_keyboard_input() {
+                let (scoped, full) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5),
+                    )
+                });
+                if full {
+                    self.refresh_tab_from_backend(self.active_browser);
+                } else if scoped {
+                    let sel = self.browser_tabs[self.active_browser].selection.clone();
+                    match (sel.patient_idx, sel.study_idx) {
+                        // A series or instance selection reloads its study:
+                        // that is the smallest scope the archive can be asked
+                        // about as a whole.
+                        (Some(pi), Some(si)) => {
+                            self.start_study_reload(self.active_browser, pi, si, ui.ctx());
+                        }
+                        (Some(pi), None) => {
+                            self.start_patient_reload(self.active_browser, pi, ui.ctx());
+                        }
+                        _ => {
+                            self.status = "Select a patient or study in the tree to reload it, \
+                                           or press Ctrl+F5 to reload the whole tab."
+                                .to_owned();
+                        }
+                    }
                 }
             }
 
@@ -543,7 +581,9 @@ impl DicomBrowserApp {
                         patients: &tab.changed_patients,
                         studies: &tab.changed_studies,
                         series: &tab.changed_series,
+                        reloading: &tab.reloading_patients,
                     },
+                    tab.loading_patients,
                     &tab.instance_refs,
                     has_ref_backend,
                     has_delete_backend,

@@ -1197,7 +1197,50 @@ impl DicomBrowserApp {
                         self.status = "Study has no Study Instance UID.".to_owned();
                     }
                 }
+                TreeAction::ReloadPatient { pi } => {
+                    self.start_patient_reload(self.active_browser, pi, ui.ctx());
+                }
+                TreeAction::ReloadStudy { pi, si } => {
+                    self.start_study_reload(self.active_browser, pi, si, ui.ctx());
+                }
+                TreeAction::MarkSeen {
+                    patient_id,
+                    study_uid,
+                    series_uid,
+                } => {
+                    self.mark_node_seen(
+                        self.active_browser,
+                        &patient_id,
+                        study_uid.as_deref(),
+                        series_uid.as_deref(),
+                    );
+                }
             }
         }
+    }
+
+    /// Expanding a node is how the user says "I have seen this" (plan-47
+    /// §4.3.1). Clears that node's change mark, and the patient's once its
+    /// last marked descendant has been expanded.
+    ///
+    /// Marks are currently only ever cleared wholesale — on reconnect, on the
+    /// refresh button, and when a feed reports truncation. A reload that *sets*
+    /// marks makes a selective dismiss necessary: a mark that cannot be
+    /// dismissed stops being a signal within an hour of use.
+    fn mark_node_seen(
+        &mut self,
+        bi: usize,
+        patient_id: &str,
+        study_uid: Option<&str>,
+        series_uid: Option<&str>,
+    ) {
+        let tab = &mut self.browser_tabs[bi];
+        if let Some(uid) = series_uid {
+            tab.changed_series.remove(uid);
+        }
+        if let Some(uid) = study_uid {
+            tab.changed_studies.remove(uid);
+        }
+        crate::app::task_handler::drop_answered_patient_mark(tab, patient_id);
     }
 }

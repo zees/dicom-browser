@@ -113,6 +113,28 @@ pub(super) enum TaskResult {
         /// loaded before.
         instances: Vec<(String, Vec<Instance>)>,
     },
+    /// A patient-scoped (or study-scoped) re-query finished (plan-47 §4.3).
+    /// Addressed by `patient_id`, never by position: the reload can run for
+    /// seconds while the tree gains or loses patients above the row.
+    PatientReloaded {
+        browser_id: u64,
+        query_gen: u64,
+        patient_id: String,
+        /// The study the reload was narrowed to, or `None` for the whole
+        /// patient. This is the reconcile scope (plan-47 §4.4).
+        study_uid: Option<String>,
+        /// The tab's search filter was applied to the query, so an empty
+        /// answer means "no longer matches" rather than "deleted"
+        /// (plan-47 §4.5).
+        filtered: bool,
+        /// Filesystem only: the index could not be narrowed to this patient,
+        /// so nothing was rescanned and the rows are only as fresh as the last
+        /// scan (plan-47 §4.6).
+        index_only: bool,
+        /// `Ok(vec![])` is a real answer — the patient is gone, or no longer
+        /// matches the filter. `Err` is not: it removes nothing.
+        result: Result<Vec<Patient>, BackendError>,
+    },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         browser_id: u64,

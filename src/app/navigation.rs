@@ -202,6 +202,7 @@ impl DicomBrowserApp {
         tab.changed_patients.clear();
         tab.changed_studies.clear();
         tab.changed_series.clear();
+        tab.reloading_patients.clear();
         tab.instance_refs.clear();
         // Search marks are positional indices into the patient tree; they are
         // meaningless (and misleading) once the archive changes.
@@ -502,6 +503,7 @@ impl DicomBrowserApp {
         tab.changed_patients.clear();
         tab.changed_studies.clear();
         tab.changed_series.clear();
+        tab.reloading_patients.clear();
         tab.browse_hint = BrowseHint::None;
         tab.query_generation += 1;
         let query_gen = tab.query_generation;

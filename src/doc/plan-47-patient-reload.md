@@ -1,6 +1,26 @@
 # Plan 47 — Reload one patient
 
-> **Status: proposed.**
+> **Status: implemented** (2026-09-20) — all five phases.
+>
+> Deviations from the design below, all deliberate:
+>
+> - `PatientReloaded` carries `study_uid: Option<String>` (the reconcile scope)
+>   instead of `known_studies`: with a patient scope the whole patient is in
+>   scope anyway, and phase 4's study reload needs the scope itself. The known
+>   study set is computed on the worker side, where the filesystem path uses it.
+>   Two extra fields, `filtered` and `index_only`, carry what §4.5 and §4.6 need
+>   the status line to distinguish.
+> - `UpdateOutcome` gains `added` / `updated` / `removed` as `(patient_id,
+>   study_uid)` lists rather than counts, because §4.3.1 marks *at* the changed
+>   coordinates, not just by how many there were.
+> - `patient_paths` returns the first-level subdirectories under the root that
+>   hold the patient's files, not the exact common ancestor of those files. The
+>   common ancestor of a patient with a single series is its series directory,
+>   which would miss the new *study* subfolder §4.6 exists to catch.
+> - The deep half does not mark new series. Marking is driven by the merge's
+>   `UpdateOutcome` (§4.3.1); the deep half is not the merge, and
+>   `StudyReloaded` is shared with plan-45's post-scan re-read, where "news"
+>   would be wrong.
 
 > *Bring a single patient's subtree up to date with one scoped query, merged
 > into the tree in place — for archives that cannot be asked what changed, and

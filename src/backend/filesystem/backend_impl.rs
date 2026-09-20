@@ -987,6 +987,7 @@ mod store_layout_tests {
 #[cfg(test)]
 mod watch_sync_tests {
     use super::store_layout_tests::*;
+    use crate::backend::filesystem::FilesystemBackend;
     use crate::backend::watch::WatchableRoot;
     use crate::config::StoreLayout;
 
@@ -1154,6 +1155,81 @@ mod watch_sync_tests {
             1,
             "index was wiped by an unreachable root"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // -- patient_paths (plan-47 §4.6) ------------------------------------
+
+    /// The fixture is a directory tree, not a clinical dataset: what is under
+    /// test is the narrowing, not the parsing.
+    fn indexed_tree(dir: &std::path::Path, db: &std::path::Path, rel: &[&str]) -> FilesystemBackend {
+        let be = backend(dir, db, StoreLayout::Flat);
+        for (n, sub) in rel.iter().enumerate() {
+            let target = dir.join(sub);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            object(&format!("1.2.826.0.1.3680043.9.4747.{n}"))
+                .write_to_file(&target)
+                .unwrap();
+        }
+        be.sync_paths(&[dir.to_path_buf()]).unwrap();
+        be
+    }
+
+    #[test]
+    fn patient_paths_yields_the_patient_directory_for_a_nested_layout() {
+        let (dir, db) = temp_env();
+        let be = indexed_tree(
+            &dir,
+            &db,
+            &["PAT001/studyA/series1/a.dcm", "PAT001/studyB/series1/b.dcm"],
+        );
+
+        let paths = be.patient_paths("PAT001").unwrap().unwrap();
+
+        // One entry, the patient folder: reconciling it picks up a *new* study
+        // subfolder too, which is the whole reason it is not the series dir.
+        assert_eq!(paths, vec![dir.join("PAT001")], "{paths:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn patient_paths_is_none_for_a_flat_root() {
+        let (dir, db) = temp_env();
+        let be = indexed_tree(&dir, &db, &["a.dcm"]);
+
+        assert!(be.patient_paths("PAT001").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn patient_paths_is_none_for_a_patient_with_no_indexed_file() {
+        let (dir, db) = temp_env();
+        let be = indexed_tree(&dir, &db, &["PAT001/studyA/series1/a.dcm"]);
+
+        assert!(be.patient_paths("NOBODY").unwrap().is_none());
+        // An empty Patient ID is not a query key at all.
+        assert!(be.patient_paths("").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_patient_split_across_two_top_level_folders_yields_both() {
+        let (dir, db) = temp_env();
+        let be = indexed_tree(
+            &dir,
+            &db,
+            &["incoming/PAT001/a.dcm", "archive/PAT001/b.dcm"],
+        );
+
+        let mut paths = be.patient_paths("PAT001").unwrap().unwrap();
+        paths.sort();
+        assert_eq!(paths, vec![dir.join("archive"), dir.join("incoming")]);
 
         let _ = std::fs::remove_dir_all(dir);
     }

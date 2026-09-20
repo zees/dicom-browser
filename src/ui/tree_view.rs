@@ -54,6 +54,10 @@ const SEARCH_HIT_COLOR: Color32 = Color32::from_rgb(255, 180, 0);
 /// unrelated things is exactly what would confuse.
 const CHANGED_COLOR: Color32 = Color32::from_rgb(0xE8, 0xA3, 0x3D);
 const CHANGED_HINT: &str = "New data on the server — press ⟳ to reload.";
+/// The patient-level variant: a patient *can* be brought up to date on its own
+/// (plan-47 §4.7), which is the whole point of the mark being actionable.
+const CHANGED_PATIENT_HINT: &str =
+    "New data on the server — reload the patient to bring it up to date.";
 
 /// The change-feed marks for one tab, borrowed for rendering.
 ///
@@ -70,6 +74,57 @@ pub struct ChangeMarks<'a> {
     pub patients: &'a HashSet<String>,
     pub studies: &'a HashSet<String>,
     pub series: &'a HashSet<String>,
+    /// Patient IDs with a scoped reload in flight (plan-47 §4.7). Keyed by ID
+    /// for the same reason the marks are, and drawn as the spinner the tree
+    /// already uses at study and series level.
+    pub reloading: &'a HashSet<String>,
+}
+
+/// What the Reload entries need in order to decide whether they can run
+/// (plan-47 §4.7).
+#[derive(Clone, Copy)]
+pub struct ReloadState<'a> {
+    /// A top-level query is rebuilding this tab; it owns the tree while it runs.
+    pub loading_patients: bool,
+    pub reloading: &'a HashSet<String>,
+}
+
+/// Why a scoped reload cannot run right now, or `None` when it can.
+///
+/// One place, so the menu entry's disabled hover text and the action handler's
+/// own guard cannot drift apart.
+pub fn reload_blocked(
+    patient_id: &str,
+    loading_patients: bool,
+    reloading: &HashSet<String>,
+) -> Option<&'static str> {
+    if patient_id.trim().is_empty() {
+        // The query key would be meaningless; `discover_new_patients` skips
+        // exactly this case for the same reason (plan-47 §4.2).
+        Some("This patient has no Patient ID, so the archive cannot be asked about it")
+    } else if loading_patients {
+        Some("A query is already reloading the whole tree")
+    } else if reloading.contains(patient_id) {
+        Some("This patient is already reloading")
+    } else {
+        None
+    }
+}
+
+/// Draw one Reload entry, disabled with its reason when it cannot run.
+/// Returns whether it was clicked.
+fn reload_button(ui: &mut Ui, label: &str, hint: &str, blocked: Option<&'static str>) -> bool {
+    let resp = ui.add_enabled(blocked.is_none(), egui::Button::new(label));
+    if let Some(reason) = blocked {
+        resp.on_disabled_hover_text(reason);
+        return false;
+    }
+    let resp = resp.on_hover_text(hint);
+    if resp.clicked() {
+        ui.close();
+        return true;
+    }
+    false
 }
 
 #[derive(Default, Clone)]
@@ -325,6 +380,19 @@ pub enum TreeAction {
     /// User chose "View ImagingStudy" on a Study node (FHIR backend only): open
     /// the FHIR ImagingStudy resource in a viewer tab.
     ViewImagingStudy { pi: usize, si: usize },
+    /// User chose "Reload patient" — bring this patient's subtree up to
+    /// date with one scoped query, merged into the tree in place (plan-47).
+    ReloadPatient { pi: usize },
+    /// User chose "Reload study" — the same machinery narrowed to one study.
+    ReloadStudy { pi: usize, si: usize },
+    /// A node was expanded, so whatever change mark it carried has been seen
+    /// (plan-47 §4.3.1). Addressed by identity, because the marks are: a mark
+    /// that cannot be dismissed stops being a signal.
+    MarkSeen {
+        patient_id: String,
+        study_uid: Option<String>,
+        series_uid: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -619,9 +687,23 @@ pub fn patient_menu(
     ui: &mut Ui,
     actions: &mut Vec<TreeAction>,
     pi: usize,
+    patient: &Patient,
+    reload: ReloadState<'_>,
     has_fhir_backend: bool,
     has_delete_backend: bool,
 ) {
+    // First entry, so it reaches the row menu, the kebab button and the
+    // Actions menu at once (plan-47 §4.7).
+    if reload_button(
+        ui,
+        "Reload patient",
+        "Ask the archive about this patient again and merge what changed into \
+         the tree, keeping your expansion and selection.",
+        reload_blocked(&patient.patient_id, reload.loading_patients, reload.reloading),
+    ) {
+        actions.push(TreeAction::ReloadPatient { pi });
+    }
+    ui.separator();
     if ui.button("Search…").clicked() {
         actions.push(TreeAction::OpenSearch {
             pi,
@@ -697,14 +779,29 @@ pub fn patient_menu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn study_menu(
     ui: &mut Ui,
     actions: &mut Vec<TreeAction>,
     pi: usize,
     si: usize,
+    patient_id: &str,
+    reload: ReloadState<'_>,
     has_fhir_backend: bool,
     has_delete_backend: bool,
 ) {
+    // The same machinery narrowed: one study's row, its series list, and the
+    // instances of the series that were loaded (plan-47 phase 4).
+    if reload_button(
+        ui,
+        "Reload study",
+        "Ask the archive about this study again and merge what changed into the \
+         tree, keeping your expansion and selection.",
+        reload_blocked(patient_id, reload.loading_patients, reload.reloading),
+    ) {
+        actions.push(TreeAction::ReloadStudy { pi, si });
+    }
+    ui.separator();
     if ui.button("Search…").clicked() {
         actions.push(TreeAction::OpenSearch {
             pi,
@@ -1092,6 +1189,7 @@ pub fn selection_menu(
     patients: &[Patient],
     selection: &TreeSelection,
     open_attribute_files: &[(String, String)],
+    reload: ReloadState<'_>,
     has_ref_backend: bool,
     has_delete_backend: bool,
     has_fhir_backend: bool,
@@ -1104,14 +1202,31 @@ pub fn selection_menu(
         return false;
     };
     let Some(si) = selection.study_idx else {
-        patient_menu(ui, actions, pi, has_fhir_backend, has_delete_backend);
+        patient_menu(
+            ui,
+            actions,
+            pi,
+            patient,
+            reload,
+            has_fhir_backend,
+            has_delete_backend,
+        );
         return true;
     };
     let Some(study) = patient.studies.get(si) else {
         return false;
     };
     let Some(ri) = selection.series_idx else {
-        study_menu(ui, actions, pi, si, has_fhir_backend, has_delete_backend);
+        study_menu(
+            ui,
+            actions,
+            pi,
+            si,
+            &patient.patient_id,
+            reload,
+            has_fhir_backend,
+            has_delete_backend,
+        );
         return true;
     };
     let Some(series) = study.series.get(ri) else {
@@ -1166,11 +1281,16 @@ pub fn show_tree(
     open_attribute_files: &[(String, String)],
     search_marks: &SearchMarks,
     changed: &ChangeMarks<'_>,
+    loading_patients: bool,
     instance_refs: &HashMap<String, InstanceReferences>,
     has_ref_backend: bool,
     has_delete_backend: bool,
     has_fhir_backend: bool,
 ) -> Vec<TreeAction> {
+    let reload = ReloadState {
+        loading_patients,
+        reloading: changed.reloading,
+    };
     let mut actions: Vec<TreeAction> = Vec::new();
 
     // Auto-query series instances: once a study is expanded and its series are
@@ -1227,13 +1347,26 @@ pub fn show_tree(
                         .clicked()
                     {
                         state.patients_open[pi] = !state.patients_open[pi];
+                        if state.patients_open[pi] {
+                            actions.push(TreeAction::MarkSeen {
+                                patient_id: patient.patient_id.clone(),
+                                study_uid: None,
+                                series_uid: None,
+                            });
+                        }
                     }
                     if search_marks.active && search_marks.patients.contains(&pi) {
                         ui.label(RichText::new("●").color(SEARCH_HIT_COLOR).small());
                     }
                     if changed.patients.contains(&patient.patient_id) {
                         ui.label(RichText::new("✚").color(CHANGED_COLOR).small())
-                            .on_hover_text(CHANGED_HINT);
+                            .on_hover_text(CHANGED_PATIENT_HINT);
+                    }
+                    // The in-flight affordance, the same spinner the tree
+                    // already draws at study and series level (plan-47 §4.7).
+                    if changed.reloading.contains(&patient.patient_id) {
+                        ui.add(egui::Spinner::new().size(14.0))
+                            .on_hover_text("Reloading this patient…");
                     }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
                     if patient_selected && state.scroll_to_selection != PendingScroll::None {
@@ -1252,6 +1385,13 @@ pub fn show_tree(
                     }
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
+                        if state.patients_open[pi] {
+                            actions.push(TreeAction::MarkSeen {
+                                patient_id: patient.patient_id.clone(),
+                                study_uid: None,
+                                series_uid: None,
+                            });
+                        }
                     }
                     if ui
                         .small_button("👁")
@@ -1262,7 +1402,15 @@ pub fn show_tree(
                     }
                     let menu_resp = row_menu_button(ui, ("pat_menu", pi), &resp, patient_selected);
                     wire_row_menu(&resp, &menu_resp, |ui| {
-                        patient_menu(ui, &mut actions, pi, has_fhir_backend, has_delete_backend);
+                        patient_menu(
+                            ui,
+                            &mut actions,
+                            pi,
+                            patient,
+                            reload,
+                            has_fhir_backend,
+                            has_delete_backend,
+                        );
                     });
                 });
 
@@ -1329,6 +1477,8 @@ pub fn show_tree(
                                     &mut actions,
                                     pi,
                                     si,
+                                    &patient.patient_id,
+                                    reload,
                                     has_fhir_backend,
                                     has_delete_backend,
                                 );
@@ -1348,6 +1498,15 @@ pub fn show_tree(
 
                             if will_open != state.studies_open[pi][si] {
                                 state.studies_open[pi][si] = will_open;
+                                if will_open {
+                                    // Expanding is how the user says "I have
+                                    // seen this" (plan-47 §4.3.1).
+                                    actions.push(TreeAction::MarkSeen {
+                                        patient_id: patient.patient_id.clone(),
+                                        study_uid: Some(study.study_instance_uid.clone()),
+                                        series_uid: None,
+                                    });
+                                }
                             }
                             if will_open && study.load_state == LoadState::NotLoaded {
                                 actions.push(TreeAction::LoadSeries(pi, si));
@@ -1497,6 +1656,17 @@ pub fn show_tree(
 
                                     if will_open != state.series_open[pi][si][ri] {
                                         state.series_open[pi][si][ri] = will_open;
+                                        if will_open {
+                                            actions.push(TreeAction::MarkSeen {
+                                                patient_id: patient.patient_id.clone(),
+                                                study_uid: Some(
+                                                    study.study_instance_uid.clone(),
+                                                ),
+                                                series_uid: Some(
+                                                    series.series_instance_uid.clone(),
+                                                ),
+                                            });
+                                        }
                                     }
                                     if will_open && series.load_state == LoadState::NotLoaded {
                                         actions.push(TreeAction::LoadInstances(pi, si, ri));
@@ -1819,4 +1989,28 @@ fn show_instance_references(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_patient_without_an_id_is_never_offered_a_reload() {
+        // The query key would be meaningless, so the entry is disabled with the
+        // reason in its hover text rather than silently doing nothing.
+        let none = HashSet::new();
+        assert!(reload_blocked("", false, &none).is_some());
+        assert!(reload_blocked("   ", false, &none).is_some());
+        assert!(reload_blocked("PAT001", false, &none).is_none());
+    }
+
+    #[test]
+    fn a_reload_stands_down_for_the_top_level_query_and_for_itself() {
+        let none = HashSet::new();
+        assert!(reload_blocked("PAT001", true, &none).is_some());
+        let busy: HashSet<String> = ["PAT001".to_owned()].into_iter().collect();
+        assert!(reload_blocked("PAT001", false, &busy).is_some());
+        assert!(reload_blocked("PAT002", false, &busy).is_none());
+    }
 }

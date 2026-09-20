@@ -15,7 +15,7 @@ pub enum LoadState {
 // Data model
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DicomAttribute {
     pub tag: String,  // e.g. "(0010,0010)"
     pub name: String, // e.g. "Patient Name"

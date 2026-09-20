@@ -77,10 +77,30 @@ The Browser displays a four-level hierarchy loaded from the active backend.
 | Double-click instance | Open attribute viewer in the Viewer panel |
 | Right-click any node | Open the context menu for that level |
 | Scroll while hovering | Scroll the tree |
+| **F5** | Reload the smallest scope around the selection — the selected patient, or the selected study when a study, series or instance is selected |
+| **Ctrl+F5** | Reload the whole tab, the same as the **⟳** button |
 
 ### Loading Indicators
 
-A small animated spinner appears next to a study or series node while its children are being fetched from the backend. The browser fetches lazily — series are loaded when a study is first expanded, and instances when a series is first expanded.
+A small animated spinner appears next to a study or series node while its children are being fetched from the backend. The browser fetches lazily — series are loaded when a study is first expanded, and instances when a series is first expanded. A spinner on a **patient** row means that patient is being reloaded (see below).
+
+### Reloading One Patient
+
+**Reload patient** (in the patient's context menu, its **kebab** button and the **Actions** menu, or **F5**) asks the archive about that one patient again and merges the answer into the tree in place. Studies that appeared are added, studies that are gone are removed, and everything else — your expanded nodes, your selection, and every series and instance list you have already loaded — is kept. **Reload study** does the same for a single study.
+
+What gets re-read is bounded by what you already have open: the patient's study list always, and the series (and instances) only of the studies that are currently loaded. A collapsed study stays collapsed and is fetched when you expand it, as usual.
+
+The status line reports what changed — *"Patient Doe, John: 1 study added, 1 study removed."* or *"Patient Doe, John is up to date."* If the query fails, **nothing is removed**: only an answer from the archive is evidence that something is gone.
+
+On a **file system** connection the reload reconciles just that patient's folders rather than re-walking the whole root. If the index cannot narrow the folder down — a flat layout, for instance — the tree is refreshed from the index without a rescan, and the status line says so; press **⟳** to rescan the folder.
+
+**⟳** is unchanged: it still means "re-ask the archive for everything", and it resets the tree.
+
+### Change Marks
+
+An amber **✚** next to a patient, study or series means that node differs from what you last saw: the server's change feed reported something there, or a reload found it. The mark is drawn on the deepest node that changed and on every node above it, so a collapsed patient still shows that something below it moved. Hovering a patient's mark explains that the patient can be reloaded to bring it up to date.
+
+Expanding a marked node clears its mark, and clears the patient's once nothing below it is marked any more.
 
 ### Search Highlights
 

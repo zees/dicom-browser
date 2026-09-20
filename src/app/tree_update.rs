@@ -27,11 +27,16 @@
 
 use std::collections::HashMap;
 
+use crate::backend::watch::ChangedScope;
 use crate::backend::{LoadState, Patient, Series, Study};
 use crate::ui::tree_view::{TreeSelection, TreeViewState};
 
 /// What an update did, for the caller to decide whether to repaint or to fall
 /// back to the "folder changed" badge.
+///
+/// The three study lists are what a scoped reload marks and reports from
+/// (plan-47 §4.3.1): the marking is driven by the merge's own result rather
+/// than by a second comparison free to disagree with it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UpdateOutcome {
     /// The tree was structurally changed (a node added or removed).
@@ -39,6 +44,14 @@ pub struct UpdateOutcome {
     /// Some part of the delta could not be applied and the badge should be
     /// shown instead.
     pub needs_refresh: bool,
+    /// Studies the update added, as `(patient_id, study_uid)`.
+    pub added: Vec<(String, String)>,
+    /// Studies whose query-level fields the update changed.
+    pub updated: Vec<(String, String)>,
+    /// Studies the update removed. A removed row cannot be marked — there is
+    /// nothing left to point at — so these are reported in the status line
+    /// only (plan-47 §4.3.1).
+    pub removed: Vec<(String, String)>,
 }
 
 /// Sort key for patients, matching `on_patients_loaded` so an inserted patient
@@ -299,10 +312,16 @@ pub fn merge_patients(cursor: &mut TreeCursor<'_>, incoming: Vec<Patient>) -> Up
         let studies = std::mem::take(&mut patient.studies);
         if let Some(&pi) = existing.get(&patient.patient_id) {
             for study in studies {
-                match cursor.study_idx(pi, &study.study_instance_uid) {
-                    Some(si) => refresh_study_fields(&mut cursor.patients[pi].studies[si], study),
+                let uid = study.study_instance_uid.clone();
+                match cursor.study_idx(pi, &uid) {
+                    Some(si) => {
+                        if refresh_study_fields(&mut cursor.patients[pi].studies[si], study) {
+                            outcome.updated.push((patient.patient_id.clone(), uid));
+                        }
+                    }
                     None => {
                         cursor.push_study(pi, study);
+                        outcome.added.push((patient.patient_id.clone(), uid));
                         outcome.structural = true;
                     }
                 }
@@ -321,7 +340,9 @@ pub fn merge_patients(cursor: &mut TreeCursor<'_>, incoming: Vec<Patient>) -> Up
                 .iter_mut()
                 .find(|s| s.study_instance_uid == study.study_instance_uid)
             {
-                Some(known) => refresh_study_fields(known, study),
+                Some(known) => {
+                    refresh_study_fields(known, study);
+                }
                 None => {
                     study.series.clear();
                     study.load_state = LoadState::NotLoaded;
@@ -333,6 +354,13 @@ pub fn merge_patients(cursor: &mut TreeCursor<'_>, incoming: Vec<Patient>) -> Up
 
     if !fresh.is_empty() {
         outcome.structural = true;
+        for patient in &fresh {
+            for study in &patient.studies {
+                outcome
+                    .added
+                    .push((patient.patient_id.clone(), study.study_instance_uid.clone()));
+            }
+        }
         insert_patients_sorted(cursor, fresh);
     }
     outcome
@@ -346,43 +374,138 @@ pub fn merge_patients(cursor: &mut TreeCursor<'_>, incoming: Vec<Patient>) -> Up
 /// everything that survives are kept, which is the point: the user may have
 /// been browsing the partial tree for minutes.
 pub fn reconcile_patients(cursor: &mut TreeCursor<'_>, result: Vec<Patient>) -> UpdateOutcome {
-    let keep: std::collections::HashSet<(String, String)> = result
+    let keep = keep_set(&result);
+    let mut outcome = merge_patients(cursor, result);
+    // Every patient takes part: a complete answer describes the whole tree.
+    let targets: Vec<usize> = (0..cursor.patients.len()).rev().collect();
+    remove_absent_studies(cursor, &targets, &keep, &|_, _| true, &mut outcome);
+    outcome
+}
+
+/// Reconcile the tree with `fresh`, but only inside `scopes` — the coordinates
+/// something named and a targeted query then re-read (plan-47 §4.4). A scope
+/// with `study_instance_uid: None` covers the whole patient; with it set, only
+/// that study. Nodes outside every scope are untouched.
+///
+/// This is `merge_patients` followed by [`reconcile_patients`]' removal body
+/// with the keep set intersected against the scopes; the two share that body
+/// rather than being copy-paste siblings. `fresh` is narrowed to the scopes
+/// first, so a backend that over-answers a narrow query cannot widen what is
+/// touched.
+pub fn reconcile_scopes(
+    cursor: &mut TreeCursor<'_>,
+    scopes: &[ChangedScope],
+    mut fresh: Vec<Patient>,
+) -> UpdateOutcome {
+    for patient in &mut fresh {
+        let patient_id = patient.patient_id.clone();
+        patient
+            .studies
+            .retain(|s| scope_covers_study(scopes, &patient_id, &s.study_instance_uid));
+    }
+    fresh.retain(|p| !p.studies.is_empty());
+    let keep = keep_set(&fresh);
+
+    // The removal targets are resolved *before* the merge, and only the first
+    // row per patient ID takes part: `merge_patients` folds into the first row
+    // with a given ID, so a second row carrying the same ID would otherwise be
+    // emptied by an answer that never described it (plan-47 §5.5).
+    let mut targets: Vec<usize> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (pi, p) in cursor.patients.iter().enumerate() {
+        if scope_covers_patient(scopes, &p.patient_id) && seen.insert(p.patient_id.clone()) {
+            targets.push(pi);
+        }
+    }
+    targets.reverse(); // back to front, so removals do not shift what is left
+
+    let mut outcome = merge_patients(cursor, fresh);
+    remove_absent_studies(
+        cursor,
+        &targets,
+        &keep,
+        &|patient_id, study_uid| scope_covers_study(scopes, patient_id, study_uid),
+        &mut outcome,
+    );
+    outcome
+}
+
+/// Does any scope name this patient?
+fn scope_covers_patient(scopes: &[ChangedScope], patient_id: &str) -> bool {
+    scopes.iter().any(|s| s.patient_id == patient_id)
+}
+
+/// Does any scope cover this study — either as the whole patient, or by naming
+/// the study itself?
+fn scope_covers_study(scopes: &[ChangedScope], patient_id: &str, study_uid: &str) -> bool {
+    scopes.iter().any(|s| {
+        s.patient_id == patient_id
+            && s.study_instance_uid
+                .as_ref()
+                .is_none_or(|uid| uid == study_uid)
+    })
+}
+
+/// `(patient_id, study_uid)` of everything a fresh answer contains.
+fn keep_set(fresh: &[Patient]) -> std::collections::HashSet<(String, String)> {
+    fresh
         .iter()
         .flat_map(|p| {
             p.studies
                 .iter()
                 .map(|s| (p.patient_id.clone(), s.study_instance_uid.clone()))
         })
-        .collect();
-    let mut outcome = merge_patients(cursor, result);
+        .collect()
+}
 
-    // Back to front, so removals do not shift indices still to be visited.
-    for pi in (0..cursor.patients.len()).rev() {
+/// Remove, inside `targets`, every study the fresh answer did not contain, and
+/// then every patient it left without studies.
+///
+/// `targets` is patient indices in **descending** order, so a removal never
+/// shifts one still to be visited. `covers` limits the removal to what the
+/// answer had the authority to describe: a study outside it was not re-asked,
+/// so its absence is not evidence.
+fn remove_absent_studies(
+    cursor: &mut TreeCursor<'_>,
+    targets: &[usize],
+    keep: &std::collections::HashSet<(String, String)>,
+    covers: &dyn Fn(&str, &str) -> bool,
+    outcome: &mut UpdateOutcome,
+) {
+    for &pi in targets {
         for si in (0..cursor.patients[pi].studies.len()).rev() {
             let key = (
                 cursor.patients[pi].patient_id.clone(),
                 cursor.patients[pi].studies[si].study_instance_uid.clone(),
             );
-            if !keep.contains(&key) {
-                cursor.remove_study(pi, si);
-                outcome.structural = true;
+            if keep.contains(&key) || !covers(&key.0, &key.1) {
+                continue;
             }
+            cursor.remove_study(pi, si);
+            outcome.removed.push(key);
+            outcome.structural = true;
         }
         if cursor.patients[pi].studies.is_empty() {
             cursor.remove_patient(pi);
             outcome.structural = true;
         }
     }
-    outcome
 }
 
 /// Take a study's query-level fields from `fresh`, leaving what the user's
-/// browsing produced (series, load state) alone.
-fn refresh_study_fields(study: &mut Study, fresh: Study) {
+/// browsing produced (series, load state) alone. Returns whether any of them
+/// actually differed — a scoped reload marks from that, so re-reading a study
+/// nothing changed about must not look like news (plan-47 §4.3.1).
+fn refresh_study_fields(study: &mut Study, fresh: Study) -> bool {
+    let changed = study.study_date != fresh.study_date
+        || study.study_description != fresh.study_description
+        || study.accession_number != fresh.accession_number
+        || study.attributes != fresh.attributes;
     study.study_date = fresh.study_date;
     study.study_description = fresh.study_description;
     study.accession_number = fresh.accession_number;
     study.attributes = fresh.attributes;
+    changed
 }
 
 /// Merge `fresh` (patients the tree does not have) into the sorted tree in one
@@ -1196,6 +1319,240 @@ mod tests {
         assert_eq!(study.series[0].instances.len(), 2);
         assert_eq!(study.series[0].load_state, LoadState::Loaded);
         assert_eq!(tree.state.series_open[0][0], vec![true, false]);
+        tree.assert_shape();
+    }
+
+    // -- reconcile_scopes (plan-47) ---------------------------------------
+
+    fn patient_scope(id: &str) -> ChangedScope {
+        ChangedScope::patient(id)
+    }
+
+    fn study_scope(id: &str, uid: &str) -> ChangedScope {
+        ChangedScope {
+            patient_id: id.to_owned(),
+            study_instance_uid: Some(uid.to_owned()),
+            series_instance_uid: None,
+        }
+    }
+
+    #[test]
+    fn a_patient_scope_adds_removes_and_updates_only_inside_the_patient() {
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1", "S2"]),
+            patient("P2", "Beta", &["T1"]),
+        ]);
+        tree.state.patients_open[1] = true;
+        tree.state.studies_open[1][0] = true;
+        tree.patients[1].studies[0].load_state = LoadState::Loaded;
+        tree.patients[1].studies[0].series = vec![series("R1")];
+        tree.state.series_open[1][0] = vec![true];
+        tree.selection = TreeSelection {
+            patient_idx: Some(1),
+            study_idx: Some(0),
+            ..Default::default()
+        };
+
+        // P1 lost S2, gained S3, and S1's description changed.
+        let mut fresh = patient("P1", "Alpha", &["S1", "S3"]);
+        fresh.studies[0].study_description = "re-read".to_owned();
+
+        let outcome = reconcile_scopes(&mut tree.cursor(), &[patient_scope("P1")], vec![fresh]);
+
+        assert_eq!(outcome.added, vec![("P1".to_owned(), "S3".to_owned())]);
+        assert_eq!(outcome.updated, vec![("P1".to_owned(), "S1".to_owned())]);
+        assert_eq!(outcome.removed, vec![("P1".to_owned(), "S2".to_owned())]);
+        assert_eq!(
+            tree.patients[0]
+                .studies
+                .iter()
+                .map(|s| s.study_instance_uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["S1", "S3"]
+        );
+        // The sibling patient is untouched, down to its loaded series and the
+        // positional state addressing it.
+        assert_eq!(tree.patients[1].studies[0].series.len(), 1);
+        assert_eq!(tree.patients[1].studies[0].load_state, LoadState::Loaded);
+        assert!(tree.state.patients_open[1]);
+        assert!(tree.state.studies_open[1][0]);
+        assert_eq!(tree.state.series_open[1][0], vec![true]);
+        assert_eq!(tree.selection.patient_idx, Some(1));
+        assert_eq!(tree.selection.study_idx, Some(0));
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn a_study_scope_leaves_the_patients_other_studies_alone() {
+        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1", "S2"])]);
+
+        // An answer that mentions only S1, and over-answers with S9.
+        let mut fresh = patient("P1", "Alpha", &["S1", "S9"]);
+        fresh.studies[0].study_description = "re-read".to_owned();
+
+        let outcome = reconcile_scopes(
+            &mut tree.cursor(),
+            &[study_scope("P1", "S1")],
+            vec![fresh],
+        );
+
+        assert!(outcome.added.is_empty(), "S9 is outside the scope");
+        assert!(outcome.removed.is_empty(), "S2 was not re-asked");
+        assert_eq!(outcome.updated, vec![("P1".to_owned(), "S1".to_owned())]);
+        assert_eq!(tree.patients[0].studies.len(), 2);
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn a_study_scope_removes_the_study_the_answer_no_longer_has() {
+        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1", "S2"])]);
+
+        let outcome =
+            reconcile_scopes(&mut tree.cursor(), &[study_scope("P1", "S1")], Vec::new());
+
+        assert_eq!(outcome.removed, vec![("P1".to_owned(), "S1".to_owned())]);
+        assert_eq!(
+            tree.patients[0]
+                .studies
+                .iter()
+                .map(|s| s.study_instance_uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["S2"]
+        );
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn a_patient_reload_equals_what_a_requery_would_produce() {
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1", "S2"]),
+            patient("P2", "Beta", &["T1"]),
+        ]);
+
+        let fresh = patient("P1", "Alpha", &["S2", "S3"]);
+        reconcile_scopes(&mut tree.cursor(), &[patient_scope("P1")], vec![fresh]);
+
+        // The whole-tree invariant, narrowed to one patient: the same content a
+        // full query would have returned for every row.
+        let expected = requery(vec![
+            patient("P1", "Alpha", &["S2", "S3"]),
+            patient("P2", "Beta", &["T1"]),
+        ]);
+        assert_eq!(tree.ids(), vec!["P1", "P2"]);
+        for (got, want) in tree.patients.iter().zip(expected.iter()) {
+            assert_eq!(
+                got.studies
+                    .iter()
+                    .map(|s| s.study_instance_uid.clone())
+                    .collect::<Vec<_>>(),
+                want.studies
+                    .iter()
+                    .map(|s| s.study_instance_uid.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn an_unchanged_study_set_keeps_expansion_selection_and_loaded_series() {
+        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"])]);
+        tree.state.patients_open[0] = true;
+        tree.state.studies_open[0][0] = true;
+        tree.patients[0].studies[0].load_state = LoadState::Loaded;
+        tree.patients[0].studies[0].series = vec![series("R1")];
+        tree.state.series_open[0][0] = vec![true];
+        tree.selection = TreeSelection {
+            patient_idx: Some(0),
+            study_idx: Some(0),
+            ..Default::default()
+        };
+
+        let outcome = reconcile_scopes(
+            &mut tree.cursor(),
+            &[patient_scope("P1")],
+            vec![patient("P1", "Alpha", &["S1"])],
+        );
+
+        assert!(!outcome.structural);
+        assert!(outcome.added.is_empty() && outcome.removed.is_empty());
+        assert_eq!(tree.patients[0].studies[0].series.len(), 1);
+        assert_eq!(tree.patients[0].studies[0].load_state, LoadState::Loaded);
+        assert!(tree.state.studies_open[0][0]);
+        assert_eq!(tree.state.series_open[0][0], vec![true]);
+        assert_eq!(tree.selection.study_idx, Some(0));
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn a_patient_whose_studies_all_vanished_is_removed_and_the_selection_falls_back() {
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P2", "Beta", &["T1"]),
+        ]);
+        tree.selection = TreeSelection {
+            patient_idx: Some(0),
+            study_idx: Some(0),
+            ..Default::default()
+        };
+
+        let outcome = reconcile_scopes(&mut tree.cursor(), &[patient_scope("P1")], Vec::new());
+
+        assert!(outcome.structural);
+        assert_eq!(outcome.removed, vec![("P1".to_owned(), "S1".to_owned())]);
+        assert_eq!(tree.ids(), vec!["P2"]);
+        // Falls back rather than jumping to the neighbour that now sits at 0.
+        assert_eq!(tree.selection, TreeSelection::default());
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn two_rows_with_one_patient_id_reload_the_first_and_the_removal_agrees() {
+        // The tree can hold two rows with the same ID (`StudyKey::resolve`
+        // documents why). `merge_patients` folds into the first, so the removal
+        // has to mean the same row (plan-47 §5.5).
+        let mut tree = Tree::new(vec![
+            patient("P1", "Alpha", &["S1"]),
+            patient("P1", "Zeta", &["S2"]),
+        ]);
+
+        let outcome = reconcile_scopes(
+            &mut tree.cursor(),
+            &[patient_scope("P1")],
+            vec![patient("P1", "Alpha", &["S3"])],
+        );
+
+        assert_eq!(outcome.added, vec![("P1".to_owned(), "S3".to_owned())]);
+        assert_eq!(outcome.removed, vec![("P1".to_owned(), "S1".to_owned())]);
+        assert_eq!(tree.patients.len(), 2);
+        assert_eq!(
+            tree.patients[0]
+                .studies
+                .iter()
+                .map(|s| s.study_instance_uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["S3"]
+        );
+        // The second row was never described and is left exactly as it was.
+        assert_eq!(
+            tree.patients[1]
+                .studies
+                .iter()
+                .map(|s| s.study_instance_uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["S2"]
+        );
+        tree.assert_shape();
+    }
+
+    #[test]
+    fn a_scope_naming_another_patient_touches_nothing_here() {
+        let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1"])]);
+
+        let outcome = reconcile_scopes(&mut tree.cursor(), &[patient_scope("P9")], Vec::new());
+
+        assert!(!outcome.structural);
+        assert_eq!(tree.patients[0].studies.len(), 1);
         tree.assert_shape();
     }
 }
