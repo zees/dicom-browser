@@ -295,6 +295,10 @@ pub struct MprViewer {
     /// Workspace-restored secondary window, held until the secondary volume
     /// arrives so its DICOM default does not overwrite it.
     pending_reg_secondary_wl: Option<(f64, f64)>,
+    /// Workspace-restored registration edit (`reg_adjustment`,
+    /// `reg_show_original`), held until the REG arrives so `apply_reg_overlay`
+    /// does not reset it.
+    pending_reg_adjustment: Option<(crate::model::RigidAdjustment, bool)>,
 
     // ── Alternate background image sets (registration base swap) ──────────────
     /// Other referenced image sets that can be swapped into the background. The
@@ -484,6 +488,7 @@ impl MprViewer {
             reg_show_original: false,
             reg_edit_drag: None,
             pending_reg_secondary_wl: None,
+            pending_reg_adjustment: None,
             alt_bases: Vec::new(),
             selected_base: 0,
             native_wl: None,

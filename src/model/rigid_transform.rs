@@ -121,6 +121,44 @@ impl RigidAdjustment {
         self.delta = mul4(&step, &self.delta);
     }
 
+    /// The adjustment as a row-major 4×4, for persistence.
+    pub fn to_matrix(&self) -> [[f64; 4]; 4] {
+        self.delta
+    }
+
+    /// Rebuild an adjustment from a persisted 4×4. `None` when the matrix is
+    /// not a rigid motion — a hand-edited workspace must not be able to shear
+    /// or scale the secondary image set.
+    pub fn from_matrix(delta: [[f64; 4]; 4]) -> Option<Self> {
+        if !delta.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        if delta[3] != [0.0, 0.0, 0.0, 1.0] {
+            return None;
+        }
+        // RᵀR = I to within accumulated drag round-off.
+        for i in 0..3 {
+            for j in 0..3 {
+                let dot: f64 = (0..3).map(|k| delta[k][i] * delta[k][j]).sum();
+                let want = if i == j { 1.0 } else { 0.0 };
+                if (dot - want).abs() > 1e-6 {
+                    return None;
+                }
+            }
+        }
+        // Orthonormality alone would also admit a reflection (det = −1).
+        let det = (0..3)
+            .map(|i| {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                delta[0][i] * (delta[1][j] * delta[2][k] - delta[1][k] * delta[2][j])
+            })
+            .sum::<f64>();
+        if (det - 1.0).abs() > 1e-6 {
+            return None;
+        }
+        Some(Self { delta })
+    }
+
     /// The adjusted secondary → registered matrix and its inverse, from the
     /// stored forward matrix `fwd` and its inverse `inv`:
     /// `(D·fwd, inv·D⁻¹)`.
@@ -297,5 +335,34 @@ mod tests {
         adj.rotate_about([1.0, 0.0, 0.0], [0.0, 50.0, 0.0], -0.3);
         adj.translate([-1.0, -2.0, -3.0]);
         assert!(adj.is_identity());
+    }
+
+    /// A workspace round-trip keeps the adjustment exactly; a matrix that is
+    /// not a rigid motion is rejected rather than allowed to shear or scale
+    /// the secondary image set.
+    #[test]
+    fn matrix_roundtrip_and_rigidity_check() {
+        let mut adj = RigidAdjustment::IDENTITY;
+        adj.translate([1.0, 2.0, 3.0]);
+        adj.rotate_about([0.0, 0.0, 1.0], [10.0, 20.0, 0.0], 0.7);
+        let back = RigidAdjustment::from_matrix(adj.to_matrix()).expect("rigid");
+        assert_eq!(back, adj);
+
+        let mut scaled = adj.to_matrix();
+        scaled[0][0] *= 2.0;
+        assert!(RigidAdjustment::from_matrix(scaled).is_none());
+
+        // A reflection is orthonormal but not a rigid motion.
+        let mut mirrored = RigidAdjustment::IDENTITY.to_matrix();
+        mirrored[0][0] = -1.0;
+        assert!(RigidAdjustment::from_matrix(mirrored).is_none());
+
+        // A perspective bottom row, and NaN, are both rejected.
+        let mut skewed = RigidAdjustment::IDENTITY.to_matrix();
+        skewed[3][0] = 0.1;
+        assert!(RigidAdjustment::from_matrix(skewed).is_none());
+        let mut nan = RigidAdjustment::IDENTITY.to_matrix();
+        nan[0][3] = f64::NAN;
+        assert!(RigidAdjustment::from_matrix(nan).is_none());
     }
 }

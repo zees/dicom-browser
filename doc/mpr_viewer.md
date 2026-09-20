@@ -266,7 +266,9 @@ Each image set has a row with **WC** (brightness) and **WW** (contrast, min 1.0)
 
 Adjust the blend slider to smoothly transition between the two image sets and evaluate registration quality.
 
-**Secondary → Registered Frame of Reference:** read-only values from the secondary image set's matrix in the Spatial Registration object:
+**Editing the registration:** **✏ Edit** turns on edit mode, in which a viewport **left-button drag** moves the secondary image set while the primary stays fixed — a drag starting inside the dashed circle shifts it, one starting outside rotates it about the axis through the crosshair, perpendicular to the viewport. The Spatial Registration object itself is never changed. **↺ Reset** discards the edit; **⇄ Original** switches the display between the registration as loaded and the edited one while keeping the edit, and the label beside it reads *original* or *edited* accordingly. Edit mode, the edit itself and the original/edited choice are saved with a workspace.
+
+**Secondary → Registered Frame of Reference:** read-only values from the secondary image set's matrix — the one in the Spatial Registration object, or, while an edit is shown, that matrix with the edit applied:
 
 | Row | Description |
 |---|---|

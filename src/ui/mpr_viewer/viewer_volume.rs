@@ -201,8 +201,15 @@ impl MprViewer {
         self.reg_matrix_fwd = Some(reg_matrix_fwd);
         self.reg_matrix_inv = Some(reg_matrix_inv);
         self.reg_matrix_loaded = Some((reg_matrix_fwd, reg_matrix_inv));
-        self.reg_adjustment = RigidAdjustment::IDENTITY;
-        self.reg_show_original = false;
+        // A workspace restore may have run before the REG arrived; its edit is
+        // applied here rather than dropped.
+        let (adjustment, show_original) = self
+            .pending_reg_adjustment
+            .take()
+            .unwrap_or((RigidAdjustment::IDENTITY, false));
+        self.reg_adjustment = adjustment;
+        self.reg_show_original = show_original;
+        self.refresh_reg_matrices();
         let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
@@ -267,7 +274,7 @@ impl MprViewer {
         self.refresh_reg_matrices();
     }
 
-    fn refresh_reg_matrices(&mut self) {
+    pub(super) fn refresh_reg_matrices(&mut self) {
         if let Some((fwd, inv)) = &self.reg_matrix_loaded {
             let adjustment = if self.reg_show_original {
                 RigidAdjustment::IDENTITY
