@@ -1,6 +1,7 @@
 //! Running, stopping and acting on the Series Overview half of the combined
 //! Patient Overview tab (plan-39).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use log::info;
@@ -151,6 +152,7 @@ impl DicomBrowserApp {
                 self.status = "Series overview: thumbnail fetching stopped".to_owned();
             }
             SeriesOverviewAction::Resume => self.resume_series_overview(tab_idx, ui.ctx()),
+            SeriesOverviewAction::Rescan => self.rescan_series_overview_for_tab(tab_idx, ui.ctx()),
             SeriesOverviewAction::OpenRegistration {
                 pi,
                 study_uid,
@@ -274,6 +276,105 @@ impl DicomBrowserApp {
             tx: self.task_tx.clone(),
             ctx: ctx.clone(),
         });
+    }
+
+    /// The Series half's ↻: a cold rebuild of this tab's own scope.
+    ///
+    /// Distinct from both its neighbours. `refresh_series_overview_studies` is
+    /// a diff the change feed asked for; the shared Reload banner is for a
+    /// *scope* that changed, which has to re-query the tree first because the
+    /// scope is built from it. Here the scope is unchanged and the tree is
+    /// fine — what is suspect is everything cached beneath it.
+    ///
+    /// So the patient's cached rows are dropped before the re-run. Without
+    /// that, the re-run would re-query the metadata and then paint the very
+    /// same thumbnails back: `PreviewCache` is keyed by series UID and its
+    /// parsed registrations by SOP UID, neither of which moves when an object
+    /// is edited in place — which is precisely the case this button exists
+    /// for.
+    pub(in crate::app) fn rescan_series_overview_for_tab(
+        &mut self,
+        tab_idx: usize,
+        ctx: &egui::Context,
+    ) {
+        // Everything the re-run needs, gathered before anything is mutated —
+        // `run_series_overview_for_tab` replaces the state this reads.
+        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+            return;
+        };
+        let TabContent::PatientOverview {
+            viewer,
+            browser_id,
+            archive_key,
+            series_scope,
+            ..
+        } = &tab.content
+        else {
+            return;
+        };
+        let Some(series) = viewer.series.as_ref() else {
+            return; // this half has not been run at all
+        };
+        // The button is disabled while a sweep runs; a stray action from the
+        // same frame must not start a second one.
+        if series.phase == SeriesOverviewPhase::QueryingSeries {
+            return;
+        }
+        let scope = series_scope.clone();
+        if scope.is_empty() {
+            return;
+        }
+        let browser_id = *browser_id;
+        let archive_key = archive_key.clone();
+        let patient_id = viewer.patient_id.clone();
+        // A `StudyScope`'s description and date are not re-queried by the
+        // worker, so they have to be carried over. The rows on screen already
+        // hold them, which keeps the rescan working when the originating
+        // browser tab has since been closed.
+        let mut described: HashMap<String, (String, String)> = HashMap::new();
+        for row in &series.rows {
+            described
+                .entry(row.study_instance_uid.clone())
+                .or_insert_with(|| (row.study_description.clone(), row.study_date.clone()));
+        }
+
+        // The tree is the authority where it is still available — the same
+        // place `start_patient_overview` read these from.
+        if let Some(bi) = self.browser_idx_by_id(browser_id) {
+            for s in self.browser_tabs[bi]
+                .patients
+                .iter()
+                .flat_map(|p| p.studies.iter())
+                .filter(|s| scope.contains(&s.study_instance_uid))
+            {
+                described.insert(
+                    s.study_instance_uid.clone(),
+                    (s.study_description.clone(), s.study_date.clone()),
+                );
+            }
+        }
+        let studies: Vec<StudyScope> = scope
+            .iter()
+            .map(|uid| {
+                let (description, date) = described.get(uid).cloned().unwrap_or_default();
+                StudyScope {
+                    uid: uid.clone(),
+                    description,
+                    date,
+                }
+            })
+            .collect();
+
+        info!(
+            "[series_overview] rescan: dropping cached rows for {} study(ies)",
+            studies.len()
+        );
+        PreviewCache::open_default().forget_studies(&archive_key, &patient_id, &scope);
+
+        self.run_series_overview_for_tab(tab_idx, studies, ctx);
+        // `run_series_overview_for_tab` has already set the status; say which
+        // of the two kinds of run this was.
+        self.status = format!("Series overview: rescanning {} study(ies)…", scope.len());
     }
 
     /// Re-query just these studies and merge the result (plan-43 §5).

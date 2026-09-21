@@ -1,6 +1,6 @@
 //! Size reporting, LRU pruning and clearing of the preview cache.
 
-use log::info;
+use log::{debug, info};
 
 use super::registrations::REG_GEN;
 use super::schema::{open_db, soft_fail};
@@ -150,6 +150,67 @@ impl PreviewCache {
         }
     }
 
+    /// Drop everything cached for one patient's studies in one archive — the
+    /// Series Overview's Rescan path, and the only other place a user action
+    /// deletes rows outright (`forget_archive` follows a deleted connection).
+    ///
+    /// Rescan exists for the object that changed underneath an unchanged UID,
+    /// so re-querying the metadata is not enough: the thumbnail keyed by
+    /// series UID, and the parsed REG payload keyed by SOP UID, would both be
+    /// served from here again and the panel would refresh into the same stale
+    /// pixels. Dropping them turns the re-run into a genuine cold rebuild.
+    ///
+    /// Thumbnails go by study, which is exactly the rescanned scope. The
+    /// registration tables have no study column, so they go by patient — the
+    /// Series Overview's scope is always one whole patient anyway. An empty
+    /// `patient_id` is not a wildcard: every row of an archive that never
+    /// reported one shares it, so those tables are left alone rather than
+    /// emptied for an unrelated patient.
+    pub fn forget_studies(&self, archive_key: &str, patient_id: &str, study_uids: &[String]) {
+        if study_uids.is_empty() {
+            return;
+        }
+        let conn = match open_db(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => return soft_fail("open", e),
+        };
+        let mut dropped = 0usize;
+        for chunk in study_uids.chunks(400) {
+            let list = (2..2 + chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&archive_key];
+            for uid in chunk {
+                params.push(uid);
+            }
+            let sql = format!(
+                "DELETE FROM series_preview
+                 WHERE archive_key = ?1 AND study_instance_uid IN ({list})"
+            );
+            match conn.execute(&sql, params.as_slice()) {
+                Ok(n) => dropped += n,
+                Err(e) => soft_fail("forget_studies", e),
+            }
+        }
+        if patient_id.trim().is_empty() {
+            debug!("[preview_cache] forget_studies: no patient id, keeping registration rows");
+        } else {
+            for table in REGISTRATION_TABLES {
+                if let Err(e) = conn.execute(
+                    &format!("DELETE FROM {table} WHERE archive_key = ?1 AND patient_id = ?2"),
+                    [archive_key, patient_id],
+                ) {
+                    soft_fail("forget_studies", e);
+                }
+            }
+        }
+        info!(
+            "[preview_cache] rescan dropped {dropped} preview row(s) over {} study(ies)",
+            study_uids.len()
+        );
+    }
+
     /// Drop every cached thumbnail, parsed registration and series frame
     /// (Settings → Clear preview cache).
     pub fn clear(&self) {
@@ -235,6 +296,53 @@ mod tests {
         assert!(cache.get("dimse:pacs", "S1").is_none());
         assert!(cache.get("dimse:pacs", "S2").is_none());
         assert!(cache.get("fs:/export", "S1").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn row_of(uid: &str, study: &str, patient: &str) -> CachedPreview {
+        CachedPreview {
+            study_instance_uid: study.to_owned(),
+            patient_id: patient.to_owned(),
+            ..row(uid, 16)
+        }
+    }
+
+    /// Rescan drops what the rescanned studies cached, and nothing else: the
+    /// same patient's other study in the same archive keeps its thumbnails.
+    #[test]
+    fn forget_studies_is_scoped_to_the_rescanned_studies() {
+        let (cache, dir) = tmp_cache("forget_studies");
+        cache.put("k", &row_of("S1", "ST1", "PAT"));
+        cache.put("k", &row_of("S2", "ST1", "PAT"));
+        cache.put("k", &row_of("S3", "ST2", "PAT"));
+        cache.put_frames("k", "PAT", &[("S1".to_owned(), "FOR1".to_owned())]);
+
+        cache.forget_studies("k", "PAT", &["ST1".to_owned()]);
+
+        assert!(cache.get("k", "S1").is_none());
+        assert!(cache.get("k", "S2").is_none());
+        assert!(cache.get("k", "S3").is_some(), "ST2 was not rescanned");
+        assert!(
+            cache.patient_frames("k", "PAT").is_empty(),
+            "the registration view's cached frames must go with the rescan"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An archive that reports no patient id would otherwise have every one of
+    /// its registration rows deleted by any one patient's rescan, since they
+    /// all share the empty id. The thumbnails still go — those are keyed by
+    /// study, which stays exact.
+    #[test]
+    fn forget_studies_without_a_patient_id_keeps_the_registration_rows() {
+        let (cache, dir) = tmp_cache("forget_studies_nopat");
+        cache.put("k", &row_of("S1", "ST1", ""));
+        cache.put_frames("k", "", &[("S9".to_owned(), "FOR9".to_owned())]);
+
+        cache.forget_studies("k", "", &["ST1".to_owned()]);
+
+        assert!(cache.get("k", "S1").is_none());
+        assert_eq!(cache.patient_frames("k", "").len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

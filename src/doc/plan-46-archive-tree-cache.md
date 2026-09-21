@@ -64,6 +64,8 @@ marked as outdated and an update is visibly in progress.
 | Tree painted while a query runs | plan 45, `browser_body.rs` | No UI work needed to show a tree before the result arrives. |
 | `reconcile_patients` | `tree_update.rs:348` | Merge a complete result into an existing tree: inserts what is new at its sorted position, removes what is gone, **keeps expansion, selection and loaded series**. |
 | `merge_patients` / `apply_study_refresh` | `tree_update.rs` | Additive merge by `(patient_id, study_uid)`; per-study refresh from a delta. |
+| **`reconcile_scopes`** | `tree_update.rs:395` (plan 47) | Reconcile *inside named scopes only*. Built by plan 47 to this plan's §4.5 specification, so every probe below already has its downstream. |
+| **The patient-scoped reload worker** | plan 47 §4.3, `PatientReloaded` | "Re-ask about this patient and merge the answer" — the verb every `Scoped` probe outcome needs, already written and already identity-addressed. |
 | `ChangedScope` | `backend/watch.rs` | The vocabulary a delta is expressed in, already shared by the watcher and the feed. |
 | `WatchableRoot::refresh_studies` | `backend/watch.rs` | Node content for exactly the studies a delta named, read from the index **without scanning**. |
 | Identity-addressed async results | plan 45 §3.1, `StudyKey` | A series/instance load started in the painted tree survives the tree moving underneath it. |
@@ -95,9 +97,10 @@ backend**, and the wiring that makes the existing reconcile run at the end of it
 - **Caching the series and instance levels.** See §4.1 — the cache is
   navigational only.
 - A *snapshot* for the filesystem backend. Its index already is one and already
-  paints from it; a second copy could only contradict it. The filesystem
-  backend is **in** scope for the delta probe (§4.4.4), which is the half it is
-  missing.
+  paints from it through the same seam (§4.3); a second copy could only
+  contradict it. The filesystem backend is **in** scope for the delta probe
+  (§4.4.4), which is the half it is missing. §4.7 explains why its index is not
+  generalised to the other backends instead.
 - Caching search-filtered queries. The snapshot is the *unfiltered* top-level
   query, and nothing else.
 - Any client-side diffing of full query results to synthesise a change feed.
@@ -210,41 +213,48 @@ pub struct CachedTree {
 }
 ```
 
-### 4.3 Paint
+### 4.3 Paint — through the seam that already exists
 
-`refresh_tab_from_backend` (`navigation.rs:466`) currently clears
-`tab.patients` and spawns the query. Between those two steps, when the tab has
-no search term and the backend does not warm-start itself:
+The obvious implementation is to seed `tab.patients` directly in
+`refresh_tab_from_backend` and add a flag saying the tree was pre-painted. Do
+not: plan 45 already built exactly this pathway, and the filesystem backend
+already uses it. `StudyQueryObserver::partial` carries "patients known so far",
+its contract is explicitly *additive and allowed to repeat*, and
+`partial_applied_at` already makes `on_patients_loaded` reconcile rather than
+rebuild.
+
+So the snapshot is emitted as a partial, from a thin decorator around the
+backend in the query worker:
 
 ```rust
-if search_value.is_none() && !backend.warm_starts() && settings.archive_tree_cache {
-    if let Some(cached) = tree_cache.load(&archive_key) {
-        tab.patients = cached.patients;
-        tab.tree_state = TreeViewState::from_patients(&tab.patients);
-        tab.seeded_from_cache = Some(CacheSeed { at: cached.fetched_at, complete: cached.complete });
-    }
+// navigation.rs, in the spawned query thread
+let mut forwarder = QueryForwarder { tx, browser_id, query_gen };
+if let Some(cached) = cache.load(&archive_key) {
+    forwarder.partial(cached.patients);      // paints, exactly as a backend's own partial does
+}
+let result = backend.query_studies_cancellable(&query, &cancel, &mut forwarder);
+if let Ok(patients) = &result {
+    cache.store(&archive_key, patients, complete, &probe);
 }
 ```
 
-`DicomBackend::warm_starts() -> bool` defaults to `false` and returns `true` for
-the filesystem backend, which emits its own snapshot through
-`StudyQueryObserver::partial`. The *paint* is therefore solved for all four
-backends, by two different mechanisms, and the rest of this plan does not care
-which one painted.
+Everything else falls out:
 
-Two small consequences:
+- **No `warm_starts()` capability, and no special case for the filesystem.**
+  If both the cache and the backend emit a snapshot, the UI merges two partials
+  by identity — which the observer contract already permits, and which
+  `merge_patients` already does. Duplication is harmless *by construction*
+  rather than by a flag someone has to remember to set.
+- **No `seeded_from_cache` field and no change to the reconcile condition.**
+  `partial_applied_at` is already set by the first partial, so the final result
+  already reconciles.
+- **No new UI path.** The tree already renders under the progress row while
+  partials arrive; a snapshot is just an unusually early one.
+- The generation guard, the search-term exclusion and the ordering are the same
+  rules partials already follow, so there is one set of them rather than two.
 
-- The reconcile decision in `on_patients_loaded` (`browser.rs:843`) becomes
-  `showed_partials || seeded_from_cache.is_some()` — the question it is really
-  asking is "was the tree painted before the result arrived?". Worth a comment
-  saying so, since a third source of painted trees is now plausible.
-- Seeding happens **after** `tab.query_generation += 1`, under the new
-  generation, so late results of the previous query cannot land in it.
-
-Everything else follows from plan 45 for free: partials merge on top of the
-seeded tree (`merge_patients` is additive by identity), and the user can expand
-a cached study while the refresh runs because series and instance results are
-addressed by `StudyKey`, not by position.
+What remains genuinely new in this step is the *source* of that first partial
+and the write-back — which is the cache, and nothing else.
 
 ### 4.4 The delta probe
 
@@ -526,16 +536,15 @@ folders this app writes, directory pruning maps one-to-one onto tree scopes: an
 unchanged patient directory means an unchanged patient, and the probe's answer
 is already in tree coordinates.
 
-### 4.5 One new merge primitive
+### 4.5 The scoped merge — already built
 
-Every probe needs removals limited to what it actually re-asked about — using
-`reconcile_patients` there would delete the entire rest of the tree:
+Every probe needs removals limited to what it actually re-asked about; using
+`reconcile_patients` there would delete the entire rest of the tree. This plan
+specified `reconcile_scopes` for that, and **plan 47 built it**
+(`tree_update.rs:395`), along with the patient-scoped worker that drives it and
+the `added`/`updated`/`removed` reporting on `UpdateOutcome`:
 
 ```rust
-/// Reconcile the tree with `fresh`, but only inside `scopes` — the coordinates
-/// a delta probe named and a targeted query then re-read. A scope with
-/// `study_instance_uid: None` covers the whole patient; with it set, only that
-/// study. Nodes outside every scope are untouched.
 pub fn reconcile_scopes(
     cursor: &mut TreeCursor<'_>,
     scopes: &[ChangedScope],
@@ -543,12 +552,10 @@ pub fn reconcile_scopes(
 ) -> UpdateOutcome
 ```
 
-It is `reconcile_patients` with the `keep` set intersected against the scopes —
-they share the removal body rather than being copy-paste siblings, as
-`merge_patients` and `apply_study_refresh` already do (plan 45 §3.4). Taking
-`ChangedScope` rather than a bare patient-ID set is what lets the filesystem
-probe, which is study-granular, use the same function as the DIMSE one, which is
-patient-granular.
+So a `Scoped` outcome from any probe is not new machinery here — it is plan 47's
+reload verb with a different caller, which is precisely what plan 47 §4.8
+anticipated ("one verb, three callers": the menu action, the feed, and this
+plan's probes). Nothing in §4.4 needs to invent a downstream.
 
 ### 4.6 Write-back, and when a full sweep still runs
 
@@ -571,6 +578,68 @@ Because no probe is exact (§4.4, "Misses"), a full sweep still runs:
 - when the snapshot is older than a configurable **max age between full sweeps**
   (default 24 h), checked at connect — so an archive that is only ever probed
   still gets re-grounded daily, in the background, under a painted tree.
+
+### 4.7 Why this is not one generic index
+
+The filesystem backend already does, internally, what this plan describes:
+persistent store, warm snapshot before the slow phase, delta against the store,
+reconcile. The obvious conclusion is to lift that into one mechanism every
+backend shares. It is worth writing down why that is the wrong move, because the
+resemblance is real and the reasoning is not obvious.
+
+**Two caches, at two granularities, with two claims to authority.**
+
+`filesystem_cache.db` is an **instance-level index of a source we own**. The
+scan reconciles it against the disk, so afterwards it is *authoritative*: series
+and instance queries are answered from it without touching disk, and
+`ReferenceQueryable`, `refresh_studies`, `patient_paths` and deletion all read
+it as fact. That is legitimate because the folder is the archive — nothing can
+change it without the app being able to see that it changed.
+
+The snapshot in this plan is a **study-level view of a source we do not own**,
+and it is deliberately *not* authoritative: §4.1's invariant says every series,
+instance and retrieval goes live, always. Generalising "the filesystem's index"
+to remote archives would mean caching series and instances for them — which is
+exactly the thing §4.1 forbids, because a stale series list does not merely look
+wrong, it produces a retrieve that fails or fetches a superseded object.
+
+So the two are not the same cache at different scopes. They are a cache we may
+trust and a cache we may not, and the boundary between them is the one safety
+property this plan has.
+
+**The delta question does not generalise either — for protocol reasons, not
+implementation ones.** What makes "briefly scan for the delta" work on disk is a
+cost structure the DICOM query protocols do not have:
+
+| | Filesystem | DIMSE / QIDO | FHIR |
+| --- | --- | --- | --- |
+| Cheap enumeration, separate from fetching content | yes (`readdir`) | no — a C-FIND/QIDO response *is* the content | no |
+| Per-item change token | yes (mtime, size) | **no equivalent exists** | yes (`_lastUpdated`) |
+
+The scan is worth doing because it converts *N* expensive parses into *N* cheap
+`stat`s plus *k* parses, where *k* is the change count. Remote archives offer no
+such trade: there is no way to ask "which studies changed" without asking for the
+studies. The DIMSE census (§4.4.3) is the closest analogue — enumerate UIDs
+cheaply, fetch details for what moved — and it is weaker precisely where the
+table says so: no change token, so it sees additions and deletions but not
+edits. FHIR is the one remote backend with a real change token, which is why it
+is also the one remote probe that can be relied on.
+
+**What *is* shared, and already is.** The shape generalises completely, and
+after §4.3 and §4.5 nothing in this plan re-implements it:
+
+- warm snapshot → `StudyQueryObserver::partial` (plan 45), now used by the cache
+  *and* the filesystem index through one path;
+- delta → `ChangedScope` (plan 41), spoken by the watcher, the feed and every
+  probe here;
+- apply → `reconcile_scopes` / `reconcile_patients` (plans 45 and 47);
+- re-ask one scope → plan 47's reload worker.
+
+That is the generic implementation the resemblance is pointing at, and it exists.
+What stays per-backend is the one thing that genuinely differs: *what question
+this archive can be asked*. A `DeltaProbe` trait with four implementations is
+the honest shape for that — not because the app has four ways of doing the same
+thing, but because the four protocols answer four different questions.
 
 ## 5. UI
 
@@ -813,11 +882,12 @@ engineering one.
 
 ## 10. Phases
 
-1. **Store + paint + reconcile.** `src/archive_tree_cache/`, seeding in
-   `refresh_tab_from_backend`, write-back in `on_patients_loaded`, the
-   `seeded_from_cache` flag and the reconcile condition, `BrowseHint::Cached`,
-   the `ArchiveCacheMode` field + dialog row (§6.1) and the Settings block,
-   `forget_archive` wiring on both. Full sweep only, no probes. *This alone
+1. **Store + paint + reconcile.** `src/archive_tree_cache/`, the snapshot
+   emitted as the query's first partial and stored on its result (§4.3),
+   `BrowseHint::Cached`, the `ArchiveCacheMode` field + dialog row (§6.1) and
+   the Settings block, `forget_archive` wiring on both. No new merge code —
+   plan 45's partial path and plan 47's `reconcile_scopes` are the downstream.
+   Full sweep only, no probes. *This alone
    delivers most of what was asked: the tree is there instantly and the update
    runs behind it.* Ship the opt-out in this phase, not later — a caching
    feature that cannot be turned off should never reach a user.

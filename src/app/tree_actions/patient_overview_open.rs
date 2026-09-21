@@ -148,7 +148,8 @@ impl DicomBrowserApp {
         self.status = format!("Patient Overview: querying {n_studies} study(ies)…");
     }
 
-    /// Dispatch an inline action raised by the combined tab's panel (Rescan,
+    /// Dispatch an inline action raised by the combined tab's panel (either
+    /// half's Rescan,
     /// Stop/Resume thumbnails, select a series not yet in the tree).
     pub(in crate::app) fn handle_patient_overview_action(
         &mut self,
@@ -172,6 +173,13 @@ impl DicomBrowserApp {
                 };
                 let study_uids = rt_bundles.study_uids.clone();
                 self.run_rt_bundles_for_tab(tab_idx, study_uids, true, ui.ctx());
+            }
+            PatientOverviewAction::RescanSeries => {
+                self.handle_series_overview_action(
+                    tab_idx,
+                    crate::ui::series_overview::SeriesOverviewAction::Rescan,
+                    ui,
+                );
             }
             PatientOverviewAction::ReloadFromServer => {
                 // The scope itself changed (a new study, or a feed that lost

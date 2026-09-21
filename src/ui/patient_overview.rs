@@ -73,6 +73,9 @@ pub enum PatientOverviewAction {
     /// Rescan requested (RT Bundles half's ↻): re-run the RT query with
     /// `ignore_cache: true` over the tab's own stored scope.
     RescanRtBundles,
+    /// Rescan requested (Series half's ↻): drop the patient's cached
+    /// thumbnails and re-run the series query over the tab's own stored scope.
+    RescanSeries,
     /// Stop the Series Overview thumbnail queue.
     StopSeriesThumbs,
     /// Resume the Series Overview thumbnail queue.
@@ -293,6 +296,7 @@ pub fn show_patient_overview(
                 sop_uid,
                 sop_class_uid,
             },
+            SeriesOverviewAction::Rescan => PatientOverviewAction::RescanSeries,
             SeriesOverviewAction::Stop => PatientOverviewAction::StopSeriesThumbs,
             SeriesOverviewAction::Resume => PatientOverviewAction::ResumeSeriesThumbs,
         });

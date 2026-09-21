@@ -59,6 +59,11 @@ pub enum SeriesOverviewAction {
         study_uid: String,
         series_uid: String,
     },
+    /// Re-run this half from scratch: drop the patient's cached thumbnails
+    /// and re-query every study in the tab's scope. The escape hatch for a
+    /// series edited in place under an unchanged UID, and for an archive that
+    /// reports no changes of its own.
+    Rescan,
     /// Stop the thumbnail queue.
     Stop,
     /// Restart the thumbnail queue over what is still pending.
@@ -317,7 +322,16 @@ fn show_header(
     };
     show_panel_header(ui, |ui| {
         // Right-to-left layout: written in the order they appear from the
-        // right edge inwards.
+        // right edge inwards. The ↻ leads, so it sits at the same right edge
+        // as the RT Bundles panel's.
+        if ui
+            .add_enabled(!querying, egui::Button::new("↻").small())
+            .on_hover_text("Rescan: re-query every study and re-render every thumbnail")
+            .on_disabled_hover_text("A scan is already running")
+            .clicked()
+        {
+            actions.push(SeriesOverviewAction::Rescan);
+        }
         if querying {
             ui.spinner();
         }
