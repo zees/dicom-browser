@@ -335,29 +335,31 @@ fn show_header(
         if querying {
             ui.spinner();
         }
-        if total > 0 {
-            if done < total {
-                if thumbs_running {
-                    if ui
-                        .small_button("Stop")
-                        .on_hover_text("Stop fetching thumbnails; what is already loaded is kept")
-                        .clicked()
-                    {
-                        actions.push(SeriesOverviewAction::Stop);
-                    }
-                    ui.spinner();
-                } else if ui
-                    .small_button("Resume")
-                    .on_hover_text("Fetch the remaining thumbnails")
+        // Only while thumbnails are still outstanding: the count itself is not
+        // printed (the cards show their own progress), so a finished pool has
+        // nothing left to say here.
+        if total > 0 && done < total {
+            if thumbs_running {
+                if ui
+                    .small_button("Stop")
+                    .on_hover_text(format!(
+                        "Stop fetching thumbnails; what is already loaded is kept \
+                         ({done} / {total} so far)"
+                    ))
                     .clicked()
                 {
-                    actions.push(SeriesOverviewAction::Resume);
+                    actions.push(SeriesOverviewAction::Stop);
                 }
-                ui.label(
-                    RichText::new(format!("{done} / {total} thumbnails")).color(Color32::GRAY),
-                );
-            } else {
-                ui.label(RichText::new(format!("{total} thumbnails")).color(Color32::GRAY));
+                ui.spinner();
+            } else if ui
+                .small_button("Resume")
+                .on_hover_text(format!(
+                    "Fetch the remaining thumbnails ({} of {total} still missing)",
+                    total - done
+                ))
+                .clicked()
+            {
+                actions.push(SeriesOverviewAction::Resume);
             }
         }
         if !reg_problems.is_empty() {
