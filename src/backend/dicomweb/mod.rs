@@ -21,6 +21,7 @@ use super::{
     StudyQuery, StudyQueryObserver, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
     parse_send_result,
 };
+use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
 use crate::backend::watch::{ChangeBatch, ChangeFeed, ChangedScope, PollOutcome};
 use crate::config::DicomWebConfig;
 use http::{
@@ -613,6 +614,78 @@ impl ChangeFeed for DicomwebBackend {
             done: body.done,
             truncated: body.truncated,
         }))
+    }
+}
+
+/// Pages of `CHANGES-RS` a single probe will replay before giving up.
+///
+/// A probe runs on the connect path with the user waiting, so a backlog that
+/// needs more than this is not worth replaying page by page — the full sweep
+/// that `Unknown` triggers is the cheaper answer at that point.
+const MAX_PROBE_PAGES: usize = 20;
+
+impl DeltaProbe for DicomwebBackend {
+    /// Replay the change feed from the stored cursor (plan-46 §4.4.1).
+    ///
+    /// **Ask the capabilities document; never probe speculatively.** Where
+    /// `CHANGES-RS` is not advertised — Orthanc, the cloud services, every
+    /// archive we do not recognise, which is the common case — this returns
+    /// `Unknown` *without issuing a request* and the connect is a full QIDO
+    /// sweep under a painted tree. Nothing in the standard answers this
+    /// question: QIDO-RS defines no resource above Studies and PS3.18 reports
+    /// no modification times, so there is nothing else to fall back to.
+    fn probe(&self, since: &ProbeState) -> DeltaOutcome {
+        // `poll_changes` discovers the feed on its first call; asking here
+        // first keeps a server with no feed from being sent anything at all.
+        match self.feed_state.load(Ordering::Relaxed) {
+            feed_state::DISABLED => return DeltaOutcome::Unknown("no delta capability"),
+            feed_state::UNKNOWN if !self.discover_change_feed() => {
+                return DeltaOutcome::Unknown("no delta capability");
+            }
+            _ => {}
+        }
+        // Without a cursor there is no "since" to replay from, and
+        // `poll_changes(None)` deliberately reports nothing while establishing
+        // one. Treating that as "nothing changed" would be exactly the silent
+        // wrong answer of plan-46 §9.2.
+        let Some(mut cursor) = since.feed_cursor else {
+            return DeltaOutcome::Unknown("no stored feed cursor");
+        };
+
+        let mut scopes: Vec<ChangedScope> = Vec::new();
+        for _ in 0..MAX_PROBE_PAGES {
+            match self.poll_changes(Some(cursor)) {
+                Ok(PollOutcome::Unsupported) => {
+                    return DeltaOutcome::Unknown("no delta capability");
+                }
+                // Truncation means "no per-patient claim can be trusted"; it
+                // must never be mistaken for an empty delta.
+                Ok(PollOutcome::Batch(b)) if b.truncated => {
+                    return DeltaOutcome::Unknown("change feed truncated");
+                }
+                Ok(PollOutcome::Batch(b)) => {
+                    cursor = b.last;
+                    scopes.extend(b.scopes);
+                    if b.done {
+                        let probe = ProbeState {
+                            feed_cursor: Some(cursor),
+                            ..since.clone()
+                        };
+                        scopes.dedup();
+                        return if scopes.is_empty() {
+                            DeltaOutcome::UpToDate { probe }
+                        } else {
+                            DeltaOutcome::Scoped { scopes, probe }
+                        };
+                    }
+                }
+                Err(e) => {
+                    debug!("delta probe: {} feed unreachable: {e}", self.base_url);
+                    return DeltaOutcome::Unknown("change feed unreachable");
+                }
+            }
+        }
+        DeltaOutcome::Unknown("change feed backlog too long")
     }
 }
 
@@ -1225,9 +1298,12 @@ impl SendRsCapable for DicomwebBackend {
 #[cfg(test)]
 mod tests {
     use super::{
-        CapabilitiesBody, ChangesResponse, FeedLevel, MAX_TIMEOUT_ATTEMPTS, STOW_DRAIN_BACKOFF,
-        STOW_RETRY_DELAYS_MS, STOW_TIMEOUT, feed_level, non_empty,
+        CapabilitiesBody, ChangesResponse, DicomwebBackend, FeedLevel, MAX_TIMEOUT_ATTEMPTS,
+        STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT, feed_level, feed_state, non_empty,
     };
+    use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
+    use crate::config::DicomWebConfig;
+    use std::sync::atomic::Ordering;
 
     /// A receiver that never answers must not hold a store worker open-endedly:
     /// the worst case is the capped number of full-budget attempts plus the
@@ -1337,6 +1413,67 @@ mod tests {
             "queryParameters": ["since", "limit"]
         }}}"#;
         assert!(!feed_usable(no_level));
+    }
+
+    // ── The delta probe (plan-46 §4.4.1) ──────────────────────────────────
+
+    /// A backend pointed at an address nothing is listening on, so any HTTP
+    /// request the probe made would be obvious: it would have to time out.
+    fn unreachable_backend() -> DicomwebBackend {
+        // TEST-NET-1 (RFC 5737), never routable.
+        DicomwebBackend::new(DicomWebConfig::new("http://192.0.2.1:1/dicom-web"))
+    }
+
+    fn reason(outcome: &DeltaOutcome) -> &'static str {
+        match outcome {
+            DeltaOutcome::Unknown(r) => r,
+            DeltaOutcome::UpToDate { .. } => "up-to-date",
+            DeltaOutcome::Scoped { .. } => "scoped",
+        }
+    }
+
+    /// The path essentially every DICOMweb connection takes: Orthanc, the cloud
+    /// services, every archive we do not recognise. The capabilities document
+    /// has no `changes` key, so the probe answers `Unknown` **without issuing a
+    /// request** and the connect is a full sweep under a painted tree.
+    #[test]
+    fn a_server_with_no_advertised_feed_yields_unknown_and_issues_no_request() {
+        let backend = unreachable_backend();
+        // What `discover_change_feed` settles on for such a document.
+        backend
+            .feed_state
+            .store(feed_state::DISABLED, Ordering::Relaxed);
+
+        let started = std::time::Instant::now();
+        let outcome = backend.probe(&ProbeState {
+            feed_cursor: Some(10),
+            ..ProbeState::default()
+        });
+
+        assert_eq!(reason(&outcome), "no delta capability");
+        // A request to an unroutable address cannot return this fast.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "the probe must not have gone to the network"
+        );
+    }
+
+    /// An advertised feed with nothing to replay from is not "nothing changed":
+    /// `poll_changes(None)` deliberately reports nothing while it establishes a
+    /// cursor, and reading that as up-to-date is exactly the silent wrong answer
+    /// of plan-46 §9.2.
+    #[test]
+    fn an_advertised_feed_with_no_stored_cursor_yields_unknown_without_polling() {
+        let backend = unreachable_backend();
+        backend
+            .feed_state
+            .store(feed_state::ENABLED, Ordering::Relaxed);
+
+        let started = std::time::Instant::now();
+        let outcome = backend.probe(&ProbeState::default());
+
+        assert_eq!(reason(&outcome), "no stored feed cursor");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]

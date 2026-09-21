@@ -96,6 +96,20 @@ On a **file system** connection the reload reconciles just that patient's folder
 
 **⟳** is unchanged: it still means "re-ask the archive for everything", and it resets the tree.
 
+### Remembered Archive Views
+
+Reopening a remote archive shows its **last known patient and study list straight away**, marked *Cached view from 14:02 — updating…* above the tree, while the archive is asked for a current one in the background. You can browse, expand and open things in that list immediately; when the answer arrives the tree is reconciled in place, so your expanded nodes, your selection and anything you have already loaded are kept, and the marker disappears.
+
+Only the **patient and study levels** are remembered. Expanding a study always asks the archive for its series, and every retrieval, open, send, delete and export goes to the archive as usual — nothing is ever opened out of the stored list. If a study has been removed since the list was read, expanding it comes back empty and says so.
+
+Where the archive can answer *what changed* more cheaply than *list everything* — currently a DICOMweb server that offers a change feed — the update asks only that, and re-queries just the patients it names; the status line says what was checked. Where it cannot, which is most servers, the full query simply runs behind the list you are already reading. Either way a full query runs at least once every 24 hours (configurable), because no archive reports its changes perfectly.
+
+**⟳** always means "ask for everything again": it uses nothing stored and is shortened by nothing stored. Press it whenever something looks wrong.
+
+If a connection is set not to query on connect, the empty panel offers a **Show last known view** button, which paints the stored list without querying anything.
+
+The list is kept on this computer, in `archive_tree.db` beside the other caches (`%APPDATA%\dicom_browser` on Windows, `~/.config/dicom_browser` on Linux), and it holds patient names, IDs, birth dates and study descriptions. Turn it off for a whole workstation under **Settings → Preview → Remembered archive views**, or for one archive with that connection's **Remember this archive** setting. Turning either off **deletes** what is already stored, it does not merely stop adding to it.
+
 ### Change Marks
 
 An amber **✚** next to a patient, study or series means that node differs from what you last saw: the server's change feed reported something there, or a reload found it. The mark is drawn on the deepest node that changed and on every node above it, so a collapsed patient still shows that something below it moved. Hovering a patient's mark explains that the patient can be reloaded to bring it up to date.
@@ -263,7 +277,7 @@ The status bar spans the full width at the bottom of the window.
 
 ### Settings Dialog
 
-Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port, download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
+Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port, download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching, and remembered archive views), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
 
 **Store layout (Downloads).** On the **General** tab, sets the folder structure the tree's [**Download…**](context_menus.md#download) action writes: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)* — the same three choices a file system connection offers, using the same naming. It applies to every download, including one into a folder that is also a saved connection; a connection's own **Store layout** (below) governs data *sent* into that connection, not downloads.
 
@@ -278,6 +292,7 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **Type** | all | *DIMSE*, *DICOMWeb*, *FHIR*, or *File System* |
 | **Name (optional)** | all | Custom display label for the connection |
 | **Address** | all | Server address or path (hint text varies by type) |
+| **Remember this archive** | DIMSE / DICOMWeb / FHIR | What this connection may keep between sessions: *Show last view, then update* (default), *Update faster, but store nothing*, or *Always query in full*. See below. |
 | **Store layout** | File System | Folder structure used when data is *stored into* this folder: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)*. See below. |
 | **Watch folder** | File System | Notice changes made to the folder by other programs while it is open in a tab: *Watch for changes* (default), *Poll* with an interval, or *Off*. See below. |
 | **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
@@ -307,6 +322,14 @@ left exactly where they are and are still found when reading, because folders ar
 scanned recursively and the index records each file's own full path — so a folder
 may freely hold both flat and nested files. Choose *Flat* to keep everything
 directly in the root.
+
+**Remember this archive (remote connections).** Governs whether this archive's patient and study list is kept on this computer between sessions — see [Remembered Archive Views](#remembered-archive-views) for what that does.
+
+- *Show last view, then update* (default) — the full behaviour: the stored list appears at once and is brought up to date behind you.
+- *Update faster, but store nothing* — no patient data is written to disk at all. Connecting is a full query, exactly as with *Always query in full*: with nothing stored there is no list to show first. What this adds is that the archive's change feed resumes where the last session left off, so a change made while the browser was closed still marks its patient. It is for a site that forbids patient data at rest, not a middle ground for speed.
+- *Always query in full* — remember nothing; every connect queries the archive completely, as before this feature existed.
+
+Switching a connection away from *Show last view, then update* **deletes** that archive's stored list immediately. A file system connection has no such setting: its own folder index already serves the same purpose.
 
 **Watch folder (File System).** While a folder connection is open in a tab, the
 browser can notice files that other programs add, change or remove and bring both

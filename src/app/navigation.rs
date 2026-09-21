@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 use log::info;
 
+use crate::archive_tree_cache::{ArchiveTreeCache, SnapshotOrigin};
+use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
+use crate::backend::watch::ChangedScope;
 use crate::backend::{
-    LoadState, NavigationTarget, QueryCancel, StudyQuery, StudyQueryObserver,
-    looks_like_address_input, resolve_address,
+    BackendError, DicomBackend, LoadState, NavigationTarget, Patient, QueryCancel, StudyQuery,
+    StudyQueryObserver, looks_like_address_input, resolve_address,
 };
-use crate::config::{Config, Connection};
+use crate::config::{ArchiveCacheMode, Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::tree_view::{PendingScroll, TreeSelection, TreeViewState};
 
@@ -52,6 +55,104 @@ impl StudyQueryObserver for QueryForwarder {
     fn wants_partials(&self) -> bool {
         true
     }
+}
+
+/// What a connection is allowed to remember about its archive, folding the
+/// global master switch together with the connection's own
+/// [`ArchiveCacheMode`] (plan-46 §6.3).
+///
+/// The global switch is the site-wide "no" and always wins; the per-connection
+/// field is the per-archive refinement. Nothing reads one without the other, so
+/// this is the one place the two meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ArchiveCachePolicy {
+    /// May this archive's patient and study rows be painted and stored?
+    pub snapshot: bool,
+    /// May a probe's own state — a feed cursor, a capability flag — be
+    /// persisted? True in every mode but `Off`: it is an integer, not patient
+    /// data.
+    pub probe_state: bool,
+}
+
+impl ArchiveCachePolicy {
+    /// Remember nothing — the global switch is off, or there is no connection.
+    pub const NONE: Self = Self {
+        snapshot: false,
+        probe_state: false,
+    };
+}
+
+/// Resolve `connection` against the global switch.
+pub(super) fn archive_cache_policy(
+    connection: Option<&Connection>,
+    global_on: bool,
+) -> ArchiveCachePolicy {
+    let Some(connection) = connection.filter(|_| global_on) else {
+        return ArchiveCachePolicy::NONE;
+    };
+    let mode = connection.archive_cache();
+    ArchiveCachePolicy {
+        snapshot: mode.stores_snapshot(),
+        probe_state: mode.stores_probe_state(),
+    }
+}
+
+/// Whether a top-level query may start from what is stored about the archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshKind {
+    /// Paint the stored snapshot first, and let a delta probe replace the
+    /// sweep if it can. Only a *connect* does this.
+    Cached,
+    /// Ask the archive for everything, as before plan-46. What ⟳ means, and
+    /// what every internal re-query means: none of them is on the
+    /// connect-latency path, and all of them exist because something needs to
+    /// be known for certain.
+    FullSweep,
+}
+
+/// Everything the query thread needs to know about the cache, captured on the
+/// UI thread before it is spawned.
+struct QueryCacheJob {
+    /// `None` when nothing about this archive may be read or written.
+    key: Option<String>,
+    policy: ArchiveCachePolicy,
+    /// False for a search-filtered query: the snapshot is the *unfiltered*
+    /// top-level query and nothing else.
+    unfiltered: bool,
+    probe: Option<Arc<dyn DeltaProbe>>,
+    /// How long a snapshot may go without a full sweep before one runs
+    /// regardless of what a probe says (plan-46 §4.6).
+    max_age: std::time::Duration,
+}
+
+/// Re-ask the archive about exactly the patients a probe named.
+///
+/// One unfiltered patient-ID query per distinct patient, which is what
+/// `reconcile_scopes` downstream expects and what plan-47's reload worker
+/// already does for a single patient. A scope naming a study still re-queries
+/// its whole patient: the narrowing that matters is "not the whole archive",
+/// and `reconcile_scopes` limits what the answer is allowed to remove.
+fn query_scopes(
+    backend: &Arc<dyn DicomBackend>,
+    scopes: &[ChangedScope],
+) -> Result<Vec<Patient>, BackendError> {
+    let mut patient_ids: Vec<&str> = scopes.iter().map(|s| s.patient_id.as_str()).collect();
+    patient_ids.sort_unstable();
+    patient_ids.dedup();
+
+    let mut fresh: Vec<Patient> = Vec::new();
+    for patient_id in patient_ids {
+        let query = StudyQuery {
+            patient_id: Some(patient_id.to_owned()),
+            ..StudyQuery::default()
+        };
+        // `Ok(vec![])` is a real answer — the patient is gone, and
+        // `reconcile_scopes` removes it. `Err` is not: one unreachable patient
+        // must not be read as a deletion, so the whole probe result is
+        // abandoned and the caller sweeps instead.
+        fresh.extend(backend.query_studies(&query)?);
+    }
+    Ok(fresh)
 }
 
 /// Direction of a keyboard arrow-key move over the patient tree.
@@ -198,6 +299,8 @@ impl DicomBrowserApp {
         tab.delete_backend = None;
         tab.watch_backend = None;
         tab.change_backend = None;
+        tab.delta_backend = None;
+        tab.snapshot_key = None;
         tab.folder_changed = false;
         tab.changed_patients.clear();
         tab.changed_studies.clear();
@@ -232,6 +335,7 @@ impl DicomBrowserApp {
         tab.delete_backend = built.delete;
         tab.watch_backend = built.watch;
         tab.change_backend = built.changes;
+        tab.delta_backend = built.delta;
         tab.instance_record = built.record;
         tab.backend = Some(built.backend);
         if record_recent && let Some(store) = self.recent_items.as_mut() {
@@ -300,7 +404,10 @@ impl DicomBrowserApp {
                 || has_search
                 || self.browser_tabs[tab_idx].pending_navigation.is_some()
             {
-                self.refresh_tab_from_backend(tab_idx);
+                // The one place the stored snapshot is painted and a probe may
+                // replace the sweep: the user is waiting on a tree that is not
+                // on screen yet (plan-46 §4.3).
+                self.query_tab_from_backend(tab_idx, RefreshKind::Cached);
             } else {
                 self.verify_availability_without_query(tab_idx, connection_for_probe);
             }
@@ -325,6 +432,7 @@ impl DicomBrowserApp {
         tab.read_during_scan.clear();
         tab.query_checkin = None;
         tab.query_cancel = None;
+        tab.snapshot_key = None;
         tab.browse_hint = BrowseHint::None;
         tab.query_generation += 1;
         let query_gen = tab.query_generation;
@@ -394,9 +502,10 @@ impl DicomBrowserApp {
     /// stopped existing — a saved connection deleted, or edited to point at a
     /// different address.
     ///
-    /// Both caches age out or LRU-evict on their own, so this is about hygiene
-    /// rather than size: the rows hold patient ids, rendered patient pixels,
-    /// plan and structure-set labels, and deleting a connection is an explicit
+    /// All three caches age out or LRU-evict on their own, so this is about
+    /// hygiene rather than size: the rows hold patient ids and names, rendered
+    /// patient pixels, plan and structure-set labels, and a whole patient and
+    /// study list, and deleting a connection is an explicit
     /// "I am done with this archive". Nothing is lost that a rescan cannot
     /// rebuild, so an archive still reachable ad hoc from the address bar just
     /// opens cold once.
@@ -426,10 +535,12 @@ impl DicomBrowserApp {
         std::thread::spawn(move || {
             let previews = crate::preview_cache::PreviewCache::open_default();
             let rt = crate::rt_bundle_cache::RtBundleCache::open_default();
+            let trees = ArchiveTreeCache::open_default();
             for key in &keys {
                 info!("[cache] forgetting archive {key}");
                 previews.forget_archive(key);
                 rt.forget_archive(key);
+                trees.forget_archive(key);
             }
         });
     }
@@ -464,7 +575,23 @@ impl DicomBrowserApp {
         let _ = cfg.save();
     }
 
+    /// Re-run the top-level query for `tab_idx`.
+    ///
+    /// This is the **full sweep**: nothing is painted from the stored snapshot
+    /// and no delta probe runs. That is what ⟳ has always meant, and it is the
+    /// escape hatch every probe's "misses" column relies on — the user presses
+    /// it when something looks wrong, and it has to be able to find out
+    /// (plan-46 §4.6). The result is still *stored*, so the next connect paints
+    /// it.
+    ///
+    /// [`connect_tab`](Self::connect_tab) is the one caller that takes the
+    /// cached path instead, because it is the only one where the user is
+    /// waiting to see a tree that does not exist yet.
     pub(super) fn refresh_tab_from_backend(&mut self, tab_idx: usize) {
+        self.query_tab_from_backend(tab_idx, RefreshKind::FullSweep);
+    }
+
+    fn query_tab_from_backend(&mut self, tab_idx: usize, kind: RefreshKind) {
         // The search field applies to the tab the user is looking at; refreshes
         // of background tabs (e.g. after a delete) query unfiltered.
         let search_value = if tab_idx == self.active_browser {
@@ -480,6 +607,9 @@ impl DicomBrowserApp {
         };
 
         let query_checkin_secs = self.query_checkin_secs;
+        let global_cache_on = self.archive_tree_cache;
+        let max_age =
+            std::time::Duration::from_secs(self.archive_tree_max_age_hours.saturating_mul(3600));
         let tab = &mut self.browser_tabs[tab_idx];
         let Some(backend) = tab.backend.clone() else {
             self.status = "No active backend".to_owned();
@@ -489,6 +619,31 @@ impl DicomBrowserApp {
         if tab.loading_patients {
             return; // query already in flight
         }
+
+        // What this connect may read from and write to the archive tree cache.
+        // Decided here, before the generation is bumped and before anything is
+        // spawned, because the completion handler runs long after the search box
+        // may have been edited and must use the decision that was true for
+        // *this* query.
+        let policy = archive_cache_policy(tab.connection.as_ref(), global_cache_on);
+        let archive_key = tab
+            .connection
+            .as_ref()
+            .filter(|_| policy.probe_state || policy.snapshot)
+            .map(crate::sqlite_cache::archive_key);
+        let unfiltered = search_value.is_none();
+        // The write-back is the same either way: a full sweep's answer is the
+        // best snapshot there is.
+        tab.snapshot_key = archive_key
+            .clone()
+            .filter(|_| policy.snapshot && unfiltered);
+        let cache_job = QueryCacheJob {
+            key: archive_key.filter(|_| kind == RefreshKind::Cached),
+            policy,
+            unfiltered,
+            probe: tab.delta_backend.clone(),
+            max_age,
+        };
 
         tab.patients = Vec::new();
         tab.tree_state = TreeViewState::from_patients(&tab.patients);
@@ -523,6 +678,16 @@ impl DicomBrowserApp {
         // The spinner in the tree area calls request_repaint() every frame, so
         // the channel will be drained promptly once the query result arrives.
         std::thread::spawn(move || {
+            // Reading the snapshot, probing and sweeping all happen here, in
+            // that order, and every step is allowed to fall through to the next
+            // (plan-46 §4.3 and §4.4).
+            let sweep_reason = run_cached_connect(&cache_job, &backend, &tx, browser_id, query_gen);
+            let Some(reason) = sweep_reason else {
+                return; // a probe answered; no top-level query runs at all
+            };
+            if reason != NOTHING_TO_PROBE {
+                info!("[archive_cache] full query: {reason}");
+            }
             let query = StudyQuery {
                 patient_name: search_value,
                 ..StudyQuery::default()
@@ -538,6 +703,104 @@ impl DicomBrowserApp {
                 query_gen,
                 result,
             });
+        });
+    }
+
+    /// Paint this archive's stored snapshot into a tab that was connected
+    /// *without* querying, and leave it at that (plan-46 §5).
+    ///
+    /// The user asked not to query, so nothing is queried: the tree appears,
+    /// the stale marker stays up, and ⟳ is what turns it into a live one.
+    pub(super) fn show_last_known_view(&mut self, tab_idx: usize) {
+        let tab = &self.browser_tabs[tab_idx];
+        let policy = archive_cache_policy(tab.connection.as_ref(), self.archive_tree_cache);
+        let Some(key) = tab
+            .connection
+            .as_ref()
+            .filter(|_| policy.snapshot)
+            .map(crate::sqlite_cache::archive_key)
+        else {
+            self.status = "Nothing stored for this archive".to_owned();
+            return;
+        };
+        let browser_id = tab.id;
+        let query_gen = tab.query_generation;
+        let tx = self.task_tx.clone();
+        self.status = "Showing the last known view…".to_owned();
+        std::thread::spawn(move || {
+            let Some(cached) = ArchiveTreeCache::open_default().load(&key) else {
+                return;
+            };
+            let _ = tx.send(TaskResult::CachedTreeLoaded {
+                browser_id,
+                query_gen,
+                patients: cached.patients,
+                fetched_at: cached.fetched_at,
+                complete: cached.complete,
+            });
+        });
+    }
+
+    /// Store this tab's tree as the archive's snapshot, if this query was one
+    /// whose answer may be stored at all (plan-46 §4.6).
+    ///
+    /// `complete` is false when the query was stopped or failed partway. Such a
+    /// snapshot is still worth painting next time, but a probe against it can
+    /// only answer `Unknown`.
+    pub(in crate::app) fn store_archive_snapshot(
+        &mut self,
+        bi: usize,
+        complete: bool,
+        origin: SnapshotOrigin,
+    ) {
+        let tab = &self.browser_tabs[bi];
+        let Some(key) = tab.snapshot_key.clone() else {
+            return;
+        };
+        if !may_store(complete, tab.patients.is_empty(), &tab.browse_hint) {
+            return;
+        }
+        let patients = tab.patients.clone();
+        // Off the UI thread: one transaction over every patient and study.
+        std::thread::spawn(move || {
+            // `None`: this thread never held the probe state, and a sweep is no
+            // evidence that a stored cursor became invalid.
+            ArchiveTreeCache::open_default().store(&key, &patients, complete, None, origin);
+        });
+    }
+
+    /// Apply a changed *Remember this archive* setting to what is already
+    /// stored (plan-46 §6.1).
+    ///
+    /// Switching a cache off must **discard** what it holds, not merely stop
+    /// adding to it — anything else leaves patient data on disk for a user who
+    /// explicitly said no.
+    pub(super) fn apply_archive_cache_modes(&mut self, changed: Vec<Connection>) {
+        if changed.is_empty() {
+            return;
+        }
+        let jobs: Vec<(String, ArchiveCacheMode)> = changed
+            .iter()
+            .map(|c| (crate::sqlite_cache::archive_key(c), c.archive_cache()))
+            .collect();
+        let dropped = jobs
+            .iter()
+            .filter(|(_, mode)| !mode.stores_snapshot())
+            .count();
+        if dropped > 0 {
+            self.status = format!("Stopped remembering {dropped} archive(s)");
+        }
+        std::thread::spawn(move || {
+            let cache = ArchiveTreeCache::open_default();
+            for (key, mode) in jobs {
+                match mode {
+                    ArchiveCacheMode::RememberAndUpdate => {}
+                    // The cursor is an integer, not patient data, and keeping it
+                    // is the whole point of this mode.
+                    ArchiveCacheMode::ProbeStateOnly => cache.forget_patients(&key),
+                    ArchiveCacheMode::Off => cache.forget_archive(&key),
+                }
+            }
         });
     }
 
@@ -572,8 +835,14 @@ impl DicomBrowserApp {
         // The index is as partial as what was read from it; re-reading would
         // return the same.
         tab.read_during_scan.clear();
-        tab.browse_hint = BrowseHint::Stopped(elapsed_secs);
         let shown = tab.patients.len();
+        // A stopped query never reaches `on_patients_loaded`, so the write-back
+        // happens here. `complete = false`: a probe against a list that was
+        // never complete can only answer `Unknown` (plan-46 §4.6). Before the
+        // hint is overwritten, because the hint is what records that this tree
+        // came from the stored snapshot in the first place.
+        self.store_archive_snapshot(tab_idx, false, SnapshotOrigin::Sweep);
+        self.browser_tabs[tab_idx].browse_hint = BrowseHint::Stopped(elapsed_secs);
         self.status = if shown > 0 {
             format!(
                 "Query stopped after {elapsed_secs}s — showing the {shown} patient(s) found so far"
@@ -977,5 +1246,519 @@ impl DicomBrowserApp {
                 }
             }
         }
+    }
+}
+
+/// Whether a tab's tree may be written back as the archive's snapshot.
+///
+/// A *complete* answer always may: it is the best description of the archive
+/// there is. A partial one — a stopped query, a query that failed partway — is
+/// more delicate, and the two refusals here are both about not making the
+/// stored view *worse* than it already is (plan-46 §4.6, §9.7).
+fn may_store(complete: bool, tree_is_empty: bool, hint: &BrowseHint) -> bool {
+    if complete {
+        return true;
+    }
+    // An empty partial tree says nothing a cold query would not say, and
+    // storing it would paint an empty tree next connect.
+    if tree_is_empty {
+        return false;
+    }
+    // The tree on screen is mostly, or entirely, the snapshot that was painted
+    // into it — so writing it back as *partial* would downgrade a complete
+    // stored view on the strength of a dropped connection, and cost every later
+    // connect its probe shortcut for nothing. The stored view is already at
+    // least as good as this one. The hint is what records where the tree came
+    // from; nothing else in the tab does.
+    !matches!(hint, BrowseHint::Cached { .. })
+}
+
+/// The reason string for "there was nothing to probe with in the first place",
+/// which is the ordinary path and does not deserve a log line of its own.
+const NOTHING_TO_PROBE: &str = "no stored view";
+
+/// The cache-aware half of a connect, run on the query thread (plan-46 §4.3,
+/// §4.4).
+///
+/// 1. Paint the stored snapshot, as the query's first *partial* — the pathway
+///    plan-45 already built, which is why no `seeded_from_cache` flag and no
+///    change to the reconcile condition are needed here.
+/// 2. Ask the cheapest question this archive can answer.
+/// 3. Return `Some(reason)` when the caller must run today's full sweep, or
+///    `None` when a probe answered and no top-level query runs at all.
+///
+/// Every step fails towards the sweep. A probe that cannot tell, a snapshot
+/// that was never complete, a targeted re-query that failed — all of them end
+/// here as `Some(reason)`, never as a silent "nothing changed".
+fn run_cached_connect(
+    job: &QueryCacheJob,
+    backend: &Arc<dyn DicomBackend>,
+    tx: &std::sync::mpsc::Sender<TaskResult>,
+    browser_id: u64,
+    query_gen: u64,
+) -> Option<&'static str> {
+    let Some(key) = job.key.as_deref() else {
+        return Some(NOTHING_TO_PROBE);
+    };
+    let cache = ArchiveTreeCache::open_default();
+
+    // A search-filtered connect neither paints nor probes: the snapshot is the
+    // unfiltered tree, and merging it under a filter would show patients the
+    // search never matched.
+    let cached = (job.policy.snapshot && job.unfiltered)
+        .then(|| cache.load(key))
+        .flatten();
+    let probe_state = match &cached {
+        Some(c) => c.probe.clone(),
+        None if job.policy.probe_state => cache.probe_state(key),
+        None => ProbeState::default(),
+    };
+
+    if let Some(cached) = &cached {
+        let _ = tx.send(TaskResult::CachedTreeLoaded {
+            browser_id,
+            query_gen,
+            patients: cached.patients.clone(),
+            fetched_at: cached.fetched_at,
+            complete: cached.complete,
+        });
+    }
+
+    let outcome = probe_outcome(job, cached.as_ref(), &probe_state);
+    match outcome {
+        DeltaOutcome::Unknown(reason) => Some(reason),
+        DeltaOutcome::UpToDate { probe } => {
+            if job.policy.probe_state {
+                cache.set_probe_state(key, &probe);
+            }
+            let _ = tx.send(TaskResult::ArchiveDeltaApplied {
+                browser_id,
+                query_gen,
+                summary: DeltaOutcome::UpToDate { probe }.summary(),
+                scopes: Vec::new(),
+                fresh: Vec::new(),
+            });
+            None
+        }
+        DeltaOutcome::Scoped { scopes, probe } => {
+            let summary = DeltaOutcome::Scoped {
+                scopes: scopes.clone(),
+                probe: probe.clone(),
+            }
+            .summary();
+            match query_scopes(backend, &scopes) {
+                Ok(fresh) => {
+                    if job.policy.probe_state {
+                        cache.set_probe_state(key, &probe);
+                    }
+                    let _ = tx.send(TaskResult::ArchiveDeltaApplied {
+                        browser_id,
+                        query_gen,
+                        summary,
+                        scopes,
+                        fresh,
+                    });
+                    None
+                }
+                // The cursor is deliberately *not* advanced: those changes are
+                // still unseen, and the sweep that follows re-grounds the tree
+                // anyway.
+                Err(e) => {
+                    log::warn!("[archive_cache] targeted re-query failed ({e}); sweeping");
+                    Some("targeted re-query failed")
+                }
+            }
+        }
+    }
+}
+
+/// Which question to ask, and whether it may be asked at all.
+///
+/// The three refusals here are the ones plan-46 §9.2 requires: no probe, no
+/// tree to apply a delta to, and a tree too old or too partial to reason about.
+fn probe_outcome(
+    job: &QueryCacheJob,
+    cached: Option<&crate::archive_tree_cache::CachedTree>,
+    probe_state: &ProbeState,
+) -> DeltaOutcome {
+    let Some(probe) = job.probe.as_ref() else {
+        return DeltaOutcome::Unknown("no delta capability");
+    };
+    let Some(cached) = cached else {
+        // A delta is a statement about a tree; with none stored there is
+        // nothing for it to be a statement about.
+        return DeltaOutcome::Unknown(NOTHING_TO_PROBE);
+    };
+    if !cached.complete {
+        return DeltaOutcome::Unknown("stored view is incomplete");
+    }
+    // Because no probe is exact, an archive that is only ever probed still gets
+    // re-grounded on this schedule — in the background, under a painted tree.
+    if cached
+        .fetched_at
+        .elapsed()
+        .is_ok_and(|age| age > job.max_age)
+    {
+        return DeltaOutcome::Unknown("scheduled full refresh due");
+    }
+    probe.probe(probe_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DicomWebConfig, FileSystemConfig};
+    use std::time::{Duration, SystemTime};
+
+    /// A probe that answers whatever it was built with, and counts how often it
+    /// was asked — so "it was never asked" is a thing a test can assert.
+    struct FakeProbe {
+        answer: fn(&ProbeState) -> DeltaOutcome,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DeltaProbe for FakeProbe {
+        fn probe(&self, since: &ProbeState) -> DeltaOutcome {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (self.answer)(since)
+        }
+    }
+
+    fn fake(answer: fn(&ProbeState) -> DeltaOutcome) -> Arc<FakeProbe> {
+        Arc::new(FakeProbe {
+            answer,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn job(probe: Option<Arc<dyn DeltaProbe>>) -> QueryCacheJob {
+        QueryCacheJob {
+            key: Some("web:pacs".to_owned()),
+            policy: ArchiveCachePolicy {
+                snapshot: true,
+                probe_state: true,
+            },
+            unfiltered: true,
+            probe,
+            max_age: Duration::from_secs(24 * 3600),
+        }
+    }
+
+    fn cached(complete: bool, age: Duration) -> crate::archive_tree_cache::CachedTree {
+        crate::archive_tree_cache::CachedTree {
+            patients: Vec::new(),
+            fetched_at: SystemTime::now() - age,
+            complete,
+            probe: ProbeState::default(),
+        }
+    }
+
+    fn reason(outcome: &DeltaOutcome) -> &'static str {
+        match outcome {
+            DeltaOutcome::Unknown(r) => r,
+            DeltaOutcome::UpToDate { .. } => "up-to-date",
+            DeltaOutcome::Scoped { .. } => "scoped",
+        }
+    }
+
+    // ── Which question gets asked at all (plan-46 §4.4, §9.2) ─────────────
+
+    #[test]
+    fn a_backend_with_no_probe_sweeps_and_nothing_is_asked() {
+        let outcome = probe_outcome(
+            &job(None),
+            Some(&cached(true, Duration::ZERO)),
+            &ProbeState::default(),
+        );
+        assert_eq!(reason(&outcome), "no delta capability");
+    }
+
+    /// A delta is a statement *about a tree*. With none stored there is nothing
+    /// for it to be a statement about, so the probe is not even asked.
+    #[test]
+    fn with_no_stored_tree_the_probe_is_not_asked() {
+        let probe = fake(|_| DeltaOutcome::UpToDate {
+            probe: ProbeState::default(),
+        });
+        let outcome = probe_outcome(
+            &job(Some(Arc::clone(&probe) as Arc<dyn DeltaProbe>)),
+            None,
+            &ProbeState::default(),
+        );
+        assert_eq!(reason(&outcome), NOTHING_TO_PROBE);
+        assert_eq!(probe.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// A list that was never complete cannot say what did *not* change, so it
+    /// can never take the up-to-date shortcut however cheerful the probe is.
+    #[test]
+    fn an_incomplete_snapshot_can_never_be_declared_up_to_date() {
+        let probe = fake(|_| DeltaOutcome::UpToDate {
+            probe: ProbeState::default(),
+        });
+        let outcome = probe_outcome(
+            &job(Some(Arc::clone(&probe) as Arc<dyn DeltaProbe>)),
+            Some(&cached(false, Duration::ZERO)),
+            &ProbeState::default(),
+        );
+        assert_eq!(reason(&outcome), "stored view is incomplete");
+        assert_eq!(probe.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// Because no probe is exact, an archive that is only ever probed still gets
+    /// re-grounded on a schedule (§4.6).
+    #[test]
+    fn a_snapshot_past_the_max_age_sweeps_however_current_the_probe_says_it_is() {
+        let probe = fake(|_| DeltaOutcome::UpToDate {
+            probe: ProbeState::default(),
+        });
+        let outcome = probe_outcome(
+            &job(Some(Arc::clone(&probe) as Arc<dyn DeltaProbe>)),
+            Some(&cached(true, Duration::from_secs(48 * 3600))),
+            &ProbeState::default(),
+        );
+        assert_eq!(reason(&outcome), "scheduled full refresh due");
+        assert_eq!(probe.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_complete_recent_snapshot_is_what_a_probe_is_actually_asked_about() {
+        let probe = fake(|_| DeltaOutcome::UpToDate {
+            probe: ProbeState::default(),
+        });
+        let outcome = probe_outcome(
+            &job(Some(Arc::clone(&probe) as Arc<dyn DeltaProbe>)),
+            Some(&cached(true, Duration::from_secs(60))),
+            &ProbeState::default(),
+        );
+        assert_eq!(reason(&outcome), "up-to-date");
+        assert_eq!(probe.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// The probe is handed the state that was stored, not a fresh one — a
+    /// cursor it cannot see is a cursor it cannot replay from.
+    #[test]
+    fn the_stored_probe_state_is_what_the_probe_is_given() {
+        let probe = fake(|since| match since.feed_cursor {
+            Some(4711) => DeltaOutcome::Scoped {
+                scopes: vec![ChangedScope::patient("P1")],
+                probe: since.clone(),
+            },
+            _ => DeltaOutcome::Unknown("wrong cursor"),
+        });
+        let stored = ProbeState {
+            feed_cursor: Some(4711),
+            ..ProbeState::default()
+        };
+        let outcome = probe_outcome(
+            &job(Some(probe as Arc<dyn DeltaProbe>)),
+            Some(&cached(true, Duration::from_secs(60))),
+            &stored,
+        );
+        assert_eq!(reason(&outcome), "scoped");
+    }
+
+    // ── What a scoped answer actually re-asks (plan-46 §4.4) ──────────────
+
+    /// Records what it was asked and answers a fixed patient per ID.
+    struct RecordingArchive {
+        asked: std::sync::Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl crate::backend::DicomBackend for RecordingArchive {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn query_studies(&self, q: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
+            let id = q.patient_id.clone().unwrap_or_default();
+            self.asked.lock().unwrap().push(id.clone());
+            if self.fail {
+                return Err(BackendError("timed out".to_owned()));
+            }
+            Ok(vec![Patient {
+                patient_id: id,
+                patient_name: String::new(),
+                birth_date: String::new(),
+                sex: String::new(),
+                studies: Vec::new(),
+                attributes: Vec::new(),
+            }])
+        }
+        fn query_series(&self, _: &str) -> Result<Vec<crate::backend::Series>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn query_instances(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<crate::backend::Instance>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn get_instance_object(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<dicom_object::DefaultDicomObject, BackendError> {
+            Err(BackendError("not used".to_owned()))
+        }
+        fn store_instance(&self, _: &std::path::Path) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn store_instance_object(
+            &self,
+            _: &dicom_object::DefaultDicomObject,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    fn recording(fail: bool) -> Arc<RecordingArchive> {
+        Arc::new(RecordingArchive {
+            asked: std::sync::Mutex::new(Vec::new()),
+            fail,
+        })
+    }
+
+    #[test]
+    fn a_scoped_answer_re_asks_only_the_patients_it_named() {
+        let archive = recording(false);
+        let backend: Arc<dyn DicomBackend> = archive.clone();
+        let scopes = vec![ChangedScope::patient("P1"), ChangedScope::patient("P7")];
+
+        let fresh = query_scopes(&backend, &scopes).unwrap();
+
+        assert_eq!(*archive.asked.lock().unwrap(), vec!["P1", "P7"]);
+        assert_eq!(fresh.len(), 2);
+    }
+
+    /// Two scopes inside one patient are one query, not two: the scope list is
+    /// where something changed, not a work list.
+    #[test]
+    fn two_scopes_in_one_patient_cost_one_query() {
+        let archive = recording(false);
+        let backend: Arc<dyn DicomBackend> = archive.clone();
+        let scopes = vec![
+            ChangedScope {
+                patient_id: "P1".to_owned(),
+                study_instance_uid: Some("S1".to_owned()),
+                series_instance_uid: None,
+            },
+            ChangedScope {
+                patient_id: "P1".to_owned(),
+                study_instance_uid: Some("S2".to_owned()),
+                series_instance_uid: None,
+            },
+        ];
+
+        query_scopes(&backend, &scopes).unwrap();
+
+        assert_eq!(*archive.asked.lock().unwrap(), vec!["P1"]);
+    }
+
+    /// One unreachable patient must not be read as a deletion, so the whole
+    /// probe result is abandoned and the caller sweeps instead.
+    #[test]
+    fn a_failed_targeted_query_is_not_an_answer() {
+        let archive = recording(true);
+        let backend: Arc<dyn DicomBackend> = archive.clone();
+        assert!(query_scopes(&backend, &[ChangedScope::patient("P1")]).is_err());
+    }
+
+    // ── What may be written back (plan-46 §4.6, §9.7) ─────────────────────
+
+    fn cached_hint() -> BrowseHint {
+        BrowseHint::Cached {
+            fetched_at: SystemTime::now(),
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn a_complete_answer_is_always_stored() {
+        assert!(may_store(true, false, &BrowseHint::None));
+        assert!(may_store(true, false, &cached_hint()));
+        // Even an empty one: an archive with no patients is a fact, and the
+        // next connect should paint nothing rather than query cold.
+        assert!(may_store(true, true, &BrowseHint::None));
+    }
+
+    #[test]
+    fn a_partial_answer_that_found_something_new_is_stored() {
+        assert!(may_store(false, false, &BrowseHint::None));
+    }
+
+    #[test]
+    fn an_empty_partial_answer_is_not_stored() {
+        assert!(!may_store(false, true, &BrowseHint::None));
+    }
+
+    /// A dropped connection on a connect that painted the stored view must not
+    /// downgrade that view to partial: doing so would cost every later connect
+    /// its probe shortcut, on no evidence at all.
+    #[test]
+    fn a_failed_refresh_of_a_painted_tree_leaves_the_stored_view_alone() {
+        assert!(!may_store(false, false, &cached_hint()));
+    }
+
+    // ── Global switch vs. per-connection setting (plan-46 §6.3) ───────────
+
+    fn web(mode: ArchiveCacheMode) -> Connection {
+        let mut cfg = DicomWebConfig::new("https://pacs.example.org/dicom-web");
+        cfg.archive_cache = mode;
+        Connection::DicomWeb(cfg)
+    }
+
+    #[test]
+    fn the_global_switch_is_the_site_wide_no_and_always_wins() {
+        for mode in ArchiveCacheMode::ALL {
+            assert_eq!(
+                archive_cache_policy(Some(&web(mode)), false),
+                ArchiveCachePolicy::NONE,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_mode_remembers_both_the_tree_and_the_cursor() {
+        let policy = archive_cache_policy(Some(&web(ArchiveCacheMode::RememberAndUpdate)), true);
+        assert!(policy.snapshot);
+        assert!(policy.probe_state);
+    }
+
+    /// The honest middle: no patient data on disk, but the cursor survives, so
+    /// change markers resume instead of silently resetting.
+    #[test]
+    fn probe_state_only_keeps_the_cursor_and_no_patient_rows() {
+        let policy = archive_cache_policy(Some(&web(ArchiveCacheMode::ProbeStateOnly)), true);
+        assert!(!policy.snapshot);
+        assert!(policy.probe_state);
+    }
+
+    #[test]
+    fn off_remembers_nothing_at_all() {
+        assert_eq!(
+            archive_cache_policy(Some(&web(ArchiveCacheMode::Off)), true),
+            ArchiveCachePolicy::NONE
+        );
+    }
+
+    #[test]
+    fn a_filesystem_connection_stores_no_separate_tree() {
+        let fs = Connection::FileSystem(FileSystemConfig::new("/mnt/data/dcm"));
+        assert_eq!(
+            archive_cache_policy(Some(&fs), true),
+            ArchiveCachePolicy::NONE
+        );
+    }
+
+    #[test]
+    fn a_tab_with_no_connection_remembers_nothing() {
+        assert_eq!(archive_cache_policy(None, true), ArchiveCachePolicy::NONE);
     }
 }

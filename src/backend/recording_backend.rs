@@ -475,6 +475,7 @@ pub struct RecordedBackend {
     pub delete: Option<Arc<dyn DeleteCapable>>,
     pub watch: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
     pub changes: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
+    pub delta: Option<Arc<dyn crate::backend::delta::DeltaProbe>>,
     pub record: Arc<InstanceRecord>,
 }
 
@@ -488,6 +489,7 @@ pub fn build_recording_backend(connection: crate::config::Connection) -> Recorde
         delete: built.delete,
         watch: built.watch,
         changes: built.changes,
+        delta: built.delta,
         record,
     }
 }

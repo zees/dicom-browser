@@ -1,6 +1,7 @@
 use super::DicomBrowserApp;
 use super::types::TaskResult;
 
+mod archive_cache;
 mod browser;
 mod misc;
 mod patient_reload;
@@ -117,6 +118,22 @@ impl DicomBrowserApp {
                     scopes,
                     truncated,
                 } => self.on_changes_polled(&browser_ids, &scopes, truncated, ui.ctx()),
+                TaskResult::CachedTreeLoaded {
+                    browser_id,
+                    query_gen,
+                    patients,
+                    fetched_at,
+                    complete,
+                } => self
+                    .on_cached_tree_loaded(browser_id, query_gen, patients, fetched_at, complete),
+                TaskResult::ArchiveDeltaApplied {
+                    browser_id,
+                    query_gen,
+                    summary,
+                    scopes,
+                    fresh,
+                } => self
+                    .on_archive_delta_applied(browser_id, query_gen, &summary, &scopes, fresh, ui),
                 TaskResult::PatientsPartial {
                     browser_id,
                     query_gen,

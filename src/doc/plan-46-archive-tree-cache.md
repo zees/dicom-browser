@@ -1,6 +1,8 @@
 # Plan 46 — Persisted archive tree, refreshed by delta
 
-> **Status: proposed.**
+> **Status: phases 1–2 implemented** (2026-09-21). Phases 3–5 — the
+> filesystem directory-pruned rescan, the DIMSE census and the long tail —
+> are not built. See "Implementation notes" at the end.
 
 > *Reopening a large archive paints the last known patient/study tree
 > immediately, clearly marked as a cached view, and then brings it up to date in
@@ -997,3 +999,85 @@ Manual GUI checklist (the user verifies; see `.claude/skills/verify`):
 12. Filesystem → set *Rescan* to **Check every file** → timing matches a full
     scan; back to **Automatic** → fast again, same tree.
 13. Delete the connection → its snapshot is gone (check `stats()` in Settings).
+
+---
+
+## Implementation notes (phases 1–2)
+
+What shipped, and where it departs from the text above.
+
+- **The store** is `src/archive_tree_cache/` over `archive_tree.db`, shaped like
+  the other two app-level caches (`schema` / `read` / `write` / `maintenance` /
+  `tests`) and sharing `sqlite_cache.rs`. The schema is §4.2's, plus a
+  `sort_idx` column on both row tables: patients are re-sorted on merge, but a
+  study list is kept in arrival order and `merge_patients` *appends* studies it
+  has not seen, so a snapshot restored in a different order would reconcile into
+  a tree a rebuild would not have produced. That is what
+  `a_seeded_tree_reconciles_to_what_a_rebuild_would_produce` pins.
+- **`store` takes `Option<&ProbeState>`**, not `&ProbeState` (§4.2). A full
+  sweep finishes on the UI thread, which never held the probe state; `None`
+  means "keep what is stored", because a sweep is no evidence that a feed cursor
+  became invalid, and resetting it would make the next session replay or skip.
+- **Paint** goes through `StudyQueryObserver`'s *receiving* end rather than
+  through a `QueryForwarder::partial` call (§4.3). `TaskResult::CachedTreeLoaded`
+  lands in the same `partial_inbox`, is merged by the same `merge_patients`, and
+  sets the same `partial_applied_at` — so the reconcile condition, the
+  duplicate-partial tolerance and the absence of a `seeded_from_cache` flag are
+  all exactly as §4.3 argued. It is one message rather than a `partial` plus a
+  separate hint, because *Show last known view* has no query running and so no
+  partial pipeline to ride; the handler merges straight in for that case.
+- **⟳ takes no shortcut, and paints nothing.** `refresh_tab_from_backend` is now
+  a full sweep (`RefreshKind::FullSweep`) and `connect_tab` is the one caller
+  that asks for the cached path. §4.6 only required ⟳ to skip the *probe*;
+  skipping the paint as well is the stronger reading of "that is what ⟳ has
+  always meant" — the tree is already on screen, and re-showing a stored copy of
+  it would be noise at the moment the user is trying to find out what is really
+  there.
+- **A failed or stopped refresh never downgrades a stored snapshot.** §4.6 says
+  `Err` and "stopped" store `complete = false`, which was written for a tree
+  that came from the query. Once a snapshot is painted into the tree first, that
+  rule would let one dropped connection mark a complete view partial and cost
+  every later connect its probe shortcut, on no evidence at all. `may_store`
+  refuses that case (and an empty partial tree); `BrowseHint::Cached` is what
+  records where the tree came from, so no new field was needed.
+- **The opt-out** is `ArchiveCacheMode` on the three remote configs, folded with
+  the global switch by `navigation::archive_cache_policy` into
+  `ArchiveCachePolicy { snapshot, probe_state }`. `build_backend` hands out no
+  `DeltaProbe` for `Off`, as §6.3 requires; the global switch is applied at the
+  policy site because `build_backend` is also called by trans-move and the
+  workspace loader, neither of which should be reading `settings.toml`.
+- **`ProbeStateOnly` drops the rows and keeps the row.** `forget_patients`
+  deletes an archive's patients and studies and sets `complete = 0` with zero
+  counts, so the surviving snapshot row carries the cursor and nothing else —
+  and a probe against it can only answer `Unknown`.
+- **Cursor persistence** (§4.4.1) is in `change_poll.rs`: the poller seeds from
+  `probe_state(key).feed_cursor` and writes back only on a real advance. With a
+  stored cursor the first poll of a session reports real changes instead of
+  establishing silently, which is what makes plan-41's markers survive a
+  restart.
+- **The DICOMweb probe** replays `CHANGES-RS` from the stored cursor, following
+  `done: false` up to `MAX_PROBE_PAGES` (20) — a backlog longer than that is
+  cheaper to answer with the sweep than to page through on the connect path.
+  Every documented failure produces `Unknown`: no advertised feed (checked
+  against the capabilities document, with **no request issued**), no stored
+  cursor, truncation, transport error.
+- **`Scoped` re-queries one patient per distinct patient ID**, not one per
+  scope: `reconcile_scopes` is what limits removals to the scope, so a
+  study-granular scope still re-asks its patient. An `Err` from any of them
+  abandons the whole probe result and sweeps — one unreachable patient must not
+  be read as a deletion.
+- **`fetched_at` is the last-*sweep* clock, and a delta does not move it.**
+  §4.6 says a `Scoped` refresh updates `fetched_at`, but that would let an
+  archive whose probe keeps answering postpone its scheduled full sweep for
+  ever — which is the one thing §4.6's max-age rule exists to prevent. `store`
+  therefore takes a `SnapshotOrigin`: `Sweep` moves the clock, `Delta` refreshes
+  the rows and keeps it. An `UpToDate` answer writes no rows at all.
+- **§9.1 ("a stale node is acted on")** is answered in two places: an expanded
+  study the archive answered with no series now carries a `(no series)` row with
+  a hover explaining it may have been removed, and the status line says the same
+  thing instead of "Loaded 0 series".
+- **Not built:** the filesystem `directory` table and pruned walk (§4.4.4, phase
+  3), `FastRescan` (§6.2), the DIMSE census and count probe (§4.4.3, phase 4),
+  dcm4chee's `patients` resource and FHIR `_lastUpdated` (§4.4.2, phase 5). All
+  four backends other than gateway-backed DICOMweb therefore return
+  `Unknown` and sweep, which is the path §4.4 was written around.

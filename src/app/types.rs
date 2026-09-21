@@ -94,6 +94,41 @@ pub(super) enum TaskResult {
         /// Entries were lost, so no per-scope claim can be trusted.
         truncated: bool,
     },
+    /// This archive's stored patient/study snapshot, read off disk at connect
+    /// (plan-46 §4.3).
+    ///
+    /// While a query is running this is an unusually early *partial*: it goes
+    /// into the same inbox a backend's own partials go into, is merged by
+    /// identity, and sets `partial_applied_at` — so the final result
+    /// reconciles rather than rebuilds, with no new merge code and no
+    /// `seeded_from_cache` flag for anyone to remember to set. With no query
+    /// running (*Show last known view*) there is no partial pipeline to ride,
+    /// so it is merged straight in.
+    CachedTreeLoaded {
+        browser_id: u64,
+        query_gen: u64,
+        patients: Vec<Patient>,
+        fetched_at: std::time::SystemTime,
+        complete: bool,
+    },
+    /// A delta probe answered, and — for a scoped answer — the targeted
+    /// re-query it implied has already run (plan-46 §4.4). This *replaces* the
+    /// full top-level query for this connect; an `Unknown` outcome, or a
+    /// targeted query that failed, sweeps instead and comes back through
+    /// [`TaskResult::PatientsLoaded`] as always.
+    ArchiveDeltaApplied {
+        browser_id: u64,
+        query_gen: u64,
+        /// What the probe actually checked and found, for the status line. Never
+        /// more than was checked: a feed can say "up to date", a census can only
+        /// say "no new or removed studies" (plan-46 §5).
+        summary: String,
+        /// Empty for an "up to date" answer.
+        scopes: Vec<crate::backend::watch::ChangedScope>,
+        /// What the targeted re-query returned for those scopes; empty for an
+        /// "up to date" answer.
+        fresh: Vec<Patient>,
+    },
     /// Patients/studies the running top-level query has found so far
     /// (plan-45). Merged into the tree by identity; may repeat.
     PatientsPartial {
@@ -579,6 +614,19 @@ pub(super) enum BrowseHint {
     /// The user stopped the last top-level query at a check-in, after the
     /// carried number of seconds.
     Stopped(u64),
+    /// The tree on screen was painted from this archive's stored snapshot
+    /// (plan-46 §5) and is being brought up to date behind it — or, after
+    /// *Show last known view*, is not being updated at all.
+    ///
+    /// A distinct state from the amber `folder_changed` dot, which means
+    /// "something changed that this tree cannot show": here we know exactly
+    /// what we are doing about it. Cleared once the refresh reconciles.
+    Cached {
+        fetched_at: std::time::SystemTime,
+        /// False when the query that produced the snapshot was stopped or
+        /// failed partway, so the list itself may be short.
+        complete: bool,
+    },
 }
 
 #[derive(Clone)]

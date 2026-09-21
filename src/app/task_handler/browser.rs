@@ -1,5 +1,6 @@
 use dicom_object::DefaultDicomObject;
 
+use crate::archive_tree_cache::SnapshotOrigin;
 use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
@@ -9,6 +10,21 @@ use super::super::types::{BrowseHint, FolderUpdate, PatientTag, TabContent, TabG
 
 fn patient_sort_key(value: &str) -> String {
     value.trim().to_lowercase()
+}
+
+/// What the status line says after a study's series list arrives.
+///
+/// A count of zero is a real answer and gets a sentence of its own: with
+/// plan-46 the row may come from a stored tree and name a study the archive no
+/// longer has, and "Loaded 0 series" reads like a successful load of nothing
+/// (plan-46 §9.1). The tree row says the same thing in place
+/// (`EMPTY_STUDY_NOTE`); this is the half the user sees without looking down.
+fn series_load_report(n: usize) -> String {
+    if n == 0 {
+        "This study has no series — it may have been removed from the archive.".to_owned()
+    } else {
+        format!("Loaded {n} series")
+    }
 }
 
 impl DicomBrowserApp {
@@ -180,7 +196,7 @@ impl DicomBrowserApp {
 
     /// Re-run any Patient Overview that asked for a rebuild, now that this
     /// tab's tree is current (plan-43 §6).
-    fn try_finish_overview_reload(&mut self, bi: usize, ctx: &egui::Context) {
+    pub(super) fn try_finish_overview_reload(&mut self, bi: usize, ctx: &egui::Context) {
         if !std::mem::take(&mut self.browser_tabs[bi].pending_overview_reload) {
             return;
         }
@@ -870,7 +886,6 @@ impl DicomBrowserApp {
         self.browser_tabs[bi].patients_load_progress = None;
         self.browser_tabs[bi].query_checkin = None;
         self.browser_tabs[bi].query_cancel = None;
-        self.browser_tabs[bi].browse_hint = BrowseHint::None;
         let showed_partials = self.browser_tabs[bi].partial_applied_at.take().is_some();
         if result.is_ok() {
             // The final result supersedes whatever partials are still queued.
@@ -896,6 +911,11 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].address,
                     self.browser_tabs[bi].patients.len()
                 );
+                // A complete, unfiltered answer: exactly what the next connect
+                // should paint (plan-46 §4.6). The tree is current, so it is no
+                // longer a view of the past.
+                self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
+                self.browser_tabs[bi].browse_hint = BrowseHint::None;
                 self.reread_studies_read_during_scan(bi, ui.ctx());
                 self.try_progress_pending_navigation(bi, ui.ctx());
                 self.try_finish_bundle_restore(browser_id, ui.ctx());
@@ -919,6 +939,8 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].address,
                     self.browser_tabs[bi].patients.len()
                 );
+                self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
+                self.browser_tabs[bi].browse_hint = BrowseHint::None;
                 self.try_progress_pending_navigation(bi, ui.ctx());
                 // A `.dwz` restore waits here: its viewer tabs can only be
                 // opened once the extracted archive has been indexed.
@@ -934,6 +956,13 @@ impl DicomBrowserApp {
                 self.browser_tabs[bi].partial_applied_at = None;
                 self.browser_tabs[bi].read_during_scan.clear();
                 let shown = self.browser_tabs[bi].patients.len();
+                // Whatever the query found before failing is still worth
+                // painting next time — but marked partial, so a probe against
+                // it can only answer `Unknown` (plan-46 §4.6). A tree that is
+                // still the painted snapshot is left alone; see
+                // `store_archive_snapshot`. The cached hint therefore stays up:
+                // nothing brought it up to date.
+                self.store_archive_snapshot(bi, false, SnapshotOrigin::Sweep);
                 if bi != self.active_browser || !self.try_open_tls_prompt_for_current_error(&msg) {
                     self.status = if shown > 0 {
                         format!("Error: {e} — showing the {shown} patient(s) found before it")
@@ -1030,7 +1059,7 @@ impl DicomBrowserApp {
                 let n = self.browser_tabs[bi].patients[pi].studies[si].series.len();
                 self.browser_tabs[bi].patients[pi].studies[si].load_state =
                     crate::backend::LoadState::Loaded;
-                self.status = format!("{}Loaded {n} series", self.tab_status_prefix(bi));
+                self.status = format!("{}{}", self.tab_status_prefix(bi), series_load_report(n));
                 self.try_progress_pending_navigation(bi, ui.ctx());
             }
             Err(e) => {
@@ -1301,6 +1330,22 @@ mod tests {
     use crate::app::browser_tab::BrowserTab;
     use crate::backend::watch::ChangedScope;
     use crate::backend::{DicomAttribute, LoadState, Patient, Series, Study};
+
+    /// A study a cached tree still lists but the archive no longer has: the
+    /// expand issues a live `query_series`, which is what makes it safe, and
+    /// the empty answer has to *say* so rather than read as a quiet success
+    /// (plan-46 §9.1).
+    #[test]
+    fn a_study_the_archive_answered_with_nothing_says_so() {
+        let report = series_load_report(0);
+        assert!(report.contains("no series"), "{report}");
+        assert!(report.contains("removed from the archive"), "{report}");
+    }
+
+    #[test]
+    fn an_ordinary_series_load_still_reports_its_count() {
+        assert_eq!(series_load_report(7), "Loaded 7 series");
+    }
 
     fn series(uid: &str) -> Series {
         Series {

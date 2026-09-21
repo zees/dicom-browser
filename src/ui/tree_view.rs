@@ -59,6 +59,17 @@ const CHANGED_HINT: &str = "New data on the server — press ⟳ to reload.";
 const CHANGED_PATIENT_HINT: &str =
     "New data on the server — reload the patient to bring it up to date.";
 
+/// Shown under an expanded study the archive answered with no series at all.
+///
+/// Without it the row is silently blank, which reads as "still loading" or as a
+/// bug. It matters most for a tree painted from the stored snapshot, where the
+/// row can be a study the archive no longer has (plan-46 §9.1) — but the
+/// sentence is deliberately about *this* archive's answer rather than about the
+/// cache, because a live query can return the same thing.
+const EMPTY_STUDY_NOTE: &str = "(no series)";
+const EMPTY_STUDY_HINT: &str = "The archive returned no series for this study. It may have been removed since this \
+     list was read — press ⟳ to reload.";
+
 /// The change-feed marks for one tab, borrowed for rendering.
 ///
 /// Grouped rather than passed as three more arguments: `show_tree`'s list is
@@ -1518,6 +1529,18 @@ pub fn show_tree(
 
                         // ── Series ───────────────────────────────────────────
                         let series_count = study.series.len();
+
+                        // A study the archive answered with nothing. Left
+                        // unsaid, an expanded-but-empty row reads as "still
+                        // loading" or as a bug — and with plan-46 it is a row a
+                        // *stored* tree may be offering for a study the archive
+                        // no longer has (plan-46 §9.1).
+                        if series_count == 0 && study.load_state == LoadState::Loaded {
+                            ui.indent(format!("pat{pi}stu{si}empty"), |ui| {
+                                ui.label(RichText::new(EMPTY_STUDY_NOTE).weak().small())
+                                    .on_hover_text(EMPTY_STUDY_HINT);
+                            });
+                        }
 
                         // Auto-query instances for the series of this study, one
                         // at a time in tree order, once the study is fully loaded

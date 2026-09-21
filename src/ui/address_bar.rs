@@ -172,6 +172,13 @@ impl AddressBar {
         std::mem::take(&mut self.settings_dialog.dropped)
     }
 
+    /// Connections whose "Remember this archive" setting changed since this was
+    /// last called. The app applies the new mode to what is already stored
+    /// (plan-46 §6.1).
+    pub fn take_cache_mode_changes(&mut self) -> Vec<Connection> {
+        std::mem::take(&mut self.settings_dialog.cache_mode_changed)
+    }
+
     fn current_jwt_state(&self) -> bool {
         self.history
             .iter()

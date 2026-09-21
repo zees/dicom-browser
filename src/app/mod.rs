@@ -121,6 +121,14 @@ pub struct DicomBrowserApp {
     series_preview_thumb_px: u32,
     series_preview_parallel: usize,
 
+    // Archive tree cache (plan-46). Mirror AppSettings; read when a connect
+    // starts. `archive_tree_cache` is the site-wide master switch, and always
+    // wins over a connection's own `archive_cache`;
+    // `archive_tree_max_age_hours` is how long a stored snapshot may go without
+    // a full sweep before one runs regardless of what a probe says.
+    archive_tree_cache: bool,
+    archive_tree_max_age_hours: u64,
+
     // Status bar message
     status: String,
 
@@ -253,12 +261,17 @@ impl DicomBrowserApp {
             let cap = app_settings
                 .series_preview_cache_mb
                 .saturating_mul(1024 * 1024);
+            let tree_cap = app_settings
+                .archive_tree_cache_mb
+                .saturating_mul(1024 * 1024);
             std::thread::spawn(move || {
                 crate::preview_cache::PreviewCache::open_default().prune(cap);
                 crate::rt_bundle_cache::RtBundleCache::open_default().prune(
                     crate::rt_bundle_cache::DEFAULT_MAX_ROWS,
                     crate::rt_bundle_cache::DEFAULT_MAX_UNSEEN_DAYS,
                 );
+                crate::archive_tree_cache::ArchiveTreeCache::open_default()
+                    .prune(tree_cap, crate::archive_tree_cache::DEFAULT_MAX_AGE_DAYS);
             });
         }
         crate::ui::mpr_viewer::set_figure_hand_colors(app_settings.figure_hand_colors);
@@ -338,6 +351,8 @@ impl DicomBrowserApp {
             download_store_layout: app_settings.download_store_layout,
             series_preview_thumb_px: app_settings.series_preview_thumb_px,
             series_preview_parallel: app_settings.series_preview_parallel,
+            archive_tree_cache: app_settings.archive_tree_cache,
+            archive_tree_max_age_hours: app_settings.archive_tree_max_age_hours,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {

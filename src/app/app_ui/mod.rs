@@ -167,6 +167,8 @@ impl eframe::App for DicomBrowserApp {
                             self.persist_address_history();
                             let dropped = self.address_bar.take_dropped_connections();
                             self.forget_cached_archives(dropped);
+                            let retuned = self.address_bar.take_cache_mode_changes();
+                            self.apply_archive_cache_modes(retuned);
                         }
                     });
                     ui.add_space(4.0);
@@ -221,8 +223,21 @@ impl eframe::App for DicomBrowserApp {
             s.series_preview_thumb_px = self.settings_dialog.applied_series_preview_thumb_px();
             s.series_preview_parallel = self.settings_dialog.applied_series_preview_parallel();
             s.series_preview_cache_mb = self.settings_dialog.applied_series_preview_cache_mb();
+            s.archive_tree_cache = self.settings_dialog.applied_archive_tree_cache();
+            s.archive_tree_cache_mb = self.settings_dialog.applied_archive_tree_cache_mb();
+            s.archive_tree_max_age_hours =
+                self.settings_dialog.applied_archive_tree_max_age_hours();
             self.series_preview_thumb_px = s.series_preview_thumb_px;
             self.series_preview_parallel = s.series_preview_parallel;
+            self.archive_tree_cache = s.archive_tree_cache;
+            self.archive_tree_max_age_hours = s.archive_tree_max_age_hours;
+            // Switching the master switch off must discard what is stored, not
+            // merely stop adding to it (plan-46 §6.1).
+            if self.settings_dialog.archive_tree_cache_turned_off() {
+                std::thread::spawn(|| {
+                    crate::archive_tree_cache::ArchiveTreeCache::open_default().clear();
+                });
+            }
             self.tab_bar_position = s.tab_bar_position;
             self.download_store_layout = s.download_store_layout;
             self.query_checkin_secs = s.query_checkin_secs;
@@ -609,6 +624,20 @@ impl super::DicomBrowserApp {
                         address: tab.address.clone(),
                         feed: std::sync::Arc::clone(feed),
                         interval: std::time::Duration::from_secs(secs),
+                        // Only the cursor, never the tree: this is what
+                        // `ProbeStateOnly` sells, and it is an integer
+                        // (plan-46 §6.1).
+                        archive_key: crate::app::navigation::archive_cache_policy(
+                            tab.connection.as_ref(),
+                            self.archive_tree_cache,
+                        )
+                        .probe_state
+                        .then(|| {
+                            tab.connection
+                                .as_ref()
+                                .map(crate::sqlite_cache::archive_key)
+                        })
+                        .flatten(),
                     })
                 })
                 .collect();
