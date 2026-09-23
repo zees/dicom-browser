@@ -251,6 +251,14 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TabAction::FindInTree(tab_idx) => self.find_tab_instance_in_tree(tab_idx, ui.ctx()),
+                TabAction::DownloadInstance(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for download yet.".to_owned();
+                        continue;
+                    };
+                    self.download_tab_instance(source, ui.ctx());
+                }
                 TabAction::OpenInstanceByUid { tab_idx, inst } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();

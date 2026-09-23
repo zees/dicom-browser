@@ -1,7 +1,7 @@
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
 
-use crate::app::types::{SpecializedViewAction, TabContent, ViewerTab};
+use crate::app::types::{DiffSource, SpecializedViewAction, TabContent, ViewerTab};
 use crate::config::TabBarPosition;
 use crate::model::extract_data::ExtractionRequest;
 use crate::ui::mpr_viewer::LoadedInstanceRef;
@@ -23,6 +23,12 @@ pub(in crate::app) enum TabAction {
         other_idx: usize,
     },
     OpenTransMove(usize),
+    /// Select the tab's instance in the browser tree it came from, expanding
+    /// (and loading) its study and series as needed.
+    FindInTree(usize),
+    /// Pick a folder and download the tab's instance into it, as the tree's
+    /// "Download…" does.
+    DownloadInstance(usize),
     StartExtraction {
         tab_idx: usize,
         request: ExtractionRequest,
@@ -578,6 +584,30 @@ fn tab_menu_body(
                 actions.push(TabAction::OpenTransMove(i));
                 ui.close();
             }
+            if matches!(tab.content, TabContent::Attribute { .. }) {
+                // A directly opened local file has no browser tree to point at.
+                if ui
+                    .add_enabled(!tab_is_local_file(tab), egui::Button::new("Find in Tree"))
+                    .on_disabled_hover_text(
+                        "Opened from a local file — it is not in a browser tree.",
+                    )
+                    .clicked()
+                {
+                    actions.push(TabAction::FindInTree(i));
+                    ui.close();
+                }
+            }
+            if ui
+                .button("Download…")
+                .on_hover_text(
+                    "Copy this instance into a folder on disk. The folder structure is \
+                     set in Settings \u{2192} General \u{2192} Downloads.",
+                )
+                .clicked()
+            {
+                actions.push(TabAction::DownloadInstance(i));
+                ui.close();
+            }
             ui.separator();
         }
         if ui.button("Close tab").clicked() {
@@ -668,6 +698,16 @@ fn tab_has_instance_menu(tab: &ViewerTab) -> bool {
     matches!(
         tab.content,
         TabContent::Attribute { .. } | TabContent::StructuredReport { .. }
+    )
+}
+
+fn tab_is_local_file(tab: &ViewerTab) -> bool {
+    matches!(
+        &tab.content,
+        TabContent::Attribute {
+            diff_source: DiffSource::Local { .. },
+            ..
+        }
     )
 }
 

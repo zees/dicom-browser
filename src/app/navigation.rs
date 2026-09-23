@@ -869,6 +869,41 @@ impl DicomBrowserApp {
         self.status = format!("Still querying {}…", self.browser_tabs[tab_idx].label());
     }
 
+    /// "Find in Tree" from a viewer tab's menu: switch to the browser tab the
+    /// instance was opened from and select it there, loading its study and
+    /// series on the way if the tree has not expanded them yet.
+    ///
+    /// The browser tab is matched by the backend the instance was fetched
+    /// through, falling back to its address (the connection may have been
+    /// rebuilt since, e.g. by a reconnect).
+    pub(super) fn find_tab_instance_in_tree(&mut self, tab_idx: usize, ctx: &egui::Context) {
+        let Some(DiffSource::Remote {
+            selection, backend, ..
+        }) = self.diff_source_for_tab(tab_idx)
+        else {
+            self.status = "This tab's instance is not in a browser tree.".to_owned();
+            return;
+        };
+        let origin = &self.instance_tabs[tab_idx].origin_address;
+        let Some(bi) = self
+            .browser_tabs
+            .iter()
+            .position(|t| t.backend.as_ref().is_some_and(|b| Arc::ptr_eq(b, &backend)))
+            .or_else(|| self.browser_tabs.iter().position(|t| t.address == *origin))
+        else {
+            self.status = "The browser tab this instance came from is closed.".to_owned();
+            return;
+        };
+        self.activate_browser_tab(bi);
+        self.show_browser = true;
+        self.browser_tabs[bi].pending_navigation = Some(PendingNavigation::Remote {
+            study_uid: Some(selection.study_uid),
+            series_uid: Some(selection.series_uid),
+            sop_uid: Some(selection.sop_uid),
+        });
+        self.try_progress_pending_navigation(bi, ctx);
+    }
+
     pub(super) fn try_progress_pending_navigation(&mut self, tab_idx: usize, ctx: &egui::Context) {
         let Some(PendingNavigation::Remote {
             study_uid,
