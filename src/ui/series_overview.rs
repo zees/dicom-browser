@@ -34,7 +34,6 @@ use crate::model::{
 use crate::ui::overview_common::{
     CARD_GAP, CARD_H, CARD_W, CardColors, LIST_BOX, TextCursor, allocate_list_row, card_box_rect,
     card_colors, card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_panel_header,
-    show_view_controls,
 };
 use crate::ui::tree_view::{TreeAction, series_menu, wire_row_menu};
 
@@ -320,7 +319,20 @@ fn show_header(
     } else {
         Vec::new()
     };
-    show_panel_header(ui, |ui| {
+    let view = &mut state.view;
+    let image_only = &mut state.image_only;
+    let group_by_study = &mut state.group_by_study;
+    let leading = |ui: &mut Ui| {
+        ui.separator();
+        ui.checkbox(image_only, "Images only")
+            .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
+        ui.add_enabled(
+            !registration_view,
+            egui::Checkbox::new(group_by_study, "Group by study"),
+        )
+        .on_disabled_hover_text("Registration trees can span studies, so they are not grouped");
+    };
+    show_panel_header(ui, view, true, leading, |ui| {
         // Right-to-left layout: written in the order they appear from the
         // right edge inwards. The ↻ leads, so it sits at the same right edge
         // as the RT Bundles panel's.
@@ -373,15 +385,6 @@ fn show_header(
             ui.spinner();
             ui.label(RichText::new("reading registrations").color(Color32::GRAY));
         }
-    });
-    show_view_controls(ui, &mut state.view, "series_overview", false, true, |ui| {
-        ui.checkbox(&mut state.image_only, "Images only")
-            .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
-        ui.add_enabled(
-            !registration_view,
-            egui::Checkbox::new(&mut state.group_by_study, "Group by study"),
-        )
-        .on_disabled_hover_text("Registration trees can span studies, so they are not grouped");
     });
 }
 

@@ -79,7 +79,7 @@ impl DicomBrowserApp {
         let backend = self.browser_tabs[bi].backend.as_ref().map(Arc::clone)?;
         let connection = self.browser_tabs[bi].connection.clone()?;
         let patient = self.browser_tabs[bi].patients.get(pi)?;
-        let (patient_name, patient_id) = (patient.patient_name.clone(), patient.patient_id.clone());
+        let patient_id = patient.patient_id.clone();
         let browser_id = self.browser_tabs[bi].id;
         let group = self.patient_group(pi);
 
@@ -90,7 +90,7 @@ impl DicomBrowserApp {
             label: OVERVIEW_LABEL.to_owned(),
             detail: None,
             content: TabContent::PatientOverview {
-                viewer: Box::new(PatientOverviewTab::new(patient_name, patient_id)),
+                viewer: Box::new(PatientOverviewTab::new(patient_id)),
                 backend,
                 browser_id,
                 archive_key: archive_key(&connection),

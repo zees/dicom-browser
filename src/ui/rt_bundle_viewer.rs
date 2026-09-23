@@ -22,7 +22,6 @@ use crate::model::{
 use crate::ui::overview_common::{
     ACCENT, CARD_GAP, CARD_H, CARD_W, CardColors, TextCursor, card_box_rect, card_colors,
     card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_panel_header,
-    show_view_controls,
 };
 use crate::ui::series_overview::ThumbTextureCache;
 use crate::ui::tree_view::{TreeAction, wire_row_menu};
@@ -83,28 +82,33 @@ pub fn show_rt_bundles(
 
     // ── Header ──────────────────────────────────────────────────────────────
     //
-    // No title of its own: the tab strip above already says "RT Bundles". The
-    // patient the bundles belong to is the useful thing to print here.
+    // No title of its own: one row with the layout switch on the left and
+    // Rescan on the right.
     let busy = matches!(
         state.phase,
         RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
     );
-    show_panel_header(ui, |ui| {
-        // Rescan re-reads every object in the scope, ignoring the cached
-        // metadata. It is the escape hatch for an object edited in place
-        // under an unchanged SOP Instance UID, and for retrying a failed
-        // read.
-        if ui
-            .add_enabled(!busy, egui::Button::new("↻").small())
-            .on_hover_text("Rescan: re-read every RT object in this patient")
-            .on_disabled_hover_text("A scan is already running")
-            .clicked()
-        {
-            *rescan_requested = true;
-        }
-    });
+    show_panel_header(
+        ui,
+        &mut state.view,
+        false,
+        |_ui| {},
+        |ui| {
+            // Rescan re-reads every object in the scope, ignoring the cached
+            // metadata. It is the escape hatch for an object edited in place
+            // under an unchanged SOP Instance UID, and for retrying a failed
+            // read.
+            if ui
+                .add_enabled(!busy, egui::Button::new("↻").small())
+                .on_hover_text("Rescan: re-read every RT object in this patient")
+                .on_disabled_hover_text("A scan is already running")
+                .clicked()
+            {
+                *rescan_requested = true;
+            }
+        },
+    );
 
-    show_view_controls(ui, &mut state.view, "rt_bundles", false, false, |_ui| {});
     ui.separator();
 
     // Everything below only reads the state.
