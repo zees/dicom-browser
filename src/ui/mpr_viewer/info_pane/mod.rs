@@ -334,11 +334,13 @@ fn show_view_pane_buttons(viewer: &mut MprViewer, ui: &mut Ui) {
 /// button's colour, directly under the View pane buttons so it reads as a
 /// sub-menu of that pane rather than a section of its own.
 fn show_view_pane_options(viewer: &mut MprViewer, ui: &mut Ui) {
-    let (title, show): (&str, fn(&mut MprViewer, &mut Ui)) = match viewer.active_info_pane {
-        InfoPaneKind::ThreeD => ("Display Options", show_threed_meta_controls),
-        InfoPaneKind::MlcView => ("Beam Details", show_mlc_beam_selector),
-        _ => return,
-    };
+    // `collapsible`: the title becomes a toggle that folds the controls away.
+    let (title, show, collapsible): (&str, fn(&mut MprViewer, &mut Ui), bool) =
+        match viewer.active_info_pane {
+            InfoPaneKind::ThreeD => ("Display Options", show_threed_meta_controls, false),
+            InfoPaneKind::MlcView => ("Beam Details", show_mlc_beam_selector, true),
+            _ => return,
+        };
 
     ui.add_space(4.0);
     egui::Frame::new()
@@ -348,14 +350,29 @@ fn show_view_pane_options(viewer: &mut MprViewer, ui: &mut Ui) {
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(title)
-                    .strong()
-                    .size(12.0)
-                    .color(SUBMENU_TITLE),
-            );
-            ui.add_space(2.0);
-            show(viewer, ui);
+            let title_text = RichText::new(title)
+                .strong()
+                .size(12.0)
+                .color(SUBMENU_TITLE);
+            if collapsible {
+                let id = ui.make_persistent_id(("view_pane_options", title));
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    true,
+                )
+                .show_header(ui, |ui| {
+                    ui.label(title_text);
+                })
+                .body(|ui| {
+                    ui.add_space(2.0);
+                    show(viewer, ui);
+                });
+            } else {
+                ui.label(title_text);
+                ui.add_space(2.0);
+                show(viewer, ui);
+            }
         });
 }
 
