@@ -4,7 +4,8 @@
 //! segments, and a value belongs to the interval between control point `i` and
 //! `i + 1`, never to a control point. A view must draw them as steps spanning
 //! the segment, not as a line through the control points — a line would claim
-//! the value varies continuously inside a segment, which it does not.
+//! the value varies continuously inside a segment, which it does not. The one
+//! modelled exception is [`BeamDynamics::gantry_speed_profile`].
 //!
 //! The quantities split in two, and the distinction matters more than any of
 //! the arithmetic below:
@@ -64,6 +65,11 @@ pub struct SegmentDynamics {
     /// them, or the two vectors differing in length), or the gantry did not
     /// move so no per-degree speed exists.
     pub fastest: Vec<Option<LeafSpeed>>,
+    /// Per layer, parallel to `fastest`: the leaves were comparable and a
+    /// per-degree (or per-segment) speed is defined, but no leaf moved. The
+    /// layer's speed is then a real 0, not a gap — a step-and-shoot arc holds
+    /// its leaves on every other segment.
+    pub leaves_still: Vec<bool>,
 }
 
 /// Every segment of one beam, plus what a view needs to scale and caption it.
@@ -135,6 +141,122 @@ impl BeamDynamics {
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
+
+    /// A continuous gantry speed curve through the segment means of
+    /// [`Self::gantry_deg_per_s`], as `(unwrapped deg, °/s)` polylines.
+    ///
+    /// The one exception to "segment quantities are steps": a gantry has mass
+    /// and cannot jump between speeds. Each segment runs at its own mean, and
+    /// every change of speed is a linear ramp at `accel_deg_s2` (a real gantry
+    /// gets up to speed quickly, so the ramps are steep) centred on the control
+    /// point: half of it at the end of one segment, half at the start of the
+    /// next. The curve therefore never leaves the range its neighbouring means
+    /// span — no overshoot. What one segment loses to a ramp the other largely
+    /// gains back, so the beam's timing stays close to, but is not exactly, the
+    /// sum of the segment times: keeping each segment exact would force a
+    /// plateau above its mean to repay the ramp, which reads as a spike.
+    ///
+    /// At a boundary the gantry runs at the mean of the two segment speeds,
+    /// except where it has to stop — a stationary segment, or a reversal — and
+    /// there it passes through 0. A half ramp never takes more than half its
+    /// segment's sweep; a short segment ramps harder instead.
+    ///
+    /// A segment that turns with no MU (beam off, as in a step-and-shoot arc)
+    /// has no speed under the dose-rate model; the curve bridges it with a
+    /// straight line between its neighbours, which carries the whole change of
+    /// speed. Only where a neighbour is missing too does the curve break, so
+    /// the result can hold several polylines.
+    ///
+    /// Empty when there is no time model (see [`Self::seconds_at`]) or the beam
+    /// does not rotate.
+    pub fn gantry_speed_profile(&self, mu_per_min: f32, accel_deg_s2: f32) -> Vec<Vec<(f32, f32)>> {
+        let n = self.segments.len();
+        if !self.rotates || !accel_deg_s2.is_finite() || accel_deg_s2 <= 0.0 {
+            return Vec::new();
+        }
+        let v: Vec<Option<f32>> = (0..n)
+            .map(|i| self.gantry_deg_per_s(i, mu_per_min))
+            .collect();
+        let dir = |i: usize| self.segments[i].sweep_deg.signum();
+        let still = |i: usize| self.segments[i].sweep_deg.abs() <= MOVE_EPS_DEG;
+
+        // Speed at boundary b (between segment b−1 and b). Next to a beam-off
+        // segment it is the known side's own speed, so the bridge carries the
+        // whole change; `None` when neither side has one.
+        let boundary = |b: usize| -> Option<f32> {
+            if still(b - 1) || still(b) || dir(b - 1) != dir(b) {
+                return Some(0.0);
+            }
+            match (v[b - 1], v[b]) {
+                (Some(l), Some(r)) => Some((l + r) * 0.5),
+                (l, r) => l.or(r),
+            }
+        };
+
+        let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut cur: Vec<(f32, f32)> = Vec::new();
+        for (i, g) in self.segments.iter().enumerate() {
+            let bridge = (i > 0 && i + 1 < n && !still(i))
+                .then(|| boundary(i).zip(boundary(i + 1)))
+                .flatten();
+            if let (None, Some((u_l, u_r))) = (v[i], bridge) {
+                cur.push((g.deg_from, u_l));
+                cur.push((g.deg_to, u_r));
+                continue;
+            }
+            let Some(vi) = v[i] else {
+                if cur.len() > 1 {
+                    out.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
+                continue;
+            };
+            if still(i) {
+                // No width on an angle axis: the neighbours' ramps already meet
+                // at 0 here.
+                cur.push((g.deg_from, 0.0));
+                continue;
+            }
+            let u_l = if i == 0 {
+                vi
+            } else {
+                boundary(i).unwrap_or(vi)
+            };
+            let u_r = if i + 1 == n {
+                vi
+            } else {
+                boundary(i + 1).unwrap_or(vi)
+            };
+            let s = g.sweep_deg.signum();
+            let half_sweep = g.sweep_deg.abs() * 0.5;
+            // Duration of the half ramp between `u` and the mean, shortened so
+            // it covers at most half the segment.
+            let half = |u: f32| (vi - u).abs() / accel_deg_s2;
+            let fit = |u: f32, h: f32| h.min(half_sweep / ((u + vi) * 0.5));
+            let (h_l, h_r) = (fit(u_l, half(u_l)), fit(u_r, half(u_r)));
+            // A linear ramp in time from `u` to `w` over `r` s, sampled so the
+            // √-shaped speed-over-angle curve reads smoothly. The plateau is the
+            // straight line between the two ramps.
+            let mut ramp = |from_deg: f32, u: f32, w: f32, r: f32| {
+                const STEPS: usize = 8;
+                if r <= 0.0 {
+                    cur.push((from_deg, u));
+                    return;
+                }
+                for k in 0..=STEPS {
+                    let tt = r * k as f32 / STEPS as f32;
+                    let vel = u + (w - u) * (tt / r);
+                    cur.push((from_deg + s * (u + vel) * 0.5 * tt, vel));
+                }
+            };
+            ramp(g.deg_from, u_l, vi, h_l);
+            ramp(g.deg_to - s * (u_r + vi) * 0.5 * h_r, vi, u_r, h_r);
+        }
+        if cur.len() > 1 {
+            out.push(cur);
+        }
+        out
+    }
 }
 
 /// Derives every segment quantity of `beam`.
@@ -187,6 +309,7 @@ pub fn beam_dynamics(beam: &RtPlanBeam, ms: &SegmentMeterset) -> Option<BeamDyna
             Some(1.0)
         };
         let mut fastest = vec![None; layers];
+        let mut leaves_still = vec![false; layers];
         let mut any_incomparable = false;
         for (l, slot) in fastest.iter_mut().enumerate() {
             match fastest_leaf(beam, i, l, divisor) {
@@ -195,7 +318,7 @@ pub fn beam_dynamics(beam: &RtPlanBeam, ms: &SegmentMeterset) -> Option<BeamDyna
                     *m = m.max(f.speed);
                     *slot = Some(f);
                 }
-                Ok(None) => {}
+                Ok(None) => leaves_still[l] = divisor.is_some_and(|d| d > 0.0),
                 Err(Incomparable) => any_incomparable = true,
             }
         }
@@ -214,6 +337,7 @@ pub fn beam_dynamics(beam: &RtPlanBeam, ms: &SegmentMeterset) -> Option<BeamDyna
             meterset,
             mu_per_deg,
             fastest,
+            leaves_still,
         });
     }
 
@@ -516,8 +640,100 @@ mod tests {
             Some(10.0),
         );
         assert_eq!(dynamics(&b).segments[0].fastest[0], None);
+        // …but the layer was measured, so its speed is a real 0, not a gap.
+        assert!(dynamics(&b).segments[0].leaves_still[0]);
         // …and the layer count still says the layer exists.
         assert_eq!(dynamics(&b).layers, 1);
         let _ = one_layer("MLCX", 1, 10.0);
+    }
+
+    /// A 12° arc in three 4° segments, with the given cumulative meterset.
+    fn three_segment_arc(cum: &[f32], mu: f32) -> BeamDynamics {
+        let b = arc_with(12.0, &[&[0.0], &[0.0], &[0.0], &[0.0]], cum, Some(mu));
+        dynamics(&b)
+    }
+
+    /// Time a `(deg, °/s)` polyline takes between two angles. Each piece is a
+    /// linear-in-time ramp, so its time is dθ over its mean speed.
+    fn seconds_between(line: &[(f32, f32)], from: f32, to: f32) -> f32 {
+        line.windows(2)
+            .filter(|w| w[0].0 >= from - 1e-4 && w[1].0 <= to + 1e-4)
+            .map(|w| (w[1].0 - w[0].0) / ((w[0].1 + w[1].1) * 0.5))
+            .sum()
+    }
+
+    #[test]
+    fn the_speed_curve_is_continuous_and_never_overshoots() {
+        // 30 MU over 3 × 4°, split 10/5/15 MU: 1 s, 0.5 s, 1.5 s at 600 MU/min,
+        // so 4, 8 and 2.67 °/s means.
+        let d = three_segment_arc(&[0.0, 1.0 / 3.0, 0.5, 1.0], 30.0);
+        let curve = d.gantry_speed_profile(600.0, 50.0);
+        assert_eq!(curve.len(), 1, "one unbroken curve");
+        let line = &curve[0];
+        // No jumps: consecutive points never differ by more than a ramp sample.
+        for w in line.windows(2) {
+            assert!((w[1].1 - w[0].1).abs() < 1.0, "{w:?}");
+            assert!(w[1].0 >= w[0].0 - 1e-4, "angle runs forward: {w:?}");
+        }
+        // Each segment still reaches its own mean, and nothing goes beyond the
+        // range of the means — a fast plateau does not get a spike at its ends.
+        let means: Vec<f32> = (0..3)
+            .map(|i| d.gantry_deg_per_s(i, 600.0).unwrap())
+            .collect();
+        let (lo, hi) = (2.0 / 0.75, 8.0);
+        for &(_, v) in line {
+            assert!(v >= lo - 1e-3 && v <= hi + 1e-3, "{v} outside {lo}..{hi}");
+        }
+        for (i, g) in d.segments.iter().enumerate() {
+            let mid = (g.deg_from + g.deg_to) * 0.5;
+            let near = line
+                .iter()
+                .min_by(|a, b| (a.0 - mid).abs().total_cmp(&(b.0 - mid).abs()))
+                .unwrap();
+            // The plateau is a straight line between the ramps; interpolate it.
+            let got = line
+                .windows(2)
+                .find(|w| w[0].0 <= mid && w[1].0 >= mid)
+                .map(|w| w[0].1 + (w[1].1 - w[0].1) * (mid - w[0].0) / (w[1].0 - w[0].0))
+                .unwrap_or(near.1);
+            assert!(
+                (got - means[i]).abs() < 1e-3,
+                "segment {i}: {got} vs {}",
+                means[i]
+            );
+        }
+        // What one side of a ramp loses, the other largely gains back.
+        let total: f32 = (0..3).map(|i| d.seconds_at(i, 600.0).unwrap()).sum();
+        let got = seconds_between(line, d.segments[0].deg_from, d.segments[2].deg_to);
+        assert!((got - total).abs() < 0.02 * total, "{got} vs {total}");
+    }
+
+    #[test]
+    fn a_too_short_segment_ramps_harder_rather_than_breaking() {
+        let d = three_segment_arc(&[0.0, 1.0 / 3.0, 0.5, 1.0], 30.0);
+        // 0.1 °/s² cannot possibly change speed within a segment.
+        let curve = d.gantry_speed_profile(600.0, 0.1);
+        assert_eq!(curve.len(), 1);
+        let line = &curve[0];
+        assert!((line[0].0 - d.segments[0].deg_from).abs() < 1e-3);
+        assert!((line.last().unwrap().0 - d.segments[2].deg_to).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_beam_off_segment_is_bridged_not_a_gap() {
+        // 10 / 0 / 10 MU over 3 × 4°: the middle segment turns with the beam off.
+        let d = three_segment_arc(&[0.0, 0.5, 0.5, 1.0], 20.0);
+        assert_eq!(d.gantry_deg_per_s(1, 600.0), None);
+        let curve = d.gantry_speed_profile(600.0, 50.0);
+        assert_eq!(curve.len(), 1, "one unbroken curve: {curve:?}");
+        let line = &curve[0];
+        assert!((line[0].0 - d.segments[0].deg_from).abs() < 1e-3);
+        assert!((line.last().unwrap().0 - d.segments[2].deg_to).abs() < 1e-3);
+    }
+
+    #[test]
+    fn no_time_model_means_no_curve() {
+        let b = arc_with(4.0, &[&[0.0], &[0.0]], &[0.0, 1.0], None);
+        assert!(dynamics(&b).gantry_speed_profile(600.0, 10.0).is_empty());
     }
 }
