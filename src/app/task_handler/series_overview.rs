@@ -10,11 +10,11 @@
 use std::collections::HashSet;
 
 use crate::model::{
-    RegistrationBatch, SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbState,
-    sort_newest_first,
+    OverviewViewMode, RegistrationBatch, SeriesOverviewPhase, SeriesOverviewState,
+    SeriesPreviewRow, ThumbState, sort_newest_first,
 };
 
-use crate::backend::{LoadState, Series};
+use crate::backend::{LoadState, Series, is_spatial_reg};
 
 use super::super::DicomBrowserApp;
 use super::super::types::TabContent;
@@ -70,6 +70,7 @@ impl DicomBrowserApp {
             merge_study_rows(state, rows);
         }
         sort_newest_first(&mut state.rows);
+        apply_registration_preference(state);
     }
 
     /// A per-study refresh finished (plan-43). Clear the in-flight entries and
@@ -175,6 +176,8 @@ impl DicomBrowserApp {
         let live: HashSet<String> = live_uids.into_iter().collect();
         state.rows.retain(|r| live.contains(&r.series_instance_uid));
         state.phase = SeriesOverviewPhase::Ready;
+        apply_registration_preference(state);
+        state.prefer_registrations = false;
         let (done, total) = state.progress();
         let n = state.rows.len();
         self.status = if done == total {
@@ -278,6 +281,23 @@ fn merge_study_rows(state: &mut SeriesOverviewState, rows: Vec<SeriesPreviewRow>
     }
 }
 
+/// Honour `prefer_registrations` once the rows include a REG series — unless
+/// the user has already left the default layout, in which case their choice
+/// stands and the preference is dropped.
+fn apply_registration_preference(state: &mut SeriesOverviewState) {
+    if !state.prefer_registrations {
+        return;
+    }
+    if state.view.view != OverviewViewMode::default() {
+        state.prefer_registrations = false;
+        return;
+    }
+    if state.rows.iter().any(|r| is_spatial_reg(&r.modality)) {
+        state.view.view = OverviewViewMode::Registrations;
+        state.prefer_registrations = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +337,43 @@ mod tests {
         let mut state = SeriesOverviewState::new(1);
         state.rows = rows;
         state
+    }
+
+    fn reg_row(series: &str) -> SeriesPreviewRow {
+        let mut r = row(series, "ST1", ThumbState::Pending);
+        r.modality = "REG".to_owned();
+        r
+    }
+
+    #[test]
+    fn a_first_run_with_a_reg_opens_in_the_registration_view() {
+        let mut state = state_with(vec![row("S1", "ST1", ready())]);
+        state.prefer_registrations = true;
+        apply_registration_preference(&mut state);
+        assert_eq!(state.view.view, OverviewViewMode::Grid);
+        assert!(state.prefer_registrations, "still waiting for a REG row");
+
+        state.rows.push(reg_row("R1"));
+        apply_registration_preference(&mut state);
+        assert_eq!(state.view.view, OverviewViewMode::Registrations);
+        assert!(!state.prefer_registrations);
+    }
+
+    #[test]
+    fn a_layout_the_user_picked_is_not_overridden() {
+        let mut state = state_with(vec![reg_row("R1")]);
+        state.prefer_registrations = true;
+        state.view.view = OverviewViewMode::List;
+        apply_registration_preference(&mut state);
+        assert_eq!(state.view.view, OverviewViewMode::List);
+        assert!(!state.prefer_registrations);
+    }
+
+    #[test]
+    fn without_the_preference_a_reg_changes_nothing() {
+        let mut state = state_with(vec![reg_row("R1")]);
+        apply_registration_preference(&mut state);
+        assert_eq!(state.view.view, OverviewViewMode::Grid);
     }
 
     #[test]

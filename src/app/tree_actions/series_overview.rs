@@ -70,6 +70,7 @@ impl DicomBrowserApp {
         // Whatever filter / sort / layout the user last set carries over to the
         // new scope: re-opening the overview must not silently throw their
         // chosen view away.
+        let first_run = viewer.series.is_none();
         let view = viewer
             .series
             .as_ref()
@@ -78,6 +79,9 @@ impl DicomBrowserApp {
         let patient_id = viewer.patient_id.clone();
         let mut state = SeriesOverviewState::new(generation);
         state.view = view;
+        // A freshly opened tab leads with the registration view when the
+        // patient has any REG — that is the more telling picture then.
+        state.prefer_registrations = first_run;
         viewer.series = Some(state);
         *series_queue = Some(Arc::clone(&queue));
         *series_cancel = Some(cancel.clone());
