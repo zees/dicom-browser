@@ -20,11 +20,20 @@ pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let label = if b.name.is_empty() {
+            let mut label = if b.name.is_empty() {
                 format!("Beam {}", b.number)
             } else {
                 format!("{} ({})", b.name, b.number)
             };
+            let delivery = b.treatment_delivery_type.trim();
+            if delivery.eq_ignore_ascii_case("TREATMENT") {
+                label.push_str(" - Tx");
+            } else if delivery.eq_ignore_ascii_case("SETUP") {
+                label.push_str(" - Setup");
+            } else if !delivery.is_empty() {
+                label.push_str(" - ");
+                label.push_str(delivery);
+            }
             (i, label)
         })
         .collect();
