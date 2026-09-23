@@ -621,10 +621,9 @@ pub(super) fn render_mlc_view(
     // show, and the figure reshapes on every control point in a way that reads
     // as the patient moving rather than the gantry. The room view shows the two
     // angles in the overlay above — gantry and table — as a picture. It is
-    // larger than the mannequin badge and needs a correspondingly larger pane.
+    // larger than the mannequin badge, and shrinks with a small pane.
     if viewer.orientation_marker.shows_figure()
-        && rect.width() >= linac_room::MIN_PANE_SIDE
-        && rect.height() >= linac_room::MIN_PANE_SIDE
+        && let Some(badge) = linac_room::badge_rect(rect)
     {
         let region = body_region::classify(&body_region::SiteEvidence::gather(
             viewer.rt_plan.as_ref(),
@@ -633,7 +632,7 @@ pub(super) fn render_mlc_view(
         ));
         linac_room::draw(
             &painter,
-            linac_room::badge_rect(rect),
+            badge,
             &beam,
             gantry_deg,
             support_deg,
