@@ -287,7 +287,7 @@ pub(super) fn show_cursor_coordinates(
     let decimals = if widest >= 1000.0 { 0 } else { 1 };
 
     ui.scope(|ui| {
-        ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+        ui.style_mut().visuals.override_text_color = Some(Color32::WHITE);
         ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
         ui.spacing_mut().interact_size.x = XYZ_INTERACT_W;
         ui.spacing_mut().item_spacing.x = XYZ_SPACING;

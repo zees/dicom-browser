@@ -47,7 +47,7 @@ pub(super) fn render_dose_wash(
 
             for stop in ov.dose_stops.iter_mut().rev() {
                 ui.scope(|ui| {
-                    ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+                    ui.style_mut().visuals.override_text_color = Some(Color32::WHITE);
                     if ui
                         .add(
                             egui::DragValue::new(&mut stop.dose_gy)
