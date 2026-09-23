@@ -23,6 +23,7 @@ const UID_VALUE: Tag = Tag(0x0040, 0xA124);
 const PNAME_VALUE: Tag = Tag(0x0040, 0xA123);
 const REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199);
 const REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 const CODE_MEANING: Tag = Tag(0x0008, 0x0104);
 const COMPLETION_FLAG: Tag = Tag(0x0040, 0xA491);
 const VERIFICATION_FLAG: Tag = Tag(0x0040, 0xA493);
@@ -475,19 +476,32 @@ fn parse_numeric(item: &InMemDicomObject) -> String {
         .unwrap_or_default()
 }
 
-/// Parse Referenced SOP Sequence → SOP Instance UID.
+/// Parse Referenced SOP Sequence → "SOP Instance UID (SOP Class UID – class name)".
 fn parse_sop_ref(item: &InMemDicomObject) -> String {
     item.element(REF_SOP_SEQ)
         .ok()
         .and_then(|elem| {
             if let DicomValue::Sequence(seq) = elem.value() {
                 let first = seq.items().first()?;
-                Some(get_str(first, REF_SOP_INSTANCE_UID))
+                Some(format_sop_ref(
+                    &get_str(first, REF_SOP_INSTANCE_UID),
+                    &get_str(first, REF_SOP_CLASS_UID),
+                ))
             } else {
                 None
             }
         })
         .unwrap_or_default()
+}
+
+fn format_sop_ref(instance_uid: &str, class_uid: &str) -> String {
+    if class_uid.is_empty() {
+        return instance_uid.to_owned();
+    }
+    match crate::config::resolve_uid_label(class_uid) {
+        Some(name) => format!("{instance_uid} ({class_uid} – {name})"),
+        None => format!("{instance_uid} ({class_uid})"),
+    }
 }
 
 fn parse_scoord(item: &InMemDicomObject) -> String {
@@ -520,4 +534,18 @@ fn get_content_children(item: &InMemDicomObject) -> Vec<SrNode> {
             }
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_sop_ref;
+
+    #[test]
+    fn sop_ref_includes_class_uid_and_name() {
+        assert_eq!(
+            format_sop_ref("1.2.3", "1.2.840.10008.5.1.4.1.1.2"),
+            "1.2.3 (1.2.840.10008.5.1.4.1.1.2 – CT Image Storage)"
+        );
+        assert_eq!(format_sop_ref("1.2.3", ""), "1.2.3");
+    }
 }

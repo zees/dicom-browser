@@ -3,6 +3,7 @@ use log::{debug, warn};
 use super::super::DicomBrowserApp;
 use super::super::tabs::TabAction;
 use super::super::types::{DiffSource, TabContent};
+use crate::ui::tree_view::TreeAction;
 
 impl DicomBrowserApp {
     /// Cycle the active viewer tab with Ctrl-Tab (forward) / Ctrl-Shift-Tab
@@ -133,6 +134,35 @@ impl DicomBrowserApp {
                         }
                         DiffSource::Local { path, .. } => {
                             self.open_local_structured_report_file(path);
+                        }
+                    }
+                }
+                TabAction::ViewInstanceAttributes(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::StructuredReport { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote { selection, .. } => {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_selection(&selection)
+                            {
+                                self.handle_tree_actions(
+                                    vec![TreeAction::ViewInstanceAttributes(pi, si, ri, ii)],
+                                    ui,
+                                );
+                            } else {
+                                self.status =
+                                    "Could not resolve the selected structured report instance."
+                                        .to_owned();
+                            }
+                        }
+                        DiffSource::Local { path, .. } => {
+                            self.open_local_instance_file(path);
                         }
                     }
                 }

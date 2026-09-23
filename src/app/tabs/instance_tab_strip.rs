@@ -16,6 +16,8 @@ use super::tab_content_view::show_active_tab_content;
 pub(in crate::app) enum TabAction {
     ViewRegistration(usize),
     ViewStructuredReport(usize),
+    /// Open the raw attribute tree of an SR Viewer tab's instance.
+    ViewInstanceAttributes(usize),
     SetDiffBase(usize),
     CompareWithDiffBase(usize),
     CompareWithOpenTab {
@@ -553,6 +555,13 @@ fn tab_menu_body(
                 }
                 ui.separator();
             }
+            if matches!(tab.content, TabContent::StructuredReport { .. }) {
+                if ui.button("View DICOM attributes").clicked() {
+                    actions.push(TabAction::ViewInstanceAttributes(i));
+                    ui.close();
+                }
+                ui.separator();
+            }
             if ui.button("Set as Diff File A").clicked() {
                 actions.push(TabAction::SetDiffBase(i));
                 ui.close();
@@ -584,18 +593,16 @@ fn tab_menu_body(
                 actions.push(TabAction::OpenTransMove(i));
                 ui.close();
             }
-            if matches!(tab.content, TabContent::Attribute { .. }) {
-                // A directly opened local file has no browser tree to point at.
-                if ui
-                    .add_enabled(!tab_is_local_file(tab), egui::Button::new("Find in Tree"))
-                    .on_disabled_hover_text(
-                        "Opened from a local file — it is not in a browser tree.",
-                    )
-                    .clicked()
-                {
-                    actions.push(TabAction::FindInTree(i));
-                    ui.close();
-                }
+            // A directly opened local file has no browser tree to point at.
+            if ui
+                .add_enabled(!tab_is_local_file(tab), egui::Button::new("Find in Tree"))
+                .on_disabled_hover_text(
+                    "Opened from a local file — it is not in a browser tree.",
+                )
+                .clicked()
+            {
+                actions.push(TabAction::FindInTree(i));
+                ui.close();
             }
             if ui
                 .button("Download…")
@@ -705,6 +712,9 @@ fn tab_is_local_file(tab: &ViewerTab) -> bool {
     matches!(
         &tab.content,
         TabContent::Attribute {
+            diff_source: DiffSource::Local { .. },
+            ..
+        } | TabContent::StructuredReport {
             diff_source: DiffSource::Local { .. },
             ..
         }
