@@ -1,6 +1,6 @@
 # Plan 48 — Holes in RTSTRUCT contours (XOR / even-odd)
 
-> **Status: proposed** (2026-09-24)
+> **Status: implemented** (2026-09-24)
 
 > *Two closed contours of one ROI on one plane, one inside the other, describe a
 > ring, not a disc; stacked over several planes they describe a pipe, not a
@@ -243,6 +243,22 @@ tests, and in `sdf_contour.rs` / `raw_contour.rs`:
   aligned because the new data lives in the existing parallel
   `contour_sampling` entry. No coordinate-frame changes: everything happens in
   the SDF grid frame, which is already in MPR-local mm or the stack frame.
+
+## 6a. Implementation notes
+
+- **Plane grouping tolerance.** `build_sdf` grouped contours into planes
+  within `0.25·dz` of the *CT* spacing. Under union that silently merged
+  neighbouring planes of a contour stack denser than the images (HDSS under
+  thick CT, or the DVH tests' 0.49 mm sphere under a 2 mm grid); under XOR the
+  merged neighbours cancel. The tolerance is now
+  `0.25·min(dz, median contour plane gap)` (`contour_plane_gap`).
+  Test: `dense_contour_planes_are_not_merged`.
+- **Duplicates** are dropped in `resolve_contour_sampling` (which now takes the
+  ROI name for the `warn!`), not in `build_sdf`. Reversed winding counts as a
+  duplicate as well as a cyclic shift.
+- The crossing-polygon `debug!` from §3.2 was skipped.
+- Open contours draw without their closing edge in the raw axial view
+  (§3.3 polish), and are left out of the raw perpendicular rib pairing.
 
 ## 7. Manual GUI checklist (user)
 

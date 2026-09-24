@@ -55,10 +55,11 @@ impl StructurePreview {
     pub fn new(structure: &Structure3D) -> Self {
         let (tx, rx) = mpsc::channel();
         let structure = structure.clone();
+        let roi_name = structure.name.clone();
         rayon::spawn(move || {
             let mesh = match &structure.geometry {
                 StructureGeometry::Contours(cg) => {
-                    let resolved = resolve_contour_sampling(cg);
+                    let resolved = resolve_contour_sampling(cg, &roi_name);
                     if resolved.is_empty() {
                         None
                     } else {

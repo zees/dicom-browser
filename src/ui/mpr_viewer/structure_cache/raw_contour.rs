@@ -239,17 +239,23 @@ fn raw_axial_segments(
     basis: &PlaneBasis,
 ) -> RawContourSegments {
     let mut out = RawContourSegments::default();
-    for contour in &cg.contours {
-        if contour.len() < 3 {
+    for (k, contour) in cg.contours.iter().enumerate() {
+        if contour.len() < 2 {
             continue;
         }
-        append_slab_clipped_polygon(contour, plane_mm, tolerance, basis, &mut out);
+        let closed = contour_is_closed(cg, k);
+        if closed && contour.len() < 3 {
+            continue;
+        }
+        append_slab_clipped_polygon(contour, closed, plane_mm, tolerance, basis, &mut out);
     }
     out
 }
 
-/// Clip one closed polygon against the display slab
+/// Clip one polygon against the display slab
 /// `|dot(p, basis.fixed) − plane_mm| ≤ tol` and append its projected edges.
+/// An open contour (`closed == false`) has no edge from its last point back to
+/// its first.
 ///
 /// The in-slab portion of each edge goes to `solid`; the out-of-slab remainder
 /// goes to `ghost` — tagged with the signed plane offset of both its endpoints,
@@ -259,12 +265,14 @@ fn raw_axial_segments(
 /// historical appearance.
 fn append_slab_clipped_polygon(
     contour: &[[f32; 3]],
+    closed: bool,
     plane_mm: f32,
     tol: f32,
     basis: &PlaneBasis,
     out: &mut RawContourSegments,
 ) {
     let n = contour.len();
+    let edges = if closed { n } else { n - 1 };
     // Signed offset of every recorded point from the displayed plane; edge i
     // spans offsets[i] → offsets[i+1].
     let offsets: Vec<f32> = contour
@@ -273,9 +281,9 @@ fn append_slab_clipped_polygon(
         .collect();
     // Per edge: the solid parametric sub-interval [t0, t1] ⊆ [0, 1], or None
     // when the edge lies entirely outside the slab.
-    let mut intervals: Vec<Option<(f32, f32)>> = Vec::with_capacity(n);
+    let mut intervals: Vec<Option<(f32, f32)>> = Vec::with_capacity(edges);
     let mut touches = false;
-    for i in 0..n {
+    for i in 0..edges {
         let interval = edge_slab_interval(offsets[i], offsets[(i + 1) % n], tol);
         touches |= interval.is_some();
         intervals.push(interval);
@@ -283,7 +291,7 @@ fn append_slab_clipped_polygon(
     if !touches {
         return;
     }
-    for i in 0..n {
+    for i in 0..edges {
         let pa = project_uv(contour[i], basis);
         let pb = project_uv(contour[(i + 1) % n], basis);
         let (wa, wb) = (offsets[i], offsets[(i + 1) % n]);
@@ -349,9 +357,16 @@ fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
 /// so tilted contours yield slanted ribs.
 type Rib = ([f32; 2], [f32; 2]);
 
-/// For coronal or sagittal slices: intersect each contour with the cutting
-/// plane (`basis.fixed = plane_mm`) and draw a `solid` rib between each
+/// For coronal or sagittal slices: intersect each contour plane with the
+/// cutting plane (`basis.fixed = plane_mm`) and draw a `solid` rib between each
 /// entry/exit pair.
+///
+/// Crossings are paired per **plane**, not per contour: the crossings of every
+/// closed contour recorded on one plane are merged, sorted along `u` and paired
+/// consecutively. That is the even-odd (XOR) rule the mesh applies, so a
+/// contour nested in another cuts a gap into its rib — a ring gives two ribs,
+/// not one full span. Disjoint islands give the same ribs as pairing each
+/// contour on its own. Open and point contours bound no area and are skipped.
 ///
 /// Adjacent contour planes are additionally bridged by `dashed` "ladder" walls,
 /// but only when the ribs actually **slant** in this view — i.e. the contours
@@ -366,49 +381,42 @@ fn raw_perpendicular_segments(
     plane_mm: f32,
     basis: &PlaneBasis,
 ) -> RawContourSegments {
-    // 1. Per contour: crossings → ribs, tagged with the contour's mean height.
-    let mut entries: Vec<(f32, Vec<Rib>)> = Vec::new();
-    for contour in &cg.contours {
-        if contour.len() < 3 {
-            continue;
-        }
-        let crossings = contour_crossings_at(contour, basis.fixed, plane_mm);
-        if crossings.len() < 2 {
-            continue;
-        }
-        let height = contour_mean_proj(contour, basis.v);
-        let mut uv: Vec<[f32; 2]> = crossings
-            .into_iter()
-            .map(|p| [dot3(p, basis.u), dot3(p, basis.v)])
-            .collect();
-        uv.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
-        // Parity is even (see `contour_crossings_at`), so entry/exit pairs are
-        // consecutive; a stray final crossing (degenerate input) is dropped.
-        let ribs: Vec<Rib> = uv.chunks_exact(2).map(|c| (c[0], c[1])).collect();
-        if !ribs.is_empty() {
-            entries.push((height, ribs));
-        }
-    }
+    // 1. Closed contours tagged with their mean height, sorted by it.
+    let mut entries: Vec<(f32, &[[f32; 3]])> = cg
+        .contours
+        .iter()
+        .enumerate()
+        .filter(|(k, c)| c.len() >= 3 && contour_is_closed(cg, *k))
+        .map(|(_, c)| (contour_mean_proj(c, basis.v), c.as_slice()))
+        .collect();
     if entries.is_empty() {
         return RawContourSegments::default();
     }
     entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // 2. Cluster contours into plane groups by height. Islands on one recorded
-    //    slice share a group and are never laddered to one another.
-    let gap = median_plane_gap(&entries);
-    let tol = (gap * 0.25).max(0.1);
-    let mut groups: Vec<Vec<Rib>> = Vec::new();
+    // 2. Cluster contours into plane groups by height, then pair the merged
+    //    crossings of each group. Islands and holes on one recorded slice share
+    //    a group and are never laddered to one another.
+    let heights: Vec<f32> = entries.iter().map(|e| e.0).collect();
+    let tol = (median_plane_gap(&heights) * 0.25).max(0.1);
+    let mut plane_groups: Vec<Vec<&[[f32; 3]]>> = Vec::new();
     let mut group_height: Vec<f32> = Vec::new();
-    for (h, ribs) in entries {
+    for (h, contour) in entries {
         match group_height.last() {
-            Some(&last) if (h - last).abs() <= tol => groups.last_mut().unwrap().extend(ribs),
+            Some(&last) if (h - last).abs() <= tol => {
+                plane_groups.last_mut().unwrap().push(contour)
+            }
             _ => {
-                groups.push(ribs);
+                plane_groups.push(vec![contour]);
                 group_height.push(h);
             }
         }
     }
+    let groups: Vec<Vec<Rib>> = plane_groups
+        .iter()
+        .map(|contours| plane_ribs(contours, plane_mm, basis))
+        .filter(|ribs| !ribs.is_empty())
+        .collect();
 
     // 3. Ribs (always drawn — recorded geometry).
     let mut solid: Vec<Rib> = Vec::new();
@@ -461,13 +469,35 @@ fn raw_perpendicular_segments(
     }
 }
 
-/// Median gap between distinct plane heights in `entries` (sorted by height);
+/// Ribs of one recorded plane: the crossings of all its contours, merged,
+/// sorted by `u` and paired consecutively (even-odd across the plane). Each
+/// contour's crossing count is even (see `contour_crossings_at`), so the merged
+/// list is too; a stray final crossing (degenerate input) is dropped.
+fn plane_ribs(contours: &[&[[f32; 3]]], plane_mm: f32, basis: &PlaneBasis) -> Vec<Rib> {
+    let mut uv: Vec<[f32; 2]> = contours
+        .iter()
+        .flat_map(|c| contour_crossings_at(c, basis.fixed, plane_mm))
+        .map(|p| [dot3(p, basis.u), dot3(p, basis.v)])
+        .collect();
+    uv.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+    uv.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+}
+
+/// Whether contour `k` bounds an area (Contour Geometric Type); a missing
+/// entry counts as closed.
+fn contour_is_closed(cg: &ContourGeometry, k: usize) -> bool {
+    cg.contour_sampling
+        .get(k)
+        .is_none_or(|meta| meta.geometric_type.is_closed())
+}
+
+/// Median gap between distinct plane heights in `heights` (sorted);
 /// near-zero gaps (islands on one slice) are ignored. Falls back to 1 mm when
 /// there is only a single plane.
-fn median_plane_gap(entries: &[(f32, Vec<Rib>)]) -> f32 {
-    let mut gaps: Vec<f32> = entries
+fn median_plane_gap(heights: &[f32]) -> f32 {
+    let mut gaps: Vec<f32> = heights
         .windows(2)
-        .map(|w| w[1].0 - w[0].0)
+        .map(|w| w[1] - w[0])
         .filter(|g| *g > 1e-3)
         .collect();
     if gaps.is_empty() {
@@ -909,6 +939,50 @@ mod tests {
             "no segment may connect the two islands: {:?}",
             segs.solid
         );
+    }
+
+    /// A ring (a contour nested in another on one plane) is cut by a coronal
+    /// plane through its centre into two ribs, `[-R, -r]` and `[r, R]` — not
+    /// the full span `[-R, R]` drawn over the inner `[-r, r]`.
+    #[test]
+    fn coronal_cut_through_ring_gives_two_ribs_per_plane() {
+        let (big_r, small_r) = (20.0, 10.0);
+        let mut contours = Vec::new();
+        for z in [0.0, 2.0, 4.0] {
+            contours.push(rect_contour(-big_r, big_r, -big_r, big_r, z));
+            contours.push(rect_contour(-small_r, small_r, -small_r, small_r, z));
+        }
+        let cg = contour_geometry(contours);
+        let basis = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &basis);
+        assert_eq!(segs.solid.len(), 6, "two ribs per plane: {:?}", segs.solid);
+        for (a, b) in &segs.solid {
+            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+            let left = (lo + big_r).abs() < 1e-3 && (hi + small_r).abs() < 1e-3;
+            let right = (lo - small_r).abs() < 1e-3 && (hi - big_r).abs() < 1e-3;
+            assert!(left || right, "rib [{lo}, {hi}] must be a wall of the ring");
+        }
+        assert!(segs.dashed.is_empty(), "flat stack has no ladders");
+    }
+
+    /// An open contour bounds no area: it neither carves a gap into a rib nor
+    /// draws a closing edge in the axial view.
+    #[test]
+    fn open_contour_is_not_filled_or_closed() {
+        use crate::model::ContourGeometricType;
+        let mut cg = contour_geometry(vec![
+            rect_contour(-20.0, 20.0, -20.0, 20.0, 0.0),
+            rect_contour(-10.0, 10.0, -10.0, 10.0, 0.0),
+        ]);
+        cg.contour_sampling[1].geometric_type = ContourGeometricType::OpenPlanar;
+
+        let cor = PlaneBasis::for_plane(Plane::Coronal, None);
+        let segs = raw_contour_segments(&cg, Plane::Coronal, 0.0, 1.0, &cor);
+        assert_eq!(segs.solid.len(), 1, "one full rib: {:?}", segs.solid);
+
+        let ax = PlaneBasis::for_plane(Plane::Axial, None);
+        let segs = raw_contour_segments(&cg, Plane::Axial, 0.0, 1.0, &ax);
+        assert_eq!(segs.solid.len(), 4 + 3, "open square has 3 edges");
     }
 
     /// An axial (flat) stack draws only ribs — no ladders, even where adjacent

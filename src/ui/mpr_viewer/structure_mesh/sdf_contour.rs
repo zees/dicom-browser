@@ -141,6 +141,12 @@ pub(super) fn build_sdf_with_budget(
     // Each (z_mm, list-of-polygons) tuple is one contour plane. In grid coords
     // the third component is the projection onto the stack normal (world z for
     // the axial fast path, `dot(p, w)` for a tilted stack).
+    //
+    // The polygons of one plane are XOR-combined (see `build_2d_sdf_slice`), so
+    // the tolerance must never merge two *recorded* planes: on a contour stack
+    // denser than the image slices, nested rings from neighbouring planes would
+    // cancel each other. It is therefore capped by the contour plane gap too.
+    let plane_tol = 0.25 * dz.min(contour_plane_gap(&views).unwrap_or(dz));
     let mut planes: Vec<(f32, Vec<&[[f32; 3]]>)> = Vec::new();
     for poly in &views {
         if poly.len() < 3 {
@@ -149,7 +155,7 @@ pub(super) fn build_sdf_with_budget(
         let z_mm = poly[0][2];
         let mut inserted = false;
         for (existing_z, polys) in planes.iter_mut() {
-            if (*existing_z - z_mm).abs() <= 0.25 * dz {
+            if (*existing_z - z_mm).abs() <= plane_tol {
                 polys.push(*poly);
                 inserted = true;
                 break;
@@ -193,6 +199,29 @@ pub(super) fn build_sdf_with_budget(
         data,
         frame,
     })
+}
+
+/// Median gap (mm) between the distinct heights of the contours along the grid
+/// z axis (the stack normal), taken at each polygon's first point. Gaps below
+/// 0.05 mm are float noise within one plane and are ignored. `None` when all
+/// contours lie on a single plane.
+fn contour_plane_gap(views: &[&[[f32; 3]]]) -> Option<f32> {
+    let mut heights: Vec<f32> = views
+        .iter()
+        .filter(|poly| poly.len() >= 3)
+        .map(|poly| poly[0][2])
+        .collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut gaps: Vec<f32> = heights
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|g| *g > 0.05)
+        .collect();
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(gaps[gaps.len() / 2])
 }
 
 /// Derive the contour stack's orthonormal frame `(u, v, w)`, with `w` the stack
@@ -277,6 +306,14 @@ fn newell_normal(points: &[[f32; 3]]) -> Option<[f32; 3]> {
 
 /// Compute a 2D signed-distance slice for a single axial contour plane.
 /// Result is stored row-major in `(nx, ny)`.
+///
+/// The plane's polygons are combined by **even-odd parity** (XOR), not union:
+/// a polygon nested in another is a hole, one nested in that an island again.
+/// This is how RTSTRUCT encodes excluded interiors — flagged
+/// `CLOSEDPLANAR_XOR` or, as most producers do, as plain nested
+/// `CLOSED_PLANAR` contours — and it is a no-op for keyholes (one polygon) and
+/// disjoint islands. The XOR region's boundary is a subset of all polygon
+/// edges, so the nearest edge of any polygon gives the distance magnitude.
 fn build_2d_sdf_slice(
     polys: &[&[[f32; 3]]],
     origin: [f32; 3],
@@ -286,6 +323,7 @@ fn build_2d_sdf_slice(
 ) -> Vec<f32> {
     let polys_xy: Vec<Vec<[f32; 2]>> = polys
         .iter()
+        .filter(|poly| poly.len() >= 3)
         .map(|poly| poly.iter().map(|p| [p[0], p[1]]).collect())
         .collect();
 
@@ -294,14 +332,14 @@ fn build_2d_sdf_slice(
         let y_mm = origin[1] + j as f32 * spacing[1];
         for (i, cell) in row.iter_mut().enumerate() {
             let x_mm = origin[0] + i as f32 * spacing[0];
-            let mut best = f32::INFINITY;
+            let mut inside = false;
+            let mut best_d2 = f32::INFINITY;
             for poly in &polys_xy {
-                let d = signed_distance_to_polygon(x_mm, y_mm, poly);
-                if d < best {
-                    best = d;
-                }
+                inside ^= crossing_parity(x_mm, y_mm, poly);
+                best_d2 = best_d2.min(min_dist2_to_polygon(x_mm, y_mm, poly));
             }
-            *cell = best;
+            let d = best_d2.sqrt();
+            *cell = if inside { -d } else { d };
         }
     });
     slice
@@ -310,34 +348,55 @@ fn build_2d_sdf_slice(
 /// Signed distance from a point to a closed polygon in 2D.
 /// Negative inside, positive outside; magnitude is the Euclidean distance to
 /// the polygon boundary.
+#[cfg(test)]
 fn signed_distance_to_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> f32 {
     if poly.len() < 3 {
         return f32::INFINITY;
     }
-    let mut min_d2 = f32::INFINITY;
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let [ax, ay] = poly[i];
-        let [bx, by] = poly[j];
+    let d = min_dist2_to_polygon(px, py, poly).sqrt();
+    if crossing_parity(px, py, poly) { -d } else { d }
+}
 
-        // Even-odd ray test for inside. The denominator must keep its sign:
-        // `(py - ay) / (by - ay)` is the edge parameter of the crossing and lies
-        // in [0, 1) exactly because `py` sits between `ay` and `by`. Taking
-        // `.abs()` mirrors the crossing about `ax` on every *descending* edge,
-        // which flips the parity in a band up to the edge's full horizontal
-        // extent wide — the source of artificial notches and slice-wise spurs
-        // on contours with long, near-horizontal edges. The surrounding
-        // condition already excludes horizontal edges (`ay == by`), so the
-        // difference is never zero and needs no epsilon guard.
+/// Even-odd ray test: whether `(px, py)` lies inside the closed polygon.
+fn crossing_parity(px: f32, py: f32, poly: &[[f32; 2]]) -> bool {
+    let Some(&last) = poly.last() else {
+        return false;
+    };
+    let mut inside = false;
+    let mut b = last;
+    for &a in poly {
+        let [ax, ay] = a;
+        let [bx, by] = b;
+        // The denominator must keep its sign: `(py - ay) / (by - ay)` is the
+        // edge parameter of the crossing and lies in [0, 1) exactly because
+        // `py` sits between `ay` and `by`. Taking `.abs()` mirrors the crossing
+        // about `ax` on every *descending* edge, which flips the parity in a
+        // band up to the edge's full horizontal extent wide — the source of
+        // artificial notches and slice-wise spurs on contours with long,
+        // near-horizontal edges. The surrounding condition already excludes
+        // horizontal edges (`ay == by`), so the difference is never zero and
+        // needs no epsilon guard.
         if (ay > py) != (by > py) {
             let x_int = (bx - ax) * (py - ay) / (by - ay) + ax;
             if px < x_int {
                 inside = !inside;
             }
         }
+        b = a;
+    }
+    inside
+}
 
-        // Squared distance to segment (a, b).
+/// Squared Euclidean distance from `(px, py)` to the closed polygon's boundary.
+fn min_dist2_to_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> f32 {
+    let Some(&last) = poly.last() else {
+        return f32::INFINITY;
+    };
+    let mut min_d2 = f32::INFINITY;
+    let mut b = last;
+    for &a in poly {
+        let [ax, ay] = a;
+        let [bx, by] = b;
         let dx = bx - ax;
         let dy = by - ay;
         let l2 = dx * dx + dy * dy;
@@ -350,15 +409,10 @@ fn signed_distance_to_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> f32 {
         let qy = ay + t * dy;
         let dxp = px - qx;
         let dyp = py - qy;
-        let d2 = dxp * dxp + dyp * dyp;
-        if d2 < min_d2 {
-            min_d2 = d2;
-        }
-
-        j = i;
+        min_d2 = min_d2.min(dxp * dxp + dyp * dyp);
+        b = a;
     }
-    let d = min_d2.sqrt();
-    if inside { -d } else { d }
+    min_d2
 }
 
 fn fill_slice_from_stack(
@@ -451,7 +505,41 @@ pub(super) fn box_blur_3d(input: &[f32], dims: [usize; 3]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::signed_distance_to_polygon;
+    use super::{build_2d_sdf_slice, signed_distance_to_polygon};
+
+    /// Two nested circles on one plane form a ring (even-odd), not a disc:
+    /// outside at the centre, inside in the wall, outside beyond it.
+    #[test]
+    fn donut_slice_is_a_ring() {
+        let circle = |r: f32| -> Vec<[f32; 3]> {
+            (0..96)
+                .map(|k| {
+                    let a = k as f32 * (std::f32::consts::TAU / 96.0);
+                    [r * a.cos(), r * a.sin(), 0.0]
+                })
+                .collect()
+        };
+        let (outer, inner) = (circle(20.0), circle(10.0));
+        // 1 mm grid over [-30, 30]² → cell (i, j) sits at (i − 30, j − 30).
+        let (nx, ny) = (61, 61);
+        let slice = build_2d_sdf_slice(
+            &[outer.as_slice(), inner.as_slice()],
+            [-30.0, -30.0, 0.0],
+            [1.0, 1.0, 1.0],
+            nx,
+            ny,
+        );
+        let at = |x: usize, y: usize| slice[(y + 30) * nx + x + 30];
+        let centre = at(0, 0);
+        assert!(
+            (centre - 10.0).abs() < 0.1,
+            "centre is 10 mm outside: {centre}"
+        );
+        let wall = at(15, 0);
+        assert!((wall + 5.0).abs() < 0.1, "r=15 is 5 mm inside: {wall}");
+        let beyond = at(25, 0);
+        assert!((beyond - 5.0).abs() < 0.1, "r=25 is 5 mm outside: {beyond}");
+    }
 
     /// A right triangle whose hypotenuse is the only slanted edge. Wound
     /// clockwise, that hypotenuse is *descending* for a ray at y = 5, which is

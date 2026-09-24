@@ -27,11 +27,50 @@ pub struct SamplingGeometry {
     pub slice_spacing: Option<f32>,
 }
 
+/// Contour Geometric Type (3006,0042) of one RTSTRUCT contour.
+///
+/// Closed contours of an ROI on one plane are always combined by exclusive
+/// disjunction (even-odd), whether flagged `CLOSEDPLANAR_XOR` or plain
+/// `CLOSED_PLANAR`: most producers encode holes as nested polygons without
+/// flagging it (see `src/doc/plan-48-contour-xor-holes.md`). The two closed
+/// variants are therefore treated identically; only the open / point types
+/// are kept out of the solid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContourGeometricType {
+    #[default]
+    ClosedPlanar,
+    ClosedPlanarXor,
+    OpenPlanar,
+    OpenNonplanar,
+    Point,
+}
+
+impl ContourGeometricType {
+    /// Parse the DICOM code string; `None` for an unknown value.
+    pub fn from_dicom(value: &str) -> Option<Self> {
+        match value.trim() {
+            "CLOSED_PLANAR" => Some(Self::ClosedPlanar),
+            "CLOSEDPLANAR_XOR" => Some(Self::ClosedPlanarXor),
+            "OPEN_PLANAR" => Some(Self::OpenPlanar),
+            "OPEN_NONPLANAR" => Some(Self::OpenNonplanar),
+            "POINT" => Some(Self::Point),
+            _ => None,
+        }
+    }
+
+    /// Whether the contour bounds an area (and so takes part in the solid).
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::ClosedPlanar | Self::ClosedPlanarXor)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ContourSamplingMetadata {
     pub referenced_sop_instance_uid: Option<String>,
     pub sampling_geometry: Option<SamplingGeometry>,
     pub plane_offset_mm: Option<f32>,
+    /// Contour Geometric Type (3006,0042); `ClosedPlanar` when absent.
+    pub geometric_type: ContourGeometricType,
 }
 
 /// Contour-based geometry from a DICOM RT Structure Set.
@@ -46,7 +85,8 @@ pub struct ContourGeometry {
     /// referenced images or from embedded Source Pixel Planes metadata.
     pub sampling_geometry: Option<SamplingGeometry>,
     /// One entry per DICOM ContourSequence item (typically one per slice).
-    /// Each entry is a closed 3-D polyline: `[[x_mm, y_mm, z_mm], ...]`.
+    /// Each entry is a 3-D polyline `[[x_mm, y_mm, z_mm], ...]`, closed unless
+    /// its `contour_sampling[k].geometric_type` says otherwise.
     pub contours: Vec<Vec<[f32; 3]>>,
     /// Per-contour sampling provenance and optional sampling-geometry override.
     pub contour_sampling: Vec<ContourSamplingMetadata>,
@@ -321,4 +361,23 @@ fn plane_intersection<'a>(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContourGeometricType as T;
+
+    #[test]
+    fn contour_geometric_type_parses_and_defaults_to_closed() {
+        assert_eq!(T::from_dicom("CLOSED_PLANAR"), Some(T::ClosedPlanar));
+        assert_eq!(T::from_dicom("CLOSEDPLANAR_XOR "), Some(T::ClosedPlanarXor));
+        assert_eq!(T::from_dicom("OPEN_PLANAR"), Some(T::OpenPlanar));
+        assert_eq!(T::from_dicom("OPEN_NONPLANAR"), Some(T::OpenNonplanar));
+        assert_eq!(T::from_dicom("POINT"), Some(T::Point));
+        assert_eq!(T::from_dicom("BOGUS"), None);
+        assert_eq!(T::default(), T::ClosedPlanar);
+        assert!(T::ClosedPlanar.is_closed() && T::ClosedPlanarXor.is_closed());
+        assert!(!T::OpenPlanar.is_closed() && !T::OpenNonplanar.is_closed());
+        assert!(!T::Point.is_closed());
+    }
 }

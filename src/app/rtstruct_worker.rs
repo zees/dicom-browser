@@ -1,4 +1,4 @@
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -8,8 +8,8 @@ use egui::Color32;
 
 use crate::backend::{DicomBackend, RetrieveRef, modality_from_sop_class_uid};
 use crate::model::{
-    ContourGeometry, ContourSamplingMetadata, RtImageRef, RtStructInfo, SamplingGeometry,
-    SamplingGeometrySource, Structure3D, StructureGeometry, StructureSource,
+    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RtImageRef, RtStructInfo,
+    SamplingGeometry, SamplingGeometrySource, Structure3D, StructureGeometry, StructureSource,
 };
 
 use super::series_worker::decode_instance;
@@ -45,6 +45,7 @@ const TAG_ROI_DISPLAY_COLOR: Tag = Tag(0x3006, 0x002A);
 const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
 const TAG_RT_ROI_OBSERVATIONS_SEQ: Tag = Tag(0x3006, 0x0080);
 const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
+const TAG_CONTOUR_GEOMETRIC_TYPE: Tag = Tag(0x3006, 0x0042);
 const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
 const TAG_REF_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
 const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
@@ -256,6 +257,7 @@ fn describe_slice_gaps(
 struct ParsedContour {
     ref_sop_instance_uid: String,
     sampling_geometry: Option<SamplingGeometry>,
+    geometric_type: ContourGeometricType,
     points_patient_mm: Vec<[f32; 3]>,
 }
 
@@ -861,6 +863,7 @@ pub(crate) fn structures_from_rtstruct_standalone(obj: &DefaultDicomObject) -> V
                     .then(|| c.ref_sop_instance_uid.clone()),
                 sampling_geometry: c.sampling_geometry.clone(),
                 plane_offset_mm: None,
+                geometric_type: c.geometric_type,
             });
             contours.push(c.points_patient_mm);
         }
@@ -1188,11 +1191,29 @@ fn parse_structures(
                 continue;
             }
 
+            let geometric_type = parse_contour_geometric_type(contour_item, &roi_label);
             contours.push(ParsedContour {
                 ref_sop_instance_uid,
                 sampling_geometry: contour_sampling_geometry,
+                geometric_type,
                 points_patient_mm,
             });
+        }
+
+        // PS3.3 C.8.8.6: if any contour of an ROI is CLOSEDPLANAR_XOR, all must
+        // be. Closed contours are XOR-combined either way, so a mix changes
+        // nothing downstream — it is only reported.
+        let has_xor = contours
+            .iter()
+            .any(|c| c.geometric_type == ContourGeometricType::ClosedPlanarXor);
+        if has_xor
+            && contours
+                .iter()
+                .any(|c| c.geometric_type != ContourGeometricType::ClosedPlanarXor)
+        {
+            warn!(
+                "RTSTRUCT: {roi_label} mixes CLOSEDPLANAR_XOR with other Contour Geometric                  Types; closed contours are XOR-combined regardless"
+            );
         }
 
         if !contours.is_empty() {
@@ -1225,6 +1246,24 @@ fn parse_contour_ref_sop(contour_item: &InMemDicomObject) -> String {
         return String::new();
     };
     prim_str(first_item, TAG_REF_SOP_INSTANCE_UID)
+}
+
+/// Contour Geometric Type (3006,0042), leniently: missing or unknown values
+/// count as `CLOSED_PLANAR`.
+fn parse_contour_geometric_type(
+    contour_item: &InMemDicomObject,
+    roi_label: &str,
+) -> ContourGeometricType {
+    let value = prim_str(contour_item, TAG_CONTOUR_GEOMETRIC_TYPE);
+    if value.is_empty() {
+        return ContourGeometricType::ClosedPlanar;
+    }
+    ContourGeometricType::from_dicom(&value).unwrap_or_else(|| {
+        debug!(
+            "RTSTRUCT: {roi_label}: unknown Contour Geometric Type '{value}', treated as CLOSED_PLANAR"
+        );
+        ContourGeometricType::ClosedPlanar
+    })
 }
 
 fn parse_contour_points(contour_item: &InMemDicomObject) -> Vec<[f32; 3]> {
@@ -1404,6 +1443,7 @@ pub(super) fn materialize_structures(
                     },
                     sampling_geometry: contour_geometry,
                     plane_offset_mm,
+                    geometric_type: contour.geometric_type,
                 });
             }
         }
@@ -1854,5 +1894,72 @@ mod tests {
         assert!(msg.contains("failure 2"));
         assert!(!msg.contains("failure 3"));
         assert!(msg.contains("… and 2 more, see the log."));
+    }
+
+    // ── Contour Geometric Type (3006,0042) ──────────────────────────────────
+
+    /// The type is carried per contour into `ContourSamplingMetadata`; a
+    /// missing tag and an unknown value both count as CLOSED_PLANAR.
+    #[test]
+    fn contour_geometric_type_is_parsed_per_contour() {
+        let contour = |geometric_type: Option<&str>| {
+            let image = InMemDicomObject::from_element_iter([
+                elem(TAG_REF_SOP_CLASS_UID, VR::UI, CT_CLASS),
+                elem(TAG_REF_SOP_INSTANCE_UID, VR::UI, "1.2.3.ct.1"),
+            ]);
+            let mut item = InMemDicomObject::from_element_iter([
+                sq(TAG_CONTOUR_IMAGE_SEQ, vec![image]),
+                DataElement::new(
+                    TAG_CONTOUR_DATA,
+                    VR::DS,
+                    PrimitiveValue::Strs(
+                        ["0", "0", "0", "10", "0", "0", "10", "10", "0"]
+                            .iter()
+                            .map(|v| v.to_string())
+                            .collect(),
+                    ),
+                ),
+            ]);
+            if let Some(t) = geometric_type {
+                item.put(elem(TAG_CONTOUR_GEOMETRIC_TYPE, VR::CS, t));
+            }
+            item
+        };
+        let roi = InMemDicomObject::from_element_iter([
+            elem(TAG_REF_ROI_NUMBER, VR::IS, "1"),
+            sq(
+                TAG_CONTOUR_SEQ,
+                vec![
+                    contour(Some("CLOSEDPLANAR_XOR")),
+                    contour(Some("OPEN_PLANAR")),
+                    contour(None),
+                    contour(Some("NONSENSE")),
+                ],
+            ),
+        ]);
+        let obj = InMemDicomObject::from_element_iter([
+            elem(TAG_SOP_INSTANCE_UID, VR::UI, SS_SOP),
+            sq(TAG_ROI_CONTOUR_SEQ, vec![roi]),
+        ]);
+        let structures =
+            structures_from_rtstruct_standalone(&with_meta(obj, RTSTRUCT_CLASS, SS_SOP));
+        assert_eq!(structures.len(), 1);
+        let StructureGeometry::Contours(cg) = &structures[0].geometry else {
+            panic!("RTSTRUCT gives contour geometry");
+        };
+        let types: Vec<ContourGeometricType> = cg
+            .contour_sampling
+            .iter()
+            .map(|m| m.geometric_type)
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                ContourGeometricType::ClosedPlanarXor,
+                ContourGeometricType::OpenPlanar,
+                ContourGeometricType::ClosedPlanar,
+                ContourGeometricType::ClosedPlanar,
+            ]
+        );
     }
 }
