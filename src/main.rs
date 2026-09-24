@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive_tree_cache;
 mod backend;
 pub mod config;
 pub mod dicom_attribute_lookup;

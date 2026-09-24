@@ -4,8 +4,8 @@ use std::sync::mpsc;
 use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
 use crate::config::{
-    Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig, RetrieveMethod,
-    RetrieveMode, StoreLayout, WatchMode,
+    ArchiveCacheMode, Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig,
+    RetrieveMethod, RetrieveMode, StoreLayout, WatchMode,
 };
 use crate::sqlite_cache::archive_key;
 
@@ -91,6 +91,39 @@ impl ConnectionKind {
     }
 }
 
+/// Hover text for one [`ArchiveCacheMode`], in the user's terms rather than
+/// the plan's (plan-46 §6.1).
+///
+/// `ProbeStateOnly` gets its honesty note: with no snapshot there is no tree to
+/// apply a delta to, so it cannot make *connecting* faster. What it buys is
+/// that change markers resume from where the last session left off, and it does
+/// so with nothing on disk but an integer.
+fn archive_cache_hint(mode: ArchiveCacheMode) -> &'static str {
+    match mode {
+        ArchiveCacheMode::RememberAndUpdate => {
+            "Keep this archive's patient and study list on this computer, so reopening it \
+             shows the last known view at once while it is brought up to date in the \
+             background.\n\n\
+             The list is stored locally — turn this off for archives whose data may not be \
+             kept on this workstation. Series, instances and images are never stored by \
+             this setting."
+        }
+        ArchiveCacheMode::ProbeStateOnly => {
+            "Store no patient data at all, but remember where this archive's change feed \
+             left off.\n\n\
+             Connecting is a full query, exactly as with \"Always query in full\" — with no \
+             stored list there is nothing to show first. What this adds is that a change \
+             made while the app was closed still marks the patient. For a site that \
+             forbids patient data at rest."
+        }
+        ArchiveCacheMode::Off => {
+            "Remember nothing about this archive between sessions. Every connect queries \
+             it in full.\n\n\
+             Switching to this deletes anything already stored for it."
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Edit buffer
 // ---------------------------------------------------------------------------
@@ -104,6 +137,9 @@ struct EntryEditBuffer {
     // DICOMweb — seconds between change-feed polls; "0" disables. Kept as text
     // so a half-typed value does not collapse to a default mid-edit.
     change_poll_secs: String,
+    // Remote kinds — what this connection may remember about its archive
+    // between sessions (plan-46 §6.1).
+    archive_cache: ArchiveCacheMode,
     // FileSystem — folder layout used when storing into this connection.
     store_layout: StoreLayout,
     // FileSystem — watch the folder for outside changes while a tab has it open.
@@ -148,6 +184,7 @@ impl Default for EntryEditBuffer {
             watch: WatchMode::default(),
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
             change_poll_secs: DicomWebConfig::DEFAULT_CHANGE_POLL_SECS.to_string(),
+            archive_cache: ArchiveCacheMode::default(),
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
@@ -208,6 +245,7 @@ impl EntryEditBuffer {
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         buf.query_on_connect = c.query_on_connect();
+        buf.archive_cache = c.archive_cache();
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
         }
@@ -277,6 +315,7 @@ impl EntryEditBuffer {
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
                 change_poll_secs: self.change_poll_secs(),
+                archive_cache: self.archive_cache,
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
                 name,
@@ -289,6 +328,7 @@ impl EntryEditBuffer {
                     let u = self.webhook_callback_url.trim().to_owned();
                     if u.is_empty() { None } else { Some(u) }
                 },
+                archive_cache: self.archive_cache,
             }),
             ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig {
                 name,
@@ -302,6 +342,7 @@ impl EntryEditBuffer {
                 address,
                 jwt_token,
                 query_on_connect: self.query_on_connect,
+                archive_cache: self.archive_cache,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
                 move_aet: {
@@ -395,6 +436,13 @@ pub struct ConnectionSettingsDialog {
     /// or edited to point somewhere else. The app drains this to evict their
     /// cached data; the dialog itself knows nothing about caches.
     pub dropped: Vec<Connection>,
+    /// Connections whose [`ArchiveCacheMode`] was just changed, as saved.
+    ///
+    /// Switching a cache off must **discard what it holds**, not merely stop
+    /// adding to it — anything else leaves patient data on disk for a user who
+    /// explicitly said no (plan-46 §6.1). The app drains this and applies the
+    /// new mode to that archive; the dialog still knows nothing about caches.
+    pub cache_mode_changed: Vec<Connection>,
 }
 
 impl Default for ConnectionSettingsDialog {
@@ -417,6 +465,7 @@ impl Default for ConnectionSettingsDialog {
             capabilities_rx,
             capabilities_dialog_idx: None,
             dropped: Vec::new(),
+            cache_mode_changed: Vec::new(),
         }
     }
 }
@@ -713,6 +762,29 @@ impl ConnectionSettingsDialog {
                     );
                     ui.end_row();
 
+                    // Directly after "Query on connect", and only for the
+                    // remote kinds: a filesystem connection's own index already
+                    // is the snapshot (plan-46 §3).
+                    if self.buffer.kind != ConnectionKind::FileSystem {
+                        ui.label("Remember this\narchive:");
+                        egui::ComboBox::from_id_salt("archive_cache_mode")
+                            .selected_text(self.buffer.archive_cache.label())
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for mode in ArchiveCacheMode::ALL {
+                                    ui.selectable_value(
+                                        &mut self.buffer.archive_cache,
+                                        mode,
+                                        mode.label(),
+                                    )
+                                    .on_hover_text(archive_cache_hint(mode));
+                                }
+                            })
+                            .response
+                            .on_hover_text(archive_cache_hint(self.buffer.archive_cache));
+                        ui.end_row();
+                    }
+
                     if self.buffer.kind == ConnectionKind::DicomWeb {
                         ui.label("Change polling:");
                         ui.horizontal(|ui| {
@@ -893,20 +965,30 @@ impl ConnectionSettingsDialog {
                             }
                         }
 
+                        // One setting for both methods; only the operation
+                        // named in the labels differs.
+                        let (series_label, parallel_label) = match self.buffer.retrieve_method {
+                            RetrieveMethod::CGet => {
+                                ("Series C-GET (default)", "Parallel instance C-GET")
+                            }
+                            RetrieveMethod::CMove => {
+                                ("Series C-MOVE (default)", "Parallel instance C-MOVE")
+                            }
+                        };
                         ui.label("Retrieve mode:");
                         ComboBox::from_id_salt("retrieve_mode_combo")
                             .selected_text(match self.buffer.retrieve_mode {
-                                RetrieveMode::SeriesGet => "Series C-GET (default)",
-                                RetrieveMode::ParallelInstanceGet => "Parallel instance C-GET",
+                                RetrieveMode::SeriesGet => series_label,
+                                RetrieveMode::ParallelInstanceGet => parallel_label,
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.buffer.retrieve_mode,
-                                    RetrieveMode::SeriesGet, "Series C-GET (default)",
+                                    RetrieveMode::SeriesGet, series_label,
                                 );
                                 ui.selectable_value(
                                     &mut self.buffer.retrieve_mode,
-                                    RetrieveMode::ParallelInstanceGet, "Parallel instance C-GET",
+                                    RetrieveMode::ParallelInstanceGet, parallel_label,
                                 );
                             });
                         ui.end_row();
@@ -1001,7 +1083,10 @@ impl ConnectionSettingsDialog {
                             // orphans everything cached under the old one.
                             let previous = std::mem::replace(&mut entries[i], conn);
                             if archive_key(&previous) != archive_key(&entries[i]) {
-                                self.dropped.push(previous);
+                                self.dropped.push(previous.clone());
+                            }
+                            if previous.archive_cache() != entries[i].archive_cache() {
+                                self.cache_mode_changed.push(entries[i].clone());
                             }
                         }
                         None => entries.push(conn),
@@ -1029,6 +1114,7 @@ impl ConnectionSettingsDialog {
                 tls_client_key: self.buffer.client_key(),
                 query_on_connect: self.buffer.query_on_connect,
                 change_poll_secs: self.buffer.change_poll_secs(),
+                archive_cache: self.buffer.archive_cache,
             };
             self.spawn_capabilities(i, cfg);
             self.capabilities_dialog_idx = Some(i);

@@ -105,6 +105,21 @@ pub(super) struct BrowserTab {
     /// Only populated for backends that can report server-side changes
     /// (DICOMweb). Drives the change poller (plan-41).
     pub change_backend: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
+    /// Only populated for backends that can be asked what changed since a
+    /// stored probe state more cheaply than by listing everything, and only
+    /// when this connection may remember its archive at all (plan-46 §4.4).
+    /// `None` means every connect is a full sweep.
+    pub delta_backend: Option<Arc<dyn crate::backend::delta::DeltaProbe>>,
+    /// The archive key this tab's *current* top-level query may be stored
+    /// under, or `None` when it may not be stored at all — the global switch
+    /// or the connection's own `archive_cache` says no, or the query carries a
+    /// search filter (the snapshot is the unfiltered query and nothing else).
+    ///
+    /// Set when the query starts, read when it finishes: the completion handler
+    /// runs long after the address bar's search box may have been edited, and
+    /// the decision has to be the one that was true for *this* query
+    /// (plan-46 §4.6).
+    pub snapshot_key: Option<String>,
     /// A Patient Overview asked to be rebuilt (plan-43 §6): re-run it once the
     /// refresh this flag was set alongside has landed, because the overview's
     /// scope comes from `patient.studies` and is only correct afterwards.
@@ -131,6 +146,12 @@ pub(super) struct BrowserTab {
     /// Series Instance UIDs the feed flagged — an existing series that gained
     /// instances, or one already loaded when it changed.
     pub changed_series: std::collections::HashSet<String>,
+    /// Patient IDs with a scoped reload in flight (plan-47 §4.7).
+    ///
+    /// Keyed by patient ID for the same reason the marks above are: the reload
+    /// runs on a worker thread and the tree can gain or lose rows underneath
+    /// it, so a position would name a different patient by the time it lands.
+    pub reloading_patients: std::collections::HashSet<String>,
     /// Holds the extracted temp dir alive while a zip-backed backend is active.
     pub backend_zip_guard: Option<Arc<TempDirGuard>>,
     /// Every instance this tab's session fetched, filed by the
@@ -203,11 +224,14 @@ impl BrowserTab {
             delete_backend: None,
             watch_backend: None,
             change_backend: None,
+            delta_backend: None,
+            snapshot_key: None,
             pending_overview_reload: false,
             folder_changed: false,
             changed_patients: std::collections::HashSet::new(),
             changed_studies: std::collections::HashSet::new(),
             changed_series: std::collections::HashSet::new(),
+            reloading_patients: std::collections::HashSet::new(),
             backend_zip_guard: None,
             instance_record: Arc::new(InstanceRecord::default()),
             instance_refs: std::collections::HashMap::new(),

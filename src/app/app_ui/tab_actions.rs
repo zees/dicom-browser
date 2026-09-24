@@ -3,6 +3,7 @@ use log::{debug, warn};
 use super::super::DicomBrowserApp;
 use super::super::tabs::TabAction;
 use super::super::types::{DiffSource, TabContent};
+use crate::ui::tree_view::TreeAction;
 
 impl DicomBrowserApp {
     /// Cycle the active viewer tab with Ctrl-Tab (forward) / Ctrl-Shift-Tab
@@ -136,6 +137,35 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TabAction::ViewInstanceAttributes(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::StructuredReport { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+
+                    match source {
+                        DiffSource::Remote { selection, .. } => {
+                            if let Some((pi, si, ri, ii)) =
+                                self.find_instance_indices_by_selection(&selection)
+                            {
+                                self.handle_tree_actions(
+                                    vec![TreeAction::ViewInstanceAttributes(pi, si, ri, ii)],
+                                    ui,
+                                );
+                            } else {
+                                self.status =
+                                    "Could not resolve the selected structured report instance."
+                                        .to_owned();
+                            }
+                        }
+                        DiffSource::Local { path, .. } => {
+                            self.open_local_instance_file(path);
+                        }
+                    }
+                }
                 TabAction::SetDiffBase(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
                         self.status = "The selected tab is not ready for diff yet.".to_owned();
@@ -250,6 +280,14 @@ impl DicomBrowserApp {
                             ui.ctx().request_repaint();
                         }
                     }
+                }
+                TabAction::FindInTree(tab_idx) => self.find_tab_instance_in_tree(tab_idx, ui.ctx()),
+                TabAction::DownloadInstance(tab_idx) => {
+                    let Some(source) = self.diff_source_for_tab(tab_idx) else {
+                        self.status = "The selected tab is not ready for download yet.".to_owned();
+                        continue;
+                    };
+                    self.download_tab_instance(source, ui.ctx());
                 }
                 TabAction::OpenInstanceByUid { tab_idx, inst } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {

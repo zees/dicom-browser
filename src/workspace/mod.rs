@@ -277,6 +277,26 @@ pub struct MprState {
     pub reg_show_primary: Option<bool>,
     #[serde(default)]
     pub reg_show_secondary: Option<bool>,
+    /// Secondary (overlay) window center/width; `None` when no overlay was loaded.
+    #[serde(default)]
+    pub reg_secondary_wc: Option<f64>,
+    #[serde(default)]
+    pub reg_secondary_ww: Option<f64>,
+    /// Right-drag windowing drives the secondary window instead of the primary.
+    #[serde(default)]
+    pub reg_drag_secondary: Option<bool>,
+    /// Registration edit mode (left-drag moves the secondary image set).
+    #[serde(default)]
+    pub reg_edit_mode: Option<bool>,
+    /// The user's rigid edit of the registration as a row-major 4×4 in patient
+    /// LPS mm, applied on top of the matrix the REG object carried. `None` when
+    /// the registration was not edited.
+    #[serde(default)]
+    pub reg_adjustment: Option<[[f64; 4]; 4]>,
+    /// Display the registration as loaded while keeping the edit, to compare
+    /// the two.
+    #[serde(default)]
+    pub reg_show_original: Option<bool>,
 
     #[serde(default)]
     pub bev: Option<BevCamera>,
@@ -489,6 +509,17 @@ mod tests {
                 cursor: [10.0, 20.0, 30.0],
                 zoom: 1.5,
                 maximized_quadrant: Some("axial".to_owned()),
+                reg_secondary_wc: Some(35.0),
+                reg_secondary_ww: Some(350.0),
+                reg_drag_secondary: Some(true),
+                reg_edit_mode: Some(true),
+                reg_adjustment: Some([
+                    [1.0, 0.0, 0.0, 3.0],
+                    [0.0, 1.0, 0.0, -2.0],
+                    [0.0, 0.0, 1.0, 0.5],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]),
+                reg_show_original: Some(true),
                 structures: vec![StructureSetting {
                     source_key: "1.2.3.4.5".to_owned(),
                     name: "PTV".to_owned(),
@@ -561,6 +592,12 @@ mod tests {
         assert_eq!(tab.series_uid.as_deref(), Some("1.2.3.4"));
         let mpr = tab.mpr.as_ref().expect("mpr");
         assert_eq!(mpr.window_width, 400.0);
+        assert_eq!(mpr.reg_secondary_wc, Some(35.0));
+        assert_eq!(mpr.reg_secondary_ww, Some(350.0));
+        assert_eq!(mpr.reg_drag_secondary, Some(true));
+        assert_eq!(mpr.reg_edit_mode, Some(true));
+        assert_eq!(mpr.reg_show_original, Some(true));
+        assert_eq!(mpr.reg_adjustment.expect("reg adjustment")[0][3], 3.0);
         assert_eq!(mpr.structures.len(), 1);
         assert_eq!(mpr.structures[0].name, "PTV");
         assert!(matches!(mpr.geometry[0], GeometryDto::Distance { .. }));

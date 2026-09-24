@@ -95,7 +95,7 @@ A crosshair is drawn at the centre of each viewport. It is purely a display elem
 
 ## Window / Level
 
-Window/level is adjusted interactively by right-button drag in any viewport (horizontal = Window Width, vertical = Window Center), applied to all three views. When a registration overlay is loaded, separate **WC** / **WW** drag controls for the primary and secondary volumes appear in the **Overlay** pane.
+Window/level is adjusted interactively by right-button drag in any viewport (horizontal = Window Width, vertical = Window Center), applied to all three views. When a registration overlay is loaded, separate **WC** / **WW** drag controls for the primary and secondary volumes appear in the **Overlay** pane, where a radio button per row selects which of the two the right-button drag adjusts.
 
 ---
 
@@ -247,22 +247,35 @@ Select which structures appear by ticking their **DVH** column in the **ROIs** p
 
 ### Overlay Pane
 
-**Button:** `Overlay` — **when shown:** a spatial registration has been loaded and a secondary volume is overlaid on the primary CT.
+**Button:** `Overlay` — **when shown:** a Spatial Registration has been loaded and the secondary image set is overlaid on the primary image set. It becomes the active pane as soon as the secondary image set has loaded, unless you have already picked a pane other than 3D.
 
-Controls the blending of two co-registered volumes:
+The data sets are named as in the IHE-RO **MMRO-III** profile (Multimodality Image Registration for Radiation Oncology):
 
-**Primary image** (blue ■): **WC** (brightness) and **WW** (contrast, min 1.0) drag controls.
-**Secondary image** (amber ■): **WC** and **WW** drag controls.
+- **Primary image set** (blue ■) — shares the Frame of Reference of the Spatial Registration object (identity matrix) and so establishes the **Registered Frame of Reference**. It need not be a CT.
+- **Secondary image set** (amber ■) — its matrix transforms it into the Registered Frame of Reference, where it is resampled for display.
+
+Each image set has a row with **WC** (brightness) and **WW** (contrast, min 1.0) drag controls. The radio button at the start of each row selects which image set the viewport **right-button drag** windows — the primary (default) or the secondary. The choice and the secondary window are saved with a workspace.
 
 **Blend controls:**
 
 | Control | Description |
 |---|---|
-| Show primary checkbox | Toggle visibility of the primary volume |
+| Show primary checkbox | Toggle visibility of the primary image set |
 | Blend slider (0.0 – 1.0) | 0.0 = only primary, 1.0 = only secondary |
-| Show secondary checkbox | Toggle visibility of the secondary volume |
+| Show secondary checkbox | Toggle visibility of the secondary image set |
 
-Adjust the blend slider to smoothly transition between the two images and evaluate registration quality.
+Adjust the blend slider to smoothly transition between the two image sets and evaluate registration quality.
+
+**Editing the registration:** **✏ Edit** turns on edit mode, in which a viewport **left-button drag** moves the secondary image set while the primary stays fixed — a drag starting inside the dashed circle shifts it, one starting outside rotates it about the axis through the crosshair, perpendicular to the viewport. The Spatial Registration object itself is never changed. **↺ Reset** discards the edit; **⇄ Original** switches the display between the registration as loaded and the edited one while keeping the edit, and the label beside it reads *original* or *edited* accordingly. Edit mode, the edit itself and the original/edited choice are saved with a workspace.
+
+**Secondary → Registered Frame of Reference:** read-only values from the secondary image set's matrix — the one in the Spatial Registration object, or, while an edit is shown, that matrix with the edit applied:
+
+| Row | Description |
+|---|---|
+| Shift mm | Translation along patient x, y, z (LPS: +x left, +y posterior, +z superior) |
+| Rot ° | Rotation about the patient x, y, z axes, applied in the order x, then y, then z (`R = Rz·Ry·Rx`) |
+
+The rotations are about axes through the patient-coordinate origin, not the image centre, so a pure rotation of the image can still show a non-zero shift. At a rotation of ±90° about y, the x and z rotations cannot be separated; the z rotation then shows 0 and the x value holds the rest.
 
 ---
 
@@ -354,9 +367,9 @@ When an RT Dose volume is loaded:
 
 When a Spatial Registration instance is loaded via **View Registration**:
 
-- A secondary volume (e.g. a planning CT) is warped into the coordinate space of the primary volume.
-- Both volumes are rendered simultaneously with adjustable blending via the **Overlay** pane.
-- Separate WC/WW controls for each volume allow independent contrast adjustment.
+- The secondary image set is transformed into the Registered Frame of Reference established by the primary image set (IHE-RO MMRO-III wording) and resampled onto it.
+- Both image sets are rendered simultaneously with adjustable blending via the **Overlay** pane.
+- Separate WC/WW controls for each image set allow independent contrast adjustment.
 
 ---
 

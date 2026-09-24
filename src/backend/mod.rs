@@ -1,4 +1,5 @@
 pub mod delete;
+pub mod delta;
 pub mod dicomweb;
 pub mod dimse;
 pub mod fhir;
@@ -32,9 +33,9 @@ pub use store::*;
 use dicom_object::DefaultDicomObject;
 use std::path::PathBuf;
 use std::sync::Arc;
-use uuid::Uuid;
 
 use crate::backend::delete::DeleteCapable;
+use crate::backend::delta::DeltaProbe;
 use crate::backend::references::ReferenceQueryable;
 use crate::backend::watch::{ChangeFeed, WatchableRoot};
 use crate::config::Connection;
@@ -49,19 +50,30 @@ use crate::config::Connection;
 /// backends whose storage is a directory tree the OS can report changes for
 /// (filesystem only); `changes` for backends that can ask the server what
 /// changed since a cursor (DICOMweb, and only against a server that advertises
-/// the feed).
+/// the feed); `delta` for backends that can be asked what changed since a
+/// stored probe state more cheaply than by listing everything (plan-46 §4.4).
 pub struct BuiltBackend {
     pub backend: Arc<dyn DicomBackend>,
     pub reference: Option<Arc<dyn ReferenceQueryable>>,
     pub delete: Option<Arc<dyn DeleteCapable>>,
     pub watch: Option<Arc<dyn WatchableRoot>>,
     pub changes: Option<Arc<dyn ChangeFeed>>,
+    /// `None` means "always sweep" — either the backend has no cheaper
+    /// question to ask, or the connection was set to
+    /// [`ArchiveCacheMode::Off`](crate::config::ArchiveCacheMode::Off), which
+    /// is the single place the per-connection opt-out is honoured (plan-46
+    /// §6.3).
+    pub delta: Option<Arc<dyn DeltaProbe>>,
 }
 
 /// Instantiate the runtime backend(s) for a connection. Centralizes the
 /// per-variant construction that was previously duplicated across navigation
 /// and trans-move (and is now also used by the workspace loader).
 pub fn build_backend(connection: Connection) -> BuiltBackend {
+    // A connection whose archive may not be remembered at all gets no probe:
+    // every probe's answer is only meaningful against a stored snapshot and a
+    // stored probe state, and `Off` says there is neither (plan-46 §6.3).
+    let probes = connection.archive_cache() != crate::config::ArchiveCacheMode::Off;
     match connection {
         Connection::Dimse(cfg) => BuiltBackend {
             backend: Arc::new(dimse::DimseBackend::new(cfg)),
@@ -69,12 +81,14 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             delete: None,
             watch: None,
             changes: None,
+            delta: None,
         },
         Connection::DicomWeb(cfg) => {
             let dw = Arc::new(dicomweb::DicomwebBackend::new(cfg));
             BuiltBackend {
                 delete: Some(Arc::clone(&dw) as Arc<dyn DeleteCapable>),
                 changes: Some(Arc::clone(&dw) as Arc<dyn ChangeFeed>),
+                delta: probes.then(|| Arc::clone(&dw) as Arc<dyn DeltaProbe>),
                 backend: dw as Arc<dyn DicomBackend>,
                 reference: None,
                 watch: None,
@@ -86,6 +100,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             delete: None,
             watch: None,
             changes: None,
+            delta: None,
         },
         Connection::FileSystem(cfg) => {
             let db_path = crate::config::config_dir().join("filesystem_cache.db");
@@ -95,6 +110,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 delete: Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>),
                 watch: Some(Arc::clone(&fs) as Arc<dyn WatchableRoot>),
                 changes: None,
+                delta: None,
                 backend: fs as Arc<dyn DicomBackend>,
             }
         }
@@ -243,10 +259,7 @@ pub trait DicomBackend: Send + Sync {
             sop_instance_uid,
             sop_class_uid,
         )?;
-        let path = std::env::temp_dir().join(format!("{}.dcm", Uuid::new_v4()));
-        obj.write_to_file(&path)
-            .map_err(|e| BackendError(format!("Write temp DICOM file: {e}")))?;
-        Ok(path)
+        write_scratch_file(&obj)
     }
 
     /// Retrieve a single SOP instance as a parsed DICOM object (including meta).
@@ -342,6 +355,42 @@ pub trait DicomBackend: Send + Sync {
             });
         }
         Ok(())
+    }
+
+    /// Retrieve a set of instances as Part-10 files, delivering each path as
+    /// it completes (completion order, as for
+    /// [`get_instance_objects`](Self::get_instance_objects)).
+    ///
+    /// A path [`is_scratch_retrieval`] recognises is a throwaway copy the
+    /// caller owns and should delete; any other path is the backend's own file
+    /// (filesystem backend) and must be left alone.
+    ///
+    /// The default runs [`get_instance`](Self::get_instance) over a pool of
+    /// [`retrieve_parallelism`](Self::retrieve_parallelism) workers. The DIMSE
+    /// backend overrides it so a C-MOVE connection can move a whole series in
+    /// one request.
+    fn get_instance_files(&self, items: &[RetrieveRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
+        run_batch_with(
+            items,
+            self.retrieve_parallelism(),
+            |item| {
+                self.get_instance(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    &item.sop_class_uid,
+                )
+            },
+            on_file,
+        );
+    }
+
+    /// Whether a caller that discovers instances series by series should hand
+    /// each series to [`get_instance_files`](Self::get_instance_files) as one
+    /// batch instead of instance by instance — true when the backend can move
+    /// a whole series in a single request (DIMSE C-MOVE in series mode).
+    fn prefers_series_batches(&self) -> bool {
+        false
     }
 
     /// How many retrievals may usefully run in parallel against this backend.

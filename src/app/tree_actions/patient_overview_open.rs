@@ -79,7 +79,7 @@ impl DicomBrowserApp {
         let backend = self.browser_tabs[bi].backend.as_ref().map(Arc::clone)?;
         let connection = self.browser_tabs[bi].connection.clone()?;
         let patient = self.browser_tabs[bi].patients.get(pi)?;
-        let (patient_name, patient_id) = (patient.patient_name.clone(), patient.patient_id.clone());
+        let patient_id = patient.patient_id.clone();
         let browser_id = self.browser_tabs[bi].id;
         let group = self.patient_group(pi);
 
@@ -90,7 +90,7 @@ impl DicomBrowserApp {
             label: OVERVIEW_LABEL.to_owned(),
             detail: None,
             content: TabContent::PatientOverview {
-                viewer: Box::new(PatientOverviewTab::new(patient_name, patient_id)),
+                viewer: Box::new(PatientOverviewTab::new(patient_id)),
                 backend,
                 browser_id,
                 archive_key: archive_key(&connection),
@@ -148,7 +148,8 @@ impl DicomBrowserApp {
         self.status = format!("Patient Overview: querying {n_studies} study(ies)…");
     }
 
-    /// Dispatch an inline action raised by the combined tab's panel (Rescan,
+    /// Dispatch an inline action raised by the combined tab's panel (either
+    /// half's Rescan,
     /// Stop/Resume thumbnails, select a series not yet in the tree).
     pub(in crate::app) fn handle_patient_overview_action(
         &mut self,
@@ -172,6 +173,13 @@ impl DicomBrowserApp {
                 };
                 let study_uids = rt_bundles.study_uids.clone();
                 self.run_rt_bundles_for_tab(tab_idx, study_uids, true, ui.ctx());
+            }
+            PatientOverviewAction::RescanSeries => {
+                self.handle_series_overview_action(
+                    tab_idx,
+                    crate::ui::series_overview::SeriesOverviewAction::Rescan,
+                    ui,
+                );
             }
             PatientOverviewAction::ReloadFromServer => {
                 // The scope itself changed (a new study, or a feed that lost

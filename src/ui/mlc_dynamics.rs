@@ -5,7 +5,8 @@
 //! points: the meterset of each segment, MU per degree, the fastest leaf of each
 //! MLC layer, and the gantry's own speed. Every value is a segment quantity and
 //! is drawn as a step spanning that segment, never as a line through the control
-//! points; see [`crate::model::mlc_dynamics`], which derives all of it.
+//! points; see [`crate::model::mlc_dynamics`], which derives all of it. The
+//! gantry °/s panel adds a modelled acceleration-limited curve over its steps.
 //!
 //! The one modelling assumption lives here rather than in the model: a plan
 //! carries no time, so every per-second figure follows from a dose rate the user
@@ -31,9 +32,14 @@ const GANTRY_COLOR: Color32 = Color32::from_rgb(150, 178, 210);
 /// One rotation per minute — what a C-arm linac does. Nominal, not a
 /// commissioned value for any particular machine.
 const NOMINAL_GANTRY_DEG_S: f32 = 6.0;
+/// A second, faster reference, 2.5 rotations per minute. Equally nominal.
+const FAST_GANTRY_DEG_S: f32 = 15.0;
 /// The conventional flattened-beam maximum. FFF beams run far higher, which is
 /// why this is a field and not a constant in the arithmetic.
 const DEFAULT_DOSE_RATE: f32 = 600.0;
+/// Gantry acceleration for the modelled speed curve. A linac gets its gantry up
+/// to speed quickly, so this is steep; nominal, not a commissioned value.
+const DEFAULT_GANTRY_ACCEL: f32 = 10.0;
 
 /// What the gantry panel plots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +63,15 @@ pub struct DynamicsSettings {
     pub gantry_unit: GantryUnit,
     /// Assumed dose rate, MU/min.
     pub dose_rate: f32,
-    /// Dashed nominal 6 °/s line on the gantry panel. The leaf-speed equivalent
+    /// Dashed nominal 6 and 15 °/s lines on the gantry panel. The leaf-speed equivalent
     /// is deliberately absent: that figure spans 25–65 mm/s across MLC models,
     /// so a single nominal line would assert more than it knows.
     pub gantry_limit_line: bool,
+    /// Draw the °/s gantry speed as a continuous acceleration-limited curve
+    /// over the (faint) segment steps.
+    pub gantry_curve: bool,
+    /// Acceleration of that curve, °/s².
+    pub gantry_accel: f32,
 }
 
 impl Default for DynamicsSettings {
@@ -74,6 +85,8 @@ impl Default for DynamicsSettings {
             gantry_unit: GantryUnit::PerSecond,
             dose_rate: DEFAULT_DOSE_RATE,
             gantry_limit_line: true,
+            gantry_curve: true,
+            gantry_accel: DEFAULT_GANTRY_ACCEL,
         }
     }
 }
@@ -287,12 +300,39 @@ fn options_row(ui: &mut Ui, s: &mut DynamicsSettings, d: &BeamDynamics) {
         if s.gantry_unit == GantryUnit::PerSecond && has_mu {
             ui.checkbox(
                 &mut s.gantry_limit_line,
-                RichText::new("6 °/s line").small(),
+                RichText::new("6/15 °/s lines").small(),
             )
             .on_hover_text(
-                "A nominal one-rotation-per-minute limit, drawn dashed. Not a \
-                 commissioned value for any particular machine.",
+                "Nominal 6 °/s (one rotation per minute) and 15 °/s reference \
+                 lines, drawn dashed. Not commissioned values for any \
+                 particular machine.",
             );
+            ui.checkbox(&mut s.gantry_curve, RichText::new("Accel. curve").small())
+                .on_hover_text(
+                    "Draw the gantry speed as a continuous curve: the gantry cannot \
+                     jump between speeds, so it ramps at the given acceleration, \
+                     centred on each control point. Each segment runs at its own \
+                     mean (drawn faint); the ramps never overshoot it.",
+                );
+            ui.add_enabled_ui(s.gantry_curve, |ui| {
+                ui.scope(|ui| {
+                    ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+                    ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+                    ui.add(
+                        egui::DragValue::new(&mut s.gantry_accel)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .range(0.5..=200.0)
+                            .suffix(" °/s²"),
+                    )
+                    .on_hover_text(
+                        "Assumed gantry acceleration. A linac gets up to speed \
+                         quickly; a segment too short to fit its ramps at this \
+                         rate ramps harder, so a ramp never spans more than \
+                         half a segment.",
+                    );
+                });
+            });
         }
     });
 }
@@ -417,6 +457,9 @@ struct Series {
     label: String,
     /// One entry per segment; `None` where the quantity is undefined there.
     vals: Vec<Option<f32>>,
+    /// A modelled continuous curve, `(data x, value)` polylines. When present
+    /// it is the series' main line and `vals` are drawn faint beneath it.
+    curve: Vec<Vec<(f32, f32)>>,
 }
 
 struct Panel {
@@ -429,8 +472,8 @@ struct Panel {
     /// Why this panel has nothing to show. Drawn as a caption inside its frame
     /// rather than dropping the panel: one that vanishes reads as a bug.
     unavailable: Option<String>,
-    /// A dashed nominal reference line, with its label.
-    limit: Option<(f32, String)>,
+    /// Dashed nominal reference lines, with their labels.
+    limits: Vec<(f32, String)>,
 }
 
 fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String]) -> Vec<Panel> {
@@ -444,11 +487,12 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
                 color: METERSET_COLOR,
                 label: String::new(),
                 vals: d.segments.iter().map(|g| Some(g.meterset)).collect(),
+                curve: Vec::new(),
             }],
             max: d.max_meterset,
             filled: true,
             unavailable: None,
-            limit: None,
+            limits: Vec::new(),
         });
     }
 
@@ -459,13 +503,14 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
                 color: MU_PER_DEG_COLOR,
                 label: String::new(),
                 vals: d.segments.iter().map(|g| g.mu_per_deg).collect(),
+                curve: Vec::new(),
             }],
             max: d.max_mu_per_deg,
             filled: false,
             unavailable: (!d.rotates).then(|| {
                 "The gantry does not move: the whole beam is delivered at one angle.".to_owned()
             }),
-            limit: None,
+            limits: Vec::new(),
         });
     }
 
@@ -485,8 +530,13 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
                 vals: d
                     .segments
                     .iter()
-                    .map(|g| g.fastest.get(l).and_then(|f| f.map(|f| f.speed)))
+                    .map(|g| match g.fastest.get(l) {
+                        Some(Some(f)) => Some(f.speed),
+                        _ if g.leaves_still.get(l) == Some(&true) => Some(0.0),
+                        _ => None,
+                    })
                     .collect(),
+                curve: Vec::new(),
             })
             .collect();
         out.push(Panel {
@@ -495,7 +545,7 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
             max: d.max_speed_per_layer.iter().fold(0.0_f32, |a, &b| a.max(b)),
             filled: false,
             unavailable: (d.layers == 0).then(|| "This beam has no MLC.".to_owned()),
-            limit: None,
+            limits: Vec::new(),
         });
     }
 
@@ -508,13 +558,21 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
         } else {
             d.segments.iter().map(|g| Some(g.sweep_deg.abs())).collect()
         };
-        let max = vals.iter().flatten().fold(0.0_f32, |a, &b| a.max(b)).max(
-            if per_second && s.gantry_limit_line {
-                NOMINAL_GANTRY_DEG_S
+        let curve = if per_second && s.gantry_curve {
+            d.gantry_speed_profile(s.dose_rate, s.gantry_accel)
+        } else {
+            Vec::new()
+        };
+        let max = vals
+            .iter()
+            .flatten()
+            .chain(curve.iter().flatten().map(|(_, v)| v))
+            .fold(0.0_f32, |a, &b| a.max(b))
+            .max(if per_second && s.gantry_limit_line {
+                FAST_GANTRY_DEG_S
             } else {
                 0.0
-            },
-        );
+            });
         out.push(Panel {
             title: format!(
                 "Gantry speed · {}",
@@ -524,12 +582,19 @@ fn build_panels(s: &DynamicsSettings, d: &BeamDynamics, layer_labels: &[String])
                 color: GANTRY_COLOR,
                 label: String::new(),
                 vals,
+                curve,
             }],
             max,
             filled: false,
             unavailable: (!d.rotates).then(|| "The gantry does not move.".to_owned()),
-            limit: (per_second && s.gantry_limit_line)
-                .then(|| (NOMINAL_GANTRY_DEG_S, "nominal 6 °/s".to_owned())),
+            limits: if per_second && s.gantry_limit_line {
+                vec![
+                    (NOMINAL_GANTRY_DEG_S, "nominal 6 °/s".to_owned()),
+                    (FAST_GANTRY_DEG_S, "15 °/s".to_owned()),
+                ]
+            } else {
+                Vec::new()
+            },
         });
     }
 
@@ -867,7 +932,11 @@ fn draw_panel(
 
     // ── Series ───────────────────────────────────────────────────────────────
     for s in &panel.series {
-        let stroke = Stroke::new(1.4, s.color);
+        let stroke = if s.curve.is_empty() {
+            Stroke::new(1.4, s.color)
+        } else {
+            Stroke::new(1.0, s.color.gamma_multiply(0.3))
+        };
         let mut prev: Option<(f32, f32)> = None; // (screen x end, screen y)
         for (i, val) in s.vals.iter().enumerate() {
             let Some((x0, x1)) = spans.get(i).copied() else {
@@ -892,12 +961,17 @@ fn draw_panel(
             }
             prev = Some((x1, yy));
         }
+        for line in &s.curve {
+            let pts: Vec<Pos2> = line
+                .iter()
+                .map(|&(x, v)| Pos2::new(px.x(x), y(v)))
+                .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(1.6, s.color)));
+        }
     }
 
-    // Nominal reference line, dashed so it never reads as data.
-    if let Some((limit, label)) = &panel.limit
-        && *limit <= top
-    {
+    // Nominal reference lines, dashed so they never read as data.
+    for (limit, label) in panel.limits.iter().filter(|(l, _)| *l <= top) {
         let yy = y(*limit);
         painter.extend(egui::Shape::dashed_line(
             &[Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)],
@@ -1023,9 +1097,15 @@ fn tooltip(
     if let Some(sec) = seconds {
         let mut l = format!("{sec:.2} s at {:.0} MU/min", s.dose_rate);
         if let Some(dps) = d.gantry_deg_per_s(i, s.dose_rate) {
-            l.push_str(&format!("   {dps:.1} °/s"));
+            l.push_str(&format!("   {dps:.1} °/s mean"));
         }
         lines.push(l);
+    } else if s.gantry_unit == GantryUnit::PerSecond
+        && d.unit == MetersetUnit::MU
+        && g.meterset <= 0.0
+        && g.sweep_deg.abs() > 1e-3
+    {
+        lines.push("beam off: the gantry turns with no MU, so no time or °/s".to_owned());
     }
 
     let per = if d.rotates { "mm/°" } else { "mm/seg" };
@@ -1054,6 +1134,9 @@ fn tooltip(
                 }
                 l.push(')');
                 lines.push(l);
+            }
+            None if g.leaves_still.get(l) == Some(&true) => {
+                lines.push(format!("{name}  leaves still"))
             }
             None => lines.push(format!("{name}  —")),
         }

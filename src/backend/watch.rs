@@ -75,6 +75,16 @@ pub trait WatchableRoot: Send + Sync {
     /// caller can skip the UI work entirely.
     fn sync_paths(&self, paths: &[PathBuf]) -> Result<IndexDelta, BackendError>;
 
+    /// Paths to reconcile in order to bring one patient up to date, or `None`
+    /// when the index cannot narrow it (plan-47 §4.6).
+    ///
+    /// `None` means "no narrowing was possible" — never "nothing changed". The
+    /// caller then re-reads the index without rescanning, and has to say so:
+    /// silently promoting a scoped action to a root-wide walk, and silently
+    /// reporting stale rows as current, are both worse than one honest
+    /// sentence.
+    fn patient_paths(&self, patient_id: &str) -> Result<Option<Vec<PathBuf>>, BackendError>;
+
     /// Patients (with their studies, series stripped) for exactly these study
     /// UIDs, read from the index **without scanning**.
     ///

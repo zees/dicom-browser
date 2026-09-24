@@ -23,26 +23,25 @@ pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
         .collect();
 
     let mut open_idx: Option<usize> = None;
-    for (i, (label, _modality, _study, _series, sop_uid, _cls)) in instances.iter().enumerate() {
-        let tail = &sop_uid[sop_uid.len().saturating_sub(8)..];
-        // Right-to-left so the fixed-size trailing items (UID tail, View button)
-        // keep their room in the narrow sidebar and the variable-length label
-        // truncates into whatever is left instead of running past the pane edge.
+    for (i, (label, ..)) in instances.iter().enumerate() {
+        // Right-to-left so the View button keeps its room in the narrow sidebar
+        // and the variable-length label truncates into whatever is left instead
+        // of running past the pane edge. A truncated label already shows its
+        // full text on hover, so no extra hover text here (it would stack a
+        // second, identical tooltip).
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("View").clicked() {
                     open_idx = Some(i);
                 }
-                ui.label(
-                    RichText::new(format!("…{tail}"))
-                        .small()
-                        .monospace()
-                        .color(TEXT_MUTED),
-                );
-                ui.add(
-                    egui::Label::new(RichText::new(label).small().color(TEXT_PRIMARY)).truncate(),
-                )
-                .on_hover_text(label);
+                // Nested left-to-right over the remaining width so the label
+                // sits flush left rather than hugging the button.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(label).small().color(TEXT_PRIMARY))
+                            .truncate(),
+                    );
+                });
             });
         });
     }
@@ -288,7 +287,7 @@ pub(super) fn show_cursor_coordinates(
     let decimals = if widest >= 1000.0 { 0 } else { 1 };
 
     ui.scope(|ui| {
-        ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+        ui.style_mut().visuals.override_text_color = Some(Color32::WHITE);
         ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
         ui.spacing_mut().interact_size.x = XYZ_INTERACT_W;
         ui.spacing_mut().item_spacing.x = XYZ_SPACING;

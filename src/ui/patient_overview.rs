@@ -35,7 +35,6 @@ use crate::ui::tree_view::TreeAction;
 /// runs have not been dispatched yet, rather than a "querying" spinner for work
 /// nobody started.
 pub struct PatientOverviewTab {
-    pub patient_name: String,
     pub patient_id: String,
     pub series: Option<SeriesOverviewState>,
     pub rt_bundles: Option<RtBundleState>,
@@ -43,24 +42,25 @@ pub struct PatientOverviewTab {
     pub rt_bundle_textures: ThumbTextureCache,
     /// Fraction of the tab's width given to the Series half.
     pub split: f32,
-    /// The one sort control shared by both halves. Lives here (rather than
-    /// being read off whichever half happens to be populated) so it still has
-    /// a home when either half is `None`.
+    /// The one filter and sort control shared by both halves. They live here
+    /// (rather than being read off whichever half happens to be populated) so
+    /// they still have a home when either half is `None`.
+    pub filter: String,
     pub sort: OverviewSort,
     pub sort_descending: bool,
 }
 
 impl PatientOverviewTab {
-    pub fn new(patient_name: String, patient_id: String) -> Self {
+    pub fn new(patient_id: String) -> Self {
         let default_view = OverviewViewOptions::default();
         Self {
-            patient_name,
             patient_id,
             series: None,
             rt_bundles: None,
             series_textures: ThumbTextureCache::default(),
             rt_bundle_textures: ThumbTextureCache::default(),
             split: 0.5,
+            filter: default_view.filter,
             sort: default_view.sort,
             sort_descending: default_view.descending,
         }
@@ -73,6 +73,9 @@ pub enum PatientOverviewAction {
     /// Rescan requested (RT Bundles half's ↻): re-run the RT query with
     /// `ignore_cache: true` over the tab's own stored scope.
     RescanRtBundles,
+    /// Rescan requested (Series half's ↻): drop the patient's cached
+    /// thumbnails and re-run the series query over the tab's own stored scope.
+    RescanSeries,
     /// Stop the Series Overview thumbnail queue.
     StopSeriesThumbs,
     /// Resume the Series Overview thumbnail queue.
@@ -135,27 +138,21 @@ pub fn show_patient_overview(
 ) -> PatientOverviewOutput {
     let mut out = PatientOverviewOutput::default();
 
-    // ── Shared header: patient name/ID once, plus the one sort control that
-    // drives both halves — printing this twice (once per panel) would double
-    // the same patient banner and let the two panels disagree on order.
+    // ── Shared header: the one filter and sort control that drive both halves.
+    // No patient banner — the tab already sits in that patient's tab group.
+    // One copy of each, not one per panel, so the two can never disagree.
     let mut view = OverviewViewOptions {
+        filter: std::mem::take(&mut tab.filter),
         sort: tab.sort,
         descending: tab.sort_descending,
         ..Default::default()
     };
     ui.horizontal(|ui| {
-        let name = tab.patient_name.trim();
-        ui.label(
-            RichText::new(if name.is_empty() { "(no name)" } else { name })
-                .strong()
-                .size(14.0),
+        ui.add(
+            egui::TextEdit::singleline(&mut view.filter)
+                .hint_text("Filter series and RT bundles…")
+                .desired_width(220.0),
         );
-        if !tab.patient_id.trim().is_empty() {
-            ui.label(
-                RichText::new(format!("({})", tab.patient_id.trim()))
-                    .color(ui.visuals().weak_text_color()),
-            );
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             sort_controls(ui, &mut view, "patient_overview");
         });
@@ -186,17 +183,18 @@ pub fn show_patient_overview(
     }
 
     ui.separator();
+    tab.filter = view.filter.clone();
     tab.sort = view.sort;
     tab.sort_descending = view.descending;
 
-    // Keep both halves in step with the shared control every frame, so
-    // "Date"/"Alphabetical" always orders both columns the same way. Each
-    // side's filter/grid-list stay independent.
+    // Keep both halves in step with the shared controls every frame, so the
+    // filter and "Date"/"Name" apply to both columns alike. Each side's
+    // grid/list choice stays independent.
     if let Some(series) = tab.series.as_mut() {
-        sync_sort(tab.sort, tab.sort_descending, &mut series.view);
+        sync_shared(&view, &mut series.view);
     }
     if let Some(rt_bundles) = tab.rt_bundles.as_mut() {
-        sync_sort(tab.sort, tab.sort_descending, &mut rt_bundles.view);
+        sync_shared(&view, &mut rt_bundles.view);
     }
 
     let avail = ui.available_size();
@@ -293,6 +291,7 @@ pub fn show_patient_overview(
                 sop_uid,
                 sop_class_uid,
             },
+            SeriesOverviewAction::Rescan => PatientOverviewAction::RescanSeries,
             SeriesOverviewAction::Stop => PatientOverviewAction::StopSeriesThumbs,
             SeriesOverviewAction::Resume => PatientOverviewAction::ResumeSeriesThumbs,
         });
@@ -301,7 +300,8 @@ pub fn show_patient_overview(
     out
 }
 
-fn sync_sort(sort: OverviewSort, descending: bool, to: &mut OverviewViewOptions) {
-    to.sort = sort;
-    to.descending = descending;
+fn sync_shared(from: &OverviewViewOptions, to: &mut OverviewViewOptions) {
+    to.filter.clone_from(&from.filter);
+    to.sort = from.sort;
+    to.descending = from.descending;
 }

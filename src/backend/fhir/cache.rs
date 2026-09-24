@@ -174,8 +174,10 @@ impl FhirBackend {
             tls_client_key: self.auth.client_key.clone(),
             query_on_connect: true,
             // Retrieval-only backend for WADO fetches through an
-            // ImagingStudy.endpoint; nothing polls it for changes.
+            // ImagingStudy.endpoint; nothing polls it for changes and nothing
+            // browses it, so it has no tree to remember either.
             change_poll_secs: 0,
+            archive_cache: crate::config::ArchiveCacheMode::Off,
         }));
         cache.insert(url, Arc::clone(&backend));
         Ok(backend)

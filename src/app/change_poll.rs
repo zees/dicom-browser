@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 
+use crate::archive_tree_cache::ArchiveTreeCache;
 use crate::backend::watch::{ChangeFeed, ChangedScope, PollOutcome};
 
 /// Transport failures tolerated silently before saying something.
@@ -35,6 +36,15 @@ pub struct PollRequest {
     pub address: String,
     pub feed: Arc<dyn ChangeFeed>,
     pub interval: Duration,
+    /// Where to persist this feed's cursor, or `None` when this connection may
+    /// remember nothing at all (plan-46 §4.4.1).
+    ///
+    /// With it, the poller resumes from where the last session stopped instead
+    /// of re-establishing from `None`, so a change made while the app was
+    /// closed still marks its patient — and the next connect's delta probe has
+    /// a cursor to replay from. Without it, the pre-plan-46 behaviour: the
+    /// first poll establishes a cursor and reports nothing.
+    pub archive_key: Option<String>,
 }
 
 /// What one poll reported, addressed to the tabs on that connection.
@@ -44,9 +54,9 @@ pub struct ChangeReport {
     pub truncated: bool,
 }
 
-/// The tabs, feed handle and interval collected for one connection in
-/// `sync_pollers`.
-type PollGroup = (Vec<u64>, Arc<dyn ChangeFeed>, Duration);
+/// The tabs, feed handle, interval and cursor store collected for one
+/// connection in `sync_pollers`.
+type PollGroup = (Vec<u64>, Arc<dyn ChangeFeed>, Duration, Option<String>);
 
 /// Sent from the polling thread to `pump`.
 struct PollMessage {
@@ -90,8 +100,15 @@ impl ChangePollState {
             }
             by_address
                 .entry(req.address.clone())
-                .and_modify(|(ids, _, _)| ids.push(req.browser_id))
-                .or_insert_with(|| (vec![req.browser_id], Arc::clone(&req.feed), req.interval));
+                .and_modify(|(ids, _, _, _)| ids.push(req.browser_id))
+                .or_insert_with(|| {
+                    (
+                        vec![req.browser_id],
+                        Arc::clone(&req.feed),
+                        req.interval,
+                        req.archive_key.clone(),
+                    )
+                });
         }
 
         self.pollers.retain(|address, _| {
@@ -102,7 +119,7 @@ impl ChangePollState {
             keep
         });
 
-        for (address, (ids, feed, interval)) in by_address {
+        for (address, (ids, feed, interval, archive_key)) in by_address {
             if let Some(entry) = self.pollers.get_mut(&address) {
                 entry.browser_ids = ids;
                 continue;
@@ -113,6 +130,7 @@ impl ChangePollState {
                 address.clone(),
                 feed,
                 interval,
+                archive_key,
                 tx,
                 Arc::clone(&stop),
                 ctx.clone(),
@@ -169,18 +187,28 @@ impl Drop for ChangePollState {
 /// It repaints after every report because the UI is otherwise idle — `pump` only
 /// runs on a frame, and without a repaint request a marker could sit unshown
 /// until the user moved the mouse.
+#[allow(clippy::too_many_arguments)]
 fn spawn_poller(
     address: String,
     feed: Arc<dyn ChangeFeed>,
     interval: Duration,
+    archive_key: Option<String>,
     tx: mpsc::Sender<PollMessage>,
     stop: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
-        // `None` on the first call establishes the cursor without replaying
-        // history, so connecting never lights up the whole tree.
-        let mut cursor: Option<u64> = None;
+        // Resume where the last session stopped when this connection is allowed
+        // to remember that (plan-46 §4.4.1). Otherwise `None`, which establishes
+        // a cursor *without replaying history*, so connecting never lights up
+        // the whole tree.
+        let store = archive_key.map(|key| (ArchiveTreeCache::open_default(), key));
+        let mut cursor: Option<u64> = store
+            .as_ref()
+            .and_then(|(cache, key)| cache.probe_state(key).feed_cursor);
+        if let Some(from) = cursor {
+            debug!("change feed: {address} resuming from stored cursor {from}");
+        }
         let mut failures: u32 = 0;
         let mut next_poll = Instant::now();
 
@@ -201,7 +229,18 @@ fn spawn_poller(
                 Ok(PollOutcome::Batch(batch)) => {
                     failures = 0;
                     let first = cursor.is_none();
+                    let advanced = cursor != Some(batch.last);
                     cursor = Some(batch.last);
+                    // Written back as it advances, so a long session does not
+                    // lose its place on a crash and the next session's delta
+                    // probe has something to replay from. Only on a real
+                    // advance: an unchanged cursor is the common answer and
+                    // does not deserve a write every interval.
+                    if advanced && let Some((cache, key)) = &store {
+                        let mut state = cache.probe_state(key);
+                        state.feed_cursor = cursor;
+                        cache.set_probe_state(key, &state);
+                    }
 
                     // The cursor-establishing poll reports nothing by contract;
                     // guard anyway so a server that ignores `since` cannot make

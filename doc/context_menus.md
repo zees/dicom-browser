@@ -10,6 +10,7 @@ Right-click a **👤 Patient** row.
 
 | Entry | Action |
 |---|---|
+| **Reload patient** | Asks the archive about this patient again and merges what changed into the tree in place, keeping your expansion, your selection and every series you have already loaded. See [Reloading One Patient](main_window.md#reloading-one-patient). Greyed out while the whole tab is loading, while this patient is already reloading, and for a patient with no Patient ID. |
 | **Search…** | Opens the Search panel scoped to this patient. Lets you run a C-FIND query or attribute search within the patient's data. |
 | **View RT Data** | Opens the **RT Bundles** tab in the Structure View panel and loads all RT bundles (plans, structure sets, dose) associated with this patient. |
 | **Series Overview** | Opens the **Series** tab in the Structure View panel with a thumbnail card for every series of this patient, newest first. See [Series Tab](main_window.md#series-tab). |
@@ -25,6 +26,7 @@ Right-click a **📋 Study** row.
 
 | Entry | Action |
 |---|---|
+| **Reload study** | The same as **Reload patient**, narrowed to this one study: its row, its series list, and the instances of the series that were loaded. |
 | **Search…** | Opens the Search panel scoped to this study. |
 | **View RT Data** | Opens the **RT Bundles** tab and loads RT bundles for this study only. |
 | **Series Overview** | Opens the **Series** tab with a thumbnail card for each series of this study only. |

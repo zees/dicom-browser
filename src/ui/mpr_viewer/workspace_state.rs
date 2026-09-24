@@ -10,7 +10,9 @@
 //! "Structure index i is identity" invariant).
 
 use egui::Color32;
+use log::warn;
 
+use crate::model::RigidAdjustment;
 use crate::workspace::{
     BevCamera, GeometryDto, MarkerDto, MprState, StructureSetting, ThreeDCamera,
 };
@@ -148,6 +150,12 @@ impl MprViewer {
             reg_blend: Some(self.reg_blend),
             reg_show_primary: Some(self.reg_show_primary),
             reg_show_secondary: Some(self.reg_show_secondary),
+            reg_secondary_wc: self.reg_secondary.as_ref().map(|_| self.reg_secondary_wc),
+            reg_secondary_ww: self.reg_secondary.as_ref().map(|_| self.reg_secondary_ww),
+            reg_drag_secondary: Some(self.reg_drag_secondary),
+            reg_edit_mode: Some(self.reg_edit_mode),
+            reg_adjustment: self.reg_adjusted().then(|| self.reg_adjustment.to_matrix()),
+            reg_show_original: Some(self.reg_show_original),
             bev: Some(BevCamera {
                 active_beam: self.bev_state.active_beam,
                 active_control_point: self.bev_state.active_control_point,
@@ -217,6 +225,50 @@ impl MprViewer {
         }
         if let Some(v) = st.reg_show_secondary {
             self.reg_show_secondary = v;
+        }
+        if let Some(v) = st.reg_drag_secondary {
+            self.reg_drag_secondary = v;
+        }
+        if let Some(v) = st.reg_edit_mode {
+            self.reg_edit_mode = v;
+        }
+        // The registration edit. A non-rigid matrix (hand-edited file) is
+        // dropped with a warning rather than allowed to shear the overlay.
+        let adjustment = match st.reg_adjustment {
+            Some(m) => match RigidAdjustment::from_matrix(m) {
+                Some(adj) => Some(adj),
+                None => {
+                    warn!("workspace: registration edit is not a rigid motion; ignoring it");
+                    None
+                }
+            },
+            None => Some(RigidAdjustment::IDENTITY),
+        };
+        if let Some(adj) = adjustment {
+            let show_original = st.reg_show_original.unwrap_or(false);
+            if self.reg_matrix_loaded.is_some() {
+                self.reg_adjustment = adj;
+                self.reg_show_original = show_original;
+                self.refresh_reg_matrices();
+                for vp in &mut self.viewports {
+                    vp.invalidate();
+                }
+            } else {
+                // The REG loads in parallel with the primary volume and may
+                // arrive after this call; `apply_reg_overlay` then picks it up.
+                self.pending_reg_adjustment = Some((adj, show_original));
+            }
+        }
+
+        if let (Some(wc), Some(ww)) = (st.reg_secondary_wc, st.reg_secondary_ww) {
+            // The secondary volume loads in parallel with the primary and may
+            // arrive after this call; `apply_reg_overlay` then picks it up.
+            if self.reg_secondary.is_some() {
+                self.reg_secondary_wc = wc;
+                self.reg_secondary_ww = ww.max(1.0);
+            } else {
+                self.pending_reg_secondary_wl = Some((wc, ww.max(1.0)));
+            }
         }
 
         if let Some(bev) = &st.bev {

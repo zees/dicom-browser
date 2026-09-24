@@ -6,11 +6,11 @@ use crate::backend::trans_move::{
     TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
 };
 use crate::backend::{DicomBackend, resolve_address};
-use crate::config::{Connection, FileSystemConfig, StoreLayout};
+use crate::config::{AppSettings, Connection, FileSystemConfig, StoreLayout};
 use dicom_object::open_file as dicom_open_file;
 
 use super::DicomBrowserApp;
-use super::types::DiffSelection;
+use super::types::{DiffSelection, DiffSource};
 
 impl DicomBrowserApp {
     /// Build a `TransMoveSpec` from the tree selection indices.
@@ -311,6 +311,67 @@ impl DicomBrowserApp {
         );
 
         self.status = format!("Download to {} started.", dir.display());
+    }
+}
+
+impl DicomBrowserApp {
+    /// "Download…" from a viewer tab's menu: pick a folder and copy the tab's
+    /// instance into it, from the backend (or local file) it was opened from.
+    pub(super) fn download_tab_instance(&mut self, source: DiffSource, ctx: &egui::Context) {
+        let (spec, source) = match source {
+            DiffSource::Remote {
+                selection, backend, ..
+            } => {
+                // The tree gives the nicer series/instance labels when the
+                // instance is loaded there; otherwise the UIDs are enough.
+                let spec = self
+                    .build_trans_move_spec_for_selection(&selection)
+                    .unwrap_or_else(|| spec_for_selection(&selection, backend.name()));
+                (spec, TransMoveSource::Backend(backend))
+            }
+            DiffSource::Local { path, label, .. } => {
+                match self.build_local_send_context(&path, &label) {
+                    Ok(ctx) => ctx,
+                    Err(error) => {
+                        log::error!("[TAB] Download setup failed: {error}");
+                        self.status = error;
+                        return;
+                    }
+                }
+            }
+        };
+
+        let mut dialog = rfd::FileDialog::new().set_title("Download to folder");
+        if let Some(start) = AppSettings::load_or_default().download_start_dir() {
+            dialog = dialog.set_directory(start);
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        AppSettings::remember_download_dir(&dir);
+
+        self.start_download(spec, source, &dir, ctx);
+    }
+}
+
+/// A single-instance spec built from UIDs alone, for an instance that is not
+/// (or no longer) loaded in the active browser tree.
+fn spec_for_selection(selection: &DiffSelection, backend_name: &str) -> TransMoveSpec {
+    TransMoveSpec {
+        studies: vec![TransMoveStudy {
+            study_uid: selection.study_uid.clone(),
+            series: vec![TransMoveSeries {
+                series_uid: selection.series_uid.clone(),
+                series_label: selection.label.clone(),
+                modality: String::new(),
+                instances: vec![TransMoveInstance {
+                    sop_uid: selection.sop_uid.clone(),
+                    sop_class_uid: selection.sop_class_uid.clone(),
+                    instance_number: String::new(),
+                }],
+            }],
+        }],
+        source_label: format!("{backend_name} — {}", selection.label),
     }
 }
 

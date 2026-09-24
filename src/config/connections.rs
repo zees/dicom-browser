@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::enums::{RetrieveMethod, RetrieveMode, StoreLayout, WatchMode};
+use super::enums::{ArchiveCacheMode, RetrieveMethod, RetrieveMode, StoreLayout, WatchMode};
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -59,6 +59,12 @@ pub struct DicomWebConfig {
     /// capabilities document; elsewhere nothing is ever requested.
     #[serde(default = "default_change_poll_secs")]
     pub change_poll_secs: u64,
+    /// What this connection may remember about its archive between sessions
+    /// (plan-46 §6.1). A missing field resolves to
+    /// [`ArchiveCacheMode::RememberAndUpdate`], so connection files written
+    /// before plan-46 gain the feature without being edited.
+    #[serde(default)]
+    pub archive_cache: ArchiveCacheMode,
 }
 
 impl DicomWebConfig {
@@ -79,6 +85,7 @@ impl DicomWebConfig {
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             change_poll_secs: default_change_poll_secs(),
+            archive_cache: ArchiveCacheMode::default(),
         }
     }
 }
@@ -130,6 +137,12 @@ pub struct FhirConfig {
     /// reachability of this client differs per server (LAN / NAT / proxy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_callback_url: Option<String>,
+    /// What this connection may remember about its archive between sessions
+    /// (plan-46 §6.1). A missing field resolves to
+    /// [`ArchiveCacheMode::RememberAndUpdate`], so connection files written
+    /// before plan-46 gain the feature without being edited.
+    #[serde(default)]
+    pub archive_cache: ArchiveCacheMode,
 }
 
 impl FhirConfig {
@@ -142,6 +155,7 @@ impl FhirConfig {
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             webhook_callback_url: None,
+            archive_cache: ArchiveCacheMode::default(),
         }
     }
 }
@@ -244,6 +258,12 @@ pub struct DimseConfig {
     /// issues a C-ECHO and prompts the user to search for a patient.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// What this connection may remember about its archive between sessions
+    /// (plan-46 §6.1). A missing field resolves to
+    /// [`ArchiveCacheMode::RememberAndUpdate`], so connection files written
+    /// before plan-46 gain the feature without being edited.
+    #[serde(default)]
+    pub archive_cache: ArchiveCacheMode,
 
     // --- Expert settings ---
     pub calling_ae_title: String,
@@ -300,6 +320,7 @@ impl Default for DimseConfig {
             tls_client_cert: None,
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
+            archive_cache: ArchiveCacheMode::default(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,
@@ -359,6 +380,21 @@ impl Connection {
             Connection::DicomWeb(c) => c.query_on_connect,
             Connection::Fhir(c) => c.query_on_connect,
             Connection::FileSystem(c) => c.query_on_connect,
+        }
+    }
+
+    /// What this connection may remember about its archive between sessions
+    /// (plan-46 §6.1).
+    ///
+    /// A filesystem connection is always [`ArchiveCacheMode::Off`] here: it
+    /// keeps no snapshot because its own index already is one, and painting a
+    /// second copy beside it could only contradict it (plan-46 §3).
+    pub fn archive_cache(&self) -> ArchiveCacheMode {
+        match self {
+            Connection::Dimse(c) => c.archive_cache,
+            Connection::DicomWeb(c) => c.archive_cache,
+            Connection::Fhir(c) => c.archive_cache,
+            Connection::FileSystem(_) => ArchiveCacheMode::Off,
         }
     }
 
@@ -594,6 +630,67 @@ mod tests {
         let parsed: FhirConfig = toml::from_str(&toml::to_string_pretty(&fhir).unwrap()).unwrap();
         assert_eq!(parsed, fhir);
         assert_eq!(parsed.tls_client_key, None);
+    }
+
+    // ── Remembering an archive (plan-46 §6.1) ──────────────────────────
+
+    /// The opt-out's whole point: a connection file written before plan-46 must
+    /// keep parsing, and must gain the feature without being edited.
+    #[test]
+    fn a_connection_file_written_before_plan_46_gains_the_default() {
+        let legacy_dimse = r#"
+            address = "PACS@host:104"
+            query_on_connect = true
+            calling_ae_title = "DICOM_BROWSER"
+            connection_timeout_secs = 10
+            response_timeout_secs = 0
+            max_pdu_length = 262144
+        "#;
+        let parsed: DimseConfig = toml::from_str(legacy_dimse).unwrap();
+        assert_eq!(parsed.archive_cache, ArchiveCacheMode::RememberAndUpdate);
+
+        let legacy_web = r#"address = "https://pacs.example.org/dicom-web""#;
+        let parsed: DicomWebConfig = toml::from_str(legacy_web).unwrap();
+        assert_eq!(parsed.archive_cache, ArchiveCacheMode::RememberAndUpdate);
+
+        let legacy_fhir = r#"address = "https://fhir.example.org/fhir""#;
+        let parsed: FhirConfig = toml::from_str(legacy_fhir).unwrap();
+        assert_eq!(parsed.archive_cache, ArchiveCacheMode::RememberAndUpdate);
+    }
+
+    #[test]
+    fn every_archive_cache_mode_round_trips_through_serde() {
+        for mode in ArchiveCacheMode::ALL {
+            let mut web = DicomWebConfig::new("https://pacs.example.org/dicom-web");
+            web.archive_cache = mode;
+            let parsed: DicomWebConfig =
+                toml::from_str(&toml::to_string_pretty(&web).unwrap()).unwrap();
+            assert_eq!(parsed.archive_cache, mode, "{mode:?}");
+        }
+    }
+
+    /// A filesystem connection keeps no snapshot — its own index already is one
+    /// — so there is nothing for the setting to switch (plan-46 §3).
+    #[test]
+    fn a_filesystem_connection_never_remembers_a_separate_tree() {
+        let fs = Connection::FileSystem(FileSystemConfig::new("/mnt/data/dcm"));
+        assert_eq!(fs.archive_cache(), ArchiveCacheMode::Off);
+    }
+
+    /// The per-connection opt-out is honoured at exactly one place — the
+    /// backend build site — and `Off` there means "no probe", which every
+    /// caller already reads as "always sweep" (plan-46 §6.3).
+    #[test]
+    fn a_connection_set_to_off_gets_no_delta_probe() {
+        let mut web = DicomWebConfig::new("https://pacs.example.org/dicom-web");
+        web.archive_cache = ArchiveCacheMode::Off;
+        let built = crate::backend::build_backend(Connection::DicomWeb(web.clone()));
+        assert!(built.delta.is_none());
+        // It is the setting doing it, not the backend kind: the same connection
+        // in the default mode does get one.
+        web.archive_cache = ArchiveCacheMode::RememberAndUpdate;
+        let built = crate::backend::build_backend(Connection::DicomWeb(web));
+        assert!(built.delta.is_some());
     }
 
     #[test]

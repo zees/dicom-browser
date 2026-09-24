@@ -281,6 +281,29 @@ pub(in crate::backend::filesystem) fn query_references(
     Ok(refs)
 }
 
+/// Distinct indexed file paths of one patient, scoped to the active root
+/// (plan-47 §4.6). The caller turns these into the directories to reconcile.
+/// Reachable from `scan.rs` (`patient_paths`), outside the `db` module.
+pub(in crate::backend::filesystem) fn file_paths_for_patient_in_root(
+    conn: &Connection,
+    patient_id: &str,
+    root_path_str: &str,
+) -> Result<Vec<String>, BackendError> {
+    let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT file_path FROM instances \
+             WHERE patient_id = ?1 AND (file_path = ?2 OR file_path LIKE ?3)",
+        )
+        .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
+    let rows = stmt
+        .query_map(params![patient_id, root_exact, root_prefix], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| BackendError(format!("DB query failed: {e}")))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

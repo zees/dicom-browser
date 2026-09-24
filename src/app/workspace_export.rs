@@ -29,13 +29,13 @@
 //! [`RecordingBackend`]: crate::backend::recording_backend::RecordingBackend
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crate::backend::recording_backend::RecordedInstance;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
-use crate::backend::{DicomBackend, RetrieveRef};
+use crate::backend::{DicomBackend, RetrieveRef, is_scratch_retrieval};
 use crate::workspace::{DiffSideRecipe, Workspace};
 
 use super::DicomBrowserApp;
@@ -371,11 +371,13 @@ fn run_export(
 
     // A manifest can span several source connections, so batch per backend
     // (plan-32 §4): each batch then runs at that backend's own parallelism
-    // instead of one instance at a time across the whole export.
+    // instead of one instance at a time across the whole export — and a DIMSE
+    // C-MOVE connection moves every series the batch covers completely in one
+    // SERIES-level request.
     //
-    // `get_instance` — not `get_instance_object` — because the filesystem
-    // backend overrides it to return the real file path; going through objects
-    // would copy every local instance to a temp file first.
+    // Files, not objects, because the filesystem backend returns the real file
+    // path; going through objects would copy every local instance to a temp
+    // file first.
     let mut by_backend: Vec<(Arc<dyn DicomBackend>, Vec<RecordedInstance>)> = Vec::new();
     for (backend, inst) in manifest {
         match by_backend
@@ -399,20 +401,9 @@ fn run_export(
                 )
             })
             .collect();
-        crate::backend::run_batch_with(
+        backend.get_instance_files(
             &items,
-            backend.retrieve_parallelism(),
-            |item| {
-                backend.get_instance(
-                    &item.study_uid,
-                    &item.series_uid,
-                    &item.sop_uid,
-                    &item.sop_class_uid,
-                )
-            },
-            // Annotated: `is_scratch_retrieval(&path)` would otherwise pin the
-            // batch's item type to the unsized `Path` rather than `PathBuf`.
-            &mut |_, item, result: Result<PathBuf, _>| {
+            &mut |_, item, result| {
                 match result {
                     Ok(path) => {
                         if is_scratch_retrieval(&path) {
@@ -490,21 +481,6 @@ fn scratch_dir() -> Result<TempDirGuard, String> {
     Ok(TempDirGuard { path })
 }
 
-/// True for the throwaway file the default [`DicomBackend::get_instance`] writes
-/// for a backend that has no local file: `<os temp>/<uuid>.dcm`, directly in the
-/// OS temp directory. A file-backed backend returns a real archive path, which
-/// must never be deleted — hence checking both the parent directory and that the
-/// stem is a UUID.
-fn is_scratch_retrieval(path: &Path) -> bool {
-    path.parent() == Some(std::env::temp_dir().as_path())
-        && path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("dcm"))
-        && path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
-}
 
 /// A SOP UID reduced to characters every zip reader and filesystem accepts.
 fn safe_name(sop_uid: &str) -> String {
@@ -599,21 +575,6 @@ mod tests {
             },
         ));
         assert!(bundle_local_files(&mut ws).is_empty());
-    }
-
-    #[test]
-    fn only_uuid_named_temp_files_count_as_scratch() {
-        let temp = std::env::temp_dir();
-        assert!(is_scratch_retrieval(
-            &temp.join(format!("{}.dcm", uuid::Uuid::new_v4()))
-        ));
-        // A filesystem archive that happens to live under /tmp must survive.
-        assert!(!is_scratch_retrieval(&temp.join("CT001.dcm")));
-        assert!(!is_scratch_retrieval(
-            &temp
-                .join("archive")
-                .join(format!("{}.dcm", uuid::Uuid::new_v4()))
-        ));
     }
 
     #[test]

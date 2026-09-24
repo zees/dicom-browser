@@ -173,6 +173,10 @@ pub struct SeriesOverviewState {
     pub error: Option<String>,
     /// REG objects linking the rows, for the registration view (plan-44).
     pub registrations: RegistrationState,
+    /// Switch `view` to the registration view once a REG row shows up. Set
+    /// only on a tab's first run, and dropped once the series query is done or
+    /// the user picks a layout themselves — a re-open or rescan keeps theirs.
+    pub prefer_registrations: bool,
 }
 
 impl SeriesOverviewState {
@@ -187,6 +191,7 @@ impl SeriesOverviewState {
             paused: false,
             error: None,
             registrations: RegistrationState::default(),
+            prefer_registrations: false,
         }
     }
 

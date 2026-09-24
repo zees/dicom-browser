@@ -1,5 +1,6 @@
 use dicom_object::DefaultDicomObject;
 
+use crate::archive_tree_cache::SnapshotOrigin;
 use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
@@ -11,11 +12,26 @@ fn patient_sort_key(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
+/// What the status line says after a study's series list arrives.
+///
+/// A count of zero is a real answer and gets a sentence of its own: with
+/// plan-46 the row may come from a stored tree and name a study the archive no
+/// longer has, and "Loaded 0 series" reads like a successful load of nothing
+/// (plan-46 §9.1). The tree row says the same thing in place
+/// (`EMPTY_STUDY_NOTE`); this is the half the user sees without looking down.
+fn series_load_report(n: usize) -> String {
+    if n == 0 {
+        "This study has no series — it may have been removed from the archive.".to_owned()
+    } else {
+        format!("Loaded {n} series")
+    }
+}
+
 impl DicomBrowserApp {
     /// Status-line prefix identifying which browser tab a message belongs to.
     /// Empty for the active tab; `"[name] "` for background tabs, since several
     /// tabs can load concurrently.
-    fn tab_status_prefix(&self, bi: usize) -> String {
+    pub(super) fn tab_status_prefix(&self, bi: usize) -> String {
         if bi == self.active_browser {
             String::new()
         } else {
@@ -160,6 +176,9 @@ impl DicomBrowserApp {
         // moment a series is added to it — the mark alone would point at a node
         // whose children are out of date.
         if !truncated {
+            // Runs first: a patient it takes on is re-read whole, so the
+            // per-study refresh below must not query the same series again.
+            self.reload_marked_visible_patients(browser_ids, scopes, ctx);
             self.refresh_loaded_series_for_changes(browser_ids, scopes, ctx);
             self.discover_new_patients(browser_ids, scopes, ctx);
         }
@@ -177,7 +196,7 @@ impl DicomBrowserApp {
 
     /// Re-run any Patient Overview that asked for a rebuild, now that this
     /// tab's tree is current (plan-43 §6).
-    fn try_finish_overview_reload(&mut self, bi: usize, ctx: &egui::Context) {
+    pub(super) fn try_finish_overview_reload(&mut self, bi: usize, ctx: &egui::Context) {
         if !std::mem::take(&mut self.browser_tabs[bi].pending_overview_reload) {
             return;
         }
@@ -215,6 +234,62 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Let the feed drive the patient reload for what the user is actually
+    /// looking at (plan-47 §4.8).
+    ///
+    /// The manual action is the feature; this is a convenience built on it, and
+    /// two bounds keep a busy archive from turning into a query storm: only
+    /// patients whose node is **expanded**, and at most [`MAX_FEED_RELOADS`]
+    /// per report. Everything else stays marked and waits for the user.
+    fn reload_marked_visible_patients(
+        &mut self,
+        browser_ids: &[u64],
+        scopes: &[crate::backend::watch::ChangedScope],
+        ctx: &egui::Context,
+    ) {
+        /// How many patients one change report may re-query on its own.
+        const MAX_FEED_RELOADS: usize = 8;
+
+        for id in browser_ids {
+            let Some(bi) = self.browser_idx_by_id(*id) else {
+                continue;
+            };
+            let mut wanted: Vec<usize> = Vec::new();
+            for scope in scopes {
+                if wanted.len() >= MAX_FEED_RELOADS {
+                    break;
+                }
+                let tab = &self.browser_tabs[bi];
+                let Some(pi) = tab
+                    .patients
+                    .iter()
+                    .position(|p| p.patient_id == scope.patient_id)
+                else {
+                    continue; // `discover_new_patients` answers for those
+                };
+                if !tab.tree_state.patients_open.get(pi).copied().unwrap_or(false) {
+                    continue; // collapsed: the mark is signal enough
+                }
+                if crate::ui::tree_view::reload_blocked(
+                    &scope.patient_id,
+                    tab.loading_patients,
+                    &tab.reloading_patients,
+                )
+                .is_some()
+                    || wanted.contains(&pi)
+                {
+                    continue;
+                }
+                wanted.push(pi);
+            }
+            // Nothing above mutates the tree, so these positions are still the
+            // ones just resolved; `start_patient_reload` converts them to IDs.
+            for pi in wanted {
+                self.start_patient_reload(bi, pi, ctx);
+            }
+        }
+    }
+
     /// Re-query the series of changed studies that are **already loaded** in the
     /// tree, so a newly arrived series actually appears under its study.
     ///
@@ -249,6 +324,12 @@ impl DicomBrowserApp {
                                 && s.load_state == crate::backend::LoadState::Loaded
                         })
                 });
+                if self.browser_tabs[bi]
+                    .reloading_patients
+                    .contains(&scope.patient_id)
+                {
+                    continue; // a scoped reload is already re-reading this one
+                }
                 let entry = (scope.patient_id.clone(), study_uid.clone());
                 if loaded && !wanted.contains(&entry) {
                     wanted.push(entry);
@@ -741,42 +822,7 @@ impl DicomBrowserApp {
 
         let browser_id = tab.id;
         let query_gen = tab.query_generation;
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            for (study, loaded_series) in jobs {
-                let series = match backend.query_series(&study.study_uid) {
-                    Ok(series) => series,
-                    Err(e) => {
-                        log::warn!("re-read of study {} failed: {e}", study.study_uid);
-                        continue;
-                    }
-                };
-                let instances: Vec<(String, Vec<Instance>)> = loaded_series
-                    .into_iter()
-                    .filter_map(|series_uid| {
-                        let modality = series
-                            .iter()
-                            .find(|s| s.series_instance_uid == series_uid)?
-                            .modality
-                            .clone();
-                        backend
-                            .query_instances(&study.study_uid, &series_uid, &modality)
-                            .map_err(|e| log::warn!("re-read of series {series_uid} failed: {e}"))
-                            .ok()
-                            .map(|list| (series_uid, list))
-                    })
-                    .collect();
-                let _ = tx.send(TaskResult::StudyReloaded {
-                    browser_id,
-                    query_gen,
-                    study,
-                    series,
-                    instances,
-                });
-            }
-            ctx.request_repaint();
-        });
+        self.spawn_study_reread(browser_id, query_gen, backend, jobs, ctx);
     }
 
     /// Record that a filesystem study's series or instances were just read,
@@ -816,6 +862,7 @@ impl DicomBrowserApp {
         };
         if crate::app::tree_update::apply_study_reload(&mut cursor, study, series, instances) {
             tab.search_marks.clear();
+            restore_mark_ancestors(tab, study);
         }
     }
 
@@ -839,7 +886,6 @@ impl DicomBrowserApp {
         self.browser_tabs[bi].patients_load_progress = None;
         self.browser_tabs[bi].query_checkin = None;
         self.browser_tabs[bi].query_cancel = None;
-        self.browser_tabs[bi].browse_hint = BrowseHint::None;
         let showed_partials = self.browser_tabs[bi].partial_applied_at.take().is_some();
         if result.is_ok() {
             // The final result supersedes whatever partials are still queued.
@@ -865,6 +911,11 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].address,
                     self.browser_tabs[bi].patients.len()
                 );
+                // A complete, unfiltered answer: exactly what the next connect
+                // should paint (plan-46 §4.6). The tree is current, so it is no
+                // longer a view of the past.
+                self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
+                self.browser_tabs[bi].browse_hint = BrowseHint::None;
                 self.reread_studies_read_during_scan(bi, ui.ctx());
                 self.try_progress_pending_navigation(bi, ui.ctx());
                 self.try_finish_bundle_restore(browser_id, ui.ctx());
@@ -888,6 +939,8 @@ impl DicomBrowserApp {
                     self.browser_tabs[bi].address,
                     self.browser_tabs[bi].patients.len()
                 );
+                self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
+                self.browser_tabs[bi].browse_hint = BrowseHint::None;
                 self.try_progress_pending_navigation(bi, ui.ctx());
                 // A `.dwz` restore waits here: its viewer tabs can only be
                 // opened once the extracted archive has been indexed.
@@ -903,6 +956,13 @@ impl DicomBrowserApp {
                 self.browser_tabs[bi].partial_applied_at = None;
                 self.browser_tabs[bi].read_during_scan.clear();
                 let shown = self.browser_tabs[bi].patients.len();
+                // Whatever the query found before failing is still worth
+                // painting next time — but marked partial, so a probe against
+                // it can only answer `Unknown` (plan-46 §4.6). A tree that is
+                // still the painted snapshot is left alone; see
+                // `store_archive_snapshot`. The cached hint therefore stays up:
+                // nothing brought it up to date.
+                self.store_archive_snapshot(bi, false, SnapshotOrigin::Sweep);
                 if bi != self.active_browser || !self.try_open_tls_prompt_for_current_error(&msg) {
                     self.status = if shown > 0 {
                         format!("Error: {e} — showing the {shown} patient(s) found before it")
@@ -999,7 +1059,7 @@ impl DicomBrowserApp {
                 let n = self.browser_tabs[bi].patients[pi].studies[si].series.len();
                 self.browser_tabs[bi].patients[pi].studies[si].load_state =
                     crate::backend::LoadState::Loaded;
-                self.status = format!("{}Loaded {n} series", self.tab_status_prefix(bi));
+                self.status = format!("{}{}", self.tab_status_prefix(bi), series_load_report(n));
                 self.try_progress_pending_navigation(bi, ui.ctx());
             }
             Err(e) => {
@@ -1169,6 +1229,28 @@ impl DicomBrowserApp {
     }
 }
 
+/// Re-mark a study and its patient when a series that just appeared under it is
+/// marked (plan-47 §4.3.1).
+///
+/// A series the feed named before its row existed is marked on its own
+/// (`apply_change_report` says why), and a scoped reload clears the ancestor
+/// marks it answered at study level. The row arriving is the first moment the
+/// chain down to it can be drawn again — without it, a collapsed study would
+/// hide the very series the feed reported.
+fn restore_mark_ancestors(tab: &mut crate::app::browser_tab::BrowserTab, study: &StudyKey) {
+    let Some((pi, si)) = study.resolve(&tab.patients) else {
+        return;
+    };
+    let any_marked = tab.patients[pi].studies[si]
+        .series
+        .iter()
+        .any(|s| tab.changed_series.contains(&s.series_instance_uid));
+    if any_marked {
+        tab.changed_studies.insert(study.study_uid.clone());
+        tab.changed_patients.insert(study.patient_id.clone());
+    }
+}
+
 /// Apply one change-feed report to a single tab. Returns how many patients this
 /// newly marked.
 ///
@@ -1248,6 +1330,22 @@ mod tests {
     use crate::app::browser_tab::BrowserTab;
     use crate::backend::watch::ChangedScope;
     use crate::backend::{DicomAttribute, LoadState, Patient, Series, Study};
+
+    /// A study a cached tree still lists but the archive no longer has: the
+    /// expand issues a live `query_series`, which is what makes it safe, and
+    /// the empty answer has to *say* so rather than read as a quiet success
+    /// (plan-46 §9.1).
+    #[test]
+    fn a_study_the_archive_answered_with_nothing_says_so() {
+        let report = series_load_report(0);
+        assert!(report.contains("no series"), "{report}");
+        assert!(report.contains("removed from the archive"), "{report}");
+    }
+
+    #[test]
+    fn an_ordinary_series_load_still_reports_its_count() {
+        assert_eq!(series_load_report(7), "Loaded 7 series");
+    }
 
     fn series(uid: &str) -> Series {
         Series {
@@ -1510,5 +1608,43 @@ mod tests {
         let (inside, outside) = split(&["S1"], &["S1", "S_NEW"]);
         assert_eq!(inside, vec!["S1"]);
         assert!(outside);
+    }
+
+    // -- The mark chain after a deep reload (plan-47) ----------------------
+
+    #[test]
+    fn a_series_that_arrives_marked_re_marks_its_study_and_patient() {
+        // The feed marked a series before its row existed, and the scoped
+        // reload then answered the study-level mark. The row arriving is where
+        // the chain down to it gets drawn again.
+        let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1", "R2"])])]);
+        tab.changed_series.insert("R2".to_owned());
+
+        restore_mark_ancestors(
+            &mut tab,
+            &StudyKey {
+                patient_id: "P1".to_owned(),
+                study_uid: "S1".to_owned(),
+            },
+        );
+
+        assert!(tab.changed_studies.contains("S1"));
+        assert!(tab.changed_patients.contains("P1"));
+    }
+
+    #[test]
+    fn a_study_with_no_marked_series_is_left_unmarked() {
+        let mut tab = tab_with(vec![patient_with("P1", vec![study("S1", &["R1"])])]);
+
+        restore_mark_ancestors(
+            &mut tab,
+            &StudyKey {
+                patient_id: "P1".to_owned(),
+                study_uid: "S1".to_owned(),
+            },
+        );
+
+        assert!(tab.changed_studies.is_empty());
+        assert!(tab.changed_patients.is_empty());
     }
 }

@@ -77,10 +77,44 @@ The Browser displays a four-level hierarchy loaded from the active backend.
 | Double-click instance | Open attribute viewer in the Viewer panel |
 | Right-click any node | Open the context menu for that level |
 | Scroll while hovering | Scroll the tree |
+| **F5** | Reload the smallest scope around the selection — the selected patient, or the selected study when a study, series or instance is selected |
+| **Ctrl+F5** | Reload the whole tab, the same as the **⟳** button |
 
 ### Loading Indicators
 
-A small animated spinner appears next to a study or series node while its children are being fetched from the backend. The browser fetches lazily — series are loaded when a study is first expanded, and instances when a series is first expanded.
+A small animated spinner appears next to a study or series node while its children are being fetched from the backend. The browser fetches lazily — series are loaded when a study is first expanded, and instances when a series is first expanded. A spinner on a **patient** row means that patient is being reloaded (see below).
+
+### Reloading One Patient
+
+**Reload patient** (in the patient's context menu, its **kebab** button and the **Actions** menu, or **F5**) asks the archive about that one patient again and merges the answer into the tree in place. Studies that appeared are added, studies that are gone are removed, and everything else — your expanded nodes, your selection, and every series and instance list you have already loaded — is kept. **Reload study** does the same for a single study.
+
+What gets re-read is bounded by what you already have open: the patient's study list always, and the series (and instances) only of the studies that are currently loaded. A collapsed study stays collapsed and is fetched when you expand it, as usual.
+
+The status line reports what changed — *"Patient Doe, John: 1 study added, 1 study removed."* or *"Patient Doe, John is up to date."* If the query fails, **nothing is removed**: only an answer from the archive is evidence that something is gone.
+
+On a **file system** connection the reload reconciles just that patient's folders rather than re-walking the whole root. If the index cannot narrow the folder down — a flat layout, for instance — the tree is refreshed from the index without a rescan, and the status line says so; press **⟳** to rescan the folder.
+
+**⟳** is unchanged: it still means "re-ask the archive for everything", and it resets the tree.
+
+### Remembered Archive Views
+
+Reopening a remote archive shows its **last known patient and study list straight away**, marked *Cached view from 14:02 — updating…* above the tree, while the archive is asked for a current one in the background. You can browse, expand and open things in that list immediately; when the answer arrives the tree is reconciled in place, so your expanded nodes, your selection and anything you have already loaded are kept, and the marker disappears.
+
+Only the **patient and study levels** are remembered. Expanding a study always asks the archive for its series, and every retrieval, open, send, delete and export goes to the archive as usual — nothing is ever opened out of the stored list. If a study has been removed since the list was read, expanding it comes back empty and says so.
+
+Where the archive can answer *what changed* more cheaply than *list everything* — currently a DICOMweb server that offers a change feed — the update asks only that, and re-queries just the patients it names; the status line says what was checked. Where it cannot, which is most servers, the full query simply runs behind the list you are already reading. Either way a full query runs at least once every 24 hours (configurable), because no archive reports its changes perfectly.
+
+**⟳** always means "ask for everything again": it uses nothing stored and is shortened by nothing stored. Press it whenever something looks wrong.
+
+If a connection is set not to query on connect, the empty panel offers a **Show last known view** button, which paints the stored list without querying anything.
+
+The list is kept on this computer, in `archive_tree.db` beside the other caches (`%APPDATA%\dicom_browser` on Windows, `~/.config/dicom_browser` on Linux), and it holds patient names, IDs, birth dates and study descriptions. Turn it off for a whole workstation under **Settings → Preview → Remembered archive views**, or for one archive with that connection's **Remember this archive** setting. Turning either off **deletes** what is already stored, it does not merely stop adding to it.
+
+### Change Marks
+
+An amber **✚** next to a patient, study or series means that node differs from what you last saw: the server's change feed reported something there, or a reload found it. The mark is drawn on the deepest node that changed and on every node above it, so a collapsed patient still shows that something below it moved. Hovering a patient's mark explains that the patient can be reloaded to bring it up to date.
+
+Expanding a marked node clears its mark, and clears the patient's once nothing below it is marked any more.
 
 ### Search Highlights
 
@@ -142,8 +176,8 @@ Opened by **Series Overview** from a patient or study context menu. Shows every 
 - **Sort** by *Date* (series date and time, falling back to the study's) or *Name* (series description, falling back to the modality); the **↓ / ↑** button flips the direction. Series whose date cannot be read sort last in both directions rather than pretending to be the oldest.
 - **▦ Grid** is the card view above; **☰ Detailed list** puts one series per full-width row — a small preview, then modality, number and instance count, the description, and the date — which stays readable when the panel is narrow. Double-click, single click and the ⋮ menu work the same in both.
 - Hovering a card shows the full description, the instance the preview came from, and the Series Instance UID.
-- **🔗 Registrations** shows how the series are related by Spatial Registration (REG) objects. Every group of registered series is drawn as an indented tree with its **newest series at the root**, so a chain, a star and a circle all read top-down. Each link carries a chip: **REG** for a rigid registration, **DEF** for a deformable one (drawn with a dashed line), or `2×` when several registrations relate the same pair. The arrow points from the **moving** series to the **fixed** one — ↑ means the lower series was registered onto the one above. A link that would close a circle is listed under its row as *↺ also* instead of being drawn across the tree. Hover a chip for the registrations behind it; click it to open one in the Registration viewer. Series without any registration follow as cards under **Not registered**. A group is shown whole whenever any of its series matches the filter.
-- The REG objects are retrieved in the background once the series list is complete, and cached with the thumbnails, so they are read only once. When a registration names only a Frame of Reference for one side (no images), it is linked to every image series in that frame, which costs one instance header per image series. Registrations relating more than two image sets, or whose fixed and moving sides cannot be told apart, are not linked; the header counts them as *registration problems*, with the reasons on hover.
+- **🔗 Registrations** shows how the series are related by Spatial Registration (REG) objects. Every group of registered series is drawn as an indented tree with its **newest series at the root**, so a chain, a star and a circle all read top-down. Each link carries a chip: **REG** for a rigid registration, **DEF** for a deformable one (drawn with a dashed line), or `2×` when several registrations relate the same pair. The arrow points from the series that is transformed to the one that defines the registered frame of reference — ↑ means the lower series was registered onto the one above. The sides are named as in IHE-RO: for a rigid registration (MMRO-III) the arrow runs from the **secondary** to the **primary** image set, for a deformable one (DRRO) from the **source** to the **registered** image; the hover text names each side this way. A link that would close a circle is listed under its row as *↺ also* instead of being drawn across the tree. Hover a chip for the registrations behind it; click it to open one in the Registration viewer. Series without any registration follow as cards under **Not registered**. A group is shown whole whenever any of its series matches the filter.
+- The REG objects are retrieved in the background once the series list is complete, and cached with the thumbnails, so they are read only once. When a registration names only a Frame of Reference for one side (no images), it is linked to every image series in that frame, which costs one instance header per image series. Registrations relating more than two image sets, or whose primary and secondary (deformable: registered and source) sides cannot be told apart, are not linked; the header counts them as *registration problems*, with the reasons on hover.
 
 Thumbnails are cached on disk and shared by every connection to the same archive, so opening the same patient again is immediate. The cache is refreshed automatically: the series list is re-queried every time the overview is opened, new series appear with fresh thumbnails, and a series that has grown since its thumbnail was made is rebuilt. Cache size and thumbnail size are configurable under **Settings → Preview**, which also has a **Clear preview cache** button.
 
@@ -243,7 +277,7 @@ The status bar spans the full width at the bottom of the window.
 
 ### Settings Dialog
 
-Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port, download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
+Opened from **File → Settings…**. Application-level settings, grouped in tabs: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port, download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching, and remembered archive views), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
 
 **Store layout (Downloads).** On the **General** tab, sets the folder structure the tree's [**Download…**](context_menus.md#download) action writes: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)* — the same three choices a file system connection offers, using the same naming. It applies to every download, including one into a folder that is also a saved connection; a connection's own **Store layout** (below) governs data *sent* into that connection, not downloads.
 
@@ -258,11 +292,12 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **Type** | all | *DIMSE*, *DICOMWeb*, *FHIR*, or *File System* |
 | **Name (optional)** | all | Custom display label for the connection |
 | **Address** | all | Server address or path (hint text varies by type) |
+| **Remember this archive** | DIMSE / DICOMWeb / FHIR | What this connection may keep between sessions: *Show last view, then update* (default), *Update faster, but store nothing*, or *Always query in full*. See below. |
 | **Store layout** | File System | Folder structure used when data is *stored into* this folder: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)*. See below. |
 | **Watch folder** | File System | Notice changes made to the folder by other programs while it is open in a tab: *Watch for changes* (default), *Poll* with an interval, or *Off*. See below. |
 | **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
 | **Retrieve method** | DIMSE | *C-GET (default)* or *C-MOVE*. C-MOVE reveals **Local Move AET** and an optional **Local Move port** for the local receiver. |
-| **Retrieve mode** | DIMSE | *Series C-GET (default)* or *Parallel instance C-GET* |
+| **Retrieve mode** | DIMSE | *Series C-GET (default)* or *Parallel instance C-GET*; with C-MOVE, *Series C-MOVE (default)* or *Parallel instance C-MOVE*. With *Series C-MOVE*, a whole series (opened, exported, or all referenced by a structure set) is one series-level request, while a single object such as an RT Dose is fetched on its own, never with its series. *Parallel instance* fetches everything image by image, up to **max associations** at once. |
 | **DIMSE over TLS** | DIMSE | Enables TLS; reveals an optional **TLS server name** for certificate validation and the client-certificate fields below |
 | **Client certificate (optional)** | DIMSE / DICOMweb / FHIR | Path to a PEM certificate chain (leaf first) presented when the server asks for one (mutual TLS), with a **Browse…** picker and **✖** to clear. The subject and expiry date of the selected certificate are shown beneath the field, or an error if it cannot be read. |
 | **Client key (optional)** | DIMSE / DICOMweb / FHIR | Path to the PEM private key. Leave empty when the key is in the certificate file (combined PEM). Encrypted keys and `.pfx`/`.p12` archives are not supported — convert them with `openssl` first. |
@@ -287,6 +322,14 @@ left exactly where they are and are still found when reading, because folders ar
 scanned recursively and the index records each file's own full path — so a folder
 may freely hold both flat and nested files. Choose *Flat* to keep everything
 directly in the root.
+
+**Remember this archive (remote connections).** Governs whether this archive's patient and study list is kept on this computer between sessions — see [Remembered Archive Views](#remembered-archive-views) for what that does.
+
+- *Show last view, then update* (default) — the full behaviour: the stored list appears at once and is brought up to date behind you.
+- *Update faster, but store nothing* — no patient data is written to disk at all. Connecting is a full query, exactly as with *Always query in full*: with nothing stored there is no list to show first. What this adds is that the archive's change feed resumes where the last session left off, so a change made while the browser was closed still marks its patient. It is for a site that forbids patient data at rest, not a middle ground for speed.
+- *Always query in full* — remember nothing; every connect queries the archive completely, as before this feature existed.
+
+Switching a connection away from *Show last view, then update* **deletes** that archive's stored list immediately. A file system connection has no such setting: its own folder index already serves the same purpose.
 
 **Watch folder (File System).** While a folder connection is open in a tab, the
 browser can notice files that other programs add, change or remove and bring both

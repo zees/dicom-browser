@@ -15,21 +15,30 @@ pub enum RetrieveMethod {
     CMove,
 }
 
-/// How instances are retrieved via DIMSE.
+/// How instances are retrieved via DIMSE — series-level or parallel
+/// instance-level, for whichever [`RetrieveMethod`] is configured. The
+/// variant names (and stored values) predate C-MOVE support and say "Get";
+/// they apply to C-MOVE too.
 ///
-/// This selects the protocol operation for a *series* retrieval, and — since
-/// plan-32 — also the association budget for **every** multi-instance
-/// retrieval (RTSTRUCT reference images, KOS references, the RT bundle scan,
-/// ZIP/workspace export), via `DicomBackend::retrieve_parallelism`.
+/// Under C-GET this selects the protocol operation for a *series* retrieval,
+/// and — since plan-32 — also the association budget for **every**
+/// multi-instance retrieval (RTSTRUCT reference images, KOS references, the RT
+/// bundle scan, ZIP/workspace export), via `DicomBackend::retrieve_parallelism`.
+///
+/// Under C-MOVE the level is chosen by need (see `backend::dimse::cmove`), and
+/// every C-MOVE retrieval runs up to `max_associations` in parallel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum RetrieveMode {
-    /// Single SERIES-level C-GET association. Batches elsewhere also run one
+    /// C-GET: single SERIES-level association; batches elsewhere also run one
     /// instance at a time, honouring the same "one association" intent.
+    /// C-MOVE: a whole series — opened, exported, or completely covered by a
+    /// batch — is one SERIES-level move; single objects and partial series
+    /// are moved instance by instance.
     #[default]
     SeriesGet,
-    /// One IMAGE-level C-GET association per instance, run in parallel up to
+    /// One IMAGE-level retrieval per instance, run in parallel up to
     /// `max_associations`. Applies to every batch, not just series retrieval.
     ParallelInstanceGet,
 }
@@ -374,5 +383,64 @@ impl StoreLayout {
             StoreLayout::Patient => "Patient folder",
             StoreLayout::PatientStudySeries => "Patient / Study / Series folders",
         }
+    }
+}
+
+/// What a connection may remember about its archive between sessions
+/// (plan-46 §6.1).
+///
+/// **An opt-out.** Every variant below defaults to the full behaviour through
+/// `#[serde(default)]`, so a `connections.toml` written before this existed
+/// keeps parsing and gains the feature without being edited, and switching it
+/// off restores exactly what the app did before plan-46.
+///
+/// Only the remote kinds carry it. A filesystem connection keeps no snapshot —
+/// its own index already is one and already paints from it — so there would be
+/// nothing for this to switch (plan-46 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveCacheMode {
+    /// Paint the last known patient/study tree at once, then bring it up to
+    /// date with the cheapest delta this backend can answer.
+    #[default]
+    RememberAndUpdate,
+    /// Keep no patient data on disk. The probe's own state — a feed cursor, a
+    /// `_lastUpdated` instant, a capability flag — is still persisted, so
+    /// change markers survive a restart; connecting is a full query.
+    ///
+    /// With no snapshot there is no tree to apply a delta to, so this cannot
+    /// make *connecting* faster. It exists for a site that forbids PHI at rest,
+    /// not as a middle ground for performance.
+    ProbeStateOnly,
+    /// Remember nothing at all. Every connect is a full query, as before
+    /// plan-46.
+    Off,
+}
+
+impl ArchiveCacheMode {
+    pub const ALL: [ArchiveCacheMode; 3] = [
+        ArchiveCacheMode::RememberAndUpdate,
+        ArchiveCacheMode::ProbeStateOnly,
+        ArchiveCacheMode::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArchiveCacheMode::RememberAndUpdate => "Show last view, then update (recommended)",
+            ArchiveCacheMode::ProbeStateOnly => "Update faster, but store nothing",
+            ArchiveCacheMode::Off => "Always query in full",
+        }
+    }
+
+    /// Whether this mode stores the archive's patient and study rows.
+    pub fn stores_snapshot(self) -> bool {
+        matches!(self, ArchiveCacheMode::RememberAndUpdate)
+    }
+
+    /// Whether this mode persists a probe's own state (a feed cursor, a
+    /// capability flag). True for everything but [`Off`](Self::Off) — the state
+    /// is an integer, not patient data.
+    pub fn stores_probe_state(self) -> bool {
+        !matches!(self, ArchiveCacheMode::Off)
     }
 }

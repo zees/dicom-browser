@@ -28,7 +28,7 @@ Uses the same association parameters as all DIMSE services (see 6.2.7). No separ
 | Connection name | `name` | string | — | Optional human-readable label |
 | Calling AE title | `calling_ae_title` | string | `"DICOM_BROWSER"` | AE title used for outbound associations |
 | Retrieve method | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
-| Retrieve mode | `retrieve_mode` | string | `"series_get"` | `"series_get"` or `"parallel_instance_get"` |
+| Retrieve mode | `retrieve_mode` | string | `"series_get"` | `"series_get"` (series level where a whole series is needed) or `"parallel_instance_get"` (instance level, in parallel). Applies to C-GET and C-MOVE despite the names; see 5.2.7.3 and 5.2.7.5 |
 | C-MOVE AE title | `move_aet` | string | (calling AET) | Local AE title advertised to SCP as C-MOVE destination |
 | C-MOVE port | `move_port` | integer | (derived from AET) | Local TCP port for the transient C-MOVE SCP listener |
 | Connection timeout | `connection_timeout_secs` | integer | `10` | TCP connect and association establishment timeout |

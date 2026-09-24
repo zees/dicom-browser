@@ -91,6 +91,10 @@ impl DicomBrowserApp {
                         &tab.patients,
                         &tab.selection,
                         &open_attribute_files,
+                        tree_view::ReloadState {
+                            loading_patients: tab.loading_patients,
+                            reloading: &tab.reloading_patients,
+                        },
                         has_ref_backend,
                         has_delete_backend,
                         has_fhir_backend,
@@ -154,6 +158,40 @@ impl DicomBrowserApp {
                         }],
                         ui,
                     );
+                }
+            }
+
+            // F5 reloads the smallest scope enclosing the selection; Ctrl+F5 is
+            // the whole-tab refresh the toolbar button runs (plan-47 §4.7).
+            // Scoped to the hovered Tree View area, like the other tree
+            // shortcuts, and suppressed while a text field has the keyboard.
+            if ui.rect_contains_pointer(area_rect) && !ui.ctx().egui_wants_keyboard_input() {
+                let (scoped, full) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5),
+                    )
+                });
+                if full {
+                    self.refresh_tab_from_backend(self.active_browser);
+                } else if scoped {
+                    let sel = self.browser_tabs[self.active_browser].selection.clone();
+                    match (sel.patient_idx, sel.study_idx) {
+                        // A series or instance selection reloads its study:
+                        // that is the smallest scope the archive can be asked
+                        // about as a whole.
+                        (Some(pi), Some(si)) => {
+                            self.start_study_reload(self.active_browser, pi, si, ui.ctx());
+                        }
+                        (Some(pi), None) => {
+                            self.start_patient_reload(self.active_browser, pi, ui.ctx());
+                        }
+                        _ => {
+                            self.status = "Select a patient or study in the tree to reload it, \
+                                           or press Ctrl+F5 to reload the whole tab."
+                                .to_owned();
+                        }
+                    }
                 }
             }
 
@@ -397,9 +435,17 @@ impl DicomBrowserApp {
     /// empty-state hints and the patient/study tree.
     pub(super) fn show_browser_body(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading("Patients / Studies");
+            ui.heading("Patients");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(" ⟳ ").on_hover_text("Refresh").clicked() {
+                if ui
+                    .small_button(" ⟳ ")
+                    .on_hover_text(
+                        "Refresh.\n\nAsks the archive for its whole patient and study list \
+                         again — it does not use, and is not shortened by, anything stored \
+                         from an earlier session.",
+                    )
+                    .clicked()
+                {
                     self.refresh_tab_from_backend(self.active_browser);
                 }
                 // The folder changed underneath us and the index has already
@@ -470,6 +516,27 @@ impl DicomBrowserApp {
             ui.ctx().request_repaint();
         }
 
+        // A tree painted from the stored snapshot says so, and says what is
+        // being done about it (plan-46 §5). While the update runs this sits
+        // under the spinner; after *Show last known view* it stands alone,
+        // because nothing is updating it.
+        if let crate::app::types::BrowseHint::Cached {
+            fetched_at,
+            complete,
+        } = self.browser_tabs[self.active_browser].browse_hint
+        {
+            let updating = self.browser_tabs[self.active_browser].loading_patients;
+            ui.label(
+                RichText::new(cached_view_line(fetched_at, complete, updating))
+                    .color(Color32::from_rgb(0x80, 0x80, 0x90)),
+            )
+            .on_hover_text(
+                "This list was stored on this computer the last time the archive was \
+                 queried. Series and images are never stored — opening anything here \
+                 fetches it from the archive as usual.",
+            );
+        }
+
         // A stopped query keeps the patients it had found (plan-45), so say
         // the list is partial above them.
         if !self.browser_tabs[self.active_browser].loading_patients
@@ -488,6 +555,7 @@ impl DicomBrowserApp {
 
         // Empty-state hint: connected without querying, or the last
         // query timed out. Both ask the user to search.
+        let mut show_last_known = false;
         if !self.browser_tabs[self.active_browser].loading_patients
             && self.browser_tabs[self.active_browser].patients.is_empty()
         {
@@ -502,6 +570,17 @@ impl DicomBrowserApp {
                         )
                         .weak(),
                     );
+                    // The user asked not to query, so nothing is queried — but
+                    // a tree stored from an earlier session costs nothing to
+                    // show (plan-46 §5).
+                    show_last_known = ui
+                        .button("Show last known view")
+                        .on_hover_text(
+                            "Show this archive's patient and study list as it was the last \
+                             time it was queried, without querying it now. Nothing is \
+                             refreshed until you press ⟳.",
+                        )
+                        .clicked();
                 }
                 crate::app::types::BrowseHint::Stopped(secs) => {
                     ui.add_space(8.0);
@@ -518,8 +597,12 @@ impl DicomBrowserApp {
                         .weak(),
                     );
                 }
-                crate::app::types::BrowseHint::None => {}
+                crate::app::types::BrowseHint::None
+                | crate::app::types::BrowseHint::Cached { .. } => {}
             }
+        }
+        if show_last_known {
+            self.show_last_known_view(self.active_browser);
         }
 
         let open_attribute_files = self.open_attribute_files();
@@ -543,7 +626,9 @@ impl DicomBrowserApp {
                         patients: &tab.changed_patients,
                         studies: &tab.changed_studies,
                         series: &tab.changed_series,
+                        reloading: &tab.reloading_patients,
                     },
+                    tab.loading_patients,
                     &tab.instance_refs,
                     has_ref_backend,
                     has_delete_backend,
@@ -666,5 +751,79 @@ impl DicomBrowserApp {
                 self.connect_to_address();
             }
         });
+    }
+}
+
+/// The one-line header over a tree painted from the stored snapshot
+/// (plan-46 §5).
+///
+/// It names the clock time the list was fetched, because "2 hours ago" is the
+/// thing the user would have to compute anyway to decide whether to press ⟳.
+/// `updating` is what separates the two states this hint covers: a refresh
+/// running behind the tree, and *Show last known view*, where nothing is.
+fn cached_view_line(fetched_at: std::time::SystemTime, complete: bool, updating: bool) -> String {
+    let when: chrono::DateTime<chrono::Local> = fetched_at.into();
+    let when = when.format("%H:%M").to_string();
+    let what = if complete {
+        format!("Cached view from {when}")
+    } else {
+        // The query that produced it was stopped or failed partway, so the list
+        // itself may be short — saying only "cached" would overstate it.
+        format!("Partial cached view from {when}")
+    };
+    if updating {
+        format!("{what} — updating…")
+    } else {
+        format!("{what} — press ⟳ to update")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_view_line;
+    use std::time::{Duration, SystemTime};
+
+    fn line(complete: bool, updating: bool) -> String {
+        cached_view_line(
+            SystemTime::now() - Duration::from_secs(3600),
+            complete,
+            updating,
+        )
+    }
+
+    #[test]
+    fn a_refreshing_cached_view_says_both_that_it_is_cached_and_that_it_is_moving() {
+        let text = line(true, true);
+        assert!(text.starts_with("Cached view from "), "{text}");
+        assert!(text.ends_with(" — updating…"), "{text}");
+    }
+
+    /// After *Show last known view* nothing is updating it, and saying
+    /// "updating…" would be a claim about work that is not happening.
+    #[test]
+    fn a_view_nothing_is_updating_points_at_the_refresh_button_instead() {
+        let text = line(true, false);
+        assert!(text.ends_with(" — press ⟳ to update"), "{text}");
+    }
+
+    /// A snapshot from a stopped or failed query may be short, so the header
+    /// must not present it as the whole list.
+    #[test]
+    fn an_incomplete_snapshot_says_partial() {
+        assert!(line(false, true).starts_with("Partial cached view from "));
+        assert!(!line(true, true).starts_with("Partial"));
+    }
+
+    #[test]
+    fn the_line_names_a_clock_time_the_user_can_act_on() {
+        let text = line(true, true);
+        let when = text
+            .trim_start_matches("Cached view from ")
+            .split(' ')
+            .next()
+            .unwrap();
+        let (h, m) = when.split_once(':').expect("HH:MM");
+        assert!(h.len() == 2 && m.len() == 2, "{text}");
+        assert!(h.parse::<u32>().unwrap() < 24 && m.parse::<u32>().unwrap() < 60);
     }
 }

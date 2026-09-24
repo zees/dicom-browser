@@ -143,6 +143,16 @@ pub struct SettingsDialog {
     preview_cache_stats: Option<crate::preview_cache::CacheStats>,
     /// RT scan cache size as of the last time the Preview tab measured it.
     rt_cache_stats: Option<crate::rt_bundle_cache::RtCacheStats>,
+    // ── Archive tree cache (plan-46) ────────────────────────────────────────
+    /// Site-wide master switch. Always wins over a connection's own
+    /// *Remember this archive* setting, which is the per-archive refinement.
+    archive_tree_cache: bool,
+    archive_tree_cache_mb: u64,
+    archive_tree_max_age_hours: u64,
+    /// True once the user turned the master switch off in this session, so the
+    /// stored trees are wiped on Save rather than merely orphaned.
+    archive_tree_cache_turned_off: bool,
+    archive_tree_stats: Option<crate::archive_tree_cache::TreeCacheStats>,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -195,6 +205,11 @@ impl Default for SettingsDialog {
             series_preview_cache_mb: 512,
             preview_cache_stats: None,
             rt_cache_stats: None,
+            archive_tree_cache: true,
+            archive_tree_cache_mb: 256,
+            archive_tree_max_age_hours: 24,
+            archive_tree_cache_turned_off: false,
+            archive_tree_stats: None,
         }
     }
 }
@@ -230,6 +245,11 @@ impl SettingsDialog {
         self.series_preview_cache_mb = s.series_preview_cache_mb;
         self.preview_cache_stats = None;
         self.rt_cache_stats = None;
+        self.archive_tree_cache = s.archive_tree_cache;
+        self.archive_tree_cache_mb = s.archive_tree_cache_mb;
+        self.archive_tree_max_age_hours = s.archive_tree_max_age_hours;
+        self.archive_tree_cache_turned_off = false;
+        self.archive_tree_stats = None;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
@@ -614,6 +634,113 @@ The next \"Patient Overview\" re-reads every RT object.",
             {
                 rt_cache.clear();
                 self.rt_cache_stats = Some(rt_cache.stats());
+            }
+        });
+
+        self.show_archive_tree_cache_block(ui);
+    }
+
+    /// The archive tree cache (plan-46): the last known patient/study list per
+    /// remote archive, so reopening one paints instantly.
+    ///
+    /// This is the only one of the three stores that holds an archive's *whole*
+    /// patient list, so it carries its disclosure here rather than leaving it
+    /// to the per-connection hover text. Per-archive control lives in the
+    /// connection settings, not here (plan-46 §6).
+    fn show_archive_tree_cache_block(&mut self, ui: &mut egui::Ui) {
+        let cache = crate::archive_tree_cache::ArchiveTreeCache::open_default();
+        if self.archive_tree_stats.is_none() {
+            self.archive_tree_stats = Some(cache.stats());
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Remembered archive views").strong());
+
+        let before = self.archive_tree_cache;
+        ui.checkbox(
+            &mut self.archive_tree_cache,
+            "Remember each archive's patient and study list",
+        )
+        .on_hover_text(
+            "When a remote archive is reopened, show its last known patient and study list \
+             at once while it is brought up to date in the background.\n\n\
+             Patient names, IDs, birth dates and study descriptions are stored on this \
+             computer. Series, instances and images are never stored by this setting. \
+             Individual archives can be excluded in Connection settings.",
+        );
+        if self.archive_tree_cache != before {
+            self.dirty = true;
+            if !self.archive_tree_cache {
+                // Remembered so Save wipes what is stored; turning it back on
+                // before saving cancels that, and nothing has been deleted yet.
+                self.archive_tree_cache_turned_off = true;
+            } else {
+                self.archive_tree_cache_turned_off = false;
+            }
+        }
+
+        ui.add_enabled_ui(self.archive_tree_cache, |ui| {
+            Grid::new("settings_archive_tree_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Cache limit:");
+                    let before = self.archive_tree_cache_mb;
+                    ui.add(
+                        egui::Slider::new(&mut self.archive_tree_cache_mb, 16..=2048).suffix(" MB"),
+                    )
+                    .on_hover_text(
+                        "Whole archives are dropped, least recently opened first, to stay \
+                         under this.",
+                    );
+                    if self.archive_tree_cache_mb != before {
+                        self.dirty = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Full refresh every:");
+                    let before = self.archive_tree_max_age_hours;
+                    ui.add(
+                        egui::Slider::new(&mut self.archive_tree_max_age_hours, 1..=168)
+                            .suffix(" h"),
+                    )
+                    .on_hover_text(
+                        "A remembered list is normally updated by asking the archive only \
+                         what changed. No archive can answer that perfectly, so a full \
+                         query runs at least this often — in the background, behind the \
+                         list you are already browsing.",
+                    );
+                    if self.archive_tree_max_age_hours != before {
+                        self.dirty = true;
+                    }
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let stats = self.archive_tree_stats.unwrap_or_default();
+            ui.label(format!(
+                "Stored: {} archive(s), {} patient(s), {} study(ies), {:.1} MB",
+                stats.archives,
+                stats.patients,
+                stats.studies,
+                stats.bytes as f64 / (1024.0 * 1024.0)
+            ));
+            if ui
+                .button("Clear cached archive views")
+                .on_hover_text(format!(
+                    "{}
+
+The next connect to each archive queries it in full.",
+                    cache.path().display()
+                ))
+                .clicked()
+            {
+                cache.clear();
+                self.archive_tree_stats = Some(cache.stats());
             }
         });
     }
@@ -1080,6 +1207,27 @@ The next \"Patient Overview\" re-reads every RT object.",
 
     pub fn applied_series_preview_cache_mb(&self) -> u64 {
         self.series_preview_cache_mb
+    }
+
+    pub fn applied_archive_tree_cache(&self) -> bool {
+        self.archive_tree_cache
+    }
+
+    pub fn applied_archive_tree_cache_mb(&self) -> u64 {
+        self.archive_tree_cache_mb
+    }
+
+    pub fn applied_archive_tree_max_age_hours(&self) -> u64 {
+        self.archive_tree_max_age_hours
+    }
+
+    /// Whether the master switch was turned **off** during this session.
+    ///
+    /// The app wipes the stored trees on Save when it was: a cache that is
+    /// switched off must discard what it holds, not merely stop adding to it
+    /// (plan-46 §6.1).
+    pub fn archive_tree_cache_turned_off(&self) -> bool {
+        self.archive_tree_cache_turned_off
     }
 
     pub fn applied_text_colors(&self) -> TextColors {

@@ -9,7 +9,7 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, info, trace, warn};
 
-use super::db::records_for_scope;
+use super::db::{file_paths_for_patient_in_root, records_for_scope};
 use super::db::{
     ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance, load_all_for_root,
     load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
@@ -533,6 +533,40 @@ pub(super) fn open_series_object(path: &std::path::Path) -> Option<DefaultDicomO
 // Watch capability (plan-35)
 // ---------------------------------------------------------------------------
 
+/// The shallowest directories under `root` that hold `files` — one per
+/// first-level subdirectory — or `None` when a file sits in the root itself
+/// (plan-47 §4.6).
+///
+/// Shallowest rather than the exact common ancestor of each group, because the
+/// point is to catch what is *not* indexed yet: under the default
+/// `PatientStudySeries` layout the first level is the patient directory, so a
+/// study subfolder added since the last scan is inside the reconciled subtree.
+/// Stopping at the common ancestor of the known files would exclude exactly
+/// that folder whenever the patient currently has a single series.
+///
+/// `None` means "no narrowing was possible" — never "nothing changed".
+fn collapse_to_ancestors(files: &[String], root: &std::path::Path) -> Option<Vec<PathBuf>> {
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let dir = std::path::Path::new(file).parent()?;
+        let Ok(relative) = dir.strip_prefix(root) else {
+            continue; // indexed under a different root; not ours to reconcile
+        };
+        let Some(first) = relative.components().next() else {
+            // The file lives directly in the root, so the only subtree that
+            // contains it is the root: narrowing achieved nothing.
+            return None;
+        };
+        let top = root.join(first);
+        if !kept.contains(&top) {
+            kept.push(top);
+        }
+    }
+    // A patient with no indexed file: there is nothing to narrow *to*, and an
+    // empty path list would read as "reconcile nothing".
+    (!kept.is_empty()).then_some(kept)
+}
+
 impl WatchableRoot for FilesystemBackend {
     fn watch_root(&self) -> PathBuf {
         self.root_path.clone()
@@ -543,6 +577,27 @@ impl WatchableRoot for FilesystemBackend {
             return Ok(IndexDelta::default());
         }
         self.with_db_connection(|conn| self.sync_paths_in(conn, paths))
+    }
+
+    /// The shallowest directories under the root that hold this patient's
+    /// indexed files (plan-47 §4.6).
+    ///
+    /// Under [`StoreLayout::PatientStudySeries`] this is exactly the patient
+    /// directory, so `sync_paths` on it reconciles the whole subtree and a
+    /// *new study subfolder* is found too. Under a flat or foreign layout the
+    /// set degenerates to the root, and the answer is an honest `None` rather
+    /// than a root-wide walk dressed up as a scoped one.
+    fn patient_paths(&self, patient_id: &str) -> Result<Option<Vec<PathBuf>>, BackendError> {
+        if patient_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let root = self.root_path_str();
+        let files = self
+            .with_db_connection(|conn| file_paths_for_patient_in_root(conn, patient_id, &root))?;
+        Ok(collapse_to_ancestors(
+            &files,
+            std::path::Path::new(&self.root_path),
+        ))
     }
 
     /// `group_into_patients` over `records_for_scope` — the same grouping a

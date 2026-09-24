@@ -144,6 +144,23 @@ pub(super) fn draw_crosshair(painter: &egui::Painter, rect: Rect) {
     );
 }
 
+/// Registration edit guide: a dashed circle in the secondary image set's
+/// amber around the viewport centre. A drag starting inside shifts the
+/// secondary, one starting outside rotates it about the crosshair.
+pub(super) fn draw_reg_edit_guide(painter: &egui::Painter, rect: Rect, radius: f32) {
+    const DASHES: usize = 36;
+    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 191, 0, 140));
+    let center = rect.center();
+    let at = |k: f32| {
+        let a = k / DASHES as f32 * std::f32::consts::TAU;
+        center + Vec2::angled(a) * radius
+    };
+    for k in 0..DASHES {
+        let k = k as f32;
+        painter.line_segment([at(k), at(k + 0.6)], stroke);
+    }
+}
+
 /// Viewport label (top-left) plus the patient-orientation labels (R/L/A/P/S/I)
 /// on each edge, when the IOP is known.
 ///

@@ -156,54 +156,23 @@ pub fn paint_card_menu(
 // Header
 // ---------------------------------------------------------------------------
 
-/// Each panel's own header row: right-aligned controls only (the RT panel's
-/// Rescan button, the Series panel's thumbnail progress). Both panels open with
-/// exactly this.
+/// Each panel's one header row: the layout switch (grid / list, plus the
+/// registration view where `show_registrations`) and the panel's `leading`
+/// extras on the left, its `trailing` controls — Rescan, progress — right-
+/// aligned on the same line. Both panels open with exactly this.
 ///
-/// It used to carry the patient name/ID and a study-scope line as well. The
-/// combined Patient Overview tab prints those once above both halves, and its
-/// single patient-level trigger means the scope is always the whole patient —
-/// so neither belongs in a per-panel header any more.
-pub fn show_panel_header(ui: &mut Ui, trailing: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
-    });
-}
-
-/// Accent colour of the two overview panels.
-pub const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
-
-/// The control row both panels carry: filter, sort key, sort direction and the
-/// grid/list switch, followed by whatever else the panel wants on the line.
-///
-/// Everything it touches is display-only — see `model::overview_view`.
-///
-/// `show_sort` is `false` in the combined Patient Overview tab, where one sort
-/// control above the split drives both panels' `opts.sort`/`opts.descending`
-/// directly — a second one here would let the two disagree.
-///
-/// `show_registrations` adds the registration view's button, which only the
-/// Series Overview has (plan-44).
-pub fn show_view_controls(
+/// Everything `opts` carries is display-only — see `model::overview_view`.
+/// Filter and sort are not drawn here: the combined Patient Overview tab draws
+/// one copy of each above the split and writes them into both panels' `opts`,
+/// so the two halves can never disagree.
+pub fn show_panel_header(
     ui: &mut Ui,
     opts: &mut OverviewViewOptions,
-    id_salt: &str,
-    show_sort: bool,
     show_registrations: bool,
-    extras: impl FnOnce(&mut Ui),
+    leading: impl FnOnce(&mut Ui),
+    trailing: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut opts.filter)
-                .hint_text("Filter…")
-                .desired_width(110.0),
-        );
-
-        if show_sort {
-            sort_controls(ui, opts, id_salt);
-        }
-
-        ui.separator();
+    ui.horizontal(|ui| {
         view_mode_button(ui, opts, OverviewViewMode::Grid, "▦", "Grid of cards");
         view_mode_button(ui, opts, OverviewViewMode::List, "☰", "Detailed list");
         if show_registrations {
@@ -216,10 +185,13 @@ pub fn show_view_controls(
                  the newest series at the root",
             );
         }
-
-        extras(ui);
+        leading(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
     });
 }
+
+/// Accent colour of the two overview panels.
+pub const ACCENT: Color32 = Color32::from_rgb(0x18, 0x5f, 0xa5);
 
 /// The sort key combo box plus the direction-flip button — factored out so the
 /// combined Patient Overview tab can draw one shared copy above the split.

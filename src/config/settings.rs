@@ -126,6 +126,26 @@ pub struct AppSettings {
     /// least-recently-used rows at startup.
     #[serde(default = "default_series_preview_cache_mb")]
     pub series_preview_cache_mb: u64,
+    /// Site-wide master switch for the archive tree cache (plan-46).
+    ///
+    /// The per-connection `archive_cache` field is the per-archive refinement;
+    /// this is the site-wide "no" and always wins. Turning it off **deletes**
+    /// what is stored rather than merely stopping new writes.
+    #[serde(default = "default_archive_tree_cache")]
+    pub archive_tree_cache: bool,
+    /// Cap on the archive tree cache, in megabytes. Enforced by evicting whole
+    /// snapshots least-recently-used first, at startup.
+    #[serde(default = "default_archive_tree_cache_mb")]
+    pub archive_tree_cache_mb: u64,
+    /// How long a stored snapshot may go without a **full** sweep before one is
+    /// run at connect regardless of what a probe says (plan-46 §4.6).
+    ///
+    /// No probe is exact — a census sees additions and deletions but not
+    /// in-place edits, a feed only reports what its server logs — so an archive
+    /// that is only ever probed still gets re-grounded on this schedule, in the
+    /// background, under a painted tree.
+    #[serde(default = "default_archive_tree_max_age_hours")]
+    pub archive_tree_max_age_hours: u64,
     /// Folder layout used by the tree's "Download…" action (plan-42). Kept
     /// separate from a filesystem *connection*'s `store_layout`: a download
     /// target is picked ad hoc and is usually not a saved connection at all, so
@@ -264,6 +284,22 @@ fn default_series_preview_cache_mb() -> u64 {
     512
 }
 
+/// Default-on, with the disclosure in Settings: the alternative is that the
+/// feature effectively does not exist for anyone who never opens Settings.
+/// A site that forbids patient data at rest turns it off here, or per
+/// connection (plan-46 §8).
+fn default_archive_tree_cache() -> bool {
+    true
+}
+
+fn default_archive_tree_cache_mb() -> u64 {
+    crate::archive_tree_cache::DEFAULT_MAX_BYTES / (1024 * 1024)
+}
+
+fn default_archive_tree_max_age_hours() -> u64 {
+    24
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -291,6 +327,9 @@ impl Default for AppSettings {
             series_preview_thumb_px: default_series_preview_thumb_px(),
             series_preview_parallel: default_series_preview_parallel(),
             series_preview_cache_mb: default_series_preview_cache_mb(),
+            archive_tree_cache: default_archive_tree_cache(),
+            archive_tree_cache_mb: default_archive_tree_cache_mb(),
+            archive_tree_max_age_hours: default_archive_tree_max_age_hours(),
             download_store_layout: StoreLayout::default(),
             download_dir: None,
         }

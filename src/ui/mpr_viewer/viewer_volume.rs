@@ -3,9 +3,9 @@ use std::sync::Arc;
 use crate::config::{
     ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
 };
-use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame};
+use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame, RigidAdjustment};
 
-use super::{BaseImageSet, MprViewer};
+use super::{BaseImageSet, InfoPaneKind, MaximizedQuadrant, MprViewer};
 
 type PrepareForBuildResult = (
     Vec<RawFrame>,
@@ -200,10 +200,90 @@ impl MprViewer {
         self.reg_secondary_iop = Some(iop);
         self.reg_matrix_fwd = Some(reg_matrix_fwd);
         self.reg_matrix_inv = Some(reg_matrix_inv);
+        self.reg_matrix_loaded = Some((reg_matrix_fwd, reg_matrix_inv));
+        // A workspace restore may have run before the REG arrived; its edit is
+        // applied here rather than dropped.
+        let (adjustment, show_original) = self
+            .pending_reg_adjustment
+            .take()
+            .unwrap_or((RigidAdjustment::IDENTITY, false));
+        self.reg_adjustment = adjustment;
+        self.reg_show_original = show_original;
+        self.refresh_reg_matrices();
+        let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;
+        // A registration tab has nothing for the 3D pane to show, so bring up
+        // the Overlay pane in place of the automatic defaults (3D, or the
+        // initial MLC view that has no plan here). Any other pane was chosen
+        // on purpose — by the user while the secondary loaded, or by a
+        // workspace restore — and is kept.
+        if matches!(
+            self.active_info_pane,
+            InfoPaneKind::ThreeD | InfoPaneKind::MlcView
+        ) {
+            self.active_info_pane = InfoPaneKind::Registration;
+            // The Overlay pane cannot be maximized.
+            if self.maximized_quadrant == Some(MaximizedQuadrant::InfoPane) {
+                self.maximized_quadrant = None;
+            }
+        }
         for vp in &mut self.viewports {
             vp.invalidate();
+        }
+    }
+
+    /// Registration edit mode is on and there is a registration to edit.
+    pub(super) fn reg_edit_active(&self) -> bool {
+        self.reg_edit_mode && self.reg_secondary.is_some() && self.reg_matrix_loaded.is_some()
+    }
+
+    /// Whether the registration differs from the one loaded from the REG.
+    pub(super) fn reg_adjusted(&self) -> bool {
+        !self.reg_adjustment.is_identity()
+    }
+
+    /// Whether the registration as loaded is displayed in place of the
+    /// edited one.
+    pub(super) fn reg_showing_original(&self) -> bool {
+        self.reg_show_original && self.reg_adjusted()
+    }
+
+    /// Switch the display between the registration as loaded and the edited
+    /// one; the edits are kept either way. The caller marks the viewports
+    /// dirty.
+    pub(super) fn set_reg_show_original(&mut self, original: bool) {
+        self.reg_show_original = original;
+        self.refresh_reg_matrices();
+    }
+
+    /// Apply a further rigid step to the secondary image set. Editing always
+    /// acts on the edited registration, so the display switches back to it.
+    /// The caller marks the viewports dirty.
+    pub(super) fn adjust_registration(&mut self, step: impl FnOnce(&mut RigidAdjustment)) {
+        self.reg_show_original = false;
+        step(&mut self.reg_adjustment);
+        self.refresh_reg_matrices();
+    }
+
+    /// Drop every edit, back to the registration as loaded. The caller marks
+    /// the viewports dirty.
+    pub(super) fn reset_registration_adjustment(&mut self) {
+        self.reg_adjustment = RigidAdjustment::IDENTITY;
+        self.reg_show_original = false;
+        self.refresh_reg_matrices();
+    }
+
+    pub(super) fn refresh_reg_matrices(&mut self) {
+        if let Some((fwd, inv)) = &self.reg_matrix_loaded {
+            let adjustment = if self.reg_show_original {
+                RigidAdjustment::IDENTITY
+            } else {
+                self.reg_adjustment
+            };
+            let (fwd, inv) = adjustment.apply(fwd, inv);
+            self.reg_matrix_fwd = Some(fwd);
+            self.reg_matrix_inv = Some(inv);
         }
     }
 

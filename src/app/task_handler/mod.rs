@@ -1,8 +1,12 @@
 use super::DicomBrowserApp;
 use super::types::TaskResult;
 
+mod archive_cache;
 mod browser;
 mod misc;
+mod patient_reload;
+
+pub(in crate::app) use patient_reload::drop_answered_patient_mark;
 mod mpr;
 mod rt;
 mod series_overview;
@@ -114,6 +118,22 @@ impl DicomBrowserApp {
                     scopes,
                     truncated,
                 } => self.on_changes_polled(&browser_ids, &scopes, truncated, ui.ctx()),
+                TaskResult::CachedTreeLoaded {
+                    browser_id,
+                    query_gen,
+                    patients,
+                    fetched_at,
+                    complete,
+                } => self
+                    .on_cached_tree_loaded(browser_id, query_gen, patients, fetched_at, complete),
+                TaskResult::ArchiveDeltaApplied {
+                    browser_id,
+                    query_gen,
+                    summary,
+                    scopes,
+                    fresh,
+                } => self
+                    .on_archive_delta_applied(browser_id, query_gen, &summary, &scopes, fresh, ui),
                 TaskResult::PatientsPartial {
                     browser_id,
                     query_gen,
@@ -126,6 +146,24 @@ impl DicomBrowserApp {
                     series,
                     instances,
                 } => self.on_study_reloaded(browser_id, query_gen, &study, series, instances),
+                TaskResult::PatientReloaded {
+                    browser_id,
+                    query_gen,
+                    patient_id,
+                    study_uid,
+                    filtered,
+                    index_only,
+                    result,
+                } => self.on_patient_reloaded(
+                    browser_id,
+                    query_gen,
+                    &patient_id,
+                    study_uid.as_deref(),
+                    filtered,
+                    index_only,
+                    result,
+                    ui.ctx(),
+                ),
                 TaskResult::PatientsLoaded {
                     browser_id,
                     query_gen,

@@ -34,7 +34,6 @@ use crate::model::{
 use crate::ui::overview_common::{
     CARD_GAP, CARD_H, CARD_W, CardColors, LIST_BOX, TextCursor, allocate_list_row, card_box_rect,
     card_colors, card_menu_rect, grid_columns, paint_card_bg, paint_card_menu, show_panel_header,
-    show_view_controls,
 };
 use crate::ui::tree_view::{TreeAction, series_menu, wire_row_menu};
 
@@ -59,6 +58,11 @@ pub enum SeriesOverviewAction {
         study_uid: String,
         series_uid: String,
     },
+    /// Re-run this half from scratch: drop the patient's cached thumbnails
+    /// and re-query every study in the tab's scope. The escape hatch for a
+    /// series edited in place under an unchanged UID, and for an archive that
+    /// reports no changes of its own.
+    Rescan,
     /// Stop the thumbnail queue.
     Stop,
     /// Restart the thumbnail queue over what is still pending.
@@ -315,35 +319,59 @@ fn show_header(
     } else {
         Vec::new()
     };
-    show_panel_header(ui, |ui| {
+    let view = &mut state.view;
+    let image_only = &mut state.image_only;
+    let group_by_study = &mut state.group_by_study;
+    let leading = |ui: &mut Ui| {
+        ui.separator();
+        ui.checkbox(image_only, "Images only")
+            .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
+        ui.add_enabled(
+            !registration_view,
+            egui::Checkbox::new(group_by_study, "Group by study"),
+        )
+        .on_disabled_hover_text("Registration trees can span studies, so they are not grouped");
+    };
+    show_panel_header(ui, view, true, leading, |ui| {
         // Right-to-left layout: written in the order they appear from the
-        // right edge inwards.
+        // right edge inwards. The ↻ leads, so it sits at the same right edge
+        // as the RT Bundles panel's.
+        if ui
+            .add_enabled(!querying, egui::Button::new("↻").small())
+            .on_hover_text("Rescan: re-query every study and re-render every thumbnail")
+            .on_disabled_hover_text("A scan is already running")
+            .clicked()
+        {
+            actions.push(SeriesOverviewAction::Rescan);
+        }
         if querying {
             ui.spinner();
         }
-        if total > 0 {
-            if done < total {
-                if thumbs_running {
-                    if ui
-                        .small_button("Stop")
-                        .on_hover_text("Stop fetching thumbnails; what is already loaded is kept")
-                        .clicked()
-                    {
-                        actions.push(SeriesOverviewAction::Stop);
-                    }
-                    ui.spinner();
-                } else if ui
-                    .small_button("Resume")
-                    .on_hover_text("Fetch the remaining thumbnails")
+        // Only while thumbnails are still outstanding: the count itself is not
+        // printed (the cards show their own progress), so a finished pool has
+        // nothing left to say here.
+        if total > 0 && done < total {
+            if thumbs_running {
+                if ui
+                    .small_button("Stop")
+                    .on_hover_text(format!(
+                        "Stop fetching thumbnails; what is already loaded is kept \
+                         ({done} / {total} so far)"
+                    ))
                     .clicked()
                 {
-                    actions.push(SeriesOverviewAction::Resume);
+                    actions.push(SeriesOverviewAction::Stop);
                 }
-                ui.label(
-                    RichText::new(format!("{done} / {total} thumbnails")).color(Color32::GRAY),
-                );
-            } else {
-                ui.label(RichText::new(format!("{total} thumbnails")).color(Color32::GRAY));
+                ui.spinner();
+            } else if ui
+                .small_button("Resume")
+                .on_hover_text(format!(
+                    "Fetch the remaining thumbnails ({} of {total} still missing)",
+                    total - done
+                ))
+                .clicked()
+            {
+                actions.push(SeriesOverviewAction::Resume);
             }
         }
         if !reg_problems.is_empty() {
@@ -357,15 +385,6 @@ fn show_header(
             ui.spinner();
             ui.label(RichText::new("reading registrations").color(Color32::GRAY));
         }
-    });
-    show_view_controls(ui, &mut state.view, "series_overview", false, true, |ui| {
-        ui.checkbox(&mut state.image_only, "Images only")
-            .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
-        ui.add_enabled(
-            !registration_view,
-            egui::Checkbox::new(&mut state.group_by_study, "Group by study"),
-        )
-        .on_disabled_hover_text("Registration trees can span studies, so they are not grouped");
     });
 }
 

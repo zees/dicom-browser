@@ -53,12 +53,17 @@ const ROOM_EYE: [f32; 3] = [0.85, -0.80, -1.15];
 /// Room vertical = patient anterior at table 0.
 const ROOM_UP: [f32; 3] = [0.0, -1.0, 0.0];
 
-/// Side length of the room badge, in points. Much larger than the mannequin's:
-/// the machine spans the whole box and the patient is only about a third of it.
+/// Largest side length of the room badge, in points. Much larger than the
+/// mannequin's: the machine spans the whole box and the patient is only about a
+/// third of it.
 pub(super) const BADGE_SIZE: f32 = 160.0;
-/// Panes smaller than this in either dimension don't get the badge — it would
-/// cover more than half the view.
-pub(super) const MIN_PANE_SIDE: f32 = 320.0;
+/// Smallest side length the badge shrinks to before it is dropped — below this
+/// the machine no longer reads as one.
+const MIN_BADGE_SIZE: f32 = 72.0;
+/// The badge never takes more than this fraction of the pane's shorter side, so
+/// it cannot cover more than a corner of the view. A pane in a split layout
+/// gets a smaller badge rather than none.
+const MAX_PANE_FRACTION: f32 = 0.5;
 
 // ---------------------------------------------------------------------------
 // Scale and geometry
@@ -511,9 +516,18 @@ fn fit_envelope(sad: f32) -> Vec<[f32; 3]> {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// Bottom-right badge box for the MLC pane.
-pub(super) fn badge_rect(pane: Rect) -> Rect {
-    orientation_figure::badge_rect_sized(pane, BADGE_SIZE)
+/// Bottom-right badge box for the MLC pane, sized to the pane: full size in a
+/// large pane, shrunk in a small one, `None` when even the smallest badge would
+/// cover too much of it.
+pub(super) fn badge_rect(pane: Rect) -> Option<Rect> {
+    let size = badge_size(pane.width().min(pane.height()))?;
+    Some(orientation_figure::badge_rect_sized(pane, size))
+}
+
+/// Badge side length for a pane whose shorter side is `min_side`.
+fn badge_size(min_side: f32) -> Option<f32> {
+    let size = (min_side * MAX_PANE_FRACTION).min(BADGE_SIZE);
+    (size >= MIN_BADGE_SIZE).then_some(size)
 }
 
 /// Badge for a plan shown without an image volume — the standalone MLC viewer,
@@ -536,9 +550,9 @@ pub(crate) fn draw_for_plan(
     // No image series here, so the plan's own patient setup is the only thing
     // that can say how the patient lies; HFS when it says nothing.
     let position = beam.patient_position.unwrap_or_default();
-    if pane.width() < MIN_PANE_SIDE || pane.height() < MIN_PANE_SIDE {
+    let Some(badge) = badge_rect(pane) else {
         return;
-    }
+    };
     let region = super::body_region::classify(&super::body_region::SiteEvidence::gather(
         Some(plan),
         &[],
@@ -551,14 +565,7 @@ pub(crate) fn draw_for_plan(
         &plan.patient.birth_date,
     );
     draw(
-        painter,
-        badge_rect(pane),
-        beam,
-        gantry_deg,
-        table_deg,
-        region,
-        body,
-        position,
+        painter, badge, beam, gantry_deg, table_deg, region, body, position,
     );
 }
 
@@ -719,6 +726,16 @@ mod tests {
 
     /// The head is the source, at the distance the beam declares, in the
     /// direction the same function drives the beam-plane image with.
+
+    #[test]
+    fn badge_shrinks_with_the_pane_before_it_disappears() {
+        // Large pane: full size.
+        assert_eq!(badge_size(800.0), Some(BADGE_SIZE));
+        // A split-layout pane under the full-size threshold still gets one.
+        assert_eq!(badge_size(250.0), Some(125.0));
+        // Only a really small pane loses it.
+        assert_eq!(badge_size(2.0 * MIN_BADGE_SIZE - 1.0), None);
+    }
     #[test]
     fn head_sits_at_the_sad_along_the_beam_direction() {
         for g in [0.0, 37.0, 90.0, 180.0, 271.0] {
