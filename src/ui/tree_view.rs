@@ -1333,6 +1333,9 @@ pub fn show_tree(
 
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
+        // Fill the panel so the scrollbar sits at its right edge (next to the
+        // splitter), not right after the widest row.
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             for (pi, patient) in patients.iter().enumerate() {
                 // ── Patient row ──────────────────────────────────────────
