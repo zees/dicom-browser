@@ -58,7 +58,7 @@ pub use series_overview::{
 };
 pub use slice_lattice::{SliceLattice, plan_slice_lattice};
 pub use structures::{
-    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, SamplingGeometry,
+    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RoiKind, SamplingGeometry,
     SamplingGeometrySource, SegMask, Structure3D, StructureGeometry, StructureSource,
 };
 pub use windowing::{compute_auto_window, frame_to_color_image, hu_slice_to_color_image};
