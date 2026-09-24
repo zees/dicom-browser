@@ -329,6 +329,57 @@ pub(super) fn draw_value_tooltip(
     }
 }
 
+/// How long the window readout stays up after a right-drag ends.
+const WINDOW_READOUT_LINGER_S: f64 = 3.0;
+
+/// Window width/center readout in the bottom-left corner of the viewport a
+/// right-drag windowing started in. Shown while dragging and for
+/// [`WINDOW_READOUT_LINGER_S`] afterwards; the state is cleared once expired.
+/// With a registration overlay, it names the window the drag drives.
+pub(super) fn draw_window_readout(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+    vp_idx: usize,
+    viewer: &mut MprViewer,
+) {
+    let Some((readout_vp, last_active)) = viewer.window_readout else {
+        return;
+    };
+    let remaining = WINDOW_READOUT_LINGER_S - (ctx.input(|i| i.time) - last_active);
+    if remaining <= 0.0 {
+        viewer.window_readout = None;
+        return;
+    }
+    if readout_vp != vp_idx {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+
+    let (ww, wc, prefix, color) = if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
+        (
+            viewer.reg_secondary_ww,
+            viewer.reg_secondary_wc,
+            "Secondary  ",
+            Color32::from_rgb(255, 180, 60),
+        )
+    } else {
+        (
+            viewer.window_width,
+            viewer.window_center,
+            "",
+            Color32::from_rgb(255, 220, 0),
+        )
+    };
+    painter.text(
+        Pos2::new(rect.min.x + 5.0, rect.max.y - 4.0),
+        Align2::LEFT_BOTTOM,
+        format!("{prefix}W: {ww:.0}  L: {wc:.0}"),
+        FontId::proportional(12.0),
+        color,
+    );
+}
+
 /// Viewport border stroke.
 pub(super) fn draw_viewport_border(painter: &egui::Painter, rect: Rect) {
     painter.rect_stroke(

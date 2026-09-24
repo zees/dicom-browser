@@ -361,7 +361,8 @@ pub(super) fn render_viewport_cells(
         }
 
         // ── Right-drag: windowing ──────────────────────────────────────────────
-        input::handle_right_drag(&response, viewer, &mut dirty);
+        input::handle_right_drag(&response, viewer, vp_idx, &mut dirty);
+        cells::draw_window_readout(ui.ctx(), &painter, rect, vp_idx, viewer);
 
         // ── Right double-click: toggle the cursor value readout ────────────────
         input::handle_value_tooltip_toggle(&response, viewer);

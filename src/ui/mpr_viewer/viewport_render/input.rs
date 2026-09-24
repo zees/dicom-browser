@@ -311,13 +311,22 @@ pub(super) fn handle_reg_edit_drag(
 /// Right-drag: adjusts window center/width (all viewports, since the
 /// underlying volume is shared). With a registration overlay loaded, the
 /// Overlay pane selects whether the primary or the secondary window is driven.
+///
+/// While the drag lasts, `viewer.window_readout` names this viewport so the
+/// window values are drawn there (see [`super::cells::draw_window_readout`]).
 pub(super) fn handle_right_drag(
     response: &egui::Response,
     viewer: &mut MprViewer,
+    vp_idx: usize,
     dirty: &mut PaneDirtyFlags,
 ) {
     if response.dragged_by(egui::PointerButton::Secondary) {
         let delta = response.drag_delta();
+        // Only once the pointer actually moves: a right click or the first
+        // half of a right double-click is not windowing.
+        if delta != egui::Vec2::ZERO || viewer.window_readout.is_some_and(|(i, _)| i == vp_idx) {
+            viewer.window_readout = Some((vp_idx, response.ctx.input(|i| i.time)));
+        }
         if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
             viewer.reg_secondary_ww = (viewer.reg_secondary_ww + delta.x as f64 * 2.0).max(1.0);
             viewer.reg_secondary_wc -= delta.y as f64 * 2.0;

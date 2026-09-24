@@ -325,6 +325,11 @@ pub struct MprViewer {
     /// toggled per viewer by a right-button double-click inside a viewport.
     pub show_value_tooltip: bool,
 
+    /// Window/level readout shown while right-drag windowing: the viewport
+    /// index the drag started in and the `egui` time the drag was last
+    /// active. Kept for a few seconds after the drag ends, then cleared.
+    window_readout: Option<(usize, f64)>,
+
     /// How RT structure contours are drawn. Controlled via File→Settings.
     /// DVH always uses the smoothed mesh regardless of this setting.
     pub contour_display: ContourDisplay,
@@ -495,6 +500,7 @@ impl MprViewer {
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             show_value_tooltip: crate::config::AppSettings::load_or_default().show_value_tooltip,
+            window_readout: None,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default()
                 .show_contour_vertices,
