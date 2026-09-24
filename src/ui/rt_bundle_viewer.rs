@@ -159,6 +159,32 @@ pub fn show_rt_bundles(
             ui.ctx().request_repaint();
             ui.add_space(2.0);
         }
+        // Doses are streamed in as they are retrieved; say how far along the
+        // sweep is, above the list so it is visible without scrolling.
+        RtBundlePhase::Phase2InProgress => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                match state.dose_progress {
+                    Some(p) => {
+                        ui.label(
+                            RichText::new(format!("Retrieving RT doses… {} / {}", p.done, p.total))
+                                .small()
+                                .color(GRAY),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32)
+                                .desired_width(120.0)
+                                .desired_height(6.0),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("Checking RT doses…").small().color(GRAY));
+                    }
+                }
+            });
+            ui.ctx().request_repaint();
+            ui.add_space(2.0);
+        }
         _ => {}
     }
 
@@ -244,20 +270,6 @@ pub fn show_rt_bundles(
                         ui.add_space(4.0);
                     }
                 }
-            }
-
-            // Footer spinner while Phase 2 is still running.
-            if phase2_pending {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    ui.label(
-                        RichText::new("Querying RTDOSE instances…")
-                            .small()
-                            .color(GRAY),
-                    );
-                });
-                ui.ctx().request_repaint();
             }
         });
 }

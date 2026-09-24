@@ -13,7 +13,9 @@
 //! - **Phase A** re-queries series and instances — the cheap part, and the
 //!   freshness check. Its result is diffed against the cache.
 //! - **Phase 1** retrieves the new RTPLANs and RTSTRUCTs.
-//! - **Phase 2** retrieves the new RTDOSEs.
+//! - **Phase 2** retrieves the new RTDOSEs, re-sending the bundles as they
+//!   arrive (throttled) — a dose grid is the largest object here, and on a
+//!   slow link the panel would otherwise sit unchanged for the whole phase.
 //!
 //! Phases 1 and 2 also *render* what they read: the stop tags bound parsing,
 //! not transfer, so a contour payload and a dose grid have already arrived by
@@ -32,17 +34,26 @@ mod preview;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 
 use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
-use crate::model::{RtBundle, RtDoseInfo, RtPlanInfo, RtStructInfo, ThumbImage, assemble_bundles};
+use crate::model::{
+    RtBundle, RtDoseInfo, RtDoseProgress, RtPlanInfo, RtStructInfo, ThumbImage, assemble_bundles,
+};
 use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
 use self::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT};
 
 use super::types::{RtBundleUpdate, TaskResult};
+
+/// Minimum gap between two Phase 2 progress updates. Each one re-assembles
+/// and re-sends every bundle, so a fast link retrieving hundreds of doses must
+/// not turn into hundreds of UI updates; a slow one still shows each dose as
+/// it lands.
+const DOSE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
 /// the only place that knows about the browser tab.
@@ -180,6 +191,7 @@ impl WorkingSet {
             bundles: self.bundles(),
             failed: self.failed.clone(),
             previews: self.previews.clone(),
+            dose_progress: None,
         }
     }
 
@@ -433,6 +445,7 @@ fn run(req: RtBundleRequest) {
         &live,
         TAG_STOP_RTPLAN,
         &mut work,
+        &mut |_, _| {},
     );
     retrieve(
         &*backend,
@@ -443,18 +456,32 @@ fn run(req: RtBundleRequest) {
         &live,
         TAG_STOP_RTSTRUCT,
         &mut work,
+        &mut |_, _| {},
     );
+
+    let new_doses = by_modality(is_rtdose);
+    let dose_total = new_doses.len();
+    let progress = |done| {
+        (dose_total > 0).then_some(RtDoseProgress {
+            done,
+            total: dose_total,
+        })
+    };
 
     send(TaskResult::RtBundlesPhase1 {
         tab_idx,
-        update: work.update(generation),
+        update: RtBundleUpdate {
+            dose_progress: progress(0),
+            ..work.update(generation)
+        },
     });
 
     // ------------------------------------------------------------------
     // Phase 2: RT Dose
     // ------------------------------------------------------------------
 
-    let new_doses = by_modality(is_rtdose);
+    // The last dose is not sent here: `RtBundlesPhase2` follows it at once.
+    let mut last_sent = Instant::now();
     retrieve(
         &*backend,
         &cache,
@@ -464,6 +491,19 @@ fn run(req: RtBundleRequest) {
         &live,
         TAG_STOP_RTDOSE,
         &mut work,
+        &mut |work, done| {
+            if done >= dose_total || last_sent.elapsed() < DOSE_PROGRESS_INTERVAL {
+                return;
+            }
+            last_sent = Instant::now();
+            send(TaskResult::RtBundlesDoseProgress {
+                tab_idx,
+                update: RtBundleUpdate {
+                    dose_progress: progress(done),
+                    ..work.update(generation)
+                },
+            });
+        },
     );
 
     send(TaskResult::RtBundlesPhase2 {
@@ -511,6 +551,9 @@ fn keep_preview(
 /// association per object (plan-32 §4). A single instance failing does not stop
 /// the batch: the failure is cached so it is not paid for again, and the run
 /// continues without that object.
+///
+/// `on_progress` is called after each instance, success or failure, with the
+/// working set as it now stands and how many of `sop_uids` are done.
 #[allow(clippy::too_many_arguments)]
 fn retrieve(
     backend: &dyn DicomBackend,
@@ -521,6 +564,7 @@ fn retrieve(
     live: &RtInstanceLookup,
     stop_tag: dicom_core::Tag,
     work: &mut WorkingSet,
+    on_progress: &mut dyn FnMut(&WorkingSet, usize),
 ) {
     if sop_uids.is_empty() {
         return;
@@ -542,6 +586,7 @@ fn retrieve(
     let mut structs: Vec<RtStructInfo> = Vec::new();
     let mut doses: Vec<RtDoseInfo> = Vec::new();
     let mut previews: Vec<PreviewBlob> = Vec::new();
+    let mut done = 0;
 
     let batch = backend.get_instance_objects(&items, Some(stop_tag), &mut |out| {
         let sop_uid = out.item.sop_uid.clone();
@@ -596,8 +641,11 @@ fn retrieve(
                 error!("[rt_bundle_worker] retrieve {sop_uid} failed: {message}");
                 cache.put_failure(archive_key, kind, out.item, &message);
                 work.failed.push((sop_uid, message));
+                work.failed.sort();
             }
         }
+        done += 1;
+        on_progress(work, done);
     });
     if let Err(e) = batch {
         error!("[rt_bundle_worker] {kind:?} batch failed: {e}");
@@ -610,5 +658,4 @@ fn retrieve(
         RtKind::Struct => cache.put_structs(archive_key, &structs),
         RtKind::Dose => cache.put_doses(archive_key, &doses),
     }
-    work.failed.sort();
 }

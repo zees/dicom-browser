@@ -413,6 +413,14 @@ pub enum RtBundlePhase {
     Error(String),
 }
 
+/// How far Phase 2 has got through the RTDOSEs it has to retrieve. Failed
+/// retrievals count as done: they are finished, just without a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtDoseProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
 /// State of the RT Bundles half of one patient's combined overview tab.
 ///
 /// The patient's own name/ID are not here: the combined tab prints them once
@@ -442,6 +450,8 @@ pub struct RtBundleState {
     /// otherwise the RTSTRUCT. Already decoded to RGBA; the panel only uploads
     /// a texture. A bundle with no entry falls back to its status box.
     pub previews: HashMap<String, Arc<crate::model::ThumbImage>>,
+    /// Phase 2's retrieval progress while it runs; `None` otherwise.
+    pub dose_progress: Option<RtDoseProgress>,
     /// Filter / sort / grid-or-list, shared with the Series Overview.
     /// Display only: `bundles` is never reordered or filtered in place — the
     /// collapsing rows' persistent ids are keyed by position in it.
@@ -459,6 +469,7 @@ impl RtBundleState {
             from_cache: false,
             failed_scans: Vec::new(),
             previews: HashMap::new(),
+            dose_progress: None,
             view: OverviewViewOptions::default(),
         }
     }

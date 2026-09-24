@@ -316,6 +316,15 @@ impl DicomBrowserApp {
         });
     }
 
+    /// Doses retrieved so far. Stays in `Phase2InProgress`: the sweep is not
+    /// done until `on_rt_bundles_phase2`.
+    pub(super) fn on_rt_bundles_dose_progress(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+        self.apply_rt_bundle_update(tab_idx, update, |state| {
+            state.from_cache = false;
+            state.phase = RtBundlePhase::Phase2InProgress;
+        });
+    }
+
     pub(super) fn on_rt_bundles_phase2(&mut self, tab_idx: usize, update: RtBundleUpdate) {
         let count = update.bundles.len();
         let applied = self.apply_rt_bundle_update(tab_idx, update, |state| {
@@ -373,6 +382,7 @@ impl DicomBrowserApp {
         // Merged, not replaced: a preview that arrived with an earlier phase
         // must survive a later update that did not re-send it.
         state.previews.extend(update.previews);
+        state.dose_progress = update.dose_progress;
         set_phase(state);
         true
     }
