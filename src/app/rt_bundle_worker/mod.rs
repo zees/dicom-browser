@@ -12,10 +12,13 @@
 //! - **Phase 0** paints bundles rebuilt from the cache, before any query runs.
 //! - **Phase A** re-queries series and instances — the cheap part, and the
 //!   freshness check. Its result is diffed against the cache.
-//! - **Phase 1** retrieves the new RTPLANs and RTSTRUCTs.
-//! - **Phase 2** retrieves the new RTDOSEs, re-sending the bundles as they
-//!   arrive (throttled) — a dose grid is the largest object here, and on a
-//!   slow link the panel would otherwise sit unchanged for the whole phase.
+//! - **Phase 1** retrieves the new RTPLANs, then the new RTSTRUCTs.
+//! - **Phase 2** retrieves the new RTDOSEs.
+//!
+//! Phases 1 and 2 re-send the bundles as objects arrive (throttled): on a slow
+//! link a whole phase can take minutes, and the panel would otherwise sit
+//! unchanged through it. A plan's bundle appears with the plan, and its
+//! structure set and doses join it as they land.
 //!
 //! Phases 1 and 2 also *render* what they read: the stop tags bound parsing,
 //! not transfer, so a contour payload and a dose grid have already arrived by
@@ -32,6 +35,7 @@ mod diff;
 mod extract;
 mod preview;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -40,7 +44,8 @@ use log::{debug, error, info, warn};
 
 use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
 use crate::model::{
-    RtBundle, RtDoseInfo, RtDoseProgress, RtPlanInfo, RtStructInfo, ThumbImage, assemble_bundles,
+    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtPlanInfo, RtStructInfo, ThumbImage,
+    assemble_bundles,
 };
 use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
@@ -49,11 +54,11 @@ use self::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT};
 
 use super::types::{RtBundleUpdate, TaskResult};
 
-/// Minimum gap between two Phase 2 progress updates. Each one re-assembles
-/// and re-sends every bundle, so a fast link retrieving hundreds of doses must
-/// not turn into hundreds of UI updates; a slow one still shows each dose as
+/// Minimum gap between two progress updates. Each one re-assembles and
+/// re-sends every bundle, so a fast link retrieving hundreds of objects must
+/// not turn into hundreds of UI updates; a slow one still shows each object as
 /// it lands.
-const DOSE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
 /// the only place that knows about the browser tab.
@@ -191,7 +196,7 @@ impl WorkingSet {
             bundles: self.bundles(),
             failed: self.failed.clone(),
             previews: self.previews.clone(),
-            dose_progress: None,
+            progress: None,
         }
     }
 
@@ -430,80 +435,74 @@ fn run(req: RtBundleRequest) {
     };
 
     // ------------------------------------------------------------------
-    // Phase 1: RT Plan + RT Structure Set
+    // Phases 1 and 2: retrieve, streaming the bundles as objects arrive
     // ------------------------------------------------------------------
+    //
+    // Plans first, so every plan's bundle is on screen early; then the
+    // structure sets fill them in; then the doses. Each stage opens with an
+    // update (which also replaces the Phase 0 paint with the live-confirmed
+    // set), then re-sends after each object, throttled. A stage's last object
+    // is left to whatever update follows it at once.
 
-    let new_plans = by_modality(is_rtplan);
-    let new_structs = by_modality(is_rtstruct);
-
-    retrieve(
-        &*backend,
-        &cache,
-        &archive_key,
-        RtKind::Plan,
-        &new_plans,
-        &live,
-        TAG_STOP_RTPLAN,
-        &mut work,
-        &mut |_, _| {},
-    );
-    retrieve(
-        &*backend,
-        &cache,
-        &archive_key,
-        RtKind::Struct,
-        &new_structs,
-        &live,
-        TAG_STOP_RTSTRUCT,
-        &mut work,
-        &mut |_, _| {},
-    );
-
-    let new_doses = by_modality(is_rtdose);
-    let dose_total = new_doses.len();
-    let progress = |done| {
-        (dose_total > 0).then_some(RtDoseProgress {
-            done,
-            total: dose_total,
-        })
+    let last_sent = Cell::new(Instant::now());
+    let send_progress = |work: &WorkingSet, progress: RtFetchProgress| {
+        last_sent.set(Instant::now());
+        send(TaskResult::RtBundlesProgress {
+            tab_idx,
+            update: RtBundleUpdate {
+                progress: Some(progress),
+                ..work.update(generation)
+            },
+        });
+    };
+    let fetch_stage = |work: &mut WorkingSet,
+                       stage: RtFetchStage,
+                       kind: RtKind,
+                       sop_uids: &[String],
+                       stop_tag: dicom_core::Tag| {
+        let total = sop_uids.len();
+        if total == 0 {
+            return;
+        }
+        let at = |done| RtFetchProgress { stage, done, total };
+        send_progress(work, at(0));
+        retrieve(
+            &*backend,
+            &cache,
+            &archive_key,
+            kind,
+            sop_uids,
+            &live,
+            stop_tag,
+            work,
+            &mut |work, done| {
+                if done < total && last_sent.get().elapsed() >= PROGRESS_INTERVAL {
+                    send_progress(work, at(done));
+                }
+            },
+        );
     };
 
-    send(TaskResult::RtBundlesPhase1 {
-        tab_idx,
-        update: RtBundleUpdate {
-            dose_progress: progress(0),
-            ..work.update(generation)
-        },
-    });
-
-    // ------------------------------------------------------------------
-    // Phase 2: RT Dose
-    // ------------------------------------------------------------------
-
-    // The last dose is not sent here: `RtBundlesPhase2` follows it at once.
-    let mut last_sent = Instant::now();
-    retrieve(
-        &*backend,
-        &cache,
-        &archive_key,
-        RtKind::Dose,
-        &new_doses,
-        &live,
-        TAG_STOP_RTDOSE,
+    fetch_stage(
         &mut work,
-        &mut |work, done| {
-            if done >= dose_total || last_sent.elapsed() < DOSE_PROGRESS_INTERVAL {
-                return;
-            }
-            last_sent = Instant::now();
-            send(TaskResult::RtBundlesDoseProgress {
-                tab_idx,
-                update: RtBundleUpdate {
-                    dose_progress: progress(done),
-                    ..work.update(generation)
-                },
-            });
-        },
+        RtFetchStage::Plans,
+        RtKind::Plan,
+        &by_modality(is_rtplan),
+        TAG_STOP_RTPLAN,
+    );
+    fetch_stage(
+        &mut work,
+        RtFetchStage::Structures,
+        RtKind::Struct,
+        &by_modality(is_rtstruct),
+        TAG_STOP_RTSTRUCT,
+    );
+    fetch_stage(
+        &mut work,
+        RtFetchStage::Doses,
+        RtKind::Dose,
+        &by_modality(is_rtdose),
+        TAG_STOP_RTDOSE,
     );
 
     send(TaskResult::RtBundlesPhase2 {

@@ -309,19 +309,15 @@ impl DicomBrowserApp {
         });
     }
 
-    pub(super) fn on_rt_bundles_phase1(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+    /// Objects retrieved so far. The live query has run, so the bundles are
+    /// no longer the cache's; the phase follows the stage being retrieved.
+    pub(super) fn on_rt_bundles_progress(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+        let phase = update
+            .progress
+            .map_or(RtBundlePhase::Phase1InProgress, |p| p.stage.phase());
         self.apply_rt_bundle_update(tab_idx, update, |state| {
             state.from_cache = false;
-            state.phase = RtBundlePhase::Phase2InProgress;
-        });
-    }
-
-    /// Doses retrieved so far. Stays in `Phase2InProgress`: the sweep is not
-    /// done until `on_rt_bundles_phase2`.
-    pub(super) fn on_rt_bundles_dose_progress(&mut self, tab_idx: usize, update: RtBundleUpdate) {
-        self.apply_rt_bundle_update(tab_idx, update, |state| {
-            state.from_cache = false;
-            state.phase = RtBundlePhase::Phase2InProgress;
+            state.phase = phase;
         });
     }
 
@@ -382,7 +378,7 @@ impl DicomBrowserApp {
         // Merged, not replaced: a preview that arrived with an earlier phase
         // must survive a later update that did not re-send it.
         state.previews.extend(update.previews);
-        state.dose_progress = update.dose_progress;
+        state.progress = update.progress;
         set_phase(state);
         true
     }

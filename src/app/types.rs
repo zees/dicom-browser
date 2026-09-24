@@ -38,10 +38,9 @@ pub struct RtBundleUpdate {
     /// for a bundle that has one, the RTSTRUCT otherwise). Already decoded to
     /// RGBA on the worker thread — the UI only uploads a texture.
     pub previews: std::collections::HashMap<String, std::sync::Arc<crate::model::ThumbImage>>,
-    /// Phase 2's RTDOSE retrieval progress: set by Phase 1 (nothing done yet)
-    /// and by each `RtBundlesDoseProgress`, `None` on the cached and final
-    /// updates.
-    pub dose_progress: Option<crate::model::RtDoseProgress>,
+    /// Retrieval progress: set on every `RtBundlesProgress`, `None` on the
+    /// cached and final updates.
+    pub progress: Option<crate::model::RtFetchProgress>,
 }
 
 /// Everything the in-place tree update needs, gathered on a worker thread so
@@ -443,16 +442,11 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         update: RtBundleUpdate,
     },
-    /// Phase 1 complete: RT Plan + RT Structure Set bundles assembled and ready to display.
-    /// Phase 2 (RT Dose) continues in the same background thread.
-    RtBundlesPhase1 {
-        tab_idx: usize,
-        update: RtBundleUpdate,
-    },
-    /// Phase 2 under way: the bundles re-assembled with the RTDOSEs retrieved
-    /// so far, so doses appear as they arrive instead of all at the end.
-    /// Throttled by the worker; Phase 2's completion is still `RtBundlesPhase2`.
-    RtBundlesDoseProgress {
+    /// Retrieval under way: the bundles re-assembled with every object
+    /// retrieved so far, so plans, structure sets and doses appear as they
+    /// arrive instead of all at the end. `update.progress` says which stage.
+    /// Throttled by the worker; completion is `RtBundlesPhase2`.
+    RtBundlesProgress {
         tab_idx: usize,
         update: RtBundleUpdate,
     },

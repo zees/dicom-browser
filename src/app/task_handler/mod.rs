@@ -364,11 +364,8 @@ impl DicomBrowserApp {
                 TaskResult::RtBundlesCached { tab_idx, update } => {
                     self.on_rt_bundles_cached(tab_idx, update)
                 }
-                TaskResult::RtBundlesPhase1 { tab_idx, update } => {
-                    self.on_rt_bundles_phase1(tab_idx, update)
-                }
-                TaskResult::RtBundlesDoseProgress { tab_idx, update } => {
-                    self.on_rt_bundles_dose_progress(tab_idx, update)
+                TaskResult::RtBundlesProgress { tab_idx, update } => {
+                    self.on_rt_bundles_progress(tab_idx, update)
                 }
                 TaskResult::RtBundlesPhase2 { tab_idx, update } => {
                     self.on_rt_bundles_phase2(tab_idx, update)
