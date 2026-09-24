@@ -47,7 +47,7 @@ pub(in crate::ui::mpr_viewer) fn build_structure_slice_cache_with_progress(
 
                 let mesh = match &structure.geometry {
                     StructureGeometry::Contours(cg) => {
-                        let resolved = resolve_contour_sampling(cg);
+                        let resolved = resolve_contour_sampling(cg, &structure.name);
                         if resolved.is_empty() {
                             None
                         } else {
@@ -86,12 +86,25 @@ pub(in crate::ui::mpr_viewer) fn build_structure_slice_cache_with_progress(
 
 // ── Contour resolution (geometry-aware sampling) ─────────────────────────────
 
+/// The closed contours of `cg` that form the ROI's solid, with their sampling
+/// geometry resolved. Open and point contours (Contour Geometric Type) are left
+/// out — they bound no area and must not carve holes under the even-odd rule
+/// the SDF applies per plane. Exact duplicates are dropped too (see
+/// [`drop_duplicate_contours`]); `roi_name` only labels the log.
 pub(in crate::ui::mpr_viewer) fn resolve_contour_sampling(
     cg: &ContourGeometry,
+    roi_name: &str,
 ) -> Vec<ResolvedContourSampling> {
     let mut resolved = Vec::new();
 
     for (contour_index, points_mm) in cg.contours.iter().enumerate() {
+        if !cg
+            .contour_sampling
+            .get(contour_index)
+            .is_none_or(|meta| meta.geometric_type.is_closed())
+        {
+            continue;
+        }
         let Some(geometry) = cg.effective_sampling_geometry(contour_index).cloned() else {
             continue;
         };
@@ -129,7 +142,54 @@ pub(in crate::ui::mpr_viewer) fn resolve_contour_sampling(
         });
     }
 
+    let dropped = drop_duplicate_contours(&mut resolved);
+    if dropped > 0 {
+        warn!(
+            "RTSTRUCT: '{roi_name}': dropped {dropped} duplicate contour(s) — identical polygons              on one plane would cancel each other under XOR"
+        );
+    }
+
     resolved
+}
+
+/// Tolerance (mm) within which two contour vertices count as the same point.
+const DUPLICATE_VERTEX_TOL_MM: f32 = 0.01;
+
+/// Remove contours that repeat an earlier one exactly (same vertex count, every
+/// vertex within [`DUPLICATE_VERTEX_TOL_MM`], allowing a cyclic shift of the
+/// start point and reversed winding). Closed contours on a plane are combined
+/// by XOR, so a duplicated polygon would cancel itself out and erase that part
+/// of the ROI; some exporters write such duplicates. Returns how many were
+/// dropped; the first occurrence is kept, so the order is otherwise unchanged.
+fn drop_duplicate_contours(resolved: &mut Vec<ResolvedContourSampling>) -> usize {
+    let before = resolved.len();
+    let mut kept: Vec<ResolvedContourSampling> = Vec::with_capacity(before);
+    for r in resolved.drain(..) {
+        let duplicate = kept.iter().any(|k| {
+            (k.plane_offset_mm - r.plane_offset_mm).abs() <= DUPLICATE_VERTEX_TOL_MM
+                && same_polygon(&k.points_mm, &r.points_mm)
+        });
+        if !duplicate {
+            kept.push(r);
+        }
+    }
+    *resolved = kept;
+    before - resolved.len()
+}
+
+/// Whether two polygons have the same vertices in the same cyclic order,
+/// either direction, from any start point.
+fn same_polygon(a: &[[f32; 3]], b: &[[f32; 3]]) -> bool {
+    let n = a.len();
+    if n == 0 || n != b.len() {
+        return false;
+    }
+    let close =
+        |p: [f32; 3], q: [f32; 3]| (0..3).all(|i| (p[i] - q[i]).abs() <= DUPLICATE_VERTEX_TOL_MM);
+    (0..n).filter(|&s| close(a[0], b[s])).any(|s| {
+        (0..n).all(|i| close(a[i], b[(s + i) % n]))
+            || (0..n).all(|i| close(a[i], b[(s + n - i) % n]))
+    })
 }
 
 fn compute_contour_plane_offset_mm(

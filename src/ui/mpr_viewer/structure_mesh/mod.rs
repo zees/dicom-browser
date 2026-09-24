@@ -630,4 +630,288 @@ mod tests {
             "a 0.3° tilt must take the world-axis fast path",
         );
     }
+
+    // ── Holes: even-odd (XOR) combination of nested contours (plan 48) ──────
+
+    fn axial_geometry() -> SamplingGeometry {
+        SamplingGeometry {
+            source: SamplingGeometrySource::ReferencedImage,
+            image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            image_position: Some([0.0, 0.0, 0.0]),
+            pixel_spacing: Some((1.0, 1.0)),
+            slice_spacing: Some(2.0),
+        }
+    }
+
+    /// Axial circle of radius `r` around `(cx, cy)` at height `z`.
+    fn circle_points(cx: f32, cy: f32, r: f32, z: f32, n: usize) -> Vec<[f32; 3]> {
+        (0..n)
+            .map(|k| {
+                let a = k as f32 * (std::f32::consts::TAU / n as f32);
+                [cx + r * a.cos(), cy + r * a.sin(), z]
+            })
+            .collect()
+    }
+
+    /// One axial circle per `(z, r)` entry, as resolved contours.
+    fn circles(cx: f32, cy: f32, rings: &[(f32, f32)]) -> Vec<ResolvedContourSampling> {
+        rings
+            .iter()
+            .enumerate()
+            .map(|(k, &(z, r))| ResolvedContourSampling {
+                contour_index: k,
+                points_mm: circle_points(cx, cy, r, z, 96),
+                geometry: axial_geometry(),
+                plane_offset_mm: z,
+            })
+            .collect()
+    }
+
+    /// Planes `z = 0, 2, …, 2·(n−1)`, each carrying one circle per radius.
+    fn nested_stack(n: usize, radii: &[f32]) -> Vec<(f32, f32)> {
+        (0..n)
+            .flat_map(|k| radii.iter().map(move |&r| (k as f32 * 2.0, r)))
+            .collect()
+    }
+
+    const C: [f32; 2] = [50.0, 50.0];
+
+    fn assert_ratio(actual: f32, expected: f32, what: &str) {
+        let ratio = actual / expected;
+        assert!(
+            (0.90..=1.08).contains(&ratio),
+            "{what}: volume {actual} mm³ vs analytic {expected} mm³ (ratio {ratio})",
+        );
+    }
+
+    /// A ring on every plane is a pipe: its volume is the annulus times the
+    /// height, not the full disc. The same stack without the inner ring still
+    /// gives the solid cylinder.
+    #[test]
+    fn pipe_volume_excludes_the_hole() {
+        let (big_r, small_r, n) = (20.0_f32, 10.0_f32, 11usize);
+        let h = (n as f32 - 1.0) * 2.0;
+        let pi = std::f32::consts::PI;
+
+        let pipe = circles(C[0], C[1], &nested_stack(n, &[big_r, small_r]));
+        let mesh = build_structure_mesh(&pipe, (2.0, 1.0, 1.0)).expect("pipe mesh");
+        assert_ratio(
+            mesh.voxel_mm3,
+            pi * (big_r * big_r - small_r * small_r) * h,
+            "pipe",
+        );
+        assert!(
+            !point_in_mesh(&mesh, [C[0], C[1], 10.0]),
+            "pipe axis is outside"
+        );
+        assert!(
+            point_in_mesh(&mesh, [C[0] + 15.0, C[1], 10.0]),
+            "pipe wall is inside"
+        );
+
+        let solid = circles(C[0], C[1], &nested_stack(n, &[big_r]));
+        let mesh = build_structure_mesh(&solid, (2.0, 1.0, 1.0)).expect("cylinder mesh");
+        assert_ratio(mesh.voxel_mm3, pi * big_r * big_r * h, "cylinder");
+        assert!(
+            point_in_mesh(&mesh, [C[0], C[1], 10.0]),
+            "cylinder axis is inside"
+        );
+    }
+
+    /// A hole only on the middle planes is an enclosed cavity. Its surface must
+    /// be oriented consistently with the outer one, or the signed-sum volume
+    /// would come out *above* the solid cylinder's.
+    #[test]
+    fn enclosed_cavity_is_hollow() {
+        let mut rings: Vec<(f32, f32)> = (0..11).map(|k| (k as f32 * 2.0, 20.0)).collect();
+        rings.extend((3..=7).map(|k| (k as f32 * 2.0, 10.0)));
+        let mesh = build_structure_mesh(&circles(C[0], C[1], &rings), (2.0, 1.0, 1.0))
+            .expect("cavity mesh");
+
+        assert!(
+            !point_in_mesh(&mesh, [C[0], C[1], 10.0]),
+            "cavity centre is outside"
+        );
+        assert!(
+            point_in_mesh(&mesh, [C[0] + 15.0, C[1], 10.0]),
+            "wall is inside"
+        );
+        assert!(
+            point_in_mesh(&mesh, [C[0], C[1], 1.0]),
+            "floor below the cavity is inside"
+        );
+
+        let solid = circles(C[0], C[1], &nested_stack(11, &[20.0]));
+        let solid = build_structure_mesh(&solid, (2.0, 1.0, 1.0)).expect("cylinder mesh");
+        assert!(
+            mesh.voxel_mm3 < solid.voxel_mm3 * 0.95,
+            "cavity volume {} must be below the solid cylinder's {}",
+            mesh.voxel_mm3,
+            solid.voxel_mm3,
+        );
+    }
+
+    /// Three nested rings: solid, hole, solid again.
+    #[test]
+    fn island_in_hole_is_solid() {
+        let rings = nested_stack(11, &[20.0, 12.0, 5.0]);
+        let mesh = build_structure_mesh(&circles(C[0], C[1], &rings), (2.0, 1.0, 1.0))
+            .expect("island mesh");
+        assert!(point_in_mesh(&mesh, [C[0], C[1], 10.0]), "island at r=0");
+        assert!(
+            !point_in_mesh(&mesh, [C[0] + 8.5, C[1], 10.0]),
+            "hole at r=8.5"
+        );
+        assert!(
+            point_in_mesh(&mesh, [C[0] + 16.0, C[1], 10.0]),
+            "outer wall at r=16"
+        );
+    }
+
+    /// Disjoint islands on one plane are unaffected by the XOR rule.
+    #[test]
+    fn disjoint_islands_keep_their_volume() {
+        let mut resolved = circles(30.0, 50.0, &nested_stack(11, &[10.0]));
+        resolved.extend(circles(80.0, 50.0, &nested_stack(11, &[10.0])));
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("islands mesh");
+        let expected = 2.0 * std::f32::consts::PI * 100.0 * 20.0;
+        assert_ratio(mesh.voxel_mm3, expected, "two islands");
+    }
+
+    /// A single keyhole polygon — around the outer boundary, down a narrow
+    /// channel, around the inner boundary the other way and back — encodes the
+    /// same ring as two nested contours.
+    #[test]
+    fn keyhole_contour_matches_ring() {
+        let (big_r, small_r, n) = (20.0_f32, 10.0_f32, 96usize);
+        let gap = 0.02_f32; // half-angle of the channel, rad
+        let sweep = std::f32::consts::TAU - 2.0 * gap;
+        let keyhole = |z: f32| -> Vec<[f32; 3]> {
+            let mut pts = Vec::new();
+            for k in 0..=n {
+                let a = gap + sweep * k as f32 / n as f32;
+                pts.push([C[0] + big_r * a.cos(), C[1] + big_r * a.sin(), z]);
+            }
+            for k in 0..=n {
+                let a = std::f32::consts::TAU - gap - sweep * k as f32 / n as f32;
+                pts.push([C[0] + small_r * a.cos(), C[1] + small_r * a.sin(), z]);
+            }
+            pts
+        };
+        let resolved: Vec<ResolvedContourSampling> = (0..11)
+            .map(|k| {
+                let z = k as f32 * 2.0;
+                ResolvedContourSampling {
+                    contour_index: k,
+                    points_mm: keyhole(z),
+                    geometry: axial_geometry(),
+                    plane_offset_mm: z,
+                }
+            })
+            .collect();
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("keyhole mesh");
+        let expected = std::f32::consts::PI * (big_r * big_r - small_r * small_r) * 20.0;
+        assert_ratio(mesh.voxel_mm3, expected, "keyhole");
+        assert!(
+            !point_in_mesh(&mesh, [C[0], C[1], 10.0]),
+            "keyhole centre is outside"
+        );
+    }
+
+    /// Contour planes denser than the CT slices (0.5 mm under 3 mm) must stay
+    /// separate planes: grouped by the CT spacing alone, a disc and its
+    /// neighbour's slightly smaller disc would be XOR-ed into a thin ring.
+    #[test]
+    fn dense_contour_planes_are_not_merged() {
+        // A cone: the radius shrinks by 0.2 mm per 0.5 mm plane.
+        let rings: Vec<(f32, f32)> = (0..41)
+            .map(|k| (k as f32 * 0.5, 20.0 - k as f32 * 0.2))
+            .collect();
+        let mesh =
+            build_structure_mesh(&circles(C[0], C[1], &rings), (3.0, 1.0, 1.0)).expect("cone mesh");
+        for z in [2.0, 7.25, 10.0, 15.5, 18.0] {
+            assert!(
+                point_in_mesh(&mesh, [C[0], C[1], z]),
+                "cone axis is inside at z={z}"
+            );
+        }
+        // Merged planes would leave a sub-millimetre shell. The coarse 3 mm grid
+        // (1.5 mm z-step, blurred) inflates the flat caps, hence the wider band.
+        let (r0, r1, h) = (20.0_f32, 12.0_f32, 20.0_f32);
+        let expected = std::f32::consts::PI * h * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0;
+        let ratio = mesh.voxel_mm3 / expected;
+        assert!((0.9..=1.2).contains(&ratio), "cone volume ratio {ratio}");
+    }
+
+    /// A tilted (HDSS) pipe keeps its hole: the stack-frame path feeds the same
+    /// even-odd slice builder.
+    #[test]
+    fn tilted_pipe_keeps_its_hole() {
+        let theta = 30.0_f32.to_radians();
+        let mut resolved = synthetic_tilted_cylinder(theta, 15.0, 21, 2.0, 96);
+        let inner = synthetic_tilted_cylinder(theta, 7.0, 21, 2.0, 96);
+        let offset = resolved.len();
+        resolved.extend(inner.into_iter().map(|mut r| {
+            r.contour_index += offset;
+            r
+        }));
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("tilted pipe mesh");
+
+        // Mid-plane centre and a wall point, in the stack frame (see
+        // `synthetic_tilted_cylinder`).
+        let (s, c) = theta.sin_cos();
+        let w = [0.0, -s, c];
+        let v = [0.0, c, s];
+        let mid = 10.0 * 2.0;
+        let centre = [40.0, 40.0 + mid * w[1], 40.0 + mid * w[2]];
+        let wall = [centre[0], centre[1] + 11.0 * v[1], centre[2] + 11.0 * v[2]];
+        assert!(!point_in_mesh(&mesh, centre), "tilted pipe axis is outside");
+        assert!(point_in_mesh(&mesh, wall), "tilted pipe wall is inside");
+
+        let expected = std::f32::consts::PI * (15.0 * 15.0 - 7.0 * 7.0) * 40.0;
+        assert_ratio(mesh.voxel_mm3, expected, "tilted pipe");
+    }
+
+    /// End to end through `resolve_contour_sampling`: an exact duplicate of a
+    /// contour (another start point, reversed winding) must not cancel it, and
+    /// an open contour inside a closed one must not carve a hole.
+    #[test]
+    fn duplicates_and_open_contours_do_not_carve() {
+        use super::super::structure_cache::resolve_contour_sampling;
+        use crate::model::{ContourGeometricType, ContourGeometry, ContourSamplingMetadata};
+
+        let meta = |t: ContourGeometricType| ContourSamplingMetadata {
+            geometric_type: t,
+            ..Default::default()
+        };
+        let mut contours = Vec::new();
+        let mut contour_sampling = Vec::new();
+        for k in 0..11 {
+            let z = k as f32 * 2.0;
+            let disc = circle_points(C[0], C[1], 20.0, z, 96);
+            let mut dup = disc.clone();
+            dup.rotate_left(17);
+            dup.reverse();
+            contours.push(disc);
+            contour_sampling.push(meta(ContourGeometricType::ClosedPlanar));
+            contours.push(dup);
+            contour_sampling.push(meta(ContourGeometricType::ClosedPlanar));
+            contours.push(circle_points(C[0], C[1], 10.0, z, 96));
+            contour_sampling.push(meta(ContourGeometricType::OpenPlanar));
+        }
+        let cg = ContourGeometry {
+            sampling_geometry: Some(axial_geometry()),
+            contours,
+            contour_sampling,
+        };
+
+        let resolved = resolve_contour_sampling(&cg, "test");
+        assert_eq!(resolved.len(), 11, "one closed disc per plane survives");
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("disc mesh");
+        assert_ratio(mesh.voxel_mm3, std::f32::consts::PI * 400.0 * 20.0, "disc");
+        assert!(
+            point_in_mesh(&mesh, [C[0], C[1], 10.0]),
+            "centre stays inside"
+        );
+    }
 }

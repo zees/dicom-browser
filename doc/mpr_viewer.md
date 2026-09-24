@@ -354,6 +354,7 @@ When an RT Structure Set is loaded (via **View RT Structure Set** or as part of 
 - Only ROIs whose visibility checkbox is enabled in the **ROIs** pane are rendered.
 - Rendering is driven by a background cache build; the **ROIs** pane shows a progress bar during the build.
 - Large hidden ROIs are marked *deferred* — their volume and slice data are computed only when made visible.
+- Nested contours of one ROI on one slice are shown as **holes**: the closed contours on a slice are combined by exclusive or (even-odd), whether the structure set flags them `CLOSEDPLANAR_XOR` or not. A ring on every slice is a pipe, a contour inside the hole is an island again, and keyhole contours are shown the same way. Holes carry through to the coronal/sagittal views, the 3-D pane, the ROI volume, the DVH and the BEV. Open and point contours (`OPEN_PLANAR`, `OPEN_NONPLANAR`, `POINT`) are drawn as lines but never fill or cut an area. An exact duplicate of a contour on the same slice is ignored, since under exclusive or it would cancel the original out; the log names the ROI.
 
 ### Dose Overlay
 
