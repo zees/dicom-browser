@@ -95,9 +95,9 @@ impl ImageInterpolation {
     }
 }
 
-/// How the dose grid is sampled between voxel centres — for the dose wash and
-/// the point-dose readouts (cursor tooltip, markers). The DVH and the 3D
-/// isodose surfaces are not affected.
+/// How the dose grid is sampled between voxel centres — for the dose wash, the
+/// point-dose readouts (cursor tooltip, markers), the DVH and the conformity
+/// metrics. The 3D isodose surfaces are not affected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum DoseInterpolation {
     /// Trilinear — dose varies smoothly between voxel centres, the clinical

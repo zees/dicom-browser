@@ -97,14 +97,16 @@ impl MprViewer {
 
     /// Change how the dose grid is sampled. The dose layers and the beam-plane
     /// wash re-render on their own (the mode is part of the dose signature);
-    /// the plan markers' dose readouts are re-sampled here. User markers keep
-    /// the dose sampled when they were placed.
+    /// the plan markers' dose readouts are re-sampled here, and the DVHs and
+    /// conformity metrics recomputed. User markers keep the dose sampled when
+    /// they were placed.
     pub fn set_dose_interpolation(&mut self, mode: DoseInterpolation) {
         if self.dose_interpolation == mode {
             return;
         }
         self.dose_interpolation = mode;
         self.refresh_isocenter_markers();
+        self.invalidate_dvh_cache();
     }
 
     // -----------------------------------------------------------------------

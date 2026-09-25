@@ -28,9 +28,15 @@ It also applies to the point-dose readouts: the cursor tooltip
 re-sampled on change) and newly placed user markers. Existing user markers keep
 the value sampled when they were placed.
 
-Not affected: the DVH (`dvh.rs`, always trilinear with sub-sampling), the 3D
-isodose surfaces, and the image interpolation setting (which only filters the
-CT/MR slice texture).
+The DVH (`dvh.rs`) and the conformity metrics (`conformity.rs`) sample their
+sub-voxel lattice with it too, and are recomputed when it changes. `Linear`
+treats the grid as samples of a smooth dose; `Nearest` treats every voxel as a
+box of constant dose, which is what a synthetic or voxelised dose means —
+trilinear would erode each isodose of such a grid by half a voxel on every
+side (a 3 mm sphere dosed at 1 Gy loses about half its 1 Gy volume).
+
+Not affected: the 3D isodose surfaces, and the image interpolation setting
+(which only filters the CT/MR slice texture).
 
 ## Key functions
 

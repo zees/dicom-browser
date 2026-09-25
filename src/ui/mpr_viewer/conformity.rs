@@ -12,11 +12,12 @@
 // A target's DVH yields TV and TV_PIV but not PIV, which is a property of the
 // dose grid. This module thresholds the grid at both levels, with the sampling
 // lattice of `dvh.rs`: each dose voxel is subdivided into the same per-target
-// sub-samples, dose is read trilinearly, and a sub-sample counts when it is at
-// or above the level. Only voxels the isodose surface actually passes through
-// are subdivided — trilinear dose within a voxel is bounded by its 3×3×3
-// neighbourhood, so a voxel whose neighbourhood lies wholly above (below) the
-// level is counted whole (skipped). Inside the target's index box every voxel
+// sub-samples, dose is read with the Dose interpolation setting (trilinear or
+// nearest, as the DVH), and a sub-sample counts when it is at or above the
+// level. Only voxels the isodose surface actually passes through are
+// subdivided — dose within a voxel, trilinear or nearest, is bounded by its
+// 3×3×3 neighbourhood, so a voxel whose neighbourhood lies wholly above
+// (below) the level is counted whole (skipped). Inside the target's index box every voxel
 // is subdivided, so TV, TV_PIV and PIV come from one set of samples:
 // TV_PIV ≤ PIV and TV_PIV ≤ TV hold exactly, and Paddick CI never exceeds 1.
 //
@@ -39,11 +40,12 @@ use std::collections::VecDeque;
 
 use rayon::prelude::*;
 
+use crate::config::DoseInterpolation;
 use crate::model::ImageVolume;
 
 use super::dvh::{DoseFrame, DvhParams, IndexBox, choose_subdivision, mesh_index_box};
 use super::geometry::normalize3;
-use super::slice_extraction::dose_sample_trilinear;
+use super::slice_extraction::dose_sample;
 use super::structure_mesh::{StructureMesh, point_in_mesh, ray_mesh_crossings};
 
 /// Below this share of the target's volume inside the dose grid the metrics
@@ -223,6 +225,7 @@ pub(super) fn compute_conformity(
     dose: &ImageVolume,
     dose_iop: [f32; 6],
     mesh_frame_origin: [f32; 3],
+    mode: DoseInterpolation,
 ) -> Option<Conformity> {
     let dims = Dims {
         nz: dose.n_slices(),
@@ -245,7 +248,7 @@ pub(super) fn compute_conformity(
         &DvhParams::default(),
     );
     let sub_mm3 = voxel_mm3 / (f[0] * f[1] * f[2]) as f32;
-    let lattice = SubLattice::new(f, dims);
+    let lattice = SubLattice::new(f, dims, mode);
 
     // ── Target box: every voxel subdivided, inside/outside the target ────────
     let box_voxels = sample_target_box(target, dose, &frame, &tbox, dims, &lattice, levels);
@@ -311,10 +314,11 @@ pub(super) fn compute_conformity(
 struct SubLattice {
     offsets: [Vec<f32>; 3],
     max: [f32; 3],
+    mode: DoseInterpolation,
 }
 
 impl SubLattice {
-    fn new(f: [u32; 3], dims: Dims) -> Self {
+    fn new(f: [u32; 3], dims: Dims, mode: DoseInterpolation) -> Self {
         let axis = |n: u32| -> Vec<f32> {
             let inv = 1.0 / n as f32;
             (0..n).map(|s| -0.5 + (s as f32 + 0.5) * inv).collect()
@@ -326,6 +330,7 @@ impl SubLattice {
                 (dims.nr - 1) as f32,
                 (dims.nz - 1) as f32,
             ],
+            mode,
         }
     }
 
@@ -349,7 +354,7 @@ impl SubLattice {
                 let rc = rf.clamp(0.0, self.max[1]);
                 for &ox in &self.offsets[0] {
                     let cf = i as f32 + ox;
-                    let d = dose_sample_trilinear(dose, zc, rc, cf.clamp(0.0, self.max[0]));
+                    let d = dose_sample(dose, self.mode, zc, rc, cf.clamp(0.0, self.max[0]));
                     let d = if d.is_finite() { d } else { 0.0 };
                     visit(cf, rf, zf, d);
                 }
@@ -758,6 +763,28 @@ mod tests {
         4.0 / 3.0 * std::f32::consts::PI * r.powi(3)
     }
 
+    /// A binary dose — 1 Gy in every voxel whose centre lies in the target —
+    /// means boxes of constant dose. Nearest measures it as such; trilinear
+    /// reads it as a smooth dose and erodes the 1 Gy isodose by half a voxel.
+    #[test]
+    fn nearest_measures_a_binary_dose_as_voxel_boxes() {
+        let (c, r) = ([12.0, 12.0, 12.0], 6.0);
+        let dose = dose_grid(25, |p| if dist(p, c) <= r { 1.0 } else { 0.0 });
+        let target = sphere(c, r);
+        let coverage = |mode| {
+            compute_conformity(&target, 1.0, &[], None, &dose, IDENTITY_IOP, [0.0; 3], mode)
+                .and_then(|m| m.coverage())
+                .expect("coverage")
+        };
+        let nearest = coverage(DoseInterpolation::Nearest);
+        let linear = coverage(DoseInterpolation::Linear);
+        assert!(nearest > 0.9, "nearest coverage {nearest}");
+        assert!(
+            linear < nearest - 0.1,
+            "linear {linear} vs nearest {nearest}"
+        );
+    }
+
     /// A dose cone whose prescription isodose is exactly the target sphere:
     /// full coverage, no spill, so both CIs are ≈ 1. Its half-prescription
     /// isodose is the sphere of radius (r0 + r)/2, which fixes GI.
@@ -768,8 +795,17 @@ mod tests {
         let dose = dose_grid(41, cone(c, r0));
         // D_Rx at the target surface: 40 · (1 − r/r0).
         let rx = 40.0 * (1.0 - r / r0);
-        let m = compute_conformity(&sphere(c, r), rx, &[], None, &dose, IDENTITY_IOP, [0.0; 3])
-            .expect("metrics");
+        let m = compute_conformity(
+            &sphere(c, r),
+            rx,
+            &[],
+            None,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+        )
+        .expect("metrics");
 
         let cov = m.coverage().unwrap();
         assert!(cov > 0.98, "coverage {cov}");
@@ -803,6 +839,7 @@ mod tests {
             &dose,
             IDENTITY_IOP,
             [0.0; 3],
+            DoseInterpolation::Linear,
         )
         .expect("metrics");
         let rtog = m.ci_rtog().unwrap();
@@ -821,8 +858,17 @@ mod tests {
         let dose = dose_grid(41, |p| cone(a, r0)(p).max(cone(b, r0)(p)));
         let rx = 40.0 * (1.0 - r / r0);
         let (ta, tb) = (sphere(a, r), sphere(b, r));
-        let m = compute_conformity(&ta, rx, &[(7, &tb)], None, &dose, IDENTITY_IOP, [0.0; 3])
-            .expect("metrics");
+        let m = compute_conformity(
+            &ta,
+            rx,
+            &[(7, &tb)],
+            None,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+        )
+        .expect("metrics");
         assert!(m.piv.merged_with.is_empty());
         assert!(
             m.piv.local_mm3 < 0.6 * m.piv.total_mm3,
@@ -830,7 +876,11 @@ mod tests {
             m.piv.local_mm3,
             m.piv.total_mm3
         );
-        assert!((m.ci_rtog().unwrap() - 1.0).abs() < 0.03);
+        // TV is now resolved to well under 1 %; the remaining ~4 % is the
+        // prescription isodose: the cone is concave, so trilinear sampling on a
+        // 1 mm grid underestimates it between voxel centres and pulls the
+        // isodose slightly inwards.
+        assert!((m.ci_rtog().unwrap() - 1.0).abs() < 0.05);
     }
 
     /// Lesions close enough that the half-prescription isodoses join: CI is
@@ -844,8 +894,17 @@ mod tests {
         let dose = dose_grid(41, |p| cone(a, r0)(p).max(cone(b, r0)(p)));
         let rx = 40.0 * (1.0 - r / r0);
         let (ta, tb) = (sphere(a, r), sphere(b, r));
-        let m = compute_conformity(&ta, rx, &[(7, &tb)], None, &dose, IDENTITY_IOP, [0.0; 3])
-            .expect("metrics");
+        let m = compute_conformity(
+            &ta,
+            rx,
+            &[(7, &tb)],
+            None,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+        )
+        .expect("metrics");
         assert!(m.ci_paddick().is_ok());
         assert_eq!(
             m.gi(),
@@ -871,6 +930,7 @@ mod tests {
             &dose,
             IDENTITY_IOP,
             [0.0; 3],
+            DoseInterpolation::Linear,
         )
         .expect("metrics");
         assert!(m.piv.merged_with.is_empty() && m.piv50.merged_with.is_empty());
@@ -882,6 +942,7 @@ mod tests {
             &dose,
             IDENTITY_IOP,
             [0.0; 3],
+            DoseInterpolation::Linear,
         )
         .expect("metrics");
         assert!(m.piv.merged_with.is_empty() && m.piv50.merged_with.is_empty());
@@ -902,6 +963,7 @@ mod tests {
             &dose,
             IDENTITY_IOP,
             [0.0; 3],
+            DoseInterpolation::Linear,
         )
         .expect("metrics");
         assert!(m.body_restricted);
@@ -912,8 +974,17 @@ mod tests {
             m.piv.local_mm3
         );
         // The same field unrestricted fills the grid and touches its edge.
-        let m = compute_conformity(&target, 5.0, &[], None, &dose, IDENTITY_IOP, [0.0; 3])
-            .expect("metrics");
+        let m = compute_conformity(
+            &target,
+            5.0,
+            &[],
+            None,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+        )
+        .expect("metrics");
         assert_eq!(
             m.ci_rtog(),
             Err(MetricIssue::ReachesGridEdge { level_gy: 5.0 })
@@ -933,6 +1004,7 @@ mod tests {
             &dose,
             IDENTITY_IOP,
             [0.0; 3],
+            DoseInterpolation::Linear,
         )
         .expect("metrics");
         assert_eq!(m.coverage(), Some(0.0));

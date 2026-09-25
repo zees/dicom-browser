@@ -868,7 +868,10 @@ The next connect to each archive queries it in full.",
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Applies to the dose wash and to point-dose readouts (cursor tooltip,                  plan markers, newly placed markers). Nearest shows each dose voxel's                  stored value. The DVH and the 3D isodose surfaces are unaffected.",
+                "Applies to the dose wash, point-dose readouts (cursor tooltip, \
+                 plan markers, newly placed markers), the DVH and the conformity \
+                 metrics. Nearest treats each dose voxel as a box of its stored \
+                 value. The 3D isodose surfaces are unaffected.",
             )
             .small()
             .italics(),

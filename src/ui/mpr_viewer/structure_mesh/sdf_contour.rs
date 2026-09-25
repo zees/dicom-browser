@@ -81,12 +81,29 @@ pub(super) fn build_sdf_with_budget(
     }
 
     // ── 2. Resolution & margin ──────────────────────────────────────────────
-    let margin = 2.0 * dx.max(dy).max(dz);
-    let lo = [min[0] - margin, min[1] - margin, min[2] - margin];
-    let hi = [max[0] + margin, max[1] + margin, max[2] + margin];
-
     // Half-z spacing recovers sub-slice detail; in-plane spacing unchanged.
     let mut spacing = [dx, dy, dz * 0.5];
+    let mut margin = 2.0 * dx.max(dy).max(dz);
+    // A structure only a few image pixels across would be rounded away by that
+    // grid (a 3 mm sphere on 1 mm pixels loses a quarter of its volume), so a
+    // small one gets a finer grid instead. A large one is left exactly as is,
+    // and so is a small one whose finer grid would exceed the voxel budget (a
+    // long, thin ROI) — the budget fallbacks below assume the image grid.
+    if let Some(fine) = fine_sdf_spacing(min, max)
+        && spacing.iter().any(|&s| s > fine)
+    {
+        let sp = spacing.map(|s| s.min(fine));
+        let m = 2.0 * sp[0].max(sp[1]).max(sp[2]);
+        let cells: f64 = (0..3)
+            .map(|i| ((max[i] - min[i] + 2.0 * m) / sp[i]).ceil() as f64 + 1.0)
+            .product();
+        if cells <= max_voxels as f64 {
+            spacing = sp;
+            margin = m;
+        }
+    }
+    let lo = [min[0] - margin, min[1] - margin, min[2] - margin];
+    let hi = [max[0] + margin, max[1] + margin, max[2] + margin];
 
     let dims_for = |sp: [f32; 3]| -> [usize; 3] {
         [
@@ -199,6 +216,21 @@ pub(super) fn build_sdf_with_budget(
         data,
         frame,
     })
+}
+
+/// Grid cells a structure should span across its narrower in-plane extent.
+/// The surface is then resolved to a few percent of its size.
+const MIN_SDF_CELLS_ACROSS: f32 = 30.0;
+/// Never refine the SDF grid below this; it also bounds the cost of tiny ROIs.
+const MIN_SDF_SPACING_MM: f32 = 0.1;
+
+/// The SDF spacing a structure with contour bounding box `min..max` (grid
+/// coordinates, the stack normal third) needs to span [`MIN_SDF_CELLS_ACROSS`]
+/// cells in-plane, or `None` for a degenerate outline. Callers only ever use it
+/// to make the image-derived spacing finer, never coarser.
+fn fine_sdf_spacing(min: [f32; 3], max: [f32; 3]) -> Option<f32> {
+    let across = (max[0] - min[0]).min(max[1] - min[1]);
+    (across > 0.0).then(|| (across / MIN_SDF_CELLS_ACROSS).max(MIN_SDF_SPACING_MM))
 }
 
 /// Median gap (mm) between the distinct heights of the contours along the grid

@@ -235,7 +235,13 @@ impl MprViewer {
             if computed_one {
                 return true; // more to do, next frame
             }
-            let d = dvh::compute_dvh(mesh, &dose_volume, dose_iop, mesh_frame_origin);
+            let d = dvh::compute_dvh(
+                mesh,
+                &dose_volume,
+                dose_iop,
+                mesh_frame_origin,
+                self.dose_interpolation,
+            );
             self.dvh_cache[si] = Some(d);
             computed_one = true;
         }
@@ -347,6 +353,7 @@ impl MprViewer {
             &overlay.volume,
             overlay.iop,
             mesh_frame_origin,
+            self.dose_interpolation,
         );
         if result.is_none() {
             debug!(

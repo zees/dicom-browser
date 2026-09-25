@@ -15,9 +15,7 @@ mod dose;
 mod params;
 mod registration;
 
-pub(super) use dose::{
-    DoseGridMap, composite_dose_wash_pixel, dose_sample_trilinear, render_dose_layer,
-};
+pub(super) use dose::{DoseGridMap, composite_dose_wash_pixel, dose_sample, render_dose_layer};
 pub(super) use params::{BaseOverrideParams, DoseOverlayParams, RegOverlayParams};
 
 // ── Public slice extraction API ──────────────────────────────────────────────
