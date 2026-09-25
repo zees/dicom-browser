@@ -63,6 +63,20 @@ impl MprViewer {
                                 global_cache.per_structure[index] = Some(Arc::new(mesh));
                             }
                         }
+                        // An External or prescription-target mesh enters every
+                        // target's conformity metrics (body restriction, merged
+                        // isodoses), so those computed without it are stale.
+                        let feeds_conformity = self
+                            .structures
+                            .get(index)
+                            .is_some_and(|s| s.roi_kind() == Some(RoiKind::External))
+                            || self
+                                .prescription_targets()
+                                .iter()
+                                .any(|(si, _)| *si == index);
+                        if feeds_conformity {
+                            self.conformity_cache.clear();
+                        }
                         if self
                             .structure_auto_activate_pending
                             .get(index)

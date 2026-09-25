@@ -10,6 +10,7 @@ use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Struct
 
 mod bev;
 mod body_region;
+mod conformity;
 mod dose_layer;
 mod dvh;
 mod geometry;
@@ -183,8 +184,8 @@ pub struct MprViewer {
     /// INVARIANT: `structures[i]` is identity — every side-array below
     /// (`structure_visibility_touched`, `structure_deferred_large`,
     /// `structure_volume_mm3`, `structure_auto_activate_pending`,
-    /// `structure_dvh_selected`, plus the DVH cache and the structure mask
-    /// cache) is keyed by the same index `i` and must be resized/reordered
+    /// `structure_dvh_selected`, plus the DVH and conformity caches and the
+    /// structure mask cache) is keyed by the same index `i` and must be resized/reordered
     /// in lockstep with `structures`. The lockstep-construction logic lives
     /// in `viewer_structures.rs::set_structures`; `structure_masks.rs::
     /// ensure_structure_masks` is a second site that resizes these same
@@ -210,6 +211,11 @@ pub struct MprViewer {
     structure_dvh_selection_initialized: bool,
     /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
     dvh_cache: Vec<Option<dvh::Dvh>>,
+    /// Conformity metrics per structure, filled lazily for the DVH-selected
+    /// prescription targets. Outer `None`: not computed yet; inner `None`:
+    /// computed, but the target misses the dose grid. Keyed and cleared like
+    /// `dvh_cache`.
+    conformity_cache: Vec<Option<Option<conformity::Conformity>>>,
     /// Set when the DVH cache should be discarded (structures or dose changed).
     dvh_dirty: bool,
     /// When `true`, the DVH tooltip sorts entries alphabetically by name.
@@ -458,6 +464,7 @@ impl MprViewer {
             structure_dvh_selected: Vec::new(),
             structure_dvh_selection_initialized: false,
             dvh_cache: Vec::new(),
+            conformity_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
             dvh_dose_axis_gy: false,

@@ -1,10 +1,10 @@
 use log::debug;
 use std::sync::Arc;
 
-use crate::model::{RtPlan, Structure3D, StructureGeometry};
+use crate::model::{RoiKind, RtPlan, RtPrescriptionTarget, Structure3D, StructureGeometry};
 
 use super::{
-    MprViewer, dvh, geometry,
+    MprViewer, conformity, dvh, geometry,
     slice_extraction::dose_sample,
     structure_cache::structure_z_range_mm,
     types::{InfoPaneKind, MarkerKind, PointMarker},
@@ -195,6 +195,7 @@ impl MprViewer {
 
     pub(super) fn invalidate_dvh_cache(&mut self) {
         self.dvh_cache.clear();
+        self.conformity_cache.clear();
         self.dvh_dirty = true;
     }
 
@@ -211,9 +212,13 @@ impl MprViewer {
         if self.dvh_dirty {
             self.dvh_cache.clear();
             self.dvh_cache.resize_with(n, || None);
+            self.conformity_cache.clear();
             self.dvh_dirty = false;
         } else if self.dvh_cache.len() != n {
             self.dvh_cache.resize_with(n, || None);
+        }
+        if self.conformity_cache.len() != n {
+            self.conformity_cache.resize_with(n, || None);
         }
 
         let Some(overlay) = self.overlays.get(dose_idx) else {
@@ -255,6 +260,122 @@ impl MprViewer {
             computed_one = true;
         }
         false
+    }
+
+    /// The plan's prescription targets resolved to structure indices, in plan
+    /// order, one entry per structure (the first dose reference naming it).
+    ///
+    /// A target is the RTSTRUCT ROI whose ROI Number the dose reference names,
+    /// in the structure set the plan references. When no loaded structure set
+    /// carries that UID but only one is loaded, that one is used — UIDs do not
+    /// always survive an export or de-identification, ROI numbers do.
+    pub(super) fn prescription_targets(&self) -> Vec<(usize, &RtPrescriptionTarget)> {
+        let Some(plan) = self.rt_plan.as_ref() else {
+            return Vec::new();
+        };
+        let rtstruct_keys: Vec<&str> = {
+            let mut keys: Vec<&str> = self
+                .structures
+                .iter()
+                .filter(|s| s.source.modality == "RTSTRUCT")
+                .map(|s| s.source.key.as_str())
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        };
+        let key = match plan.referenced_structure_set_uid.as_deref() {
+            Some(uid) if rtstruct_keys.contains(&uid) => uid,
+            _ if rtstruct_keys.len() == 1 => rtstruct_keys[0],
+            _ => return Vec::new(),
+        };
+
+        let mut out: Vec<(usize, &RtPrescriptionTarget)> = Vec::new();
+        for target in &plan.prescription_targets {
+            let Some(si) = self.structures.iter().position(|s| {
+                s.source.modality == "RTSTRUCT"
+                    && s.source.key == key
+                    && s.roi_number == Some(target.roi_number)
+            }) else {
+                continue;
+            };
+            if !out.iter().any(|(o, _)| *o == si) {
+                out.push((si, target));
+            }
+        }
+        out
+    }
+
+    /// Conformity metrics of structure `si`: `None` while not computed yet,
+    /// `Some(None)` when the target misses the dose grid.
+    pub(super) fn conformity(&self, si: usize) -> Option<Option<&conformity::Conformity>> {
+        self.conformity_cache
+            .get(si)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.as_ref())
+    }
+
+    /// Lazily fill `conformity_cache` for the DVH-selected prescription
+    /// targets, from the dose overlay at `dose_idx`. Like
+    /// [`Self::ensure_dvh_cache`], computes at most one target per call and
+    /// returns whether more work remains. Call it after `ensure_dvh_cache`
+    /// has cleared its dirty flag, which also discards this cache.
+    pub(super) fn ensure_conformity_cache(&mut self, dose_idx: usize) -> bool {
+        let n = self.structures.len();
+        if self.conformity_cache.len() != n {
+            self.conformity_cache.resize_with(n, || None);
+        }
+        let (Some(overlay), Some(cache)) =
+            (self.overlays.get(dose_idx), self.structure_masks.as_ref())
+        else {
+            return false;
+        };
+        let mesh = |si: usize| cache.per_structure.get(si).and_then(|m| m.as_deref());
+
+        let targets = self.prescription_targets();
+        let pending = targets.iter().find(|(si, _)| {
+            self.structure_dvh_selected
+                .get(*si)
+                .copied()
+                .unwrap_or(false)
+                && self.conformity_cache[*si].is_none()
+                && mesh(*si).is_some()
+        });
+        let Some(&(si, target)) = pending else {
+            return false;
+        };
+        let rx_gy = target.prescription_dose_gy;
+        let target_mesh = mesh(si).expect("checked above");
+        let others: Vec<(usize, &super::structure_mesh::StructureMesh)> = targets
+            .iter()
+            .filter(|(o, _)| *o != si)
+            .filter_map(|&(o, _)| mesh(o).map(|m| (o, m)))
+            .collect();
+        let body = self
+            .structures
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.roi_kind() == Some(RoiKind::External))
+            .find_map(|(i, _)| mesh(i));
+        let mesh_frame_origin = self.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
+
+        let result = conformity::compute_conformity(
+            target_mesh,
+            rx_gy,
+            &others,
+            body,
+            &overlay.volume,
+            overlay.iop,
+            mesh_frame_origin,
+        );
+        if result.is_none() {
+            debug!(
+                "conformity: '{}' misses the dose grid",
+                self.structures[si].name
+            );
+        }
+        self.conformity_cache[si] = Some(result);
+        true
     }
 
     /// Rebuilds the plan-derived markers (isocenters, COORDINATES dose reference

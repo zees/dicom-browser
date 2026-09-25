@@ -280,6 +280,10 @@ pub struct StructureSource {
 pub struct Structure3D {
     pub name: String,
     pub interpreted_type: String,
+    /// ROI Number (3006,0022) in the source RTSTRUCT — what an RT Plan's
+    /// Referenced ROI Number (3006,0084) points at, together with
+    /// `source.key`. `None` for SEG segments and unnumbered ROIs.
+    pub roi_number: Option<i32>,
     pub color: Color32,
     pub visible: bool,
     pub geometry: StructureGeometry,

@@ -20,6 +20,29 @@ pub struct RtPlan {
     /// point (300A,0018) — plain points in patient space, shown in the MPR
     /// viewer next to the isocenters. Empty when the plan has none.
     pub dose_ref_points: Vec<RtDoseRefPoint>,
+    /// Dose references of type TARGET and structure type VOLUME that name an
+    /// ROI and carry a Target Prescription Dose — the inputs of the DVH pane's
+    /// conformity metrics. Empty when the plan prescribes to no such volume.
+    pub prescription_targets: Vec<RtPrescriptionTarget>,
+    /// Referenced Structure Set Sequence (300C,0060) item 0 → Referenced SOP
+    /// Instance UID (0008,1155): the RTSTRUCT whose ROI numbers
+    /// [`RtPrescriptionTarget::roi_number`] refers to. `None` when absent.
+    pub referenced_structure_set_uid: Option<String>,
+}
+
+/// A Dose Reference Sequence (300A,0010) item that prescribes dose to a target
+/// volume: Dose Reference Type TARGET, Dose Reference Structure Type VOLUME,
+/// with a Referenced ROI Number and a Target Prescription Dose.
+#[derive(Debug, Clone)]
+pub struct RtPrescriptionTarget {
+    /// Dose Reference Number (300A,0012).
+    pub number: i32,
+    /// Dose Reference Description (300A,0016). May be empty.
+    pub description: String,
+    /// Referenced ROI Number (3006,0084), in the plan's referenced structure set.
+    pub roi_number: i32,
+    /// Target Prescription Dose (300A,0026), Gy over the whole plan.
+    pub prescription_dose_gy: f32,
 }
 
 /// Patient identity as written in the plan object (0010,xxxx). Display-free —
@@ -1064,6 +1087,8 @@ pub(crate) mod tests {
                 .collect(),
             patient: PlanPatient::default(),
             dose_ref_points: Vec::new(),
+            prescription_targets: Vec::new(),
+            referenced_structure_set_uid: None,
         }
     }
 

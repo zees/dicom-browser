@@ -28,7 +28,7 @@ use types::SignedDistanceField;
 
 use super::types::ResolvedContourSampling;
 
-pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh};
+pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh, ray_mesh_crossings};
 pub(super) use shadow::beam_shadow_outline;
 pub(super) use types::StructureMesh;
 

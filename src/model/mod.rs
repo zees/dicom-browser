@@ -51,7 +51,7 @@ pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOve
 pub use rt_plan::{
     BeamTrajectory, DosimeterUnit, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding,
     MlcStrip, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,
-    RtMlcLayer, RtPlan, RtPlanBeam, Run, SegmentMeterset,
+    RtMlcLayer, RtPlan, RtPlanBeam, RtPrescriptionTarget, Run, SegmentMeterset,
 };
 pub use series_overview::{
     SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage, ThumbState,

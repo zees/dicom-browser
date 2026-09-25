@@ -88,21 +88,25 @@ impl Default for DvhParams {
 
 /// The dose grid's orthonormal basis with its origin already shifted into the
 /// mesh frame, so `index_to_world` lands directly in mesh coordinates.
-struct DoseFrame {
+pub(super) struct DoseFrame {
     origin_rel: [f32; 3],
     /// `iop[0..3]` — direction of increasing column index `i`, step `dx`.
-    col_dir: [f32; 3],
+    pub(super) col_dir: [f32; 3],
     /// `iop[3..6]` — direction of increasing row index `j`, step `dy`.
     row_dir: [f32; 3],
     /// Slice normal — direction of increasing slice index `k`, step `dz`.
     normal: [f32; 3],
-    dx: f32,
+    pub(super) dx: f32,
     dy: f32,
     dz: f32,
 }
 
 impl DoseFrame {
-    fn new(dose: &ImageVolume, dose_iop: [f32; 6], mesh_frame_origin: [f32; 3]) -> Option<Self> {
+    pub(super) fn new(
+        dose: &ImageVolume,
+        dose_iop: [f32; 6],
+        mesh_frame_origin: [f32; 3],
+    ) -> Option<Self> {
         let (dz, dy, dx) = dose.spacing;
         if dx.abs() < 1e-6 || dy.abs() < 1e-6 || dz.abs() < 1e-6 {
             return None;
@@ -132,7 +136,7 @@ impl DoseFrame {
     }
 
     #[inline]
-    fn index_to_world(&self, cf: f32, rf: f32, zf: f32) -> [f32; 3] {
+    pub(super) fn index_to_world(&self, cf: f32, rf: f32, zf: f32) -> [f32; 3] {
         let a = cf * self.dx;
         let b = rf * self.dy;
         let c = zf * self.dz;
@@ -159,17 +163,17 @@ impl DoseFrame {
 }
 
 /// Inclusive dose-voxel index range covering the mesh, clamped to the grid.
-struct IndexBox {
-    i0: usize,
-    i1: usize,
-    j0: usize,
-    j1: usize,
-    k0: usize,
-    k1: usize,
+pub(super) struct IndexBox {
+    pub(super) i0: usize,
+    pub(super) i1: usize,
+    pub(super) j0: usize,
+    pub(super) j1: usize,
+    pub(super) k0: usize,
+    pub(super) k1: usize,
 }
 
 impl IndexBox {
-    fn voxels(&self) -> u64 {
+    pub(super) fn voxels(&self) -> u64 {
         (self.i1 - self.i0 + 1) as u64
             * (self.j1 - self.j0 + 1) as u64
             * (self.k1 - self.k0 + 1) as u64
@@ -195,7 +199,11 @@ impl IndexBox {
 ///
 /// The AABB is already in the mesh frame and `frame.origin_rel` is already
 /// shifted into it — neither may be shifted again.
-fn mesh_index_box(mesh: &StructureMesh, dose: &ImageVolume, frame: &DoseFrame) -> Option<IndexBox> {
+pub(super) fn mesh_index_box(
+    mesh: &StructureMesh,
+    dose: &ImageVolume,
+    frame: &DoseFrame,
+) -> Option<IndexBox> {
     let (lo, hi) = mesh.aabb();
     if !lo.iter().chain(hi.iter()).all(|v| v.is_finite()) {
         return None;
@@ -246,7 +254,7 @@ fn mesh_index_box(mesh: &StructureMesh, dose: &ImageVolume, frame: &DoseFrame) -
 /// axes, chosen so the structure receives roughly `target_samples` interior
 /// samples. Never returns a factor below 1, so the lattice is never coarser
 /// than one sample per dose voxel — a large ROI cannot regress.
-fn choose_subdivision(
+pub(super) fn choose_subdivision(
     mesh_volume_mm3: f32,
     spacing: (f32, f32, f32),
     box_voxels: u64,

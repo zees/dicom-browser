@@ -758,6 +758,7 @@ pub(super) fn materialize_segments(
             Structure3D {
                 name: seg.label,
                 interpreted_type: String::new(),
+                roi_number: None,
                 color: seg.color,
                 visible: true,
                 geometry: StructureGeometry::VoxelMask(SegMask {
