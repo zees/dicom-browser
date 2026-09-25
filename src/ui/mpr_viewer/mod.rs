@@ -3,7 +3,8 @@ use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions
 use std::sync::{Arc, mpsc};
 
 use crate::config::{
-    ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
+    ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
+    OrientationMarker,
 };
 use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
 
@@ -314,6 +315,10 @@ pub struct MprViewer {
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
 
+    /// Dose-grid sampling for the dose wash and the point-dose readouts.
+    /// Controlled via File→Settings→Dose.
+    pub dose_interpolation: DoseInterpolation,
+
     /// Whether the corner patient-orientation figure is drawn in the viewports
     /// and the 3D pane. Controlled via File→Settings; the anatomical edge
     /// letters are drawn regardless.
@@ -498,6 +503,7 @@ impl MprViewer {
             selected_base: 0,
             native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
+            dose_interpolation: crate::config::AppSettings::load_or_default().dose_interpolation,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             show_value_tooltip: crate::config::AppSettings::load_or_default().show_value_tooltip,
             window_readout: None,

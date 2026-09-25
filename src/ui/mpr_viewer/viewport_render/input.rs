@@ -2,7 +2,7 @@ use egui::Rect;
 
 use super::super::MprViewer;
 use super::super::geometry;
-use super::super::slice_extraction::{dose_sample_trilinear, fit_scale_phys, plane_phys_size};
+use super::super::slice_extraction::{dose_sample, fit_scale_phys, plane_phys_size};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags, Plane,
     PointMarker, RegEditGesture, next_point_label,
@@ -451,7 +451,13 @@ pub(super) fn probe_at_screen_pos(
         if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
             return None;
         }
-        Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+        Some(dose_sample(
+            &ov.volume,
+            viewer.dose_interpolation,
+            dz_f,
+            dr,
+            dc,
+        ))
     });
 
     Some(VoxelProbe {

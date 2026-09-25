@@ -4,8 +4,8 @@
 // The wash is not baked into the slice image: that would tie it to the image
 // grid and blur it with the image's texture filter. Instead each viewport
 // renders it as its own transparent texture at screen resolution — sampling the
-// dose trilinearly per physical pixel — and draws it over the slice, below the
-// contours.
+// dose per physical pixel (trilinear, or nearest-neighbour per the Dose setting)
+// — and draws it over the slice, below the contours.
 //
 // Re-rendering is kept to what actually changed:
 // - The texture is placed by its plane-mm rectangle, so panning moves it for
@@ -76,6 +76,7 @@ impl MprViewer {
                 display_range: o.display_range,
                 colormap: o.colormap,
                 dose_stops: Arc::new(o.dose_stops.clone()),
+                interpolation: self.dose_interpolation,
             })
     }
 }
@@ -381,8 +382,8 @@ fn content_key(
 
 impl DoseOverlayParams {
     /// Everything that changes how the wash looks: the dose grid (identity and
-    /// orientation), opacity, display range, colormap and every colour stop's
-    /// dose and colour. Views that cache a rendered wash re-render when it
+    /// orientation), opacity, display range, colormap, every colour stop's
+    /// dose and colour, and the sampling mode. Views that cache a rendered wash re-render when it
     /// changes.
     pub(super) fn signature(&self) -> u64 {
         let mut h = DefaultHasher::new();
@@ -398,6 +399,7 @@ impl DoseOverlayParams {
         }
         (Arc::as_ptr(&self.volume) as usize).hash(&mut h);
         (self.colormap as u8).hash(&mut h);
+        self.interpolation.hash(&mut h);
         for s in self.dose_stops.iter() {
             s.color.to_array().hash(&mut h);
         }

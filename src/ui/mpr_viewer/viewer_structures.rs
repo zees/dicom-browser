@@ -5,7 +5,7 @@ use crate::model::{RtPlan, Structure3D, StructureGeometry};
 
 use super::{
     MprViewer, dvh, geometry,
-    slice_extraction::dose_sample_trilinear,
+    slice_extraction::dose_sample,
     structure_cache::structure_z_range_mm,
     types::{InfoPaneKind, MarkerKind, PointMarker},
 };
@@ -118,7 +118,13 @@ impl MprViewer {
             if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
                 return None;
             }
-            Some(dose_sample_trilinear(&ov.volume, dz_f, dr, dc))
+            Some(dose_sample(
+                &ov.volume,
+                self.dose_interpolation,
+                dz_f,
+                dr,
+                dc,
+            ))
         });
 
         (hu, dose_gy)

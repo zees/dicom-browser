@@ -202,6 +202,7 @@ impl eframe::App for DicomBrowserApp {
             let mut s = AppSettings::load_or_default();
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
+            s.dose_interpolation = self.settings_dialog.applied_dose_interpolation();
             s.orientation_marker = self.settings_dialog.applied_orientation_marker();
             s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
             s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
@@ -267,6 +268,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Image interpolation set to {:?}", s.image_interpolation);
+            }
+            if self.settings_dialog.dose_interpolation_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_dose_interpolation(s.dose_interpolation);
+                    }
+                }
+                log::info!("Dose interpolation set to {:?}", s.dose_interpolation);
             }
             if self.settings_dialog.orientation_marker_changed() {
                 for tab in &mut self.instance_tabs {

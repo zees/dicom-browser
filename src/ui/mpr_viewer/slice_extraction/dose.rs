@@ -1,5 +1,6 @@
 use rayon::prelude::*;
 
+use crate::config::DoseInterpolation;
 use crate::model::{DoseColorStop, ImageVolume};
 
 use super::super::geometry::{cross3, dot3};
@@ -45,6 +46,26 @@ pub(in crate::ui::mpr_viewer) fn dose_sample_trilinear(
     let c1_ = c01 * (1.0 - tr) + c11 * tr;
 
     c0_ * (1.0 - tz) + c1_ * tz
+}
+
+/// Sample the dose volume at a continuous voxel position `(zf, rf, cf)` with
+/// the chosen interpolation. Nearest returns the stored value of the voxel
+/// whose box `[k − 0.5, k + 0.5)` contains the point (clamped onto the grid).
+pub(in crate::ui::mpr_viewer) fn dose_sample(
+    vol: &ImageVolume,
+    mode: DoseInterpolation,
+    zf: f32,
+    rf: f32,
+    cf: f32,
+) -> f32 {
+    match mode {
+        DoseInterpolation::Linear => dose_sample_trilinear(vol, zf, rf, cf),
+        DoseInterpolation::Nearest => {
+            let idx = |f: f32, n: usize| (f.round().max(0.0) as usize).min(n.saturating_sub(1));
+            let z = idx(zf, vol.n_slices());
+            vol.axial_slice(z)[[idx(rf, vol.rows()), idx(cf, vol.cols())]]
+        }
+    }
 }
 
 /// Alpha-blend a dose-wash colour over an opaque pixel ("over" operator).
@@ -115,16 +136,22 @@ impl DoseGridMap {
         (0..3).all(|k| v[k] >= -0.5 && v[k] < self.n[k] as f32 - 0.5)
     }
 
-    /// Trilinear dose at voxel coordinates `v` inside the footprint. `v` is
-    /// clamped onto the outermost voxel centres, which covers the footprint's
-    /// edge (and a single-plane dose, `n = 1`).
+    /// Dose at voxel coordinates `v` inside the footprint, trilinear or
+    /// nearest-neighbour per `mode`. `v` is clamped onto the outermost voxel
+    /// centres, which covers the footprint's edge (and a single-plane dose,
+    /// `n = 1`).
     #[inline]
-    fn sample(&self, vol: &ImageVolume, v: [f32; 3]) -> f32 {
+    fn sample(&self, vol: &ImageVolume, mode: DoseInterpolation, v: [f32; 3]) -> f32 {
         let v: [f32; 3] =
             std::array::from_fn(|k| v[k].clamp(0.0, self.n[k].saturating_sub(1) as f32));
-        match vol.data.as_slice() {
-            Some(data) => ContiguousSampler { data, n: self.n }.trilinear(v),
-            None => dose_sample_trilinear(vol, v[2], v[1], v[0]),
+        match (vol.data.as_slice(), mode) {
+            (Some(data), DoseInterpolation::Linear) => {
+                ContiguousSampler { data, n: self.n }.trilinear(v)
+            }
+            (Some(data), DoseInterpolation::Nearest) => {
+                ContiguousSampler { data, n: self.n }.nearest(v)
+            }
+            (None, _) => dose_sample(vol, mode, v[2], v[1], v[0]),
         }
     }
 
@@ -202,6 +229,15 @@ impl ContiguousSampler<'_> {
         };
         lerp(plane(z0), plane(z1), tz)
     }
+
+    /// The stored value of the voxel nearest to `v` (already clamped onto the
+    /// voxel centres, so rounding stays in range).
+    #[inline]
+    fn nearest(&self, v: [f32; 3]) -> f32 {
+        let [nc, nr, _] = self.n;
+        let [c, r, z] = v.map(|x| x.round() as usize);
+        self.data[(z * nr + r) * nc + c]
+    }
 }
 
 /// Render the dose wash as a transparent RGBA layer of `size = [w, h]` texels.
@@ -211,9 +247,9 @@ impl ContiguousSampler<'_> {
 /// screen resolution independently of the image grid underneath. Texels outside
 /// the dose grid or below the display threshold stay fully transparent.
 ///
-/// Sampling is trilinear. Each row only visits the texels inside the grid's
-/// footprint, computed up front, so the parts of the layer without dose cost
-/// nothing.
+/// Sampling is trilinear or nearest-neighbour per `dose.interpolation`. Each
+/// row only visits the texels inside the grid's footprint, computed up front,
+/// so the parts of the layer without dose cost nothing.
 pub(in crate::ui::mpr_viewer) fn render_dose_layer(
     dose: &DoseOverlayParams,
     size: [usize; 2],
@@ -240,7 +276,8 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
             for (i, px) in row.iter_mut().enumerate().take(end).skip(start) {
                 let fi = i as f32;
                 let v = std::array::from_fn(|k| a[k] + fi * vx[k]);
-                if let Some(c) = dose_value_color(dose, grid.sample(&dose.volume, v)) {
+                let val = grid.sample(&dose.volume, dose.interpolation, v);
+                if let Some(c) = dose_value_color(dose, val) {
                     *px = c;
                 }
             }
@@ -253,8 +290,8 @@ pub(in crate::ui::mpr_viewer) fn render_dose_layer(
 }
 
 /// Composite a single dose-wash pixel over `base` for the patient-space point
-/// `patient_mm`, sampling the dose trilinearly (like the MPR dose layer, so the
-/// wash is smooth rather than blocky at the dose grid's voxel size). Used by
+/// `patient_mm`, sampling the dose like the MPR dose layer (trilinear, or
+/// nearest-neighbour when the user chose it). Used by
 /// views that bake the wash into their image — e.g. the MLC beam-plane view.
 /// Returns `base` unchanged when the point falls outside the dose grid's
 /// footprint or below the display threshold.
@@ -268,7 +305,7 @@ pub(in crate::ui::mpr_viewer) fn composite_dose_wash_pixel(
     if !grid.inside(v) {
         return base;
     }
-    match dose_value_color(dose, grid.sample(&dose.volume, v)) {
+    match dose_value_color(dose, grid.sample(&dose.volume, dose.interpolation, v)) {
         Some(c) => blend_dose_pixel(base, c),
         None => base,
     }
@@ -329,4 +366,67 @@ fn interpolate_dose_stop_color(dose_gy: f32, stops: &[DoseColorStop], alpha: f32
     }
 
     egui::Color32::TRANSPARENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::overlay::Colormap;
+    use std::sync::Arc;
+
+    /// A 1×1×2 binary dose grid, 0 Gy then 1 Gy along the column axis.
+    fn binary_dose(interpolation: DoseInterpolation) -> DoseOverlayParams {
+        let data = ndarray::Array3::from_shape_vec((1, 1, 2), vec![0.0, 1.0]).unwrap();
+        DoseOverlayParams {
+            volume: Arc::new(ImageVolume {
+                data,
+                spacing: (1.0, 1.0, 1.0),
+                origin: [0.0; 3],
+                iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                modality: Some("RTDOSE".to_owned()),
+                slice_source: None,
+                mr: None,
+            }),
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            alpha: 1.0,
+            display_range: (0.0, 1.0),
+            colormap: Colormap::Hot,
+            dose_stops: Arc::new(Vec::new()),
+            interpolation,
+        }
+    }
+
+    /// Nearest never invents a value between the stored ones; trilinear does.
+    #[test]
+    fn nearest_sampling_keeps_binary_dose_binary() {
+        let near = binary_dose(DoseInterpolation::Nearest);
+        let lin = binary_dose(DoseInterpolation::Linear);
+        let grid = DoseGridMap::new(&near);
+        for c in [-0.5_f32, 0.0, 0.25, 0.49, 0.51, 0.75, 1.0, 1.49] {
+            let want = if c < 0.5 { 0.0 } else { 1.0 };
+            let v = [c, 0.0, 0.0];
+            assert_eq!(
+                grid.sample(&near.volume, near.interpolation, v),
+                want,
+                "c={c}"
+            );
+            assert_eq!(
+                dose_sample(&near.volume, near.interpolation, 0.0, 0.0, c),
+                want,
+                "c={c}"
+            );
+        }
+        let mid = grid.sample(&lin.volume, lin.interpolation, [0.5, 0.0, 0.0]);
+        assert!((mid - 0.5).abs() < 1e-6, "trilinear midpoint {mid}");
+        assert!((dose_sample(&lin.volume, lin.interpolation, 0.0, 0.0, 0.5) - 0.5).abs() < 1e-6);
+    }
+
+    /// Switching the mode must invalidate every cached wash.
+    #[test]
+    fn signature_depends_on_interpolation() {
+        let a = binary_dose(DoseInterpolation::Linear);
+        let mut b = a.clone();
+        b.interpolation = DoseInterpolation::Nearest;
+        assert_ne!(a.signature(), b.signature());
+    }
 }

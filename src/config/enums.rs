@@ -95,6 +95,29 @@ impl ImageInterpolation {
     }
 }
 
+/// How the dose grid is sampled between voxel centres — for the dose wash and
+/// the point-dose readouts (cursor tooltip, markers). The DVH and the 3D
+/// isodose surfaces are not affected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DoseInterpolation {
+    /// Trilinear — dose varies smoothly between voxel centres, the clinical
+    /// convention (default).
+    #[default]
+    Linear,
+    /// Nearest-neighbour — every point shows its voxel's stored value, so the
+    /// dose grid's blocks and exact values stay visible.
+    Nearest,
+}
+
+impl DoseInterpolation {
+    pub fn label(self) -> &'static str {
+        match self {
+            DoseInterpolation::Linear => "Trilinear",
+            DoseInterpolation::Nearest => "Nearest (no interpolation)",
+        }
+    }
+}
+
 /// What the MPR viewports and the 3D pane draw to convey patient orientation.
 /// The anatomical edge letters (R/L/A/P/S/I) are always drawn; this only
 /// controls the mannequin badge that accompanies them.

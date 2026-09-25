@@ -5,9 +5,9 @@ use egui::{Color32, ComboBox, Grid, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
-    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors,
-    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout,
-    TabBarPosition, TextColors, VrColorRule,
+    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation,
+    FigureHandColors, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker,
+    StoreLayout, TabBarPosition, TextColors, VrColorRule,
 };
 
 #[derive(PartialEq)]
@@ -17,6 +17,7 @@ enum Tab {
     Image,
     Preview,
     Contour,
+    Dose,
     ThreeD,
     TextColors,
 }
@@ -90,6 +91,7 @@ pub struct SettingsDialog {
     active_tab: Tab,
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
+    dose_interpolation: DoseInterpolation,
     orientation_marker: OrientationMarker,
     figure_hand_colors: FigureHandColors,
     show_value_tooltip: bool,
@@ -104,6 +106,7 @@ pub struct SettingsDialog {
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
+    dose_interpolation_changed: bool,
     orientation_marker_changed: bool,
     show_value_tooltip_changed: bool,
     contour_display_changed: bool,
@@ -166,6 +169,7 @@ impl Default for SettingsDialog {
             active_tab: Tab::General,
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
+            dose_interpolation: DoseInterpolation::Linear,
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,
@@ -180,6 +184,7 @@ impl Default for SettingsDialog {
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
+            dose_interpolation_changed: false,
             orientation_marker_changed: false,
             show_value_tooltip_changed: false,
             contour_display_changed: false,
@@ -221,6 +226,7 @@ impl SettingsDialog {
         self.download_store_layout = s.download_store_layout;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
+        self.dose_interpolation = s.dose_interpolation;
         self.orientation_marker = s.orientation_marker;
         self.figure_hand_colors = s.figure_hand_colors;
         self.show_value_tooltip = s.show_value_tooltip;
@@ -254,6 +260,7 @@ impl SettingsDialog {
         self.dirty = false;
         self.log_level_changed = false;
         self.image_interpolation_changed = false;
+        self.dose_interpolation_changed = false;
         self.orientation_marker_changed = false;
         self.show_value_tooltip_changed = false;
         self.contour_display_changed = false;
@@ -287,6 +294,7 @@ impl SettingsDialog {
                     ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
                     ui.selectable_value(&mut self.active_tab, Tab::Preview, "Preview");
                     ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
+                    ui.selectable_value(&mut self.active_tab, Tab::Dose, "Dose");
                     ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
                     ui.selectable_value(&mut self.active_tab, Tab::TextColors, "Text Colors");
                 });
@@ -299,6 +307,7 @@ impl SettingsDialog {
                     Tab::Query => self.show_query_tab(ui),
                     Tab::Image => self.show_image_tab(ui),
                     Tab::Contour => self.show_contour_tab(ui),
+                    Tab::Dose => self.show_dose_tab(ui),
                     Tab::ThreeD => self.show_3d_tab(ui),
                     Tab::TextColors => self.show_text_colors_tab(ui),
                 }
@@ -836,6 +845,36 @@ The next connect to each archive queries it in full.",
             });
     }
 
+    fn show_dose_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_dose_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Dose interpolation:");
+                let before = self.dose_interpolation;
+                ComboBox::from_id_salt("dose_interpolation_combo")
+                    .selected_text(self.dose_interpolation.label())
+                    .show_ui(ui, |ui| {
+                        for v in [DoseInterpolation::Linear, DoseInterpolation::Nearest] {
+                            ui.selectable_value(&mut self.dose_interpolation, v, v.label());
+                        }
+                    });
+                if self.dose_interpolation != before {
+                    self.dirty = true;
+                    self.dose_interpolation_changed = true;
+                }
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Applies to the dose wash and to point-dose readouts (cursor tooltip,                  plan markers, newly placed markers). Nearest shows each dose voxel's                  stored value. The DVH and the 3D isodose surfaces are unaffected.",
+            )
+            .small()
+            .italics(),
+        );
+    }
+
     fn show_contour_tab(&mut self, ui: &mut egui::Ui) {
         Grid::new("settings_contour_grid")
             .num_columns(2)
@@ -1246,6 +1285,15 @@ The next connect to each archive queries it in full.",
     /// the caller to decide whether to propagate the change to active viewers.
     pub fn image_interpolation_changed(&self) -> bool {
         self.image_interpolation_changed
+    }
+
+    pub fn applied_dose_interpolation(&self) -> DoseInterpolation {
+        self.dose_interpolation
+    }
+
+    /// `true` if dose interpolation changed since the dialog was opened.
+    pub fn dose_interpolation_changed(&self) -> bool {
+        self.dose_interpolation_changed
     }
 
     pub fn applied_contour_display(&self) -> ContourDisplay {
