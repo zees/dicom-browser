@@ -2,7 +2,7 @@ use egui::Rect;
 
 use super::super::MprViewer;
 use super::super::geometry;
-use super::super::slice_extraction::{dose_sample, fit_scale_phys, plane_phys_size};
+use super::super::slice_extraction::{fit_scale_phys, plane_phys_size};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags, Plane,
     PointMarker, RegEditGesture, next_point_label,
@@ -352,8 +352,16 @@ pub(super) struct VoxelProbe {
     pub(super) patient_mm: [f32; 3],
     /// Volume sample at that voxel (Hounsfield units for CT).
     pub(super) value: f32,
-    /// Dose sampled from the first visible dose overlay, if one covers the point.
+    /// Dose from the first visible dose overlay at the voxel centre, if one
+    /// covers it.
     pub(super) dose_gy: Option<f32>,
+    /// The position itself on the displayed plane (patient LPS mm): in-plane
+    /// exactly under the pointer, through-plane on the displayed slice. Unlike
+    /// `patient_mm` it is not snapped to the image grid, which is far coarser
+    /// than a fine dose grid (2 mm CT slices over a 0.5 mm dose, say).
+    pub(super) point_mm: [f32; 3],
+    /// Dose at `point_mm` — what the dose wash shows under the pointer.
+    pub(super) point_dose_gy: Option<f32>,
     /// `false` when the position lies outside the slice and the voxel was clamped.
     pub(super) inside: bool,
 }
@@ -416,54 +424,28 @@ pub(super) fn probe_at_screen_pos(
 
     // Patient LPS position of that voxel.
     let p_iop = viewer.iop_or_identity();
-    let col_dir = [p_iop[0], p_iop[1], p_iop[2]];
-    let row_dir = [p_iop[3], p_iop[4], p_iop[5]];
-    let normal = geometry::cross3(col_dir, row_dir);
     let orig = volume.origin;
-    let (pdz, pdy, pdx) = spacing;
-    let px = orig[0]
-        + xi as f32 * pdx * col_dir[0]
-        + yi as f32 * pdy * row_dir[0]
-        + zi as f32 * pdz * normal[0];
-    let py = orig[1]
-        + xi as f32 * pdx * col_dir[1]
-        + yi as f32 * pdy * row_dir[1]
-        + zi as f32 * pdz * normal[1];
-    let pz = orig[2]
-        + xi as f32 * pdx * col_dir[2]
-        + yi as f32 * pdy * row_dir[2]
-        + zi as f32 * pdz * normal[2];
+    let voxel_mm =
+        geometry::voxel_to_patient(p_iop, orig, spacing, xi as f32, yi as f32, zi as f32);
 
-    let dose_gy = viewer.overlays.iter().find(|o| o.visible).and_then(|ov| {
-        let d_iop = ov.iop;
-        let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-        let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-        let d_nrm = geometry::cross3(d_col, d_row);
-        let (d_dz, d_dy, d_dx) = ov.volume.spacing;
-        let d_orig = ov.volume.origin;
-        let off = [px - d_orig[0], py - d_orig[1], pz - d_orig[2]];
-        let dc = geometry::dot3(off, d_col) / d_dx;
-        let dr = geometry::dot3(off, d_row) / d_dy;
-        let dz_f = geometry::dot3(off, d_nrm) / d_dz;
-        let nz = ov.volume.n_slices() as f32;
-        let nr = ov.volume.rows() as f32;
-        let nc = ov.volume.cols() as f32;
-        if dz_f < 0.0 || dz_f >= nz || dr < 0.0 || dr >= nr || dc < 0.0 || dc >= nc {
-            return None;
-        }
-        Some(dose_sample(
-            &ov.volume,
-            viewer.dose_interpolation,
-            dz_f,
-            dr,
-            dc,
-        ))
-    });
+    // The unsnapped position: continuous voxel coordinates along the two
+    // in-plane axes, the displayed slice (as the wash uses it) through-plane.
+    let (fx, fy, fz) = match plane {
+        Plane::Axial => (u_mm / dx, v_mm / dy, zi as f32),
+        Plane::Coronal => (u_mm / dx, yi as f32, v_mm / dz),
+        Plane::Sagittal => (xi as f32, u_mm / dy, v_mm / dz),
+    };
+    let point_mm = geometry::voxel_to_patient(p_iop, orig, spacing, fx, fy, fz);
+
+    let dose_gy = viewer.dose_at_patient(voxel_mm);
+    let point_dose_gy = viewer.dose_at_patient(point_mm);
 
     Some(VoxelProbe {
-        patient_mm: [px, py, pz],
+        patient_mm: voxel_mm,
         value,
         dose_gy,
+        point_mm,
+        point_dose_gy,
         inside,
     })
 }

@@ -5,7 +5,6 @@ use crate::model::{RoiKind, RtPlan, RtPrescriptionTarget, Structure3D, Structure
 
 use super::{
     MprViewer, conformity, dvh, geometry,
-    slice_extraction::dose_sample,
     structure_cache::structure_z_range_mm,
     types::{InfoPaneKind, MarkerKind, PointMarker},
 };
@@ -108,34 +107,7 @@ impl MprViewer {
             0.0
         };
 
-        // Sample dose at the patient-space position.
-        let dose_gy = self.overlays.iter().find(|o| o.visible).and_then(|ov| {
-            let d_iop = ov.iop;
-            let d_col = [d_iop[0], d_iop[1], d_iop[2]];
-            let d_row = [d_iop[3], d_iop[4], d_iop[5]];
-            let d_nrm = geometry::cross3(d_col, d_row);
-            let (d_dz, d_dy, d_dx) = ov.volume.spacing;
-            let d_orig = ov.volume.origin;
-            let doff = [p[0] - d_orig[0], p[1] - d_orig[1], p[2] - d_orig[2]];
-            let dc = geometry::dot3(doff, d_col) / d_dx;
-            let dr = geometry::dot3(doff, d_row) / d_dy;
-            let dz_f = geometry::dot3(doff, d_nrm) / d_dz;
-            let vnz = ov.volume.n_slices() as f32;
-            let vnr = ov.volume.rows() as f32;
-            let vnc = ov.volume.cols() as f32;
-            if dz_f < 0.0 || dz_f >= vnz || dr < 0.0 || dr >= vnr || dc < 0.0 || dc >= vnc {
-                return None;
-            }
-            Some(dose_sample(
-                &ov.volume,
-                self.dose_interpolation,
-                dz_f,
-                dr,
-                dc,
-            ))
-        });
-
-        (hu, dose_gy)
+        (hu, self.dose_at_patient(p))
     }
 
     /// Immutable markers derived from the RT plan: one per unique beam isocenter,

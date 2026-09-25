@@ -98,19 +98,33 @@ pub(in crate::ui::mpr_viewer) struct DoseGridMap {
 
 impl DoseGridMap {
     pub(in crate::ui::mpr_viewer) fn new(dose: &DoseOverlayParams) -> Self {
-        let col = [dose.iop[0], dose.iop[1], dose.iop[2]];
-        let row = [dose.iop[3], dose.iop[4], dose.iop[5]];
-        let (dz, dy, dx) = dose.volume.spacing;
+        Self::from_grid(&dose.volume, dose.iop)
+    }
+
+    /// Map for the dose grid `volume` with orientation `iop`.
+    pub(in crate::ui::mpr_viewer) fn from_grid(volume: &ImageVolume, iop: [f32; 6]) -> Self {
+        let col = [iop[0], iop[1], iop[2]];
+        let row = [iop[3], iop[4], iop[5]];
+        let (dz, dy, dx) = volume.spacing;
         Self {
-            origin: dose.volume.origin,
+            origin: volume.origin,
             dirs: [col, row, cross3(col, row)],
             spacing: [dx, dy, dz],
-            n: [
-                dose.volume.cols(),
-                dose.volume.rows(),
-                dose.volume.n_slices(),
-            ],
+            n: [volume.cols(), volume.rows(), volume.n_slices()],
         }
+    }
+
+    /// Dose at the patient point `p` exactly as the dose wash shows it there,
+    /// or `None` outside the grid's footprint. `volume` must be the grid this
+    /// map was built from.
+    pub(in crate::ui::mpr_viewer) fn dose_at(
+        &self,
+        volume: &ImageVolume,
+        mode: DoseInterpolation,
+        p: [f32; 3],
+    ) -> Option<f32> {
+        let v = self.voxel(p);
+        self.inside(v).then(|| self.sample(volume, mode, v))
     }
 
     /// Continuous voxel coordinates of the patient point `p`.
@@ -419,6 +433,24 @@ mod tests {
         let mid = grid.sample(&lin.volume, lin.interpolation, [0.5, 0.0, 0.0]);
         assert!((mid - 0.5).abs() < 1e-6, "trilinear midpoint {mid}");
         assert!((dose_sample(&lin.volume, lin.interpolation, 0.0, 0.0, 0.5) - 0.5).abs() < 1e-6);
+    }
+
+    /// The point readout covers exactly the wash's footprint — half a voxel
+    /// past the outer centres — and holds the edge value there instead of
+    /// fading towards zero.
+    #[test]
+    fn point_dose_matches_the_wash_footprint() {
+        let dose = binary_dose(DoseInterpolation::Linear);
+        let grid = DoseGridMap::from_grid(&dose.volume, dose.iop);
+        let at = |x: f32| grid.dose_at(&dose.volume, dose.interpolation, [x, 0.0, 0.0]);
+        assert_eq!(at(-0.5), Some(0.0));
+        assert_eq!(at(1.4), Some(1.0));
+        assert_eq!(at(-0.6), None);
+        assert_eq!(at(1.5), None);
+        assert_eq!(
+            grid.dose_at(&dose.volume, dose.interpolation, [0.0, 0.6, 0.0]),
+            None
+        );
     }
 
     /// Switching the mode must invalidate every cached wash.

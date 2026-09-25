@@ -79,6 +79,14 @@ impl MprViewer {
                 interpolation: self.dose_interpolation,
             })
     }
+
+    /// Dose (Gy) of the visible dose overlay at the patient point `p`, exactly
+    /// as the wash shows it there; `None` without a visible overlay or outside
+    /// its grid. The single source for every point-dose readout.
+    pub(super) fn dose_at_patient(&self, p: [f32; 3]) -> Option<f32> {
+        let ov = self.overlays.iter().find(|o| o.visible)?;
+        DoseGridMap::from_grid(&ov.volume, ov.iop).dose_at(&ov.volume, self.dose_interpolation, p)
+    }
 }
 
 /// How display-mm on one viewport relates to patient space: the in-plane

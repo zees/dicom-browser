@@ -287,14 +287,18 @@ pub(super) fn draw_value_tooltip(
     } else {
         "Value"
     };
+    // Position and dose are the pointer's own, not the image voxel's centre:
+    // the dose grid may be much finer than the image, and the wash under the
+    // pointer is sampled there too. The image value is that of the voxel the
+    // point lies in.
     let mut lines = vec![
         format!(
-            "{:.1}/{:.1}/{:.1}",
-            probe.patient_mm[0], probe.patient_mm[1], probe.patient_mm[2]
+            "{:.2}/{:.2}/{:.2}",
+            probe.point_mm[0], probe.point_mm[1], probe.point_mm[2]
         ),
         format!("{value_label}: {:.0}", probe.value),
     ];
-    if let Some(dose) = probe.dose_gy {
+    if let Some(dose) = probe.point_dose_gy {
         lines.push(format!("Dose: {dose:.3} Gy"));
     }
 
