@@ -65,8 +65,16 @@ impl MprViewer {
             self.bev_state.window_center = self.window_center;
             self.bev_state.window_width = self.window_width;
         }
-        self.active_info_pane = InfoPaneKind::MlcView;
+        if self.has_beams() {
+            self.active_info_pane = InfoPaneKind::MlcView;
+        }
         self.refresh_isocenter_markers();
+    }
+
+    /// Whether the loaded plan has beams. A plan may carry only dose
+    /// references, which feed the DVH pane but give the MLC pane nothing.
+    pub(super) fn has_beams(&self) -> bool {
+        self.rt_plan.as_ref().is_some_and(|p| !p.beams.is_empty())
     }
 
     /// HU from the primary volume plus dose from the first visible overlay at a

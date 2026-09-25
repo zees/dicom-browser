@@ -188,7 +188,8 @@ pub(super) fn load_rtplan_for_mlc_tab(
     let plan = backend
         .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
         .ok()
-        .and_then(|obj| parse_rtplan(&obj));
+        .and_then(|obj| parse_rtplan(&obj))
+        .filter(|plan| !plan.beams.is_empty());
 
     let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
     ctx.request_repaint();
@@ -204,7 +205,10 @@ pub(super) fn load_rtplan_for_mlc_tab_from_path(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let plan = open_file(&path).ok().and_then(|obj| parse_rtplan(&obj));
+    let plan = open_file(&path)
+        .ok()
+        .and_then(|obj| parse_rtplan(&obj))
+        .filter(|plan| !plan.beams.is_empty());
 
     let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
     ctx.request_repaint();
@@ -509,7 +513,12 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
         "RT Plan".to_owned()
     };
 
-    let beam_items = first_sequence(obj, &BEAM_SEQS)?;
+    // A plan without beams is still a plan: its dose references prescribe to
+    // targets (the DVH pane's conformity metrics), whatever delivers the dose.
+    let beam_items = first_sequence(obj, &BEAM_SEQS).unwrap_or_default();
+    if beam_items.is_empty() {
+        debug!("[rtplan] no (Ion) Beam Sequence: plan carries dose references only");
+    }
     let mut beams: Vec<RtPlanBeam> = beam_items.iter().filter_map(parse_beam).collect();
     attach_fraction_group_data(obj, &mut beams);
     attach_patient_positions(obj, &mut beams);
@@ -1726,6 +1735,21 @@ mod tests {
             .map(|t| (t.number, t.roi_number, t.prescription_dose_gy))
             .collect();
         assert_eq!(got, vec![(1, 3, 60.0), (7, 8, 48.5)]);
+    }
+
+    /// A plan with dose references but no Beam Sequence (a phantom or QA plan)
+    /// still parses: its prescription targets must reach the DVH pane.
+    #[test]
+    fn a_plan_without_beams_keeps_its_prescription_targets() {
+        let mut item = dose_ref("1", "VOLUME", "Sphere", None);
+        item.put(DataElement::new(TAG_DOSE_REFERENCE_TYPE, VR::CS, "TARGET"));
+        item.put(DataElement::new(TAG_REFERENCED_ROI_NUMBER, VR::IS, "2"));
+        item.put(ds(TAG_TARGET_PRESCRIPTION_DOSE, &["1"]));
+
+        let plan = parse_rtplan(&as_plan(vec![item])).expect("a beamless plan is still a plan");
+        assert!(plan.beams.is_empty());
+        assert_eq!(plan.prescription_targets.len(), 1);
+        assert_eq!(plan.prescription_targets[0].roi_number, 2);
     }
 
     // ── MLC parsing (plan 28) ────────────────────────────────────────────────
