@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::dicomhelper::private_attributes::{lookup_private_keyword, private_creator_tag};
 use dicom_core::dictionary::DataDictionary;
 use dicom_core::header::Header;
-use dicom_core::value::Value as DicomValue;
+use dicom_core::value::{PrimitiveValue, Value as DicomValue};
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::mem::InMemElement;
@@ -135,7 +135,11 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
         DicomValue::Primitive(pv) => {
             let vr = format!("{}", elem.vr());
             let multiplicity = pv.multiplicity();
-            let mut display = pv.to_str().into_owned();
+            let mut display = if is_bulk_binary(elem.vr(), pv) {
+                bulk_summary(pv)
+            } else {
+                pv.to_str().into_owned()
+            };
             // Some attributes carry an XML/JSON/YAML document as their value
             // (directly in a text VR, or as bytes in OB/OW/UN). When one is
             // detected, expose the decoded tree as children so it can be
@@ -175,6 +179,49 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
             }
         }
     }
+}
+
+/// Binary values above this size are summarised instead of rendered as text.
+const BULK_TEXT_MAX_BYTES: usize = 64 * 1024;
+
+/// Whether `pv` is a bulk binary payload (native Pixel Data, a large OB/OW
+/// blob). Rendering one as `\`-joined decimal numbers turns a 150 MB RT Dose
+/// into a ~400 MB string, built on the UI thread; nobody reads that text.
+fn is_bulk_binary(vr: VR, pv: &PrimitiveValue) -> bool {
+    matches!(
+        vr,
+        VR::OB | VR::OW | VR::OF | VR::OD | VR::OL | VR::OV | VR::UN
+    ) && pv.calculate_byte_len() > BULK_TEXT_MAX_BYTES
+}
+
+/// Stand-in text for a bulk binary value: its size plus a content hash, so
+/// the diff viewer, which compares `display` strings, still tells two
+/// different payloads apart.
+fn bulk_summary(pv: &PrimitiveValue) -> String {
+    let bytes = pv.to_bytes();
+    format!(
+        "<Binary value: {} bytes, hash {:016x}>",
+        bytes.len(),
+        hash_bytes(&bytes)
+    )
+}
+
+/// FNV-1a over 8-byte words: not cryptographic, but fast enough to hash a
+/// multi-hundred-MB payload on the UI thread, and deterministic.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(PRIME);
+    }
+    for b in chunks.remainder() {
+        h = (h ^ u64::from(*b)).wrapping_mul(PRIME);
+    }
+    // Final avalanche so differences in high bits reach the whole hash.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
 }
 
 /// Extract a formatted code triple from a sequence item's children, if present.
@@ -326,6 +373,62 @@ mod tests {
         if let NodeValue::Primitive { display, .. } = &n.value {
             assert!(display.starts_with("<Doc>"));
         }
+    }
+
+    fn display_of(tree: &[AttrNode], tag: Tag) -> &str {
+        match &node(tree, tag).value {
+            NodeValue::Primitive { display, .. } => display,
+            other => panic!("expected primitive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bulk_pixel_data_is_summarised_not_stringified() {
+        let tag = Tag(0x7FE0, 0x0010);
+        let n = 100_000usize;
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(
+            tag,
+            VR::OW,
+            PrimitiveValue::U32(vec![7u32; n].into()),
+        ));
+
+        let tree = build_tree(&obj);
+        let display = display_of(&tree, tag);
+        assert!(display.starts_with(&format!("<Binary value: {} bytes", n * 4)));
+        // The node still reports the real multiplicity.
+        assert!(matches!(
+            node(&tree, tag).value,
+            NodeValue::Primitive { multiplicity, .. } if multiplicity == n as u32
+        ));
+    }
+
+    #[test]
+    fn bulk_summaries_differ_when_content_differs() {
+        let tag = Tag(0x7FE0, 0x0010);
+        let summary = |last: u8| {
+            let mut bytes = vec![0u8; 200_000];
+            *bytes.last_mut().unwrap() = last;
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put(DataElement::new(tag, VR::OB, PrimitiveValue::U8(bytes.into())));
+            display_of(&build_tree(&obj), tag).to_owned()
+        };
+        assert_eq!(summary(1), summary(1));
+        assert_ne!(summary(1), summary(2));
+    }
+
+    #[test]
+    fn small_binary_value_keeps_its_text_rendering() {
+        let tag = Tag(0x0071, 0x1004);
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(
+            tag,
+            VR::OB,
+            PrimitiveValue::U8(vec![1u8, 2, 3, 4].into()),
+        ));
+
+        let tree = build_tree(&obj);
+        assert_eq!(display_of(&tree, tag), "1\\2\\3\\4");
     }
 
     #[test]
