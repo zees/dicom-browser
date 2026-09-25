@@ -267,7 +267,13 @@ impl DicomBrowserApp {
                 else {
                     continue; // `discover_new_patients` answers for those
                 };
-                if !tab.tree_state.patients_open.get(pi).copied().unwrap_or(false) {
+                if !tab
+                    .tree_state
+                    .patients_open
+                    .get(pi)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     continue; // collapsed: the mark is signal enough
                 }
                 if crate::ui::tree_view::reload_blocked(

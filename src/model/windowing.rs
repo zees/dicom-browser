@@ -102,16 +102,14 @@ pub fn compute_auto_window(frame: &RawFrame) -> (f64, f64) {
             }
             (32, 1) => {
                 for b in bytes.chunks_exact(4) {
-                    let v =
-                        i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 * slope + intercept;
+                    let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 * slope + intercept;
                     min = min.min(v);
                     max = max.max(v);
                 }
             }
             (32, _) => {
                 for b in bytes.chunks_exact(4) {
-                    let v =
-                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 * slope + intercept;
+                    let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 * slope + intercept;
                     min = min.min(v);
                     max = max.max(v);
                 }

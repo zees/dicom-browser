@@ -710,7 +710,11 @@ pub fn patient_menu(
         "Reload patient",
         "Ask the archive about this patient again and merge what changed into \
          the tree, keeping your expansion and selection.",
-        reload_blocked(&patient.patient_id, reload.loading_patients, reload.reloading),
+        reload_blocked(
+            &patient.patient_id,
+            reload.loading_patients,
+            reload.reloading,
+        ),
     ) {
         actions.push(TreeAction::ReloadPatient { pi });
     }
@@ -1685,9 +1689,7 @@ pub fn show_tree(
                                         if will_open {
                                             actions.push(TreeAction::MarkSeen {
                                                 patient_id: patient.patient_id.clone(),
-                                                study_uid: Some(
-                                                    study.study_instance_uid.clone(),
-                                                ),
+                                                study_uid: Some(study.study_instance_uid.clone()),
                                                 series_uid: Some(
                                                     series.series_instance_uid.clone(),
                                                 ),

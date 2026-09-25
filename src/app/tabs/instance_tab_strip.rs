@@ -596,9 +596,7 @@ fn tab_menu_body(
             // A directly opened local file has no browser tree to point at.
             if ui
                 .add_enabled(!tab_is_local_file(tab), egui::Button::new("Find in Tree"))
-                .on_disabled_hover_text(
-                    "Opened from a local file — it is not in a browser tree.",
-                )
+                .on_disabled_hover_text("Opened from a local file — it is not in a browser tree.")
                 .clicked()
             {
                 actions.push(TabAction::FindInTree(i));

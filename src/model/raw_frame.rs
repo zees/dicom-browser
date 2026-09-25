@@ -157,7 +157,10 @@ mod tests {
     fn gray_value_at_honours_pixel_representation() {
         let mut bytes = (-5i16).to_le_bytes().to_vec();
         bytes.extend(3i16.to_le_bytes());
-        assert_eq!(gray(bytes.clone(), 16, 1, 1.0).gray_value_at(0, 0), Some(-5.0));
+        assert_eq!(
+            gray(bytes.clone(), 16, 1, 1.0).gray_value_at(0, 0),
+            Some(-5.0)
+        );
         assert_eq!(gray(bytes, 16, 0, 1.0).gray_value_at(0, 0), Some(65531.0));
     }
 }

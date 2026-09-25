@@ -182,7 +182,11 @@ mod tests {
                     // drawn upside down, so texture row j sits at screen row
                     // nv − 1 − j.
                     let col = i as f32;
-                    let row = if v_flip { (nv - 1 - j) as f32 } else { j as f32 };
+                    let row = if v_flip {
+                        (nv - 1 - j) as f32
+                    } else {
+                        j as f32
+                    };
                     let pu = r.min.x + (col + 0.5) * r.width() / nu as f32;
                     let pv = r.min.y + (row + 0.5) * r.height() / nv as f32;
                     let want_u = i as f32 * du;

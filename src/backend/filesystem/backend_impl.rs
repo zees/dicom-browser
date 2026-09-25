@@ -1163,7 +1163,11 @@ mod watch_sync_tests {
 
     /// The fixture is a directory tree, not a clinical dataset: what is under
     /// test is the narrowing, not the parsing.
-    fn indexed_tree(dir: &std::path::Path, db: &std::path::Path, rel: &[&str]) -> FilesystemBackend {
+    fn indexed_tree(
+        dir: &std::path::Path,
+        db: &std::path::Path,
+        rel: &[&str],
+    ) -> FilesystemBackend {
         let be = backend(dir, db, StoreLayout::Flat);
         for (n, sub) in rel.iter().enumerate() {
             let target = dir.join(sub);

@@ -401,36 +401,30 @@ fn run_export(
                 )
             })
             .collect();
-        backend.get_instance_files(
-            &items,
-            &mut |_, item, result| {
-                match result {
-                    Ok(path) => {
-                        if is_scratch_retrieval(&path) {
-                            scratch.push(path.clone());
-                        }
-                        entries.push(ZipEntry {
-                            archive_path: format!(
-                                "{BUNDLE_DATA_DIR}/{}.dcm",
-                                safe_name(&item.sop_uid)
-                            ),
-                            source: path,
-                        });
+        backend.get_instance_files(&items, &mut |_, item, result| {
+            match result {
+                Ok(path) => {
+                    if is_scratch_retrieval(&path) {
+                        scratch.push(path.clone());
                     }
-                    Err(e) => {
-                        failed += 1;
-                        log::warn!("[EXPORT] retrieve {}: {e}", item.sop_uid);
-                    }
+                    entries.push(ZipEntry {
+                        archive_path: format!("{BUNDLE_DATA_DIR}/{}.dcm", safe_name(&item.sop_uid)),
+                        source: path,
+                    });
                 }
-                done += 1;
-                let _ = tx.send(ExportMsg::Progress {
-                    label: "Retrieving instances…",
-                    done,
-                    total,
-                });
-                ctx.request_repaint();
-            },
-        );
+                Err(e) => {
+                    failed += 1;
+                    log::warn!("[EXPORT] retrieve {}: {e}", item.sop_uid);
+                }
+            }
+            done += 1;
+            let _ = tx.send(ExportMsg::Progress {
+                label: "Retrieving instances…",
+                done,
+                total,
+            });
+            ctx.request_repaint();
+        });
     }
 
     // `run_zip` reports on its own channel; forward it as export progress so the
@@ -480,7 +474,6 @@ fn scratch_dir() -> Result<TempDirGuard, String> {
     std::fs::create_dir_all(&path).map_err(|e| format!("create temp dir: {e}"))?;
     Ok(TempDirGuard { path })
 }
-
 
 /// A SOP UID reduced to characters every zip reader and filesystem accepts.
 fn safe_name(sop_uid: &str) -> String {
