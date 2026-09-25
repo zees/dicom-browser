@@ -3,7 +3,9 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Te
 use super::super::MprViewer;
 use super::super::geometry;
 use super::super::orientation_figure::{self, FigureBody, ViewBasis};
-use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
+use super::super::slice_extraction::{
+    fit_scale_phys, in_plane_cursor_mm, plane_phys_size, slice_image_rect_mm,
+};
 use super::super::structure_cache::{OverlayHover, draw_structure_overlays};
 use super::super::types::{
     AnglePhase, ContourViewSettings, DistancePhase, GeometryItem, GeometryTool, MarkerKind,
@@ -47,14 +49,18 @@ pub(super) fn draw_viewport_image(
                 pv_mm_raw
             };
             let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+            let image_mm = slice_image_rect_mm(plane, spacing, phys_w, phys_h, v_flip);
             plane_transform = Some(ViewportTransform {
-                phys_w,
                 phys_h,
                 scale,
                 v_flip,
                 origin,
+                image_mm,
             });
-            let img_rect = Rect::from_min_size(origin, Vec2::new(phys_w * scale, phys_h * scale));
+            let img_rect = Rect::from_min_max(
+                origin + image_mm.min.to_vec2() * scale,
+                origin + image_mm.max.to_vec2() * scale,
+            );
             let uv_rect = if v_flip {
                 Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.0))
             } else {

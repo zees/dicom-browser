@@ -241,10 +241,9 @@ pub(super) fn update_and_draw_dose_layer(
     // ── What must be covered ─────────────────────────────────────────────────
     // Screen ↔ display-mm: screen = origin + mm · scale.
     let to_mm = |p: Pos2| ((p - t.origin) / t.scale).to_pos2();
-    let image_mm = Rect::from_min_size(Pos2::ZERO, Vec2::new(t.phys_w, t.phys_h));
     let limit = frame
         .dose_footprint(&DoseGridMap::new(dose))
-        .map(|f| f.intersect(image_mm))
+        .map(|f| f.intersect(t.image_mm))
         .filter(|r| r.is_positive());
     let view_mm = Rect::from_min_max(to_mm(rect.min), to_mm(rect.max));
     let needed = limit
