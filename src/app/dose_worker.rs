@@ -3,7 +3,7 @@ use std::sync::{Arc, mpsc};
 
 use dicom_core::Tag;
 use log::{info, warn};
-use ndarray::Array3;
+use ndarray::{Array3, Axis, Zip};
 
 use crate::backend::DicomBackend;
 use crate::model::{
@@ -17,6 +17,7 @@ const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 const TAG_COLS: Tag = Tag(0x0028, 0x0011);
 const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
+const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
 const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
 const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
 const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
@@ -355,6 +356,12 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Unit vector along `v`; `v` unchanged when it is (near) zero.
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = dot3(v, v).sqrt();
+    if len > 1e-6 { v.map(|c| c / len) } else { v }
+}
+
 /// Patient-space AABB of a grid's voxel centres.
 fn grid_bounds(g: &DecodedDose) -> ([f32; 3], [f32; 3]) {
     let v = &g.volume;
@@ -685,14 +692,13 @@ fn decode_dose(
                 .collect()
         })
         .unwrap_or_default();
+    let lattice = frame_lattice(&offsets, nframes);
+    let spacing = (lattice.step, row_sp, col_sp);
 
-    // Slice spacing: difference between consecutive offsets (uniform grid assumed).
-    let slice_sp = if offsets.len() >= 2 {
-        (offsets[1] - offsets[0]).abs()
-    } else {
-        1.0
-    };
-    let spacing = (slice_sp, row_sp, col_sp);
+    // The volume starts at the lowest plane along the normal, which is frame
+    // 0's IPP only when the offsets ascend.
+    let normal = normalize3(cross3([iop[0], iop[1], iop[2]], [iop[3], iop[4], iop[5]]));
+    let origin: [f32; 3] = std::array::from_fn(|i| origin[i] + lattice.first * normal[i]);
 
     // DoseGridScaling: stored integer → Gy.
     let scaling = obj
@@ -714,14 +720,33 @@ fn decode_dose(
     let t_pixels = std::time::Instant::now();
     // Borrowed when the value is held as bytes, as it normally is; this used to
     // copy the whole pixel payload (~100 MB for a plan dose) unconditionally.
-    let px_bytes = obj
+    let signed = obj
+        .element_opt(TAG_PIXEL_REPRESENTATION)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_int::<u16>().ok())
+        == Some(1);
+    let pixel_data = obj
         .element_opt(TAG_PIXEL_DATA)
         .ok()
         .flatten()
-        .ok_or("Missing PixelData tag")?
-        .to_bytes()
-        .map_err(|e| format!("Could not read pixel data: {e}"))?;
-    let (data, max_dose) = dose_grid_from_pixels(&px_bytes, [nframes, rows, cols], bits, scaling)?;
+        .ok_or("Missing PixelData tag")?;
+    // Native (uncompressed) pixel data is read in place: dicom-rs already holds
+    // it in native byte order, whatever the transfer syntax. Only encapsulated
+    // (compressed) data goes through the decoder.
+    let (data, max_dose) = if pixel_data.value().fragments().is_some() {
+        use dicom_pixeldata::PixelDecoder as _;
+        let decoded = obj
+            .decode_pixel_data()
+            .map_err(|e| format!("Could not decode pixel data: {e}"))?;
+        dose_grid_from_pixels(decoded.data(), [nframes, rows, cols], bits, signed, scaling)?
+    } else {
+        let px_bytes = pixel_data
+            .to_bytes()
+            .map_err(|e| format!("Could not read pixel data: {e}"))?;
+        dose_grid_from_pixels(&px_bytes, [nframes, rows, cols], bits, signed, scaling)?
+    };
+    let data = lattice.resample(data);
 
     info!(
         "[load-timing] RTDOSE {sop_uid}: retrieve+object parse {retrieve_ms:.0} ms, \
@@ -750,17 +775,140 @@ fn decode_dose(
     ))
 }
 
+/// Where the frames of an RT Dose lie along the grid normal, and how to turn
+/// them into the evenly spaced, ascending stack an `ImageVolume` needs.
+///
+/// GridFrameOffsetVector (3004,000C) may descend (frame 0 is then the
+/// *highest* plane) and need not be evenly spaced. Stacking the frames in
+/// stored order `|offset1 - offset0|` apart mirrors a descending grid about
+/// frame 0, and puts every frame after an uneven step at the wrong height.
+#[derive(Debug, PartialEq)]
+struct FrameLattice {
+    /// Position of output slice 0 relative to frame 0 along the normal (mm).
+    first: f32,
+    /// Output slice spacing (mm), always positive.
+    step: f32,
+    /// Per output slice: the two source frames bracketing it and the weight of
+    /// the second. `None` when the output is the stored stack unchanged.
+    slices: Option<Vec<(usize, usize, f32)>>,
+}
+
+/// Relative tolerance on the frame steps for a grid to count as even.
+const FRAME_STEP_TOL: f32 = 1e-3;
+/// Cap on the resampled slice count, as a multiple of the frame count, so a
+/// single tiny step cannot blow the grid up.
+const MAX_RESAMPLE_FACTOR: usize = 4;
+
+/// Work out the frame lattice from GridFrameOffsetVector. Offsets are taken
+/// relative to the first entry, which covers both the relative form (starting
+/// at 0) and the absolute one (starting at the IPP's position).
+fn frame_lattice(offsets: &[f32], nframes: usize) -> FrameLattice {
+    let unchanged = |step: f32| FrameLattice {
+        first: 0.0,
+        step,
+        slices: None,
+    };
+    if nframes < 2 {
+        return unchanged(1.0);
+    }
+    if offsets.len() != nframes || offsets.iter().any(|o| !o.is_finite()) {
+        warn!(
+            "[dose_worker] GridFrameOffsetVector has {} usable values for {nframes} frames; \
+             assuming evenly spaced ascending frames",
+            offsets.len()
+        );
+        let step = match offsets {
+            [a, b, ..] if (b - a).abs() > 1e-4 => (b - a).abs(),
+            _ => 1.0,
+        };
+        return unchanged(step);
+    }
+
+    let rel: Vec<f32> = offsets.iter().map(|o| o - offsets[0]).collect();
+    let mut order: Vec<usize> = (0..nframes).collect();
+    order.sort_by(|&a, &b| rel[a].total_cmp(&rel[b]));
+    let pos: Vec<f32> = order.iter().map(|&i| rel[i]).collect();
+    let (lo, hi) = (pos[0], pos[nframes - 1]);
+    let (min_step, max_step) = pos
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold((f32::INFINITY, 0.0_f32), |(a, b), d| (a.min(d), b.max(d)));
+    if min_step <= 1e-4 {
+        warn!("[dose_worker] GridFrameOffsetVector repeats a plane; stacking frames as stored");
+        return unchanged(((hi - lo) / (nframes - 1) as f32).max(1.0));
+    }
+
+    let mean_step = (hi - lo) / (nframes - 1) as f32;
+    if max_step - min_step <= FRAME_STEP_TOL * mean_step {
+        if order.iter().enumerate().all(|(s, &i)| s == i) {
+            return unchanged(mean_step);
+        }
+        return FrameLattice {
+            first: lo,
+            step: mean_step,
+            slices: Some(order.iter().map(|&i| (i, i, 0.0)).collect()),
+        };
+    }
+
+    // Uneven: resample onto the finest step, linearly between the two frames
+    // bracketing each output plane.
+    let n_out = (((hi - lo) / min_step).round() as usize + 1).min(MAX_RESAMPLE_FACTOR * nframes);
+    let step = (hi - lo) / (n_out - 1) as f32;
+    warn!(
+        "[dose_worker] GridFrameOffsetVector is unevenly spaced (steps {min_step:.3} to \
+         {max_step:.3} mm); resampling {nframes} frames onto {n_out} planes {step:.3} mm apart"
+    );
+    let mut k = 0;
+    let slices = (0..n_out)
+        .map(|s| {
+            let z = lo + s as f32 * step;
+            while k + 2 < nframes && pos[k + 1] < z {
+                k += 1;
+            }
+            let t = ((z - pos[k]) / (pos[k + 1] - pos[k])).clamp(0.0, 1.0);
+            (order[k], order[k + 1], t)
+        })
+        .collect();
+    FrameLattice {
+        first: lo,
+        step,
+        slices: Some(slices),
+    }
+}
+
+impl FrameLattice {
+    /// Rearrange the stored `[frames, rows, columns]` grid onto this lattice.
+    fn resample(&self, data: Array3<f32>) -> Array3<f32> {
+        let Some(slices) = &self.slices else {
+            return data;
+        };
+        let (_, rows, cols) = data.dim();
+        let mut out = Array3::<f32>::zeros([slices.len(), rows, cols]);
+        for (s, &(a, b, t)) in slices.iter().enumerate() {
+            Zip::from(out.index_axis_mut(Axis(0), s))
+                .and(data.index_axis(Axis(0), a))
+                .and(data.index_axis(Axis(0), b))
+                .for_each(|o, &va, &vb| *o = va + (vb - va) * t);
+        }
+        out
+    }
+}
+
 /// Convert RT Dose pixel data into a `[frames, rows, columns]` grid in Gy, and
 /// the grid's maximum (never below 0).
 ///
-/// Samples are read little-endian and unsigned and scaled by DoseGridScaling
-/// (3004,000E). The grid is laid out in exactly the order the samples are
-/// stored, so it is built in one pass over the byte chunks rather than by
-/// indexing each voxel — a plan dose has tens of millions of them.
+/// Samples are read in native byte order (how dicom-rs holds native pixel
+/// data and how its decoder returns encapsulated data), as two's complement
+/// when `signed` (PixelRepresentation 1, allowed for DoseType ERROR), and
+/// scaled by DoseGridScaling (3004,000E). The grid is laid out in exactly the
+/// order the samples are stored, so it is built in one pass over the byte
+/// chunks rather than by indexing each voxel: a plan dose has tens of
+/// millions of them.
 fn dose_grid_from_pixels(
     px_bytes: &[u8],
     [nframes, rows, cols]: [usize; 3],
     bits: u16,
+    signed: bool,
     scaling: f32,
 ) -> Result<(Array3<f32>, f32), String> {
     let need = nframes * rows * cols * (bits as usize / 8);
@@ -772,14 +920,22 @@ fn dose_grid_from_pixels(
         ));
     }
     let bytes = &px_bytes[..need];
-    let values: Vec<f32> = match bits {
-        32 => bytes
+    let values: Vec<f32> = match (bits, signed) {
+        (32, false) => bytes
             .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 * scaling)
+            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32 * scaling)
             .collect(),
-        16 => bytes
+        (32, true) => bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32 * scaling)
+            .collect(),
+        (16, false) => bytes
             .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32 * scaling)
+            .map(|b| u16::from_ne_bytes([b[0], b[1]]) as f32 * scaling)
+            .collect(),
+        (16, true) => bytes
+            .chunks_exact(2)
+            .map(|b| i16::from_ne_bytes([b[0], b[1]]) as f32 * scaling)
             .collect(),
         _ => return Err(format!("Unsupported BitsAllocated for RT Dose: {bits}")),
     };
@@ -862,7 +1018,7 @@ mod tests {
         for bits in [16u16, 32] {
             let len = dims.iter().product::<usize>() * bits as usize / 8;
             let px: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
-            let (got, got_max) = dose_grid_from_pixels(&px, dims, bits, 0.001).unwrap();
+            let (got, got_max) = dose_grid_from_pixels(&px, dims, bits, false, 0.001).unwrap();
             let (want, want_max) = per_voxel_grid(&px, dims, bits, 0.001);
             assert_eq!(got, want, "{bits}-bit grid");
             assert_eq!(got_max, want_max, "{bits}-bit max");
@@ -873,21 +1029,82 @@ mod tests {
     fn pixel_conversion_lays_out_frames_rows_columns() {
         // 2 frames × 1 row × 2 columns, 16-bit samples 1, 2, 3, 4.
         let px = [1u8, 0, 2, 0, 3, 0, 4, 0];
-        let (grid, max) = dose_grid_from_pixels(&px, [2, 1, 2], 16, 0.5).unwrap();
+        let (grid, max) = dose_grid_from_pixels(&px, [2, 1, 2], 16, false, 0.5).unwrap();
         assert_eq!(grid[[0, 0, 1]], 1.0);
         assert_eq!(grid[[1, 0, 0]], 1.5);
         assert_eq!(max, 2.0);
     }
 
     #[test]
+    fn pixel_conversion_reads_signed_samples() {
+        let px: Vec<u8> = [-2_i16, 3].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let (grid, max) = dose_grid_from_pixels(&px, [1, 1, 2], 16, true, 0.5).unwrap();
+        assert_eq!(grid[[0, 0, 0]], -1.0);
+        assert_eq!(max, 1.5);
+        let px: Vec<u8> = [-4_i32, 1].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let (grid, _) = dose_grid_from_pixels(&px, [1, 1, 2], 32, true, 0.5).unwrap();
+        assert_eq!(grid[[0, 0, 0]], -2.0);
+    }
+
+    /// Ascending, evenly spaced frames are used as stored.
+    #[test]
+    fn ascending_offsets_keep_the_stored_stack() {
+        let l = frame_lattice(&[0.0, 2.5, 5.0, 7.5], 4);
+        assert_eq!(l.first, 0.0);
+        assert!((l.step - 2.5).abs() < 1e-6);
+        assert_eq!(l.slices, None);
+        // Absolute form (starting at the IPP's position) is the same grid.
+        assert_eq!(frame_lattice(&[-40.0, -37.5, -35.0, -32.5], 4), l);
+    }
+
+    /// A descending vector is reversed into an ascending stack that starts
+    /// at the lowest plane, not mirrored about frame 0.
+    #[test]
+    fn descending_offsets_are_reversed() {
+        let l = frame_lattice(&[0.0, -0.5, -1.0], 3);
+        assert!((l.first - -1.0).abs() < 1e-6);
+        assert!((l.step - 0.5).abs() < 1e-6);
+        let data = Array3::from_shape_vec([3, 1, 1], vec![10.0, 20.0, 30.0]).unwrap();
+        let out = l.resample(data);
+        assert_eq!(
+            out.iter().copied().collect::<Vec<_>>(),
+            vec![30.0, 20.0, 10.0]
+        );
+    }
+
+    /// Uneven frames are resampled onto the finest step, linearly between
+    /// the frames bracketing each plane.
+    #[test]
+    fn uneven_offsets_are_resampled() {
+        let l = frame_lattice(&[0.0, 1.0, 3.0], 3);
+        assert_eq!(l.first, 0.0);
+        assert!((l.step - 1.0).abs() < 1e-6);
+        let data = Array3::from_shape_vec([3, 1, 1], vec![0.0, 1.0, 5.0]).unwrap();
+        let out = l.resample(data);
+        assert_eq!(
+            out.iter().copied().collect::<Vec<_>>(),
+            vec![0.0, 1.0, 3.0, 5.0]
+        );
+    }
+
+    /// A missing or short vector degrades to evenly spaced stored frames.
+    #[test]
+    fn unusable_offsets_fall_back_to_the_stored_stack() {
+        assert_eq!(frame_lattice(&[], 3).slices, None);
+        assert_eq!(frame_lattice(&[], 3).step, 1.0);
+        assert_eq!(frame_lattice(&[0.0, -2.0], 3).step, 2.0);
+        assert_eq!(frame_lattice(&[0.0, 0.0, 0.0], 3).slices, None);
+    }
+
+    #[test]
     fn pixel_conversion_ignores_padding_and_rejects_bad_input() {
         // Two 16-bit samples plus one byte of padding.
         let px = [1u8, 0, 2, 0, 0xFF];
-        let (grid, _) = dose_grid_from_pixels(&px, [1, 1, 2], 16, 1.0).unwrap();
+        let (grid, _) = dose_grid_from_pixels(&px, [1, 1, 2], 16, false, 1.0).unwrap();
         assert_eq!(grid[[0, 0, 1]], 2.0);
-        let short = dose_grid_from_pixels(&px[..3], [1, 1, 2], 16, 1.0).unwrap_err();
+        let short = dose_grid_from_pixels(&px[..3], [1, 1, 2], 16, false, 1.0).unwrap_err();
         assert!(short.contains("too short"), "{short}");
-        let bits = dose_grid_from_pixels(&px, [1, 1, 1], 8, 1.0).unwrap_err();
+        let bits = dose_grid_from_pixels(&px, [1, 1, 1], 8, false, 1.0).unwrap_err();
         assert!(bits.contains("Unsupported"), "{bits}");
     }
 
