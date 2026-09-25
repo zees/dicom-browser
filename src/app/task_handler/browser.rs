@@ -185,7 +185,7 @@ impl DicomBrowserApp {
 
         // An open Patient Overview is a second view of the same data and is not
         // reached by the tree marks (plan-43).
-        self.refresh_overviews_for_changes(scopes, truncated, ctx);
+        self.refresh_overviews_for_changes(browser_ids, scopes, truncated, ctx);
 
         if truncated {
             self.status = "Server change feed fell behind — press ⟳ to reload.".to_owned();
@@ -591,18 +591,23 @@ impl DicomBrowserApp {
     /// apply incrementally (plan-43 §6).
     fn refresh_overviews_for_changes(
         &mut self,
+        browser_ids: &[u64],
         scopes: &[crate::backend::watch::ChangedScope],
         truncated: bool,
         ctx: &egui::Context,
     ) {
-        // Which overview tabs exist, and for which patient. Collected first:
-        // the refresh calls take `&mut self`.
+        // Which overview tabs on the reporting connection exist, and for which
+        // patient — the same patient opened from another source has its own
+        // overview, which this report says nothing about. Collected first: the
+        // refresh calls take `&mut self`.
         let overviews: Vec<(usize, String)> = self
             .instance_tabs
             .iter()
             .enumerate()
             .filter_map(|(i, tab)| match &tab.content {
-                TabContent::PatientOverview { viewer, .. } => Some((i, viewer.patient_id.clone())),
+                TabContent::PatientOverview {
+                    viewer, browser_id, ..
+                } if browser_ids.contains(browser_id) => Some((i, viewer.patient_id.clone())),
                 _ => None,
             })
             .collect();

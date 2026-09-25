@@ -11,7 +11,7 @@ use crate::ui::patient_overview::PatientOverviewTab;
 
 use super::super::DicomBrowserApp;
 use super::super::series_overview::StudyScope;
-use super::super::types::{TabContent, ViewerTab};
+use super::super::types::{TabContent, TabGroup, ViewerTab};
 
 /// Tab-strip label for a Patient Overview.
 ///
@@ -22,14 +22,37 @@ use super::super::types::{TabContent, ViewerTab};
 pub(in crate::app) const OVERVIEW_LABEL: &str = "Overview";
 pub(in crate::app) const OVERVIEW_LABEL_STALE: &str = "Overview ✚";
 
+/// The RT Bundles state of `tab` if it is the Patient Overview for `group`
+/// opened from browser tab `browser_id`.
+///
+/// An overview is per patient *per source*: the same patient opened from two
+/// browser tabs (two folders, two archives) gets two overviews, each querying
+/// its own backend. Matching on the patient alone would hand the second tree's
+/// studies to the first source's backend — which does not have them.
+pub(in crate::app) fn overview_rt_bundles<'a>(
+    tab: &'a ViewerTab,
+    group: &TabGroup,
+    browser_id: u64,
+) -> Option<Option<&'a crate::model::RtBundleState>> {
+    match &tab.content {
+        TabContent::PatientOverview {
+            viewer,
+            browser_id: owner,
+            ..
+        } if *owner == browser_id && tab.group.same_tab(group) => Some(viewer.rt_bundles.as_ref()),
+        _ => None,
+    }
+}
+
 impl DicomBrowserApp {
     /// The `PatientOverview` tab for the patient at `pi` in the active browser
-    /// tab, if one is already open — anywhere, under any patient tab.
+    /// tab, if one is already open from that browser tab.
     pub(in crate::app) fn find_patient_overview_tab(&self, pi: usize) -> Option<usize> {
         let group = self.patient_group(pi);
-        self.instance_tabs.iter().position(|t| {
-            matches!(t.content, TabContent::PatientOverview { .. }) && t.group.same_tab(&group)
-        })
+        let browser_id = self.browser_tabs[self.active_browser].id;
+        self.instance_tabs
+            .iter()
+            .position(|t| overview_rt_bundles(t, &group, browser_id).is_some())
     }
 
     /// The RT Bundles half of the patient's `PatientOverview` tab, if one is
@@ -40,12 +63,10 @@ impl DicomBrowserApp {
         pi: usize,
     ) -> Option<&crate::model::RtBundleState> {
         let group = self.patient_group(pi);
-        self.instance_tabs.iter().find_map(|t| match &t.content {
-            TabContent::PatientOverview { viewer, .. } if t.group.same_tab(&group) => {
-                viewer.rt_bundles.as_ref()
-            }
-            _ => None,
-        })
+        let browser_id = self.browser_tabs[self.active_browser].id;
+        self.instance_tabs
+            .iter()
+            .find_map(|t| overview_rt_bundles(t, &group, browser_id).flatten())
     }
 
     /// The RT Bundles scan's info for the structure set `sop_uid`, if the
