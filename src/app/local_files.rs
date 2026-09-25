@@ -346,6 +346,15 @@ impl DicomBrowserApp {
             ctx.request_repaint();
             return;
         }
+        // A dropped folder opens beside what is already browsed rather than
+        // replacing it: give it its own tree tab unless the active one is still
+        // blank.
+        if let [path] = dropped_paths.as_slice()
+            && path.is_dir()
+            && self.browser_tabs[self.active_browser].backend.is_some()
+        {
+            self.new_browser_tab();
+        }
         self.process_local_paths(dropped_paths);
         ctx.request_repaint();
     }
