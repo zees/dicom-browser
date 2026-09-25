@@ -61,6 +61,56 @@ impl RawFrame {
         }
     }
 
+    /// Rescaled (modality-LUT) value of the grey pixel at `(row, col)`, or
+    /// `None` for a colour frame, an out-of-range position or an unsupported
+    /// `BitsAllocated`.
+    pub fn gray_value_at(&self, row: u32, col: u32) -> Option<f64> {
+        let RawFrame::Gray {
+            bytes,
+            rows,
+            cols,
+            bits_allocated,
+            pixel_repr,
+            rescale_slope,
+            rescale_intercept,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if row >= *rows || col >= *cols {
+            return None;
+        }
+        let idx = (row as usize) * (*cols as usize) + col as usize;
+        let signed = *pixel_repr == 1;
+        let stored = match bits_allocated {
+            8 => {
+                let b = *bytes.get(idx)?;
+                if signed { b as i8 as f64 } else { b as f64 }
+            }
+            16 => {
+                let b = bytes.get(idx * 2..idx * 2 + 2)?;
+                let b = [b[0], b[1]];
+                if signed {
+                    i16::from_le_bytes(b) as f64
+                } else {
+                    u16::from_le_bytes(b) as f64
+                }
+            }
+            32 => {
+                let b = bytes.get(idx * 4..idx * 4 + 4)?;
+                let b = [b[0], b[1], b[2], b[3]];
+                if signed {
+                    i32::from_le_bytes(b) as f64
+                } else {
+                    u32::from_le_bytes(b) as f64
+                }
+            }
+            _ => return None,
+        };
+        Some(stored * rescale_slope + rescale_intercept)
+    }
+
     /// PixelSpacing as `(row, col)` millimetres.
     pub fn pixel_spacing_mm(&self) -> Option<(f32, f32)> {
         match self {
@@ -69,5 +119,45 @@ impl RawFrame {
             } => *pixel_spacing_mm,
             RawFrame::Rgb { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gray(bytes: Vec<u8>, bits_allocated: u16, pixel_repr: u16, slope: f64) -> RawFrame {
+        RawFrame::Gray {
+            bytes,
+            rows: 1,
+            cols: 2,
+            bits_allocated,
+            pixel_repr,
+            rescale_slope: slope,
+            rescale_intercept: 0.0,
+            invert: false,
+            image_position: None,
+            image_orientation: None,
+            pixel_spacing_mm: None,
+        }
+    }
+
+    #[test]
+    fn gray_value_at_decodes_32_bit_and_rescales() {
+        let mut bytes = 7u32.to_le_bytes().to_vec();
+        bytes.extend(100_000u32.to_le_bytes());
+        let f = gray(bytes, 32, 0, 0.5);
+        assert_eq!(f.gray_value_at(0, 0), Some(3.5));
+        assert_eq!(f.gray_value_at(0, 1), Some(50_000.0));
+        assert_eq!(f.gray_value_at(0, 2), None);
+        assert_eq!(f.gray_value_at(1, 0), None);
+    }
+
+    #[test]
+    fn gray_value_at_honours_pixel_representation() {
+        let mut bytes = (-5i16).to_le_bytes().to_vec();
+        bytes.extend(3i16.to_le_bytes());
+        assert_eq!(gray(bytes.clone(), 16, 1, 1.0).gray_value_at(0, 0), Some(-5.0));
+        assert_eq!(gray(bytes, 16, 0, 1.0).gray_value_at(0, 0), Some(65531.0));
     }
 }

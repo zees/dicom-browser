@@ -556,10 +556,11 @@ impl AttributeEditorDialog {
                     } else {
                         ViewMode::Raw
                     },
-                    pixel_texture: None,
+                    pixel_preview: None,
                     pixel_frame_count: 0,
                     pixel_frame: 0,
-                    pixel_window: (0.0, 0.0),
+                    pixel_zoom: 1.0,
+                    pixel_pan: egui::Vec2::ZERO,
                     pixel_error: None,
                     pixel_decode_attempted: false,
                 });
