@@ -134,6 +134,8 @@ struct EntryEditBuffer {
     address: String,
     // Query the archive immediately on connect (all kinds).
     query_on_connect: bool,
+    // Search term pre-filled on connect (all kinds); blank = none.
+    default_query: String,
     // DICOMweb — seconds between change-feed polls; "0" disables. Kept as text
     // so a half-typed value does not collapse to a default mid-edit.
     change_poll_secs: String,
@@ -180,6 +182,7 @@ impl Default for EntryEditBuffer {
             name: String::new(),
             address: String::new(),
             query_on_connect: defaults.query_on_connect,
+            default_query: String::new(),
             store_layout: StoreLayout::default(),
             watch: WatchMode::default(),
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
@@ -245,6 +248,7 @@ impl EntryEditBuffer {
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         buf.query_on_connect = c.query_on_connect();
+        buf.default_query = c.default_query().unwrap_or("").to_owned();
         buf.archive_cache = c.archive_cache();
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
@@ -306,6 +310,10 @@ impl EntryEditBuffer {
             let t = self.jwt_token.trim().to_owned();
             if t.is_empty() { None } else { Some(t) }
         };
+        let default_query = {
+            let q = self.default_query.trim().to_owned();
+            if q.is_empty() { None } else { Some(q) }
+        };
         match self.kind {
             ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig {
                 name,
@@ -314,6 +322,7 @@ impl EntryEditBuffer {
                 tls_client_cert: self.client_cert(),
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
                 change_poll_secs: self.change_poll_secs(),
                 archive_cache: self.archive_cache,
             }),
@@ -324,6 +333,7 @@ impl EntryEditBuffer {
                 tls_client_cert: self.client_cert(),
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
                 webhook_callback_url: {
                     let u = self.webhook_callback_url.trim().to_owned();
                     if u.is_empty() { None } else { Some(u) }
@@ -334,6 +344,7 @@ impl EntryEditBuffer {
                 name,
                 address,
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
                 store_layout: self.store_layout,
                 watch: self.watch_mode(),
             }),
@@ -342,6 +353,7 @@ impl EntryEditBuffer {
                 address,
                 jwt_token,
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
                 archive_cache: self.archive_cache,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
@@ -762,6 +774,20 @@ impl ConnectionSettingsDialog {
                     );
                     ui.end_row();
 
+                    ui.label("Default query:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.buffer.default_query)
+                            .hint_text("Patient Name or ID (optional)")
+                            .desired_width(280.0),
+                    )
+                    .on_hover_text(
+                        "Filled into the search field when a tab connects to this \
+                         archive, and queried right away — even with \"Query on \
+                         connect\" off. Clear the search field and press Search to \
+                         list everything.",
+                    );
+                    ui.end_row();
+
                     // Directly after "Query on connect", and only for the
                     // remote kinds: a filesystem connection's own index already
                     // is the snapshot (plan-46 §3).
@@ -1113,6 +1139,7 @@ impl ConnectionSettingsDialog {
                 tls_client_cert: self.buffer.client_cert(),
                 tls_client_key: self.buffer.client_key(),
                 query_on_connect: self.buffer.query_on_connect,
+                default_query: None,
                 change_poll_secs: self.buffer.change_poll_secs(),
                 archive_cache: self.buffer.archive_cache,
             };

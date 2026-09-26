@@ -287,6 +287,12 @@ impl DicomBrowserApp {
         }
 
         let resolved = resolve_address(&addr, &self.address_bar.history);
+        // Connecting to another archive (or for the first time), as opposed to
+        // re-querying the one the tab already shows — pressing Search.
+        let switches_archive = self.browser_tabs[tab_idx]
+            .connection
+            .as_ref()
+            .is_none_or(|c| c.address() != resolved.connection.address());
 
         self.persist_address_history();
 
@@ -317,6 +323,7 @@ impl DicomBrowserApp {
         // "Query on Connect" preference before the value is moved into the backend.
         let connection_for_probe = resolved.connection.clone();
         let query_on_connect = resolved.connection.query_on_connect();
+        let default_query = resolved.connection.default_query().map(str::to_owned);
         let recent_kind = match &resolved.connection {
             Connection::Dimse(_) | Connection::DicomWeb(_) | Connection::Fhir(_) => {
                 RecentItemKind::ServerAddress
@@ -394,6 +401,18 @@ impl DicomBrowserApp {
             // A new connection supersedes any query/echo still in flight, so the
             // in-flight guard in refresh_tab_from_backend must not block it.
             self.browser_tabs[tab_idx].loading_patients = false;
+            // Pre-fill the connection's default query into the empty search
+            // field. Only when switching archives: on a re-query the user may
+            // have just cleared the field to list everything. Never for a
+            // deep link, whose target the filter could hide.
+            if let Some(q) = default_query
+                && switches_archive
+                && tab_idx == self.active_browser
+                && self.address_bar.search_value().is_none()
+                && self.browser_tabs[tab_idx].pending_navigation.is_none()
+            {
+                self.address_bar.search = q;
+            }
             // Query immediately when the connection is configured to, when the
             // user supplied a search term, or when a deep-link target must be
             // resolved. Otherwise only verify the archive is reachable and ask

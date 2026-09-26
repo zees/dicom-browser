@@ -53,6 +53,11 @@ pub struct DicomWebConfig {
     /// only checks availability and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Search term (patient name or ID) pre-filled into the search field when
+    /// a tab connects to this archive, so the first query is already
+    /// filtered. `None` connects unfiltered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_query: Option<String>,
     /// Seconds between change-feed polls (plan-41). `0` disables polling.
     ///
     /// Only has an effect against a server that advertises the feed in its
@@ -84,6 +89,7 @@ impl DicomWebConfig {
             tls_client_cert: None,
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
+            default_query: None,
             change_poll_secs: default_change_poll_secs(),
             archive_cache: ArchiveCacheMode::default(),
         }
@@ -129,6 +135,11 @@ pub struct FhirConfig {
     /// only checks availability and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Search term (patient name or ID) pre-filled into the search field when
+    /// a tab connects to this archive, so the first query is already
+    /// filtered. `None` connects unfiltered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_query: Option<String>,
     /// Base URL this server should use to reach *this* application's webhook for
     /// FHIR subscription notifications (scheme + host + port, e.g.
     /// `http://192.168.1.50:9090`). The `/webhook/fhir/{client_id}/{sub_id}` path
@@ -154,6 +165,7 @@ impl FhirConfig {
             tls_client_cert: None,
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
+            default_query: None,
             webhook_callback_url: None,
             archive_cache: ArchiveCacheMode::default(),
         }
@@ -182,6 +194,11 @@ pub struct FileSystemConfig {
     /// only checks the folder is reachable and prompts the user to search.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Search term (patient name or ID) pre-filled into the search field when
+    /// a tab connects to this archive, so the first query is already
+    /// filtered. `None` connects unfiltered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_query: Option<String>,
     /// Folder layout used when *storing* into this connection. A missing field
     /// resolves to [`StoreLayout::PatientStudySeries`] — see its docs for why
     /// the default applies to pre-existing connections too.
@@ -199,6 +216,7 @@ impl FileSystemConfig {
             name: None,
             address: address.into(),
             query_on_connect: default_query_on_connect(),
+            default_query: None,
             store_layout: StoreLayout::default(),
             watch: WatchMode::default(),
         }
@@ -258,6 +276,11 @@ pub struct DimseConfig {
     /// issues a C-ECHO and prompts the user to search for a patient.
     #[serde(default = "default_query_on_connect")]
     pub query_on_connect: bool,
+    /// Search term (patient name or ID) pre-filled into the search field when
+    /// a tab connects to this archive, so the first query is already
+    /// filtered. `None` connects unfiltered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_query: Option<String>,
     /// What this connection may remember about its archive between sessions
     /// (plan-46 §6.1). A missing field resolves to
     /// [`ArchiveCacheMode::RememberAndUpdate`], so connection files written
@@ -320,6 +343,7 @@ impl Default for DimseConfig {
             tls_client_cert: None,
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
+            default_query: None,
             archive_cache: ArchiveCacheMode::default(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
@@ -381,6 +405,17 @@ impl Connection {
             Connection::Fhir(c) => c.query_on_connect,
             Connection::FileSystem(c) => c.query_on_connect,
         }
+    }
+
+    /// The connection's default search term, if one is set and not blank.
+    pub fn default_query(&self) -> Option<&str> {
+        let q = match self {
+            Connection::Dimse(c) => c.default_query.as_deref(),
+            Connection::DicomWeb(c) => c.default_query.as_deref(),
+            Connection::Fhir(c) => c.default_query.as_deref(),
+            Connection::FileSystem(c) => c.default_query.as_deref(),
+        };
+        q.map(str::trim).filter(|q| !q.is_empty())
     }
 
     /// What this connection may remember about its archive between sessions
@@ -704,5 +739,36 @@ mod tests {
         let parsed: DimseConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.tls_client_cert, None);
         assert_eq!(parsed.tls_client_key, None);
+    }
+
+    // ── Default query (#166) ───────────────────────────────────────────
+
+    #[test]
+    fn a_connection_without_default_query_has_none() {
+        let parsed: FileSystemConfig = toml::from_str(r#"address = "/data""#).unwrap();
+        assert_eq!(parsed.default_query, None);
+        assert_eq!(Connection::FileSystem(parsed).default_query(), None);
+    }
+
+    #[test]
+    fn default_query_round_trips_and_is_omitted_when_unset() {
+        let mut dimse = DimseConfig::new("A@h:1");
+        assert!(
+            !toml::to_string_pretty(&dimse)
+                .unwrap()
+                .contains("default_query")
+        );
+
+        dimse.default_query = Some("DOE^*".to_owned());
+        let parsed: DimseConfig = toml::from_str(&toml::to_string_pretty(&dimse).unwrap()).unwrap();
+        assert_eq!(parsed, dimse);
+        assert_eq!(Connection::Dimse(parsed).default_query(), Some("DOE^*"));
+    }
+
+    #[test]
+    fn a_blank_default_query_counts_as_none() {
+        let mut web = DicomWebConfig::new("https://x/dicom-web");
+        web.default_query = Some("   ".to_owned());
+        assert_eq!(Connection::DicomWeb(web).default_query(), None);
     }
 }
