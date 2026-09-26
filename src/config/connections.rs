@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::enums::{ArchiveCacheMode, RetrieveMethod, RetrieveMode, StoreLayout, WatchMode};
+use super::enums::{
+    ArchiveCacheMode, InstanceEncoding, RetrieveMethod, RetrieveMode, StoreLayout, WatchMode,
+};
 
 // ---------------------------------------------------------------------------
 // DicomConnection trait
@@ -75,6 +77,11 @@ pub struct DicomWebConfig {
     /// before plan-46 gain the feature without being edited.
     #[serde(default)]
     pub archive_cache: ArchiveCacheMode,
+    /// How instances travel on retrieve and store (plan-49). Missing means
+    /// Part-10, and Part-10 is not written back, so files predating the
+    /// setting stay byte-for-byte unchanged.
+    #[serde(default, skip_serializing_if = "InstanceEncoding::is_default")]
+    pub instance_encoding: InstanceEncoding,
 }
 
 impl DicomWebConfig {
@@ -98,6 +105,7 @@ impl DicomWebConfig {
             send_only: false,
             change_poll_secs: default_change_poll_secs(),
             archive_cache: ArchiveCacheMode::default(),
+            instance_encoding: InstanceEncoding::default(),
         }
     }
 }
@@ -730,6 +738,31 @@ mod tests {
         let legacy_fhir = r#"address = "https://fhir.example.org/fhir""#;
         let parsed: FhirConfig = toml::from_str(legacy_fhir).unwrap();
         assert_eq!(parsed.archive_cache, ArchiveCacheMode::RememberAndUpdate);
+    }
+
+    // ── Instance encoding (plan-49) ────────────────────────────────────
+
+    #[test]
+    fn a_connection_without_instance_encoding_is_part10_and_stays_unwritten() {
+        let legacy_web = r#"address = "https://pacs.example.org/dicom-web""#;
+        let parsed: DicomWebConfig = toml::from_str(legacy_web).unwrap();
+        assert_eq!(parsed.instance_encoding, InstanceEncoding::Part10);
+
+        let text = toml::to_string_pretty(&parsed).unwrap();
+        assert!(
+            !text.contains("instance_encoding"),
+            "the default must not be written back: {text}"
+        );
+    }
+
+    #[test]
+    fn json_instance_encoding_round_trips() {
+        let mut web = DicomWebConfig::new("https://pacs.example.org/dicom-web");
+        web.instance_encoding = InstanceEncoding::Json;
+        let text = toml::to_string_pretty(&web).unwrap();
+        assert!(text.contains("instance_encoding = \"json\""), "{text}");
+        let parsed: DicomWebConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.instance_encoding, InstanceEncoding::Json);
     }
 
     #[test]

@@ -85,52 +85,131 @@ pub(super) fn collect_attributes(dataset: &Value) -> Vec<DicomAttribute> {
 
 /// Where the body of the first part of a multipart/related response lies.
 ///
-/// The boundary is read from the first line of the response (e.g.
-/// `--DICOMwebBrokerBoundary`). When the part declares a `Content-Length` and
-/// the next delimiter sits exactly there, that locates the body at once;
-/// otherwise the delimiter is searched for. Before, the body end was always
-/// found by comparing the delimiter at every byte of the body, which cost over
-/// half a second for a 100 MB RT Dose.
-///
-/// Returns a range into `bytes` so the caller can slice without copying, or
-/// `None` if the response does not parse (use the raw bytes instead).
+/// See [`multipart_parts`]; the boundary is taken from the response's first
+/// line. Returns a range into `bytes` so the caller can slice without copying,
+/// or `None` if the response does not parse (use the raw bytes instead).
 pub(super) fn first_multipart_body(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
-    // First line is the boundary delimiter, e.g. "--DICOMwebBrokerBoundary\r\n".
-    let first_crlf = find(bytes, b"\r\n")?;
-    let delimiter = &bytes[..first_crlf];
+    multipart_parts(bytes, None)?
+        .into_iter()
+        .next()
+        .map(|p| p.body)
+}
 
-    // The part headers run from that CRLF to the blank line. Searching from the
-    // CRLF itself keeps a part without headers ("--b\r\n\r\nbody") parseable.
-    let headers_len = find(&bytes[first_crlf..], b"\r\n\r\n")?;
-    let headers = &bytes[first_crlf..first_crlf + headers_len];
-    let body_start = first_crlf + headers_len + 4;
+/// One part of a multipart/related body, as ranges into the response buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PartRange {
+    /// The part's header block (without the delimiter line).
+    pub headers: std::ops::Range<usize>,
+    pub body: std::ops::Range<usize>,
+}
 
-    let next_delimiter = [b"\r\n", delimiter].concat();
-    if let Some(len) = content_length(headers) {
-        let end = body_start.checked_add(len)?;
-        // Trust the header only where the delimiter confirms it.
-        if bytes
-            .get(end..)
-            .is_some_and(|tail| tail.starts_with(&next_delimiter))
-        {
-            return Some(body_start..end);
-        }
+impl PartRange {
+    /// The value of header `name` in this part, if present.
+    pub fn header<'a>(&self, bytes: &'a [u8], name: &str) -> Option<&'a str> {
+        header_value(&bytes[self.headers.clone()], name)
     }
-    let body = bytes.get(body_start..)?;
-    let body_len = find(body, &next_delimiter).unwrap_or(body.len());
-    Some(body_start..body_start + body_len)
+}
+
+/// Split a multipart/related body into its parts.
+///
+/// The boundary comes from `content_type`'s `boundary=` parameter when given,
+/// else from the first line of the body (e.g. `--DICOMwebBrokerBoundary`).
+/// When a part declares a `Content-Length` and the next delimiter sits exactly
+/// there, that locates the body at once; otherwise the delimiter is searched
+/// for. Before, the body end was always found by comparing the delimiter at
+/// every byte of the body, which cost over half a second for a 100 MB RT Dose.
+/// A final part whose closing delimiter is missing runs to the end of the body.
+///
+/// `None` if the body does not parse as multipart.
+pub(super) fn multipart_parts(bytes: &[u8], content_type: Option<&str>) -> Option<Vec<PartRange>> {
+    let delimiter: Vec<u8> = match content_type.and_then(|ct| media_type_param(ct, "boundary")) {
+        Some(b) => format!("--{b}").into_bytes(),
+        None => {
+            let first_crlf = find(bytes, b"\r\n")?;
+            bytes[..first_crlf].to_vec()
+        }
+    };
+    if !delimiter.starts_with(b"--") || delimiter.len() < 3 {
+        return None;
+    }
+    // Skip any preamble: the first delimiter is at the very start or after a CRLF.
+    let mut pos = if bytes.starts_with(&delimiter) {
+        0
+    } else {
+        find(bytes, &[b"\r\n", &delimiter[..]].concat())? + 2
+    };
+    let next_delimiter = [b"\r\n", &delimiter[..]].concat();
+    let mut parts = Vec::new();
+    loop {
+        let after = pos + delimiter.len();
+        let rest = bytes.get(after..)?;
+        if rest.starts_with(b"--") || rest.is_empty() {
+            break;
+        }
+        // The part headers run from the CRLF ending the delimiter line to the
+        // blank line. Searching from that CRLF itself keeps a part without
+        // headers ("--b\r\n\r\nbody") parseable.
+        let line_end = after + find(rest, b"\r\n")?;
+        let headers_len = find(&bytes[line_end..], b"\r\n\r\n")?;
+        let headers = line_end..line_end + headers_len;
+        let body_start = line_end + headers_len + 4;
+
+        let body_end = content_length(&bytes[headers.clone()])
+            .and_then(|len| body_start.checked_add(len))
+            // Trust the header only where the delimiter confirms it.
+            .filter(|&end| {
+                bytes
+                    .get(end..)
+                    .is_some_and(|tail| tail.starts_with(&next_delimiter))
+            })
+            .or_else(|| {
+                let body = bytes.get(body_start..)?;
+                Some(body_start + find(body, &next_delimiter).unwrap_or(body.len()))
+            })?;
+        parts.push(PartRange {
+            headers,
+            body: body_start..body_end,
+        });
+        if body_end + next_delimiter.len() > bytes.len() {
+            break;
+        }
+        pos = body_end + 2;
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// A parameter of a media type such as
+/// `multipart/related; type="application/dicom"; boundary=abc`, unquoted.
+pub(super) fn media_type_param<'a>(media_type: &'a str, name: &str) -> Option<&'a str> {
+    media_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().trim_matches('"'))
+    })
+}
+
+/// The bare media type (`image/jls` of `image/jls; transfer-syntax=…`), lowercased.
+pub(super) fn bare_media_type(media_type: &str) -> String {
+    media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn header_value<'a>(headers: &'a [u8], name: &str) -> Option<&'a str> {
+    headers.split(|&b| b == b'\n').find_map(|line| {
+        let line = std::str::from_utf8(line).ok()?;
+        let (n, value) = line.split_once(':')?;
+        n.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 /// The `Content-Length` of a multipart part's header block, if it has one.
 fn content_length(headers: &[u8]) -> Option<usize> {
-    headers.split(|&b| b == b'\n').find_map(|line| {
-        let line = std::str::from_utf8(line).ok()?;
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse().ok())
-            .flatten()
-    })
+    header_value(headers, "content-length")?.parse().ok()
 }
 
 /// Position of `needle` in `haystack`. Checks the first byte before comparing
@@ -201,6 +280,48 @@ mod tests {
     #[test]
     fn a_response_that_is_not_multipart_yields_none() {
         assert_eq!(first_multipart_body(b"--no line break at all"), None);
+    }
+
+    fn bodies<'a>(response: &'a [u8], content_type: Option<&str>) -> Vec<&'a [u8]> {
+        multipart_parts(response, content_type)
+            .unwrap()
+            .into_iter()
+            .map(|p| &response[p.body])
+            .collect()
+    }
+
+    #[test]
+    fn several_parts_split_with_and_without_content_length() {
+        let response = b"--B\r\nContent-Type: a\r\nContent-Length: 3\r\n\r\none\r\n\
+--B\r\nContent-Type: b\r\n\r\ntwo\r\n--B\r\n\r\nthree\r\n--B--\r\n";
+        assert_eq!(bodies(response, None), vec![&b"one"[..], b"two", b"three"]);
+        let parts = multipart_parts(response, None).unwrap();
+        assert_eq!(parts[1].header(response, "content-type"), Some("b"));
+        assert_eq!(parts[2].header(response, "Content-Type"), None);
+    }
+
+    /// The header's boundary wins, and a preamble before the first delimiter
+    /// is skipped.
+    #[test]
+    fn the_boundary_comes_from_the_content_type_header() {
+        let response = b"preamble\r\n--xyz\r\n\r\nbody\r\n--xyz--";
+        let ct = "multipart/related; type=\"application/octet-stream\"; boundary=\"xyz\"";
+        assert_eq!(bodies(response, Some(ct)), vec![&b"body"[..]]);
+        // Without the header the first line is taken as the delimiter, which
+        // does not parse here.
+        assert!(multipart_parts(response, None).is_none());
+    }
+
+    #[test]
+    fn media_type_parameters_parse() {
+        let ct = "multipart/related; type=\"image/jls\"; transfer-syntax=1.2.840.10008.1.2.4.80";
+        assert_eq!(media_type_param(ct, "type"), Some("image/jls"));
+        assert_eq!(
+            media_type_param(ct, "Transfer-Syntax"),
+            Some("1.2.840.10008.1.2.4.80")
+        );
+        assert_eq!(media_type_param(ct, "boundary"), None);
+        assert_eq!(bare_media_type(" Image/JLS ; x=y"), "image/jls");
     }
 
     #[test]

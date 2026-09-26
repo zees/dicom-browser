@@ -467,3 +467,42 @@ impl ArchiveCacheMode {
         !matches!(self, ArchiveCacheMode::Off)
     }
 }
+
+/// How instances travel on WADO-RS retrieve and STOW-RS store (plan-49).
+/// Queries are always DICOM JSON regardless.
+///
+/// Chosen explicitly per connection and never switched on the user's behalf —
+/// not from the capabilities document, not after a refused request. A server
+/// that rejects the configured encoding fails with an error naming it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceEncoding {
+    /// `application/dicom` (Part-10). Default; what every connection did before.
+    #[default]
+    Part10,
+    /// `application/dicom+json` metadata + bulk data.
+    Json,
+}
+
+impl InstanceEncoding {
+    pub const ALL: [InstanceEncoding; 2] = [InstanceEncoding::Part10, InstanceEncoding::Json];
+
+    pub fn is_default(&self) -> bool {
+        *self == InstanceEncoding::Part10
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InstanceEncoding::Part10 => "Binary (application/dicom)",
+            InstanceEncoding::Json => "JSON + bulk data (application/dicom+json)",
+        }
+    }
+
+    /// The media type that carries the instance's attributes.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            InstanceEncoding::Part10 => "application/dicom",
+            InstanceEncoding::Json => "application/dicom+json",
+        }
+    }
+}

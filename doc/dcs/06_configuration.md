@@ -56,6 +56,7 @@ DICOMWeb connections are stored as entries in the `connections` array in `connec
 | JWT token | `jwt_token` | string | — | Bearer token for `Authorization: Bearer` header |
 | Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
 | Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |
+| Instance encoding | `instance_encoding` | `part10` \| `json` | `part10` | How instances travel on WADO-RS retrieve and STOW-RS store: Part-10 (`application/dicom`) or DICOM JSON metadata + bulk data. `part10` is not written to the file. |
 
 The same two client-certificate keys are accepted for FHIR connections, and follow the same rules as for DIMSE (see 6.2): paths only, unencrypted PEM keys only. A client certificate is presented only when the server requests one, so configuring it is harmless against servers that do not.
 

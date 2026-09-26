@@ -14,13 +14,22 @@ The Studies Web Service (QIDO-RS, WADO-RS, STOW-RS) is implemented in the **User
 
 | Media Type | User Agent (client) |
 |-----------|--------------------| 
-| `application/dicom` | Requested (WADO-RS `Accept` header); sent as STOW-RS request parts |
-| `application/dicom+json` | Requested (QIDO-RS `Accept` header); parsed from QIDO-RS responses |
+| `application/dicom` | Instance encoding *Binary* (default): requested (WADO-RS `Accept` header); sent as STOW-RS request parts |
+| `application/dicom+json` | Requested and parsed for QIDO-RS. Instance encoding *JSON*: requested for WADO-RS `/metadata`; sent as the first STOW-RS request part |
 | `multipart/related; type="application/dicom"` | Parsed (WADO-RS multipart responses) |
+| `multipart/related; type="application/dicom+json"` | Instance encoding *JSON*: sent as the STOW-RS request body |
+
+The **Instance encoding** is a per-connection setting (see 6.3). It is never chosen automatically, and a server that refuses it (HTTP 406 on retrieve, 415 on store) fails the transfer with an error naming the encoding and the setting.
 
 #### 5.3.2.1.2 DICOM Bulk Data Media Type
 
-Not implemented.
+Used with instance encoding *JSON* only.
+
+| Media Type | User Agent (client) |
+|-----------|--------------------|
+| `multipart/related; type="application/octet-stream"` | Requested for bulk data; for Pixel Data with `transfer-syntax=*` |
+| `application/octet-stream` | Native bulk data (little endian), in responses and STOW-RS parts |
+| `image/jpeg`, `image/jls`, `image/jp2`, `image/jpx`, `image/jphc`, `image/jxl`, `image/dicom-rle`, `video/mpeg2`, `video/mp4`, `video/H265` | Compressed pixel data, one frame per part, with a `transfer-syntax` parameter; in responses and STOW-RS parts |
 
 #### 5.3.2.1.3 Supported Rendered Media Types
 
@@ -30,15 +39,19 @@ Not implemented.
 
 #### 5.3.2.2.1 User Agent
 
-The browser sends HTTP GET requests to the upstream DICOMWeb server for instance retrieval. The `Accept: application/dicom` header is included.
+The browser sends HTTP GET requests to the upstream DICOMWeb server for instance retrieval. With instance encoding *Binary* the `Accept: application/dicom` header is included.
 
 | Resource | HTTP Method | URL Pattern |
 |----------|-------------|-------------|
 | Instance | GET | `{base_url}/studies/{study}/series/{series}/instances/{sop}` |
+| Instance metadata (*JSON*) | GET | `{base_url}/studies/{study}/series/{series}/instances/{sop}/metadata` |
+| Bulk data (*JSON*) | GET | the `BulkDataURI` from the metadata, resolved against the metadata URL |
 
 For series retrieval, one GET request per instance is issued in parallel using a thread pool. The response body may be a raw DICOM Part 10 file or a `multipart/related` stream; the browser strips the multipart wrapper when present and parses the first DICOM part.
 
-**Limitations:** Metadata-only (`/metadata`), bulk data, frame-level, and study/series-level WADO-RS retrieval are not implemented. Transfer syntax negotiation via the `Accept` header is not implemented.
+With instance encoding *JSON*, the metadata is fetched first and each `BulkDataURI` (including nested ones) is fetched in turn and placed back into the data set; the object is then given a file meta group of its own (Explicit VR Little Endian, or the transfer syntax the compressed pixel data came in). When only the header of an object is needed (e.g. RT Dose), bulk data past the needed attributes is not requested at all.
+
+**Limitations:** Frame-level, rendered, and study/series-level WADO-RS retrieval are not implemented. Transfer syntax negotiation via the `Accept` header is not implemented beyond `transfer-syntax=*` on pixel bulk data.
 
 ### 5.3.2.3 Store Transaction (STOW-RS)
 
@@ -51,7 +64,7 @@ POST {base_url}/studies
 Content-Type: multipart/related; type="application/dicom"; boundary=<boundary>
 ```
 
-Each body is a single-part multipart message containing one complete DICOM Part 10 file. Non-2xx responses are treated as store failures.
+With instance encoding *Binary*, each body is a single-part multipart message containing one complete DICOM Part 10 file. With *JSON*, the first part is the data set as a DICOM JSON array (`application/dicom+json`) and each further part carries one bulk data value, its `Content-Location` equal to the `BulkDataURI` in the metadata (`bulk/<n>`, or `bulk/<n>/frames/<k>` for the frames of multi-frame compressed pixel data). Pixel data and binary values larger than 4 KiB travel as bulk data; smaller ones stay inline. Explicit VR Big Endian instances, compressed transfer syntaxes without a bulk data media type, and compressed multi-frame pixel data whose frames span several fragments are refused in *JSON* mode. Non-2xx responses are treated as store failures.
 
 **Limitations:** The `POST /studies/{studyInstanceUID}` variant is not implemented. XML media type (`application/dicom+xml`) is not sent.
 

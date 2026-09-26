@@ -3,6 +3,7 @@
 mod delete;
 pub(crate) mod http;
 mod json;
+mod json_instance;
 mod store_gate;
 
 use std::collections::{BTreeMap, HashSet};
@@ -23,12 +24,13 @@ use super::{
 };
 use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
 use crate::backend::watch::{ChangeBatch, ChangeFeed, ChangedScope, PollOutcome};
-use crate::config::DicomWebConfig;
+use crate::config::{DicomWebConfig, InstanceEncoding};
 use http::{
     HttpAuth, build_http_client, https_mismatch_hint, is_transient_request_error,
     reqwest_error_chain,
 };
-use json::{collect_attributes, first_multipart_body, get_tag_str};
+use json::{collect_attributes, first_multipart_body, get_tag_str, multipart_parts};
+use json_instance::{BulkPart, BulkRef, BulkValue};
 use store_gate::StoreGate;
 
 // ---------------------------------------------------------------------------
@@ -88,7 +90,7 @@ pub struct DicomwebBackend {
     base_url: String,
     client: Client,
     /// Retained so a STOW-RS retry can be issued on a freshly built client —
-    /// see [`DicomwebBackend::stow_rs_bytes`].
+    /// see [`DicomwebBackend::stow_rs`].
     auth: HttpAuth,
     /// Keeps large uploads off the wire while anything else is on it.
     store_gate: StoreGate,
@@ -97,6 +99,8 @@ pub struct DicomwebBackend {
     /// Which [`FeedLevel`] discovery settled on. Only meaningful once
     /// `feed_state` is `ENABLED`.
     feed_level: AtomicU8,
+    /// How instances travel on retrieve and store (plan-49).
+    encoding: InstanceEncoding,
 }
 
 /// States of `DicomwebBackend::feed_state`.
@@ -174,6 +178,7 @@ impl DicomwebBackend {
             store_gate: StoreGate::new(),
             feed_state: AtomicU8::new(feed_state::UNKNOWN),
             feed_level: AtomicU8::new(FeedLevel::Patient as u8),
+            encoding: config.instance_encoding,
         }
     }
 
@@ -818,12 +823,12 @@ impl DicomBackend for DicomwebBackend {
         _sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
         debug!("WADO-RS get_instance: sop={sop_instance_uid}");
-        let bytes =
-            self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
-        OpenFileOptions::new()
-            .read_preamble(ReadPreamble::Auto)
-            .from_reader(std::io::Cursor::new(bytes))
-            .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+        self.fetch_instance_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            None,
+        )
     }
 
     fn get_instance_object_until(
@@ -834,17 +839,13 @@ impl DicomBackend for DicomwebBackend {
         _sop_class_uid: &str,
         stop_tag: dicom_core::Tag,
     ) -> Result<DefaultDicomObject, BackendError> {
-        // WADO-RS retrieves the whole instance, so the network transfer is not reduced;
-        // parsing only up to `stop_tag` still avoids decoding and allocating the heavy
-        // trailing payload (e.g. RT Dose pixel data) into the in-memory object.
         debug!("WADO-RS get_instance_until: sop={sop_instance_uid} stop={stop_tag}");
-        let bytes =
-            self.fetch_instance_bytes(study_instance_uid, series_instance_uid, sop_instance_uid)?;
-        OpenFileOptions::new()
-            .read_preamble(ReadPreamble::Auto)
-            .read_until(stop_tag)
-            .from_reader(std::io::Cursor::new(bytes))
-            .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+        self.fetch_instance_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            Some(stop_tag),
+        )
     }
 
     /// Bounded HTTP fan-out. This used to spawn one thread per instance with no
@@ -874,16 +875,15 @@ impl DicomBackend for DicomwebBackend {
             items,
             workers,
             |item| {
-                let bytes =
-                    self.fetch_instance_bytes(&item.study_uid, &item.series_uid, &item.sop_uid)?;
-                let mut opts = OpenFileOptions::new().read_preamble(ReadPreamble::Auto);
-                // The bytes are already in hand, so bounding the *parse* is
-                // free here even though bounding the transfer is not.
-                if let Some(tag) = stop_tag {
-                    opts = opts.read_until(tag);
-                }
-                opts.from_reader(std::io::Cursor::new(bytes))
-                    .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+                // Bulk fetches of one instance run sequentially in here: the
+                // batch engine already bounds the fan-out, and nesting another
+                // pool would multiply it.
+                self.fetch_instance_object(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    stop_tag,
+                )
             },
             &mut |out| {
                 match &out.object {
@@ -907,9 +907,20 @@ impl DicomBackend for DicomwebBackend {
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         info!("STOW-RS store_instance: {}", file_path.display());
-        let file_bytes = std::fs::read(file_path)
-            .map_err(|e| BackendError(format!("STOW-RS: read file: {e}")))?;
-        self.stow_rs_bytes(file_bytes)
+        let payload = match self.encoding {
+            InstanceEncoding::Part10 => StowPayload::part10(
+                std::fs::read(file_path)
+                    .map_err(|e| BackendError(format!("STOW-RS: read file: {e}")))?,
+            ),
+            InstanceEncoding::Json => {
+                let obj = OpenFileOptions::new()
+                    .read_preamble(ReadPreamble::Auto)
+                    .open_file(file_path)
+                    .map_err(|e| BackendError(format!("STOW-RS: parse file: {e}")))?;
+                StowPayload::json(&obj)?
+            }
+        };
+        self.stow_rs(payload)
     }
 
     fn store_instance_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
@@ -919,10 +930,16 @@ impl DicomBackend for DicomwebBackend {
             .trim()
             .to_owned();
         info!("STOW-RS store_instance_object: sop={sop}");
-        let mut file_bytes: Vec<u8> = Vec::new();
-        obj.write_all(&mut file_bytes)
-            .map_err(|e| BackendError(format!("STOW-RS: serialize object: {e}")))?;
-        self.stow_rs_bytes(file_bytes)
+        let payload = match self.encoding {
+            InstanceEncoding::Part10 => {
+                let mut file_bytes: Vec<u8> = Vec::new();
+                obj.write_all(&mut file_bytes)
+                    .map_err(|e| BackendError(format!("STOW-RS: serialize object: {e}")))?;
+                StowPayload::part10(file_bytes)
+            }
+            InstanceEncoding::Json => StowPayload::json(obj)?,
+        };
+        self.stow_rs(payload)
     }
 
     fn as_send_rs_capable(&self) -> Option<&dyn SendRsCapable> {
@@ -939,6 +956,41 @@ impl DicomBackend for DicomwebBackend {
 pub(crate) const WADO_RETRIEVE_PARALLELISM: usize = 8;
 
 const STOW_RETRY_DELAYS_MS: &[u64] = &[500, 2_000];
+
+/// A STOW-RS request body, built once per instance and re-sent unchanged by
+/// every retry (`Bytes` clones share the buffer).
+struct StowPayload {
+    content_type: String,
+    body: bytes::Bytes,
+}
+
+impl StowPayload {
+    /// One Part-10 part.
+    fn part10(file_bytes: Vec<u8>) -> Self {
+        let boundary = format!("dicom_{}", uuid::Uuid::new_v4().simple());
+        let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 128);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/dicom\r\n\r\n");
+        body.extend_from_slice(&file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Self {
+            content_type: format!(
+                "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
+            ),
+            body: body.into(),
+        }
+    }
+
+    /// DICOM JSON metadata plus bulk-data parts (plan-49).
+    fn json(obj: &DefaultDicomObject) -> Result<Self, BackendError> {
+        let encoded = json_instance::encode_stow_json(obj)
+            .map_err(|e| BackendError(format!("STOW-RS (DICOM JSON): {e}")))?;
+        Ok(Self {
+            content_type: encoded.content_type,
+            body: encoded.body.into(),
+        })
+    }
+}
 
 /// Outcome of one STOW-RS POST attempt.
 enum StowError {
@@ -976,7 +1028,7 @@ const STOW_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT_ATTEMPTS: usize = 2;
 
 impl DicomwebBackend {
-    /// Store one Part-10 instance via STOW-RS.
+    /// Store one instance via STOW-RS.
     ///
     /// Each attempt is admitted through [`StoreGate`], so an instance large
     /// enough to hold the bottleneck queue full runs with nothing else on the
@@ -984,7 +1036,7 @@ impl DicomwebBackend {
     /// [`STOW_RETRY_DELAYS_MS`]; re-POSTing is safe, since a receiver that did
     /// ingest the instance before going quiet sees the retry as an ordinary
     /// duplicate store of the same SOP Instance UID, not a new one.
-    fn stow_rs_bytes(&self, file_bytes: Vec<u8>) -> Result<(), BackendError> {
+    fn stow_rs(&self, payload: StowPayload) -> Result<(), BackendError> {
         let url = self.endpoint("studies");
         let mut last_err = String::new();
         let mut timeouts = 0usize;
@@ -1017,8 +1069,8 @@ impl DicomwebBackend {
             let client = fresh_client.as_ref().unwrap_or(&self.client);
             // Held for this attempt only: a large upload takes the wire
             // exclusively, but must not keep holding it across a drain backoff.
-            let _pass = self.store_gate.admit(file_bytes.len());
-            match self.stow_rs_attempt(client, &url, &file_bytes) {
+            let _pass = self.store_gate.admit(payload.body.len());
+            match self.stow_rs_attempt(client, &url, &payload) {
                 Ok(()) => return Ok(()),
                 Err(StowError::Retryable(detail)) => last_err = detail,
                 Err(StowError::TimedOut(detail)) => {
@@ -1044,27 +1096,19 @@ impl DicomwebBackend {
         )))
     }
 
-    /// One STOW-RS POST. The multipart body is rebuilt per attempt because
-    /// `RequestBuilder::body` consumes it.
+    /// One STOW-RS POST. `RequestBuilder::body` consumes its body, so each
+    /// attempt sends a cheap clone of the prepared payload.
     fn stow_rs_attempt(
         &self,
         client: &Client,
         url: &str,
-        file_bytes: &[u8],
+        payload: &StowPayload,
     ) -> Result<(), StowError> {
-        let boundary = format!("dicom_{}", uuid::Uuid::new_v4().simple());
-        let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 128);
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(b"Content-Type: application/dicom\r\n\r\n");
-        body.extend_from_slice(file_bytes);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-        let content_type =
-            format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
+        let body = payload.body.clone();
         debug!(
             "STOW-RS POST {} ({} bytes payload, {} s timeout)",
             url,
-            file_bytes.len(),
+            body.len(),
             STOW_TIMEOUT.as_secs()
         );
         // Wall time across `send()` is the only local measure of what the
@@ -1076,7 +1120,7 @@ impl DicomwebBackend {
         let started = Instant::now();
         let resp = client
             .post(url)
-            .header("Content-Type", content_type)
+            .header("Content-Type", payload.content_type.as_str())
             .timeout(STOW_TIMEOUT)
             .body(body)
             .send()
@@ -1104,7 +1148,12 @@ impl DicomwebBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().unwrap_or_default();
-            return Err(StowError::Fatal(format!("HTTP {status} {body_text}")));
+            let hint = if status == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                self.encoding_hint()
+            } else {
+                String::new()
+            };
+            return Err(StowError::Fatal(format!("HTTP {status} {body_text}{hint}")));
         }
         let elapsed = started.elapsed();
         info!(
@@ -1115,6 +1164,180 @@ impl DicomwebBackend {
             payload_len as f64 / elapsed.as_secs_f64().max(0.001) / 1_048_576.0
         );
         Ok(())
+    }
+
+    /// Retrieve one instance in the connection's [`InstanceEncoding`], bounded
+    /// at `stop_tag` when given. Every caller gets a `DefaultDicomObject`
+    /// either way.
+    fn fetch_instance_object(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        stop_tag: Option<dicom_core::Tag>,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        match self.encoding {
+            InstanceEncoding::Part10 => {
+                // The whole instance comes over the wire; bounding the *parse*
+                // at `stop_tag` still avoids decoding and allocating the heavy
+                // trailing payload (e.g. RT Dose pixel data).
+                let bytes = self.fetch_instance_bytes(
+                    study_instance_uid,
+                    series_instance_uid,
+                    sop_instance_uid,
+                )?;
+                let mut opts = OpenFileOptions::new().read_preamble(ReadPreamble::Auto);
+                if let Some(tag) = stop_tag {
+                    opts = opts.read_until(tag);
+                }
+                opts.from_reader(std::io::Cursor::new(bytes))
+                    .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+            }
+            InstanceEncoding::Json => self.fetch_instance_json(
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+                stop_tag,
+            ),
+        }
+    }
+
+    /// Retrieve one instance as DICOM JSON metadata plus bulk data (plan-49).
+    ///
+    /// Bulk data past `stop_tag` is never requested, so a header-only load
+    /// (RT Dose, plan scans) costs one metadata request and no pixel transfer.
+    fn fetch_instance_json(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        stop_tag: Option<dicom_core::Tag>,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        let url = self.endpoint(&format!(
+            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}/metadata"
+        ));
+        debug!("WADO-RS GET {url}");
+        let started = Instant::now();
+        let resp = self
+            .client
+            .get(url.clone())
+            .header("Accept", "application/dicom+json")
+            .send()
+            .map_err(|e| {
+                error!("WADO-RS request failed for {url}: {e}");
+                BackendError(format!("WADO-RS request failed for {url}: {e}"))
+            })?;
+        let resp = self.wado_check_status(&url, resp)?;
+        let datasets = resp
+            .json::<Vec<Value>>()
+            .map_err(|e| BackendError(format!("Invalid DICOM JSON metadata from {url}: {e}")))?;
+        let Some(dataset) = datasets.into_iter().next() else {
+            return Err(BackendError(format!(
+                "WADO-RS metadata from {url} is empty"
+            )));
+        };
+        let prepared = json_instance::prepare_metadata(dataset)
+            .map_err(|e| BackendError(format!("WADO-RS metadata from {url}: {e}")))?;
+        debug!(
+            "WADO-RS metadata for sop={sop_instance_uid} in {:.0} ms, {} bulk reference(s)",
+            started.elapsed().as_secs_f64() * 1000.0,
+            prepared.bulk.len()
+        );
+
+        let base = reqwest::Url::parse(&url)
+            .map_err(|e| BackendError(format!("Invalid DICOMweb URL {url}: {e}")))?;
+        let obj = json_instance::assemble(prepared, stop_tag, |bref| {
+            self.fetch_bulk(&base, bref).map_err(|e| e.0)
+        })
+        .map_err(|e| BackendError(format!("WADO-RS sop={sop_instance_uid}: {e}")))?;
+        debug!(
+            "WADO-RS JSON instance sop={sop_instance_uid} assembled in {:.0} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(obj)
+    }
+
+    /// Fetch one bulk data value named by a metadata `BulkDataURI`. A relative
+    /// URI resolves against the metadata request URL.
+    fn fetch_bulk(&self, base: &reqwest::Url, bref: &BulkRef) -> Result<BulkValue, BackendError> {
+        let url = base
+            .join(&bref.uri)
+            .map_err(|e| BackendError(format!("Invalid BulkDataURI {}: {e}", bref.uri)))?;
+        // Pixel data in whatever syntax the server holds it, so compressed
+        // frames arrive compressed; any other value as plain bytes.
+        let accept = if bref.is_pixel_data() {
+            "multipart/related; type=\"application/octet-stream\"; transfer-syntax=*"
+        } else {
+            "multipart/related; type=\"application/octet-stream\""
+        };
+        debug!("WADO-RS GET {url} (bulk data)");
+        let resp = self
+            .client
+            .get(url.clone())
+            .header("Accept", accept)
+            .send()
+            .map_err(|e| BackendError(format!("WADO-RS bulk request failed for {url}: {e}")))?;
+        let resp = self.wado_check_status(url.as_str(), resp)?;
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = resp
+            .bytes()
+            .map_err(|e| BackendError(format!("Could not read bulk data from {url}: {e}")))?;
+
+        let is_multipart = content_type
+            .as_deref()
+            .is_some_and(|ct| json::bare_media_type(ct) == "multipart/related");
+        let parts = if is_multipart {
+            multipart_parts(&body, content_type.as_deref())
+                .ok_or_else(|| BackendError(format!("Malformed multipart bulk data from {url}")))?
+                .into_iter()
+                .map(|p| BulkPart {
+                    content_type: p.header(&body, "content-type").map(str::to_owned),
+                    body: body.slice(p.body),
+                })
+                .collect()
+        } else {
+            vec![BulkPart { content_type, body }]
+        };
+        json_instance::bulk_value_from_parts(parts, bref.is_pixel_data())
+            .map_err(|e| BackendError(format!("Bulk data from {url}: {e}")))
+    }
+
+    /// Pass a successful WADO-RS response through; turn anything else into an
+    /// error, naming the configured encoding when the server refused it.
+    fn wado_check_status(
+        &self,
+        url: &str,
+        resp: reqwest::blocking::Response,
+    ) -> Result<reqwest::blocking::Response, BackendError> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().unwrap_or_default();
+        error!("WADO-RS HTTP {status} for {url}: {body}");
+        let hint = if status == reqwest::StatusCode::NOT_ACCEPTABLE {
+            self.encoding_hint()
+        } else {
+            String::new()
+        };
+        Err(BackendError(format!(
+            "WADO-RS request failed for {url}: HTTP {status} {body}{hint}"
+        )))
+    }
+
+    /// Appended to a 406/415: which encoding was asked for, and where it is
+    /// set. The setting is never changed on the user's behalf.
+    fn encoding_hint(&self) -> String {
+        format!(
+            " — the server refused {} (this connection's \"Instance encoding\" setting is \
+             \"{}\"; change it in the connection settings if the server does not support it)",
+            self.encoding.media_type(),
+            self.encoding.label()
+        )
     }
 
     /// Fetch raw Part-10 bytes for a single instance, stripping multipart wrapper if present.
@@ -1144,15 +1367,7 @@ impl DicomwebBackend {
                 BackendError(format!("WADO-RS request failed for {url}: {e}"))
             })?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            error!("WADO-RS HTTP {status} for {url}: {body}");
-            return Err(BackendError(format!(
-                "WADO-RS request failed for {url}: HTTP {status} {body}"
-            )));
-        }
-
+        let resp = self.wado_check_status(&url, resp)?;
         let body = resp
             .bytes()
             .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?;
@@ -1514,6 +1729,70 @@ mod tests {
             "workitems": {"UPS-RS": {"description": "?", "mimeTypes": []}}
         }"#;
         assert!(feed_usable(extended));
+    }
+
+    /// Opt-in end-to-end check of the JSON instance encoding against a live
+    /// server: `DICOMWEB_JSON_TEST_URL=https://host/dicom-web cargo test`.
+    /// Retrieves the first instance the server lists both ways and compares.
+    /// A no-op when the variable is unset — never a hardcoded server.
+    #[test]
+    fn json_encoding_matches_part10_against_a_live_server() {
+        use crate::backend::{DicomBackend, StudyQuery};
+        use crate::config::InstanceEncoding;
+
+        let Ok(url) = std::env::var("DICOMWEB_JSON_TEST_URL") else {
+            return;
+        };
+        let backend_with = |encoding| {
+            let mut cfg = DicomWebConfig::new(url.clone());
+            cfg.instance_encoding = encoding;
+            DicomwebBackend::new(cfg)
+        };
+        let binary = backend_with(InstanceEncoding::Part10);
+        let json = backend_with(InstanceEncoding::Json);
+
+        let patients = binary.query_studies(&StudyQuery::default()).unwrap();
+        let study = &patients.first().expect("server lists no studies").studies[0];
+        let series = binary.query_series(&study.study_instance_uid).unwrap();
+        let series = series.first().expect("study has no series");
+        let instances = binary
+            .query_instances(
+                &study.study_instance_uid,
+                &series.series_instance_uid,
+                &series.modality,
+            )
+            .unwrap();
+        let inst = instances.first().expect("series has no instances");
+        let fetch = |b: &DicomwebBackend| {
+            b.get_instance_object(
+                &study.study_instance_uid,
+                &series.series_instance_uid,
+                &inst.sop_instance_uid,
+                &inst.sop_class_uid,
+            )
+            .unwrap()
+        };
+        let a = fetch(&binary);
+        let b = fetch(&json);
+        let tags = |o: &dicom_object::DefaultDicomObject| {
+            o.iter().map(|e| e.header().tag).collect::<Vec<_>>()
+        };
+        assert_eq!(tags(&a), tags(&b));
+        assert_eq!(
+            a.meta().media_storage_sop_instance_uid(),
+            b.meta().media_storage_sop_instance_uid()
+        );
+
+        let header = json
+            .get_instance_object_until(
+                &study.study_instance_uid,
+                &series.series_instance_uid,
+                &inst.sop_instance_uid,
+                &inst.sop_class_uid,
+                dicom_core::Tag(0x7FE0, 0x0010),
+            )
+            .unwrap();
+        assert!(header.get(dicom_core::Tag(0x7FE0, 0x0010)).is_none());
     }
 
     #[test]

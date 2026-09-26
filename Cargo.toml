@@ -22,10 +22,12 @@ dicom-core = "0.10"
 dicom-ul = { version = "0.10", features = ["sync-tls"] }
 dicom-encoding = "0.10"
 dicom-transfer-syntax-registry = "0.10"
+dicom-json = "0.10"
 rfd = "0.17.2"
 toml = "1.1.0"
 reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+bytes = "1"
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 walkdir = "2"
 dicom-pixeldata = { version = "0.10", features = ["openjp2", "jpegxl"] }
