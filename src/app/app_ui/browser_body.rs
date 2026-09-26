@@ -759,7 +759,7 @@ impl DicomBrowserApp {
             .width(320.0)
             .selected_text("Choose a connection…")
             .show_ui(ui, |ui| {
-                for conn in &self.address_bar.history {
+                for conn in self.address_bar.history.iter().filter(|c| !c.send_only()) {
                     if ui.selectable_label(false, conn.display_label()).clicked() {
                         picked = Some(conn.address().to_owned());
                     }

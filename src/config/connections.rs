@@ -58,6 +58,11 @@ pub struct DicomWebConfig {
     /// filtered. `None` connects unfiltered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_query: Option<String>,
+    /// A target the Send dialog delivers to, not an archive to browse (#163):
+    /// kept out of the address bar and the connection pickers, offered only
+    /// as a Direct-mode Send target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_only: bool,
     /// Seconds between change-feed polls (plan-41). `0` disables polling.
     ///
     /// Only has an effect against a server that advertises the feed in its
@@ -90,6 +95,7 @@ impl DicomWebConfig {
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             default_query: None,
+            send_only: false,
             change_poll_secs: default_change_poll_secs(),
             archive_cache: ArchiveCacheMode::default(),
         }
@@ -199,6 +205,11 @@ pub struct FileSystemConfig {
     /// filtered. `None` connects unfiltered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_query: Option<String>,
+    /// A target the Send dialog delivers to, not an archive to browse (#163):
+    /// kept out of the address bar and the connection pickers, offered only
+    /// as a Direct-mode Send target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_only: bool,
     /// Folder layout used when *storing* into this connection. A missing field
     /// resolves to [`StoreLayout::PatientStudySeries`] — see its docs for why
     /// the default applies to pre-existing connections too.
@@ -217,6 +228,7 @@ impl FileSystemConfig {
             address: address.into(),
             query_on_connect: default_query_on_connect(),
             default_query: None,
+            send_only: false,
             store_layout: StoreLayout::default(),
             watch: WatchMode::default(),
         }
@@ -281,6 +293,11 @@ pub struct DimseConfig {
     /// filtered. `None` connects unfiltered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_query: Option<String>,
+    /// A target the Send dialog delivers to, not an archive to browse (#163):
+    /// kept out of the address bar and the connection pickers, offered only
+    /// as a Direct-mode Send target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_only: bool,
     /// What this connection may remember about its archive between sessions
     /// (plan-46 §6.1). A missing field resolves to
     /// [`ArchiveCacheMode::RememberAndUpdate`], so connection files written
@@ -344,6 +361,7 @@ impl Default for DimseConfig {
             tls_client_key: None,
             query_on_connect: default_query_on_connect(),
             default_query: None,
+            send_only: false,
             archive_cache: ArchiveCacheMode::default(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
@@ -404,6 +422,27 @@ impl Connection {
             Connection::DicomWeb(c) => c.query_on_connect,
             Connection::Fhir(c) => c.query_on_connect,
             Connection::FileSystem(c) => c.query_on_connect,
+        }
+    }
+
+    /// Whether this is a send-only target rather than a browsable archive.
+    /// A FHIR server is never one: nothing can be sent to it.
+    pub fn send_only(&self) -> bool {
+        match self {
+            Connection::Dimse(c) => c.send_only,
+            Connection::DicomWeb(c) => c.send_only,
+            Connection::Fhir(_) => false,
+            Connection::FileSystem(c) => c.send_only,
+        }
+    }
+
+    /// Mark (or unmark) this as a send-only target. No-op for FHIR.
+    pub fn set_send_only(&mut self, send_only: bool) {
+        match self {
+            Connection::Dimse(c) => c.send_only = send_only,
+            Connection::DicomWeb(c) => c.send_only = send_only,
+            Connection::Fhir(_) => {}
+            Connection::FileSystem(c) => c.send_only = send_only,
         }
     }
 
@@ -770,5 +809,47 @@ mod tests {
         let mut web = DicomWebConfig::new("https://x/dicom-web");
         web.default_query = Some("   ".to_owned());
         assert_eq!(Connection::DicomWeb(web).default_query(), None);
+    }
+
+    // ── Send-only targets (#163) ───────────────────────────────────────
+
+    #[test]
+    fn a_connection_is_browsable_unless_marked_send_only() {
+        let legacy_web = r#"address = "https://pacs.example.org/dicom-web""#;
+        let parsed: DicomWebConfig = toml::from_str(legacy_web).unwrap();
+        assert!(!parsed.send_only);
+
+        let dimse = DimseConfig::new("PACS@host:104");
+        assert!(
+            !toml::to_string_pretty(&dimse)
+                .unwrap()
+                .contains("send_only")
+        );
+    }
+
+    #[test]
+    fn send_only_round_trips() {
+        for mut conn in [
+            Connection::Dimse(DimseConfig::new("TPS@tps:11112")),
+            Connection::DicomWeb(DicomWebConfig::new("https://x/dicom-web")),
+            Connection::FileSystem(FileSystemConfig::new("/export")),
+        ] {
+            conn.set_send_only(true);
+            let text = toml::to_string_pretty(&Config {
+                connections: vec![conn.clone()],
+                ..Config::default()
+            })
+            .unwrap();
+            let parsed: Config = toml::from_str(&text).unwrap();
+            assert_eq!(parsed.connections, vec![conn]);
+            assert!(parsed.connections[0].send_only());
+        }
+    }
+
+    #[test]
+    fn a_fhir_server_is_never_send_only() {
+        let mut fhir = Connection::Fhir(FhirConfig::new("https://x/fhir"));
+        fhir.set_send_only(true);
+        assert!(!fhir.send_only());
     }
 }

@@ -738,6 +738,7 @@ mod store_layout_tests {
                 address: root.to_string_lossy().into_owned(),
                 query_on_connect: true,
                 default_query: None,
+                send_only: false,
                 store_layout: layout,
                 watch: crate::config::WatchMode::default(),
             },

@@ -136,6 +136,8 @@ struct EntryEditBuffer {
     query_on_connect: bool,
     // Search term pre-filled on connect (all kinds); blank = none.
     default_query: String,
+    // A Send target, not an archive to browse (#163). Never set for FHIR.
+    send_only: bool,
     // DICOMweb — seconds between change-feed polls; "0" disables. Kept as text
     // so a half-typed value does not collapse to a default mid-edit.
     change_poll_secs: String,
@@ -183,6 +185,7 @@ impl Default for EntryEditBuffer {
             address: String::new(),
             query_on_connect: defaults.query_on_connect,
             default_query: String::new(),
+            send_only: false,
             store_layout: StoreLayout::default(),
             watch: WatchMode::default(),
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
@@ -249,6 +252,7 @@ impl EntryEditBuffer {
         buf.address = c.address().to_owned();
         buf.query_on_connect = c.query_on_connect();
         buf.default_query = c.default_query().unwrap_or("").to_owned();
+        buf.send_only = c.send_only();
         buf.archive_cache = c.archive_cache();
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
@@ -323,6 +327,7 @@ impl EntryEditBuffer {
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
                 default_query: default_query.clone(),
+                send_only: self.send_only,
                 change_poll_secs: self.change_poll_secs(),
                 archive_cache: self.archive_cache,
             }),
@@ -345,6 +350,7 @@ impl EntryEditBuffer {
                 address,
                 query_on_connect: self.query_on_connect,
                 default_query: default_query.clone(),
+                send_only: self.send_only,
                 store_layout: self.store_layout,
                 watch: self.watch_mode(),
             }),
@@ -354,6 +360,7 @@ impl EntryEditBuffer {
                 jwt_token,
                 query_on_connect: self.query_on_connect,
                 default_query: default_query.clone(),
+                send_only: self.send_only,
                 archive_cache: self.archive_cache,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
@@ -565,7 +572,9 @@ impl ConnectionSettingsDialog {
                         .show(ui, |ui| {
                             for (i, conn) in entries.iter().enumerate() {
                                 ui.label(conn.display_label());
-                                ui.label(match conn {
+                                let kind = match conn {
+                                    // Retrieval is irrelevant for a target.
+                                    Connection::Dimse(_) if conn.send_only() => "DIMSE",
                                     Connection::Dimse(d) => match d.retrieve_method {
                                         RetrieveMethod::CGet => "DIMSE C-GET",
                                         RetrieveMethod::CMove => "DIMSE C-MOVE",
@@ -573,7 +582,12 @@ impl ConnectionSettingsDialog {
                                     Connection::DicomWeb(_) => "DICOMWeb",
                                     Connection::Fhir(_) => "FHIR",
                                     Connection::FileSystem(_) => "File System",
-                                });
+                                };
+                                if conn.send_only() {
+                                    ui.label(format!("{kind} · send only"));
+                                } else {
+                                    ui.label(kind);
+                                }
 
                                 // Echo result indicator + optional capabilities badge
                                 ui.horizontal(|ui| {
@@ -763,35 +777,52 @@ impl ConnectionSettingsDialog {
                     );
                     ui.end_row();
 
-                    ui.label("Query on connect:");
-                    ui.checkbox(
-                        &mut self.buffer.query_on_connect,
-                        "Query immediately after connecting",
-                    )
-                    .on_hover_text(
-                        "When off, connecting only checks that the archive is reachable and \
-                         prompts you to search for a patient name or ID.",
-                    );
-                    ui.end_row();
+                    // FHIR is query-only: nothing can be sent to it.
+                    if self.buffer.kind != ConnectionKind::Fhir {
+                        ui.label("Send target only:");
+                        ui.checkbox(&mut self.buffer.send_only, "Only receives data")
+                            .on_hover_text(
+                                "For a destination that can only receive data. It is \
+                                 offered as a target in the Send dialog, but not in the \
+                                 address bar or the connection pickers.",
+                            );
+                        ui.end_row();
+                    }
+                    let send_only =
+                        self.buffer.send_only && self.buffer.kind != ConnectionKind::Fhir;
 
-                    ui.label("Default query:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.buffer.default_query)
-                            .hint_text("Patient Name or ID (optional)")
-                            .desired_width(280.0),
-                    )
-                    .on_hover_text(
-                        "Filled into the search field when a tab connects to this \
+                    // Nothing below is queried for a send-only target.
+                    if !send_only {
+                        ui.label("Query on connect:");
+                        ui.checkbox(
+                            &mut self.buffer.query_on_connect,
+                            "Query immediately after connecting",
+                        )
+                        .on_hover_text(
+                            "When off, connecting only checks that the archive is reachable and \
+                         prompts you to search for a patient name or ID.",
+                        );
+                        ui.end_row();
+
+                        ui.label("Default query:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.buffer.default_query)
+                                .hint_text("Patient Name or ID (optional)")
+                                .desired_width(280.0),
+                        )
+                        .on_hover_text(
+                            "Filled into the search field when a tab connects to this \
                          archive, and queried right away — even with \"Query on \
                          connect\" off. Clear the search field and press Search to \
                          list everything.",
-                    );
-                    ui.end_row();
+                        );
+                        ui.end_row();
+                    }
 
                     // Directly after "Query on connect", and only for the
                     // remote kinds: a filesystem connection's own index already
                     // is the snapshot (plan-46 §3).
-                    if self.buffer.kind != ConnectionKind::FileSystem {
+                    if self.buffer.kind != ConnectionKind::FileSystem && !send_only {
                         ui.label("Remember this\narchive:");
                         egui::ComboBox::from_id_salt("archive_cache_mode")
                             .selected_text(self.buffer.archive_cache.label())
@@ -1140,6 +1171,7 @@ impl ConnectionSettingsDialog {
                 tls_client_key: self.buffer.client_key(),
                 query_on_connect: self.buffer.query_on_connect,
                 default_query: None,
+                send_only: false,
                 change_poll_secs: self.buffer.change_poll_secs(),
                 archive_cache: self.buffer.archive_cache,
             };
@@ -1179,10 +1211,10 @@ impl ConnectionSettingsDialog {
             }
         });
 
-        // ── Send Destinations ─────────────────────────────────────────────
+        // ── Server Push Destinations ─────────────────────────────────────────────
         ui.add_space(8.0);
         ui.separator();
-        CollapsingHeader::new("Send Destinations")
+        CollapsingHeader::new("Server Push Destinations")
             .default_open(false)
             .show(ui, |ui| {
                 changed |= show_send_destinations(ui, send_destinations);
@@ -1507,7 +1539,9 @@ fn show_send_destinations(
 
     ui.label(
         egui::RichText::new(
-            "Named destinations for Send push modes (DIMSE AETs and DICOMweb URLs).",
+            "AE titles / URLs the source archive delivers to in the Send dialog's \
+             Server Push mode. The archive must know them; for Direct-mode \
+             targets, add a connection marked \"Send target only\".",
         )
         .small()
         .color(egui::Color32::from_gray(160)),

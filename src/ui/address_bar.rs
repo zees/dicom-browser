@@ -24,19 +24,22 @@ impl AddressBar {
             .filter(|conn| should_persist_in_server_history(conn.address()))
             .collect();
 
-        let current = if last_address.is_empty() {
+        // The fallback is the first browsable connection, never a send-only
+        // target (#163).
+        let first_browsable = || {
             history
-                .first()
+                .iter()
+                .find(|c| !c.send_only())
                 .map(|c| c.address().to_owned())
                 .unwrap_or_default()
+        };
+        let current = if last_address.is_empty() {
+            first_browsable()
         } else {
             if should_persist_in_server_history(&last_address) {
                 last_address
             } else {
-                history
-                    .first()
-                    .map(|c| c.address().to_owned())
-                    .unwrap_or_default()
+                first_browsable()
             }
         };
 
@@ -118,7 +121,14 @@ impl AddressBar {
                 .selected_text(&selected_label)
                 .width(250.0)
                 .show_ui(ui, |ui| {
-                    for conn in self.history.clone() {
+                    // Send-only targets (#163) are not archives to browse.
+                    for conn in self
+                        .history
+                        .iter()
+                        .filter(|c| !c.send_only())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    {
                         let sel = conn.address() == self.editing;
                         // Picking a different connection connects to it immediately.
                         if ui.selectable_label(sel, conn.display_label()).clicked() && !sel {
@@ -252,5 +262,18 @@ mod tests {
         assert_eq!(bar.history.len(), saved.len());
         let newest = saved.last().unwrap().address();
         assert!(bar.history.iter().any(|c| c.address() == newest));
+    }
+
+    /// A send-only target (#163) is never picked as the connection to show
+    /// when there is no last address.
+    #[test]
+    fn from_history_falls_back_to_the_first_browsable_connection() {
+        let mut target = Connection::Dimse(DimseConfig::new("TPS@tps:11112"));
+        target.set_send_only(true);
+        let archive = Connection::Dimse(DimseConfig::new("PACS@pacs:104"));
+
+        let bar = AddressBar::from_history(vec![target, archive], String::new());
+
+        assert_eq!(bar.current, "PACS@pacs:104");
     }
 }

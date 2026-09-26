@@ -417,10 +417,23 @@ impl TransMoveDialog {
                             .selected_text(&truncated)
                             .width(230.0)
                             .show_ui(ui, |ui| {
-                                for entry in history.clone() {
-                                    let sel = entry.address() == self.target_editing;
-                                    if ui.selectable_label(sel, entry.display_label()).clicked() {
-                                        self.target_editing = entry.address().to_owned();
+                                // Archives first, then the send-only targets
+                                // (#163) — typed addresses saved on Send.
+                                let (targets, archives): (Vec<_>, Vec<_>) =
+                                    history.iter().partition(|c| c.send_only());
+                                for (heading, group) in
+                                    [("Connections", archives), ("Send targets", targets)]
+                                {
+                                    if group.is_empty() {
+                                        continue;
+                                    }
+                                    ui.label(RichText::new(heading).small().weak());
+                                    for entry in group {
+                                        let sel = entry.address() == self.target_editing;
+                                        if ui.selectable_label(sel, entry.display_label()).clicked()
+                                        {
+                                            self.target_editing = entry.address().to_owned();
+                                        }
                                     }
                                 }
                             });
