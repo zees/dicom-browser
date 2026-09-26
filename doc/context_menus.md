@@ -128,7 +128,7 @@ Because it can address DIMSE, DICOMweb, and the filesystem on both ends, the dia
 
 The transfer starts as soon as you pick the folder; there is no second dialog to fill in. Progress, the per-file log, the error count and **Cancel** appear in a window titled **Download**, which also offers an **Open folder** button for the destination.
 
-- **Folder structure.** Files are written as `<patient>/<study>/<series>/<sop-uid>.dcm` by default. The layout is set once in [Settings → General → Downloads](main_window.md#settings-dialog) and applies to every download. It is used even when the folder you download into also happens to be a saved file system connection — a connection's own **Store layout** applies to *sending* into that connection, not to downloads.
+- **Folder structure.** Files are written as `<patient>/<study>/<series>/<sop-uid>.dcm` by default. The layout is set once in [Settings → Downloads](main_window.md#settings-dialog) and applies to every download. It is used even when the folder you download into also happens to be a saved file system connection — a connection's own **Store layout** applies to *sending* into that connection, not to downloads.
 - **Repeating a download is safe.** Each file is named after its SOP Instance UID, so downloading the same data twice overwrites in place rather than creating duplicates. A download interrupted by **Cancel** keeps the files already written; running it again completes the set.
 - **The destination is not added to the browser.** It is a plain folder on disk, not a new connection — open it as a file system connection if you want to browse the result.
 - The selection does not have to be expanded in the tree first: a patient whose studies have never been opened downloads in full.
